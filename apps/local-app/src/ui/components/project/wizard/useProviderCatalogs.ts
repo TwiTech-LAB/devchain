@@ -233,7 +233,7 @@ export function configPickPatch(
   row: AgentRow,
   config: TemplateProviderConfig,
 ): Partial<AgentRow> {
-  const pick = { configName: config.name, pinned: true, userSelectedOption: true };
+  const pick = { configName: config.name, pinned: true };
   const { requiresModelForEffort } =
     catalogs.localEfforts.get(config.providerName.trim().toLowerCase()) ?? EMPTY_EFFORTS;
   return requiresModelForEffort && !launchModelOf(row.modelOverride, config)

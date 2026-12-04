@@ -8,6 +8,7 @@
  */
 
 import { EpicAssignmentNotifierSubscriber } from './epic-assignment-notifier.subscriber';
+import { DEFAULT_EPIC_ASSIGNED_TEMPLATE } from '../../settings/services/settings.constants';
 
 const getEventMetadataMock = jest.fn();
 
@@ -21,7 +22,9 @@ describe('EpicAssignmentNotifierSubscriber characterization', () => {
       recordHandledOk: jest.fn().mockResolvedValue({ id: 'ok' }),
       recordHandledFail: jest.fn().mockResolvedValue({ id: 'fail' }),
     };
-    const settings = { getSetting: jest.fn().mockReturnValue(undefined) };
+    const settings = {
+      getEpicAssignedTemplate: jest.fn().mockReturnValue(DEFAULT_EPIC_ASSIGNED_TEMPLATE),
+    };
     const delivery = {
       deliver: jest.fn().mockResolvedValue({ status: 'queued', results: [] }),
     };

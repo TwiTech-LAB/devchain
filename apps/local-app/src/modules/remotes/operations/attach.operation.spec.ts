@@ -12,7 +12,12 @@ import { FakeFileSyncService } from '../../file-sync/testing/fake-file-sync.serv
 import { AttachOperation } from './attach.operation';
 import { buildClaudeUserInstructionsFile } from './claude-user-instructions';
 import { FileSyncHandoff } from './file-sync-handoff';
-import { RemoteHostRequestError, type RemoteHostClient } from './remote-host.client';
+import { FolderPairs } from '../sync/folder-pair';
+import {
+  INITIAL_GIT_FENCE,
+  RemoteHostRequestError,
+  type RemoteHostClient,
+} from './remote-host.client';
 
 // The step must never read the developer's real ~/.claude/CLAUDE.md.
 jest.mock('./claude-user-instructions');
@@ -58,6 +63,7 @@ function makeOperation(
     { assertLocalEmpty: jest.fn().mockResolvedValue(null) } as never,
     { pushNow: async () => undefined } as never,
     { pushNow: async () => undefined } as never,
+    { prepareConnect: async () => undefined } as never,
   );
 }
 
@@ -156,6 +162,7 @@ describe('AttachOperation preflight home gate', () => {
       { assertLocalEmpty: jest.fn().mockResolvedValue(null) } as never,
       { pushNow: async () => undefined } as never,
       { pushNow: async () => undefined } as never,
+      { prepareConnect: async () => undefined } as never,
     );
   }
 
@@ -327,6 +334,7 @@ describe('AttachOperation rollback managed exclusions', () => {
       { assertLocalEmpty: jest.fn().mockResolvedValue(null) } as never,
       { pushNow: async () => undefined } as never,
       { pushNow: async () => undefined } as never,
+      { prepareConnect: async () => undefined } as never,
     );
   }
 
@@ -359,14 +367,16 @@ describe('AttachOperation rollback managed exclusions', () => {
         expect(guarded.active).toBe(true);
       }),
     };
+    const owner = { get: () => 'vm', fence: () => ({ expectedGeneration: 0, transitionId: null }) };
     const handoff = new FileSyncHandoff(
       home as never,
       host as never,
       { get: () => [] } as never,
       { remove: async () => ({ removed: false, indexRefreshed: null, warning: null }) } as never,
       new FakeProcessExecutor(),
-      { get: () => 'vm', fence: () => ({ expectedGeneration: 0, transitionId: null }) } as never,
+      owner as never,
       {} as never,
+      new FolderPairs(home as never, host as never, owner as never),
     );
     const details: Record<string, unknown> = { pushStarted: true };
     const started = { id: 'file_sync_initial', state: 'running', startedAt: HOST_FROZEN_AT };
@@ -419,10 +429,12 @@ describe('AttachOperation rollback managed exclusions', () => {
 
       await cancel(retry ? 'pending' : 'failed');
 
-      expect(host.installGitGuard).toHaveBeenCalledWith('remote-1', 'A', {
-        homeName: hostname(),
-        reason: 'cancelled-connect',
-      });
+      expect(host.installGitGuard).toHaveBeenCalledWith(
+        'remote-1',
+        'A',
+        { homeName: hostname(), reason: 'cancelled-connect' },
+        INITIAL_GIT_FENCE,
+      );
       expect(host.installGitGuard.mock.invocationCallOrder[0]).toBeLessThan(
         host.release.mock.invocationCallOrder[0],
       );
@@ -467,10 +479,12 @@ describe('AttachOperation rollback managed exclusions', () => {
 
       await cancel();
 
-      expect(host.installGitGuard).toHaveBeenCalledWith('remote-1', 'A', {
-        homeName: hostname(),
-        reason: 'cancelled-connect',
-      });
+      expect(host.installGitGuard).toHaveBeenCalledWith(
+        'remote-1',
+        'A',
+        { homeName: hostname(), reason: 'cancelled-connect' },
+        INITIAL_GIT_FENCE,
+      );
       expect(host.installGitGuard.mock.invocationCallOrder[0]).toBeLessThan(
         host.release.mock.invocationCallOrder[0],
       );
@@ -515,10 +529,12 @@ describe('AttachOperation rollback managed exclusions', () => {
         expect(host.installGitGuard).not.toHaveBeenCalled();
         expect(removeFolders).not.toHaveBeenCalled();
       } else {
-        expect(host.installGitGuard).toHaveBeenCalledWith('remote-1', 'A', {
-          homeName: hostname(),
-          reason: 'cancelled-connect',
-        });
+        expect(host.installGitGuard).toHaveBeenCalledWith(
+          'remote-1',
+          'A',
+          { homeName: hostname(), reason: 'cancelled-connect' },
+          INITIAL_GIT_FENCE,
+        );
         expect(removeFolders.mock.invocationCallOrder[0]).toBeLessThan(
           host.installGitGuard.mock.invocationCallOrder[0],
         );
@@ -630,6 +646,7 @@ describe('AttachOperation Docker steps', () => {
       { assertLocalEmpty: jest.fn().mockResolvedValue(null) } as never,
       { pushNow: async () => undefined } as never,
       { pushNow: async () => undefined } as never,
+      { prepareConnect: async () => undefined } as never,
     );
   };
 

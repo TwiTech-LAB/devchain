@@ -13,6 +13,7 @@
  * ['agentIdMap']`, and the pipeline refuses to run if no earlier codec writes it.
  */
 import { ExportSchema } from '@devchain/shared';
+import { ValidationError } from '../../../common/errors/error-types';
 import type { PromptTransferCounts, PromptTransferPolicy } from '../../../common/prompt-transfer';
 import type { SettingsService } from '../../settings/services/settings.service';
 import type {
@@ -45,6 +46,19 @@ export type CodecFatality = 'fatal' | 'swallow';
 
 /** Parsed, validated template payload (post-`ExportSchema.parse`). */
 export type ParsedTemplatePayload = ReturnType<typeof ExportSchema.parse>;
+
+export function validateTemplateProviderCatalogNames(payload: ParsedTemplatePayload): void {
+  for (const { providerName, models } of payload.providerModels) {
+    if (models.some((name) => !name.trim())) {
+      throw new ValidationError('Provider model names must not be empty', { providerName });
+    }
+  }
+  for (const { providerName, efforts } of payload.providerEfforts) {
+    if (efforts.some((name) => !name.trim())) {
+      throw new ValidationError('Provider effort names must not be empty', { providerName });
+    }
+  }
+}
 
 /**
  * A codec's declared ordering contract. `reads`/`writes` reference in-memory data
@@ -85,7 +99,7 @@ export interface CodecApplyRuntime {
       | 'listProviders'
       | 'setVaultFamilyAccess'
       | 'updateEpicsStatus'
-      | 'updateProvider'
+      | 'mergeProviderSettings'
     >;
   /** Closed internal policy; request DTOs never expose this field. */
   readonly promptTransferPolicy?: PromptTransferPolicy;
@@ -109,9 +123,8 @@ export interface CodecApplyRuntime {
   /** Agent bindings and team permissions already resolved and validated by the roster planner. */
   readonly applyPreservedRoster?: boolean;
   /**
-   * Existing statuses snapshot taken BEFORE clear (replace mode). Statuses are merged by
-   * label, not deleted, to preserve epic references — the codec needs the pre-clear set
-   * to perform that merge exactly as the legacy orchestrator did.
+   * Status rows from the replace snapshot. The codec uses their labels and positions to
+   * bind template statuses and keep references to existing row IDs.
    */
   readonly existingStatuses?: ReadonlyArray<{
     id: string;
@@ -120,6 +133,8 @@ export interface CodecApplyRuntime {
     position: number;
     mcpHidden: boolean;
   }>;
+  /** Epic rows that the replace transaction read; their ids and titles do not change during it. */
+  readonly existingEpics?: ReadonlyArray<{ id: string; title: string }>;
   /** Settings service for codecs that apply project settings/presets (projectSettings, presets). */
   readonly settings?: SettingsService;
   /** Watchers service for the watchers codec (createWatcher). */

@@ -169,6 +169,7 @@ describe('Vault use approvals end to end', () => {
         setOutputHandler: jest.fn(),
         startStreaming: jest.fn().mockResolvedValue(undefined),
         stopStreaming: jest.fn(),
+        isStreaming: jest.fn().mockReturnValue(false),
       })
       .overrideProvider(VAULT_KEYSTORE)
       .useValue({

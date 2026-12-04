@@ -263,16 +263,6 @@ describe('RemotesController', () => {
       await answer;
       expect(answered).toBe(true);
     });
-
-    // pullNow returns at once for a home-owned project and logs, then settles, on a failed pull.
-    it('answers success when pullNow settles without a pull', async () => {
-      await expect(controller.pullBinding(mockBinding.projectId)).resolves.toBeUndefined();
-    });
-
-    it('rejects an invalid project id without pulling', async () => {
-      await expect(controller.pullBinding('not-a-uuid')).rejects.toBeInstanceOf(ZodError);
-      expect(liveSync.pullNow).not.toHaveBeenCalled();
-    });
   });
 
   describe('GET /api/remotes/:id/stats/history', () => {
@@ -360,17 +350,6 @@ describe('RemotesController', () => {
       ).toThrow(ZodError);
       expect(hostClient.discoverRuntime).not.toHaveBeenCalled();
       expect(storage.createRemote).not.toHaveBeenCalled();
-    });
-
-    it('rejects the removed tlsCertificate field', () => {
-      expect(() =>
-        controller.createRemote({
-          name: 'home-nas',
-          baseUrl: 'https://192.168.1.5:9080',
-          certificateFingerprint: fingerprint,
-          tlsCertificate: fixtureTls.cert,
-        }),
-      ).toThrow(ZodError);
     });
 
     it('starts a health refresh of the new remote without waiting for it', async () => {

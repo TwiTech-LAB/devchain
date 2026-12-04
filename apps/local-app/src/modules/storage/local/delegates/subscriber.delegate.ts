@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { desc, eq } from 'drizzle-orm';
+import { automationSubscribers } from '../../db/schema';
 import type { SubscriberStorage } from '../../interfaces/storage.interface';
 import type { CreateSubscriber, Subscriber, UpdateSubscriber } from '../../models/domain.models';
 import { NotFoundError } from '../../../../common/errors/error-types';
@@ -9,14 +12,16 @@ export class SubscriberStorageDelegate extends BaseStorageDelegate implements Su
   }
 
   async listSubscribers(projectId: string): Promise<Subscriber[]> {
-    const { automationSubscribers } = await import('../../db/schema');
-    const { eq, desc } = await import('drizzle-orm');
+    return this.listSubscribersSync(projectId);
+  }
 
-    const rows = await this.db
+  listSubscribersSync(projectId: string): Subscriber[] {
+    const rows = this.db
       .select()
       .from(automationSubscribers)
       .where(eq(automationSubscribers.projectId, projectId))
-      .orderBy(desc(automationSubscribers.createdAt));
+      .orderBy(desc(automationSubscribers.createdAt))
+      .all();
 
     return rows.map((row) => ({
       ...row,
@@ -47,9 +52,12 @@ export class SubscriberStorageDelegate extends BaseStorageDelegate implements Su
   }
 
   async createSubscriber(data: CreateSubscriber): Promise<Subscriber> {
-    const { randomUUID } = await import('crypto');
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.createSubscriberInTransaction(data));
+  }
+
+  createSubscriberInTransaction(data: CreateSubscriber): Subscriber {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
-    const { automationSubscribers } = await import('../../db/schema');
 
     const subscriber: Subscriber = {
       id: randomUUID(),
@@ -58,25 +66,28 @@ export class SubscriberStorageDelegate extends BaseStorageDelegate implements Su
       updatedAt: now,
     };
 
-    await this.db.insert(automationSubscribers).values({
-      id: subscriber.id,
-      projectId: subscriber.projectId,
-      name: subscriber.name,
-      description: subscriber.description,
-      enabled: subscriber.enabled,
-      eventName: subscriber.eventName,
-      eventFilter: subscriber.eventFilter,
-      actionType: subscriber.actionType,
-      actionInputs: subscriber.actionInputs,
-      delayMs: subscriber.delayMs,
-      cooldownMs: subscriber.cooldownMs,
-      retryOnError: subscriber.retryOnError,
-      groupName: subscriber.groupName,
-      position: subscriber.position,
-      priority: subscriber.priority,
-      createdAt: subscriber.createdAt,
-      updatedAt: subscriber.updatedAt,
-    });
+    this.db
+      .insert(automationSubscribers)
+      .values({
+        id: subscriber.id,
+        projectId: subscriber.projectId,
+        name: subscriber.name,
+        description: subscriber.description,
+        enabled: subscriber.enabled,
+        eventName: subscriber.eventName,
+        eventFilter: subscriber.eventFilter,
+        actionType: subscriber.actionType,
+        actionInputs: subscriber.actionInputs,
+        delayMs: subscriber.delayMs,
+        cooldownMs: subscriber.cooldownMs,
+        retryOnError: subscriber.retryOnError,
+        groupName: subscriber.groupName,
+        position: subscriber.position,
+        priority: subscriber.priority,
+        createdAt: subscriber.createdAt,
+        updatedAt: subscriber.updatedAt,
+      })
+      .run();
 
     return subscriber;
   }
@@ -104,9 +115,12 @@ export class SubscriberStorageDelegate extends BaseStorageDelegate implements Su
   }
 
   async deleteSubscriber(id: string): Promise<void> {
-    const { automationSubscribers } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    await this.db.delete(automationSubscribers).where(eq(automationSubscribers.id, id));
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.deleteSubscriberInTransaction(id));
+  }
+
+  deleteSubscriberInTransaction(id: string): void {
+    this.txRunner.assertActiveOwnership();
+    this.db.delete(automationSubscribers).where(eq(automationSubscribers.id, id)).run();
   }
 
   async findSubscribersByEventName(projectId: string, eventName: string): Promise<Subscriber[]> {

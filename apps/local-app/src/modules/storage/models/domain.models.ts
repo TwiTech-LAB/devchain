@@ -398,6 +398,8 @@ export interface CreateRemoteOperation {
   projectId: string | null;
   steps: RemoteOperationStep[];
   details: Record<string, unknown>;
+  /** Cancel this failed operation and create its replacement in one write. */
+  supersedes?: { id: string; details: Record<string, unknown> };
 }
 
 export interface UpdateRemoteOperation {
@@ -926,8 +928,6 @@ export interface CreateExternalManagedSubtaskLink {
   ownershipToken: string;
   desiredVersion: number;
   desiredFingerprint: string;
-  operationPhase?: ExternalManagedSubtaskOperationPhase;
-  tombstoneState?: ExternalManagedSubtaskTombstoneState;
 }
 
 export interface UpdateExternalManagedSubtaskLink {
@@ -940,15 +940,11 @@ export interface UpdateExternalManagedSubtaskLink {
   confirmedVersion?: number | null;
   desiredFingerprint?: string;
   confirmedFingerprint?: string | null;
-  operationPhase?: ExternalManagedSubtaskOperationPhase;
-  safeErrorCode?: string | null;
-  retryAt?: string | null;
-  tombstoneState?: ExternalManagedSubtaskTombstoneState;
-  tombstonedAt?: string | null;
 }
 
 export interface ConfirmExternalManagedSubtaskLink {
   managedLinkId: string;
+  observedFence: Pick<ExternalManagedSubtaskLink, 'connectionIdSnapshot' | 'connectionGeneration'>;
   remoteTaskId: string;
   remoteKey: string;
   confirmedVersion: number;

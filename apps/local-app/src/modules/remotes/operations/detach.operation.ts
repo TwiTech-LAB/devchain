@@ -13,8 +13,9 @@ import { ProjectReplicaApplier } from '../replica/project-replica.applier';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
 import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
 import type { ProjectTimeSettlement } from '../time/project-time-settler.service';
-import { FileSyncHandoff, type FileSyncLoss } from './file-sync-handoff';
+import { FileSyncHandoff, reopenVmGitAdmission, type FileSyncLoss } from './file-sync-handoff';
 import { RemoteHostClient } from './remote-host.client';
+import { createLogger } from '../../../common/logging/logger';
 import { HOST_API_KEY_REJECTED, HOST_API_KEY_REJECTED_MESSAGE } from '../host-api-key';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
 import { RemoteForcedDetachService } from '../services/remote-forced-detach.service';
@@ -41,7 +42,7 @@ export interface DetachDetails {
   markedDetaching?: boolean;
   /** `file_sync_final` paused both sides' folders; a cancel unpauses them. */
   fileSyncPaused?: boolean;
-  /** `file_sync_final` closed VM Git admission; a cancel reopens it. */
+  /** This operation is responsible for a closed VM Git admission gate. */
   gitAdmissionClosed?: boolean;
   vmGuardInstalled?: boolean;
   /** How the host settled the project's agent time before the final pull. */
@@ -64,6 +65,8 @@ export interface DetachDetails {
     transcripts?: 'remote-changes';
   };
 }
+
+const logger = createLogger('DetachOperation');
 
 /** The Disconnect asked for "Copy Docker data back to this PC". */
 const asked = (details: Record<string, unknown>) =>
@@ -199,6 +202,16 @@ export class DetachOperation implements RemoteOperationDefinition {
           }
           await step.run(run);
         } catch (error) {
+          if (step.id === 'preflight' && run.details.force === true) {
+            try {
+              await reopenVmGitAdmission(this.host, run.operation, run.details);
+            } catch (reopenError) {
+              logger.warn(
+                { reopenError, operationId: run.operation.id },
+                'VM Git admission remains pending',
+              );
+            }
+          }
           await this.thawLanes(run);
           throw error;
         }
@@ -243,26 +256,31 @@ export class DetachOperation implements RemoteOperationDefinition {
    * running. Home data groups the Docker copy emptied but never verified are
    * named, from its durable record.
    */
-  async rollback(operation: RemoteOperation): Promise<{ dockerCopyBackPartial?: string[] } | void> {
+  async rollback(operation: RemoteOperation): Promise<Record<string, unknown>> {
     try {
       const projectId = requireProjectId(operation);
-      const details = operation.details as DetachDetails;
+      const details = { ...operation.details };
       const partial = await this.dockerCopyBack.partialGroups(operation.id);
-      const result = partial.length ? { dockerCopyBackPartial: partial } : undefined;
       // DevChain 0.28 wrote the binding before the flag, so a Disconnect that stopped between
       // the two has no flag. The binding of this remote shows the same thing.
       const binding = await this.bindings.get(projectId);
       const detaching = binding?.remoteId === operation.remoteId && binding.state === 'detaching';
-      if (details.markedDetaching || detaching) await this.giveBack(operation, projectId, details);
+      if (details.markedDetaching || detaching)
+        await this.restoreShares(operation, projectId, details as DetachDetails);
+      await reopenVmGitAdmission(this.host, operation, details);
+      if (details.markedDetaching || detaching) await this.giveBack(operation, projectId);
       // Kept until here, so a rollback that failed can name the groups when it runs again.
       await this.dockerCopyBack.finish(operation.id);
-      return result;
+      return {
+        ...(operation.details.gitAdmissionClosed === true && { gitAdmissionClosed: false }),
+        ...(partial.length ? { dockerCopyBackPartial: partial } : {}),
+      };
     } finally {
       await this.thawLanes({ operation, details: operation.details });
     }
   }
 
-  private async giveBack(
+  private async restoreShares(
     operation: RemoteOperation,
     projectId: string,
     details: DetachDetails,
@@ -279,8 +297,9 @@ export class DetachOperation implements RemoteOperationDefinition {
       }
       await this.fileSync.flipBackToHost(operation.remoteId, projectId, details.force === true);
     }
-    if (details.gitAdmissionClosed && details.force !== true)
-      await this.host.gitCoordinatorReopen(operation.remoteId, projectId);
+  }
+
+  private async giveBack(operation: RemoteOperation, projectId: string): Promise<void> {
     if (stepStarted(operation, 'freeze_host')) {
       await this.host.thaw(operation.remoteId, projectId);
     }
@@ -447,8 +466,14 @@ export class DetachOperation implements RemoteOperationDefinition {
     await this.liveSync.stop(projectId);
     // Persist before losing the binding; a restart must still be able to exclude
     // the retained VM row once unbind has crossed its cancellation boundary.
-    if (operation.kind === 'detach' && details.force === true)
-      await this.forcedDetach.record(operation.remoteId, projectId);
+    if (operation.kind === 'detach' && details.force === true) {
+      await this.forcedDetach.record(
+        operation.remoteId,
+        projectId,
+        details.gitAdmissionClosed === true,
+      );
+      if (details.gitAdmissionClosed === true) details.gitAdmissionClosed = false;
+    }
     await this.bindings.delete(projectId);
     this.gitOwner.clear(projectId);
   }

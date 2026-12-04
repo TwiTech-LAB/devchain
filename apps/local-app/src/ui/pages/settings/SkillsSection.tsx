@@ -3,9 +3,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/ui/
 import { Label } from '@/ui/components/ui/label';
 import { Switch } from '@/ui/components/ui/switch';
 import { Loader2 } from 'lucide-react';
+import { DEFAULT_SKILLS_SYNC_ON_STARTUP } from '@/modules/settings/services/settings.constants';
 import { useSettingsData } from './useSettingsData';
-
-const DEFAULT_SKILLS_SYNC_ON_STARTUP = true;
 
 export function SkillsSection() {
   const { settings, updateSkillsMutation } = useSettingsData();

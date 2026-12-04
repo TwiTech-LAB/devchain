@@ -27,7 +27,7 @@ import { FileSyncHandoff } from './file-sync-handoff';
 import { assertHostReady } from './host-readiness';
 import { buildClaudeUserInstructionsFile } from './claude-user-instructions';
 import { buildGlobalGitConfigClaimFile } from './git-global-config';
-import { RemoteHostClient } from './remote-host.client';
+import { INITIAL_GIT_FENCE, RemoteHostClient } from './remote-host.client';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
 import {
   requireProjectId,
@@ -38,6 +38,7 @@ import {
 } from './remote-operation.types';
 import { RemoteVaultPushService } from '../services/remote-vault-push.service';
 import { RemoteIntegrationPushService } from '../services/remote-integration-push.service';
+import { RemoteForcedDetachService } from '../services/remote-forced-detach.service';
 
 const logger = createLogger('AttachOperation');
 
@@ -104,6 +105,7 @@ export class AttachOperation implements RemoteOperationDefinition {
     private readonly worktrees: RemoteWorktreeGuard,
     private readonly vaultPush: RemoteVaultPushService,
     private readonly integrationPush: RemoteIntegrationPushService,
+    private readonly forcedDetach: RemoteForcedDetachService,
     @Optional() private readonly sharedFolders?: SharedFoldersLifecycle,
   ) {
     const noDocker = (details: Record<string, unknown>) => !dockerSelection(details);
@@ -250,10 +252,12 @@ export class AttachOperation implements RemoteOperationDefinition {
     let vmGuardWarning: string | null = null;
     if (initialStarted || details.vmGuardRemoved) {
       try {
-        const result = await this.host.installGitGuard(operation.remoteId, projectId, {
-          homeName: hostname(),
-          reason: 'cancelled-connect',
-        });
+        const result = await this.host.installGitGuard(
+          operation.remoteId,
+          projectId,
+          { homeName: hostname(), reason: 'cancelled-connect' },
+          INITIAL_GIT_FENCE,
+        );
         vmGuardWarning = result.warning;
       } catch (error) {
         vmGuardWarning = `VM git guard could not be restored after the cancelled Connect: ${error instanceof Error ? error.message : String(error)}`;
@@ -300,6 +304,7 @@ export class AttachOperation implements RemoteOperationDefinition {
     await this.worktrees.assertLocalEmpty(projectId);
     const { remoteId } = operation;
     assertHostReady(remoteId, this.health.getState(remoteId));
+    await this.forcedDetach.prepareConnect(remoteId, projectId);
     await this.sharedFolders?.assertProjectOutsideShares(projectId);
     // Only Connect needs home's Syncthing; its error carries the install guidance.
     await this.fileSync.ensureAvailable();

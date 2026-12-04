@@ -2,98 +2,107 @@ import { renderHook } from '@testing-library/react';
 import { useTerminalFocus } from './useTerminalFocus';
 import { FOCUS_INTENT_STALE_MS } from '../focus-intent';
 
-interface MockSocket {
-  emit: jest.Mock;
-  connected: boolean;
-}
+jest.mock('../focus-intent', () => {
+  const actual = jest.requireActual<typeof import('../focus-intent')>('../focus-intent');
+  const handlers = new Map<string, EventListener>();
+  const terminalFocusIntent = actual.createFocusIntentTracker({
+    addEventListener: (type, handler) => handlers.set(type, handler as EventListener),
+  });
+  return {
+    ...actual,
+    terminalFocusIntent,
+    deliverGesture: (type: 'pointerdown' | 'keydown') =>
+      handlers.get(type)?.({ isTrusted: true } as Event),
+  };
+});
 
-function setup(opts?: { connected?: boolean; subscribed?: boolean }) {
+const { deliverGesture } = jest.requireMock('../focus-intent') as {
+  deliverGesture(type: 'pointerdown' | 'keydown'): void;
+};
+
+let now = 0;
+beforeEach(() => {
+  now += FOCUS_INTENT_STALE_MS;
+  jest.spyOn(Date, 'now').mockImplementation(() => now);
+});
+
+afterEach(() => jest.restoreAllMocks());
+
+function setup(options?: {
+  connected?: boolean;
+  subscribed?: boolean;
+  visible?: boolean;
+  owner?: boolean;
+}) {
   const host = document.createElement('div');
-  document.body.appendChild(host);
-
-  const socket: MockSocket = { emit: jest.fn(), connected: opts?.connected ?? true };
-  const containerRef = { current: host } as React.RefObject<HTMLDivElement>;
-  const isSubscribedRef = { current: opts?.subscribed ?? true } as React.MutableRefObject<boolean>;
-
+  let visible = options?.visible ?? true;
+  Object.defineProperty(host, 'offsetParent', { get: () => (visible ? document.body : null) });
+  const socket = { emit: jest.fn(), connected: options?.connected ?? true, id: 'socket-id' };
+  const terminalRef = { current: host };
+  const isSubscribedRef = { current: options?.subscribed ?? true };
+  const isAuthorityRef = { current: options?.owner ?? false };
   const rendered = renderHook(() =>
-    useTerminalFocus(containerRef, 'session-1', isSubscribedRef, socket as never),
+    useTerminalFocus(terminalRef, 'session-1', isSubscribedRef, isAuthorityRef, socket as never),
   );
-
-  return { host, socket, isSubscribedRef, rendered };
-}
-
-/** A user gesture landing on `target` (defaults to document.body — i.e. OUTSIDE the host). */
-function dispatchGesture(type: 'pointerdown' | 'keydown', target: EventTarget = document.body) {
-  target.dispatchEvent(new Event(type, { bubbles: true }));
-}
-
-function dispatchFocusIn(host: HTMLElement) {
-  host.dispatchEvent(new Event('focusin', { bubbles: true }));
-}
-
-afterEach(() => {
-  document.body.innerHTML = '';
-  jest.useRealTimers();
-});
-
-describe('useTerminalFocus — entry vectors claim authority', () => {
-  it.each([
-    ['pointerdown', true],
-    ['pointerdown', false],
-    ['keydown', false],
-  ] as const)('claims authority after %s inside=%s', (gesture, inside) => {
-    const { host, socket } = setup();
-
-    dispatchGesture(gesture, inside ? host : document.body);
-    dispatchFocusIn(host);
-
-    expect(socket.emit.mock.calls).toEqual([['terminal:focus', { sessionId: 'session-1' }]]);
-  });
-});
-
-describe('useTerminalFocus — programmatic focus does not steal', () => {
-  it('floating-window handle.focus() (focusin with no gesture) does NOT claim', () => {
-    const { host, socket } = setup();
-
-    dispatchFocusIn(host);
-    dispatchFocusIn(host); // repeated programmatic focus is still no-op
-
-    expect(socket.emit).not.toHaveBeenCalled();
-  });
-
-  it('a gesture that has decayed past the stale window does NOT authorize a later programmatic focus', () => {
-    jest.useFakeTimers();
-    const { host, socket } = setup();
-
-    dispatchGesture('pointerdown', host);
-    jest.advanceTimersByTime(FOCUS_INTENT_STALE_MS + 1);
-    dispatchFocusIn(host);
-
-    expect(socket.emit).not.toHaveBeenCalled();
-  });
-});
-
-describe('useTerminalFocus — preconditions and teardown', () => {
-  it.each([{ connected: false }, { subscribed: false }])(
-    'blocks focus claims with %p',
-    (options) => {
-      const { host, socket } = setup(options);
-
-      dispatchGesture('pointerdown', host);
-      dispatchFocusIn(host);
-
-      expect(socket.emit).not.toHaveBeenCalled();
+  return {
+    ...rendered,
+    socket,
+    isSubscribedRef,
+    show: () => {
+      visible = true;
     },
-  );
+  };
+}
 
-  it('removes document and host listeners on unmount', () => {
-    const { host, socket, rendered } = setup();
+// The hook owns the claim gate and deduplication shared by every lifecycle callback.
+it.each(['pointerdown', 'keydown', 'subscribed', 'seed complete', 'shown'] as const)(
+  'claims once for a recent gesture at %s',
+  (moment) => {
+    if (moment === 'seed complete') deliverGesture('pointerdown');
+    const view = setup({ subscribed: moment !== 'subscribed', visible: moment !== 'shown' });
 
-    rendered.unmount();
+    if (moment === 'subscribed') {
+      deliverGesture('pointerdown');
+      expect(view.socket.emit).not.toHaveBeenCalled();
+      view.isSubscribedRef.current = true;
+    } else if (moment === 'shown') {
+      deliverGesture('pointerdown');
+      expect(view.socket.emit).not.toHaveBeenCalled();
+      view.show();
+    } else if (moment !== 'seed complete') {
+      deliverGesture(moment);
+      expect(view.socket.emit).toHaveBeenCalledTimes(1);
+    }
 
-    dispatchGesture('pointerdown', host);
-    dispatchFocusIn(host);
+    view.result.current.claimFromGesture();
+    view.result.current.claimFromGesture();
+    view.result.current.claimForInput();
+    expect(view.socket.emit.mock.calls).toEqual([['terminal:focus', { sessionId: 'session-1' }]]);
+  },
+);
 
+it.each([{ connected: false }, { subscribed: false }, { visible: false }, { owner: true }])(
+  'blocks claims for %p',
+  (options) => {
+    const { socket, result } = setup(options);
+    deliverGesture('keydown');
+    result.current.claimFromGesture();
     expect(socket.emit).not.toHaveBeenCalled();
-  });
+  },
+);
+
+it('checks with no recent user gesture leave the current ownership alone', () => {
+  deliverGesture('pointerdown');
+  now += FOCUS_INTENT_STALE_MS;
+  const { socket, result } = setup();
+
+  result.current.claimFromGesture();
+  expect(socket.emit).not.toHaveBeenCalled();
+});
+
+it('stops listening to document gestures on unmount', () => {
+  const { socket, unmount } = setup();
+  unmount();
+  deliverGesture('pointerdown');
+  expect(socket.emit).not.toHaveBeenCalled();
 });

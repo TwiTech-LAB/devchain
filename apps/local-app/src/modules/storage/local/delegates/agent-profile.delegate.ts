@@ -1,15 +1,19 @@
+import { randomUUID } from 'node:crypto';
 import type {
   AgentProfileStorage,
   ListResult,
   ProfileListOptions,
 } from '../../interfaces/storage.interface';
 import type { SQL } from 'drizzle-orm';
+import { asc, eq, isNull, or } from 'drizzle-orm';
 import type {
   AgentProfile,
   CreateAgentProfile,
   UpdateAgentProfile,
 } from '../../models/domain.models';
 import { NotFoundError, ValidationError } from '../../../../common/errors/error-types';
+import { renameProfileInProjectPresets } from '../../../settings/local/project-preset-references';
+import { agentProfilePrompts, agentProfiles, prompts } from '../../db/schema';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 
 export interface AgentProfileStorageDelegateDependencies {
@@ -29,9 +33,12 @@ export class AgentProfileStorageDelegate
   }
 
   async createAgentProfile(data: CreateAgentProfile): Promise<AgentProfile> {
-    const { randomUUID } = await import('crypto');
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.createAgentProfileInTransaction(data));
+  }
+
+  createAgentProfileInTransaction(data: CreateAgentProfile): AgentProfile {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
-    const { agentProfiles } = await import('../../db/schema');
 
     const profile: AgentProfile = {
       id: randomUUID(),
@@ -46,43 +53,42 @@ export class AgentProfileStorageDelegate
       updatedAt: now,
     };
 
-    await this.db.insert(agentProfiles).values({
-      id: profile.id,
-      projectId: profile.projectId,
-      name: profile.name,
-      familySlug: profile.familySlug,
-      systemPrompt: profile.systemPrompt,
-      instructions: profile.instructions,
-      temperature: profile.temperature != null ? Math.round(profile.temperature * 100) : null,
-      maxTokens: profile.maxTokens,
-      createdAt: profile.createdAt,
-      updatedAt: profile.updatedAt,
-    });
+    this.db
+      .insert(agentProfiles)
+      .values({
+        id: profile.id,
+        projectId: profile.projectId,
+        name: profile.name,
+        familySlug: profile.familySlug,
+        systemPrompt: profile.systemPrompt,
+        instructions: profile.instructions,
+        temperature: profile.temperature != null ? Math.round(profile.temperature * 100) : null,
+        maxTokens: profile.maxTokens,
+        createdAt: profile.createdAt,
+        updatedAt: profile.updatedAt,
+      })
+      .run();
 
     return profile;
   }
 
   async getAgentProfile(id: string): Promise<AgentProfile> {
-    const { agentProfiles } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const result = await this.db
-      .select()
-      .from(agentProfiles)
-      .where(eq(agentProfiles.id, id))
-      .limit(1);
-    if (!result[0]) {
+    return this.getAgentProfileSync(id);
+  }
+
+  getAgentProfileSync(id: string): AgentProfile {
+    const row = this.db.select().from(agentProfiles).where(eq(agentProfiles.id, id)).limit(1).get();
+    if (!row) {
       throw new NotFoundError('Agent profile', id);
     }
-    const profile = result[0];
-    return {
-      ...profile,
-      temperature: profile.temperature != null ? profile.temperature / 100 : null,
-    } as AgentProfile;
+    return this.mapProfileRow(row);
   }
 
   async listAgentProfiles(options: ProfileListOptions = {}): Promise<ListResult<AgentProfile>> {
-    const { agentProfiles } = await import('../../db/schema');
-    const { eq, isNull } = await import('drizzle-orm');
+    return this.listAgentProfilesSync(options);
+  }
+
+  listAgentProfilesSync(options: ProfileListOptions = {}): ListResult<AgentProfile> {
     const limit = options.limit || 100;
     const offset = options.offset || 0;
 
@@ -94,18 +100,16 @@ export class AgentProfileStorageDelegate
           : eq(agentProfiles.projectId, options.projectId);
     }
 
-    const items = await this.db
+    const items = this.db
       .select()
       .from(agentProfiles)
       .where(whereClause)
       .limit(limit)
-      .offset(offset);
+      .offset(offset)
+      .all();
 
     return {
-      items: items.map((p) => ({
-        ...p,
-        temperature: p.temperature != null ? p.temperature / 100 : null,
-      })) as AgentProfile[],
+      items: items.map((row) => this.mapProfileRow(row)),
       total: items.length,
       limit,
       offset,
@@ -113,36 +117,48 @@ export class AgentProfileStorageDelegate
   }
 
   async updateAgentProfile(id: string, data: UpdateAgentProfile): Promise<AgentProfile> {
-    const { agentProfiles } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const now = new Date().toISOString();
+    return this.txRunner.runImmediateQueuedOrJoin(() => {
+      const current = this.db.select().from(agentProfiles).where(eq(agentProfiles.id, id)).get();
+      if (!current) throw new NotFoundError('Agent profile', id);
+      this.writeGate?.assertWritable(current.projectId);
+      if (data.projectId !== current.projectId) this.writeGate?.assertWritable(data.projectId);
 
-    const updateData: Record<string, unknown> = { ...data };
-    if (data.temperature !== undefined && data.temperature !== null) {
-      updateData.temperature = Math.round(data.temperature * 100);
-    }
-    if (data.temperature === null) {
-      updateData.temperature = null;
-    }
-    if (data.instructions !== undefined) {
-      updateData.instructions = data.instructions ?? null;
-    }
-    if (data.familySlug !== undefined) {
-      updateData.familySlug = data.familySlug ?? null;
-    }
+      const updateData = { ...data, updatedAt: new Date().toISOString() };
+      if (data.temperature != null) {
+        updateData.temperature = Math.round(data.temperature * 100);
+      }
 
-    await this.db
-      .update(agentProfiles)
-      .set({ ...updateData, updatedAt: now })
-      .where(eq(agentProfiles.id, id));
+      const updated = this.db
+        .update(agentProfiles)
+        .set(updateData)
+        .where(eq(agentProfiles.id, id))
+        .returning()
+        .get();
+      if (!updated) throw new NotFoundError('Agent profile', id);
 
-    return this.dependencies.getAgentProfile(id);
+      if (current.projectId && current.name !== updated.name) {
+        renameProfileInProjectPresets(
+          this.rawClient,
+          current.projectId,
+          { id: current.id, name: current.name },
+          updated.name,
+        );
+      }
+      return this.mapProfileRow(updated);
+    });
+  }
+
+  private mapProfileRow(row: typeof agentProfiles.$inferSelect): AgentProfile {
+    return { ...row, temperature: row.temperature == null ? null : row.temperature / 100 };
   }
 
   async deleteAgentProfile(id: string): Promise<void> {
-    const { agentProfiles } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    await this.db.delete(agentProfiles).where(eq(agentProfiles.id, id));
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.deleteAgentProfileInTransaction(id));
+  }
+
+  deleteAgentProfileInTransaction(id: string): void {
+    this.txRunner.assertActiveOwnership();
+    this.db.delete(agentProfiles).where(eq(agentProfiles.id, id)).run();
   }
 
   async setAgentProfilePrompts(profileId: string, promptIdsOrdered: string[]): Promise<void> {
@@ -208,6 +224,26 @@ export class AgentProfileStorageDelegate
       .where(eq(agentProfilePrompts.profileId, profileId))
       .orderBy(asc(agentProfilePrompts.createdAt));
     return rows as Array<{ promptId: string; createdAt: string }>;
+  }
+
+  listProjectProfilePromptLinksSync(
+    projectId: string,
+  ): Array<{ profileId: string; promptId: string }> {
+    return this.db
+      .select({
+        profileId: agentProfilePrompts.profileId,
+        promptId: agentProfilePrompts.promptId,
+      })
+      .from(agentProfilePrompts)
+      .innerJoin(agentProfiles, eq(agentProfilePrompts.profileId, agentProfiles.id))
+      .innerJoin(prompts, eq(agentProfilePrompts.promptId, prompts.id))
+      .where(or(eq(agentProfiles.projectId, projectId), eq(prompts.projectId, projectId)))
+      .orderBy(
+        asc(agentProfilePrompts.profileId),
+        asc(agentProfilePrompts.createdAt),
+        asc(agentProfilePrompts.promptId),
+      )
+      .all();
   }
 
   async getAgentProfileWithPrompts(

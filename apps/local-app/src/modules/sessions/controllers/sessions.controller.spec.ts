@@ -67,6 +67,7 @@ describe('SessionsController', () => {
       mockSessionRuntime as SessionRuntime,
       createProjectWriteGateStub() as never,
       {} as never,
+      {} as never,
     );
   });
 

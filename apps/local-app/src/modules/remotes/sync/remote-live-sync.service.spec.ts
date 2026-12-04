@@ -139,8 +139,8 @@ describe('RemoteLiveSyncService', () => {
       const fileBoundary = {
         ensureFolder: jest.fn(),
         device: jest.fn(),
-        revertLocalChanges: jest.fn(),
       };
+      const folderPairs = { for: jest.fn() };
       const index = { refreshIndexFromHead: jest.fn() };
       for (let boot = 0; boot < 2; boot++) {
         await service.onApplicationShutdown();
@@ -160,6 +160,7 @@ describe('RemoteLiveSyncService', () => {
           {} as never,
           {} as never,
           {} as never,
+          folderPairs,
         );
         service = new RemoteLiveSyncService(
           health as never,
@@ -182,7 +183,7 @@ describe('RemoteLiveSyncService', () => {
       });
       expect(fileBoundary.ensureFolder).not.toHaveBeenCalled();
       expect(fileBoundary.device).not.toHaveBeenCalled();
-      expect(fileBoundary.revertLocalChanges).not.toHaveBeenCalled();
+      expect(folderPairs.for).not.toHaveBeenCalled();
       expect(index.refreshIndexFromHead).not.toHaveBeenCalled();
     },
   );

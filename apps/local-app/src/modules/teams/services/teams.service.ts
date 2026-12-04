@@ -25,25 +25,20 @@ import { groupNamesByProvider } from '../../providers/utils/catalog-names';
 import { extractModelFromProfileOptions } from '../../providers/utils/profile-options';
 import {
   STORAGE_SERVICE,
-  type DeleteAgentOptions,
   type ListResult,
   type AgentProfileStorage,
   type AgentStorage,
   type ProfileProviderConfigStorage,
   type ProjectStorage,
   type ProviderStorage,
+  type TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
-import type {
-  Agent,
-  Team,
-  TeamMember,
-  CreateTeam,
-  UpdateTeam,
-} from '../../storage/models/domain.models';
+import type { Agent, Team, CreateTeam, UpdateTeam } from '../../storage/models/domain.models';
 import {
   TeamsStore,
   type TeamMemberReadOptions,
   type TeamsListOptions,
+  type TeamWithDetails,
 } from '../storage/teams.store';
 import {
   dedupeProfileConfigSelections,
@@ -58,24 +53,25 @@ import {
 } from './teams.validators';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { EventsService } from '../../events/services/events.service';
-import { SettingsService } from '../../settings/services/settings.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createLogger } from '../../../common/logging/logger';
 import { KeyedSerialQueue } from '../../../common/keyed-serial-queue';
 import type { SessionStoppedSource } from '../../events/catalog/session.stopped';
 import { publishAgentsUpdated } from '../../events/catalog/agent.updated';
+import {
+  AgentHasRunningSessionsError,
+  AgentNameConflictError,
+} from '../../storage/models/agent-errors';
 import { getProfileConfigOrThrow } from '../../profiles/services/profile-config-ownership';
 import type { RecipientContext } from '../dtos/recipient-context.dto';
+import { AgentLifecycleService } from './agent-lifecycle.service';
+import { buildLeadRecipientIds, resolveTeamEventNames } from './team-event-context';
 
 const logger = createLogger('TeamsService');
 
 export interface TeamWithLeadName extends Team {
   memberCount: number;
   teamLeadAgentName: string | null;
-}
-
-export interface AutomationAgentDeletionResult {
-  presetCleanupError?: string;
 }
 
 export type TeamMemberSessionAction = 'restart' | 'compact' | 'stop';
@@ -173,18 +169,25 @@ export class TeamsService {
     private readonly teamsStore: TeamsStore,
     @Inject(STORAGE_SERVICE)
     private readonly storage: AgentProfileStorage &
-      AgentStorage &
+      Pick<
+        TransactionalStorage,
+        'getAgentSync' | 'getAgentProfileSync' | 'getProfileProviderConfigSync'
+      > &
+      Pick<
+        AgentStorage,
+        'getAgent' | 'listAgents' | 'disableAgent' | 'enableAgent' | 'isAgentDisabled'
+      > &
       ProfileProviderConfigStorage &
       ProjectStorage &
       Pick<ProviderStorage, 'listProviderModelsByProviderIds' | 'listProviderEffortsByProviderIds'>,
     private readonly moduleRef: ModuleRef,
-    private readonly settingsService: SettingsService,
     private readonly gate: ProjectWriteGate,
     private readonly sessionLifecycle: SessionLifecycleFacade,
     private readonly activeSessionLookup: ActiveSessionLookup,
     private readonly messageEnqueue: MessageEnqueueService,
     private readonly providerAdapterFactory: ProviderAdapterFactory,
     private readonly messageDelivery: AgentMessageDeliveryService,
+    private readonly agentLifecycle: AgentLifecycleService,
     @Optional() private readonly eventsService?: EventsService,
   ) {}
 
@@ -195,36 +198,11 @@ export class TeamsService {
     return this.sessionsServiceRef;
   }
 
-  private async resolveTeamEventNames(
-    projectId: string,
-    teamLeadAgentId: string | null,
-  ): Promise<{ projectName?: string; teamLeadAgentName?: string }> {
-    const result: { projectName?: string; teamLeadAgentName?: string } = {};
-
-    try {
-      const project = await this.storage.getProject(projectId);
-      result.projectName = project.name;
-    } catch {
-      // Event enrichment is best-effort.
-    }
-
-    if (teamLeadAgentId) {
-      try {
-        const teamLeadAgent = await this.storage.getAgent(teamLeadAgentId);
-        result.teamLeadAgentName = teamLeadAgent.name;
-      } catch {
-        // Event enrichment is best-effort.
-      }
-    }
-
-    return result;
-  }
-
-  private buildLeadRecipientIds(teamLeadAgentId: string | null): string[] {
-    return teamLeadAgentId ? [teamLeadAgentId] : [];
-  }
-
   async createTeam(data: CreateTeam): Promise<Team> {
+    return this.teamsStore.runTeamWrite(() => this.createTeamInTransaction(data));
+  }
+
+  createTeamInTransaction(data: CreateTeam): Team {
     // De-duplicate memberAgentIds and profileIds silently
     const uniqueMembers = [...new Set(data.memberAgentIds)];
     const uniqueProfileIds = data.profileIds ? [...new Set(data.profileIds)] : undefined;
@@ -232,17 +210,17 @@ export class TeamsService {
 
     validateMemberNonEmpty(uniqueMembers);
     validateLeadInMembers(teamLeadAgentId, uniqueMembers);
-    await validateAgentsInProject(this.storage, data.projectId, uniqueMembers);
+    validateAgentsInProject(this.storage, data.projectId, uniqueMembers);
 
     if (uniqueProfileIds && uniqueProfileIds.length > 0) {
-      await validateProfilesInProject(this.storage, data.projectId, uniqueProfileIds);
+      validateProfilesInProject(this.storage, data.projectId, uniqueProfileIds);
     }
 
     const dedupedSelections = dedupeProfileConfigSelections(data.profileConfigSelections);
     if (dedupedSelections && dedupedSelections.length > 0) {
       const effectiveProfileIds = uniqueProfileIds ?? [];
       validateSelectionsAgainstProfiles(dedupedSelections, effectiveProfileIds);
-      await validateConfigProfileConsistency(this.storage, dedupedSelections);
+      validateConfigProfileConsistency(this.storage, dedupedSelections);
     }
     const filteredSelections = dedupedSelections?.filter((s) => s.configIds.length > 0);
 
@@ -256,7 +234,7 @@ export class TeamsService {
       'Initial team exceeds maxMembers',
     );
 
-    return this.teamsStore.createTeam({
+    return this.teamsStore.createTeamInTransaction({
       ...data,
       teamLeadAgentId,
       maxMembers: effectiveMaxMembers,
@@ -267,17 +245,15 @@ export class TeamsService {
     });
   }
 
-  async getTeam(
-    id: string,
-    options?: TeamMemberReadOptions,
-  ): Promise<
-    | (Team & {
-        members: TeamMember[];
-        profileIds: string[];
-        profileConfigSelections: Array<{ profileId: string; configIds: string[] }>;
-      })
-    | null
-  > {
+  getTeamSync(id: string, options?: TeamMemberReadOptions): TeamWithDetails | null {
+    return this.teamsStore.getTeamSync(id, options);
+  }
+
+  listTeamsSync(projectId: string, options?: TeamsListOptions) {
+    return this.teamsStore.listTeamsSync(projectId, options);
+  }
+
+  async getTeam(id: string, options?: TeamMemberReadOptions): Promise<TeamWithDetails | null> {
     return this.teamsStore.getTeam(id, options);
   }
 
@@ -366,9 +342,9 @@ export class TeamsService {
     }));
   }
 
-  async updateTeam(id: string, data: UpdateTeam): Promise<Team> {
+  private updateTeamInTransaction(id: string, data: UpdateTeam) {
     // Fetch current team to validate cross-field consistency
-    const current = await this.teamsStore.getTeam(id);
+    const current = this.teamsStore.getTeamSync(id);
     if (!current) {
       throw new NotFoundError('Team', id);
     }
@@ -387,21 +363,21 @@ export class TeamsService {
     validateLeadInMembers(effectiveLead, effectiveMembers);
 
     if (dedupedMembers !== undefined) {
-      await validateAgentsInProject(this.storage, current.projectId, effectiveMembers);
+      validateAgentsInProject(this.storage, current.projectId, effectiveMembers);
     } else if (data.teamLeadAgentId !== undefined && effectiveLead !== null) {
       // Only the lead changed — validate just the new lead, not all (stale) members.
-      await validateAgentsInProject(this.storage, current.projectId, [effectiveLead]);
+      validateAgentsInProject(this.storage, current.projectId, [effectiveLead]);
     }
 
     if (dedupedProfileIds !== undefined && dedupedProfileIds.length > 0) {
-      await validateProfilesInProject(this.storage, current.projectId, dedupedProfileIds);
+      validateProfilesInProject(this.storage, current.projectId, dedupedProfileIds);
     }
 
     const dedupedSelections = dedupeProfileConfigSelections(data.profileConfigSelections);
     if (dedupedSelections && dedupedSelections.length > 0) {
       const effectiveProfileIds = dedupedProfileIds ?? current.profileIds;
       validateSelectionsAgainstProfiles(dedupedSelections, effectiveProfileIds);
-      await validateConfigProfileConsistency(this.storage, dedupedSelections);
+      validateConfigProfileConsistency(this.storage, dedupedSelections);
     }
     const filteredSelections =
       dedupedSelections !== undefined
@@ -435,32 +411,32 @@ export class TeamsService {
           }
         : { ...data, profileIds: dedupedProfileIds, profileConfigSelections: filteredSelections };
 
+    const result = this.teamsStore.updateTeamInTransaction(id, storeData);
+    return { current, result, dedupedMembers };
+  }
+
+  applyPresetTeamSelectionsInTransaction(
+    id: string,
+    profileConfigSelections: NonNullable<UpdateTeam['profileConfigSelections']>,
+  ): Team {
+    return this.teamsStore.runTeamSavepoint(
+      () => this.updateTeamInTransaction(id, { profileConfigSelections }).result,
+    );
+  }
+
+  async updateTeam(id: string, data: UpdateTeam): Promise<Team> {
+    const { current, result, dedupedMembers } = await this.teamsStore.runTeamWrite(() =>
+      this.updateTeamInTransaction(id, data),
+    );
     const previousMaxMembers = current.maxMembers;
     const previousMaxConcurrentTasks = current.maxConcurrentTasks;
     const previousAllowTeamLeadCreateAgents = current.allowTeamLeadCreateAgents;
-    const result = await this.teamsStore.updateTeam(id, storeData);
-    if (data.name !== undefined && current.name !== result.name) {
-      try {
-        await this.settingsService.renameTeamInProjectPresets(
-          current.projectId,
-          current.name,
-          result.name,
-        );
-      } catch (error) {
-        logger.error(
-          {
-            error,
-            teamId: id,
-            projectId: current.projectId,
-            oldName: current.name,
-            newName: result.name,
-          },
-          'Failed to rename team in project presets',
-        );
-      }
-    }
-    const eventNames = await this.resolveTeamEventNames(current.projectId, result.teamLeadAgentId);
-    const leadRecipientIds = this.buildLeadRecipientIds(result.teamLeadAgentId);
+    const eventNames = await resolveTeamEventNames(
+      this.storage,
+      current.projectId,
+      result.teamLeadAgentId,
+    );
+    const leadRecipientIds = buildLeadRecipientIds(result.teamLeadAgentId);
 
     if (
       result.maxMembers !== previousMaxMembers ||
@@ -544,30 +520,24 @@ export class TeamsService {
   }
 
   async disbandTeam(id: string): Promise<void> {
-    const team = await this.teamsStore.getTeam(id).catch((error: unknown) => {
-      logger.error({ error, teamId: id }, 'Failed to read team for preset cleanup before disband');
-      return null;
-    });
     await this.teamsStore.deleteTeam(id);
-    if (!team) return;
-
-    try {
-      await this.settingsService.removeTeamFromProjectPresets(team.projectId, team.name);
-    } catch (error) {
-      logger.error(
-        { error, teamId: id, projectId: team.projectId, teamName: team.name },
-        'Failed to remove disbanded team from project presets',
-      );
-    }
   }
 
   async deleteTeamsByProject(projectId: string): Promise<void> {
     return this.teamsStore.deleteTeamsByProject(projectId);
   }
 
+  deleteTeamsByProjectInTransaction(projectId: string): void {
+    this.teamsStore.deleteTeamsByProjectInTransaction(projectId);
+  }
+
   async deleteTeamsByIds(ids: string[]): Promise<void> {
     if (!ids || ids.length === 0) return;
     return this.teamsStore.deleteTeamsByIds(ids);
+  }
+
+  deleteTeamsByIdsInTransaction(ids: string[]): void {
+    this.teamsStore.deleteTeamsByIdsInTransaction(ids);
   }
 
   async listTeamsByAgent(agentId: string): Promise<Team[]> {
@@ -801,38 +771,23 @@ export class TeamsService {
 
     const resolved = candidates[0];
 
-    // 4. Check agent name uniqueness (case-insensitive, project-scoped)
-    const { items: existingAgents } = await this.storage.listAgents(input.projectId, {
-      limit: 10000,
-    });
-    const trimmedAgentName = input.name.trim().toLowerCase();
-    if (existingAgents.some((a) => a.name.trim().toLowerCase() === trimmedAgentName)) {
-      return {
-        error: {
-          code: 'AGENT_NAME_EXISTS',
-          message: `An agent named "${input.name}" already exists in this project`,
-        },
-      };
-    }
-
-    // 5. Atomic transaction: create agent + add to team (capacity-aware)
     const effectiveDescription = input.description?.trim() || resolved.description?.trim() || '';
-    let agent;
+    let agent: Agent;
     try {
-      agent = await this.teamsStore.createTeamAgentAtomicCapped({
-        teamId: team.id,
-        maxMembers: team.maxMembers,
-        teamLeadAgentId: team.teamLeadAgentId,
-        createAgentFn: () =>
-          this.storage.createAgent({
-            projectId: input.projectId,
-            profileId: resolved.profileId,
-            providerConfigId: resolved.id,
-            name: input.name,
-            description: effectiveDescription,
-          }),
-      });
+      agent = await this.agentLifecycle.create(
+        {
+          projectId: input.projectId,
+          profileId: resolved.profileId,
+          providerConfigId: resolved.id,
+          name: input.name,
+          description: effectiveDescription,
+        },
+        { team, actor: { type: 'agent', id: input.leadAgentId } },
+      );
     } catch (error) {
+      if (error instanceof AgentNameConflictError) {
+        return { error: { code: AgentNameConflictError.code, message: error.message } };
+      }
       if (error instanceof TeamMemberCapReachedError) {
         return {
           error: {
@@ -845,26 +800,13 @@ export class TeamsService {
       throw error;
     }
 
-    // 6. Publish agent.created event (best-effort)
+    // Publish the membership addition after the capped create commits.
     try {
-      await this.eventsService?.publish('agent.created', {
-        agentId: agent.id,
-        agentName: agent.name,
-        projectId: input.projectId,
-        profileId: resolved.profileId,
-        providerConfigId: resolved.id,
-        actor: { type: 'agent' as const, id: input.leadAgentId },
-      });
-    } catch (error) {
-      logger.error(
-        { agentId: agent.id, projectId: input.projectId, error },
-        'Failed to publish agent.created event',
+      const eventNames = await resolveTeamEventNames(
+        this.storage,
+        input.projectId,
+        team.teamLeadAgentId,
       );
-    }
-
-    // 7. Publish team.member.added event (best-effort)
-    try {
-      const eventNames = await this.resolveTeamEventNames(input.projectId, team.teamLeadAgentId);
       await this.eventsService?.publish('team.member.added', {
         teamId: team.id,
         projectId: input.projectId,
@@ -874,7 +816,7 @@ export class TeamsService {
         addedAgentName: agent.name,
         addedAgentDescription: agent.description ?? null,
         projectName: eventNames.projectName,
-        recipientIds: this.buildLeadRecipientIds(team.teamLeadAgentId),
+        recipientIds: buildLeadRecipientIds(team.teamLeadAgentId),
         agentName: agent.name,
         teamLeadAgentName: eventNames.teamLeadAgentName,
       });
@@ -927,31 +869,20 @@ export class TeamsService {
       throw new ValidationError('Profile not linked to team');
     }
 
-    const { items: existingAgents } = await this.storage.listAgents(input.projectId, {
-      limit: 10000,
-    });
-    const trimmedName = input.name.trim().toLowerCase();
-    if (existingAgents.some((a) => a.name.trim().toLowerCase() === trimmedName)) {
-      throw new ConflictError(`An agent named "${input.name}" already exists in this project`);
-    }
-
     const effectiveDescription = input.description?.trim() || config.description?.trim() || '';
 
-    let agent;
+    let agent: Agent;
     try {
-      agent = await this.teamsStore.createTeamAgentAtomicCapped({
-        teamId: input.teamId,
-        maxMembers: team.maxMembers,
-        teamLeadAgentId: team.teamLeadAgentId,
-        createAgentFn: () =>
-          this.storage.createAgent({
-            projectId: input.projectId,
-            profileId: config.profileId,
-            providerConfigId: input.providerConfigId,
-            name: input.name,
-            description: effectiveDescription,
-          }),
-      });
+      agent = await this.agentLifecycle.create(
+        {
+          projectId: input.projectId,
+          profileId: config.profileId,
+          providerConfigId: input.providerConfigId,
+          name: input.name,
+          description: effectiveDescription,
+        },
+        { team, actor: { type: 'agent', id: input.actorLeadAgentId } },
+      );
     } catch (error) {
       if (error instanceof TeamMemberCapReachedError) {
         throw new ConflictError('Team is at member cap');
@@ -960,23 +891,11 @@ export class TeamsService {
     }
 
     try {
-      await this.eventsService?.publish('agent.created', {
-        agentId: agent.id,
-        agentName: agent.name,
-        projectId: input.projectId,
-        profileId: config.profileId,
-        providerConfigId: input.providerConfigId,
-        actor: { type: 'agent' as const, id: input.actorLeadAgentId },
-      });
-    } catch (error) {
-      logger.error(
-        { agentId: agent.id, projectId: input.projectId, error },
-        'Failed to publish agent.created event',
+      const eventNames = await resolveTeamEventNames(
+        this.storage,
+        input.projectId,
+        team.teamLeadAgentId,
       );
-    }
-
-    try {
-      const eventNames = await this.resolveTeamEventNames(input.projectId, team.teamLeadAgentId);
       await this.eventsService?.publish('team.member.added', {
         teamId: input.teamId,
         projectId: input.projectId,
@@ -986,7 +905,7 @@ export class TeamsService {
         addedAgentName: agent.name,
         addedAgentDescription: agent.description ?? null,
         projectName: eventNames.projectName,
-        recipientIds: this.buildLeadRecipientIds(team.teamLeadAgentId),
+        recipientIds: buildLeadRecipientIds(team.teamLeadAgentId),
         agentName: agent.name,
         teamLeadAgentName: eventNames.teamLeadAgentName,
       });
@@ -1221,99 +1140,27 @@ export class TeamsService {
       );
     }
 
-    // Capture pre-delete data
-    const preDeleteData = {
-      teamId: team.id,
-      teamName: team.name,
-      teamLeadAgentId: team.teamLeadAgentId,
-      removedAgentId: targetAgent.id,
-      removedAgentName: targetAgent.name,
-    };
-
     // A Disable can commit while the session stop above runs; the delete transaction refuses it.
     try {
-      await this.storage.deleteAgent(targetAgent.id, { protectDisabled: true });
+      const agent = await this.agentLifecycle.delete(targetAgent.id, {
+        team,
+        actor: { type: 'agent', id: input.leadAgentId },
+        guards: { protectDisabled: true },
+      });
+      return {
+        result: { deletedAgentId: agent.id, deletedAgentName: agent.name, teamName: team.name },
+      };
     } catch (error) {
       if (error instanceof AgentDisabledError) {
         return agentNotFoundInTeam(input.name, team.name);
       }
-      if (error instanceof ConflictError) {
+      if (error instanceof AgentHasRunningSessionsError) {
         return {
-          error: { code: 'AGENT_HAS_RUNNING_SESSIONS', message: error.message },
+          error: { code: AgentHasRunningSessionsError.code, message: error.message },
         };
       }
       throw error;
     }
-
-    // Cleanup presets
-    try {
-      await this.settingsService.removeAgentFromProjectPresets(
-        input.projectId,
-        preDeleteData.removedAgentName,
-      );
-    } catch (error) {
-      logger.error(
-        {
-          agentId: preDeleteData.removedAgentId,
-          projectId: input.projectId,
-          agentName: preDeleteData.removedAgentName,
-          teamId: preDeleteData.teamId,
-          error,
-        },
-        'Failed to remove agent from project presets after team-agent deletion',
-      );
-      throw error;
-    }
-
-    // Publish events (best-effort)
-    try {
-      const eventNames = await this.resolveTeamEventNames(
-        input.projectId,
-        preDeleteData.teamLeadAgentId,
-      );
-      await this.eventsService?.publish('team.member.removed', {
-        teamId: preDeleteData.teamId,
-        projectId: input.projectId,
-        teamLeadAgentId: preDeleteData.teamLeadAgentId,
-        teamName: preDeleteData.teamName,
-        removedAgentId: preDeleteData.removedAgentId,
-        removedAgentName: preDeleteData.removedAgentName,
-        projectName: eventNames.projectName,
-        recipientIds: this.buildLeadRecipientIds(preDeleteData.teamLeadAgentId),
-        agentName: preDeleteData.removedAgentName,
-        teamLeadAgentName: eventNames.teamLeadAgentName,
-      });
-    } catch (error) {
-      logger.error(
-        { agentId: targetAgent.id, teamId: team.id, error },
-        'Failed to publish team.member.removed event',
-      );
-    }
-
-    try {
-      await this.eventsService?.publish('agent.deleted', {
-        agentId: targetAgent.id,
-        agentName: targetAgent.name,
-        projectId: input.projectId,
-        actor: { type: 'agent' as const, id: input.leadAgentId },
-        teamId: team.id,
-        teamName: team.name,
-      });
-    } catch (error) {
-      logger.error(
-        { agentId: targetAgent.id, projectId: input.projectId, error },
-        'Failed to publish agent.deleted event',
-      );
-    }
-
-    // Return result
-    return {
-      result: {
-        deletedAgentId: targetAgent.id,
-        deletedAgentName: targetAgent.name,
-        teamName: team.name,
-      },
-    };
   }
 
   // ---------------------------------------------------------------------------
@@ -1360,16 +1207,7 @@ export class TeamsService {
     });
   }
 
-  /**
-   * `chat.createIndependentAgent` facade: create a standalone (team-less) agent. Validates
-   * provider-config ownership + profile project scoping (mirror agents.controller), then applies
-   * a NEW case-insensitive per-project name-uniqueness guard.
-   *
-   * NEW BEHAVIOR (not a mirror): the REST `POST /api/agents` path does NOT dedupe agent names
-   * (there is no DB unique index on `agents.name`), so this introduces an intentional
-   * desktop/mobile asymmetry — the mobile create path refuses a duplicate name for parity with
-   * the team-create path. The scan is non-atomic (pre-existing race, accepted for v1).
-   */
+  /** Create a standalone chat agent with the selected config's default description. */
   async createIndependentAgentForChat(input: {
     projectId: string;
     name: string;
@@ -1395,41 +1233,16 @@ export class TeamsService {
       input.profileId,
     );
 
-    // NEW per-project name-uniqueness guard (replicates the team-create path).
-    const { items: existingAgents } = await this.storage.listAgents(input.projectId, {
-      limit: 10000,
-    });
-    const trimmedName = input.name.trim().toLowerCase();
-    if (existingAgents.some((a) => a.name.trim().toLowerCase() === trimmedName)) {
-      throw new ConflictError(`An agent named "${input.name}" already exists in this project`);
-    }
-
-    const effectiveDescription = input.description?.trim() || config.description?.trim() || '';
-    const agent = await this.storage.createAgent({
-      projectId: input.projectId,
-      profileId: input.profileId,
-      providerConfigId: input.providerConfigId,
-      name: input.name,
-      description: effectiveDescription,
-    });
-
-    try {
-      await this.eventsService?.publish('agent.created', {
-        agentId: agent.id,
-        agentName: agent.name,
+    return this.agentLifecycle.create(
+      {
         projectId: input.projectId,
         profileId: input.profileId,
         providerConfigId: input.providerConfigId,
-        actor: null,
-      });
-    } catch (error) {
-      logger.error(
-        { agentId: agent.id, projectId: input.projectId, error },
-        'Failed to publish agent.created event',
-      );
-    }
-
-    return agent;
+        name: input.name,
+        description: input.description?.trim() || config.description?.trim() || '',
+      },
+      { actor: null },
+    );
   }
 
   /**
@@ -1494,65 +1307,28 @@ export class TeamsService {
     this.gate.assertWritable(input.projectId);
     const agent = await this.storage.getAgent(input.agentId);
     await getProfileConfigOrThrow(this.storage, input.providerConfigId, agent.profileId);
-    const updated = await this.storage.updateAgent(input.agentId, {
+    const updated = await this.agentLifecycle.update(input.agentId, {
       providerConfigId: input.providerConfigId,
       modelOverride: input.modelOverride,
       effortOverride: input.effortOverride,
     });
-    await publishAgentsUpdated(this.eventsService, updated.projectId, [updated.id]);
     return toOverrideValues(updated);
   }
 
-  /**
-   * `chat.deleteAgent` facade — the explicit non-lead delete contract (NOT routed through
-   * {@link deleteTeamAgent}; different actor model). The caller has already asserted the agent
-   * belongs to `projectId`.
-   *
-   * 1. ALL-TEAMS lead guard: reject (`AGENT_IS_TEAM_LEAD`) if the agent leads ANY team in the
-   *    project — stricter than `deleteTeamAgent`'s single-team check; server-enforced even if the
-   *    UI is bypassed.
-   * 2. Capture pre-delete team-membership metadata BEFORE the cascade removes the rows.
-   * 3. `storage.deleteAgent` (transactional: rechecks Team Lead protection, rejects running
-   *    sessions, deletes stopped/failed sessions, auto-disbands an emptied team, and cascades
-   *    `team_members`). A running-session `ConflictError` is surfaced as structured
-   *    `AGENT_HAS_RUNNING_SESSIONS` (with the count).
-   * 4. Best-effort preset cleanup (swallow on failure — the agent is already deleted; true
-   *    best-effort, unlike the REST path which re-throws).
-   * 5. Publish `agent.deleted`, plus `team.member.removed` (with full enrichment) for each team
-   *    the agent was a member of — the generic delete path does NOT emit member-removed.
-   */
+  /** The chat caller has already checked project scope. Storage protects every team lead. */
   async deleteAgentForChat(input: { projectId: string; agentId: string }): Promise<void> {
     // Admit before returning the team-lead deletion conflict.
     this.gate.assertWritable(input.projectId);
-    const agent = await this.storage.getAgent(input.agentId);
-
-    const ledTeams = (await this.teamsStore.getTeamLeadTeams(input.agentId)).filter(
-      (t) => t.projectId === input.projectId,
-    );
-    if (ledTeams.length > 0) {
-      throw new ConflictError(
-        `Cannot delete "${agent.name}" — they are the lead of team "${ledTeams[0].name}"`,
-        {
-          code: 'AGENT_IS_TEAM_LEAD',
-          agentId: input.agentId,
-          teamId: ledTeams[0].id,
-          teamName: ledTeams[0].name,
-        },
-      );
-    }
-
-    await this.deleteAgentWithSideEffects(input, agent, { protectTeamLead: true });
+    await this.agentLifecycle.delete(input.agentId, {
+      actor: null,
+      guards: { protectTeamLead: true },
+    });
   }
 
-  async deleteAgentForAutomation(input: {
-    projectId: string;
-    agentId: string;
-  }): Promise<AutomationAgentDeletionResult> {
-    const agent = await this.storage.getAgent(input.agentId);
-    return this.deleteAgentWithSideEffects(input, agent, {
-      protectProjectOwner: true,
-      protectTeamLead: true,
-      protectDisabled: true,
+  async deleteAgentForAutomation(input: { projectId: string; agentId: string }): Promise<void> {
+    await this.agentLifecycle.delete(input.agentId, {
+      actor: null,
+      guards: { protectProjectOwner: true, protectTeamLead: true, protectDisabled: true },
     });
   }
 
@@ -1655,89 +1431,5 @@ export class TeamsService {
         );
       }
     }
-  }
-
-  private async deleteAgentWithSideEffects(
-    input: { projectId: string; agentId: string },
-    agent: Agent,
-    options: DeleteAgentOptions,
-  ): Promise<AutomationAgentDeletionResult> {
-    // Capture membership BEFORE delete (the cascade clears team_members).
-    const memberTeams = (await this.teamsStore.listTeamsByAgent(input.agentId)).filter(
-      (t) => t.projectId === input.projectId,
-    );
-
-    try {
-      await this.storage.deleteAgent(input.agentId, options);
-    } catch (error) {
-      if (error instanceof ConflictError) {
-        // The delegate embeds the running-session count in the message; surface it structurally.
-        const match = /(\d+)\s+active session/.exec(error.message);
-        if (match) {
-          throw new ConflictError(error.message, {
-            code: 'AGENT_HAS_RUNNING_SESSIONS',
-            agentId: input.agentId,
-            runningSessions: Number(match[1]),
-          });
-        }
-      }
-      throw error;
-    }
-
-    // The delete already committed. Preserve chat's best-effort behavior while returning the
-    // cleanup outcome so automation can report the post-delete failure truthfully.
-    let presetCleanupError: string | undefined;
-    try {
-      await this.settingsService.removeAgentFromProjectPresets(input.projectId, agent.name);
-    } catch (error) {
-      presetCleanupError = error instanceof Error ? error.message : String(error);
-      logger.error(
-        { agentId: input.agentId, projectId: input.projectId, agentName: agent.name, error },
-        'Failed to remove agent from project presets after deletion',
-      );
-    }
-
-    // team.member.removed (full enrichment) per team the agent was a member of.
-    for (const team of memberTeams) {
-      try {
-        const eventNames = await this.resolveTeamEventNames(input.projectId, team.teamLeadAgentId);
-        await this.eventsService?.publish('team.member.removed', {
-          teamId: team.id,
-          projectId: input.projectId,
-          teamLeadAgentId: team.teamLeadAgentId,
-          teamName: team.name,
-          removedAgentId: agent.id,
-          removedAgentName: agent.name,
-          projectName: eventNames.projectName,
-          recipientIds: this.buildLeadRecipientIds(team.teamLeadAgentId),
-          agentName: agent.name,
-          teamLeadAgentName: eventNames.teamLeadAgentName,
-        });
-      } catch (error) {
-        logger.error(
-          { agentId: input.agentId, teamId: team.id, error },
-          'Failed to publish team.member.removed event',
-        );
-      }
-    }
-
-    // The deletion facade does not attribute an interactive actor.
-    try {
-      await this.eventsService?.publish('agent.deleted', {
-        agentId: agent.id,
-        agentName: agent.name,
-        projectId: input.projectId,
-        actor: null,
-        teamId: memberTeams[0]?.id ?? null,
-        teamName: memberTeams[0]?.name ?? null,
-      });
-    } catch (error) {
-      logger.error(
-        { agentId: input.agentId, projectId: input.projectId, error },
-        'Failed to publish agent.deleted event',
-      );
-    }
-
-    return { presetCleanupError };
   }
 }

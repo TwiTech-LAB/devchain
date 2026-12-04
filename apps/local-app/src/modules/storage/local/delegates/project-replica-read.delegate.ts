@@ -4,36 +4,10 @@ import type {
   ReadProjectReplicaSourceOptions,
 } from '../../interfaces/storage.interface';
 import { effectiveSourceSwitches, registeredSourceNames } from '../helpers/skill-source-switches';
-import { isAlwaysEnabledSkillSource } from '../../../../common/constants/built-in-skill-sources';
 import { PROJECT_REPLICA_LIVE_SETTING_KEYS, PROJECT_REPLICA_SETTING_KEYS } from '@devchain/shared';
 import type { ReplicaInstanceSettings } from '@devchain/shared';
-import {
-  DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS,
-  DEFAULT_EPIC_ASSIGNED_TEMPLATE,
-  DEFAULT_MESSAGING_FOLLOW_NOTE,
-  DEFAULT_MESSAGE_POOL_DELAY_MS,
-  DEFAULT_MESSAGE_POOL_ENABLED,
-  DEFAULT_MESSAGE_POOL_MAX_MESSAGES,
-  DEFAULT_MESSAGE_POOL_MAX_WAIT_MS,
-  DEFAULT_MESSAGE_POOL_SEPARATOR,
-  DEFAULT_SKILLS_SYNC_ON_STARTUP,
-  DEFAULT_TERMINAL_INPUT_MODE,
-  DEFAULT_TERMINAL_SCROLLBACK,
-  DEFAULT_TERMINAL_SEED_MAX_BYTES,
-  DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
-  MAX_MESSAGE_POOL_DELAY_MS,
-  MAX_MESSAGE_POOL_MAX_MESSAGES,
-  MAX_MESSAGE_POOL_MAX_WAIT_MS,
-  MAX_TERMINAL_SCROLLBACK,
-  MAX_TERMINAL_SEED_MAX_BYTES,
-  MIN_MESSAGE_POOL_DELAY_MS,
-  MIN_MESSAGE_POOL_MAX_MESSAGES,
-  MIN_MESSAGE_POOL_MAX_WAIT_MS,
-  MIN_TERMINAL_SCROLLBACK,
-  MIN_TERMINAL_SEED_MAX_BYTES,
-} from '../../../settings/services/settings.constants';
-import { TERMINAL_INPUT_MODES } from '../../../settings/dtos/settings.dto';
-import { SkillsSettingsDelegate } from '../../../settings/local/delegates/skills-settings.delegate';
+import { readSettingValue } from '../../../settings/local/project-settings-slices';
+import { settingsCodecs } from '../../../settings/local/settings-codecs';
 import { readRevokedDeviceKids } from '../helpers/device-revocation-history';
 import { readSeededLinkProjects } from '../helpers/external-link-receipts';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
@@ -245,94 +219,15 @@ export class ProjectReplicaReadStorageDelegate
    * the values verbatim; its own readers then resolve them identically.
    */
   private readInstanceSettings(): ReplicaInstanceSettings {
-    const rawSetting = (key: string): string | undefined => {
-      const row = this.rawClient.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-        | { value: string }
-        | undefined;
-      return row ? decodeStoredString(row.value) : undefined;
-    };
-    const clampedNumber = (key: string, fallback: number, min: number, max: number): number => {
-      const raw = rawSetting(key);
-      if (raw === undefined) return fallback;
-      const parsed = Number(raw);
-      // Same admission as the settings reader: only finite positives clamp.
-      return Number.isFinite(parsed) && parsed > 0
-        ? Math.max(min, Math.min(parsed, max))
-        : fallback;
-    };
-    const booleanSetting = (key: string, fallback: boolean): boolean => {
-      const raw = rawSetting(key);
-      return raw === undefined ? fallback : raw === 'true';
-    };
-
-    const separatorRaw = rawSetting('messagePool.separator');
-    const templateRaw = rawSetting('events.epicAssigned.template');
-    const template = templateRaw?.trim() ? templateRaw.trim() : undefined;
-    const idleRaw = rawSetting('activity.idleTimeoutMs');
-    const idleParsed = idleRaw === undefined ? Number.NaN : Number(idleRaw);
-    const inputModeRaw = rawSetting('terminal.inputMode');
-
-    return {
-      messagePool: {
-        enabled: booleanSetting('messagePool.enabled', DEFAULT_MESSAGE_POOL_ENABLED),
-        delayMs: clampedNumber(
-          'messagePool.delayMs',
-          DEFAULT_MESSAGE_POOL_DELAY_MS,
-          MIN_MESSAGE_POOL_DELAY_MS,
-          MAX_MESSAGE_POOL_DELAY_MS,
-        ),
-        maxWaitMs: clampedNumber(
-          'messagePool.maxWaitMs',
-          DEFAULT_MESSAGE_POOL_MAX_WAIT_MS,
-          MIN_MESSAGE_POOL_MAX_WAIT_MS,
-          MAX_MESSAGE_POOL_MAX_WAIT_MS,
-        ),
-        maxMessages: clampedNumber(
-          'messagePool.maxMessages',
-          DEFAULT_MESSAGE_POOL_MAX_MESSAGES,
-          MIN_MESSAGE_POOL_MAX_MESSAGES,
-          MAX_MESSAGE_POOL_MAX_MESSAGES,
-        ),
-        separator: separatorRaw ?? DEFAULT_MESSAGE_POOL_SEPARATOR,
-      },
-      eventsEpicAssignedTemplate: template ?? DEFAULT_EPIC_ASSIGNED_TEMPLATE,
-      skillsSources: this.readSkillSources(),
-      activityIdleTimeoutMs:
-        Number.isFinite(idleParsed) && idleParsed > 0
-          ? idleParsed
-          : DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS,
-      terminal: {
-        inputMode:
-          TERMINAL_INPUT_MODES.find((mode) => mode === inputModeRaw) ?? DEFAULT_TERMINAL_INPUT_MODE,
-        scrollbackLines: clampedNumber(
-          'terminal.scrollback.lines',
-          DEFAULT_TERMINAL_SCROLLBACK,
-          MIN_TERMINAL_SCROLLBACK,
-          MAX_TERMINAL_SCROLLBACK,
-        ),
-        seedingMaxBytes: clampedNumber(
-          'terminal.seeding.maxBytes',
-          DEFAULT_TERMINAL_SEED_MAX_BYTES,
-          MIN_TERMINAL_SEED_MAX_BYTES,
-          MAX_TERMINAL_SEED_MAX_BYTES,
-        ),
-        suppressCtrlCWithSelection: booleanSetting(
-          'terminal.suppressCtrlCWithSelection',
-          DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
-        ),
-      },
-      skillsSyncOnStartup: new SkillsSettingsDelegate({
-        sqlite: this.rawClient,
-      }).getSkillsSyncOnStartup(),
-      messagingFollowNote: booleanSetting('messaging.followNote', DEFAULT_MESSAGING_FOLLOW_NOTE),
-    };
+    return decodeInstanceSettings(
+      (key) => readSettingValue(this.rawClient, key),
+      this.readSkillSources(),
+    );
   }
 
-  /** Same normalization as the skills settings readers: lowercase keys, boolean values only. */
   private readSkillSources(): Record<string, boolean> {
-    const row = this.rawClient
-      .prepare("SELECT value FROM settings WHERE key = 'skills.sources'")
-      .get() as { value: string } | undefined;
+    const key = 'skills.sources';
+    const switches = settingsCodecs[key].decode(readSettingValue(this.rawClient, key)) ?? {};
     const names = registeredSourceNames(
       (
         this.rawClient
@@ -342,22 +237,7 @@ export class ProjectReplicaReadStorageDelegate
           .all() as Array<{ name: string }>
       ).map((source) => source.name),
     );
-    const normalized: Record<string, boolean> = {};
-    try {
-      let parsed: unknown = JSON.parse(row?.value ?? '{}');
-      if (typeof parsed === 'string') parsed = JSON.parse(parsed);
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        for (const [rawKey, value] of Object.entries(parsed)) {
-          const key = rawKey.trim().toLowerCase();
-          if (key && typeof value === 'boolean' && !isAlwaysEnabledSkillSource(key)) {
-            normalized[key] = value;
-          }
-        }
-      }
-    } catch {
-      /* Malformed stored switches use the enabled default. */
-    }
-    return effectiveSourceSwitches(normalized, names);
+    return effectiveSourceSwitches(switches, names);
   }
 
   /**
@@ -633,7 +513,7 @@ function emptySource(readAt: string): ProjectReplicaSource {
     skill_project_disabled: [],
     source_project_enabled: [],
     settings: [],
-    instanceSettings: defaultInstanceSettings(),
+    instanceSettings: decodeInstanceSettings(() => undefined, {}),
     sessions: [],
     epic_time_session_watermarks: [],
   };
@@ -643,39 +523,49 @@ function unique(values: string[]): string[] {
   return [...new Set(values)];
 }
 
-/** Settings rows store strings JSON-encoded when the writer went through `updateSettings`. */
-function decodeStoredString(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) return '';
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (typeof parsed === 'string') return parsed;
-  } catch {
-    // Not JSON encoded; the raw string is the value.
-  }
-  return trimmed;
-}
-
-function defaultInstanceSettings(): ReplicaInstanceSettings {
+function decodeInstanceSettings(
+  readSetting: (key: keyof typeof settingsCodecs) => string | undefined,
+  skillsSources: Record<string, boolean>,
+): ReplicaInstanceSettings {
   return {
     messagePool: {
-      enabled: DEFAULT_MESSAGE_POOL_ENABLED,
-      delayMs: DEFAULT_MESSAGE_POOL_DELAY_MS,
-      maxWaitMs: DEFAULT_MESSAGE_POOL_MAX_WAIT_MS,
-      maxMessages: DEFAULT_MESSAGE_POOL_MAX_MESSAGES,
-      separator: DEFAULT_MESSAGE_POOL_SEPARATOR,
+      enabled: settingsCodecs['messagePool.enabled'].decode(readSetting('messagePool.enabled')),
+      delayMs: settingsCodecs['messagePool.delayMs'].decode(readSetting('messagePool.delayMs')),
+      maxWaitMs: settingsCodecs['messagePool.maxWaitMs'].decode(
+        readSetting('messagePool.maxWaitMs'),
+      ),
+      maxMessages: settingsCodecs['messagePool.maxMessages'].decode(
+        readSetting('messagePool.maxMessages'),
+      ),
+      separator: settingsCodecs['messagePool.separator'].decode(
+        readSetting('messagePool.separator'),
+      ),
     },
-    eventsEpicAssignedTemplate: DEFAULT_EPIC_ASSIGNED_TEMPLATE,
-    skillsSources: {},
-    activityIdleTimeoutMs: DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS,
+    eventsEpicAssignedTemplate: settingsCodecs['events.epicAssigned.template'].effective(
+      readSetting('events.epicAssigned.template'),
+    ),
+    skillsSources,
+    activityIdleTimeoutMs: settingsCodecs['activity.idleTimeoutMs'].decode(
+      readSetting('activity.idleTimeoutMs'),
+    ),
     terminal: {
-      inputMode: DEFAULT_TERMINAL_INPUT_MODE,
-      scrollbackLines: DEFAULT_TERMINAL_SCROLLBACK,
-      seedingMaxBytes: DEFAULT_TERMINAL_SEED_MAX_BYTES,
-      suppressCtrlCWithSelection: DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
+      inputMode: settingsCodecs['terminal.inputMode'].decode(readSetting('terminal.inputMode')),
+      scrollbackLines: settingsCodecs['terminal.scrollback.lines'].decode(
+        readSetting('terminal.scrollback.lines'),
+      ),
+      seedingMaxBytes: settingsCodecs['terminal.seeding.maxBytes'].decode(
+        readSetting('terminal.seeding.maxBytes'),
+      ),
+      suppressCtrlCWithSelection: settingsCodecs['terminal.suppressCtrlCWithSelection'].decode(
+        readSetting('terminal.suppressCtrlCWithSelection'),
+      ),
     },
-    skillsSyncOnStartup: DEFAULT_SKILLS_SYNC_ON_STARTUP,
-    messagingFollowNote: DEFAULT_MESSAGING_FOLLOW_NOTE,
+    skillsSyncOnStartup: settingsCodecs['skills.syncOnStartup'].decode(
+      readSetting('skills.syncOnStartup'),
+    ),
+    messagingFollowNote: settingsCodecs['messaging.followNote'].decode(
+      readSetting('messaging.followNote'),
+    ),
   };
 }
 

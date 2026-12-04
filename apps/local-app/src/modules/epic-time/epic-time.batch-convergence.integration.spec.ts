@@ -278,13 +278,13 @@ describe('Epic-time team batch convergence', () => {
       sqlite.prepare(`UPDATE event_handlers SET status = ? WHERE event_id = ?`).run(status, id);
     }
 
-    await expect(store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW)).resolves.toEqual({
+    await expect(store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW)).resolves.toEqual({
       sealedBatches: 1,
       finalizedBatches: 0,
       cancelledBatches: 0,
     });
     expect(barrierIds()).toEqual(['event-pending', 'event-retry', 'event-running']);
-    await expect(store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW)).resolves.toEqual({
+    await expect(store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW)).resolves.toEqual({
       sealedBatches: 0,
       finalizedBatches: 0,
       cancelledBatches: 0,
@@ -296,7 +296,7 @@ describe('Epic-time team batch convergence', () => {
          WHERE event_id IN ('event-pending', 'event-running', 'event-retry')`,
       )
       .run();
-    await expect(store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW)).resolves.toEqual({
+    await expect(store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW)).resolves.toEqual({
       sealedBatches: 0,
       finalizedBatches: 1,
       cancelledBatches: 0,
@@ -326,7 +326,7 @@ describe('Epic-time team batch convergence', () => {
       id: 'event-valid-claim',
       publishedAt: '2026-08-30T07:59:00.000Z',
     });
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
     expect(barrierIds()).toEqual(['event-valid-claim']);
 
     await expect(dispatcher.dispatchAvailable()).resolves.toBe(1);
@@ -348,7 +348,7 @@ describe('Epic-time team batch convergence', () => {
       }),
     ]);
 
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
     expect(batchRows()).toEqual([]);
     expect(segmentRows()).toHaveLength(1);
   });
@@ -367,7 +367,7 @@ describe('Epic-time team batch convergence', () => {
       id: 'event-teardown-drain',
       publishedAt: '2026-08-30T07:59:00.000Z',
     });
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
 
     let releaseExistingWork!: () => void;
     jest.spyOn(store, 'reconcileSession').mockImplementationOnce(
@@ -435,7 +435,7 @@ describe('Epic-time team batch convergence', () => {
       id: 'event-teardown-retry',
       publishedAt: '2026-08-30T07:59:00.000Z',
     });
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
 
     const claimNext = committedEvents.claimNext.bind(committedEvents);
     let releaseClaim!: () => void;
@@ -482,7 +482,7 @@ describe('Epic-time team batch convergence', () => {
     await startAccounting();
     jest.setSystemTime(new Date(NOW.getTime() + 1_000));
     await expect(dispatcher.dispatchAvailable()).resolves.toBe(1);
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, new Date(NOW.getTime() + 1_000));
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, new Date(NOW.getTime() + 1_000));
 
     expect(
       sqlite
@@ -556,7 +556,7 @@ describe('Epic-time team batch convergence', () => {
       id: 'event-handler-retry',
       publishedAt: '2026-08-30T07:59:00.000Z',
     });
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
     sqlite.exec(`
       CREATE TRIGGER fail_delayed_claim_receipt
       BEFORE INSERT ON epic_time_buffer_claims
@@ -597,8 +597,8 @@ describe('Epic-time team batch convergence', () => {
       }),
     ]);
 
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, new Date(NOW.getTime() + 1_000));
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, new Date(NOW.getTime() + 1_000));
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, new Date(NOW.getTime() + 1_000));
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, new Date(NOW.getTime() + 1_000));
     expect(batchRows()).toEqual([]);
     expect(segmentRows()).toHaveLength(1);
   });
@@ -618,7 +618,7 @@ describe('Epic-time team batch convergence', () => {
       publishedAt: '2026-07-30T08:00:00.000Z',
       actorAgentId: null,
     });
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
     await expect(dispatcher.dispatchAvailable()).resolves.toBe(1);
     const oldRowId = (
       sqlite.prepare(`SELECT rowid FROM events WHERE id = 'event-retained-old'`).get() as {
@@ -735,7 +735,7 @@ describe('Epic-time team batch convergence', () => {
       END;
     `);
 
-    await expect(store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW)).rejects.toThrow(
+    await expect(store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW)).rejects.toThrow(
       'barrier snapshot failed',
     );
     expect(batchRows()).toEqual([{ id: 'batch-rollback', sealed_at: null }]);
@@ -745,11 +745,11 @@ describe('Epic-time team batch convergence', () => {
     expect(barrierIds()).toEqual([]);
 
     sqlite.exec(`DROP TRIGGER fail_barrier_snapshot`);
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
     expect(barrierIds()).toEqual(['event-rollback']);
     await expect(dispatcher.dispatchAvailable()).resolves.toBe(1);
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, 30_000, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, NOW);
 
     expect(batchRows()).toEqual([]);
     expect(segmentRows()).toEqual([

@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { asc, eq, sql } from 'drizzle-orm';
+import { statuses } from '../../db/schema';
 import type { StatusStorage, ListOptions, ListResult } from '../../interfaces/storage.interface';
 import type { CreateStatus, Status, UpdateStatus } from '../../models/domain.models';
 import { NotFoundError } from '../../../../common/errors/error-types';
@@ -9,9 +12,12 @@ export class StatusStorageDelegate extends BaseStorageDelegate implements Status
   }
 
   async createStatus(data: CreateStatus): Promise<Status> {
-    const { randomUUID } = await import('crypto');
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.createStatusInTransaction(data));
+  }
+
+  createStatusInTransaction(data: CreateStatus): Status {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
-    const { statuses } = await import('../../db/schema');
 
     const status: Status = {
       id: randomUUID(),
@@ -21,53 +27,62 @@ export class StatusStorageDelegate extends BaseStorageDelegate implements Status
       updatedAt: now,
     };
 
-    await this.db.insert(statuses).values({
-      id: status.id,
-      projectId: status.projectId,
-      label: status.label,
-      color: status.color,
-      position: status.position,
-      mcpHidden: status.mcpHidden,
-      createdAt: status.createdAt,
-      updatedAt: status.updatedAt,
-    });
+    this.db
+      .insert(statuses)
+      .values({
+        id: status.id,
+        projectId: status.projectId,
+        label: status.label,
+        color: status.color,
+        position: status.position,
+        mcpHidden: status.mcpHidden,
+        createdAt: status.createdAt,
+        updatedAt: status.updatedAt,
+      })
+      .run();
 
     return status;
   }
 
   async getStatus(id: string): Promise<Status> {
-    const { statuses } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const result = await this.db.select().from(statuses).where(eq(statuses.id, id)).limit(1);
-    if (!result[0]) {
+    return this.getStatusSync(id);
+  }
+
+  getStatusSync(id: string): Status {
+    const row = this.db.select().from(statuses).where(eq(statuses.id, id)).limit(1).get();
+    if (!row) {
       throw new NotFoundError('Status', id);
     }
-    return result[0] as Status;
+    return row;
   }
 
   async listStatuses(projectId: string, options: ListOptions = {}): Promise<ListResult<Status>> {
-    const { statuses } = await import('../../db/schema');
-    const { eq, asc, sql } = await import('drizzle-orm');
+    return this.listStatusesSync(projectId, options);
+  }
+
+  listStatusesSync(projectId: string, options: ListOptions = {}): ListResult<Status> {
     const limit = options.limit || 100;
     const offset = options.offset || 0;
 
-    const items = await this.db
+    const items = this.db
       .select()
       .from(statuses)
       .where(eq(statuses.projectId, projectId))
       .orderBy(asc(statuses.position))
       .limit(limit)
-      .offset(offset);
+      .offset(offset)
+      .all();
 
-    const totalResult = await this.db
+    const totalResult = this.db
       .select({ count: sql<number>`count(*)` })
       .from(statuses)
-      .where(eq(statuses.projectId, projectId));
+      .where(eq(statuses.projectId, projectId))
+      .get();
 
-    const total = Number(totalResult[0]?.count ?? 0);
+    const total = Number(totalResult?.count ?? 0);
 
     return {
-      items: items as Status[],
+      items,
       total,
       limit,
       offset,
@@ -93,21 +108,28 @@ export class StatusStorageDelegate extends BaseStorageDelegate implements Status
   }
 
   async updateStatus(id: string, data: UpdateStatus): Promise<Status> {
-    const { statuses } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.updateStatusInTransaction(id, data));
+  }
+
+  updateStatusInTransaction(id: string, data: UpdateStatus): Status {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
 
-    await this.db
+    this.db
       .update(statuses)
       .set({ ...data, updatedAt: now })
-      .where(eq(statuses.id, id));
+      .where(eq(statuses.id, id))
+      .run();
 
-    return this.getStatus(id);
+    return this.getStatusSync(id);
   }
 
   async deleteStatus(id: string): Promise<void> {
-    const { statuses } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    await this.db.delete(statuses).where(eq(statuses.id, id));
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.deleteStatusInTransaction(id));
+  }
+
+  deleteStatusInTransaction(id: string): void {
+    this.txRunner.assertActiveOwnership();
+    this.db.delete(statuses).where(eq(statuses.id, id)).run();
   }
 }

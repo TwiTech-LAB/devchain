@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { LocalStorageService } from './local-storage.service';
 import { ConflictError, ValidationError, NotFoundError } from '../../../common/errors/error-types';
 import Database from 'better-sqlite3';
@@ -13,17 +14,6 @@ describe('LocalStorageService skill sources', () => {
   });
   afterEach(() => sqlite.close());
   describe('LocalStorageService - managed skill source transactions', () => {
-    function holdTransaction(): { held: Promise<void>; release: () => void } {
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      return {
-        held: service.runInTransaction(async () => gate),
-        release,
-      };
-    }
-
     it('serializes concurrent cross-kind names with exactly one durable winner', async () => {
       const community = service.createCommunitySkillSource({
         name: 'shared-name',
@@ -136,8 +126,8 @@ describe('LocalStorageService skill sources', () => {
       ).toBeUndefined();
     });
 
-    it('keeps project-first ordering disabled behind a held async transaction', async () => {
-      const blocker = holdTransaction();
+    it('keeps project-first ordering disabled behind a held admission slot', async () => {
+      const blocker = holdTransactionAdmission(sqlite);
       const project = service.createProject({
         name: 'Project First',
         description: null,
@@ -162,8 +152,8 @@ describe('LocalStorageService skill sources', () => {
       ).resolves.toBe(false);
     });
 
-    it('keeps source-first ordering enabled behind a held async transaction', async () => {
-      const blocker = holdTransaction();
+    it('keeps source-first ordering enabled behind a held admission slot', async () => {
+      const blocker = holdTransactionAdmission(sqlite);
       const source = service.createLocalSkillSource(
         {
           name: 'local-first',
@@ -186,20 +176,16 @@ describe('LocalStorageService skill sources', () => {
       );
     });
 
-    it('admits template project creation through its outer async transaction', async () => {
-      let releaseTemplate!: () => void;
-      const templateGate = new Promise<void>((resolve) => {
-        releaseTemplate = resolve;
-      });
-      const templateProject = service.runInTransaction(async () => {
-        await templateGate;
-        return service.createProjectShell({
+    it('admits template project creation through its queued synchronous owner', async () => {
+      const { held, release } = holdTransactionAdmission(sqlite);
+      const templateProject = service.runInSyncTransaction(() =>
+        service.createProjectShellInTransaction({
           name: 'Template Project First',
           description: null,
           rootPath: '/tmp/template-project-first',
           isTemplate: false,
-        });
-      });
+        }),
+      );
       const source = service.createCommunitySkillSource(
         {
           name: 'template-later-source',
@@ -210,8 +196,8 @@ describe('LocalStorageService skill sources', () => {
         { existingProjects: { mode: 'none' } },
       );
 
-      releaseTemplate();
-      const [project] = await Promise.all([templateProject, source]);
+      release();
+      const [project] = await Promise.all([templateProject, source, held]);
 
       await expect(
         service.getSourceProjectEnabled(project.id, 'template-later-source'),

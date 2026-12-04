@@ -92,7 +92,7 @@ export const GitCoordinatorRecordSchema = z.object({
     .optional(),
   vmHolds: z.record(VmHoldSchema),
   transition: GitTransitionSchema.nullable(),
-  /** Set while the project disconnects: in-flight work finishes, nothing new is admitted. */
+  /** Set during a project operation (Disconnect, Force sync): in-flight work finishes, nothing new is admitted. */
   closed: z.boolean().optional(),
 });
 export type GitCoordinatorRecord = z.infer<typeof GitCoordinatorRecordSchema>;

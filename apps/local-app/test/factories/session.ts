@@ -1,4 +1,5 @@
 import type { SessionDto } from '../../src/modules/sessions/dtos/sessions.dto';
+import type { SessionPlanCounts } from '../../src/modules/storage/interfaces/storage.interface';
 
 export function createMockSession(overrides: Partial<SessionDto> = {}): SessionDto {
   return {
@@ -13,4 +14,10 @@ export function createMockSession(overrides: Partial<SessionDto> = {}): SessionD
     updatedAt: '2024-01-01T00:00:00Z',
     ...overrides,
   };
+}
+
+export function createMockSessionPlanCounts(
+  overrides: Partial<SessionPlanCounts> = {},
+): SessionPlanCounts {
+  return { byName: 0, byFamily: 0, deleted: 0, ...overrides };
 }

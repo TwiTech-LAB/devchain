@@ -282,7 +282,7 @@ describe('Claude turn evidence', () => {
       activity = new TerminalActivityService(
         db as never,
         { emit: jest.fn() } as never,
-        { getSetting: jest.fn() } as never,
+        { getActivityIdleTimeoutMs: () => 30000 } as never,
         { get: jest.fn() } as never,
         new SessionRowStore(db as never),
         new PendingAskUserQuestionService() as never,

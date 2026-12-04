@@ -224,6 +224,24 @@ describe('buildExternalWorkAreaBoard', () => {
     });
   });
 
+  it('shows the tasks of a Jira board without columns in Other', () => {
+    // A failed board configuration read with no cached metadata gives a board with no columns.
+    const value = snapshot('jira');
+    const workArea = {
+      ...value.workAreas[0],
+      workflow: { isOverridden: false, columns: [] },
+      refresh: { state: 'error' as const, refreshedAt: null, retryable: true, retryAt: null },
+    };
+    value.workAreas = [workArea];
+    value.tasks = value.tasks.map(({ task }) => ({ workArea, task }));
+
+    const board = buildExternalWorkAreaBoard('jira', value, 'area-1');
+
+    expect(board?.columns.map(({ name }) => name)).toEqual(['Other']);
+    expect(board?.columns[0]).toMatchObject({ remoteId: null, synthetic: true });
+    expect(board?.columns[0].tasks.map(({ remoteId }) => remoteId)).toEqual(['task-1', 'task-2']);
+  });
+
   it('groups before ClickUp Other so a hidden child never reappears', () => {
     const value = snapshot('clickup');
     const workArea = value.workAreas[0];

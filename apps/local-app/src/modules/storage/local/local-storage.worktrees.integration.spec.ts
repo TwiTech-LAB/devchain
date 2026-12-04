@@ -15,6 +15,7 @@ import {
   WorktreeCapReachedError,
 } from '../../../common/errors/error-types';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
+import { readSettingValue, writeSettingValue } from '../../settings/local/project-settings-slices';
 import type { CreateWorktree } from '../models/domain.models';
 import { ProjectWriteGate } from '../write-gate/project-write-gate';
 import { LocalStorageService } from './local-storage.service';
@@ -148,6 +149,21 @@ describe('LocalStorageService worktrees', () => {
     expect(await storage.listWorktrees(projectId)).toEqual([row]);
   });
 
+  it('preserves an independent insert when a queued creation hits the zero cap', async () => {
+    const failure = expect(
+      storage.createWorktreeAtomicCapped(lane('capped'), 0),
+    ).rejects.toMatchObject({
+      code: 'worktree_cap_reached',
+      details: { maxWorktrees: 0, currentCount: 0 },
+    });
+    await Promise.resolve();
+    writeSettingValue(database.sqlite, 'independent', 'saved');
+
+    await failure;
+    expect(readSettingValue(database.sqlite, 'independent')).toBe(JSON.stringify('saved'));
+    expect(await storage.listWorktrees(projectId)).toEqual([]);
+  });
+
   it.each([-1, 1.5, NaN])('refuses an invalid cap %s without inserting', async (cap) => {
     await expect(storage.createWorktreeAtomicCapped(lane('invalid'), cap)).rejects.toThrow(
       ValidationError,
@@ -193,7 +209,7 @@ describe('LocalStorageService worktrees', () => {
     expect(await storage.getWorktree(row.id)).toEqual(row);
     await storage.deleteEpic(epic.id);
     expect(await storage.getWorktree(row.id)).toEqual({ ...row, epicId: null });
-    await storage.deleteAgent(agent.id);
+    await storage.deleteAgent(agent.id, { presets: 'remove' });
     expect(await storage.getWorktree(row.id)).toEqual({
       ...row,
       epicId: null,

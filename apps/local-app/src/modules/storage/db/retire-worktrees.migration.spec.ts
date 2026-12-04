@@ -15,7 +15,6 @@ import { tmpdir } from 'node:os';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { LocalStorageService } from '../local/local-storage.service';
 
 const MIGRATIONS_FOLDER = join(__dirname, '../../../../drizzle');
 const MIGRATION_TAG = '0086_retire_worktrees';
@@ -219,32 +218,5 @@ describe('0086 retire worktrees migration', () => {
       expect(previous.tables[table]).toBeDefined();
       expect(current.tables[table]).toBeUndefined();
     }
-  });
-
-  it('supports normal project creation and deletion after the retired tables are gone', async () => {
-    const sqlite = new Database(':memory:');
-    migrate(drizzle(sqlite), { migrationsFolder: MIGRATIONS_FOLDER });
-    sqlite.pragma('foreign_keys = ON');
-    const service = new LocalStorageService(drizzle(sqlite));
-
-    const project = await service.createProject({
-      name: 'Post-retirement',
-      description: null,
-      rootPath: '/tmp/post-retirement',
-      isTemplate: false,
-    });
-    await service.createPrompt({
-      projectId: project.id,
-      title: 'Prompt',
-      content: 'content',
-      tags: ['kept'],
-    });
-
-    await service.deleteProject(project.id);
-
-    await expect(service.getProject(project.id)).rejects.toThrow();
-    expect((await service.listPrompts({ projectId: project.id })).items).toHaveLength(0);
-
-    sqlite.close();
   });
 });

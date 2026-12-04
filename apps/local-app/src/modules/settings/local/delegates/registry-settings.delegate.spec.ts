@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import type { SettingsDto, RegistryTemplateMetadataDto } from '../../dtos/settings.dto';
 import { RegistrySettingsDelegate } from './registry-settings.delegate';
 
@@ -5,18 +6,23 @@ describe('RegistrySettingsDelegate', () => {
   let delegate: RegistrySettingsDelegate;
   let settings: SettingsDto;
   let updateSettingsMock: jest.Mock;
+  let sqlite: Database.Database;
 
   beforeEach(() => {
     settings = {};
+    sqlite = new Database(':memory:');
     updateSettingsMock = jest.fn(async (s: SettingsDto) => {
       Object.assign(settings, s);
       return settings;
     });
     delegate = new RegistrySettingsDelegate({
+      sqlite,
       getSettings: () => settings,
       updateSettings: updateSettingsMock,
     });
   });
+
+  afterEach(() => sqlite.close());
 
   describe('getRegistryConfig', () => {
     it('returns default URL when no setting or env', () => {
@@ -81,16 +87,6 @@ describe('RegistrySettingsDelegate', () => {
       expect(delegate.getProjectTemplateMetadata('unknown')).toBeNull();
     });
 
-    it('clears template metadata', async () => {
-      settings.registryTemplates = { 'proj-1': metadata, 'proj-2': metadata };
-      await delegate.clearProjectTemplateMetadata('proj-1');
-      expect(updateSettingsMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          registryTemplates: { 'proj-2': metadata },
-        }),
-      );
-    });
-
     it('lists all tracked projects', () => {
       settings.registryTemplates = { 'proj-1': metadata, 'proj-2': metadata };
       const tracked = delegate.getAllTrackedProjects();
@@ -103,26 +99,6 @@ describe('RegistrySettingsDelegate', () => {
       const map = delegate.getAllProjectTemplateMetadataMap();
       expect(map.get('proj-1')).toEqual(metadata);
       expect(map.size).toBe(1);
-    });
-
-    it('updates lastUpdateCheckAt', async () => {
-      settings.registryTemplates = { 'proj-1': metadata };
-      await delegate.updateLastUpdateCheck('proj-1');
-      expect(updateSettingsMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          registryTemplates: expect.objectContaining({
-            'proj-1': expect.objectContaining({
-              templateSlug: 'test-template',
-              lastUpdateCheckAt: expect.any(String),
-            }),
-          }),
-        }),
-      );
-    });
-
-    it('skips update for untracked project', async () => {
-      await delegate.updateLastUpdateCheck('unknown');
-      expect(updateSettingsMock).not.toHaveBeenCalled();
     });
   });
 });

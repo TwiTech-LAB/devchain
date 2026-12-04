@@ -3,7 +3,13 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { randomUUID } from 'node:crypto';
 import { ZodError } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
-import { eventCatalog, isTransientEvent, type EventName, type EventPayload } from '../catalog';
+import {
+  eventCatalog,
+  isTransientEvent,
+  type EventName,
+  type EventPayload,
+  type transientEventNames,
+} from '../catalog';
 import { EventLogService } from './event-log.service';
 import {
   DurableEventRegistryService,
@@ -67,6 +73,18 @@ export class EventsService {
 
   registerDurableSubscriber(subscriber: DurableEventSubscriber): () => void {
     return this.durableEventRegistry.register(subscriber);
+  }
+
+  publishHint<TEventName extends (typeof transientEventNames)[number]>(
+    name: TEventName,
+    payload: EventPayload<TEventName>,
+  ): void {
+    try {
+      this.eventEmitter.emit(name, eventCatalog[name].parse(payload));
+      logger.debug({ name }, 'Transient hint published');
+    } catch (error) {
+      logger.warn({ name, err: error }, 'Failed to publish transient hint');
+    }
   }
 
   async publish<TEventName extends EventName>(

@@ -15,13 +15,34 @@ import { ConflictError, NotFoundError } from '../../../common/errors/error-types
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
 import { TransactionRunner } from '../../storage/db/transaction-runner';
+import { readSettingValue } from '../../settings/local/project-settings-slices';
+import { decodeStoredString, settingsCodecs } from '../../settings/local/settings-codecs';
+import { DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS } from '../../settings/services/settings.constants';
 
 const TRACKING_STARTED_AT_KEY = 'epicTime.trackingStartedAt';
-const ACTIVITY_IDLE_TIMEOUT_KEY = 'activity.idleTimeoutMs';
-const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 const MILLIS_PER_MINUTE = 60_000;
+export const MAX_SWEEP_INTERVAL_MS = 5_000;
 const STALE_SNAPSHOT_MESSAGE =
   'The captured agent time snapshot changed. Refresh the buffered time and try again.';
+
+interface IdleTimeoutChange {
+  effectiveAtMs: number;
+  timeoutMs: number;
+}
+
+/** Changes are ordered by effective time. The first value also covers earlier gaps. */
+export function idleThresholdMs(
+  history: readonly IdleTimeoutChange[],
+  gapStartMs: number,
+  gapEndMs: number,
+): number {
+  let thresholdMs = history[0]?.timeoutMs ?? DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
+  for (const { effectiveAtMs, timeoutMs } of history) {
+    if (effectiveAtMs > gapEndMs) break;
+    thresholdMs = effectiveAtMs <= gapStartMs ? timeoutMs : Math.max(thresholdMs, timeoutMs);
+  }
+  return thresholdMs;
+}
 
 /**
  * Shared resolved-scope recursion. The json_each table-valued function seeds
@@ -59,7 +80,6 @@ const RESOLVED_SCOPE_CTE = `
 
 export interface EpicTimeActivation {
   trackingStartedAt: string;
-  idleTimeoutMs: number;
   firstActivation: boolean;
   recoveredOpenSegments: number;
 }
@@ -117,7 +137,6 @@ export interface EpicTimeTerminationResetInput {
   /** Current ownership key for the reset; null only reconciles final activity. */
   agentId: string | null;
   trackingStartedAt: string;
-  idleTimeoutMs: number;
   deliveryKey: string;
   now: Date;
   excludedProjectIds?: readonly string[];
@@ -132,7 +151,6 @@ export interface EpicTimeTerminationResetResult {
 export interface EpicTimeProjectSettleInput {
   projectId: string;
   trackingStartedAt: string;
-  idleTimeoutMs: number;
   deliveryKey: string;
   /**
    * Finalize (or cancel, when the team identity changed) every team batch still
@@ -308,6 +326,7 @@ function projectScopeFilter(scope: ProjectScope, column: string): { sql: string;
 export class EpicTimeStore {
   private readonly rawClient: Database.Database;
   private readonly transactionRunner: TransactionRunner;
+  private readonly idleTimeoutHistory: IdleTimeoutChange[] = [];
 
   constructor(@Inject(DB_CONNECTION) db: BetterSQLite3Database) {
     this.rawClient = getRawSqliteClient(db);
@@ -333,9 +352,10 @@ export class EpicTimeStore {
         .prepare(`SELECT COUNT(*) AS count FROM epic_time_segments WHERE closed_at IS NULL`)
         .get() as { count: number };
 
+      // Seeds the idle timeout history.
+      this.readIdleTimeoutMs();
       return {
         trackingStartedAt,
-        idleTimeoutMs: this.readIdleTimeoutMs(),
         firstActivation: stored === null,
         recoveredOpenSegments: recovered.count,
       };
@@ -347,11 +367,11 @@ export class EpicTimeStore {
    * whether accounting ever started without creating the tracking marker:
    * runtimes that never activated accounting must terminate lifecycle-only.
    */
-  readActivationSettings(): { trackingStartedAt: string | null; idleTimeoutMs: number } {
-    return {
-      trackingStartedAt: this.readSetting(TRACKING_STARTED_AT_KEY),
-      idleTimeoutMs: this.readIdleTimeoutMs(),
-    };
+  readActivationSettings(): { trackingStartedAt: string | null } {
+    const trackingStartedAt = this.readSetting(TRACKING_STARTED_AT_KEY);
+    // Records a changed idle timeout before the caller's accounting work.
+    this.readIdleTimeoutMs();
+    return { trackingStartedAt };
   }
 
   listReconciliationSessionIds(
@@ -397,13 +417,13 @@ export class EpicTimeStore {
   async reconcileSession(
     sessionId: string,
     trackingStartedAt: string,
-    idleTimeoutMs: number,
     now = new Date(),
     options: EpicTimeReconciliationOptions = {},
   ): Promise<EpicTimeReconciliationResult> {
-    return this.transactionRunner.runImmediateQueued(() =>
-      this.reconcileSessionCore(sessionId, trackingStartedAt, idleTimeoutMs, now, options),
-    );
+    return this.transactionRunner.runImmediateQueued(() => {
+      this.readIdleTimeoutMs();
+      return this.reconcileSessionCore(sessionId, trackingStartedAt, now, options);
+    });
   }
 
   /**
@@ -414,7 +434,6 @@ export class EpicTimeStore {
   private reconcileSessionCore(
     sessionId: string,
     trackingStartedAt: string,
-    idleTimeoutMs: number,
     now: Date,
     options: EpicTimeReconciliationOptions,
   ): EpicTimeReconciliationResult {
@@ -490,9 +509,11 @@ export class EpicTimeStore {
       const priorActivityAt = openSegment?.last_activity_at ?? watermark?.last_activity_at ?? null;
       const busyStart =
         session.activity_state === 'busy' && session.busy_since ? session.busy_since : activityAt;
-      const continuityStart = priorActivityAt ?? busyStart;
-      const continuityGapMs = this.elapsedMs(continuityStart, activityAt);
-      const continuous = continuityGapMs >= 0 && continuityGapMs <= idleTimeoutMs;
+      const gapStartMs = this.timestampMs(priorActivityAt ?? busyStart);
+      const gapEndMs = this.timestampMs(activityAt);
+      const continuous =
+        gapEndMs >= gapStartMs &&
+        gapEndMs - gapStartMs <= idleThresholdMs(this.idleTimeoutHistory, gapStartMs, gapEndMs);
       const sameSegment =
         openSegment !== null &&
         openSegment.project_id === session.project_id &&
@@ -582,7 +603,7 @@ export class EpicTimeStore {
     if (
       openSegment &&
       (options.forceCloseOpenSegment ||
-        this.shouldClose(session, openSegment.last_activity_at, idleTimeoutMs, now))
+        this.shouldClose(session, openSegment.last_activity_at, now))
     ) {
       this.closeSegment(openSegment.id, openSegment.last_activity_at, nowIso);
       if (action === 'created') {
@@ -605,12 +626,12 @@ export class EpicTimeStore {
 
   async processTeamBatches(
     deliveryKey: string,
-    idleTimeoutMs: number,
     now = new Date(),
     options: EpicTimeBatchProcessingOptions = {},
   ): Promise<EpicTimeBatchProcessingResult> {
     return this.transactionRunner.runImmediateQueued(() => {
-      const pass = this.processTeamBatchesCore(deliveryKey, idleTimeoutMs, now, {
+      this.readIdleTimeoutMs();
+      const pass = this.processTeamBatchesCore(deliveryKey, now, {
         excluded: options.excludedProjectIds ?? [],
       });
       return {
@@ -632,19 +653,16 @@ export class EpicTimeStore {
     const nowIso = now.toISOString();
     const scope: ProjectScope = { only: input.projectId };
     return this.transactionRunner.runImmediateQueued(() => {
+      this.readIdleTimeoutMs();
       let closedSegments = 0;
       for (const sessionId of this.selectReconciliationSessionIds(input.trackingStartedAt, scope)) {
-        const result = this.reconcileSessionCore(
-          sessionId,
-          input.trackingStartedAt,
-          input.idleTimeoutMs,
-          now,
-          { forceCloseOpenSegment: true },
-        );
+        const result = this.reconcileSessionCore(sessionId, input.trackingStartedAt, now, {
+          forceCloseOpenSegment: true,
+        });
         if (result.action.endsWith('closed')) closedSegments += 1;
       }
 
-      const pass = this.processTeamBatchesCore(input.deliveryKey, input.idleTimeoutMs, now, scope);
+      const pass = this.processTeamBatchesCore(input.deliveryKey, now, scope);
       if (input.force) {
         for (const batch of this.loadTeamBatches(null, scope)) {
           this.closeTeamBatchSegments(batch.id, nowIso);
@@ -684,18 +702,23 @@ export class EpicTimeStore {
    */
   private processTeamBatchesCore(
     deliveryKey: string,
-    idleTimeoutMs: number,
     now: Date,
     scope: ProjectScope,
   ): TeamBatchPass {
     const nowIso = now.toISOString();
-    const activeAfter = new Date(now.getTime() - idleTimeoutMs).toISOString();
+    // The SQL prefilter uses the largest kept timeout; each member's own gap then decides.
+    const activeWindowMs = idleThresholdMs(
+      this.idleTimeoutHistory,
+      Number.NEGATIVE_INFINITY,
+      Number.POSITIVE_INFINITY,
+    );
+    const activeAfter = new Date(now.getTime() - activeWindowMs).toISOString();
     let sealedBatches = 0;
     const finalizedBatchIds: string[] = [];
     const cancelledBatchIds: string[] = [];
     const openBatches = this.loadTeamBatches(false, scope);
     for (const batch of openBatches) {
-      if (this.hasActiveEligibleMember(batch, activeAfter)) {
+      if (this.hasActiveEligibleMember(batch, activeAfter, now.getTime())) {
         continue;
       }
       this.closeTeamBatchSegments(batch.id, nowIso);
@@ -854,9 +877,11 @@ export class EpicTimeStore {
   async assignAgentTimeBuffer(
     input: AgentTimeBufferAssignmentInput,
     now = new Date(),
+    admit?: () => void,
   ): Promise<AgentTimeBufferAssignmentResult> {
     const nowIso = now.toISOString();
     return this.transactionRunner.runImmediateQueued(() => {
+      admit?.();
       const project = this.rawClient
         .prepare(`SELECT workspace_id FROM projects WHERE id = ?`)
         .get(input.projectId) as { workspace_id: string } | undefined;
@@ -905,8 +930,10 @@ export class EpicTimeStore {
    */
   async resetAgentTimeBuffer(
     input: AgentTimeBufferResetInput,
+    admit?: () => void,
   ): Promise<AgentTimeBufferResetResult> {
     return this.transactionRunner.runImmediateQueued(() => {
+      admit?.();
       const project = this.rawClient
         .prepare(`SELECT workspace_id FROM projects WHERE id = ?`)
         .get(input.projectId) as { workspace_id: string } | undefined;
@@ -954,10 +981,11 @@ export class EpicTimeStore {
   runTerminationResetSync(input: EpicTimeTerminationResetInput): EpicTimeTerminationResetResult {
     const now = input.now;
     const excluded = input.excludedProjectIds ?? [];
-    this.reconcileSessionCore(input.sessionId, input.trackingStartedAt, input.idleTimeoutMs, now, {
+    this.readIdleTimeoutMs();
+    this.reconcileSessionCore(input.sessionId, input.trackingStartedAt, now, {
       excludedProjectIds: excluded,
     });
-    this.processTeamBatchesCore(input.deliveryKey, input.idleTimeoutMs, now, { excluded });
+    this.processTeamBatchesCore(input.deliveryKey, now, { excluded });
     if (!input.agentId || this.agentProjectIn(input.agentId, excluded)) {
       return { workspaceId: null, deletedSegments: 0 };
     }
@@ -1260,11 +1288,18 @@ export class EpicTimeStore {
     return agent !== undefined && projectIds.includes(agent.project_id);
   }
 
-  private hasActiveEligibleMember(batch: TeamBatchRow, activeAfter: string): boolean {
-    return Boolean(
-      this.rawClient
-        .prepare(
-          `SELECT 1
+  /**
+   * A member is active when its gap from its last activity to now is shorter than the
+   * largest timeout in force during that gap. `activeAfter` only narrows the rows.
+   */
+  private hasActiveEligibleMember(
+    batch: TeamBatchRow,
+    activeAfter: string,
+    nowMs: number,
+  ): boolean {
+    const members = this.rawClient
+      .prepare(
+        `SELECT s.last_activity_at
            FROM sessions s
            INNER JOIN agents a
              ON a.id = s.agent_id AND a.project_id = ?
@@ -1295,20 +1330,22 @@ export class EpicTimeStore {
              AND NOT EXISTS (
                SELECT 1 FROM epics assigned
                WHERE assigned.project_id = ? AND assigned.agent_id = a.id
-             )
-           LIMIT 1`,
-        )
-        .get(
-          batch.project_id,
-          batch.team_id_snapshot,
-          batch.project_id,
-          batch.lead_agent_id_snapshot,
-          activeAfter,
-          batch.project_id,
-          batch.project_id,
-          batch.project_id,
-        ),
-    );
+             )`,
+      )
+      .all(
+        batch.project_id,
+        batch.team_id_snapshot,
+        batch.project_id,
+        batch.lead_agent_id_snapshot,
+        activeAfter,
+        batch.project_id,
+        batch.project_id,
+        batch.project_id,
+      ) as Array<{ last_activity_at: string }>;
+    return members.some(({ last_activity_at }) => {
+      const lastMs = this.timestampMs(last_activity_at);
+      return nowMs - lastMs < idleThresholdMs(this.idleTimeoutHistory, lastMs, nowMs);
+    });
   }
 
   private batchHasPendingBarrier(batchId: string, deliveryKey: string): boolean {
@@ -1706,38 +1743,34 @@ export class EpicTimeStore {
       .run(closedAt, nowIso, segmentId);
   }
 
-  private shouldClose(
-    session: SessionRow,
-    lastActivityAt: string,
-    idleTimeoutMs: number,
-    now: Date,
-  ): boolean {
-    return (
-      session.status !== 'running' ||
-      session.activity_state === 'idle' ||
-      now.getTime() - this.timestampMs(lastActivityAt) >= idleTimeoutMs
-    );
+  private shouldClose(session: SessionRow, lastActivityAt: string, now: Date): boolean {
+    if (session.status !== 'running' || session.activity_state === 'idle') return true;
+    const gapStartMs = this.timestampMs(lastActivityAt);
+    const gapEndMs = now.getTime();
+    return gapEndMs - gapStartMs >= idleThresholdMs(this.idleTimeoutHistory, gapStartMs, gapEndMs);
   }
 
   private readSetting(key: string): string | null {
-    const row = this.rawClient.prepare(`SELECT value FROM settings WHERE key = ?`).get(key) as
-      | { value: string }
-      | undefined;
-    if (!row) {
-      return null;
-    }
-    try {
-      const decoded = JSON.parse(row.value) as unknown;
-      return typeof decoded === 'string' ? decoded : row.value;
-    } catch {
-      return row.value;
-    }
+    return decodeStoredString(readSettingValue(this.rawClient, key), false) ?? null;
   }
 
-  private readIdleTimeoutMs(): number {
-    const raw = this.readSetting(ACTIVITY_IDLE_TIMEOUT_KEY);
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_IDLE_TIMEOUT_MS;
+  readIdleTimeoutMs(): number {
+    const key = 'activity.idleTimeoutMs';
+    const timeoutMs = settingsCodecs[key].decode(readSettingValue(this.rawClient, key));
+    const nowMs = Date.now();
+    const history = this.idleTimeoutHistory;
+    if (history.at(-1)?.timeoutMs !== timeoutMs) {
+      history.push({ effectiveAtMs: nowMs, timeoutMs });
+    }
+    // Keep a contiguous history. Removing an expired entry from the middle would
+    // extend the preceding value into a period when it was no longer in force.
+    while (
+      history.length > 1 &&
+      history[1].effectiveAtMs + history[0].timeoutMs + MAX_SWEEP_INTERVAL_MS < nowMs
+    ) {
+      history.shift();
+    }
+    return timeoutMs;
   }
 
   private isAfter(left: string, right: string): boolean {

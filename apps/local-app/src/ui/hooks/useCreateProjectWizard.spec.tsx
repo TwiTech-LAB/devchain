@@ -10,6 +10,7 @@ import type {
 } from '@/ui/pages/projects/lib/project-contracts';
 import { providerDisplayName } from '@/ui/components/project/wizard/providerDisplay';
 import { InMemoryProjectsPageApi } from '../../../test/helpers/in-memory-projects-page-api';
+import { familyVariantPreview } from '../../../test/helpers/family-variant-template';
 import { teamsDevSetupPreview } from '../../../test/helpers/teams-dev-setup-preview';
 
 // The create flow is the hook + the step components + the dialog shell together: only a render of
@@ -166,7 +167,7 @@ describe('useCreateProjectWizard', () => {
     expect(screen.getByRole('button', { name: 'Create project' })).toBeEnabled();
   });
 
-  it('filters setups to the selected provider and offers all installed providers in the agent picker', async () => {
+  it('filters setups and agent options to the selected provider', async () => {
     const user = userEvent.setup();
     const preview = withoutGuide(teamsDevSetupPreview(INSTALLED));
     const mutation = renderCreateWizard(preview);
@@ -209,10 +210,9 @@ describe('useCreateProjectWizard', () => {
     expect(
       await screen.findByRole('combobox', { name: 'Brainstormer option' }),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('combobox', { name: 'Brainstormer provider' }));
-    expect(await screen.findByRole('option', { name: 'Codex' })).toBeVisible();
-    expect(screen.queryByRole('option', { name: 'Copilot' })).not.toBeInTheDocument();
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+    expect(
+      screen.queryByRole('combobox', { name: 'Brainstormer provider' }),
+    ).not.toBeInTheDocument();
     await closePopover();
 
     expect(submittedPayload(mutation)).toMatchObject({
@@ -273,7 +273,7 @@ describe('useCreateProjectWizard', () => {
     expect(submittedPayload(mutation)).toMatchObject({ selectedProviderNames: ['copilot'] });
   });
 
-  it('submits a manual Codex option while only Claude is selected for the project', async () => {
+  it('submits a manual Codex option when Codex is selected', async () => {
     const preview = withoutGuide(teamsDevSetupPreview(INSTALLED));
     const option = agentOptions(preview, 'Brainstormer').find(
       ({ providerName }) => providerName === 'codex',
@@ -281,8 +281,6 @@ describe('useCreateProjectWizard', () => {
     const mutation = renderCreateWizard(preview);
     await openReviewSetup();
     const providers = within(screen.getByRole('region', { name: 'Providers' }));
-    fireEvent.click(providers.getByRole('checkbox', { name: 'Codex' }));
-
     await chooseAgentProvider('Brainstormer', 'codex');
     expect(await screen.findByRole('combobox', { name: 'Brainstormer option' })).toHaveTextContent(
       option.name,
@@ -294,11 +292,11 @@ describe('useCreateProjectWizard', () => {
         name: `Brainstormer: Codex · ${option.name}`,
       }),
     ).toBeInTheDocument();
-    expect(providers.getByRole('checkbox', { name: 'Codex' })).not.toBeChecked();
+    expect(providers.getByRole('checkbox', { name: 'Codex' })).toBeChecked();
     expect(screen.getByRole('button', { name: 'Create project' })).toBeEnabled();
     expect(screen.getByTestId('wizard-setup-modified')).toBeInTheDocument();
     const payload = submittedPayload(mutation);
-    expect(payload.selectedProviderNames).toEqual(['claude']);
+    expect(payload.selectedProviderNames).toEqual(['claude', 'codex']);
     expect(payload.presetName).toBeUndefined();
     expect(payload.agentOverrides).toContainEqual(
       expect.objectContaining({ agentName: 'Brainstormer', providerConfigName: option.name }),
@@ -353,6 +351,7 @@ describe('useCreateProjectWizard', () => {
       .getByRole('button', { name: /^Brainstormer: / })
       .getAttribute('aria-label')!;
 
+    fireEvent.click(codex);
     await chooseAgentProvider('Brainstormer', 'codex');
     await closePopover();
     expect(screen.getByRole('button', { name: /^Brainstormer: Codex · / })).toBeVisible();
@@ -363,8 +362,8 @@ describe('useCreateProjectWizard', () => {
     expect(submittedPayload(mutation).agentOverrides).toBeUndefined();
   });
 
-  // The real picker and catalog hook show whether a deselected provider's local data reaches the controls.
-  it('shows the local model and effort catalog for a manual option outside the selection', async () => {
+  // The real picker and catalog hook verify what reaches the selected option's controls.
+  it('shows the local model and effort catalog for a selected provider', async () => {
     const preview = withoutGuide(teamsDevSetupPreview(INSTALLED));
     const model = 'local-codex-model';
     const effort = 'local-codex-effort';
@@ -384,7 +383,6 @@ describe('useCreateProjectWizard', () => {
     );
     renderCreateWizard(preview);
     await openReviewSetup();
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Codex' }));
     await chooseAgentProvider('Brainstormer', 'codex');
 
     fireEvent.click(await screen.findByRole('combobox', { name: 'Brainstormer model' }));
@@ -392,6 +390,69 @@ describe('useCreateProjectWizard', () => {
     fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
     fireEvent.click(await screen.findByRole('combobox', { name: 'Brainstormer effort' }));
     expect(await screen.findByRole('option', { name: effort })).toBeVisible();
+  });
+
+  it('shows the first available variant and switches to the sole substitute when its provider is deselected', async () => {
+    const mutation = renderCreateWizard(familyVariantPreview(['codex', 'copilot']));
+    await openReviewSetup();
+
+    expect(screen.getByText('Worker A Copilot')).toBeVisible();
+    expect(screen.getByRole('button', { name: /^Worker: Copilot/ })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Create project' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Copilot' }));
+
+    expect(screen.getByText('Worker Z Codex')).toBeVisible();
+    expect(screen.getByRole('button', { name: /^Worker: Codex/ })).toBeEnabled();
+    expect(screen.getByTestId('wizard-fallback-notice')).toHaveTextContent('Codex');
+    const payload = submittedPayload(mutation);
+    expect(payload).toMatchObject({
+      selectedProviderNames: ['codex'],
+      agentOverrides: [
+        {
+          agentName: 'Worker',
+          providerConfigName: 'Codex option',
+          modelOverride: null,
+          effortOverride: null,
+        },
+      ],
+    });
+    expect(payload.familyProviderMappings).toBeUndefined();
+  });
+
+  it('offers only selected-provider configs of the referenced variant', async () => {
+    const mutation = renderCreateWizard(familyVariantPreview(['claude', 'codex', 'copilot'], true));
+    await openReviewSetup();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Claude' }));
+    const row = within(screen.getByTestId('wizard-agent-row-Worker'));
+    expect(row.getByText('Worker Claude')).toBeVisible();
+    fireEvent.click(row.getByRole('button', { name: /^Worker: Copilot/ }));
+    expect(screen.queryByRole('combobox', { name: 'Worker provider' })).not.toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Worker option' })).toHaveTextContent(
+      'Copilot option',
+    );
+    await closePopover();
+
+    const payload = submittedPayload(mutation);
+    expect(payload.selectedProviderNames).toEqual(['codex', 'copilot']);
+    expect(payload.familyProviderMappings).toBeUndefined();
+  });
+
+  it('blocks the resolved variant when a declared option collides on an unavailable provider', async () => {
+    const preview = familyVariantPreview(['codex'], true);
+    const substitute = preview.payload.profiles.find(({ name }) => name === 'Worker Z Codex')!;
+    substitute.providerConfigs = [
+      { name: 'Standard', providerName: 'codex' },
+      { name: 'standard', providerName: 'copilot' },
+    ];
+    const mutation = renderCreateWizard(preview);
+    await openReviewSetup();
+
+    const row = within(screen.getByTestId('wizard-agent-row-Worker'));
+    expect(row.getByTestId('wizard-agent-blocked-Worker')).toHaveTextContent(
+      /Worker Z Codex.*"Standard".*"standard"/,
+    );
+    expect(screen.getByRole('button', { name: 'Create project' })).toBeDisabled();
+    expect(mutation.mutate).not.toHaveBeenCalled();
   });
 
   it('submits the team configs checked in the team popover', async () => {

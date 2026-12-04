@@ -5,7 +5,7 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { cp, mkdtemp, mkdir, readFile, writeFile, rm, link } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, writeFile, rm, link, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { AllExceptionsFilter } from '../../../common/filters/http-exception.filter';
@@ -133,6 +133,72 @@ describe('VM Git coordinator persistence and host API', () => {
     await app.close();
     sqlite.close();
     await rm(directory, { recursive: true, force: true });
+  });
+
+  it('serves the authoritative record without Git while status still requires worktrees', async () => {
+    await rm(join(root, '.git'), { recursive: true });
+    const record = { ...store.read('p'), generation: 4, closed: true };
+    store.write('p', record);
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/host/projects/p/git-coordinator/record',
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(record);
+    await expect(coordinator.status('p')).rejects.toThrow('Cannot list Git worktrees');
+  });
+
+  // A paused Force sync create leaves the VM Git folder with only Syncthing's .stignore.
+  it.each([
+    ['an empty .git folder', (gitDir: string) => mkdir(gitDir)],
+    [
+      'a .git folder that a stopped copy left with only .stignore',
+      async (gitDir: string) => {
+        await mkdir(gitDir);
+        await writeFile(join(gitDir, '.stignore'), '*.lock\n');
+      },
+    ],
+  ] as const)(
+    'serves the record when the VM folder has %s, also inside a parent repository',
+    async (_description, createMetadata) => {
+      const gitDir = join(root, '.git');
+      await rm(gitDir, { recursive: true });
+      await createMetadata(gitDir);
+      execFileSync('git', ['init', '-q', directory]);
+      const record = { ...store.read('p'), generation: 4 };
+      store.write('p', record);
+
+      const response = await app.inject({
+        method: 'GET',
+        url: '/api/host/projects/p/git-coordinator/record',
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual(record);
+    },
+  );
+
+  it.each([
+    ['a dangling .git link', (gitDir: string) => symlink('missing-git-dir', gitDir)],
+    [
+      'a .git folder whose HEAD Git cannot read',
+      async (gitDir: string) => {
+        await mkdir(join(gitDir, 'objects'), { recursive: true });
+        await mkdir(join(gitDir, 'refs'));
+        await writeFile(join(gitDir, 'HEAD'), 'not a Git head\n');
+      },
+    ],
+  ] as const)('refuses the record-only read with %s', async (_description, createMetadata) => {
+    const gitDir = join(root, '.git');
+    await rm(gitDir, { recursive: true });
+    await createMetadata(gitDir);
+    execFileSync('git', ['init', '-q', directory]);
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/host/projects/p/git-coordinator/record',
+    });
+    expect(response.statusCode).toBe(500);
   });
 
   async function restart(): Promise<void> {

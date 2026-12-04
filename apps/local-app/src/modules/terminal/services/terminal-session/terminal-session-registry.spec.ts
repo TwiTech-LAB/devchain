@@ -70,6 +70,29 @@ describe('TerminalSessionRegistry', () => {
     expect(promptState.getState('tmux-s1').executedInputEpoch).toBe(0);
   });
 
+  it('reschedules live sessions from their last input after a replica sync', () => {
+    let idleTimeoutMs = 1_000;
+    const registry = new TerminalSessionRegistry(() => idleTimeoutMs);
+    jest.useFakeTimers();
+    try {
+      const session = registry.create('s1', 'tmux-s1');
+      session.signalInput();
+      jest.advanceTimersByTime(600);
+      session.signalInput();
+      jest.advanceTimersByTime(300);
+
+      idleTimeoutMs = 2_000;
+      registry.handleRemoteProjectSynced();
+      jest.advanceTimersByTime(1699);
+      expect(session.getActivityState().busySince).not.toBeNull();
+      jest.advanceTimersByTime(1);
+      expect(session.getActivityState().idleSince).toBe(Date.now());
+    } finally {
+      registry.dispose('s1');
+      jest.useRealTimers();
+    }
+  });
+
   it('list excludes disposed sessions', () => {
     const registry = new TerminalSessionRegistry();
     registry.create('s1', 'tmux-s1');

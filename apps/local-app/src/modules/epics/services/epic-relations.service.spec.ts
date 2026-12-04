@@ -19,7 +19,7 @@ describe('EpicRelationsService', () => {
     deleteEpicRelation: jest.Mock;
     getEpic: jest.Mock;
   };
-  let events: { publish: jest.Mock };
+  let events: { publishHint: jest.Mock };
   let service: EpicRelationsService;
 
   const relationRow: EpicRelationListItem = {
@@ -58,7 +58,7 @@ describe('EpicRelationsService', () => {
       deleteEpicRelation: jest.fn(),
       getEpic: jest.fn().mockResolvedValue({ projectId: 'project-1' }),
     };
-    events = { publish: jest.fn().mockResolvedValue(null) };
+    events = { publishHint: jest.fn() };
     service = new EpicRelationsService(
       storage as unknown as StorageService,
       events as unknown as EventsService,
@@ -175,7 +175,7 @@ describe('EpicRelationsService', () => {
       }),
       { actor: { type: 'agent', id: 'agent-1' } },
     );
-    expect(events.publish).toHaveBeenCalledWith('epic.relations.invalidated', {
+    expect(events.publishHint).toHaveBeenCalledWith('epic.relations.invalidated', {
       workspaceId: WORKSPACE_ID,
     });
     expect(storage.listEpicRelations).toHaveBeenLastCalledWith(EPIC_ID, {
@@ -240,14 +240,14 @@ describe('EpicRelationsService', () => {
     await service.setRelation(EPIC_ID, RELATED_ID, 'blocked_by');
     await expect(service.deleteRelation(EPIC_ID, RELATED_ID)).resolves.toBe(false);
 
-    expect(events.publish).not.toHaveBeenCalled();
+    expect(events.publishHint).not.toHaveBeenCalled();
   });
 
   it('publishes after a changed delete and rejects guests before storage', async () => {
     storage.deleteEpicRelation.mockResolvedValue({ deleted: true, workspaceId: WORKSPACE_ID });
 
     await expect(service.deleteRelation(EPIC_ID, RELATED_ID)).resolves.toBe(true);
-    expect(events.publish).toHaveBeenCalledWith('epic.relations.invalidated', {
+    expect(events.publishHint).toHaveBeenCalledWith('epic.relations.invalidated', {
       workspaceId: WORKSPACE_ID,
     });
 
@@ -268,7 +268,7 @@ describe('EpicRelationsService', () => {
     );
     await expect(service.deleteRelation(EPIC_ID, RELATED_ID)).rejects.toThrow('failed delete');
 
-    expect(events.publish).not.toHaveBeenCalled();
+    expect(events.publishHint).not.toHaveBeenCalled();
   });
 
   it('propagates the confirmation requirement without publishing invalidation', async () => {
@@ -282,6 +282,6 @@ describe('EpicRelationsService', () => {
       confirmationRequired,
     );
 
-    expect(events.publish).not.toHaveBeenCalled();
+    expect(events.publishHint).not.toHaveBeenCalled();
   });
 });

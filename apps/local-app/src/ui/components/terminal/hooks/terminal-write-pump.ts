@@ -149,7 +149,7 @@ export class TerminalWritePump implements TerminalWritePumpApi {
         : [...this.queue, ...batches];
     this.queuedBytes += bytes;
     this.pump();
-    return true;
+    return this.epoch === epoch;
   }
 
   flush(): void {

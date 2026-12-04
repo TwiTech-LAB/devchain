@@ -24,7 +24,11 @@ import { NotFoundError } from '../../common/errors/error-types';
 import { GitService } from '../git/services/git.service';
 import { DB_CONNECTION } from '../storage/db/db.provider';
 import { STORAGE_SERVICE } from '../storage/interfaces/storage.interface';
-import { RemoteHostClient, RemoteHostRequestError } from '../remotes/operations/remote-host.client';
+import {
+  INITIAL_GIT_FENCE,
+  RemoteHostClient,
+  RemoteHostRequestError,
+} from '../remotes/operations/remote-host.client';
 import { fixtureTls, installFixtureTlsFront } from '../../common/test/tls-fixture';
 import { FILE_SYNC_PATHS, createProductionFileSyncPaths } from './file-sync-paths';
 import { DEFAULT_FILE_SYNC_IGNORES } from './file-sync-ignores.store';
@@ -185,7 +189,9 @@ describe('host sync routes', () => {
           });
         }
         if (url.startsWith('/rest/db/localchanged'))
-          return json({ files: [{ name: 'edited.txt' }] });
+          return json({
+            files: [{ name: 'edited.txt' }, { name: 'deleted.txt' }, { name: 'link' }],
+          });
         if (req.method === 'GET' && url.startsWith('/rest/db/ignores'))
           return json({ ignore: ['!/data/keep', '/data'], expanded: [] });
         if (url === '/rest/config/folders')
@@ -205,6 +211,8 @@ describe('host sync routes', () => {
             needTotalItems: 0,
             needBytes: 0,
             receiveOnlyChangedFiles: 1,
+            receiveOnlyChangedDeletes: 1,
+            receiveOnlyChangedSymlinks: 1,
             sequence: 7,
             ...(fileErrors.length && { errors: fileErrors.length }),
           });
@@ -338,7 +346,11 @@ describe('host sync routes', () => {
         ignores: [],
         paused: true,
       };
-      expect(await client.syncFolders('r1', folder)).toMatchObject({ backupPath: path });
+      const created =
+        kind === 'git'
+          ? await client.syncFolders('r1', { ...folder, kind }, INITIAL_GIT_FENCE)
+          : await client.syncFolders('r1', { ...folder, kind });
+      expect(created).toMatchObject({ backupPath: path });
       expect(recorded[0].body).toMatchObject({
         maxConflicts: -1,
         versioning: {
@@ -350,7 +362,11 @@ describe('host sync routes', () => {
       });
       recorded = [];
       const { forceCopy: _forceCopy, ...connected } = folder;
-      await client.syncFolders('r1', connected);
+      if (kind === 'git') {
+        await client.syncFolders('r1', { ...connected, kind }, INITIAL_GIT_FENCE);
+      } else {
+        await client.syncFolders('r1', { ...connected, kind });
+      }
       expect(recorded[0].body).toMatchObject({
         maxConflicts: kind === 'git' ? 0 : 10,
         versioning: { type: '' },
@@ -574,13 +590,17 @@ describe('host sync routes', () => {
     expect(absent.json()).toEqual({ removed: false, indexRefreshed: null, warning: null });
     expect(readFileSync(index, 'utf8')).toBe('staged-index');
     expect(git.refreshIndexFromHead).not.toHaveBeenCalled();
-    expect(await client.removeGitGuard('r1', projectId, { refreshIndex: true })).toEqual({
+    expect(
+      await client.removeGitGuard('r1', projectId, { refreshIndex: true }, INITIAL_GIT_FENCE),
+    ).toEqual({
       removed: false,
       indexRefreshed: true,
       warning: null,
     });
     git.refreshIndexFromHead.mockRejectedValueOnce(new Error('index locked'));
-    expect(await client.removeGitGuard('r1', projectId, { refreshIndex: true })).toEqual({
+    expect(
+      await client.removeGitGuard('r1', projectId, { refreshIndex: true }, INITIAL_GIT_FENCE),
+    ).toEqual({
       removed: false,
       indexRefreshed: false,
       warning: 'Git index rebuild failed: index locked',
@@ -763,14 +783,18 @@ describe('host sync routes', () => {
       }),
     ).resolves.toMatchObject({ id: 'code:p1' });
     recorded = [];
-    const result = await client.syncFolders('r1', {
-      projectId: 'p1',
-      kind: 'git',
-      type: 'receiveonly',
-      peerDeviceId: HOME_ID,
-      ignores: ['*.lock'],
-      paused: true,
-    });
+    const result = await client.syncFolders(
+      'r1',
+      {
+        projectId: 'p1',
+        kind: 'git',
+        type: 'receiveonly',
+        peerDeviceId: HOME_ID,
+        ignores: ['*.lock'],
+        paused: true,
+      },
+      INITIAL_GIT_FENCE,
+    );
     expect(result).toMatchObject({ id: 'git:p1', path: join(projects.p1.rootPath, '.git') });
     expect(recorded[0].body).toMatchObject({
       maxConflicts: 0,
@@ -778,10 +802,12 @@ describe('host sync routes', () => {
     });
     expect(existsSync(join(projects.p1.rootPath, '.git', '.git'))).toBe(false);
     recorded = [];
-    await client.syncFolderType('r1', 'git:p1', {
-      type: 'sendonly',
-      ignores: ['*.lock', '/hooks', '/index'],
-    });
+    await client.syncFolderType(
+      'r1',
+      'git:p1',
+      { type: 'sendonly', ignores: ['*.lock', '/hooks', '/index'] },
+      INITIAL_GIT_FENCE,
+    );
     expect(recorded[0]).toMatchObject({
       method: 'POST',
       url: '/rest/db/ignores?folder=git%3Ap1',
@@ -792,7 +818,7 @@ describe('host sync routes', () => {
       body: { type: 'sendonly', fsWatcherDelayS: 1 },
     });
     await expect(
-      client.syncFolderType('r1', 'git:gone', { type: 'receiveonly' }),
+      client.syncFolderType('r1', 'git:gone', { type: 'receiveonly' }, INITIAL_GIT_FENCE),
     ).rejects.toMatchObject({ status: 404 });
   });
 
@@ -834,6 +860,8 @@ describe('host sync routes', () => {
       needTotalItems: 0,
       needBytes: 0,
       receiveOnlyChangedFiles: 1,
+      receiveOnlyChangedDeletes: 1,
+      receiveOnlyChangedSymlinks: 1,
       peer: {
         deviceId: HOME_ID,
         completion: 100,
@@ -954,10 +982,10 @@ describe('host sync routes', () => {
       url: '/api/host/sync/folders/code%3Ap1/override',
     });
     expect(overridden.statusCode).toBe(204);
-    await client.syncOverride('r1', 'git:p1');
+    await client.syncOverride('r1', 'git:p1', INITIAL_GIT_FENCE);
     expect(await client.syncLocalChanges('r1', 'code:p1')).toEqual({
-      count: 1,
-      sample: ['edited.txt'],
+      count: 3,
+      sample: ['edited.txt', 'deleted.txt', 'link'],
     });
     await client.syncRevert('r1', 'code:p1');
     await client.syncRemoveFolder('r1', 'code:p1');

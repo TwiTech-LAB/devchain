@@ -1,6 +1,8 @@
 import Database from 'better-sqlite3';
 import type { SettingsService } from '../../settings/services/settings.service';
 import { PresetSettingsDelegate } from '../../settings/local/delegates/preset-settings.delegate';
+import { renameProviderConfigInProjectPresets } from '../../settings/local/project-preset-references';
+import { assertProjectMapsReadable } from '../../settings/local/project-settings-slices';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 import {
   applyAgentConfigs,
@@ -28,6 +30,7 @@ describe('project-presets.helpers', () => {
   let settings: {
     getProjectPresets: jest.Mock;
     setProjectActivePreset: jest.Mock;
+    assertProjectMapsReadable: jest.Mock;
   };
   let teamsService: {
     listTeams: jest.Mock;
@@ -47,6 +50,7 @@ describe('project-presets.helpers', () => {
     settings = {
       getProjectPresets: jest.fn(),
       setProjectActivePreset: jest.fn().mockResolvedValue(undefined),
+      assertProjectMapsReadable: jest.fn(),
     };
     teamsService = { listTeams: jest.fn(), getTeam: jest.fn(), updateTeam: jest.fn() };
   });
@@ -152,12 +156,13 @@ describe('project-presets.helpers', () => {
             ],
           },
         ]);
-        await presetDelegate.renameProviderConfigInProjectPresets(projectId, {
-          profileId: 'profile-1',
-          oldName: 'Old Config',
-          newName: 'New Config',
-          agents: [{ name: 'Coder', profileId: 'profile-1' }],
-        });
+        db.transaction(() =>
+          renameProviderConfigInProjectPresets(db, projectId, {
+            oldName: 'Old Config',
+            newName: 'New Config',
+            agentNames: ['Coder'],
+          }),
+        )();
 
         storage.listAgents.mockResolvedValue({
           items: [
@@ -211,6 +216,8 @@ describe('project-presets.helpers', () => {
           settings: {
             getProjectPresets: (id: string) => presetDelegate.getProjectPresets(id),
             setProjectActivePreset: settings.setProjectActivePreset,
+            assertProjectMapsReadable: (keys: Parameters<typeof assertProjectMapsReadable>[1]) =>
+              assertProjectMapsReadable(db, keys),
           } as unknown as SettingsService,
         });
 

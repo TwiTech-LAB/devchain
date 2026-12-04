@@ -327,6 +327,8 @@ export class FakeFileSyncService
       needTotalItems: need.needItems,
       needBytes: need.needBytes,
       receiveOnlyChangedFiles: this.receiveOnlyChanges.get(folderId)?.count ?? 0,
+      receiveOnlyChangedDeletes: 0,
+      receiveOnlyChangedSymlinks: 0,
       peer: peerDeviceId
         ? {
             deviceId: peerDeviceId,
@@ -380,7 +382,8 @@ export class FakeFileSyncService
       : { baselineOverCap: false, paths: [] };
   }
 
-  async revertLocalChanges(folderId: string): Promise<void> {
+  async revertLocalChanges(folderId: string, beforeSend?: () => void): Promise<void> {
+    beforeSend?.();
     this.require(folderId);
     this.receiveOnlyChanges.delete(folderId);
   }

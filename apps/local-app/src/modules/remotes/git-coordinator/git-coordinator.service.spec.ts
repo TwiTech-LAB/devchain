@@ -541,7 +541,7 @@ describe('GitCoordinatorService admission', () => {
     await second;
   });
 
-  it.each(['home', 'hold', 'transition', 'idle'])(
+  it.each(['home', 'hold', 'transition', 'closed', 'idle'])(
     'only runs foreground VM gc when idle (%s)',
     async (state) => {
       const record = state === 'home' ? home() : fresh();
@@ -549,6 +549,7 @@ describe('GitCoordinatorService admission', () => {
         record.vmHolds.hold = { pid: 123, processStartTime: 'boot:10', startedAt: 1 };
       if (state === 'transition')
         record.transition = { kind: 'handover', id: 'h', phase: 'draining', lease: 200_000 };
+      if (state === 'closed') record.closed = true;
       records.set('p', record);
       expect(await service.idleGc('p')).toBe(state === 'idle');
       if (state === 'idle')

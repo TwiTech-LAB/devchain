@@ -8,6 +8,7 @@ import {
   Param,
   Body,
   Query,
+  Res,
   Inject,
   HttpCode,
   HttpStatus,
@@ -15,6 +16,7 @@ import {
   NotFoundException,
   ConflictException,
 } from '@nestjs/common';
+import type { FastifyReply } from 'fastify';
 import {
   StorageService,
   STORAGE_SERVICE,
@@ -26,8 +28,10 @@ import {
 } from '../../storage/interfaces/storage.interface';
 import { UpdateProject, Project } from '../../storage/models/domain.models';
 import { z } from 'zod';
-import { PresetTeamConfigsSchema } from '@devchain/shared';
+import { presetNameKey, PresetTeamConfigsSchema } from '@devchain/shared';
 import { createLogger } from '../../../common/logging/logger';
+import { PresetNameConflictError, PresetNotFoundError } from '../../../common/errors/error-types';
+import { SCHEDULE_DELETIONS_CHANGED } from '../../../common/project-replace.contract';
 import {
   SLUG_PATTERN,
   SEMVER_PATTERN,
@@ -157,6 +161,16 @@ const TeamOverridesSchema = z
   .optional();
 
 const StatusMappingsSchema = z.record(z.string().min(1), z.string().min(1)).optional();
+const ExpectedDeletedScheduleIdsSchema = z.array(z.string().min(1)).optional();
+
+const PRESET_OR_OVERRIDES = {
+  predicate: ({ presetName, agentOverrides }: { presetName?: string; agentOverrides?: unknown }) =>
+    !(presetName && agentOverrides),
+  issue: {
+    message: 'Provide either presetName or agentOverrides, but not both',
+    path: ['agentOverrides'],
+  },
+};
 
 const UpgradeTemplateRequestSchema = z
   .object({
@@ -168,11 +182,9 @@ const UpgradeTemplateRequestSchema = z
     teamOverrides: TeamOverridesSchema,
     statusMappings: StatusMappingsSchema,
     preserveTeamSetup: PreserveTeamSetupSchema.optional(),
+    expectedDeletedScheduleIds: ExpectedDeletedScheduleIdsSchema,
   })
-  .refine((data) => !(data.presetName && data.agentOverrides), {
-    message: 'Provide either presetName or agentOverrides, but not both',
-    path: ['agentOverrides'],
-  })
+  .refine(PRESET_OR_OVERRIDES.predicate, PRESET_OR_OVERRIDES.issue)
   .refine((data) => !mixesPreserveTeamSetup(data), {
     message: PRESERVE_SETUP_EXCLUSIVE_MESSAGE,
     path: ['preserveTeamSetup'],
@@ -439,14 +451,18 @@ export class ProjectsController {
 
   @Post(':id/upgrade-template')
   @HttpCode(HttpStatus.OK)
-  async upgradeTemplate(@Param('id') id: string, @Body() body: UpgradeTemplateDto) {
+  async upgradeTemplate(
+    @Param('id') id: string,
+    @Body() body: UpgradeTemplateDto,
+    @Res({ passthrough: true }) reply?: FastifyReply,
+  ) {
     logger.info({ projectId: id }, 'POST /api/projects/:id/upgrade-template');
     const parsed = parseRequestBody(
       UpgradeTemplateRequestSchema,
       body,
       'Invalid template upgrade request',
     );
-    return this.templateUpgrade.upgradeProject({
+    const result = await this.templateUpgrade.upgradeProject({
       projectId: id,
       targetVersion: parsed.targetVersion,
       ...(parsed.selectedProviderNames !== undefined
@@ -460,7 +476,12 @@ export class ProjectsController {
       ...(parsed.teamOverrides !== undefined ? { teamOverrides: parsed.teamOverrides } : {}),
       ...(parsed.statusMappings !== undefined ? { statusMappings: parsed.statusMappings } : {}),
       ...(parsed.preserveTeamSetup ? { preserveTeamSetup: parsed.preserveTeamSetup } : {}),
+      ...(parsed.expectedDeletedScheduleIds !== undefined
+        ? { expectedDeletedScheduleIds: parsed.expectedDeletedScheduleIds }
+        : {}),
     });
+    if (result.code === SCHEDULE_DELETIONS_CHANGED) reply?.code(HttpStatus.CONFLICT);
+    return result;
   }
 
   @Post(':id/upgrade-template/preview')
@@ -500,8 +521,8 @@ export class ProjectsController {
       throw new NotFoundException(`Backup ${parsed.backupId} not found for project ${id}`);
     }
 
-    await this.templateUpgrade.restoreBackup(parsed.backupId);
-    return { success: true, message: 'Backup restored successfully' };
+    const result = await this.templateUpgrade.restoreBackup(parsed.backupId);
+    return { success: true, message: 'Backup restored successfully', ...result };
   }
 
   @Get(':id/template-backup/:backupId')
@@ -617,7 +638,7 @@ export class ProjectsController {
 
   @Post('from-template')
   @HttpCode(HttpStatus.CREATED)
-  async createProjectFromTemplate(@Body() body: unknown) {
+  async createProjectFromTemplate(@Body() body: unknown, @Res() reply?: FastifyReply) {
     logger.info('POST /api/projects/from-template');
 
     // Support slug/templateId (registry/bundled) OR templatePath (file-based)
@@ -675,10 +696,7 @@ export class ProjectsController {
           path: ['version'],
         },
       )
-      .refine((data) => !(data.presetName && data.agentOverrides), {
-        message: 'Provide either presetName or agentOverrides, but not both',
-        path: ['agentOverrides'],
-      });
+      .refine(PRESET_OR_OVERRIDES.predicate, PRESET_OR_OVERRIDES.issue);
 
     const parsed = CreateFromTemplateSchema.parse(body);
 
@@ -719,7 +737,12 @@ export class ProjectsController {
             : {}),
           ...(parsed.teamOverrides ? { teamOverrides: parsed.teamOverrides } : {}),
         };
-    return this.projects.createFromTemplate(input);
+    const result = await this.projects.createFromTemplate(input);
+    if (result && 'providerMappingRequired' in result && result.providerMappingRequired.canImport) {
+      reply?.code(HttpStatus.BAD_REQUEST);
+    }
+    reply?.send(result);
+    return result;
   }
 
   @Put(':id')
@@ -771,15 +794,14 @@ export class ProjectsController {
       agentOverrides?: unknown;
       selectedProviderNames?: unknown;
       preserveTeamSetup?: unknown;
+      expectedDeletedScheduleIds?: unknown;
       [key: string]: unknown;
     },
+    @Res() reply?: FastifyReply,
   ) {
     logger.info({ projectId: id, dryRun }, 'POST /api/projects/:id/import');
     const isDryRun = (dryRun ?? '').toString().toLowerCase() === 'true';
-    // Strip control fields (statusMappings/familyProviderMappings/teamOverrides/agentOverrides/
-    // presetName/selectedProviderNames/preserveTeamSetup) so ONLY the template export reaches `...payload` →
-    // ExportSchema.parse. Without this explicit destructure the catch-all `...payload` would
-    // silently swallow these control fields into the template.
+    // Keep request controls outside the template payload passed to ExportSchema.parse.
     const {
       statusMappings,
       familyProviderMappings: rawMappings,
@@ -788,6 +810,7 @@ export class ProjectsController {
       agentOverrides: rawAgentOverrides,
       selectedProviderNames: rawSelectedProviderNames,
       preserveTeamSetup: rawPreserveTeamSetup,
+      expectedDeletedScheduleIds: rawExpectedDeletedScheduleIds,
       ...payload
     } = body ?? {};
 
@@ -802,6 +825,11 @@ export class ProjectsController {
             rawPreserveTeamSetup,
             'Invalid preserveTeamSetup',
           );
+    const expectedDeletedScheduleIds = parseRequestBody(
+      ExpectedDeletedScheduleIdsSchema,
+      rawExpectedDeletedScheduleIds,
+      'Invalid expectedDeletedScheduleIds',
+    );
 
     // Validate familyProviderMappings if provided
     let familyProviderMappings: Record<string, string> | undefined;
@@ -832,7 +860,7 @@ export class ProjectsController {
     // presetName XOR agentOverrides: both paths configure the same imported agents, so accepting
     // both would make the final selection order-dependent.
     if (rawPresetName !== undefined && rawAgentOverrides !== undefined) {
-      throw new BadRequestException('Provide either presetName or agentOverrides, but not both');
+      throw new BadRequestException(PRESET_OR_OVERRIDES.issue.message);
     }
 
     let presetName: ImportProjectInput['presetName'];
@@ -872,7 +900,7 @@ export class ProjectsController {
       selectedProviderNames = normalizeSelectedProviderNames(parseResult.data);
     }
 
-    return this.projects.importProject({
+    const result = await this.projects.importProject({
       projectId: id,
       payload,
       dryRun: isDryRun,
@@ -883,7 +911,24 @@ export class ProjectsController {
       ...(selectedProviderNames ? { selectedProviderNames } : {}),
       ...(teamOverrides ? { teamOverrides } : {}),
       ...(preserveTeamSetup ? { preserveTeamSetup } : {}),
+      ...(expectedDeletedScheduleIds !== undefined ? { expectedDeletedScheduleIds } : {}),
     });
+    if ('code' in result && result.code === SCHEDULE_DELETIONS_CHANGED) {
+      reply?.code(HttpStatus.CONFLICT);
+    } else if (
+      (!isDryRun && 'readiness' in result && result.readiness?.ready === false) ||
+      (isDryRun &&
+        !preserveTeamSetup &&
+        'providerMappingRequired' in result &&
+        result.providerMappingRequired?.canImport &&
+        result.providerMappingRequired.familyAlternatives.some(
+          (family) => !family.defaultProviderAvailable,
+        ))
+    ) {
+      reply?.code(HttpStatus.BAD_REQUEST);
+    }
+    reply?.send(result);
+    return result;
   }
 
   /**
@@ -898,14 +943,18 @@ export class ProjectsController {
     // Verify project exists - let NestJS error filter handle NotFoundException → 404
     await this.storage.getProject(id);
 
-    // Get presets from settings
-    const presets = this.settings.getProjectPresets(id);
+    const listing = this.settings.readProjectPresets(id);
+    const presets = listing?.presets ?? [];
 
-    // Get stored activePreset with drift validation
     let activePreset: string | null = this.settings.getProjectActivePreset(id);
 
-    // Validate on read: check if stored activePreset still matches current config (case-insensitive lookup)
-    if (activePreset) {
+    // An unparsed entry with an unknown or matching name could still own the marker.
+    if (
+      activePreset &&
+      listing &&
+      !listing.unparsedNameKeys.has(null) &&
+      !listing.unparsedNameKeys.has(presetNameKey(activePreset))
+    ) {
       const activePresetLower = activePreset.toLowerCase();
       const activePresetObj = presets.find((p) => p.name.toLowerCase() === activePresetLower);
       if (activePresetObj) {
@@ -990,8 +1039,7 @@ export class ProjectsController {
     try {
       return await this.settings.createProjectPreset(id, preset);
     } catch (error) {
-      // Handle conflict (duplicate name)
-      if (error instanceof Error && error.message.includes('already exists')) {
+      if (error instanceof PresetNameConflictError) {
         throw new ConflictException(error.message);
       }
       throw error;
@@ -1038,14 +1086,11 @@ export class ProjectsController {
     try {
       await this.settings.updateProjectPreset(id, presetName, updates);
     } catch (error) {
-      // Handle conflict (name already exists) or not found
-      if (error instanceof Error) {
-        if (error.message.includes('already exists')) {
-          throw new ConflictException(error.message);
-        }
-        if (error.message.includes('not found')) {
-          throw new NotFoundException(error.message);
-        }
+      if (error instanceof PresetNameConflictError) {
+        throw new ConflictException(error.message);
+      }
+      if (error instanceof PresetNotFoundError) {
+        throw new NotFoundException(error.message);
       }
       throw error;
     }
@@ -1097,8 +1142,7 @@ export class ProjectsController {
     try {
       await this.settings.deleteProjectPreset(id, presetName);
     } catch (error) {
-      // Handle not found
-      if (error instanceof Error && error.message.includes('not found')) {
+      if (error instanceof PresetNotFoundError) {
         throw new NotFoundException(error.message);
       }
       throw error;

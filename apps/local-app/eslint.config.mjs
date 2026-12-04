@@ -10,6 +10,22 @@ const LEGACY_BARE_FETCH_FILES = [];
 
 const UI_TEST_FILES = ['src/ui/**/*.spec.{ts,tsx}', 'src/ui/**/*.test.{ts,tsx}'];
 
+const VOID_CALLBACK_PROMISE_RULE = [
+  'error',
+  {
+    checksConditionals: false,
+    checksSpreads: false,
+    checksVoidReturn: {
+      arguments: true,
+      attributes: false,
+      inheritedMethods: false,
+      properties: false,
+      returns: false,
+      variables: false,
+    },
+  },
+];
+
 const BARE_FETCH_MESSAGE =
   'Use apiFetch/useFetchFactory from src/ui/lib/api-transport.ts so the request reaches the right backend.';
 
@@ -44,6 +60,26 @@ export default defineConfig(
       ],
       'no-loss-of-precision': 'error',
     },
+  },
+  {
+    files: [
+      'src/modules/{storage,projects,teams,settings,watchers,subscribers,scheduled-epics}/**/*.ts',
+      'src/modules/{epics,remotes/host}/**/*.ts',
+    ],
+    ignores: ['**/*.spec.ts', '**/*.test.ts'],
+    rules: {
+      '@typescript-eslint/no-floating-promises': 'error',
+    },
+  },
+  {
+    files: ['src/modules/**/*.ts'],
+    ignores: ['**/*.spec.ts', '**/*.test.ts'],
+    rules: { '@typescript-eslint/no-misused-promises': VOID_CALLBACK_PROMISE_RULE },
+  },
+  {
+    files: ['src/modules/storage/db/transaction-runner.spec.ts'],
+    linterOptions: { reportUnusedDisableDirectives: 'error' },
+    rules: { '@typescript-eslint/no-misused-promises': VOID_CALLBACK_PROMISE_RULE },
   },
   {
     files: ['src/ui/**/*.{ts,tsx}'],

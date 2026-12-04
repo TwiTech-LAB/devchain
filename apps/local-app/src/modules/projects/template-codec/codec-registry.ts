@@ -31,7 +31,7 @@ import type { TemplateSectionCodec } from './template-section-codec';
  * (reads agentNameToId + profileNameToId); teams reads all of profiles'/agents' maps and
  * requiresState `agentsPersisted`; scheduledEpics reads agentNameToId + the statuses map and
  * requiresState `epicsLoaded`; projectSettings reads createdPrompts/promptIdMap (prompts) and
- * templateLabelToStatusId (statuses); providerSettings reads nothing (resolved against live
+ * resolveStatusId (statuses); providerSettings reads nothing (resolved against live
  * provider storage); vaultAccess must stay last (see its codec header). Stage numbers track
  * docs/template-roundtrip-compatibility-matrix.md.
  */

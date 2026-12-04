@@ -9,9 +9,18 @@ import type {
   AgentProfileStorage,
   AgentStorage,
   ProfileProviderConfigStorage,
+  TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
 import type { TeamsService } from '../../teams/services/teams.service';
+import {
+  runSectionAsync,
+  runSectionSync,
+  sectionResult,
+  type ImmediateOrAsync,
+  type SectionProgram,
+} from '../template-codec/section-program';
 import { buildProviderConfigLookupKey } from './profile-mapping.helpers';
+import { ALL_PROJECT_ROWS } from './project-list-options';
 
 const logger = createLogger('ProjectsService');
 
@@ -34,6 +43,45 @@ interface PresetDeps extends PresetMatchDeps {
   eventsService?: Pick<EventsService, 'publish'>;
 }
 
+type PresetReader = {
+  storage: ImmediateOrAsync<
+    Pick<
+      PresetMatchDeps['storage'],
+      'listAgents' | 'listAgentProfiles' | 'listProfileProviderConfigsByProfile'
+    >
+  >;
+  teamsService: {
+    listTeams: TeamsService['listTeams'] | TeamsService['listTeamsSync'];
+    getTeam: TeamsService['getTeam'] | TeamsService['getTeamSync'];
+  };
+};
+
+interface SyncPresetDeps {
+  storage: Pick<
+    TransactionalStorage,
+    | 'listAgentsSync'
+    | 'listAgentProfilesSync'
+    | 'listProfileProviderConfigsByProfileSync'
+    | 'updateAgentInTransaction'
+  >;
+  teamsService: Pick<
+    TeamsService,
+    'listTeamsSync' | 'getTeamSync' | 'applyPresetTeamSelectionsInTransaction'
+  >;
+  settings: Pick<
+    SettingsService,
+    'getProjectPresets' | 'assertProjectMapsReadable' | 'setProjectActivePresetInTransaction'
+  >;
+}
+
+function syncPresetStorage(storage: SyncPresetDeps['storage']) {
+  return {
+    listAgents: storage.listAgentsSync,
+    listAgentProfiles: storage.listAgentProfilesSync,
+    listProfileProviderConfigsByProfile: storage.listProfileProviderConfigsByProfileSync,
+  };
+}
+
 export interface ApplyPresetResult {
   applied: number;
   warnings: string[];
@@ -50,23 +98,46 @@ export type ApplyPresetFn = (
 type TeamDetails = NonNullable<Awaited<ReturnType<TeamsService['getTeam']>>>;
 type PresetTeamEntry = PresetTeamConfigs[number];
 
-async function loadPresetTeamLookups(projectId: string, deps: PresetMatchDeps) {
-  const [teams, profiles] = await Promise.all([
-    deps.teamsService.listTeams(projectId, { limit: Number.MAX_SAFE_INTEGER }),
-    deps.storage.listAgentProfiles({ projectId, limit: Number.MAX_SAFE_INTEGER }),
-  ]);
+interface PlannedAgentUpdate {
+  agentId: string;
+  agentName: string;
+  changes: {
+    providerConfigId: string;
+    modelOverride?: string | null;
+    effortOverride?: string | null;
+  };
+}
+
+interface PlannedTeamEntry {
+  teamName: string;
+  warnings: string[];
+  update?: { teamId: string; profileConfigSelections: TeamDetails['profileConfigSelections'] };
+}
+
+function* loadPresetTeamLookups(
+  projectId: string,
+  deps: PresetReader,
+): SectionProgram<{ teamIds: Map<string, string>; profileIds: Map<string, string> }> {
+  const teams = yield* sectionResult(deps.teamsService.listTeams(projectId, ALL_PROJECT_ROWS));
+  const profiles = yield* sectionResult(
+    deps.storage.listAgentProfiles({ projectId, ...ALL_PROJECT_ROWS }),
+  );
   return {
     teamIds: buildNameToIdMap(teams.items),
     profileIds: buildNameToIdMap(profiles.items),
   };
 }
 
-async function resolveTeamSelections(
+function* resolveTeamSelections(
   entry: PresetTeamEntry,
   team: TeamDetails,
   profileIds: ReadonlyMap<string, string>,
-  storage: ProfileProviderConfigStorage,
-) {
+  storage: Pick<PresetReader['storage'], 'listProfileProviderConfigsByProfile'>,
+): SectionProgram<{
+  selections: Map<string, Set<string>>;
+  warnings: string[];
+  currentSelections: Map<string, string[]>;
+}> {
   const linkedProfileIds = new Set(team.profileIds);
   const selections = new Map<string, Set<string>>();
   const warnings: string[] = [];
@@ -80,7 +151,7 @@ async function resolveTeamSelections(
       continue;
     }
 
-    const configs = await storage.listProfileProviderConfigsByProfile(profileId);
+    const configs = yield* sectionResult(storage.listProfileProviderConfigsByProfile(profileId));
     const configIdsByName = new Map(
       configs.map((config) => [presetNameKey(config.name), config.id]),
     );
@@ -160,17 +231,14 @@ export async function doesProjectMatchPresetWithHelper(
 
   if (!preset.teamConfigs?.length) return true;
 
-  const { teamIds, profileIds } = await loadPresetTeamLookups(projectId, deps);
+  const { teamIds, profileIds } = await runSectionAsync(loadPresetTeamLookups(projectId, deps));
   for (const [teamName, entry] of firstPresetTeamEntries(preset.teamConfigs)) {
     const teamId = teamIds.get(teamName);
     const team = teamId ? await deps.teamsService.getTeam(teamId) : null;
     if (!team) return false;
 
-    const { selections, warnings, currentSelections } = await resolveTeamSelections(
-      entry,
-      team,
-      profileIds,
-      deps.storage,
+    const { selections, warnings, currentSelections } = await runSectionAsync(
+      resolveTeamSelections(entry, team, profileIds, deps.storage),
     );
     if (warnings.length > 0) return false;
 
@@ -190,13 +258,7 @@ export async function doesProjectMatchPresetWithHelper(
 }
 
 /**
- * Apply an array of per-agent provider-config assignments (+ optional model/effort overrides)
- * to a project. This is the shared inner loop behind BOTH stored-preset application
- * (`applyPresetWithHelper`) and the wizard/API `agentOverrides` path (create + import).
- *
- * It NEVER touches active-preset state — that is a preset-name-only concern owned by
- * `applyPresetWithHelper`. Unknown agent / unknown provider-config names are surfaced as
- * warnings (not silent) and that agentConfig is skipped, mirroring preset-apply semantics.
+ * Apply the wizard/API's per-agent overrides using the same resolution as stored presets.
  * Override semantics: `undefined` = preserve existing, `null` = clear.
  */
 export async function applyAgentConfigs(
@@ -205,82 +267,95 @@ export async function applyAgentConfigs(
   deps: Pick<PresetDeps, 'storage' | 'eventsService'>,
   nameMaps?: ApplyPresetNameMaps,
 ): Promise<{ applied: number; warnings: string[] }> {
-  const warnings: string[] = [];
+  const { updates, warnings } = await runSectionAsync(
+    planAgentUpdates(projectId, agentConfigs, deps.storage, nameMaps),
+  );
+  await applyPlannedAgentUpdates(projectId, updates, deps);
+  return { applied: updates.length, warnings };
+}
 
-  const agentsRes = await deps.storage.listAgents(projectId, { limit: 1000, offset: 0 });
+function* planAgentUpdates(
+  projectId: string,
+  agentConfigs: PresetAgentConfig[],
+  storage: Pick<
+    PresetReader['storage'],
+    'listAgents' | 'listAgentProfiles' | 'listProfileProviderConfigsByProfile'
+  >,
+  nameMaps?: ApplyPresetNameMaps,
+): SectionProgram<{ updates: PlannedAgentUpdate[]; warnings: string[] }> {
+  const warnings: string[] = [];
+  const updates: PlannedAgentUpdate[] = [];
+
+  const agentsRes = yield* sectionResult(storage.listAgents(projectId, ALL_PROJECT_ROWS));
   const agentNameToId = nameMaps?.agentNameToId ?? buildNameToIdMap(agentsRes.items);
   const configLookupMap =
-    nameMaps?.configLookupMap ?? (await buildProjectConfigLookupMap(projectId, deps.storage));
-
-  let applied = 0;
+    nameMaps?.configLookupMap ?? (yield* buildProjectConfigLookupMap(projectId, storage));
   const agentsById = new Map(agentsRes.items.map((agent) => [agent.id, agent]));
 
+  for (const { agentName, providerConfigName, modelOverride, effortOverride } of agentConfigs) {
+    const agentId = agentNameToId.get(presetNameKey(agentName));
+    if (!agentId) {
+      warnings.push(`Agent "${agentName}" not found in project`);
+      continue;
+    }
+
+    const agent = agentsById.get(agentId);
+    if (!agent) continue;
+
+    const providerConfigId = configLookupMap.get(
+      buildProviderConfigLookupKey(agent.profileId, providerConfigName),
+    );
+    if (!providerConfigId) {
+      warnings.push(`Provider config "${providerConfigName}" not found for agent "${agentName}"`);
+      continue;
+    }
+
+    const changes: PlannedAgentUpdate['changes'] = { providerConfigId };
+    if (modelOverride !== undefined) changes.modelOverride = modelOverride;
+    if (effortOverride !== undefined) changes.effortOverride = effortOverride;
+    updates.push({ agentId, agentName, changes });
+  }
+
+  return { updates, warnings };
+}
+
+async function applyPlannedAgentUpdates(
+  projectId: string,
+  updates: PlannedAgentUpdate[],
+  deps: Pick<PresetDeps, 'storage' | 'eventsService'>,
+): Promise<void> {
   // Repeated entries may name the same agent: one event per agent, sent after the loop so it
   // carries the final values. Writes that committed before a failed one still get theirs.
   const updatedAgentIds = new Set<string>();
   try {
-    for (const agentConfig of agentConfigs) {
-      const agentId = agentNameToId.get(presetNameKey(agentConfig.agentName));
-      if (!agentId) {
-        warnings.push(`Agent "${agentConfig.agentName}" not found in project`);
-        continue;
-      }
-
-      const agent = agentsById.get(agentId);
-      if (!agent) {
-        continue;
-      }
-
-      const lookupKey = buildProviderConfigLookupKey(
-        agent.profileId,
-        agentConfig.providerConfigName,
-      );
-      const providerConfigId = configLookupMap.get(lookupKey);
-
-      if (!providerConfigId) {
-        warnings.push(
-          `Provider config "${agentConfig.providerConfigName}" not found for agent "${agentConfig.agentName}"`,
-        );
-        continue;
-      }
-
-      const updatePayload: {
-        providerConfigId: string;
-        modelOverride?: string | null;
-        effortOverride?: string | null;
-      } = {
-        providerConfigId,
-      };
-      if (agentConfig.modelOverride !== undefined) {
-        updatePayload.modelOverride = agentConfig.modelOverride;
-      }
-      if (agentConfig.effortOverride !== undefined) {
-        updatePayload.effortOverride = agentConfig.effortOverride;
-      }
-      await deps.storage.updateAgent(agentId, updatePayload);
-      applied++;
-      updatedAgentIds.add(agentId);
-      logger.debug(
-        {
-          projectId,
-          agentId,
-          agentName: agentConfig.agentName,
-          providerConfigId,
-          ...(agentConfig.modelOverride !== undefined
-            ? { modelOverride: agentConfig.modelOverride }
-            : {}),
-          ...(agentConfig.effortOverride !== undefined
-            ? { effortOverride: agentConfig.effortOverride }
-            : {}),
-        },
-        'Applied agent config: updated agent provider config and overrides',
-      );
-    }
+    await runSectionAsync(
+      writeAgentUpdates(
+        projectId,
+        updates,
+        (agentId, changes) => deps.storage.updateAgent(agentId, changes),
+        updatedAgentIds,
+      ),
+    );
   } finally {
     await publishAgentsUpdated(deps.eventsService, projectId, updatedAgentIds);
   }
+}
 
-  return { applied, warnings };
+/** Write each planned agent update in order, and add each written agent to `updatedAgentIds`. */
+function* writeAgentUpdates(
+  projectId: string,
+  updates: PlannedAgentUpdate[],
+  update: (agentId: string, changes: PlannedAgentUpdate['changes']) => unknown,
+  updatedAgentIds: Set<string>,
+): SectionProgram<void> {
+  for (const { agentId, agentName, changes } of updates) {
+    yield* sectionResult(update(agentId, changes));
+    updatedAgentIds.add(agentId);
+    logger.debug(
+      { projectId, agentId, agentName, ...changes },
+      'Applied agent config: updated agent provider config and overrides',
+    );
+  }
 }
 
 export async function applyPresetWithHelper(
@@ -292,7 +367,41 @@ export async function applyPresetWithHelper(
 ): Promise<ApplyPresetResult> {
   logger.info({ projectId, presetName }, 'applyPreset');
 
-  const presets = deps.settings.getProjectPresets(projectId);
+  const selectedPreset = requirePreset(projectId, presetName, deps.settings);
+  const { updates, warnings, teamEntries, fullMatch } = await runSectionAsync(
+    preparePresetUpdate(projectId, selectedPreset, deps, nameMaps, skipTeamNames),
+  );
+  if (fullMatch) {
+    deps.settings.assertProjectMapsReadable(['projectActivePresets']);
+  }
+
+  await applyPlannedAgentUpdates(projectId, updates, deps);
+  const applied = updates.length;
+  const teamsApplied = await runSectionAsync(
+    applyPlannedTeamEntries(
+      teamEntries,
+      (id, data) => deps.teamsService.updateTeam(id, data),
+      warnings,
+    ),
+  );
+  if (fullMatch && warnings.length === 0) {
+    await deps.settings.setProjectActivePreset(projectId, presetName);
+    logger.info({ projectId, presetName }, 'Active preset set (full match)');
+  }
+
+  logger.info(
+    { projectId, presetName, applied, teamsApplied, warnings: warnings.length },
+    'Preset applied',
+  );
+  return { applied, warnings, teamsApplied };
+}
+
+function requirePreset(
+  projectId: string,
+  presetName: string,
+  settings: Pick<SettingsService, 'getProjectPresets'>,
+): ProjectPreset {
+  const presets = settings.getProjectPresets(projectId);
   const selectedPreset = presets.find((preset) => preset.name === presetName);
 
   if (!selectedPreset) {
@@ -305,52 +414,135 @@ export async function applyPresetWithHelper(
     });
   }
 
-  const { applied, warnings } = await applyAgentConfigs(
-    projectId,
-    selectedPreset.agentConfigs,
-    deps,
-    nameMaps,
-  );
-
-  const teamsApplied = selectedPreset.teamConfigs?.length
-    ? await applyPresetTeams(projectId, selectedPreset.teamConfigs, deps, warnings, skipTeamNames)
-    : 0;
-  const fullMatch = warnings.length === 0 && applied === selectedPreset.agentConfigs.length;
-  if (fullMatch) {
-    await deps.settings.setProjectActivePreset(projectId, presetName);
-    logger.info({ projectId, presetName }, 'Active preset set (full match)');
-  }
-
-  logger.info(
-    { projectId, presetName, applied, teamsApplied, warnings: warnings.length },
-    'Preset applied',
-  );
-  return { applied, warnings, teamsApplied };
+  return selectedPreset;
 }
 
-async function applyPresetTeams(
+function* preparePresetUpdate(
+  projectId: string,
+  preset: ProjectPreset,
+  deps: PresetReader,
+  nameMaps?: ApplyPresetNameMaps,
+  skipTeamNames?: ReadonlySet<string>,
+): SectionProgram<{
+  updates: PlannedAgentUpdate[];
+  warnings: string[];
+  teamEntries: PlannedTeamEntry[];
+  fullMatch: boolean;
+}> {
+  const { updates, warnings } = yield* planAgentUpdates(
+    projectId,
+    preset.agentConfigs,
+    deps.storage,
+    nameMaps,
+  );
+  const teamEntries = preset.teamConfigs?.length
+    ? yield* planTeamEntries(projectId, preset.teamConfigs, deps, skipTeamNames)
+    : [];
+  const fullMatch =
+    updates.length === preset.agentConfigs.length &&
+    warnings.length === 0 &&
+    teamEntries.every((entry) => entry.warnings.length === 0);
+  return { updates, warnings, teamEntries, fullMatch };
+}
+
+function writeAgentUpdatesInTransaction(
+  projectId: string,
+  updates: PlannedAgentUpdate[],
+  storage: Pick<TransactionalStorage, 'updateAgentInTransaction'>,
+): Set<string> {
+  const updatedAgentIds = new Set<string>();
+  runSectionSync(
+    writeAgentUpdates(
+      projectId,
+      updates,
+      (agentId, changes) => storage.updateAgentInTransaction(agentId, changes),
+      updatedAgentIds,
+    ),
+  );
+  return updatedAgentIds;
+}
+
+export function applyAgentConfigsInTransaction(
+  projectId: string,
+  agentConfigs: PresetAgentConfig[],
+  storage: SyncPresetDeps['storage'],
+  nameMaps?: ApplyPresetNameMaps,
+) {
+  const { updates, warnings } = runSectionSync(
+    planAgentUpdates(projectId, agentConfigs, syncPresetStorage(storage), nameMaps),
+  );
+  const updatedAgentIds = writeAgentUpdatesInTransaction(projectId, updates, storage);
+  return { applied: updates.length, warnings, updatedAgentIds };
+}
+
+export function applyPresetInTransaction(
+  projectId: string,
+  presetName: string,
+  deps: SyncPresetDeps,
+  nameMaps?: ApplyPresetNameMaps,
+  skipTeamNames?: ReadonlySet<string>,
+  shouldAbortTeamUpdate?: (error: unknown) => boolean,
+) {
+  const preset = requirePreset(projectId, presetName, deps.settings);
+  const { updates, warnings, teamEntries, fullMatch } = runSectionSync(
+    preparePresetUpdate(
+      projectId,
+      preset,
+      {
+        storage: syncPresetStorage(deps.storage),
+        teamsService: {
+          listTeams: deps.teamsService.listTeamsSync.bind(deps.teamsService),
+          getTeam: deps.teamsService.getTeamSync.bind(deps.teamsService),
+        },
+      },
+      nameMaps,
+      skipTeamNames,
+    ),
+  );
+  if (fullMatch) deps.settings.assertProjectMapsReadable(['projectActivePresets']);
+  const updatedAgentIds = writeAgentUpdatesInTransaction(projectId, updates, deps.storage);
+  const teamsApplied = runSectionSync(
+    applyPlannedTeamEntries(
+      teamEntries,
+      (teamId, { profileConfigSelections }) =>
+        deps.teamsService.applyPresetTeamSelectionsInTransaction(
+          teamId,
+          profileConfigSelections ?? [],
+        ),
+      warnings,
+      shouldAbortTeamUpdate,
+    ),
+  );
+  if (fullMatch && warnings.length === 0) {
+    deps.settings.setProjectActivePresetInTransaction(projectId, presetName);
+  }
+  return { applied: updates.length, warnings, teamsApplied, updatedAgentIds };
+}
+
+function* planTeamEntries(
   projectId: string,
   teamConfigs: PresetTeamConfigs,
-  deps: PresetDeps,
-  warnings: string[],
+  deps: PresetReader,
   skipTeamNames?: ReadonlySet<string>,
-): Promise<number> {
-  const { teamIds, profileIds } = await loadPresetTeamLookups(projectId, deps);
+): SectionProgram<PlannedTeamEntry[]> {
+  const { teamIds, profileIds } = yield* loadPresetTeamLookups(projectId, deps);
   const skipped = new Set(Array.from(skipTeamNames ?? [], presetNameKey));
-  let applied = 0;
+  const entries: PlannedTeamEntry[] = [];
 
   for (const [teamName, entry] of firstPresetTeamEntries(teamConfigs)) {
     const teamId = teamIds.get(teamName);
     if (teamId && skipped.has(teamName)) continue;
 
-    const team = teamId ? await deps.teamsService.getTeam(teamId) : null;
+    const team = teamId ? yield* sectionResult(deps.teamsService.getTeam(teamId)) : null;
     if (!team) {
-      warnings.push(`Team "${entry.teamName}" not found in project`);
+      entries.push({
+        teamName: entry.teamName,
+        warnings: [`Team "${entry.teamName}" not found in project`],
+      });
       continue;
     }
 
-    const resolved = await resolveTeamSelections(entry, team, profileIds, deps.storage);
-    warnings.push(...resolved.warnings);
+    const resolved = yield* resolveTeamSelections(entry, team, profileIds, deps.storage);
 
     const profileConfigSelections: TeamDetails['profileConfigSelections'] = [];
     for (const [profileId, resolvedIds] of resolved.selections) {
@@ -360,10 +552,33 @@ async function applyPresetTeams(
       if (configIds?.length) profileConfigSelections.push({ profileId, configIds });
     }
 
+    entries.push({
+      teamName: entry.teamName,
+      warnings: resolved.warnings,
+      update: { teamId: team.id, profileConfigSelections },
+    });
+  }
+
+  return entries;
+}
+
+function* applyPlannedTeamEntries(
+  entries: PlannedTeamEntry[],
+  updateTeam: ImmediateOrAsync<Pick<TeamsService, 'updateTeam'>>['updateTeam'],
+  warnings: string[],
+  shouldAbortTeamUpdate?: (error: unknown) => boolean,
+): SectionProgram<number> {
+  let applied = 0;
+  for (const entry of entries) {
+    warnings.push(...entry.warnings);
+    if (!entry.update) continue;
+
+    const { teamId, profileConfigSelections } = entry.update;
     try {
-      await deps.teamsService.updateTeam(team.id, { profileConfigSelections });
+      yield* sectionResult(updateTeam(teamId, { profileConfigSelections }));
       applied++;
     } catch (error) {
+      if (shouldAbortTeamUpdate?.(error)) throw error;
       const message = error instanceof Error ? error.message : String(error);
       warnings.push(`Failed to apply preset to team "${entry.teamName}": ${message}`);
     }
@@ -380,20 +595,21 @@ function buildNameToIdMap(items: ReadonlyArray<{ id: string; name: string }>): M
   return map;
 }
 
-async function buildProjectConfigLookupMap(
+function* buildProjectConfigLookupMap(
   projectId: string,
-  storage: AgentProfileStorage & ProfileProviderConfigStorage,
-): Promise<Map<string, string>> {
+  storage: Pick<
+    PresetReader['storage'],
+    'listAgentProfiles' | 'listProfileProviderConfigsByProfile'
+  >,
+): SectionProgram<Map<string, string>> {
   const configLookupMap = new Map<string, string>();
 
-  const profilesRes = await storage.listAgentProfiles({
-    projectId,
-    limit: 1000,
-    offset: 0,
-  });
+  const profilesRes = yield* sectionResult(
+    storage.listAgentProfiles({ projectId, ...ALL_PROJECT_ROWS }),
+  );
 
   for (const profile of profilesRes.items) {
-    const configs = await storage.listProfileProviderConfigsByProfile(profile.id);
+    const configs = yield* sectionResult(storage.listProfileProviderConfigsByProfile(profile.id));
     for (const config of configs) {
       const lookupKey = buildProviderConfigLookupKey(profile.id, config.name);
       configLookupMap.set(lookupKey, config.id);

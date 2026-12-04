@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { NotFoundError } from '../../../common/errors/error-types';
 import { LocalStorageService } from './local-storage.service';
 import { importProjectWithHelper } from '../../projects/helpers/project-import';
 import { TeamsStore } from '../../teams/storage/teams.store';
@@ -86,18 +87,34 @@ describe('Teams Regression – Destructive Flows', () => {
   }
 
   describe('deleteAgent', () => {
-    it('disbands leadless teams that lose their final member', async () => {
+    it('reports the agent and affected teams, disbands the empty team, and refuses a repeat delete', async () => {
       const agentA = seedAgent('Agent-A');
+      const agentB = seedAgent('Agent-B');
       const teamId = seedTeam('Leadless Team', null, [agentA]);
+      const survivingTeamId = seedTeam('Shared Team', agentB, [agentA, agentB]);
 
       const team = sqlite
         .prepare('SELECT id, team_lead_agent_id FROM teams WHERE id = ?')
         .get(teamId) as { id: string; team_lead_agent_id: string | null };
       expect(team).toEqual({ id: teamId, team_lead_agent_id: null });
 
-      await expect(service.deleteAgent(agentA)).resolves.not.toThrow();
+      const deletion = await service.deleteAgent(agentA, { presets: 'remove' });
+      expect(deletion.agent).toEqual({ id: agentA, name: 'Agent-A', projectId });
+      expect(deletion.memberTeams).toHaveLength(2);
+      expect(deletion.memberTeams).toEqual(
+        expect.arrayContaining([
+          { id: teamId, name: 'Leadless Team', teamLeadAgentId: null, survived: false },
+          { id: survivingTeamId, name: 'Shared Team', teamLeadAgentId: agentB, survived: true },
+        ]),
+      );
+      await expect(service.deleteAgent(agentA, { presets: 'remove' })).rejects.toThrow(
+        NotFoundError,
+      );
 
       expect(sqlite.prepare('SELECT id FROM teams WHERE id = ?').get(teamId)).toBeUndefined();
+      expect(sqlite.prepare('SELECT id FROM teams WHERE id = ?').get(survivingTeamId)).toEqual({
+        id: survivingTeamId,
+      });
       expect(sqlite.prepare('SELECT * FROM team_members WHERE team_id = ?').all(teamId)).toEqual(
         [],
       );
@@ -114,7 +131,9 @@ describe('Teams Regression – Destructive Flows', () => {
       expect(preflight.team_lead_agent_id).toBe(agentA);
       sqlite.prepare('UPDATE teams SET team_lead_agent_id = ? WHERE id = ?').run(agentB, teamId);
 
-      await expect(service.deleteAgent(agentB, { protectTeamLead: true })).rejects.toMatchObject({
+      await expect(
+        service.deleteAgent(agentB, { presets: 'remove', protectTeamLead: true }),
+      ).rejects.toMatchObject({
         details: {
           code: 'AGENT_IS_TEAM_LEAD',
           agentId: agentB,
@@ -137,7 +156,7 @@ describe('Teams Regression – Destructive Flows', () => {
       seedTeam('Backend Team', agentA, [agentA, agentB]);
 
       // Deleting agentB (member, not lead) should succeed
-      await expect(service.deleteAgent(agentB)).resolves.not.toThrow();
+      await expect(service.deleteAgent(agentB, { presets: 'remove' })).resolves.not.toThrow();
 
       // Verify team still exists and agentB membership is gone (cascade)
       const members = sqlite.prepare('SELECT * FROM team_members').all();
@@ -150,7 +169,11 @@ describe('Teams Regression – Destructive Flows', () => {
       const teamId = seedTeam('Protected Leadless Team', null, [agentA]);
 
       await expect(
-        service.deleteAgent(agentA, { protectProjectOwner: true, protectTeamLead: true }),
+        service.deleteAgent(agentA, {
+          presets: 'remove',
+          protectProjectOwner: true,
+          protectTeamLead: true,
+        }),
       ).resolves.not.toThrow();
 
       expect(sqlite.prepare('SELECT id FROM agents WHERE id = ?').get(agentA)).toBeUndefined();
@@ -166,7 +189,7 @@ describe('Teams Regression – Destructive Flows', () => {
       const alphaTeamId = seedTeam('Alpha Team', agentA, [agentA, agentB]);
       const betaTeamId = seedTeam('Beta Team', agentB, [agentA, agentB]);
 
-      await expect(service.deleteAgent(agentA)).resolves.not.toThrow();
+      await expect(service.deleteAgent(agentA, { presets: 'remove' })).resolves.not.toThrow();
 
       const teams = sqlite
         .prepare('SELECT id, team_lead_agent_id FROM teams WHERE id IN (?, ?) ORDER BY id')
@@ -187,7 +210,7 @@ describe('Teams Regression – Destructive Flows', () => {
       const agentA = seedAgent('Agent-A');
       const teamId = seedTeam('Solo Team', agentA, [agentA]);
 
-      await expect(service.deleteAgent(agentA)).resolves.not.toThrow();
+      await expect(service.deleteAgent(agentA, { presets: 'remove' })).resolves.not.toThrow();
 
       expect(sqlite.prepare('SELECT id FROM teams WHERE id = ?').get(teamId)).toBeUndefined();
       expect(sqlite.prepare('SELECT * FROM team_members WHERE team_id = ?').all(teamId)).toEqual(
@@ -238,14 +261,33 @@ describe('Teams Regression – Destructive Flows', () => {
         {
           storage: service,
           settings: {
-            updateSettings: jest.fn().mockResolvedValue(undefined),
-            setProjectTemplateMetadata: jest.fn().mockResolvedValue(undefined),
-            mergeProjectTemplatePresets: jest.fn().mockResolvedValue(undefined),
+            setProjectSettingsInTransaction: jest.fn(),
+            readTemplatePlanSettings: jest.fn().mockReturnValue({}),
+            assertProjectMapsReadable: jest.fn(),
+            readStoredProjectPresets: jest.fn(),
+            setProjectTemplateMetadataInTransaction: jest.fn(),
+            mergeProjectTemplatePresetsInTransaction: jest.fn(),
           } as never,
-          watchersService: { deleteWatcher: jest.fn().mockResolvedValue(undefined) },
+          gate: { assertWritable: jest.fn() },
+          watchersService: {
+            createWatcherInTransaction: jest.fn(),
+            deleteWatcherInTransaction: jest.fn(),
+          },
           sessions: { getActiveSessionsForProject: () => [] },
-          cleanupTeamsForProject: (pid) => teamsStore.deleteTeamsByProject(pid),
+          teamsService: {
+            listTeams: async (pid) => ({ ...(await teamsStore.listTeams(pid)), items: [] }),
+            getTeam: teamsStore.getTeam.bind(teamsStore),
+            listTeamsSync: teamsStore.listTeamsSync.bind(teamsStore),
+            getTeamSync: teamsStore.getTeamSync.bind(teamsStore),
+            deleteTeamsByProjectInTransaction:
+              teamsStore.deleteTeamsByProjectInTransaction.bind(teamsStore),
+            createTeamInTransaction: teamsStore.createTeamInTransaction.bind(teamsStore),
+            createTeam: teamsStore.createTeam.bind(teamsStore),
+            deleteTeamsByIds: teamsStore.deleteTeamsByIds.bind(teamsStore),
+            applyPresetTeamSelectionsInTransaction: jest.fn(),
+          },
           unifiedTemplateService: {
+            hasVersion: () => false,
             getBundledTemplate: () => {
               throw new Error('not bundled');
             },
@@ -255,12 +297,7 @@ describe('Teams Regression – Destructive Flows', () => {
             missingProviders: [],
             canImport: true,
           }),
-          createWatchersFromPayload: async () => ({ created: 0, watcherIdMap: {} }),
-          createSubscribersFromPayload: async () => ({ created: 0, subscriberIdMap: {} }),
-          applyProjectSettings: async () => ({ initialPromptSet: false }),
           getImportErrorMessage: (e) => (e instanceof Error ? e.message : String(e)),
-          applyAgentConfigs: async () => ({ applied: 0, warnings: [] }),
-          applyPreset: async () => ({ applied: 0, warnings: [], teamsApplied: 0 }),
         },
       );
 

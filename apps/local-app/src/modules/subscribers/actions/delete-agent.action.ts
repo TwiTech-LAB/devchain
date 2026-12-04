@@ -15,7 +15,7 @@ export interface DeleteAgentTargetResult {
 }
 
 export interface DeleteAgentFailure extends DeleteAgentTargetResult {
-  stage: 'preflight' | 'session_termination' | 'deletion' | 'preset_cleanup';
+  stage: 'preflight' | 'session_termination' | 'deletion';
   error: string;
 }
 
@@ -221,18 +221,11 @@ export const deleteAgentAction: ActionDefinition = {
         }
 
         try {
-          const deletionResult = await teamsService.deleteAgentForAutomation({
+          await teamsService.deleteAgentForAutomation({
             projectId,
             agentId: target.id,
           });
           deleted.push(targetResult);
-          if (deletionResult?.presetCleanupError) {
-            failed.push({
-              ...targetResult,
-              stage: 'preset_cleanup',
-              error: `agent deleted, but project preset cleanup failed (${deletionResult.presetCleanupError})`,
-            });
-          }
         } catch (error) {
           failed.push({
             ...targetResult,

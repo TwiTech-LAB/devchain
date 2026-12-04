@@ -13,6 +13,7 @@ describe('Create Project from Template (E2E)', () => {
   let app: NestFastifyApplication;
   let templatesDir: string;
   let previousTemplatesDir: string | undefined;
+  const missingProfileId = '11111111-1111-1111-1111-111111111111';
 
   beforeAll(async () => {
     setupTestDb();
@@ -23,22 +24,21 @@ describe('Create Project from Template (E2E)', () => {
     resetEnvConfig();
 
     // A deterministic set of templates for this suite.
-    // - test-rollback-template: valid schema but fails during agent creation (missing profile mapping)
+    // - test-missing-profile-template: an agent references a profile absent from the template
     // - test-success-template: minimal valid template with a resolvable provider
     // - test-missing-provider-template: requires a provider name that won't exist
     writeFileSync(
-      join(templatesDir, 'test-rollback-template.json'),
+      join(templatesDir, 'test-missing-profile-template.json'),
       JSON.stringify(
         {
           version: 1,
-          _manifest: { name: 'Rollback Template' },
+          _manifest: { name: 'Missing Profile Template' },
           prompts: [],
           profiles: [],
           agents: [
             {
-              name: 'Rollback Agent',
-              profileId: '11111111-1111-1111-1111-111111111111',
-              description: 'References a missing profileId to force rollback',
+              name: 'Unmapped Agent',
+              profileId: missingProfileId,
             },
           ],
           statuses: [{ label: 'Proposed', color: '#6c757d', position: 0 }],
@@ -234,8 +234,7 @@ describe('Create Project from Template (E2E)', () => {
     return JSON.parse(res.payload);
   }
 
-  it('rolls back transaction when agent references missing profile (failure test)', async () => {
-    // Setup: Create a provider so the precheck passes
+  it('refuses creation when an agent references a missing profile', async () => {
     await createProvider('claude');
 
     // Get initial project count
@@ -244,22 +243,29 @@ describe('Create Project from Template (E2E)', () => {
     const beforeProjects = JSON.parse(beforeRes.payload);
     const beforeCount = beforeProjects.items?.length || 0;
 
-    // Attempt to create project from test-rollback-template
-    // This template has an agent that references a profileId not in the profiles array
-    // This will cause the transaction to fail during agent creation
     const createRes = await app.inject({
       method: 'POST',
       url: '/api/projects/from-template',
       payload: {
-        name: 'Rollback Test Project',
-        rootPath: '/tmp/rollback-test',
-        templateId: 'test-rollback-template',
+        name: 'Missing Profile Test Project',
+        rootPath: '/tmp/missing-profile-test',
+        templateId: 'test-missing-profile-template',
       },
     });
 
     expect(createRes.statusCode).toBe(400);
-    const errorBody = JSON.parse(createRes.payload);
-    expect(errorBody.message).toContain('Profile mapping missing for agent Rollback Agent');
+    expect(createRes.json()).toMatchObject({
+      message: `"Unmapped Agent" references missing template profile "${missingProfileId}".`,
+      details: {
+        agents: [
+          {
+            agentName: 'Unmapped Agent',
+            profileId: missingProfileId,
+            reason: 'profile_not_stored',
+          },
+        ],
+      },
+    });
 
     // Get project count after failed attempt
     const afterRes = await app.inject({ method: 'GET', url: '/api/projects' });
@@ -267,11 +273,6 @@ describe('Create Project from Template (E2E)', () => {
     const afterProjects = JSON.parse(afterRes.payload);
     const afterCount = afterProjects.items?.length || 0;
 
-    // Verify the project name doesn't exist in the list (primary rollback check)
-    const projectNames = afterProjects.items?.map((p: any) => p.name) || [];
-    expect(projectNames).not.toContain('Rollback Test Project');
-
-    // Verify that no NEW project was created (transaction rolled back)
     expect(afterCount).toBe(beforeCount);
   });
 
@@ -427,6 +428,6 @@ describe('Create Project from Template (E2E)', () => {
 
     expect(res.statusCode).toBe(400);
     const body = JSON.parse(res.payload);
-    expect(body.message).toContain('No providers are installed');
+    expect(body.message).toContain('Needs Missing Provider (missing-provider)');
   });
 });

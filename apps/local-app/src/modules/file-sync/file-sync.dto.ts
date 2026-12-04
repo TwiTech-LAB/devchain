@@ -265,6 +265,8 @@ export const FolderSyncStatusSchema = z.object({
   needBytes: z.number(),
   receiveOnlyChangedFiles: z.number(),
   /** Optional because an older VM does not send them. */
+  receiveOnlyChangedDeletes: z.number().optional(),
+  receiveOnlyChangedSymlinks: z.number().optional(),
   globalBytes: z.number().optional(),
   needDeletes: z.number().optional(),
   watchError: z.string().optional(),
@@ -282,6 +284,15 @@ export const FolderSyncStatusSchema = z.object({
     .nullable(),
 });
 export type FolderSyncStatus = z.infer<typeof FolderSyncStatusSchema>;
+
+/** Directories with non-deletable ignored files can remain after a revert. */
+export function revertibleReceiveOnlyCount(status: FolderSyncStatus): number {
+  return (
+    status.receiveOnlyChangedFiles +
+    (status.receiveOnlyChangedDeletes ?? 0) +
+    (status.receiveOnlyChangedSymlinks ?? 0)
+  );
+}
 
 /** The files of a folder that fail to sync, without the files that Syncthing retries. */
 export function failedCount(status: FolderSyncStatus): number {

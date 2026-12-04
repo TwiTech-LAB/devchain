@@ -1,9 +1,14 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { STORAGE_SERVICE, type WatcherStorage } from '../../storage/interfaces/storage.interface';
+import {
+  STORAGE_SERVICE,
+  type TransactionalStorage,
+  type WatcherStorage,
+} from '../../storage/interfaces/storage.interface';
 import type { Watcher, CreateWatcher, UpdateWatcher } from '../../storage/models/domain.models';
 import { WatcherRunnerService } from './watcher-runner.service';
 import { createLogger } from '../../../common/logging/logger';
-import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { NotFoundError } from '../../../common/errors/error-types';
+import { TransactionRunner } from '../../storage/db/transaction-runner';
 
 /**
  * Result of testing a watcher against current viewport.
@@ -33,9 +38,17 @@ export class WatchersService {
   private readonly logger = createLogger('WatchersService');
 
   constructor(
-    @Inject(STORAGE_SERVICE) private readonly storage: WatcherStorage,
+    @Inject(STORAGE_SERVICE)
+    private readonly storage: WatcherStorage &
+      Pick<
+        TransactionalStorage,
+        | 'createWatcherInTransaction'
+        | 'updateWatcherInTransaction'
+        | 'deleteWatcherInTransaction'
+        | 'getWatcherSync'
+      >,
     private readonly watcherRunner: WatcherRunnerService,
-    private readonly gate: ProjectWriteGate,
+    private readonly txRunner: TransactionRunner,
   ) {}
 
   /**
@@ -64,16 +77,16 @@ export class WatchersService {
    * If enabled, starts the watcher immediately.
    */
   async createWatcher(data: CreateWatcher): Promise<Watcher> {
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.createWatcherInTransaction(data));
+  }
+
+  createWatcherInTransaction(
+    data: CreateWatcher,
+    onRunnerFailure?: (error: unknown) => void,
+  ): Watcher {
     this.logger.debug({ name: data.name, projectId: data.projectId }, 'Creating watcher');
-
-    const watcher = await this.storage.createWatcher(data);
-
-    // Start watcher if enabled
-    if (watcher.enabled) {
-      this.logger.debug({ watcherId: watcher.id }, 'Starting newly created watcher');
-      await this.watcherRunner.startWatcher(watcher);
-    }
-
+    const watcher = this.storage.createWatcherInTransaction(data);
+    this.syncRunnerAfterCommit(watcher.id, onRunnerFailure);
     return watcher;
   }
 
@@ -83,49 +96,50 @@ export class WatchersService {
    */
   async updateWatcher(id: string, data: UpdateWatcher): Promise<Watcher> {
     this.logger.debug({ id }, 'Updating watcher');
-
-    // Verify watcher exists
-    const existing = await this.getWatcher(id);
-
-    // Update in storage
-    const updated = await this.storage.updateWatcher(id, data);
-
-    // Always stop existing watcher first (handles config changes)
-    if (this.watcherRunner.isWatcherRunning(id)) {
-      this.logger.debug({ watcherId: id }, 'Stopping watcher before restart');
-      await this.watcherRunner.stopWatcher(id);
-    }
-
-    // Start if now enabled
-    if (updated.enabled) {
-      this.logger.debug({ watcherId: id }, 'Starting updated watcher');
-      await this.watcherRunner.startWatcher(updated);
-    } else if (existing.enabled && !updated.enabled) {
-      this.logger.debug({ watcherId: id }, 'Watcher disabled');
-    }
-
-    return updated;
+    return this.txRunner.runImmediateQueuedOrJoin(() => {
+      try {
+        const updated = this.storage.updateWatcherInTransaction(id, data);
+        this.syncRunnerAfterCommit(id);
+        return updated;
+      } catch (error) {
+        if (error instanceof NotFoundError) {
+          throw new NotFoundException(`Watcher not found: ${id}`);
+        }
+        throw error;
+      }
+    });
   }
 
   /**
    * Delete a watcher.
-   * Stops the watcher first if running.
+   * Stops the runner after the deletion commits.
    */
   async deleteWatcher(id: string): Promise<void> {
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.deleteWatcherInTransaction(id));
+  }
+
+  deleteWatcherInTransaction(id: string, onRunnerFailure?: (error: unknown) => void): void {
     this.logger.debug({ id }, 'Deleting watcher');
-    const existing = await this.storage.getWatcher(id);
-    if (existing) {
-      // Admit before stopping the running watcher.
-      this.gate.assertWritable(existing.projectId);
-    }
+    this.storage.deleteWatcherInTransaction(id);
+    this.syncRunnerAfterCommit(id, onRunnerFailure);
+  }
 
-    // Stop watcher if running
-    if (this.watcherRunner.isWatcherRunning(id)) {
-      this.logger.debug({ watcherId: id }, 'Stopping watcher before deletion');
-      await this.watcherRunner.stopWatcher(id);
-    }
-
-    await this.storage.deleteWatcher(id);
+  private syncRunnerAfterCommit(id: string, onFailure?: (error: unknown) => void): void {
+    this.txRunner.afterCommit(() => {
+      try {
+        // A compound write can change this watcher again before commit.
+        const watcher = this.storage.getWatcherSync(id);
+        if (watcher?.enabled) {
+          this.watcherRunner.startWatcherSync(watcher);
+        } else if (this.watcherRunner.isWatcherRunning(id)) {
+          this.watcherRunner.stopWatcherSync(id);
+        }
+      } catch (error) {
+        if (!onFailure) throw error;
+        onFailure(error);
+      }
+      return undefined;
+    });
   }
 
   /**

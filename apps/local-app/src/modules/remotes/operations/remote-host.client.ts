@@ -128,13 +128,21 @@ import type {
 
 const logger = createLogger('RemoteHostClient');
 
-// Unconverted callers are pinned to the initial generation; retries never refresh a stale token.
-const INITIAL_GIT_FENCE: GitFence = { expectedGeneration: 0, transitionId: null };
+export const INITIAL_GIT_FENCE: Readonly<GitFence> = {
+  expectedGeneration: 0,
+  transitionId: null,
+};
 
-/** The fence of a VM folder call: Git folders always carry one, code folders only when given. */
 function folderFence(folderId: string, gitFence?: GitFence): GitFence | undefined {
-  return gitFence ?? (folderId.startsWith('git:') ? INITIAL_GIT_FENCE : undefined);
+  if (folderId.startsWith('git:') && !gitFence) {
+    throw new Error(`Git fence required for VM folder ${folderId}.`);
+  }
+  return gitFence;
 }
+
+type SyncFolderArgs =
+  | [remoteId: string, folder: SyncFolderRequest & { kind: 'code' }, gitFence?: GitFence]
+  | [remoteId: string, folder: SyncFolderRequest & { kind: 'git' }, gitFence: GitFence];
 
 export type { HostRuntime, HostProviderVerify } from '../contract/host-routes';
 export { RemoteHostRequestError } from '../transport/host-transport';
@@ -196,8 +204,11 @@ export class RemoteHostClient {
     route: R,
     params: HostRouteParams<R>,
     options?: HostSendOptions<R>,
+    beforeSend?: () => void,
   ): Promise<HostRouteResult<R>> {
-    return send(await this.target(remoteId), route, params, options);
+    const target = await this.target(remoteId);
+    beforeSend?.();
+    return send(target, route, params, options);
   }
 
   async sharedVmNotices(
@@ -693,6 +704,10 @@ export class RemoteHostClient {
     return (await this.call(remoteId, hostRoutes.gitCoordinatorStatus, { projectId })).body;
   }
 
+  async gitCoordinatorRecord(remoteId: string, projectId: string): Promise<GitCoordinatorRecord> {
+    return (await this.call(remoteId, hostRoutes.gitCoordinatorRecord, { projectId })).body;
+  }
+
   async gitCoordinatorIndex(remoteId: string, projectId: string): Promise<Buffer> {
     const { indexBase64 } = (
       await this.call(remoteId, hostRoutes.gitCoordinatorIndex, { projectId })
@@ -764,7 +779,7 @@ export class RemoteHostClient {
     return (await this.call(remoteId, hostRoutes.handoverComplete, { projectId }, { body })).body;
   }
 
-  /** Disconnect closes VM Git admission; in-flight writes and transitions still finish. */
+  /** Closes VM Git admission during a project operation; in-flight writes and transitions still finish. */
   async gitCoordinatorClose(remoteId: string, projectId: string): Promise<GitCoordinatorRecord> {
     return (await this.call(remoteId, hostRoutes.gitCoordinatorClose, { projectId })).body;
   }
@@ -777,7 +792,7 @@ export class RemoteHostClient {
     remoteId: string,
     projectId: string,
     request: VmGitGuardRequest,
-    fence: GitFence = INITIAL_GIT_FENCE,
+    fence: GitFence,
   ): Promise<{ warning: string | null }> {
     return (
       await this.call(
@@ -793,7 +808,7 @@ export class RemoteHostClient {
     remoteId: string,
     projectId: string,
     options: { refreshIndex?: boolean } = {},
-    fence: GitFence = INITIAL_GIT_FENCE,
+    fence: GitFence,
   ): Promise<GitGuardRemoveResult> {
     return (
       await this.call(
@@ -920,19 +935,8 @@ export class RemoteHostClient {
     await this.call(remoteId, hostRoutes.syncPeer, {}, { body: peer });
   }
 
-  async syncFolders(
-    remoteId: string,
-    folder: SyncFolderRequest,
-    gitFence?: GitFence,
-  ): Promise<SyncFolder> {
-    return (
-      await this.call(
-        remoteId,
-        hostRoutes.syncFolders,
-        { gitFence: folder.kind === 'git' ? (gitFence ?? INITIAL_GIT_FENCE) : gitFence },
-        { body: folder },
-      )
-    ).body;
+  async syncFolders(...[remoteId, folder, gitFence]: SyncFolderArgs): Promise<SyncFolder> {
+    return (await this.call(remoteId, hostRoutes.syncFolders, { gitFence }, { body: folder })).body;
   }
 
   async syncForceCopyBackup(
@@ -998,11 +1002,19 @@ export class RemoteHostClient {
     });
   }
 
-  async syncRevert(remoteId: string, folderId: string, gitFence?: GitFence): Promise<void> {
-    await this.call(remoteId, hostRoutes.syncRevert, {
-      folderId,
-      gitFence: folderFence(folderId, gitFence),
-    });
+  async syncRevert(
+    remoteId: string,
+    folderId: string,
+    gitFence?: GitFence,
+    beforeSend?: () => void,
+  ): Promise<void> {
+    await this.call(
+      remoteId,
+      hostRoutes.syncRevert,
+      { folderId, gitFence: folderFence(folderId, gitFence) },
+      undefined,
+      beforeSend,
+    );
   }
 
   async syncOverride(remoteId: string, folderId: string, gitFence?: GitFence): Promise<void> {

@@ -1,7 +1,15 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import type { GitOwner } from '../git-owner.store';
+import { createTestDatabase } from '../../../common/test/test-database.helper';
+import type { GitCoordinatorRecord, GitFence } from '../git-coordinator/git-coordinator.dto';
+import { GitOwnerStore } from '../git-owner.store';
+import type { HomeGitRecovery } from '../git-writes/home-git-recovery.service';
+import {
+  DEFAULT_HOME_GIT_WRITE_TIMINGS,
+  HomeGitWriteService,
+} from '../git-writes/home-git-write.service';
+import { HomeGitWriteStore } from '../git-writes/home-git-write.store';
 import { join } from 'node:path';
 import {
   InvalidManagedExclusionsError,
@@ -15,15 +23,22 @@ import {
 import { shareFolderId, shareId } from '../../file-sync/share-paths';
 import type { HomeGitGuardService } from '../../file-sync/home-git-guard.service';
 import { FakeFileSyncService } from '../../file-sync/testing/fake-file-sync.service';
+import type { SyncFolderPatch } from '../../file-sync/file-sync.dto';
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import { ChildProcessExecutor } from '../../terminal/services/process-executor/child-process-executor';
 import { FakeProcessExecutor } from '../../terminal/services/process-executor/fake-process-executor';
 import type { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
 import { FileSyncHandoff } from './file-sync-handoff';
-import { RemoteHostRequestError, type RemoteHostClient } from './remote-host.client';
+import type { RemoteHostClient } from './remote-host.client';
 import type { RemoteOperationStepRun } from './remote-operation.types';
+import { FolderPair } from '../sync/folder-pair';
+import { FakeFolderPairSide } from '../sync/testing/fake-folder-pair-side';
 
 const operation = { id: 'op-1', remoteId: 'r1', projectId: 'p1' } as RemoteOperation;
+const databases: ReturnType<typeof createTestDatabase>['sqlite'][] = [];
+afterEach(() => {
+  for (const database of databases.splice(0)) database.close();
+});
 
 /** In-memory stand-in mirroring the store's empty-selection-clears contract. */
 class FakeManagedExclusionsStore {
@@ -40,20 +55,10 @@ class FakeManagedExclusionsStore {
   }
 }
 
-/** This PC's owner cache; `vm` is the VM record it reads, agreeing with it unless a test says so. */
-function ownerCache(owner: { value: GitOwner; generation?: number }) {
-  return {
-    get: () => owner.value,
-    generation: () => owner.generation ?? 0,
-    fence: () => ({ expectedGeneration: owner.generation ?? 0, transitionId: null }),
-    remember: (_: string, record: { owner: GitOwner; generation: number }) => {
-      owner.value = record.owner;
-      owner.generation = record.generation;
-    },
-  };
-}
-
 function setup(git = false) {
+  const { db, sqlite } = createTestDatabase();
+  databases.push(sqlite);
+  const owner = new GitOwnerStore(db);
   const home = new FakeFileSyncService();
   const peer = new FakeFileSyncService();
   if (git) home.gitProjects.add('p1');
@@ -64,6 +69,20 @@ function setup(git = false) {
   };
   const managed = new FakeManagedExclusionsStore();
   const calls: string[] = [];
+  const homeSide = new FakeFolderPairSide(home);
+  const vmSide = new FakeFolderPairSide(peer);
+  const updateVm = vmSide.update.bind(vmSide);
+  const vm = Object.assign(vmSide, {
+    update: jest.fn(async (id: string, patch: SyncFolderPatch, fence?: GitFence) => {
+      calls.push(`host ${id} ${JSON.stringify(patch)}`);
+      await updateVm(id, patch, fence);
+    }),
+    status: jest.fn(vmSide.status.bind(vmSide)),
+    scan: jest.fn(vmSide.scan.bind(vmSide)),
+    revert: jest.fn(vmSide.revert.bind(vmSide)),
+    override: jest.fn(vmSide.override.bind(vmSide)),
+    remove: jest.fn(vmSide.remove.bind(vmSide)),
+  });
   const host = {
     syncFolderExists: jest.fn(async (_r: string, id: string) => peer.folders.has(id)),
     syncRemoteNeed: jest.fn(async (_r: string, id: string, device: string) =>
@@ -79,46 +98,51 @@ function setup(git = false) {
     syncForceCopyBackup: jest.fn(async (_r: string, request) => peer.forceCopyBackup(request)),
     syncShareBackup: jest.fn(async (_r: string, request) => peer.shareBackup(request)),
     syncShareFolder: jest.fn(async (_r: string, request) => peer.ensureShareFolder(request)),
-    syncFolderType: jest.fn(async (_r: string, id: string, patch) => {
-      calls.push(`host ${id} ${JSON.stringify(patch)}`);
-      await peer.updateFolder(id, patch);
-    }),
-    syncStatus: jest.fn(async (_r: string, id: string, device?: string) => peer.status(id, device)),
-    syncFolderConfiguration: jest.fn(async (_r: string, id: string) =>
-      peer.folderConfiguration(id),
-    ),
-    syncScan: jest.fn(async (_r: string, _id: string): Promise<void> => undefined),
-    syncRevert: jest.fn(async (_r: string, id: string) => peer.revertLocalChanges(id)),
-    syncOverride: jest.fn(async (_r: string, id: string) => peer.override(id)),
-    syncLocalChanges: jest.fn(async (_r: string, id: string) => peer.localChanges(id)),
-    syncRemoveFolder: jest.fn(async (_r: string, id: string) => peer.removeFolder(id)),
     gitCoordinatorStatus: jest.fn(async () => vmRecord()),
+    gitCoordinatorRecord: jest.fn(async () => vmRecord()),
     gitCoordinatorClose: jest.fn(async () => vmRecord()),
   };
   const update = home.updateFolder.bind(home);
-  const owner: { value: GitOwner; generation?: number } = { value: 'vm' };
-  const vmRecord = () => ({
-    owner: owner.value,
-    generation: owner.generation ?? 0,
+  const vmRecord = (): GitCoordinatorRecord => ({
+    owner: owner.get('p1'),
+    generation: owner.generation('p1'),
     homeName: 'pc',
-    homeWrites: {} as Record<string, number>,
+    homeWrites: {},
     checkpoint: null,
     vmHolds: {},
-    transition: null as unknown,
+    transition: null,
   });
   jest.spyOn(home, 'updateFolder').mockImplementation(async (id, patch) => {
     calls.push(`home ${id} ${JSON.stringify(patch)}`);
     await update(id, patch);
   });
-  const homeGit = { hasPendingRecovery: jest.fn(async () => false) };
+  const writes = new HomeGitWriteStore(db);
+  const listBackups = jest.fn(async (): Promise<HomeGitRecovery[]> => []);
+  const executor = new FakeProcessExecutor();
+  const homeGit = new HomeGitWriteService(
+    {} as never,
+    {} as never,
+    host as never,
+    home as never,
+    {} as never,
+    executor,
+    writes,
+    {} as never,
+    owner,
+    { list: listBackups } as never,
+    DEFAULT_HOME_GIT_WRITE_TIMINGS,
+    { for: jest.fn() },
+  );
+  const hasPendingRecovery = jest.spyOn(homeGit, 'hasPendingRecovery');
   const handoff = new FileSyncHandoff(
     home as unknown as FileSyncService,
     host as unknown as RemoteHostClient,
     managed as unknown as FileSyncManagedExclusionsStore,
     guard as unknown as HomeGitGuardService,
-    new FakeProcessExecutor(),
-    ownerCache(owner) as never,
-    homeGit as never,
+    executor,
+    owner,
+    homeGit,
+    { for: () => new FolderPair({ home: homeSide, vm }, owner) },
   );
   const reports: Record<string, unknown>[] = [];
   const run: RemoteOperationStepRun = {
@@ -133,6 +157,7 @@ function setup(git = false) {
     home,
     peer,
     host,
+    vm,
     handoff,
     run,
     calls,
@@ -141,7 +166,9 @@ function setup(git = false) {
     guard,
     owner,
     vmRecord,
-    homeGit,
+    hasPendingRecovery,
+    writes,
+    listBackups,
   };
 }
 
@@ -152,28 +179,29 @@ describe('FileSyncHandoff', () => {
     async (gap) => {
       jest.useFakeTimers();
       try {
-        const { home, peer, host, handoff, run } = setup();
+        const { home, peer, vm, handoff, run } = setup();
+        peer.receiveOnlyChanges.set('code:p1', { count: 1, sample: ['drift'] });
         let ready = false;
         const homeStatus = home.status.bind(home);
         jest.spyOn(home, 'status').mockImplementation(async (id, device) => ({
           ...(await homeStatus(id, device)),
           ...(!ready && gap === 'sender busy' && { state: 'scanning' }),
         }));
-        host.syncStatus.mockImplementation(async (_r, id, device) => ({
+        vm.status.mockImplementation(async (id, device) => ({
           ...(await peer.status(id, device)),
-          receiveOnlyChangedFiles: 1,
           ...(!ready && gap === 'files' && { globalFiles: 0 }),
           ...(!ready && gap === 'directories' && { globalDirectories: 0 }),
           ...(!ready && gap === 'receiver busy' && { state: 'scanning' }),
         }));
         const copy = handoff.initial(run, 'p1');
         await jest.advanceTimersByTimeAsync(0);
-        expect(host.syncStatus).toHaveBeenCalled();
-        expect(host.syncRevert).not.toHaveBeenCalled();
+        expect(vm.status).toHaveBeenCalled();
+        expect(vm.revert).not.toHaveBeenCalled();
         ready = true;
         await jest.advanceTimersByTimeAsync(10);
+        expect(vm.revert).toHaveBeenCalledWith('code:p1', undefined, expect.any(Function));
+        await jest.advanceTimersByTimeAsync(10);
         await copy;
-        expect(host.syncRevert).toHaveBeenCalledWith('r1', 'code:p1');
       } finally {
         jest.useRealTimers();
       }
@@ -184,7 +212,7 @@ describe('FileSyncHandoff', () => {
   it.each(['home', 'vm'] as const)(
     'rebuilds both kinds from %s, recording backups and replacements before destructive effects',
     async (source) => {
-      const { home, peer, host, handoff, run, managed, guard } = setup();
+      const { home, peer, host, vm, handoff, run, managed, guard } = setup();
       const loser = source === 'home' ? peer : home;
       const winner = source === 'home' ? home : peer;
       run.details.forceSync = { source, kinds: ['code', 'git'], custom: 'preserved' };
@@ -231,7 +259,7 @@ describe('FileSyncHandoff', () => {
         expect(run.details.forceSync).toMatchObject({
           replaced: { count: 203, sample: expect.arrayContaining(['code-0']) },
         });
-        expect(source === 'home' ? home.override : host.syncOverride).toHaveBeenCalled();
+        expect(source === 'home' ? home.override : vm.override).toHaveBeenCalled();
         await revert(id);
       });
       jest.spyOn(home, 'override');
@@ -265,18 +293,18 @@ describe('FileSyncHandoff', () => {
   it('waits for the source index before Override in a force copy', async () => {
     jest.useFakeTimers();
     try {
-      const { home, peer, host, handoff, run } = setup();
+      const { home, peer, vm, handoff, run } = setup();
       let indexed = false;
-      host.syncStatus.mockImplementation(async (_r, id, device) => ({
+      vm.status.mockImplementation(async (id, device) => ({
         ...(await peer.status(id, device)),
         globalFiles: indexed ? 1 : 0,
       }));
       const override = jest.spyOn(home, 'override');
       const copy = handoff.forceCopy(run, 'p1', 'home', ['code']);
       await jest.advanceTimersByTimeAsync(0);
-      expect(host.syncStatus).toHaveBeenCalled();
+      expect(vm.status).toHaveBeenCalled();
       expect(override).not.toHaveBeenCalled();
-      expect(host.syncRevert).not.toHaveBeenCalled();
+      expect(vm.revert).not.toHaveBeenCalled();
       indexed = true;
       await jest.advanceTimersByTimeAsync(500);
       await copy;
@@ -289,7 +317,7 @@ describe('FileSyncHandoff', () => {
   it.each(['backups', 'replaced'] as const)(
     'fails a durable %s checkpoint before its destructive effects',
     async (checkpoint) => {
-      const { home, host, handoff, run, guard } = setup();
+      const { home, vm, handoff, run, guard } = setup();
       const remove = jest.spyOn(home, 'removeFolder');
       const progress = run.progress;
       run.progress = async (patch, options) => {
@@ -304,68 +332,65 @@ describe('FileSyncHandoff', () => {
       );
       if (checkpoint === 'backups') {
         expect(remove).not.toHaveBeenCalled();
-        expect(host.syncRemoveFolder).not.toHaveBeenCalled();
+        expect(vm.remove).not.toHaveBeenCalled();
         expect(guard.remove).not.toHaveBeenCalled();
       }
-      expect(host.syncRevert).not.toHaveBeenCalled();
+      expect(vm.revert).not.toHaveBeenCalled();
     },
   );
 
   it('repeats the entire rebuild on Retry and tolerates missing records', async () => {
-    const { home, host, handoff, run } = setup();
+    const { home, vm, handoff, run } = setup();
     const remove = jest.spyOn(home, 'removeFolder');
-    host.syncRemoveFolder.mockRejectedValueOnce(
-      new RemoteHostRequestError('missing', {
-        remoteId: 'r1',
-        path: '/folders',
-        status: 404,
-        hostCode: null,
-      }),
-    );
-    host.syncOverride.mockRejectedValueOnce(new Error('lost answer'));
+    vm.override.mockRejectedValueOnce(new Error('lost answer'));
     await expect(handoff.forceCopy(run, 'p1', 'vm', ['code'])).rejects.toThrow('lost answer');
     expect(run.details.forceSync).toMatchObject({ verified: false });
     await handoff.forceCopy(run, 'p1', 'vm', ['code']);
     expect(remove).toHaveBeenCalledTimes(2);
-    expect(host.syncRemoveFolder).toHaveBeenCalledTimes(2);
-    expect(host.syncScan).toHaveBeenCalledTimes(3);
+    expect(vm.remove).toHaveBeenCalledTimes(2);
+    expect(vm.scan).toHaveBeenCalledTimes(3);
     expect(run.details.forceSync).toMatchObject({ verified: true });
   });
 
   // One failed folder must stop the other before the step fails, or its Revert overlaps Retry.
   it('drains every folder before a failed force copy returns', async () => {
-    const { home, host, handoff, run } = setup();
+    const { home, vm, handoff, run } = setup();
     home.receiveOnlyChanges.set('code:p1', { count: 1, sample: ['loser-only.txt'] });
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     let statusHeld!: () => void;
     const holding = new Promise<void>((resolve) => (statusHeld = resolve));
     const scans = new Map<string, number>();
-    host.syncScan.mockImplementation(async (_r: string, id: string) => {
+    vm.scan.mockImplementation(async (id: string) => {
       scans.set(id, (scans.get(id) ?? 0) + 1);
       if (id !== 'git:p1' || scans.get(id) !== 2) return;
       await holding;
       throw new Error('lost git scan answer');
     });
-    const status = home.status.bind(home);
-    let heldOnce = false;
-    jest.spyOn(home, 'status').mockImplementation(async (id, device, options) => {
+    const status = vm.status.getMockImplementation()!;
+    let senderReads = 0;
+    vm.status.mockImplementation(async (id, device, options) => {
       const value = await status(id, device, options);
-      // The code receiver poll inside the wait, after its second scan.
-      if (id === 'code:p1' && !options && scans.get('code:p1') === 2 && !heldOnce) {
-        heldOnce = true;
+      // The completion poll reads the sender first, followed by Revert's sender read.
+      if (id === 'code:p1' && device && scans.get(id) === 2 && ++senderReads === 2) {
         statusHeld();
         await held;
       }
       return value;
+    });
+    let stopped!: () => void;
+    const stopping = new Promise<void>((resolve) => (stopped = resolve));
+    const wait = home.waitForComplete.bind(home);
+    jest.spyOn(home, 'waitForComplete').mockImplementation((id, options) => {
+      if (id === 'code:p1') options.signal?.addEventListener('abort', stopped, { once: true });
+      return wait(id, options);
     });
     const revert = jest.spyOn(home, 'revertLocalChanges');
     let settled = false;
     const copy = handoff.forceCopy(run, 'p1', 'vm', ['code', 'git']).finally(() => {
       settled = true;
     });
-    await holding;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await stopping;
     expect(settled).toBe(false);
     release();
     await expect(copy).rejects.toThrow();
@@ -373,9 +398,37 @@ describe('FileSyncHandoff', () => {
     expect(run.details.forceSync).toMatchObject({ verified: false });
   });
 
+  it('keeps receiver drift when Connect is cancelled during the Revert sender read', async () => {
+    const { home, peer, vm, handoff, run } = setup();
+    peer.receiveOnlyChanges.set('code:p1', { count: 1, sample: ['receiver-drift'] });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let started!: () => void;
+    const reading = new Promise<void>((resolve) => (started = resolve));
+    const status = home.status.bind(home);
+    let senderReads = 0;
+    jest.spyOn(home, 'status').mockImplementation(async (...args) => {
+      if (++senderReads === 2) {
+        started();
+        await held;
+      }
+      return status(...args);
+    });
+
+    const cancelled = expect(handoff.initial(run, 'p1')).rejects.toThrow(
+      'The Connect was cancelled.',
+    );
+    await reading;
+    handoff.interrupt(run.operation.id);
+    release();
+    await cancelled;
+    expect(vm.revert).not.toHaveBeenCalled();
+    expect(peer.receiveOnlyChanges.has('code:p1')).toBe(true);
+  });
+
   // A Revert already sent cannot be stopped; its poll must still end before the step fails.
   it('waits for a Revert in flight when the same poll loses its sender read', async () => {
-    const { home, host, handoff, run } = setup();
+    const { home, vm, handoff, run } = setup();
     home.receiveOnlyChanges.set('code:p1', { count: 1, sample: ['loser-only.txt'] });
     let reverting!: () => void;
     const revertStarted = new Promise<void>((resolve) => (reverting = resolve));
@@ -383,15 +436,15 @@ describe('FileSyncHandoff', () => {
     const held = new Promise<void>((resolve) => (release = resolve));
     const events: string[] = [];
     const scans = new Map<string, number>();
-    host.syncScan.mockImplementation(async (_r: string, id: string) => {
+    vm.scan.mockImplementation(async (id: string) => {
       scans.set(id, (scans.get(id) ?? 0) + 1);
       if (id !== 'git:p1' || scans.get(id) !== 2) return;
       await revertStarted;
       throw new Error('lost git scan answer');
     });
-    const status = host.syncStatus.getMockImplementation()!;
+    const status = vm.status.getMockImplementation()!;
     let senderFailed = false;
-    host.syncStatus.mockImplementation(async (r: string, id: string, device?: string) => {
+    vm.status.mockImplementation(async (id: string, device?: string) => {
       // The code sender read inside the wait; it fails after the Git lane has failed.
       if (id === 'code:p1' && device && scans.get('code:p1') === 2 && !senderFailed) {
         senderFailed = true;
@@ -399,7 +452,7 @@ describe('FileSyncHandoff', () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
         throw new Error('lost sender status');
       }
-      return status(r, id, device);
+      return status(id, device);
     });
     const revert = home.revertLocalChanges.bind(home);
     jest.spyOn(home, 'revertLocalChanges').mockImplementation(async (id) => {
@@ -446,11 +499,13 @@ describe('FileSyncHandoff', () => {
     'sender files',
     'folder error',
     'receive-only changes',
+    'receive-only deletions',
+    'receive-only symlinks',
     'incomplete',
     'other folder fails',
     'transient',
   ] as const)('checks %s after the force-copy wait', async (failure) => {
-    const { home, peer, host, handoff, run } = setup();
+    const { home, peer, vm, handoff, run } = setup();
     let afterWait = false;
     const wait = home.waitForComplete.bind(home);
     jest.spyOn(home, 'waitForComplete').mockImplementation(async (id, options) => {
@@ -462,11 +517,13 @@ describe('FileSyncHandoff', () => {
       path: `failed-${i}`,
       error: 'disk full',
     }));
-    host.syncStatus.mockImplementation(async (_r, id, device) => ({
+    vm.status.mockImplementation(async (id, device) => ({
       ...(await peer.status(id, device)),
       ...(afterWait && failure === 'receiver files' && { errors: 4, fileErrors: failures }),
       ...(afterWait && failure === 'folder error' && { error: 'folder path missing' }),
       ...(afterWait && failure === 'receive-only changes' && { receiveOnlyChangedFiles: 1 }),
+      ...(afterWait && failure === 'receive-only deletions' && { receiveOnlyChangedDeletes: 1 }),
+      ...(afterWait && failure === 'receive-only symlinks' && { receiveOnlyChangedSymlinks: 1 }),
       ...(afterWait && failure === 'incomplete' && { localFiles: 0 }),
       ...(afterWait && failure === 'other folder fails' && id === 'code:p1' && { localFiles: 0 }),
       ...(afterWait &&
@@ -503,6 +560,99 @@ describe('FileSyncHandoff', () => {
       }
       expect(run.details.forceSync).toMatchObject({ verified: false });
     }
+  });
+
+  /** Marks the moment the force-copy wait has returned, for checks of the verification reads. */
+  function afterForceCopyWait(home: ReturnType<typeof setup>['home']) {
+    const state = { done: false };
+    const wait = home.waitForComplete.bind(home);
+    jest.spyOn(home, 'waitForComplete').mockImplementation(async (id, options) => {
+      const result = await wait(id, options);
+      state.done = true;
+      return result;
+    });
+    return state;
+  }
+
+  it.each(['home', 'vm'] as const)(
+    'reads again while the %s side scans after the force-copy wait',
+    async (side) => {
+      const { home, peer, vm, handoff, run } = setup();
+      const waited = afterForceCopyWait(home);
+      let scans = 2;
+      let reads = 0;
+      const scanning = <T extends { state: string }>(status: T): T => {
+        if (!waited.done) return status;
+        reads += 1;
+        if (scans === 0) return status;
+        scans -= 1;
+        return { ...status, state: 'scanning' };
+      };
+      if (side === 'vm') {
+        vm.status.mockImplementation(async (id, device) => scanning(await peer.status(id, device)));
+      } else {
+        const status = home.status.bind(home);
+        jest
+          .spyOn(home, 'status')
+          .mockImplementation(async (id, device) => scanning(await status(id, device)));
+      }
+
+      await handoff.forceCopy(run, 'p1', 'home', ['code']);
+
+      expect(run.details.forceSync).toMatchObject({ verified: true });
+      expect(reads).toBe(3);
+    },
+  );
+
+  it('fails the force copy when a side still scans at the wait limit', async () => {
+    const { home, peer, vm, handoff, run } = setup();
+    const waited = afterForceCopyWait(home);
+    const now = Date.now.bind(Date);
+    let offset = 0;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => now() + offset);
+    let reads = 0;
+    vm.status.mockImplementation(async (id, device) => {
+      const status = await peer.status(id, device);
+      if (!waited.done) return status;
+      reads += 1;
+      // The second read happens after the copy's whole wait limit.
+      if (reads === 2) offset = 31 * 60_000;
+      return { ...status, state: 'scanning' as const };
+    });
+    try {
+      const error = await handoff
+        .forceCopy(run, 'p1', 'home', ['code'])
+        .catch((error: unknown) => error);
+
+      expect(error).toMatchObject({ code: 'FORCE_SYNC_INCOMPLETE' });
+      expect(reads).toBe(2);
+      expect(run.details.forceSync).toMatchObject({ verified: false });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('reads each side once to report a failed force-copy wait', async () => {
+    const { home, peer, vm, handoff, run } = setup();
+    let failed = false;
+    jest.spyOn(home, 'waitForComplete').mockImplementation(async () => {
+      failed = true;
+      throw new Error('The copy did not finish in time.');
+    });
+    let reads = 0;
+    vm.status.mockImplementation(async (id, device) => {
+      const status = await peer.status(id, device);
+      if (!failed) return status;
+      reads += 1;
+      return { ...status, state: 'scanning' as const };
+    });
+
+    const error = await handoff
+      .forceCopy(run, 'p1', 'home', ['code'])
+      .catch((error: unknown) => error);
+
+    expect(error).toMatchObject({ code: 'FORCE_SYNC_INCOMPLETE' });
+    expect(reads).toBe(1);
   });
 
   it.each(['home', 'vm'] as const)(
@@ -657,7 +807,10 @@ describe('FileSyncHandoff', () => {
       );
       expect(wait).toHaveBeenCalledWith(
         'code:p1',
-        expect.objectContaining({ symmetric: mode === 'merge' }),
+        expect.objectContaining({
+          symmetric: mode === 'merge',
+          requireNoReceiveOnlyChanges: mode === 'reset',
+        }),
       );
     },
   );
@@ -675,17 +828,15 @@ describe('FileSyncHandoff', () => {
   it.each(['merge', 'reset'] as const)(
     'reverts only receive-only folders in initial %s mode',
     async (mode) => {
-      const { home, peer, host, handoff, run } = setup(true);
+      const { home, peer, vm, handoff, run } = setup(true);
       if (mode === 'merge') {
         record(home, 'sendonly');
         record(peer, 'receiveonly');
       }
-      host.syncStatus.mockImplementation(async (_remote, id, device) => ({
-        ...(await peer.status(id, device)),
-        receiveOnlyChangedFiles: 1,
-      }));
+      for (const id of ['code:p1', 'git:p1'])
+        peer.receiveOnlyChanges.set(id, { count: 1, sample: ['drift'] });
       await handoff.initial(run, 'p1');
-      expect(host.syncRevert.mock.calls.map((call) => call[1]).sort()).toEqual(
+      expect(vm.revert.mock.calls.map(([id]) => id).sort()).toEqual(
         mode === 'merge' ? ['git:p1'] : ['code:p1', 'git:p1'],
       );
     },
@@ -717,7 +868,7 @@ describe('FileSyncHandoff', () => {
   it.each(['scan', 'after transfer'] as const)(
     'Retry after %s reuses mode and the original VM-edit report',
     async (failure) => {
-      const { home, peer, host, handoff, run } = setup(true);
+      const { home, peer, host, vm, handoff, run } = setup(true);
       record(home, 'sendonly');
       record(peer, 'receiveonly');
       const report = {
@@ -728,7 +879,7 @@ describe('FileSyncHandoff', () => {
         conflictsOverCap: false,
       };
       peer.remoteNeeds.set('code:p1', report);
-      host.syncScan.mockImplementationOnce(async () => {
+      vm.scan.mockImplementationOnce(async () => {
         expect(peer.folders.get('code:p1')).toMatchObject({ type: 'sendreceive', paused: false });
         expect(home.folders.get('code:p1')).toMatchObject({ type: 'sendonly', paused: true });
         if (failure === 'scan') throw new Error('after VM scan');
@@ -736,7 +887,7 @@ describe('FileSyncHandoff', () => {
       const need = host.syncRemoteNeed.getMockImplementation()!;
       host.syncRemoteNeed.mockImplementation(async (...args) => {
         expect(home.folders.get('code:p1')?.paused).toBe(true);
-        expect(host.syncScan).toHaveBeenCalled();
+        expect(vm.scan).toHaveBeenCalled();
         return need(...args);
       });
       const conflicts = jest.spyOn(home, 'conflicts');
@@ -889,23 +1040,35 @@ describe('FileSyncHandoff', () => {
     ]);
   });
 
-  it('changes only home on a forced flip', async () => {
-    const { handoff, run, host, calls, guard } = setup();
+  it('changes only home on a forced flip and its cancellation', async () => {
+    const { handoff, run, host, vm, home, peer, calls, guard } = setup(true);
     await handoff.initial(run, 'p1');
     calls.length = 0;
-    host.syncFolderType.mockClear();
+    vm.update.mockClear();
+    host.syncDevice.mockClear();
     host.removeGitGuard.mockClear();
     guard.remove.mockClear();
 
     await handoff.flipToHome(run, 'p1', true);
 
-    expect(host.syncFolderType).not.toHaveBeenCalled();
+    expect(calls).toEqual([
+      'home code:p1 {"type":"sendonly","paused":true}',
+      'home git:p1 {"type":"sendonly","paused":true}',
+    ]);
+    expect(run.details.vmGuardSkipped).toContain('VM guard skipped');
+    expect(guard.remove).toHaveBeenCalledWith('p1', { refreshIndex: true });
+
+    await handoff.flipBackToHost('r1', 'p1', true);
+
+    expect(vm.update).not.toHaveBeenCalled();
+    expect(host.syncDevice).not.toHaveBeenCalled();
+    expect(host.gitCoordinatorStatus).not.toHaveBeenCalled();
     expect(host.installGitGuard).not.toHaveBeenCalled();
     expect(host.removeGitGuard).not.toHaveBeenCalled();
-    expect(run.details.vmGuardSkipped).toContain('VM guard skipped');
-    expect(calls).toEqual(['home code:p1 {"type":"sendonly","paused":true}']);
-    // A forced disconnect also drops the ownership guard, home only.
-    expect(guard.remove).toHaveBeenCalledWith('p1', { refreshIndex: true });
+    expect(home.folders.get('code:p1')).toMatchObject({ type: 'sendreceive', paused: false });
+    expect(home.folders.get('git:p1')).toMatchObject({ type: 'receiveonly', paused: false });
+    expect(peer.folders.get('git:p1')).toMatchObject({ type: 'receiveonly', paused: false });
+    expect(guard.reinstall).toHaveBeenCalledWith('p1', 'r1');
   });
 
   it('deletes leftover syncthing temp files at home on a normal and a forced disconnect', async () => {
@@ -968,9 +1131,9 @@ describe('FileSyncHandoff', () => {
   });
 
   it('stops sharing at home even when the remote cannot be reached, and says why', async () => {
-    const { home, handoff, run, host } = setup();
+    const { home, handoff, run, vm } = setup();
     await handoff.initial(run, 'p1');
-    host.syncRemoveFolder.mockRejectedValue(new Error('remote offline'));
+    vm.remove.mockRejectedValue(new Error('remote offline'));
 
     await expect(handoff.removeFolders('r1', 'p1')).resolves.toBe('remote offline');
     expect(home.folders.size).toBe(0);
@@ -1019,11 +1182,11 @@ describe('FileSyncHandoff', () => {
   });
 
   it('records that final paused the folders before pausing them, so a cancel can unpause', async () => {
-    const { home, peer, host, handoff, run, reports } = setup();
+    const { home, peer, vm, handoff, run, reports } = setup();
     await handoff.initial(run, 'p1');
     await handoff.flipToHost(run, 'p1');
     reports.length = 0;
-    host.syncFolderType.mockRejectedValueOnce(new Error('unpause failed'));
+    vm.update.mockRejectedValueOnce(new Error('unpause failed'));
 
     await expect(handoff.final(run, 'p1')).rejects.toThrow('unpause failed');
 
@@ -1054,6 +1217,7 @@ describe('FileSyncHandoff', () => {
 
   it('fails the step with the missing-binary reason when Syncthing is not running', async () => {
     const reason = 'Syncthing was not found on PATH or in ~/.devchain/bin.';
+    const { run, owner } = setup();
     const fileSync = new FileSyncService(
       { getConnection: () => null, getState: () => ({ error: reason }) } as never,
       {} as never,
@@ -1069,11 +1233,10 @@ describe('FileSyncHandoff', () => {
       new FakeManagedExclusionsStore() as unknown as FileSyncManagedExclusionsStore,
       {} as HomeGitGuardService,
       new FakeProcessExecutor(),
-      ownerCache({ value: 'vm' }) as never,
+      owner,
       {} as never,
+      { for: jest.fn() },
     );
-    const { run } = setup();
-
     const error = await handoff.initial(run, 'p1').catch((e: unknown) => e);
 
     expect(error).toBeInstanceOf(FileSyncUnavailableError);
@@ -1084,8 +1247,8 @@ describe('FileSyncHandoff', () => {
 // Unit orchestration owns the per-kind direction order, rollback and failure policies.
 describe('split git handoffs', () => {
   it('installs distinct ignore lists and changes git receiver first before installing the guard', async () => {
-    const { home, peer, handoff, run, calls, guard, managed, owner } = setup(true);
-    owner.value = 'home';
+    const { home, peer, handoff, run, calls, guard, managed, owner, vmRecord } = setup(true);
+    owner.commitSettled('p1', { ...vmRecord(), owner: 'home' });
     home.setIgnores('p1', ['!/.git', '!/data', 'node_modules']);
     managed.set('p1', ['/data']);
     await handoff.initial(run, 'p1');
@@ -1110,35 +1273,40 @@ describe('split git handoffs', () => {
   });
 
   it('scans both code copies, never reverts code, and uses symmetric peer completion on final', async () => {
-    const { home, host, handoff, run } = setup(true);
+    const { home, vm, handoff, run } = setup(true);
     await handoff.initial(run, 'p1');
     await handoff.flipToHost(run, 'p1');
     const scan = jest.spyOn(home, 'rescan');
     const revert = jest.spyOn(home, 'revertLocalChanges');
     const wait = jest.spyOn(home, 'waitForComplete');
-    const original = home.status.bind(home);
-    jest.spyOn(home, 'status').mockImplementation(async (id, device) => ({
-      ...(await original(id, device)),
-      receiveOnlyChangedFiles: 1,
-    }));
-    host.syncScan.mockClear();
+    for (const id of ['code:p1', 'git:p1'])
+      home.receiveOnlyChanges.set(id, { count: 1, sample: ['drift'] });
+    jest.spyOn(home, 'status');
+    vm.scan.mockClear();
     await handoff.final(run, 'p1');
-    // The Disconnect path scans home without a cancel signal.
     expect(scan).toHaveBeenCalledWith('code:p1', undefined);
-    expect(host.syncScan).toHaveBeenCalledWith('r1', 'code:p1');
+    expect(vm.scan).toHaveBeenCalledWith('code:p1', undefined, undefined);
     expect(revert).not.toHaveBeenCalledWith('code:p1');
     expect(revert).toHaveBeenCalledWith('git:p1');
-    expect(wait).toHaveBeenCalledWith('code:p1', expect.objectContaining({ symmetric: true }));
-    expect(home.status).toHaveBeenCalledWith('code:p1', expect.any(String));
+    expect(wait).toHaveBeenCalledWith(
+      'code:p1',
+      expect.objectContaining({ symmetric: true, requireNoReceiveOnlyChanges: false }),
+    );
+    expect(wait).toHaveBeenCalledWith(
+      'git:p1',
+      expect.objectContaining({ symmetric: false, requireNoReceiveOnlyChanges: true }),
+    );
+    expect(home.status).toHaveBeenCalledWith('code:p1', expect.any(String), {});
   });
 
   it('closes VM Git admission on Disconnect and waits for PC writes and recovery', async () => {
     jest.useFakeTimers();
     try {
-      const { home, peer, host, handoff, run, owner, vmRecord, homeGit, calls } = setup(true);
+      const { home, peer, host, handoff, run, owner, vmRecord, hasPendingRecovery, calls } =
+        setup(true);
       await handoff.initial(run, 'p1');
       await handoff.flipToHost(run, 'p1');
-      const oldOwner = { ...owner };
+      const oldRevision = owner.revision('p1');
       const ensureHome = jest.spyOn(home, 'ensureFolder');
       host.syncFolders.mockClear();
       calls.length = 0;
@@ -1152,8 +1320,8 @@ describe('split git handoffs', () => {
       });
       await jest.advanceTimersByTimeAsync(2_000);
       expect(run.details).toMatchObject({ gitAdmissionClosed: true });
-      expect(homeGit.hasPendingRecovery).not.toHaveBeenCalled();
-      expect(owner).toEqual(oldOwner);
+      expect(hasPendingRecovery).not.toHaveBeenCalled();
+      expect(owner.revision('p1')).toBe(oldRevision);
 
       // Step-down cleared the saved write while its recovery marker was still pending.
       const reclaimed = {
@@ -1161,12 +1329,12 @@ describe('split git handoffs', () => {
         generation: busy.generation + 1,
         supersededWrites: { write: { generation: busy.generation, at: 1 } },
       };
-      homeGit.hasPendingRecovery.mockResolvedValueOnce(true);
+      hasPendingRecovery.mockResolvedValueOnce(true);
       host.gitCoordinatorStatus.mockResolvedValue(reclaimed);
       await jest.advanceTimersByTimeAsync(1_000);
       await refused;
-      expect(homeGit.hasPendingRecovery).toHaveBeenCalledWith('p1', 'r1', reclaimed);
-      expect(owner).toEqual(oldOwner);
+      expect(hasPendingRecovery).toHaveBeenCalledWith('p1', 'r1', reclaimed);
+      expect(owner.revision('p1')).toBe(oldRevision);
       expect(run.details.fileSyncPaused).toBeUndefined();
       expect(ensureHome).not.toHaveBeenCalled();
       expect(host.syncFolders).not.toHaveBeenCalled();
@@ -1180,7 +1348,7 @@ describe('split git handoffs', () => {
       const final = handoff.final(run, 'p1');
       await jest.advanceTimersByTimeAsync(1_000);
       await final;
-      expect(owner.value).toBe('home');
+      expect(owner.get('p1')).toBe('home');
       expect(await home.folderConfiguration('git:p1')).toMatchObject({ type: 'sendonly' });
       expect(await peer.folderConfiguration('git:p1')).toMatchObject({ type: 'receiveonly' });
     } finally {
@@ -1193,7 +1361,7 @@ describe('split git handoffs', () => {
     try {
       const { host, handoff, run, vmRecord } = setup(true);
       await handoff.initial(run, 'p1');
-      const transition = { kind: 'reclaim', id: 'r', phase: 'index', lease: null };
+      const transition = { kind: 'reclaim', id: 'r', phase: 'index', lease: null } as const;
       host.gitCoordinatorClose.mockResolvedValue({ ...vmRecord(), transition });
       host.gitCoordinatorStatus.mockResolvedValue({ ...vmRecord(), transition });
       const final = expect(handoff.final(run, 'p1')).rejects.toMatchObject({
@@ -1207,34 +1375,87 @@ describe('split git handoffs', () => {
     }
   });
 
-  it('restores Force sync directions from the VM record, not a stale PC cache', async () => {
-    const { home, peer, handoff, run, owner, host, vmRecord } = setup(true);
-    await handoff.initial(run, 'p1');
-    owner.value = 'home';
-    host.gitCoordinatorStatus.mockResolvedValue({ ...vmRecord(), owner: 'vm', generation: 3 });
+  it('refuses the Force sync copy after a VM reclaim with a superseded home write', async () => {
+    const { handoff, run, owner, host, vmRecord, writes, guard } = setup(true);
+    owner.commitSettled('p1', { ...vmRecord(), owner: 'home', generation: 2 });
+    writes.put({
+      writeId: 'write-1',
+      projectId: 'p1',
+      remoteId: 'r1',
+      pid: 30,
+      processStartTime: 'boot:1',
+      generation: 2,
+      createdAt: 1,
+    });
+    host.gitCoordinatorRecord.mockResolvedValue({
+      ...vmRecord(),
+      owner: 'vm',
+      generation: 3,
+      forcedReclaim: { fromGeneration: 2, at: 2, homeName: 'pc' },
+      supersededWrites: { 'write-1': { generation: 2, at: 2 } },
+    });
+
+    await expect(handoff.forceCopy(run, 'p1', 'vm', ['git'])).rejects.toMatchObject({
+      code: 'GIT_RECOVERY_PENDING',
+      message: expect.stringContaining('Force disconnect'),
+    });
+    expect(host.gitCoordinatorRecord).toHaveBeenCalledTimes(1);
+    expect(owner.generation('p1')).toBe(2);
+    expect(owner.get('p1')).toBe('home');
+    expect(guard.remove).not.toHaveBeenCalled();
+  });
+
+  it('refuses a restore retry with an in-sync owner cache and a pending backup', async () => {
+    const { handoff, run, owner, host, vmRecord, listBackups } = setup(true);
+    const record = { ...vmRecord(), generation: 3 };
+    owner.commitSettled('p1', record);
+    host.gitCoordinatorRecord.mockResolvedValue(record);
+    listBackups.mockResolvedValue([
+      { remoteId: 'r1', pcName: 'pc', time: '1', createdAt: 1, state: 'pending', refs: [] },
+    ]);
     run.details.forceSync = { verified: true };
-    await handoff.restoreConnected(run, 'p1', ['git']);
-    expect(owner).toMatchObject({ value: 'vm', generation: 3 });
-    expect(await home.folderConfiguration('git:p1')).toMatchObject({ type: 'receiveonly' });
-    expect(await peer.folderConfiguration('git:p1')).toMatchObject({ type: 'sendonly' });
-    expect(host.syncFolders).toHaveBeenLastCalledWith(
-      'r1',
-      expect.objectContaining({ kind: 'git' }),
-      { expectedGeneration: 3, transitionId: null },
-    );
+
+    await expect(handoff.restoreConnected(run, 'p1', ['git'])).rejects.toMatchObject({
+      code: 'GIT_RECOVERY_PENDING',
+    });
+    expect(host.gitCoordinatorRecord).toHaveBeenCalledTimes(1);
+    expect(host.syncFolders).not.toHaveBeenCalled();
+  });
+
+  it('refuses to follow a VM Git record during a transition', async () => {
+    const { handoff, run, owner, host, vmRecord } = setup(true);
+    host.gitCoordinatorRecord.mockResolvedValue({
+      ...vmRecord(),
+      generation: 1,
+      transition: { kind: 'reclaim', id: 'r', phase: 'sending', lease: null },
+    });
+    run.details.forceSync = { verified: true };
+
+    await expect(handoff.restoreConnected(run, 'p1', ['git'])).rejects.toMatchObject({
+      code: 'GIT_TRANSITION_PENDING',
+    });
+    expect(owner.generation('p1')).toBe(0);
   });
 
   it.each(['vm', 'home'] as const)(
     'restores %s Git ownership after cancelled disconnect, then removes both on rollback',
     async (value) => {
-      const { home, peer, handoff, run, guard, host, owner } = setup(true);
+      const { home, peer, handoff, run, guard, host, vm, owner, vmRecord, hasPendingRecovery } =
+        setup(true);
       await handoff.initial(run, 'p1');
       await handoff.flipToHost(run, 'p1');
-      owner.value = value;
+      owner.commitSettled('p1', { ...vmRecord(), owner: value });
       guard.install.mockClear();
       await handoff.flipToHome(run, 'p1', false);
       expect(guard.remove).toHaveBeenCalledWith('p1', { refreshIndex: value === 'vm' });
+      host.gitCoordinatorStatus.mockResolvedValue({ ...vmRecord(), generation: 1, closed: true });
       await handoff.flipBackToHost('r1', 'p1', false);
+      expect(owner.generation('p1')).toBe(1);
+      expect(vm.update).toHaveBeenCalledWith('git:p1', expect.objectContaining({ paused: false }), {
+        expectedGeneration: 1,
+        transitionId: null,
+      });
+      expect(hasPendingRecovery).not.toHaveBeenCalled();
       expect(home.folders.get('git:p1')).toMatchObject({
         type: value === 'home' ? 'sendonly' : 'receiveonly',
         paused: false,
@@ -1251,7 +1472,7 @@ describe('split git handoffs', () => {
           'r1',
           'p1',
           { homeName: hostname(), reason: 'pc-git' },
-          { expectedGeneration: 0, transitionId: null },
+          { expectedGeneration: 1, transitionId: null },
         );
         expect(guard.reinstall).not.toHaveBeenCalled();
         expect(guard.install).not.toHaveBeenCalled();
@@ -1266,13 +1487,13 @@ describe('split git handoffs', () => {
   );
 
   it('tolerates disappeared shares in every flip but propagates other errors', async () => {
-    const { home, peer, handoff, run, host } = setup(true);
+    const { home, peer, handoff, run, vm } = setup(true);
     await handoff.initial(run, 'p1');
     peer.folders.delete('git:p1');
     await handoff.flipToHost(run, 'p1');
     await handoff.flipToHome(run, 'p1', false);
     await handoff.flipBackToHost('r1', 'p1', false);
-    host.syncFolderType.mockRejectedValueOnce(new Error('unavailable'));
+    vm.update.mockRejectedValueOnce(new Error('unavailable'));
     await expect(handoff.flipToHost(run, 'p1')).rejects.toThrow('unavailable');
     home.folders.delete('git:p1');
     await expect(handoff.flipToHome(run, 'p1', true)).resolves.toBeUndefined();
@@ -1385,7 +1606,7 @@ describe('FileSyncHandoff share folders', () => {
   const backupPath = `/fake/sync-backups/shares/${share.shareId}/op-1`;
 
   it("replaces the VM folder with this PC's, recording the backup first, then syncs two ways without it", async () => {
-    const { home, peer, host, handoff, run } = setup();
+    const { home, peer, host, vm, handoff, run } = setup();
     await expect(handoff.syncShareBothWays(run, share)).rejects.toThrow('has not been verified');
     // An orphan VM share keeps its old index unless the copy removes it first.
     peer.folders.set(id, { type: 'sendreceive', paused: false, peerDeviceId: 'old', ignores: [] });
@@ -1400,7 +1621,7 @@ describe('FileSyncHandoff share folders', () => {
       expect(run.details.shareFolder).toMatchObject({
         replaced: { count: 2, sample: ['vm-only.txt', 'vm-newer.txt'] },
       });
-      expect(host.syncStatus).toHaveBeenCalled();
+      expect(vm.status).toHaveBeenCalled();
       await revert(folderId);
     });
 
@@ -1452,14 +1673,14 @@ describe('FileSyncHandoff share folders', () => {
   it('keeps a share copy waiting past 30 minutes while the VM index grows, and fails it 10 minutes after it stops', async () => {
     jest.useFakeTimers();
     try {
-      const { home, peer, host, handoff, run } = setup();
+      const { home, peer, vm, handoff, run } = setup();
       let globalFiles = 0;
       const homeStatus = home.status.bind(home);
       jest.spyOn(home, 'status').mockImplementation(async (folderId, device) => ({
         ...(await homeStatus(folderId, device)),
         localFiles: 10_000,
       }));
-      host.syncStatus.mockImplementation(async (_r, folderId, device) => ({
+      vm.status.mockImplementation(async (folderId, device) => ({
         ...(await peer.status(folderId, device)),
         globalFiles,
       }));
@@ -1482,8 +1703,8 @@ describe('FileSyncHandoff share folders', () => {
   it('ends a share copy wait with the cancel reason', async () => {
     jest.useFakeTimers();
     try {
-      const { peer, host, handoff, run } = setup();
-      host.syncStatus.mockImplementation(async (_r, folderId, device) => ({
+      const { peer, vm, handoff, run } = setup();
+      vm.status.mockImplementation(async (folderId, device) => ({
         ...(await peer.status(folderId, device)),
         globalFiles: 0,
       }));
@@ -1492,7 +1713,7 @@ describe('FileSyncHandoff share folders', () => {
       handoff.interrupt('op-1', 'Sharing the folder was cancelled.');
       await jest.advanceTimersByTimeAsync(1_000);
       expect(await copy).toMatchObject({ message: 'Sharing the folder was cancelled.' });
-      expect(host.syncRevert).not.toHaveBeenCalled();
+      expect(vm.revert).not.toHaveBeenCalled();
     } finally {
       jest.useRealTimers();
     }
@@ -1516,6 +1737,7 @@ describe('FileSyncHandoff.ensureRepository', () => {
       executor,
       { get: () => 'vm' } as never,
       {} as never,
+      { for: jest.fn() },
     );
 
   it.each(['missing', 'empty', 'repository', 'worktree'] as const)(

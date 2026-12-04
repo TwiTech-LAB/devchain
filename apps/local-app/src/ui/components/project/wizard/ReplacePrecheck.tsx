@@ -2,7 +2,10 @@ import { createContext, useContext, type ReactNode } from 'react';
 import { Alert, AlertDescription, AlertTitle } from '@/ui/components/ui/alert';
 import { Button } from '@/ui/components/ui/button';
 import { formatProjectPreMutationFailure } from '@/ui/pages/projects/lib/project-failures';
-import type { ProjectPreMutationFailure } from '@/ui/pages/projects/lib/project-contracts';
+import type {
+  ImportDryRunSuccess,
+  ProjectPreMutationFailure,
+} from '@/ui/pages/projects/lib/project-contracts';
 
 export interface ReplacePrecheckValue {
   /** Flow name for messages: "Import", "Upgrade" or "Update". */
@@ -10,6 +13,8 @@ export interface ReplacePrecheckValue {
   isPending: boolean;
   /** Why the replace cannot run, from the precheck or a commit that did not start. */
   failure: ProjectPreMutationFailure | null;
+  deletedSchedules?: ImportDryRunSuccess['deletedSchedules'];
+  scheduleReviewStale: boolean;
   /** Run the precheck again with the current setup. */
   onCheckAgain: () => void;
 }

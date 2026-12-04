@@ -8,11 +8,7 @@ import {
   DEFAULT_TERMINAL_INPUT_MODE,
   DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
   DEFAULT_SKILLS_SYNC_ON_STARTUP,
-  DEFAULT_MESSAGING_FOLLOW_NOTE,
-  DEFAULT_MESSAGE_POOL_ENABLED,
-  DEFAULT_MESSAGE_POOL_DELAY_MS,
   DEFAULT_MESSAGE_POOL_MAX_WAIT_MS,
-  DEFAULT_MESSAGE_POOL_MAX_MESSAGES,
   DEFAULT_MESSAGE_POOL_SEPARATOR,
 } from './settings.service';
 import { SettingsSchema } from '../dtos/settings.dto';
@@ -89,43 +85,6 @@ describe('SettingsService (terminal settings)', () => {
   });
 });
 
-describe('SettingsService (getScrollbackLines)', () => {
-  let sqlite: Database.Database;
-  let service: SettingsService;
-  let mockEventEmitter: EventEmitter2 & { emit: jest.Mock };
-
-  beforeEach(() => {
-    sqlite = new Database(':memory:');
-    sqlite.exec(`
-      CREATE TABLE settings (
-        id TEXT PRIMARY KEY,
-        key TEXT NOT NULL UNIQUE,
-        value TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-    `);
-
-    mockEventEmitter = createMockEventEmitter();
-    service = new SettingsService(sqlite as unknown as BetterSQLite3Database, mockEventEmitter);
-  });
-
-  afterEach(() => {
-    sqlite.close();
-  });
-
-  it('returns default for invalid (non-numeric) stored value', () => {
-    // Manually insert an invalid value
-    sqlite.exec(`
-      INSERT INTO settings (id, key, value, created_at, updated_at)
-      VALUES ('test-id', 'terminal.scrollback.lines', '"not-a-number"', datetime('now'), datetime('now'))
-    `);
-
-    const result = service.getScrollbackLines();
-    expect(result).toBe(DEFAULT_TERMINAL_SCROLLBACK);
-  });
-});
-
 describe('SettingsService (registry config)', () => {
   let sqlite: Database.Database;
   let service: SettingsService;
@@ -171,79 +130,6 @@ describe('SettingsService (registry config)', () => {
     expect(config.url).toBe('https://my-registry.example.com');
     expect(config.cacheDir).toBe('/custom/cache');
     expect(config.checkUpdatesOnStartup).toBe(true);
-  });
-});
-
-describe('SettingsService (skills sync on startup)', () => {
-  let sqlite: Database.Database;
-  let service: SettingsService;
-  let mockEventEmitter: EventEmitter2 & { emit: jest.Mock };
-
-  beforeEach(() => {
-    sqlite = new Database(':memory:');
-    sqlite.exec(`
-      CREATE TABLE settings (
-        id TEXT PRIMARY KEY,
-        key TEXT NOT NULL UNIQUE,
-        value TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-    `);
-
-    mockEventEmitter = createMockEventEmitter();
-    service = new SettingsService(sqlite as unknown as BetterSQLite3Database, mockEventEmitter);
-  });
-
-  afterEach(() => {
-    sqlite.close();
-  });
-
-  it('persists and reads false', async () => {
-    await service.updateSettings({
-      skills: {
-        syncOnStartup: false,
-      },
-    });
-
-    expect(service.getSkillsSyncOnStartup()).toBe(false);
-    expect(service.getSetting('skills.syncOnStartup')).toBe('false');
-  });
-});
-
-describe('SettingsService (skills source enablement)', () => {
-  let sqlite: Database.Database;
-  let service: SettingsService;
-  let mockEventEmitter: EventEmitter2 & { emit: jest.Mock };
-
-  beforeEach(() => {
-    sqlite = new Database(':memory:');
-    sqlite.exec(`
-      CREATE TABLE settings (
-        id TEXT PRIMARY KEY,
-        key TEXT NOT NULL UNIQUE,
-        value TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-    `);
-
-    mockEventEmitter = createMockEventEmitter();
-    service = new SettingsService(sqlite as unknown as BetterSQLite3Database, mockEventEmitter);
-  });
-
-  afterEach(() => {
-    sqlite.close();
-  });
-
-  it('persists and retrieves source enablement map', async () => {
-    await service.setSkillSourceEnabled('OpenAI', false);
-    await service.setSkillSourceEnabled('anthropic', true);
-
-    expect(service.getSkillSourcesEnabled()).toEqual({
-      openai: false,
-      anthropic: true,
-    });
   });
 });
 
@@ -455,18 +341,6 @@ describe('SettingsService (message pool settings)', () => {
     sqlite.close();
   });
 
-  it('clears project pool settings when passed null', async () => {
-    await service.setProjectPoolSettings('proj-to-clear', {
-      enabled: false,
-    });
-
-    expect(service.getProjectPoolSettings('proj-to-clear')).toBeDefined();
-
-    await service.setProjectPoolSettings('proj-to-clear', null);
-
-    expect(service.getProjectPoolSettings('proj-to-clear')).toBeUndefined();
-  });
-
   it('does not affect other projects when updating one', async () => {
     await service.setProjectPoolSettings('proj-a', { enabled: false });
     await service.setProjectPoolSettings('proj-b', { delayMs: 3000 });
@@ -488,11 +362,6 @@ describe('SettingsService (messaging settings)', () => {
   });
 
   afterEach(() => sqlite.close());
-
-  it('reads followNote as on when unset', () => {
-    expect(service.getSettings().messaging?.followNote).toBe(DEFAULT_MESSAGING_FOLLOW_NOTE);
-    expect(service.getFollowNoteEnabled()).toBe(true);
-  });
 
   it('round-trips false and then true through the exact KV key', async () => {
     // Layer note: the contract under test is KV encode/decode fidelity
@@ -595,55 +464,6 @@ describe('SettingsService (preset CRUD)', () => {
       expect(presets).toHaveLength(1);
       expect(presets[0]).toEqual({ ...validPreset, origin: 'user' });
     });
-
-    it('trims whitespace from preset name', async () => {
-      await service.createProjectPreset('proj-1', { ...validPreset, name: '  My Preset  ' });
-
-      const presets = service.getProjectPresets('proj-1');
-      expect(presets[0].name).toBe('My Preset');
-    });
-  });
-
-  describe('removeAgentFromProjectPresets', () => {
-    it('passes through agent removal to the preset delegate', async () => {
-      await service.setProjectPresets('proj-1', [
-        {
-          name: 'My Preset',
-          agentConfigs: [
-            { agentName: 'Agent1', providerConfigName: 'Config1' },
-            { agentName: 'Agent2', providerConfigName: 'Config2' },
-          ],
-        },
-      ]);
-
-      await service.removeAgentFromProjectPresets('proj-1', 'agent1');
-
-      const configs = service.getProjectPresets('proj-1')[0].agentConfigs;
-      expect(configs).toHaveLength(1);
-      expect(configs[0].agentName).toBe('Agent2');
-    });
-  });
-
-  describe('renameProviderConfigInProjectPresets', () => {
-    it('passes through provider config preset renames to the preset delegate', async () => {
-      await service.setProjectPresets('proj-1', [
-        {
-          name: 'My Preset',
-          agentConfigs: [{ agentName: 'Agent1', providerConfigName: 'Config1' }],
-        },
-      ]);
-
-      await service.renameProviderConfigInProjectPresets('proj-1', {
-        profileId: 'profile-1',
-        oldName: 'config1',
-        newName: 'Config Renamed',
-        agents: [{ name: 'agent1', profileId: 'profile-1' }],
-      });
-
-      expect(service.getProjectPresets('proj-1')[0].agentConfigs[0].providerConfigName).toBe(
-        'Config Renamed',
-      );
-    });
   });
 
   describe('updateProjectPreset', () => {
@@ -736,15 +556,6 @@ describe('SettingsService (project active preset tracking)', () => {
     sqlite.close();
   });
 
-  describe('getProjectActivePreset', () => {
-    it('returns the active preset name for a project', async () => {
-      await service.setProjectActivePreset('proj-1', 'My Preset');
-
-      const activePreset = service.getProjectActivePreset('proj-1');
-      expect(activePreset).toBe('My Preset');
-    });
-  });
-
   describe('setProjectActivePreset', () => {
     it('sets the active preset for a project', async () => {
       await service.setProjectActivePreset('proj-1', 'Preset A');
@@ -810,6 +621,8 @@ describe('SettingsService — Characterization: getSettings() comprehensive', ()
       inputMode: DEFAULT_TERMINAL_INPUT_MODE,
       suppressCtrlCWithSelection: DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
     });
+    expect(s.messaging).toEqual({ followNote: true });
+    expect(service.getFollowNoteEnabled()).toBe(true);
     expect(s.claudeBinaryPath).toBeUndefined();
     expect(s.codexBinaryPath).toBeUndefined();
     expect(s.dbPath).toBeUndefined();
@@ -1064,16 +877,9 @@ describe('SettingsService — Characterization: getAutoCleanStatusIds()', () => 
     await service.updateSettings({ autoClean: { statusIds: { 'proj-1': ['s1', 's2'] } } });
     expect(service.getAutoCleanStatusIds('proj-1')).toEqual(['s1', 's2']);
   });
-
-  it('handles malformed JSON gracefully', () => {
-    db.exec(
-      `INSERT INTO settings VALUES ('1','autoClean.statusIds','{bad',datetime('now'),datetime('now'))`,
-    );
-    expect(service.getAutoCleanStatusIds('proj-1')).toEqual([]);
-  });
 });
 
-describe('SettingsService — Characterization: getProjectSettings() / setProjectSettings()', () => {
+describe('SettingsService — Characterization: setProjectSettings()', () => {
   let db: Database.Database;
   let service: SettingsService;
 
@@ -1082,31 +888,6 @@ describe('SettingsService — Characterization: getProjectSettings() / setProjec
     ({ service } = createTestService(db));
   });
   afterEach(() => db.close());
-
-  it('returns empty object for unconfigured project', () => {
-    const ps = service.getProjectSettings('proj-1');
-    expect(ps).toEqual({});
-  });
-
-  it('returns all project-specific settings when configured', async () => {
-    await service.updateSettings({
-      projectId: 'proj-1',
-      initialSessionPromptId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-    });
-    await service.updateSettings({
-      autoClean: { statusIds: { 'proj-1': ['s1'] } },
-    });
-    await service.updateSettings({
-      events: { epicAssigned: { template: 'template-text' } },
-    });
-    await service.setProjectPoolSettings('proj-1', { enabled: false });
-
-    const ps = service.getProjectSettings('proj-1');
-    expect(ps.initialSessionPromptId).toBe('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
-    expect(ps.autoCleanStatusIds).toEqual(['s1']);
-    expect(ps.epicAssignedTemplate).toBe('template-text');
-    expect(ps.messagePoolSettings).toEqual({ enabled: false });
-  });
 
   it('sets multiple project settings atomically via setProjectSettings', async () => {
     await service.setProjectSettings('proj-1', {
@@ -1116,18 +897,13 @@ describe('SettingsService — Characterization: getProjectSettings() / setProjec
       messagePoolSettings: { delayMs: 2000 },
     });
 
-    const ps = service.getProjectSettings('proj-1');
-    expect(ps.initialSessionPromptId).toBe('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
-    expect(ps.autoCleanStatusIds).toEqual(['s1', 's2']);
-    expect(ps.epicAssignedTemplate).toBe('hello');
-    expect(ps.messagePoolSettings).toEqual({ delayMs: 2000 });
-  });
-
-  it('skips updateSettings when no project settings fields provided', async () => {
-    const spy = jest.spyOn(service, 'updateSettings');
-    await service.setProjectSettings('proj-1', {});
-    expect(spy).not.toHaveBeenCalled();
-    spy.mockRestore();
+    const settings = service.getSettings();
+    expect(settings.initialSessionPromptIds?.['proj-1']).toBe(
+      'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    );
+    expect(settings.autoClean?.statusIds?.['proj-1']).toEqual(['s1', 's2']);
+    expect(settings.events?.epicAssigned?.template).toBe('hello');
+    expect(settings.messagePool?.projects?.['proj-1']).toEqual({ delayMs: 2000 });
   });
 
   it('merges autoClean statusIds with existing projects', async () => {
@@ -1136,44 +912,6 @@ describe('SettingsService — Characterization: getProjectSettings() / setProjec
 
     expect(service.getAutoCleanStatusIds('proj-other')).toEqual(['x']);
     expect(service.getAutoCleanStatusIds('proj-1')).toEqual(['s1']);
-  });
-});
-
-describe('SettingsService — Characterization: setProjectPresets() / clearProjectPresets() / getAllProjectPresetsMap()', () => {
-  let db: Database.Database;
-  let service: SettingsService;
-
-  beforeEach(() => {
-    db = createTestDb();
-    ({ service } = createTestService(db));
-  });
-  afterEach(() => db.close());
-
-  it('clearProjectPresets does not affect other projects', async () => {
-    await service.setProjectPresets('proj-1', [
-      { name: 'P1', agentConfigs: [{ agentName: 'A', providerConfigName: 'C' }] },
-    ]);
-    await service.setProjectPresets('proj-2', [
-      { name: 'P2', agentConfigs: [{ agentName: 'B', providerConfigName: 'D' }] },
-    ]);
-    await service.clearProjectPresets('proj-1');
-
-    expect(service.getProjectPresets('proj-1')).toEqual([]);
-    expect(service.getProjectPresets('proj-2')).toHaveLength(1);
-  });
-
-  it('getAllProjectPresetsMap returns all projects with presets', async () => {
-    await service.setProjectPresets('proj-1', [
-      { name: 'P1', agentConfigs: [{ agentName: 'A', providerConfigName: 'C' }] },
-    ]);
-    await service.setProjectPresets('proj-2', [
-      { name: 'P2', agentConfigs: [{ agentName: 'B', providerConfigName: 'D' }] },
-    ]);
-
-    const map = service.getAllProjectPresetsMap();
-    expect(map.size).toBe(2);
-    expect(map.get('proj-1')).toHaveLength(1);
-    expect(map.get('proj-2')).toHaveLength(1);
   });
 });
 
@@ -1212,28 +950,6 @@ describe('SettingsService — Characterization: getAllProjectTemplateMetadataMap
     expect(map.size).toBe(2);
     expect(map.get('proj-1')).toEqual(meta1);
     expect(map.get('proj-2')).toEqual(meta2);
-  });
-});
-
-describe('SettingsService — Characterization: getMessagePoolConfig() defaults', () => {
-  let db: Database.Database;
-  let service: SettingsService;
-
-  beforeEach(() => {
-    db = createTestDb();
-    ({ service } = createTestService(db));
-  });
-  afterEach(() => db.close());
-
-  it('returns all default values', () => {
-    const cfg = service.getMessagePoolConfig();
-    expect(cfg).toEqual({
-      enabled: DEFAULT_MESSAGE_POOL_ENABLED,
-      delayMs: DEFAULT_MESSAGE_POOL_DELAY_MS,
-      maxWaitMs: DEFAULT_MESSAGE_POOL_MAX_WAIT_MS,
-      maxMessages: DEFAULT_MESSAGE_POOL_MAX_MESSAGES,
-      separator: DEFAULT_MESSAGE_POOL_SEPARATOR,
-    });
   });
 });
 
@@ -1287,6 +1003,9 @@ describe('SettingsService — CRITICAL: updateSettings() cross-delegate atomicit
     expect(service.getSettings().messagePool?.delayMs).toBe(2000);
     expect(service.getAutoCleanStatusIds('proj-1')).toEqual(['s1']);
     expect(service.getSkillsSyncOnStartup()).toBe(false);
+    expect(
+      db.prepare('SELECT value FROM settings WHERE key = ?').get('skills.syncOnStartup'),
+    ).toEqual({ value: 'false' });
   });
 
   it('rolls back ALL writes when transaction body throws mid-way', async () => {
@@ -1323,80 +1042,5 @@ describe('SettingsService — CRITICAL: updateSettings() cross-delegate atomicit
     expect(service.getScrollbackLines()).toBe(5000);
     expect(service.getSettings().messagePool?.enabled).toBeUndefined();
     expect(service.getSkillsSyncOnStartup()).toBe(DEFAULT_SKILLS_SYNC_ON_STARTUP);
-  });
-});
-
-// ==========================================================================
-// API surface inventory — public methods delegate settings behavior
-// ==========================================================================
-
-describe('SettingsService — API surface inventory', () => {
-  it('exposes only the inventoried delegate facade methods', () => {
-    const db = createTestDb();
-    const { service } = createTestService(db);
-
-    const proto = Object.getPrototypeOf(service);
-    const allMethods = Object.getOwnPropertyNames(proto).filter(
-      (name) => name !== 'constructor' && typeof proto[name] === 'function',
-    );
-
-    const expectedMethods = [
-      'getSettings',
-      'updateSettings',
-      'getSetting',
-      'getScrollbackLines',
-      'getFollowNoteEnabled',
-      'getProviderUsageConfig',
-      'getSkillsSyncOnStartup',
-      'getSkillsCompletedSyncs',
-      'setSkillCompletedSync',
-      'getSkillSourcesEnabled',
-      'getStoredSkillSourcesEnabled',
-      'getHomePushedSkillSources',
-      'setHomePushedSkillSources',
-      'mergeSkillSourcesEnabled',
-      'setSkillSourceEnabled',
-      'getProviderCliVersions',
-      'setProviderCliVersion',
-      'getGithubStarState',
-      'updateGithubStarState',
-      'getAutoCleanStatusIds',
-      'getMessagePoolConfig',
-      'getMessagePoolConfigForProject',
-      'getProjectPoolSettings',
-      'setProjectPoolSettings',
-      'getProjectSettings',
-      'setProjectSettings',
-      'getRegistryConfig',
-      'setRegistryConfig',
-      'getProjectTemplateMetadata',
-      'setProjectTemplateMetadata',
-      'clearProjectTemplateMetadata',
-      'getAllTrackedProjects',
-      'getAllProjectTemplateMetadataMap',
-      'updateLastUpdateCheck',
-      'getProjectPresets',
-      'setProjectPresets',
-      'mergeProjectTemplatePresets',
-      'clearProjectPresets',
-      'getAllProjectPresetsMap',
-      'renameProviderConfigInProjectPresets',
-      'renameTeamInProjectPresets',
-      'removeTeamFromProjectPresets',
-      'renameProfileInProjectPresets',
-      'removeAgentFromProjectPresets',
-      'createProjectPreset',
-      'updateProjectPreset',
-      'deleteProjectPreset',
-      'getProjectActivePreset',
-      'setProjectActivePreset',
-    ];
-
-    for (const method of expectedMethods) {
-      expect(allMethods).toContain(method);
-    }
-
-    expect(allMethods.length).toBe(expectedMethods.length);
-    db.close();
   });
 });

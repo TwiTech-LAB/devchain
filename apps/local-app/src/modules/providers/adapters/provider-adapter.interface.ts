@@ -127,12 +127,14 @@ export interface ProviderAdapter {
   /** DevChain-owned environment overrides applied after provider and profile configuration. */
   readonly launchEnv?: Readonly<Record<string, string>>;
   /**
-   * Environment variable keys that MUST NOT be present in a provider's launch
+   * Environment variable keys that MUST NOT be set in a provider's configured
    * environment (provider or config env). When any is set, `resolveLaunchConfig`
    * throws BEFORE the process starts. Used for vars that would let launch succeed
-   * but break read-time invariants — e.g. Copilot rejects `COPILOT_HOME` (R4)
-   * because a relocated store passes launch then fails transcript-path validation
-   * (`PROVIDER_ROOTS` is `os.homedir()`-relative). Provider-agnostic mechanism.
+   * but break read-time invariants — e.g. Copilot rejects `COPILOT_HOME` and `HOME`
+   * (R4) because a relocated store passes launch then fails transcript-path validation
+   * (`PROVIDER_ROOTS` is `os.homedir()`-relative). Only configured keys are refused:
+   * an inherited key stays unless `launchUnsetEnv` strips it (this process's own
+   * `HOME` stays). Provider-agnostic mechanism.
    */
   readonly launchRejectEnv?: readonly string[];
   /**
@@ -141,6 +143,8 @@ export interface ProviderAdapter {
    * the launch.
    */
   readonly requiresCliVersion?: true;
+  /** Rejects an unsupported version without building launch arguments or writing settings. */
+  assertSupportedCliVersion?(cliVersion: string, binPath: string): void;
   /**
    * When true, the launch pipeline probes `<bin> --version` before every launch, restore and
    * fork that has no version yet. A failed probe logs a warning and the launch continues

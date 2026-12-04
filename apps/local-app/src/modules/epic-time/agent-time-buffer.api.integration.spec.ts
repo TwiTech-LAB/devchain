@@ -1,4 +1,5 @@
 import { createTestDatabase } from '../../common/test/test-database.helper';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import Database from 'better-sqlite3';
@@ -6,6 +7,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { ProjectFrozenError, ProjectRemoteError } from '../../common/errors/error-types';
 import { AllExceptionsFilter } from '../../common/filters/http-exception.filter';
 import { DB_CONNECTION } from '../storage/db/db.provider';
+import { EventLogService } from '../events/services/event-log.service';
 import { EventsService } from '../events/services/events.service';
 import { ProjectWriteGate } from '../storage/write-gate/project-write-gate';
 import {
@@ -41,7 +43,7 @@ describe('Agent time buffer assignment API', () => {
   let sqlite: Database.Database;
   let app: NestFastifyApplication;
   let moduleRef: TestingModule;
-  let events: { publish: jest.Mock };
+  let hintListener: jest.Mock;
   let admission: ProjectWriteGateStub;
   let targetStatusId: string;
   let foreignStatusId: string;
@@ -77,7 +79,11 @@ describe('Agent time buffer assignment API', () => {
       60_000,
     );
 
-    events = { publish: jest.fn().mockResolvedValue(null) };
+    const emitter = new EventEmitter2();
+    hintListener = jest.fn(() => {
+      throw new Error('refresh failed');
+    });
+    emitter.on('epic.time.scope.invalidated', hintListener);
     admission = createProjectWriteGateStub();
     moduleRef = await Test.createTestingModule({
       controllers: [AgentTimeBufferController],
@@ -85,7 +91,9 @@ describe('Agent time buffer assignment API', () => {
         EpicTimeStore,
         EpicTimeService,
         { provide: DB_CONNECTION, useValue: drizzle(sqlite) },
-        { provide: EventsService, useValue: events },
+        EventsService,
+        { provide: EventEmitter2, useValue: emitter },
+        { provide: EventLogService, useValue: {} },
         { provide: ProjectWriteGate, useValue: admission },
       ],
     }).compile();
@@ -198,7 +206,7 @@ describe('Agent time buffer assignment API', () => {
       .all() as Array<Record<string, unknown>>;
   }
 
-  it('serves the snapshot read and completes the fenced assignment over HTTP', async () => {
+  it('serves the snapshot read and commits the fenced assignment despite a throwing hint listener', async () => {
     const read = await app.inject({
       method: 'GET',
       url: `/api/agent-time-buffers?projectId=${PROJECT_ID}`,
@@ -228,8 +236,8 @@ describe('Agent time buffer assignment API', () => {
       expect.objectContaining({ id: 'buf-b', epic_id: TARGET_EPIC_ID }),
       expect.objectContaining({ id: 'buf-other', epic_id: null }),
     ]);
-    expect(events.publish).toHaveBeenCalledTimes(1);
-    expect(events.publish).toHaveBeenCalledWith('epic.time.scope.invalidated', {
+    expect(hintListener).toHaveBeenCalledTimes(1);
+    expect(hintListener).toHaveBeenCalledWith({
       workspaceId: WORKSPACE_ID,
     });
 
@@ -245,7 +253,7 @@ describe('Agent time buffer assignment API', () => {
     });
     expect(replay.statusCode).toBe(409);
     expect(replay.json()).toMatchObject({ code: 'conflict' });
-    expect(events.publish).toHaveBeenCalledTimes(1);
+    expect(hintListener).toHaveBeenCalledTimes(1);
   });
 
   it('maps validation and not-found failures to typed errors', async () => {
@@ -279,10 +287,10 @@ describe('Agent time buffer assignment API', () => {
     });
     expect(foreignTarget.statusCode).toBe(404);
     expect(foreignTarget.json()).toMatchObject({ code: 'not_found' });
-    expect(events.publish).not.toHaveBeenCalled();
+    expect(hintListener).not.toHaveBeenCalled();
   });
 
-  it('completes the fenced reset over HTTP and publishes exactly once after commit', async () => {
+  it('commits the fenced reset and tries its hint once despite a throwing hint listener', async () => {
     const read = await app.inject({
       method: 'GET',
       url: `/api/agent-time-buffers?projectId=${PROJECT_ID}`,
@@ -303,8 +311,8 @@ describe('Agent time buffer assignment API', () => {
     expect(reset.json()).toEqual({ workspaceId: WORKSPACE_ID });
 
     expect(segmentRows()).toEqual([expect.objectContaining({ id: 'buf-other', epic_id: null })]);
-    expect(events.publish).toHaveBeenCalledTimes(1);
-    expect(events.publish).toHaveBeenCalledWith('epic.time.scope.invalidated', {
+    expect(hintListener).toHaveBeenCalledTimes(1);
+    expect(hintListener).toHaveBeenCalledWith({
       workspaceId: WORKSPACE_ID,
     });
 
@@ -319,7 +327,7 @@ describe('Agent time buffer assignment API', () => {
     });
     expect(replay.statusCode).toBe(409);
     expect(replay.json()).toMatchObject({ code: 'conflict' });
-    expect(events.publish).toHaveBeenCalledTimes(1);
+    expect(hintListener).toHaveBeenCalledTimes(1);
   });
 
   it('maps reset validation, not-found, and stale failures to typed errors', async () => {
@@ -359,7 +367,7 @@ describe('Agent time buffer assignment API', () => {
     });
     expect(staleToken.statusCode).toBe(409);
     expect(staleToken.json()).toMatchObject({ code: 'conflict' });
-    expect(events.publish).not.toHaveBeenCalled();
+    expect(hintListener).not.toHaveBeenCalled();
   });
 
   // Buffers are mirrored segments: a remote-owned (home) or frozen (host)
@@ -409,7 +417,7 @@ describe('Agent time buffer assignment API', () => {
 
       expect(admission.assertWritable).toHaveBeenCalledWith(PROJECT_ID);
       expect(segmentRows()).toEqual(before);
-      expect(events.publish).not.toHaveBeenCalled();
+      expect(hintListener).not.toHaveBeenCalled();
     },
   );
 });

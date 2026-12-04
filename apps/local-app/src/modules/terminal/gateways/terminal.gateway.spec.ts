@@ -161,9 +161,31 @@ function createMockSocket(
   return base as unknown as Socket & { trigger: (event: string, ...args: unknown[]) => void };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Holds the next tmux capture open. `started` resolves when the gateway begins that capture. */
+function holdNextCapture(terminalIO: Partial<TerminalIOService>) {
+  const started = deferred<void>();
+  const capture = deferred<Awaited<ReturnType<TerminalIOService['captureHistory']>>>();
+  jest.mocked(terminalIO.captureHistory!).mockImplementationOnce(() => {
+    started.resolve();
+    return capture.promise;
+  });
+  return { started, capture };
+}
+
 const createGateway = (options?: {
   seedMaxBytes?: number;
   seedSettleMs?: number;
+  realSeed?: boolean;
   snapshot?: string;
   bufferedFrames?: ReturnType<typeof createEnvelope>[];
   replayResult?: FrameReplayResult;
@@ -255,15 +277,27 @@ const createGateway = (options?: {
       return undefined;
     }),
     getScrollbackLines: jest.fn().mockReturnValue(options?.scrollbackLines ?? 10000),
+    getTerminalSeedingMaxBytes: jest.fn().mockReturnValue(DEFAULT_TERMINAL_SEED_MAX_BYTES),
   };
 
-  const ptyService: Partial<PtyService> = {
+  const currentPtySizes = new Map<string, { cols: number; rows: number }>();
+  const ptyService = {
     setOutputHandler: jest.fn(),
-    resize: jest.fn(),
-    startStreaming: jest.fn(),
+    resize: jest.fn((sessionId: string, cols: number, rows: number) => {
+      currentPtySizes.set(sessionId, { cols, rows });
+    }),
+    getDimensions: jest.fn(
+      (sessionId: string) => currentPtySizes.get(sessionId) ?? { cols: 80, rows: 24 },
+    ),
+    startStreaming: jest.fn(
+      async (sessionId: string, _name: string, size?: { cols: number; rows: number }) => {
+        if (size) currentPtySizes.set(sessionId, size);
+      },
+    ),
     isStreaming: jest.fn().mockReturnValue(true),
     stopStreaming: jest.fn(),
     triggerRedraw: jest.fn().mockResolvedValue(undefined),
+    cancelRedraw: jest.fn(),
   };
 
   const seedService: Partial<TerminalSeedService> = {
@@ -285,6 +319,7 @@ const createGateway = (options?: {
         },
       ),
     invalidateCache: jest.fn(),
+    hasCaptureSource: jest.fn().mockReturnValue(true),
     truncateToMaxBytes: jest.fn().mockImplementation((text: string, maxBytes: number) => ({
       truncated: text.slice(0, maxBytes),
       wasTruncated: Buffer.byteLength(text, 'utf-8') > maxBytes,
@@ -354,8 +389,16 @@ const createGateway = (options?: {
   const gateway = new TerminalGateway(
     streamService as TerminalStreamService,
     settingsService as SettingsService,
-    ptyService as PtyService,
-    seedService as TerminalSeedService,
+    ptyService as unknown as PtyService,
+    options?.realSeed
+      ? new TerminalSeedService(
+          settingsService as SettingsService,
+          registry,
+          terminalIO as TerminalIOService,
+          sessionTerminalRuntime as SessionTerminalRuntimeService,
+          ptyService as unknown as PtyService,
+        )
+      : (seedService as TerminalSeedService),
     terminalIO as TerminalIOService,
     humanPromptInput,
     registry,
@@ -381,10 +424,6 @@ const createGateway = (options?: {
     ),
     options?.seedSettleMs ?? 0,
   );
-
-  (gateway as unknown as { ensurePtyStreaming: jest.Mock }).ensurePtyStreaming = jest
-    .fn()
-    .mockResolvedValue(undefined);
 
   const roomEmit = jest.fn();
   gateway.server = {
@@ -822,6 +861,224 @@ describe('TerminalGateway.handleSubscribe', () => {
       | { payload: Record<string, unknown> }
       | undefined;
 
+  // The real gateway, seed service and scheduler cover the capture-to-wire order.
+  it('recovers a failed ordinary capture and sends the covered tail after completion', async () => {
+    const drain = new GatewayDrainAdapter();
+    const send = jest.spyOn(drain, 'send');
+    const scheduler = new TerminalSendSchedulerService(
+      drain as unknown as TerminalSocketDrainAdapter,
+      { queueBytes: 4096, batchBytes: 1024 },
+    );
+    const { gateway, terminalIO, streamService } = createGateway({
+      realSeed: true,
+      sendScheduler: scheduler,
+    });
+    const client = createMockSocket('capture-retry');
+    const sessionId = 'capture-retry-session';
+    drain.setWritable(client, true);
+    gateway.handleConnection(client);
+    (terminalIO.captureHistory as jest.Mock)
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValueOnce({ ok: true, output: 'recovered snapshot\n' });
+
+    await gateway.handleSubscribe(client, { sessionId });
+
+    expect(findSubscribed(client)?.payload).toMatchObject({ replayStatus: 'seed' });
+    expect(terminalIO.captureHistory).toHaveBeenCalledTimes(2);
+    const emitted = jest.mocked(client.emit).mock;
+    const ackIndex = emitted.calls.findIndex(
+      ([event, envelope]) => event === 'message' && envelope.type === 'subscribed',
+    );
+    expect(emitted.invocationCallOrder[ackIndex]).toBeLessThan(send.mock.invocationCallOrder[0]);
+    expect(drain.sentTo(client)).toMatchObject([
+      {
+        type: 'seed_ansi',
+        payload: {
+          data: 'recovered snapshot',
+          sequenceEpoch: MOCK_SEQUENCE_EPOCH,
+          recoveryEpoch: 1,
+          capturedSequence: 7,
+        },
+      },
+    ]);
+    expect(client.emit).not.toHaveBeenCalledWith(
+      'message',
+      expect.objectContaining({ type: 'resync_required' }),
+    );
+
+    const tail = createEnvelope(`terminal/${sessionId}`, 'data', {
+      data: 'after capture',
+      sequence: 8,
+    });
+    (streamService.addFrame as jest.Mock).mockReturnValueOnce([tail]);
+    (streamService.getFramesSince as jest.Mock)
+      .mockReturnValueOnce({ status: 'covered', frames: [tail], currentSequence: 8 })
+      .mockReturnValueOnce({ status: 'covered', frames: [], currentSequence: 8 });
+    gateway.broadcastTerminalData(sessionId, 'after capture');
+    drain.complete(client);
+    expect(drain.sentTo(client)).toHaveLength(1);
+
+    gateway.handleResyncComplete(client, {
+      sessionId,
+      sequenceEpoch: MOCK_SEQUENCE_EPOCH,
+      recoveryEpoch: 1,
+      capturedSequence: 7,
+    });
+    expect(streamService.getFramesSince).toHaveBeenCalledWith(sessionId, 7);
+    expect(drain.sentTo(client)[1]).toBe(tail);
+    drain.complete(client);
+    expect(drain.sentTo(client)).toHaveLength(2);
+    expect(client.conn.close).not.toHaveBeenCalled();
+  });
+
+  // The gateway unit injects a rejection at the seed-service boundary.
+  it('starts one recovery when ordinary seed generation throws', async () => {
+    const { gateway, seedService, sendScheduler } = createGateway();
+    const client = createMockSocket('thrown-seed');
+    const sessionId = 'thrown-seed-session';
+    jest.mocked(seedService.emitSeedToClient!).mockRejectedValueOnce(new Error('seed failure'));
+    gateway.handleConnection(client);
+
+    await gateway.handleSubscribe(client, { sessionId });
+
+    expect(sendScheduler.beginRecovery).toHaveBeenCalledTimes(1);
+    expect(sendScheduler.beginRecovery).toHaveBeenCalledWith(client, sessionId, 1);
+    expect(client.conn.close).not.toHaveBeenCalled();
+  });
+
+  // Control the tmux capture boundary while real subscribe/unsubscribe handlers run.
+  it.each(['unsubscribe', 'superseding subscribe'] as const)(
+    'skips recovery when %s retires a pending ordinary capture',
+    async (action) => {
+      const { gateway, terminalIO, sendScheduler } = createGateway({ realSeed: true });
+      const client = createMockSocket('stale-capture');
+      const sessionId = 'stale-capture-session';
+      const { started, capture } = holdNextCapture(terminalIO);
+      gateway.handleConnection(client);
+      const subscribe = gateway.handleSubscribe(client, { sessionId });
+      await started.promise;
+
+      if (action === 'unsubscribe') {
+        gateway.handleUnsubscribe(client, { sessionId });
+      } else {
+        await gateway.handleSubscribe(client, {
+          sessionId,
+          sequenceEpoch: MOCK_SEQUENCE_EPOCH,
+          lastSequence: 7,
+        });
+      }
+      capture.resolve({ ok: false, output: '' });
+      await subscribe;
+
+      expect(sendScheduler.beginRecovery).not.toHaveBeenCalled();
+      expect(client.conn.close).not.toHaveBeenCalled();
+    },
+  );
+
+  // Both entry points share one gateway recovery slot while tmux capture is pending.
+  it('coalesces a client resync request with an ordinary capture failure', async () => {
+    const { gateway, terminalIO, sendScheduler } = createGateway({ realSeed: true });
+    const client = createMockSocket('concurrent-resync');
+    const sessionId = 'concurrent-resync-session';
+    const { started: ordinaryStarted, capture: ordinaryCapture } = holdNextCapture(terminalIO);
+    const { started: recoveryStarted, capture: recoveryCapture } = holdNextCapture(terminalIO);
+    gateway.handleConnection(client);
+    const subscribe = gateway.handleSubscribe(client, { sessionId });
+    await ordinaryStarted.promise;
+
+    const resync = gateway.handleResyncRequest(client, {
+      sessionId,
+      reason: 'client_write_overflow',
+    });
+    await recoveryStarted.promise;
+    ordinaryCapture.resolve({ ok: false, output: '' });
+    await subscribe;
+    recoveryCapture.resolve({ ok: true, output: 'recovery seed' });
+    await resync;
+
+    expect(terminalIO.captureHistory).toHaveBeenCalledTimes(2);
+    expect(sendScheduler.beginRecovery).toHaveBeenCalledTimes(1);
+    expect(sendScheduler.enqueueRecovery).toHaveBeenCalledWith(
+      client,
+      expect.objectContaining({
+        type: 'seed_ansi',
+        payload: expect.objectContaining({
+          recoveryEpoch: 1,
+          capturedSequence: 7,
+        }),
+      }),
+    );
+  });
+
+  // A view of a retired terminal can stay mounted (the provider login dialog). The gateway with
+  // the real seed service is the cheapest layer that joins each recovery entry to the capture source.
+  it.each([
+    {
+      entry: 'the view asks for a recovery',
+      cursor: {},
+      replayResult: undefined,
+      replayStatus: 'seed',
+      asks: true,
+    },
+    {
+      entry: 'the subscribe cursor has a gap',
+      cursor: { lastSequence: 5, sequenceEpoch: MOCK_SEQUENCE_EPOCH },
+      replayResult: { status: 'gap' as const, currentSequence: 0, earliestAvailableSequence: 0 },
+      replayStatus: 'gap',
+      asks: false,
+    },
+  ])(
+    'starts no recovery for a terminal with no capture source when $entry',
+    async ({ cursor, replayResult, replayStatus, asks }) => {
+      const { gateway, terminalIO, sessionTerminalRuntime, sendScheduler } = createGateway({
+        realSeed: true,
+        autoCreateRegistrySessions: false,
+        replayResult,
+      });
+      const sessionId = 'retired-terminal-session';
+      jest.mocked(sessionTerminalRuntime.getDescriptor!).mockReturnValue({
+        ...runtimeDescriptor(sessionId),
+        tmuxSessionName: null,
+      });
+
+      // The second socket is the reconnect of the same view.
+      for (const socketId of ['retired-view', 'retired-view-reconnect']) {
+        const client = createMockSocket(socketId);
+        gateway.handleConnection(client);
+        await gateway.handleSubscribe(client, { sessionId, ...cursor });
+        expect(findSubscribed(client)?.payload).toMatchObject({ replayStatus });
+        if (asks) {
+          await gateway.handleResyncRequest(client, {
+            sessionId,
+            reason: 'client_write_overflow',
+          });
+        }
+        expect(client.conn.close).not.toHaveBeenCalled();
+      }
+
+      expect(terminalIO.captureHistory).not.toHaveBeenCalled();
+      expect(sendScheduler.beginRecovery).not.toHaveBeenCalled();
+    },
+  );
+
+  // Real capture results drive the failure path even without a registry entry.
+  it('closes the socket when ordinary and recovery captures both fail', async () => {
+    const { gateway, terminalIO, sendScheduler } = createGateway({
+      realSeed: true,
+      autoCreateRegistrySessions: false,
+    });
+    const client = createMockSocket('capture-fails-twice');
+    const sessionId = 'capture-fails-twice-session';
+    jest.mocked(terminalIO.captureHistory!).mockResolvedValue({ ok: false, output: '' });
+    gateway.handleConnection(client);
+
+    await gateway.handleSubscribe(client, { sessionId });
+
+    expect(terminalIO.captureHistory).toHaveBeenCalledTimes(2);
+    expect(sendScheduler.beginRecovery).toHaveBeenCalledTimes(1);
+    expect(client.conn.close).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])(
     'publishes history refresh capability for alternate-screen=%s',
     async (usesAlternateScreen) => {
@@ -958,41 +1215,6 @@ describe('TerminalGateway.handleSubscribe', () => {
       secondClient,
       expect.objectContaining({ type: 'seed_ansi' }),
     );
-  });
-
-  it('applies latest debounced resize to the PTY during seed jiggle', async () => {
-    const { gateway, ptyService } = createGateway();
-    const client = createMockSocket('client-jiggle-resize');
-
-    gateway.handleConnection(client as unknown as Socket);
-
-    await gateway.handleSubscribe(client as unknown as Socket, {
-      sessionId: 'session-jiggle-resize',
-      rows: 24,
-      cols: 80,
-    });
-
-    (ptyService.resize as jest.Mock).mockClear();
-    jest.useFakeTimers();
-    try {
-      await gateway.handleResize(client as unknown as Socket, {
-        sessionId: 'session-jiggle-resize',
-        rows: 23,
-        cols: 80,
-      });
-      await gateway.handleResize(client as unknown as Socket, {
-        sessionId: 'session-jiggle-resize',
-        rows: 24,
-        cols: 80,
-      });
-
-      expect(ptyService.resize).toHaveBeenNthCalledWith(1, 'session-jiggle-resize', 80, 23);
-      expect(ptyService.resize).toHaveBeenNthCalledWith(2, 'session-jiggle-resize', 80, 24);
-
-      jest.runAllTimers();
-    } finally {
-      jest.useRealTimers();
-    }
   });
 
   it('drops legacy seed_ansi frames instead of broadcasting them to the room', async () => {
@@ -1182,8 +1404,9 @@ describe('TerminalGateway.handleSubscribe', () => {
     );
   });
 
-  it('passes client dimensions to ensurePtyStreaming to eliminate double-SIGWINCH on first attach', async () => {
-    const { gateway } = createGateway();
+  it('spawns at the first viewer’s size without a second resize', async () => {
+    const { gateway, ptyService } = createGateway();
+    ptyService.isStreaming.mockReturnValueOnce(false);
     const client = createMockSocket('client-dims');
 
     gateway.handleConnection(client as unknown as Socket);
@@ -1194,11 +1417,11 @@ describe('TerminalGateway.handleSubscribe', () => {
       cols: 120,
     });
 
-    const ensureMock = (gateway as unknown as { ensurePtyStreaming: jest.Mock }).ensurePtyStreaming;
-    expect(ensureMock).toHaveBeenCalledWith('session-dims', expect.any(String), {
+    expect(ptyService.startStreaming).toHaveBeenCalledWith('session-dims', expect.any(String), {
       cols: 120,
       rows: 40,
     });
+    expect(ptyService.resize).not.toHaveBeenCalled();
   });
 
   it('replays frames based on last sequence when reconnecting', async () => {
@@ -1927,15 +2150,15 @@ describe('TerminalGateway.handleSubscribe', () => {
       drain as unknown as TerminalSocketDrainAdapter,
       { queueBytes: 400, batchBytes: 320 },
     );
-    const { gateway, seedService } = createGateway({ sendScheduler: scheduler });
+    const { gateway, seedService, ptyService } = createGateway({ sendScheduler: scheduler });
     const stalled = createMockSocket('unrecoverable-stalled');
     const current = createMockSocket('unrecoverable-current');
     drain.setWritable(stalled, false);
     drain.setWritable(current, true);
     gateway.handleConnection(stalled);
     gateway.handleConnection(current);
-    await gateway.handleSubscribe(stalled, { sessionId: 'fallback-session' });
-    await gateway.handleSubscribe(current, { sessionId: 'fallback-session' });
+    await gateway.handleSubscribe(stalled, { sessionId: 'fallback-session', cols: 141, rows: 48 });
+    await gateway.handleSubscribe(current, { sessionId: 'fallback-session', cols: 89, rows: 28 });
 
     (seedService.emitSeedToClient as jest.Mock)
       .mockClear()
@@ -1976,6 +2199,7 @@ describe('TerminalGateway.handleSubscribe', () => {
     await Promise.resolve();
 
     expect(stalled.conn.close).toHaveBeenCalledTimes(1);
+    expect(ptyService.getDimensions('fallback-session')).toEqual({ cols: 89, rows: 28 });
     expect(current.disconnect).not.toHaveBeenCalled();
     expect(current.conn.close).not.toHaveBeenCalled();
     expect(scheduler.getStats().terminalQueues[stalled.id]).toBeUndefined();
@@ -2192,8 +2416,8 @@ describe('TerminalGateway initial-geometry authority latch', () => {
         gateway.handleSubscribe(c as unknown as Socket, {
           sessionId: 'burst-sess',
           lastSequence: 5 + i,
-          rows: 24,
-          cols: 80,
+          rows: 40,
+          cols: 120,
         }),
       ),
     );
@@ -2234,38 +2458,237 @@ describe('TerminalGateway initial-geometry authority latch', () => {
     expect(registry.get('fa-sess')!.getAuthority()).toBe('client-fa-win');
   });
 
-  it('bails without subscribing when the client disconnects inside the 50ms seed window', async () => {
-    const { gateway, registry } = createGateway({ seedSettleMs: 50 });
-    const client = createMockSocket('client-midwindow');
+  // The gateway unit controls the exact await that disconnects or replaces the subscription.
+  it.each(['tmux check', 'PTY setup', 'session replacement'] as const)(
+    'skips a stale attach during the %s',
+    async (interruption) => {
+      const { gateway, registry, ptyService, terminalIO } = createGateway();
+      const sessionId = 'stale-attach';
+      const client = createMockSocket('stale-viewer');
+      gateway.handleConnection(client);
 
-    gateway.handleConnection(client as unknown as Socket);
+      const alive = deferred<boolean>();
+      const starting = deferred<void>();
+      if (interruption === 'PTY setup') {
+        ptyService.isStreaming.mockReturnValueOnce(false);
+        ptyService.startStreaming.mockReturnValueOnce(starting.promise);
+      } else {
+        (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
+      }
+      const pending = gateway.handleSubscribe(client, { sessionId, cols: 120, rows: 40 });
+      const session = registry.get(sessionId)!;
+      expect(session.getReportedDimensions(client.id)).toEqual({ cols: 120, rows: 40 });
+      await Promise.resolve();
 
-    // Start the subscribe but do not await — it wins the latch, applies resize, then parks on
-    // the 50ms seed settle before wiring/subscribing.
-    const pending = gateway.handleSubscribe(client as unknown as Socket, {
-      sessionId: 'midwindow-sess',
-      rows: 24,
-      cols: 80,
-    });
-    // Flush microtasks past sessionExists + ensurePtyStreaming so we are inside the 50ms window.
-    await new Promise((r) => setTimeout(r, 5));
+      if (interruption === 'PTY setup') expect(ptyService.startStreaming).toHaveBeenCalledTimes(1);
+      if (interruption === 'session replacement') {
+        registry.dispose(sessionId);
+        registry.create(sessionId, 'replacement');
+      } else {
+        gateway.handleDisconnect(client);
+      }
+      starting.resolve();
+      alive.resolve(true);
+      await pending;
 
-    const session = registry.get('midwindow-sess')!;
-    expect(session.getAuthority()).toBe('client-midwindow'); // latched
-    const cs = (
-      gateway as unknown as { clientSessions: Map<string, { subscriptions: Set<string> }> }
-    ).clientSessions.get('client-midwindow')!;
-    // Only session/<id> is held mid-window — terminal/<id> is added after the settle.
-    expect(cs.subscriptions.has('session/midwindow-sess')).toBe(true);
-    expect(cs.subscriptions.has('terminal/midwindow-sess')).toBe(false);
+      expect(registry.get(sessionId)!.getAuthority()).toBeNull();
+      expect(session.hasSubscriber(client.id)).toBe(false);
+      expect(session.getReportedDimensions(client.id)).toBeUndefined();
+      expect(ptyService.resize).not.toHaveBeenCalled();
+      expect(client.join).not.toHaveBeenCalledWith(`terminal:${sessionId}`);
+    },
+  );
 
-    // Client dies mid-window; the sweep must clear the latched authority via session/<id>.
-    gateway.handleDisconnect(client as unknown as Socket);
-    expect(session.getAuthority()).toBeNull();
+  it('releases the latched subscriber if it disconnects inside the 50 ms seed settle', async () => {
+    jest.useFakeTimers();
+    try {
+      const { gateway, registry } = createGateway({ seedSettleMs: 50 });
+      const client = createMockSocket('client-midwindow');
+      gateway.handleConnection(client);
+      const pending = gateway.handleSubscribe(client, {
+        sessionId: 'midwindow-sess',
+        rows: 24,
+        cols: 80,
+      });
+      await jest.advanceTimersByTimeAsync(0);
 
-    await pending; // resumes, hits the liveness guard, and bails
-    expect(session.hasSubscriber('client-midwindow')).toBe(false);
+      const session = registry.get('midwindow-sess')!;
+      expect(session.getAuthority()).toBe(client.id);
+      expect(session.hasSubscriber(client.id)).toBe(true);
+      expect(client.join).not.toHaveBeenCalledWith('terminal:midwindow-sess');
+
+      gateway.handleDisconnect(client);
+      await jest.advanceTimersByTimeAsync(50);
+      await pending;
+
+      expect(session.getAuthority()).toBeNull();
+      expect(session.hasSubscriber(client.id)).toBe(false);
+      expect(client.join).not.toHaveBeenCalledWith('terminal:midwindow-sess');
+    } finally {
+      jest.useRealTimers();
+    }
   });
+
+  it('removes a view that unsubscribes during attach from the next geometry handover', async () => {
+    jest.useFakeTimers();
+    try {
+      const { gateway, registry, ptyService } = createGateway({ seedSettleMs: 50 });
+      const departed = createMockSocket('departed-view');
+      const sessionId = 'departure-during-attach';
+      gateway.handleConnection(departed);
+      const pending = gateway.handleSubscribe(departed, { sessionId, cols: 70, rows: 25 });
+      await jest.advanceTimersByTimeAsync(0);
+
+      const session = registry.get(sessionId)!;
+      expect(session.getAuthority()).toBe(departed.id);
+      expect(session.hasSubscriber(departed.id)).toBe(true);
+      expect(departed.emit).not.toHaveBeenCalledWith(
+        'message',
+        expect.objectContaining({ type: 'subscribed' }),
+      );
+
+      gateway.handleUnsubscribe(departed, { sessionId });
+      await jest.advanceTimersByTimeAsync(50);
+      await pending;
+
+      expect(session.getSubscriberCount()).toBe(0);
+      expect(session.getAuthority()).toBeNull();
+      expect(session.getReportedDimensions(departed.id)).toBeUndefined();
+      expect(departed.emit).not.toHaveBeenCalledWith(
+        'message',
+        expect.objectContaining({ type: 'subscribed' }),
+      );
+
+      const owner = createMockSocket('wide-owner');
+      const next = createMockSocket('live-view');
+      const cursor = { lastSequence: 4, sequenceEpoch: MOCK_SEQUENCE_EPOCH };
+      gateway.handleConnection(owner);
+      gateway.handleConnection(next);
+      await gateway.handleSubscribe(owner, { sessionId, ...cursor, cols: 141, rows: 48 });
+      await gateway.handleSubscribe(next, { sessionId, ...cursor, cols: 96, rows: 37 });
+      gateway.handleUnsubscribe(owner, { sessionId });
+
+      expect(session.getAuthority()).toBe(next.id);
+      expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 96, rows: 37 });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['tmux check', 'seed settle', 'duplicate during seed settle'] as const)(
+    'acknowledges only the replacement attach on the same socket across %s',
+    async (interruption) => {
+      jest.useFakeTimers();
+      try {
+        const { gateway, registry, ptyService, terminalIO, seedService, roomEmit } = createGateway({
+          seedSettleMs: 50,
+        });
+        const client = createMockSocket('reused-socket');
+        const sessionId = 'reused-attach';
+        gateway.handleConnection(client);
+        const alive = deferred<boolean>();
+        if (interruption === 'tmux check') {
+          (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
+        }
+        const first = gateway.handleSubscribe(client, { sessionId, cols: 141, rows: 48 });
+        await jest.advanceTimersByTimeAsync(0);
+        if (interruption !== 'tmux check') {
+          expect(registry.get(sessionId)!.getAuthority()).toBe(client.id);
+        }
+        expect(client.emit).not.toHaveBeenCalledWith(
+          'message',
+          expect.objectContaining({ type: 'subscribed' }),
+        );
+
+        if (interruption !== 'duplicate during seed settle') {
+          gateway.handleUnsubscribe(client, { sessionId });
+        }
+        await gateway.handleSubscribe(client, {
+          sessionId,
+          lastSequence: 4,
+          sequenceEpoch: MOCK_SEQUENCE_EPOCH,
+          cols: 89,
+          rows: 28,
+        });
+        alive.resolve(true);
+        await jest.advanceTimersByTimeAsync(50);
+        await first;
+
+        const acknowledgements = (client.emit as jest.Mock).mock.calls
+          .map(([, envelope]) => envelope)
+          .filter((envelope) => envelope.type === 'subscribed');
+        expect(acknowledgements).toEqual([
+          expect.objectContaining({
+            payload: expect.objectContaining({ replayStatus: 'covered' }),
+          }),
+        ]);
+        expect(seedService.emitSeedToClient).not.toHaveBeenCalled();
+        const focusChanges = roomEmit.mock.calls.filter(
+          ([, envelope]) => envelope.type === 'focus_changed',
+        );
+        expect(focusChanges).toHaveLength(1);
+        expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 89, rows: 28 });
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  // Exercise the real seed service with the gateway so stale geometry in the envelope is visible.
+  it('seeds the latch winner with the new PTY geometry', async () => {
+    const { gateway, terminalIO, sendScheduler } = createGateway({ realSeed: true });
+    const client = createMockSocket('latch-seed');
+    gateway.handleConnection(client);
+    (terminalIO.captureHistory as jest.Mock).mockResolvedValue({ ok: true, output: 'hello\n' });
+
+    await gateway.handleSubscribe(client, { sessionId: 'seed-size', cols: 120, rows: 40 });
+
+    expect(sendScheduler.enqueueRecovery).toHaveBeenCalledWith(
+      client,
+      expect.objectContaining({
+        type: 'seed_ansi',
+        payload: expect.objectContaining({ cols: 120, rows: 40 }),
+      }),
+    );
+  });
+
+  it('restores active owner geometry when a passive viewer starts a new PTY', async () => {
+    const { gateway, ptyService } = createGateway();
+    const owner = createMockSocket('existing-owner');
+    const viewer = createMockSocket('new-viewer');
+    gateway.handleConnection(owner);
+    gateway.handleConnection(viewer);
+    await gateway.handleSubscribe(owner, { sessionId: 'new-pty', cols: 120, rows: 40 });
+    ptyService.isStreaming.mockReturnValueOnce(false);
+
+    await gateway.handleSubscribe(viewer, { sessionId: 'new-pty', cols: 89, rows: 28 });
+
+    expect(ptyService.startStreaming).toHaveBeenCalledWith('new-pty', 'tmux_new-pty', {
+      cols: 89,
+      rows: 28,
+    });
+    expect(ptyService.getDimensions('new-pty')).toEqual({ cols: 120, rows: 40 });
+  });
+
+  it.each(['subscribe', 'resize'] as const)(
+    'retries a failed PTY resize on the next %s',
+    async (event) => {
+      const { gateway, ptyService } = createGateway();
+      const owner = createMockSocket('retry-owner');
+      const viewer = createMockSocket('retry-viewer');
+      const sessionId = 'retry-pty';
+      gateway.handleConnection(owner);
+      gateway.handleConnection(viewer);
+      ptyService.resize.mockImplementationOnce(() => {});
+      await gateway.handleSubscribe(owner, { sessionId, cols: 120, rows: 40 });
+      expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 80, rows: 24 });
+
+      if (event === 'subscribe') await gateway.handleSubscribe(viewer, { sessionId });
+      else await gateway.handleResize(owner, { sessionId, cols: 120, rows: 40 });
+
+      expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 120, rows: 40 });
+    },
+  );
 });
 
 describe('TerminalGateway disconnect authority sweep', () => {
@@ -2315,37 +2738,48 @@ describe('TerminalGateway disconnect authority sweep', () => {
     expect(session.getAuthority()).toBeNull();
   });
 
-  it('heartbeat timeout closes the transport for reconnect and sweeps authority', async () => {
-    jest.useFakeTimers();
-    const { gateway, registry } = createGateway();
-    try {
-      const client = createMockSocket('client-hb');
-      gateway.server.sockets.sockets.set(client.id, client);
+  // These gateway handlers share release logic but have distinct lifecycle entry points.
+  it.each(['unsubscribe', 'disconnect', 'heartbeat timeout'] as const)(
+    '%s immediately applies the next viewer’s subscribe size',
+    async (release) => {
+      jest.useFakeTimers();
+      const { gateway, registry, ptyService } = createGateway();
+      try {
+        const owner = createMockSocket('departing-owner');
+        const next = createMockSocket('remaining-viewer');
+        const sessionId = 'handover-size';
+        gateway.server.sockets.sockets.set(owner.id, owner);
+        gateway.handleConnection(owner);
+        gateway.handleConnection(next);
+        await gateway.handleSubscribe(owner, { sessionId, lastSequence: 4, cols: 141, rows: 48 });
+        await gateway.handleSubscribe(next, { sessionId, lastSequence: 4, cols: 89, rows: 28 });
 
-      gateway.handleConnection(client as unknown as Socket);
-      // Dimensionless subscribe → no 50ms latch settle to advance past; subscribe() still grants
-      // first-subscriber authority.
-      await gateway.handleSubscribe(client as unknown as Socket, { sessionId: 'hb-sess' });
-      const session = registry.get('hb-sess')!;
-      expect(session.getAuthority()).toBe('client-hb');
+        if (release === 'unsubscribe') gateway.handleUnsubscribe(owner, { sessionId });
+        else if (release === 'disconnect') gateway.handleDisconnect(owner);
+        else {
+          gateway.afterInit();
+          jest.advanceTimersByTime(30_000);
+          gateway.handlePong(next);
+          jest.advanceTimersByTime(30_001);
+          expect(owner.conn.close).toHaveBeenCalledTimes(1);
+          expect(owner.disconnect).not.toHaveBeenCalled();
+        }
 
-      gateway.afterInit(); // starts the heartbeat interval
-      // Two interval ticks (30s each) → elapsed since lastHeartbeat exceeds HEARTBEAT_TIMEOUT (45s).
-      jest.advanceTimersByTime(60_001);
+        const session = registry.get(sessionId)!;
+        expect(session.getAuthority()).toBe(next.id);
+        expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 89, rows: 28 });
 
-      expect(client.conn.close).toHaveBeenCalledTimes(1);
-      expect(client.disconnect).not.toHaveBeenCalled();
-      expect(session.getAuthority()).toBeNull();
-      expect(
-        (gateway as unknown as { clientSessions: Map<string, unknown> }).clientSessions.has(
-          'client-hb',
-        ),
-      ).toBe(false);
-    } finally {
-      gateway.onModuleDestroy();
-      jest.useRealTimers();
-    }
-  });
+        gateway.broadcastTerminalData(sessionId, 'tmux redraw');
+        expect(session.getActivityState().busySince).toBeNull();
+        jest.advanceTimersByTime(750);
+        gateway.broadcastTerminalData(sessionId, 'provider output');
+        expect(session.getActivityState().busySince).not.toBeNull();
+      } finally {
+        gateway.onModuleDestroy();
+        jest.useRealTimers();
+      }
+    },
+  );
 });
 
 describe('TerminalGateway focus event ordering + cardinality (R2)', () => {
@@ -2402,8 +2836,8 @@ describe('TerminalGateway focus event ordering + cardinality (R2)', () => {
     expect(focusCalls).toHaveLength(1);
   });
 
-  it('unsubscribe handover emits exactly one focus_changed for new holder', async () => {
-    const { gateway, registry, roomEmit } = createGateway();
+  it('equal-size unsubscribe handover emits one focus_changed without a PTY resize', async () => {
+    const { gateway, ptyService, roomEmit } = createGateway();
     const clientA = createMockSocket('client-unsub-A');
     const clientB = createMockSocket('client-unsub-B');
 
@@ -2421,14 +2855,11 @@ describe('TerminalGateway focus event ordering + cardinality (R2)', () => {
       cols: 80,
     });
 
-    (roomEmit as jest.Mock).mockClear();
+    roomEmit.mockClear();
 
-    const session = registry.get('session-handover')!;
-    session.claimAuthority('client-unsub-A');
-    (roomEmit as jest.Mock).mockClear();
+    gateway.handleUnsubscribe(clientA, { sessionId: 'session-handover' });
 
-    gateway.handleDisconnect(clientA as unknown as Socket);
-
+    expect(ptyService.resize).not.toHaveBeenCalled();
     const focusCalls = (roomEmit as jest.Mock).mock.calls.filter(
       ([, envelope]: [string, { type?: string }]) => envelope?.type === 'focus_changed',
     );
@@ -2656,7 +3087,7 @@ describe('TerminalGateway dead-tmux detection', () => {
       const { gateway, terminalIO, sessionTerminalRuntime, ptyService } = createGateway();
       const client = createMockSocket('dead-client');
       gateway.handleConnection(client);
-      if (entry === 'input') {
+      if (entry !== 'subscribe') {
         await gateway.handleSubscribe(client, { sessionId: 'dead-session', rows: 24, cols: 80 });
         gateway.handleFocus(client, { sessionId: 'dead-session' });
       }
@@ -3567,22 +3998,35 @@ describe('TerminalGateway.handleFocus subscription guard', () => {
     expect(session.getAuthority()).toBeNull();
   });
 
-  it('grants focus for subscribed client', async () => {
-    const { gateway, registry } = createGateway();
-    const client = createMockSocket('sub-focus');
+  // Exercise the gateway's synchronous focus step and real input admission in sequence.
+  it.each([
+    { target: { cols: 89, rows: 28 }, resizeCount: 1 },
+    { target: { cols: 141, rows: 48 }, resizeCount: 0 },
+  ])(
+    'focus applies $target before input with $resizeCount PTY writes',
+    async ({ target, resizeCount }) => {
+      const { gateway, registry, ptyService, terminalIO } = createGateway();
+      const owner = createMockSocket('prior-owner');
+      const client = createMockSocket('sub-focus');
+      const sessionId = 'focus-session-2';
+      gateway.handleConnection(owner);
+      gateway.handleConnection(client);
+      await gateway.handleSubscribe(owner, { sessionId, cols: 141, rows: 48 });
+      await gateway.handleSubscribe(client, { sessionId, ...target });
+      ptyService.resize.mockClear();
+      const sizeAtInput = jest.fn(() => ptyService.getDimensions(sessionId));
+      (terminalIO.sendLiteralText as jest.Mock).mockImplementation(sizeAtInput);
 
-    gateway.handleConnection(client as unknown as Socket);
-    await gateway.handleSubscribe(client as unknown as Socket, {
-      sessionId: 'focus-session-2',
-      rows: 24,
-      cols: 80,
-    });
+      gateway.handleFocus(client, { sessionId });
+      expect(ptyService.getDimensions(sessionId)).toEqual(target);
+      await gateway.handleInput(client, { sessionId, data: 'x', ttyMode: true });
 
-    gateway.handleFocus(client as unknown as Socket, { sessionId: 'focus-session-2' });
-
-    const session = registry.get('focus-session-2')!;
-    expect(session.getAuthority()).toBe('sub-focus');
-  });
+      expect(registry.get(sessionId)!.getAuthority()).toBe(client.id);
+      expect(ptyService.resize).toHaveBeenCalledTimes(resizeCount);
+      expect(sizeAtInput).toHaveReturnedWith(target);
+      registry.dispose(sessionId);
+    },
+  );
 
   it('stale focus from disconnected client is a no-op', async () => {
     const { gateway, registry } = createGateway();
@@ -3604,6 +4048,69 @@ describe('TerminalGateway.handleFocus subscription guard', () => {
     const session = registry.get('disc-session')!;
     expect(session.getAuthority()).not.toBe('disc-client');
   });
+});
+
+describe('TerminalGateway owner resize order', () => {
+  // Hold the tmux liveness boundary to observe message receipt and out-of-order completion.
+  it('applies the newest recorded report when older liveness checks complete', async () => {
+    const { gateway, terminalIO, ptyService, roomEmit } = createGateway();
+    const owner = createMockSocket('resize-owner');
+    const sessionId = 'ordered-resize';
+    gateway.handleConnection(owner);
+    await gateway.handleSubscribe(owner, { sessionId, cols: 141, rows: 48 });
+    ptyService.resize.mockClear();
+    const older = deferred<boolean>();
+    const newer = deferred<boolean>();
+    (terminalIO.sessionExists as jest.Mock)
+      .mockReturnValueOnce(older.promise)
+      .mockReturnValueOnce(newer.promise);
+
+    const first = gateway.handleResize(owner, { sessionId, cols: 100, rows: 30 });
+    const second = gateway.handleResize(owner, { sessionId, cols: 89, rows: 28 });
+    older.resolve(true);
+    await first;
+    expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 89, rows: 28 });
+    newer.resolve(true);
+    await second;
+
+    expect(ptyService.resize).toHaveBeenCalledTimes(1);
+    expect(roomEmit).not.toHaveBeenCalledWith(
+      'message',
+      expect.objectContaining({ type: 'resize' }),
+    );
+  });
+
+  it.each([true, false])(
+    'ignores a replaced subscription’s resize probe with tmux liveness %s',
+    async (oldTmuxAlive) => {
+      const { gateway, registry, terminalIO, ptyService, sessionTerminalRuntime } = createGateway();
+      const owner = createMockSocket('reused-resize-socket');
+      const sessionId = 'reused-resize';
+      gateway.handleConnection(owner);
+      await gateway.handleSubscribe(owner, { sessionId, cols: 141, rows: 48 });
+      const session = registry.get(sessionId)!;
+      const older = deferred<boolean>();
+      (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(older.promise);
+      const oldResize = gateway.handleResize(owner, { sessionId, cols: 100, rows: 30 });
+
+      gateway.handleUnsubscribe(owner, { sessionId });
+      await gateway.handleSubscribe(owner, { sessionId, cols: 89, rows: 28 });
+      const newer = deferred<boolean>();
+      (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(newer.promise);
+      const newResize = gateway.handleResize(owner, { sessionId, cols: 96, rows: 32 });
+
+      older.resolve(oldTmuxAlive);
+      await oldResize;
+      expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 89, rows: 28 });
+      expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+      expect(registry.get(sessionId)).toBe(session);
+      expect(session.getAuthority()).toBe(owner.id);
+
+      newer.resolve(true);
+      await newResize;
+      expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 96, rows: 32 });
+    },
+  );
 });
 
 describe('TerminalGateway.handleTheme', () => {
@@ -3967,16 +4474,6 @@ describe('TerminalGateway viewport-mode restore (Task 2)', () => {
 
 describe('TerminalGateway input arrival order', () => {
   // Gateway unit tests control the awaits before pane admission, where keys can be reordered.
-  function deferred<T>() {
-    let resolve!: (value: T) => void;
-    let reject!: (error: Error) => void;
-    const promise = new Promise<T>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    return { promise, resolve, reject };
-  }
-
   async function setup() {
     const context = createGateway({ autoCreateRegistrySessions: false });
     const client = createMockSocket('ordered-client');
@@ -4019,6 +4516,7 @@ describe('TerminalGateway input arrival order', () => {
     const client = createMockSocket('image-writer');
     const session = registry.create(sessionId, `tmux_${sessionId}`);
     session.subscribe(client.id);
+    session.claimAuthority(client.id);
     const executor = new CliForegroundExecutor();
     executor.setDefaultResponse({ type: 'success', stdout: '%72' });
     const paneIO = new TerminalIOService(executor, {} as never, humanPromptState, {} as never);

@@ -3,7 +3,15 @@ import type { SettingsService } from '../../settings/services/settings.service';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 import type { EventFilter } from '../../storage/models/domain.models';
 import type { WatchersService } from '../../watchers/services/watchers.service';
-import type { ProjectSettingsTemplateInput } from './profile-mapping.helpers';
+import { resolveInitialPrompt, type ProjectSettingsTemplateInput } from './profile-mapping.helpers';
+import { ARCHIVE_STATUS_LABEL, type StatusIdResolver } from '../template-codec/status-matching';
+
+import {
+  runSectionAsync,
+  sectionResult,
+  type ImmediateOrAsync,
+  type SectionProgram,
+} from '../template-codec/section-program';
 
 const logger = createLogger('ProjectsService');
 
@@ -14,6 +22,7 @@ export interface WatcherTemplateInput {
   enabled: boolean;
   scope: 'all' | 'agent' | 'profile' | 'provider';
   scopeFilterName?: string | null;
+  scopeFilterKey?: string;
   pollIntervalMs: number;
   viewportLines: number;
   idleAfterSeconds?: number;
@@ -54,12 +63,12 @@ export interface ScopeLookupMaps {
   profileNameRemapMap?: Map<string, string>;
 }
 
-export async function createWatchersFromPayloadWithHelper(
+export function* createWatchersFromPayloadWithHelper(
   projectId: string,
   watchers: WatcherTemplateInput[],
   maps: ScopeLookupMaps,
-  watchersService: Pick<WatchersService, 'createWatcher'>,
-): Promise<{ created: number; watcherIdMap: Record<string, string> }> {
+  watchersService: ImmediateOrAsync<Pick<WatchersService, 'createWatcher'>>,
+): SectionProgram<{ created: number; watcherIdMap: Record<string, string> }> {
   const watcherIdMap: Record<string, string> = {};
   let created = 0;
 
@@ -67,7 +76,8 @@ export async function createWatchersFromPayloadWithHelper(
     let scopeFilterId: string | null = null;
 
     if (watcher.scopeFilterName && watcher.scope !== 'all') {
-      const scopeFilterNameLower = watcher.scopeFilterName.trim().toLowerCase();
+      const scopeFilterNameLower =
+        watcher.scopeFilterKey ?? watcher.scopeFilterName.trim().toLowerCase();
 
       switch (watcher.scope) {
         case 'agent':
@@ -112,21 +122,23 @@ export async function createWatchersFromPayloadWithHelper(
       }
     }
 
-    const createdWatcher = await watchersService.createWatcher({
-      projectId,
-      name: watcher.name,
-      description: watcher.description ?? null,
-      enabled: watcher.enabled,
-      scope: scopeFilterId ? watcher.scope : 'all',
-      scopeFilterId,
-      pollIntervalMs: watcher.pollIntervalMs,
-      viewportLines: watcher.viewportLines,
-      idleAfterSeconds: watcher.idleAfterSeconds ?? 0,
-      condition: watcher.condition,
-      cooldownMs: watcher.cooldownMs,
-      cooldownMode: watcher.cooldownMode,
-      eventName: watcher.eventName,
-    });
+    const createdWatcher = yield* sectionResult(
+      watchersService.createWatcher({
+        projectId,
+        name: watcher.name,
+        description: watcher.description ?? null,
+        enabled: watcher.enabled,
+        scope: scopeFilterId ? watcher.scope : 'all',
+        scopeFilterId,
+        pollIntervalMs: watcher.pollIntervalMs,
+        viewportLines: watcher.viewportLines,
+        idleAfterSeconds: watcher.idleAfterSeconds ?? 0,
+        condition: watcher.condition,
+        cooldownMs: watcher.cooldownMs,
+        cooldownMode: watcher.cooldownMode,
+        eventName: watcher.eventName,
+      }),
+    );
 
     if (watcher.id) {
       watcherIdMap[watcher.id] = createdWatcher.id;
@@ -137,31 +149,33 @@ export async function createWatchersFromPayloadWithHelper(
   return { created, watcherIdMap };
 }
 
-export async function createSubscribersFromPayloadWithHelper(
+export function* createSubscribersFromPayloadWithHelper(
   projectId: string,
   subscribers: SubscriberTemplateInput[],
-  storage: Pick<StorageService, 'createSubscriber'>,
-): Promise<{ created: number; subscriberIdMap: Record<string, string> }> {
+  storage: ImmediateOrAsync<Pick<StorageService, 'createSubscriber'>>,
+): SectionProgram<{ created: number; subscriberIdMap: Record<string, string> }> {
   const subscriberIdMap: Record<string, string> = {};
   let created = 0;
 
   for (const subscriber of subscribers) {
-    const createdSubscriber = await storage.createSubscriber({
-      projectId,
-      name: subscriber.name,
-      description: subscriber.description ?? null,
-      enabled: subscriber.enabled,
-      eventName: subscriber.eventName,
-      eventFilter: subscriber.eventFilter ?? null,
-      actionType: subscriber.actionType,
-      actionInputs: subscriber.actionInputs,
-      delayMs: subscriber.delayMs,
-      cooldownMs: subscriber.cooldownMs,
-      retryOnError: subscriber.retryOnError,
-      groupName: subscriber.groupName ?? null,
-      position: subscriber.position ?? 0,
-      priority: subscriber.priority ?? 0,
-    });
+    const createdSubscriber = yield* sectionResult(
+      storage.createSubscriber({
+        projectId,
+        name: subscriber.name,
+        description: subscriber.description ?? null,
+        enabled: subscriber.enabled,
+        eventName: subscriber.eventName,
+        eventFilter: subscriber.eventFilter ?? null,
+        actionType: subscriber.actionType,
+        actionInputs: subscriber.actionInputs,
+        delayMs: subscriber.delayMs,
+        cooldownMs: subscriber.cooldownMs,
+        retryOnError: subscriber.retryOnError,
+        groupName: subscriber.groupName ?? null,
+        position: subscriber.position ?? 0,
+        priority: subscriber.priority ?? 0,
+      }),
+    );
 
     if (subscriber.id) {
       subscriberIdMap[subscriber.id] = createdSubscriber.id;
@@ -172,98 +186,61 @@ export async function createSubscribersFromPayloadWithHelper(
   return { created, subscriberIdMap };
 }
 
-export async function applyProjectSettingsWithHelper(
+export function applyProjectSettingsWithHelper(
+  ...args: Parameters<typeof writeProjectSettings>
+): Promise<{ initialPromptSet: boolean }> {
+  return runSectionAsync(writeProjectSettings(...args));
+}
+
+export function* writeProjectSettings(
   projectId: string,
   projectSettings: ProjectSettingsTemplateInput | undefined,
   maps: {
     promptTitleToId: Map<string, string>;
-    statusLabelToId: Map<string, string>;
-    /** Snapshot-only exact identity resolved from the exported prompt id. */
+    resolveStatusId: StatusIdResolver;
+    /** Statuses that the same import deleted; the stored auto-clean selection drops them. */
+    deletedStatusIds?: readonly string[];
+    /** Persisted prompt ID resolved from the exported prompt ID. */
     initialPromptId?: string;
   },
-  archiveStatusId: string | null,
-  settings: SettingsService,
-): Promise<{ initialPromptSet: boolean }> {
-  let initialPromptSet = false;
-
-  if (projectSettings) {
-    if (projectSettings.initialPromptTitle) {
-      const promptId =
-        maps.initialPromptId ??
-        maps.promptTitleToId.get(projectSettings.initialPromptTitle.toLowerCase());
-      if (promptId) {
-        await settings.updateSettings({
-          projectId,
-          initialSessionPromptId: promptId,
-        });
-        initialPromptSet = true;
-        logger.info(
-          { projectId, promptTitle: projectSettings.initialPromptTitle },
-          'Applied initial prompt from projectSettings',
-        );
-      }
-    }
-
-    if (projectSettings.autoCleanStatusLabels && projectSettings.autoCleanStatusLabels.length > 0) {
-      const autoCleanStatusIds = projectSettings.autoCleanStatusLabels
-        .map((label) => maps.statusLabelToId.get(label.toLowerCase()))
-        .filter((id): id is string => Boolean(id));
-
-      if (autoCleanStatusIds.length > 0) {
-        const currentSettings = settings.getSettings();
-        const existingAutoClean = currentSettings.autoClean?.statusIds ?? {};
-        await settings.updateSettings({
-          autoClean: {
-            statusIds: { ...existingAutoClean, [projectId]: autoCleanStatusIds },
-          },
-        });
-        logger.info(
-          { projectId, autoCleanStatusIds },
-          'Applied autoClean statuses from projectSettings',
-        );
-      }
-    } else if (archiveStatusId) {
-      const currentSettings = settings.getSettings();
-      const existingAutoClean = currentSettings.autoClean?.statusIds ?? {};
-      await settings.updateSettings({
-        autoClean: {
-          statusIds: { ...existingAutoClean, [projectId]: [archiveStatusId] },
-        },
-      });
-      logger.info(
-        { projectId, archiveStatusId },
-        'Auto-configured Archive status for auto-clean (fallback)',
-      );
-    }
-
-    if (projectSettings.epicAssignedTemplate) {
-      await settings.updateSettings({
-        events: {
-          epicAssigned: { template: projectSettings.epicAssignedTemplate },
-        },
-      });
-      logger.info({ projectId }, 'Applied epicAssigned template from projectSettings');
-    }
-
-    if (projectSettings.messagePoolSettings) {
-      await settings.setProjectPoolSettings(projectId, projectSettings.messagePoolSettings);
-      logger.info(
-        { projectId, poolSettings: projectSettings.messagePoolSettings },
-        'Applied message pool settings from projectSettings',
-      );
-    }
-  } else if (archiveStatusId) {
-    const currentSettings = settings.getSettings();
-    const existingAutoClean = currentSettings.autoClean?.statusIds ?? {};
-    await settings.updateSettings({
-      autoClean: {
-        statusIds: { ...existingAutoClean, [projectId]: [archiveStatusId] },
-      },
-    });
-    logger.info({ projectId, archiveStatusId }, 'Auto-configured Archive status for auto-clean');
+  settings: ImmediateOrAsync<Pick<SettingsService, 'setProjectSettings' | 'getAutoCleanStatusIds'>>,
+): SectionProgram<{ initialPromptSet: boolean }> {
+  const initialPromptId = resolveInitialPrompt(
+    projectSettings?.initialPromptTitle,
+    maps.initialPromptId,
+    (title) => maps.promptTitleToId.get(title),
+  );
+  const statusLabels = projectSettings?.autoCleanStatusLabels;
+  // A supplied list is explicit, also when it is empty; only an absent field is omitted.
+  const explicit = statusLabels !== undefined;
+  const resolvedIds = (statusLabels ?? [ARCHIVE_STATUS_LABEL])
+    .map(maps.resolveStatusId)
+    .filter((id): id is string => id !== undefined);
+  // An explicit selection replaces the stored one, also when no label resolves. An omitted one
+  // keeps the stored selection (or takes the archive status), without the deleted statuses.
+  let autoCleanStatusIds: string[] | undefined =
+    explicit || resolvedIds.length > 0 ? resolvedIds : undefined;
+  const deleted = new Set(maps.deletedStatusIds ?? []);
+  if (!autoCleanStatusIds && deleted.size > 0) {
+    const stored = yield* sectionResult(settings.getAutoCleanStatusIds(projectId));
+    const kept = stored.filter((id) => !deleted.has(id));
+    if (kept.length !== stored.length) autoCleanStatusIds = kept;
   }
+  const updates = {
+    ...(initialPromptId && { initialSessionPromptId: initialPromptId }),
+    ...(autoCleanStatusIds && { autoCleanStatusIds }),
+    ...(projectSettings?.epicAssignedTemplate && {
+      epicAssignedTemplate: projectSettings.epicAssignedTemplate,
+    }),
+    ...(projectSettings?.messagePoolSettings && {
+      messagePoolSettings: projectSettings.messagePoolSettings,
+    }),
+  };
 
-  return { initialPromptSet };
+  if (Object.keys(updates).length > 0) {
+    yield* sectionResult(settings.setProjectSettings(projectId, updates));
+  }
+  return { initialPromptSet: Boolean(initialPromptId) };
 }
 
 export function normalizeProfileOptions(options: unknown): string | null {
@@ -282,22 +259,41 @@ export function normalizeProfileOptions(options: unknown): string | null {
   return null;
 }
 
+function isSqliteUniquenessError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const code = 'code' in error ? error.code : undefined;
+  if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === 'SQLITE_CONSTRAINT_PRIMARYKEY') return true;
+  if (typeof code === 'string' && code.startsWith('SQLITE_CONSTRAINT_')) return false;
+  return (
+    'message' in error &&
+    typeof error.message === 'string' &&
+    error.message.includes('UNIQUE constraint failed')
+  );
+}
+
+export function hasSqliteUniquenessCause(error: unknown): boolean {
+  const seen = new Set<object>();
+  while (typeof error === 'object' && error !== null && !seen.has(error)) {
+    if (isSqliteUniquenessError(error)) return true;
+    seen.add(error);
+    error = 'cause' in error ? error.cause : undefined;
+  }
+  return false;
+}
+
 export function getImportErrorMessage(error: unknown): string {
   const errorCode = (error as { code?: string })?.code;
   if (errorCode === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
     return 'Import failed: Cannot delete items that are still referenced. Check for cross-project agents using these profiles.';
   }
 
-  if (errorCode === 'SQLITE_CONSTRAINT_UNIQUE') {
+  if (isSqliteUniquenessError(error)) {
     return 'Import failed: Duplicate entry detected.';
   }
 
   if (error instanceof Error) {
     if (error.message.includes('FOREIGN KEY constraint failed')) {
       return 'Import failed: Cannot delete items that are still referenced. Check for cross-project agents using these profiles.';
-    }
-    if (error.message.includes('UNIQUE constraint failed')) {
-      return 'Import failed: Duplicate entry detected.';
     }
     if (error.message.startsWith('Import failed')) {
       return error.message;

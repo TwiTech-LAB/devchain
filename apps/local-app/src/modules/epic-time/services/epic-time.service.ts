@@ -83,10 +83,10 @@ export class EpicTimeService {
   async assignAgentTimeBuffer(
     input: AgentTimeBufferAssignmentInput,
   ): Promise<AgentTimeBufferAssignmentResult> {
-    // Admit before the manual time-buffer SQL write.
-    this.gate.assertWritable(input.projectId);
-    const result = await this.store.assignAgentTimeBuffer(input);
-    await this.eventsService.publish('epic.time.scope.invalidated', {
+    const result = await this.store.assignAgentTimeBuffer(input, undefined, () =>
+      this.gate.assertWritable(input.projectId),
+    );
+    this.eventsService.publishHint('epic.time.scope.invalidated', {
       workspaceId: result.workspaceId,
     });
     return result;
@@ -101,10 +101,10 @@ export class EpicTimeService {
   async resetAgentTimeBuffer(
     input: AgentTimeBufferResetInput,
   ): Promise<AgentTimeBufferResetResult> {
-    // Admit before the manual time-buffer SQL reset.
-    this.gate.assertWritable(input.projectId);
-    const result = await this.store.resetAgentTimeBuffer(input);
-    await this.eventsService.publish('epic.time.scope.invalidated', {
+    const result = await this.store.resetAgentTimeBuffer(input, () =>
+      this.gate.assertWritable(input.projectId),
+    );
+    this.eventsService.publishHint('epic.time.scope.invalidated', {
       workspaceId: result.workspaceId,
     });
     return result;

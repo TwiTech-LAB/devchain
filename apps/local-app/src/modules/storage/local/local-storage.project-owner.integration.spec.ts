@@ -5,6 +5,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { ConflictError, NotFoundError } from '../../../common/errors/error-types';
+import { AgentHasRunningSessionsError } from '../models/agent-errors';
 import type { Agent, Project } from '../models/domain.models';
 import { LocalStorageService } from './local-storage.service';
 
@@ -222,7 +223,7 @@ describe('LocalStorageService - project owner', () => {
     const project = await createProject('Delete Owner');
     const owner = await createAgent(project.id, 'Delete-Owner', true);
 
-    await service.deleteAgent(owner.id);
+    await service.deleteAgent(owner.id, { presets: 'remove' });
 
     expect(ownerIds(project.id)).toEqual([]);
   });
@@ -244,7 +245,7 @@ describe('LocalStorageService - project owner', () => {
     await service.updateAgent(target.id, { isProjectOwner: true });
 
     await expect(
-      service.deleteAgent(target.id, { protectProjectOwner: true }),
+      service.deleteAgent(target.id, { presets: 'remove', protectProjectOwner: true }),
     ).rejects.toMatchObject<Partial<ConflictError>>({
       details: {
         code: 'AGENT_IS_PROJECT_OWNER',
@@ -272,9 +273,13 @@ describe('LocalStorageService - project owner', () => {
       )
       .run(randomUUID(), owner.id, `tmux-${owner.id}`, now, now, now);
 
-    const deletion = service.deleteAgent(owner.id);
-    await expect(deletion).rejects.toThrow(ConflictError);
-    await expect(deletion).rejects.toThrow(/active session/);
+    const deletion = service.deleteAgent(owner.id, { presets: 'remove' });
+    await expect(deletion).rejects.toThrow(AgentHasRunningSessionsError);
+    await expect(deletion).rejects.toMatchObject({
+      message:
+        'Cannot delete agent: 1 active session(s) are still running. Please terminate the active sessions first.',
+      details: { code: 'AGENT_HAS_RUNNING_SESSIONS', agentId: owner.id, runningSessions: 1 },
+    });
 
     expect(ownerIds(project.id)).toEqual([owner.id]);
   });

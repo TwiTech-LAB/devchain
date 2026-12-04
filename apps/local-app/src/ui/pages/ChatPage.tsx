@@ -757,7 +757,10 @@ export function ChatPage() {
       if (customPromptPickerOpen || sessionsFlowOpen) return;
 
       let targetSessionId: string | null = null;
-      if (showInlineTerminal && inlineTerminalSessionId) {
+      // Escape claims the terminal before its input. A claim from a terminal that this window
+      // does not show (the Session tab hides it) gives the PTY that hidden view's last grid.
+      const inlineTerminalVisible = inlineActiveTab === 'terminal' || isInlineSessionWindowOpen;
+      if (showInlineTerminal && inlineTerminalSessionId && inlineTerminalVisible) {
         targetSessionId = inlineTerminalSessionId;
       } else if (focusedWindowId) {
         targetSessionId = focusedWindowId;
@@ -783,6 +786,8 @@ export function ChatPage() {
     sessionsFlowOpen,
     showInlineTerminal,
     inlineTerminalSessionId,
+    inlineActiveTab,
+    isInlineSessionWindowOpen,
     focusedWindowId,
     socketRef,
   ]);
@@ -1193,7 +1198,7 @@ export function ChatPage() {
       />
 
       {/* Right Content Area */}
-      <div className="flex flex-1 flex-col">{renderConsoleContent()}</div>
+      <div className="flex min-w-0 flex-1 flex-col">{renderConsoleContent()}</div>
 
       <SessionLifecycleModals
         terminateConfirm={sessionControls.terminateConfirm}

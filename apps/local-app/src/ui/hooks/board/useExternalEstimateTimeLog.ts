@@ -16,7 +16,7 @@ import {
   validIntegrationProjectId,
   withIntegrationProjectId,
 } from '@/ui/lib/integration-project-scope';
-import { fetchJsonOrThrow } from '@/ui/lib/sessions';
+import { fetchJsonOrThrow, SessionApiError } from '@/ui/lib/sessions';
 
 export interface ExternalEstimateCreateSnapshot {
   estimateTotalMinutes: number;
@@ -29,6 +29,7 @@ export interface ExternalEstimateCreateSnapshot {
 
 interface EstimateRequestContext {
   scopeId: string;
+  runtimeScope: 'active' | 'recovery';
   provider: ExternalBoardProvider;
   projectId: string;
   taskId: string;
@@ -87,11 +88,13 @@ export function useExternalEstimateTimeLog(
   taskId: string | null,
   {
     enabled,
+    pendingOnly = false,
     connectionEpoch,
     projectId,
     remoteScopeKey,
   }: {
     enabled: boolean;
+    pendingOnly?: boolean;
     connectionEpoch: IntegrationConnectionEpoch | null;
     projectId: string | null;
     remoteScopeKey: string | null;
@@ -109,7 +112,7 @@ export function useExternalEstimateTimeLog(
     generation !== null &&
     taskId !== null &&
     normalizedScopeKey.length > 0;
-  const runtimeScope = admitted ? 'active' : 'disabled';
+  const runtimeScope = admitted ? (pendingOnly ? 'recovery' : 'active') : 'disabled';
   const scopeId = `${runtimeScope}\u0000${scopedProjectId ?? ''}\u0000${provider}\u0000${connectionEpoch ?? ''}\u0000${taskId ?? ''}\u0000${normalizedScopeKey}`;
   const stateKey = useMemo(
     () =>
@@ -138,13 +141,19 @@ export function useExternalEstimateTimeLog(
         },
         'The estimate checkpoint could not be loaded.',
         apiFetch,
-      ),
+      ).catch((error: unknown) => {
+        // A task without a link or pending operation has no readable checkpoint.
+        if (pendingOnly && error instanceof SessionApiError && error.status === 404) {
+          return null;
+        }
+        throw error;
+      }),
     enabled: admitted,
   });
 
   const requestContext = useCallback((): EstimateRequestContext | null => {
     if (
-      !admitted ||
+      runtimeScope === 'disabled' ||
       scopedProjectId === null ||
       connectionEpoch === null ||
       generation === null ||
@@ -154,6 +163,7 @@ export function useExternalEstimateTimeLog(
     }
     return {
       scopeId,
+      runtimeScope,
       provider,
       projectId: scopedProjectId,
       taskId,
@@ -163,11 +173,11 @@ export function useExternalEstimateTimeLog(
       queryKey: stateKey,
     };
   }, [
-    admitted,
     connectionEpoch,
     generation,
     normalizedScopeKey,
     provider,
+    runtimeScope,
     scopeId,
     scopedProjectId,
     stateKey,
@@ -201,7 +211,7 @@ export function useExternalEstimateTimeLog(
   // timestamp moves on every successful fetch, making it the settlement
   // signal. This path never invalidates the checkpoint query itself, so no
   // loop can form.
-  const checkpointSucceeded = stateQuery.isSuccess && stateQuery.error === null;
+  const checkpointSucceeded = stateQuery.isSuccess && stateQuery.data != null;
   const checkpointDataUpdatedAt = stateQuery.dataUpdatedAt;
   useEffect(() => {
     if (capturedLinksKey === null || !checkpointSucceeded) return;
@@ -237,15 +247,41 @@ export function useExternalEstimateTimeLog(
     return () => window.clearTimeout(timer);
   }, [queryClient, scopeId, stateKey, verifyExpiresAt]);
 
-  const invalidateCheckpoint = useCallback(
-    async (request: EstimateRequestContext, state: ExternalEstimateLogStateView): Promise<void> => {
-      queryClient.setQueryData(request.queryKey, state);
+  const refreshCheckpoint = useCallback(
+    async (
+      request: EstimateRequestContext,
+      state?: ExternalEstimateLogStateView,
+    ): Promise<void> => {
+      const sending = { queryKey: request.queryKey, exact: true };
+      const other = {
+        queryKey: externalMyWorkQueryKeys.taskEstimateLogState(
+          request.provider,
+          request.connectionEpoch,
+          request.projectId,
+          request.taskId,
+          request.remoteScopeKey,
+          request.runtimeScope === 'active' ? 'recovery' : 'active',
+        ),
+        exact: true,
+      };
+      if (state !== undefined) queryClient.setQueryData(request.queryKey, state);
+      // Invalidation alone can reuse the other view's in-flight first read.
+      await queryClient.cancelQueries(other);
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: request.queryKey, exact: true }),
-        invalidateLinks(request),
+        state === undefined
+          ? queryClient.resetQueries(sending)
+          : queryClient.invalidateQueries(sending),
+        queryClient.invalidateQueries(other),
       ]);
     },
-    [invalidateLinks, queryClient],
+    [queryClient],
+  );
+
+  const invalidateCheckpoint = useCallback(
+    async (request: EstimateRequestContext, state: ExternalEstimateLogStateView): Promise<void> => {
+      await Promise.all([refreshCheckpoint(request, state), invalidateLinks(request)]);
+    },
+    [invalidateLinks, refreshCheckpoint],
   );
 
   const invalidateProviderTime = useCallback(
@@ -308,7 +344,7 @@ export function useExternalEstimateTimeLog(
       // family a possibly settled or unknown prefix could touch refreshes.
       // The POST itself is never retried; the next explicit click uses a
       // fresh request key.
-      await queryClient.resetQueries({ queryKey: request.queryKey, exact: true });
+      await refreshCheckpoint(request);
       await invalidateProviderTime(request);
       await invalidateLinks(request);
     },
@@ -393,6 +429,7 @@ export function useExternalEstimateTimeLog(
       const request = requestContext();
       if (
         !request ||
+        pendingOnly ||
         snapshot.remoteScopeKey !== request.remoteScopeKey ||
         stateQuery.data?.pending !== null ||
         createMutation.isPending ||
@@ -405,6 +442,7 @@ export function useExternalEstimateTimeLog(
     },
     [
       createMutation,
+      pendingOnly,
       requestContext,
       resolveMutation.isPending,
       setMutation.isPending,
@@ -417,6 +455,7 @@ export function useExternalEstimateTimeLog(
       const request = requestContext();
       if (
         !request ||
+        pendingOnly ||
         stateQuery.data?.pending !== null ||
         createMutation.isPending ||
         setMutation.isPending ||
@@ -428,6 +467,7 @@ export function useExternalEstimateTimeLog(
     },
     [
       createMutation.isPending,
+      pendingOnly,
       requestContext,
       resolveMutation.isPending,
       setMutation,
@@ -469,6 +509,7 @@ export function useExternalEstimateTimeLog(
     const legacyRevision = stateQuery.data?.legacyCheckpoint?.revision;
     if (
       !request ||
+      pendingOnly ||
       legacyRevision === undefined ||
       createMutation.isPending ||
       setMutation.isPending ||
@@ -481,13 +522,14 @@ export function useExternalEstimateTimeLog(
   }, [
     assignLegacyMutation,
     createMutation.isPending,
+    pendingOnly,
     requestContext,
     resolveMutation.isPending,
     setMutation.isPending,
     stateQuery.data,
   ]);
 
-  const rawState = admitted ? stateQuery.data : undefined;
+  const rawState = admitted ? (stateQuery.data ?? undefined) : undefined;
   const currentVerifyDeadline = rawState?.verifyExpiresAt ?? null;
   const verifyExpiredLocally =
     currentVerifyDeadline !== null &&
@@ -506,8 +548,9 @@ export function useExternalEstimateTimeLog(
     (setPresented && setMutation.isPending) ||
     (resolvePresented && resolveMutation.isPending) ||
     (assignLegacyPresented && assignLegacyMutation.isPending);
+  const durablePending = state?.pending != null;
   const writeBlocked =
-    admitted && (state === undefined || state.pending !== null || mutationPending);
+    admitted && ((!pendingOnly && state === undefined) || durablePending || mutationPending);
 
   return {
     admitted,
@@ -558,7 +601,7 @@ export function useExternalEstimateTimeLog(
     submitAssignLegacy: assignLegacy,
     legacyCheckpoint: state?.legacyCheckpoint ?? null,
     mutationPending,
-    durablePending: state?.pending !== null && state?.pending !== undefined,
+    durablePending,
     writeBlocked,
   };
 }

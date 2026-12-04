@@ -27,3 +27,34 @@ export function createTestDatabase(): {
   sqlite.pragma('foreign_keys = ON');
   return { sqlite, db: drizzle(sqlite) };
 }
+
+/** Schedules a direct write in a separate microtask on the same SQLite connection. */
+export function observeIndependentSqliteWrite(sqlite: Database.Database) {
+  sqlite.exec('CREATE TEMP TABLE IF NOT EXISTS independent_writes (id INTEGER PRIMARY KEY)');
+  sqlite.exec('DELETE FROM independent_writes');
+
+  const schedule = () => {
+    queueMicrotask(() => sqlite.prepare('INSERT INTO independent_writes DEFAULT VALUES').run());
+  };
+  return {
+    schedule,
+    count: () =>
+      (
+        sqlite.prepare('SELECT count(*) AS count FROM independent_writes').get() as {
+          count: number;
+        }
+      ).count,
+  };
+}
+
+export function observeIndependentWriteOnEpicInsert(sqlite: Database.Database) {
+  const write = observeIndependentSqliteWrite(sqlite);
+  sqlite.function('schedule_independent_write', write.schedule);
+  sqlite.exec(`
+    CREATE TEMP TRIGGER schedule_epic_insert_write AFTER INSERT ON epics
+    BEGIN
+      SELECT schedule_independent_write();
+    END;
+  `);
+  return write;
+}

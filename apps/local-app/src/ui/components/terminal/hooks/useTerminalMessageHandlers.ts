@@ -13,6 +13,7 @@ import type { TerminalHistorySync } from '../terminal-history-sync';
 import type { ScrollIntentController } from '../scroll-intent-binding';
 import { resetTerminal } from '../xterm-utils';
 import type {
+  TerminalResyncRequestPayload,
   TerminalSeedPayload,
   TerminalSeedEmptyPayload,
 } from '@/modules/terminal/dtos/ws-envelope.dto';
@@ -90,7 +91,7 @@ function buildCursorPositionSequence(
  * @param terminalRef - Ref to terminal container DOM element
  * @param xtermRef - Ref to xterm Terminal instance
  * @param fitAddonRef - Ref to FitAddon instance
- * @param lastSequenceRef - Ref tracking last sequence number
+ * @param lastSequenceRef - Ref tracking the last applied sequence when known
  * @param isAuthorityRef - Ref tracking focus authority
  * @param historySync - History-refresh lifecycle owner (capability, baseline, active attempt)
  * @param isLoadingHistoryRef - Ref tracking if history is currently being loaded
@@ -110,7 +111,7 @@ export function useTerminalMessageHandlers(
   terminalRef: React.RefObject<HTMLDivElement>,
   xtermRef: React.RefObject<Terminal | null>,
   fitAddonRef: React.RefObject<FitAddon | null>,
-  lastSequenceRef: React.MutableRefObject<number>,
+  lastSequenceRef: React.MutableRefObject<number | null>,
   isAuthorityRef: React.MutableRefObject<boolean>,
   isSubscribedRef: React.MutableRefObject<boolean>,
   historySync: TerminalHistorySync,
@@ -131,7 +132,8 @@ export function useTerminalMessageHandlers(
     capturedSequence?: number;
   } | null>,
   prepareForResync: () => void,
-  queueOrWrite: (data: string) => void,
+  isFreshView: () => boolean,
+  queueOrWrite: (data: string) => boolean,
   handleSeedChunk: (payload: TerminalSeedPayload) => void,
   handleSeedEmpty: (payload: TerminalSeedEmptyPayload) => void,
   flushPendingWrites: () => void,
@@ -139,7 +141,7 @@ export function useTerminalMessageHandlers(
   onSessionEnded?: (payload: SessionStatePayload) => void,
   scrollbackLines: number = DEFAULT_TERMINAL_SCROLLBACK,
   socket?: Socket | null,
-  onSubscribed?: () => void,
+  onSubscribed?: (screenReady: boolean) => void,
   providedWritePump?: TerminalWritePumpApi,
   resetRecoveryDomain?: () => void,
   scrollIntentControllerRef?: React.MutableRefObject<ScrollIntentController | null>,
@@ -215,12 +217,20 @@ export function useTerminalMessageHandlers(
           }
         };
 
+      // No seed is expected and none is in assembly.
+      const isSeedIdle = () => !expectingSeedRef.current && seedStateRef.current === null;
+
+      const writeLiveFrame = (data: string, sequence?: number) => {
+        const accepted = queueOrWrite(data);
+        if (accepted && sequence !== undefined && isSeedIdle()) {
+          lastSequenceRef.current = sequence;
+        }
+      };
+
       // Seed chunks carry per-snapshot has-more only; the seed manager records it as
       // snapshotHasMore once the replacement write settles (never as refresh capability).
       const handleSeedAnsi: Handler<TerminalSeedPayload> = safe('seed_ansi', handleSeedChunk);
 
-      // Non-writing completion for a successful empty initial capture: resolve the seed
-      // attempt and adopt the baseline without resetting xterm or clearing live rows.
       const handleSeedEmptyCompletion: Handler<TerminalSeedEmptyPayload> = safe(
         'seed_empty',
         handleSeedEmpty,
@@ -414,7 +424,9 @@ export function useTerminalMessageHandlers(
           isHistoryInFlightRef.current = false;
           isLoadingHistoryRef.current = false;
           historySync.invalidateAttempt();
-          for (const frame of buffered) queueOrWrite(frame.data);
+          for (const frame of buffered) {
+            writeLiveFrame(frame.data, frame.sequence === -1 ? undefined : frame.sequence);
+          }
           return;
         }
 
@@ -528,23 +540,13 @@ export function useTerminalMessageHandlers(
           }
 
           if (!handled) {
-            queueOrWrite(terminalData.data);
+            writeLiveFrame(terminalData.data, terminalData.sequence);
           }
         }
         // Every sequenced live frame advances latest-observed for dirtiness — even while a
         // seed/recovery suppresses reconnect-watermark adoption, and even while buffered.
         if (terminalData.sequence !== undefined) {
           historySync.observeLiveSequence(terminalData.sequence);
-        }
-        // The reconnect watermark tracks APPLIED data only: frames buffered during a history
-        // load are unapplied, so they must not advance it (the load's completion does).
-        if (
-          terminalData.sequence !== undefined &&
-          !expectingSeedRef.current &&
-          seedStateRef.current === null &&
-          !isHistoryInFlightRef.current
-        ) {
-          lastSequenceRef.current = terminalData.sequence;
         }
       });
 
@@ -588,6 +590,16 @@ export function useTerminalMessageHandlers(
         },
       );
 
+      const beginRecovery = (currentSequence: number | null) => {
+        pendingResyncSequenceRef.current = currentSequence;
+        historySync.invalidateAttempt();
+        cancelDeferredHistory();
+        isHistoryInFlightRef.current = false;
+        isLoadingHistoryRef.current = false;
+        pendingHistoryFramesRef.current = [];
+        prepareForResync();
+      };
+
       const handleSubscribed: Handler<SubscribedPayload> = safe('subscribed', (subPayload) => {
         // Reconcile the server sequence-domain BEFORE any domain frame is processed. The ack is
         // guaranteed to precede replay/live frames, so doing it here means a domain switch's
@@ -600,7 +612,7 @@ export function useTerminalMessageHandlers(
           if (domainSwitched) {
             resetRecoveryDomain?.();
             cancelDeferredHistory();
-            lastSequenceRef.current = 0;
+            lastSequenceRef.current = null;
             termLog('sequence_domain_switch', {
               sessionId,
               sequenceEpoch: subPayload.sequenceEpoch,
@@ -609,19 +621,31 @@ export function useTerminalMessageHandlers(
           }
         }
 
-        if (
-          subPayload.currentSequence !== undefined &&
-          subPayload.replayStatus !== 'gap' &&
-          subPayload.replayStatus !== 'covered'
-        ) {
-          lastSequenceRef.current = subPayload.currentSequence;
-        }
-
         // Immutable provider refresh capability — first-non-undefined-wins for this instance.
         historySync.adoptRefreshable(subPayload.historyRefreshable);
 
         // Mark this terminal as subscribed once server confirms
         isSubscribedRef.current = true;
+        const { replayStatus } = subPayload;
+        const { status } = writePump.getSnapshot();
+        const screenReady =
+          (replayStatus === 'covered' || replayStatus === undefined) &&
+          status === 'ready' &&
+          isSeedIdle();
+
+        if (screenReady) {
+          flushPendingWrites();
+          historySync.settle();
+        } else if (replayStatus === 'covered' || (replayStatus === 'seed' && !isFreshView())) {
+          // An interrupted or existing screen needs a watermark to resume live output.
+          beginRecovery(subPayload.currentSequence ?? null);
+          activeSocket.emit('terminal:resync_request', {
+            sessionId,
+            reason: 'client_write_overflow',
+          } satisfies TerminalResyncRequestPayload);
+        } else if (replayStatus === 'seed' || replayStatus === 'gap') {
+          expectingSeedRef.current = true;
+        }
 
         // Log subscription with expecting seed status
         termLog('subscribed', {
@@ -630,38 +654,13 @@ export function useTerminalMessageHandlers(
           expectingSeed: expectingSeedRef.current,
         });
 
-        // On reconnect (not expecting seed), flush pending writes immediately
-        if (!expectingSeedRef.current) {
-          // Clear any partial seed state
-          seedStateRef.current = null;
-          if (writePump.getSnapshot().status === 'seeding') writePump.completeRecovery();
-          // Flush pending writes
-          flushPendingWrites();
-          // Covered/no-seed reconnect: content is already current, so history is ready. A gap
-          // reconnect is NOT ready — its content is incomplete until the resync_required →
-          // recovery that follows, so it stays unsettled (avoids a refresh against a gapped
-          // baseline if the resync is delayed/reordered).
-          if (subPayload.replayStatus !== 'gap') historySync.settle();
-        }
-
-        onSubscribed?.();
+        onSubscribed?.(screenReady);
       });
 
       const handleResyncRequired: Handler<ResyncRequiredPayload> = safe(
         'resync_required',
         (resyncPayload) => {
-          pendingResyncSequenceRef.current = resyncPayload.currentSequence;
-          // Recovery supersedes any in-flight history: drop the attempt and its unapplied
-          // buffer so a late full_history cannot mutate the write pump or baseline.
-          // Preserve lastSequenceRef at the last APPLIED sequence — invalidation must not
-          // rewind the reconnect watermark to a buffered-but-unapplied frame or to 0. The
-          // recovery completion path later replaces it with the applied capturedSequence.
-          historySync.invalidateAttempt();
-          cancelDeferredHistory();
-          isHistoryInFlightRef.current = false;
-          isLoadingHistoryRef.current = false;
-          pendingHistoryFramesRef.current = [];
-          prepareForResync();
+          beginRecovery(resyncPayload.currentSequence);
           termLog('resync_required', {
             sessionId,
             currentSequence: resyncPayload.currentSequence,
@@ -723,6 +722,7 @@ export function useTerminalMessageHandlers(
       pendingResyncSequenceRef,
       seedStateRef,
       prepareForResync,
+      isFreshView,
       queueOrWrite,
       handleSeedChunk,
       handleSeedEmpty,

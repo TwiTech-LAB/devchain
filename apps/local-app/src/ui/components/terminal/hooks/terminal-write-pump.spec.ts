@@ -111,6 +111,18 @@ describe('TerminalWritePump', () => {
     expect(overflow).toHaveBeenCalledTimes(2);
   });
 
+  it('reports a synchronous xterm write failure as a rejected frame', () => {
+    const { terminal, write } = terminalWithCallbacks();
+    const pump = new TerminalWritePump({ onOverflow: jest.fn() });
+    write.mockImplementationOnce(() => {
+      throw new Error('xterm write failed');
+    });
+    pump.setTerminal(terminal);
+
+    expect(pump.write('failed output')).toBe(false);
+    expect(pump.getSnapshot().status).toBe('desynchronized');
+  });
+
   it('invalidates callbacks from a disposed terminal before attaching a replacement', () => {
     const first = terminalWithCallbacks();
     const second = terminalWithCallbacks();

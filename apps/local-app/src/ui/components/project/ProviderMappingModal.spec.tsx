@@ -215,7 +215,7 @@ describe('ProviderMappingModal', () => {
 
     // Both families should be shown
     expect(screen.getByText('coder')).toBeInTheDocument();
-    expect(screen.getByText('special')).toBeInTheDocument();
+    expect(screen.getByRole('cell', { name: 'special' })).toBeInTheDocument();
 
     // 'No alternatives' message should be shown for special
     expect(screen.getByText('No alternatives')).toBeInTheDocument();
@@ -230,45 +230,37 @@ describe('ProviderMappingModal', () => {
     expect(screen.queryByText('Partial Provider Coverage')).not.toBeInTheDocument();
   });
 
-  it('names blocked families and missing providers in the import alert', () => {
+  // Render the modal to check both user-facing hints against the same mapping data.
+  it('shows install options for blocked families only', () => {
     const props = {
       ...defaultProps,
       familyAlternatives: [
         {
-          familySlug: 'coder',
+          familySlug: 'builders',
           defaultProvider: 'codex',
-          defaultProviderAvailable: false,
-          availableProviders: ['claude'],
+          defaultProviderAvailable: true,
+          availableProviders: ['codex'],
           hasAlternatives: true,
         },
         {
-          familySlug: 'reviewer',
-          defaultProvider: 'openai',
+          familySlug: 'editors',
+          defaultProvider: 'copilot',
           defaultProviderAvailable: false,
           availableProviders: [],
           hasAlternatives: false,
+          installableProviders: ['copilot'],
         },
-        {
-          familySlug: 'planner',
-          defaultProvider: 'openai',
-          defaultProviderAvailable: false,
-          availableProviders: [],
-          hasAlternatives: false,
-        },
-      ] as FamilyAlternative[],
-      missingProviders: ['codex', 'openai'],
+      ],
+      missingProviders: ['claude', 'copilot'],
       canImport: false,
     };
     render(<ProviderMappingModal {...props} />);
-    {
-      const alertText = screen.getByText(/One or more required families/);
-      expect(alertText.textContent).toContain('reviewer');
-      expect(alertText.textContent).toContain('planner');
-    }
-    {
-      const alertText = screen.getByText(/Install the missing providers/);
-      expect(alertText.textContent).toContain('codex');
-      expect(alertText.textContent).toContain('openai');
+
+    const alerts = screen.getAllByRole('alert');
+    expect(alerts).toHaveLength(2);
+    for (const alert of alerts) {
+      expect(alert).toHaveTextContent('editors: copilot');
+      expect(alert).not.toHaveTextContent(/builders|claude/);
     }
   });
 });

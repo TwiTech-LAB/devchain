@@ -1,5 +1,6 @@
 import { Injectable, Inject, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventsService } from '../../events/services/events.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createLogger } from '../../../common/logging/logger';
 import type {
@@ -12,10 +13,7 @@ import type {
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
-import {
-  PresetSettingsDelegate,
-  type RenameProviderConfigInProjectPresetsInput,
-} from '../local/delegates/preset-settings.delegate';
+import { PresetSettingsDelegate } from '../local/delegates/preset-settings.delegate';
 import { CoreSettingsDelegate } from '../local/delegates/core-settings.delegate';
 import { MessagePoolSettingsDelegate } from '../local/delegates/message-pool-settings.delegate';
 import { RegistrySettingsDelegate } from '../local/delegates/registry-settings.delegate';
@@ -26,10 +24,12 @@ import {
 } from '../local/delegates/skills-settings.delegate';
 import { ProviderCliSettingsDelegate } from '../local/delegates/provider-cli-settings.delegate';
 import { GithubStarSettingsDelegate } from '../local/delegates/github-star-settings.delegate';
+import { assertProjectMapsReadable, readProjectMap } from '../local/project-settings-slices';
 import type { GithubStarState } from '../../github-star/github-star.dto';
 import type {
   ProviderCliVersionEntry,
   ProviderCliVersionSettingsMap,
+  ProjectReplicaSettingKey,
   ProviderUsageSettings,
 } from '@devchain/shared';
 import type { ProjectPoolSettings, ProjectSettings } from './settings.constants';
@@ -75,18 +75,21 @@ export class SettingsService {
     @Inject(DB_CONNECTION) private readonly db: BetterSQLite3Database,
     private readonly eventEmitter: EventEmitter2,
     @Optional() gate?: ProjectWriteGate,
+    @Optional() events?: EventsService,
   ) {
     const sqlite = getRawSqliteClient(this.db);
-    this.coreDelegate = new CoreSettingsDelegate({ sqlite, eventEmitter, gate });
+    this.coreDelegate = new CoreSettingsDelegate({ sqlite, eventEmitter, gate, events });
     this.presetDelegate = new PresetSettingsDelegate({ sqlite, gate });
     this.skillsDelegate = new SkillsSettingsDelegate({ sqlite });
     this.providerCliDelegate = new ProviderCliSettingsDelegate({ sqlite });
     this.githubStarDelegate = new GithubStarSettingsDelegate({ sqlite });
     this.messagePoolDelegate = new MessagePoolSettingsDelegate({
+      sqlite,
+      gate,
       getSettings: () => this.getSettings(),
-      updateSettings: (s) => this.updateSettings(s),
     });
     this.registryDelegate = new RegistrySettingsDelegate({
+      sqlite,
       gate,
       getSettings: () => this.getSettings(),
       updateSettings: (s) => this.updateSettings(s),
@@ -95,6 +98,28 @@ export class SettingsService {
   }
 
   // --- Core ---
+  assertProjectMapsReadable(keys: readonly ProjectReplicaSettingKey[]): void {
+    assertProjectMapsReadable(getRawSqliteClient(this.db), keys);
+  }
+
+  readTemplatePlanSettings(projectId: string) {
+    const sqlite = getRawSqliteClient(this.db);
+    const slice = (key: ProjectReplicaSettingKey) => {
+      const map = readProjectMap(sqlite, key);
+      return map && Object.hasOwn(map, projectId) ? map[projectId] : undefined;
+    };
+
+    return {
+      presets: this.readStoredProjectPresets(projectId),
+      activePreset: slice('projectActivePresets'),
+      templateMetadata: slice('registryTemplates'),
+      initialPrompt: slice('initialSessionPromptIds'),
+      autoClean: slice('autoClean.statusIds'),
+      messagePool: slice('messagePool.projects'),
+      epicAssignedTemplate: this.getEpicAssignedTemplate(),
+    };
+  }
+
   getSettings(): SettingsDto {
     return this.coreDelegate.getSettings();
   }
@@ -106,6 +131,18 @@ export class SettingsService {
   }
   getScrollbackLines(): number {
     return this.coreDelegate.getScrollbackLines();
+  }
+
+  getTerminalSeedingMaxBytes(): number {
+    return this.coreDelegate.getTerminalSeedingMaxBytes();
+  }
+
+  getActivityIdleTimeoutMs(): number {
+    return this.coreDelegate.getActivityIdleTimeoutMs();
+  }
+
+  getEpicAssignedTemplate(): string {
+    return this.coreDelegate.getEpicAssignedTemplate();
   }
 
   // --- Messaging ---
@@ -167,15 +204,10 @@ export class SettingsService {
 
   // --- Auto-clean ---
   getAutoCleanStatusIds(projectId: string): string[] {
-    const raw = this.getSetting('autoClean.statusIds');
-    if (!raw) return [];
-    try {
-      const map = JSON.parse(raw) as Record<string, string[]>;
-      return map[projectId] ?? [];
-    } catch {
-      logger.warn('Failed to parse autoClean.statusIds');
-      return [];
-    }
+    return this.coreDelegate.getAutoCleanStatusIds(projectId);
+  }
+  setAutoCleanStatusIds(projectId: string, statusIds: string[]): Promise<void> {
+    return this.setProjectSettings(projectId, { autoCleanStatusIds: statusIds });
   }
 
   // --- Message pool ---
@@ -198,41 +230,11 @@ export class SettingsService {
   }
 
   // --- Project settings (composite) ---
-  getProjectSettings(projectId: string): ProjectSettings {
-    const settings = this.getSettings();
-    const result: ProjectSettings = {};
-    const promptId = settings.initialSessionPromptIds?.[projectId];
-    if (promptId !== undefined) result.initialSessionPromptId = promptId;
-    const autoCleanIds = settings.autoClean?.statusIds?.[projectId];
-    if (autoCleanIds && autoCleanIds.length > 0) result.autoCleanStatusIds = autoCleanIds;
-    const epicTemplate = settings.events?.epicAssigned?.template;
-    if (epicTemplate) result.epicAssignedTemplate = epicTemplate;
-    const poolSettings = settings.messagePool?.projects?.[projectId];
-    if (poolSettings) result.messagePoolSettings = poolSettings;
-    return result;
-  }
-
   async setProjectSettings(projectId: string, ps: ProjectSettings): Promise<void> {
-    const updates: SettingsDto = {};
-    if (ps.initialSessionPromptId !== undefined) {
-      updates.projectId = projectId;
-      updates.initialSessionPromptId = ps.initialSessionPromptId;
-    }
-    if (ps.autoCleanStatusIds !== undefined) {
-      const existing = this.getSettings().autoClean?.statusIds ?? {};
-      updates.autoClean = { statusIds: { ...existing, [projectId]: ps.autoCleanStatusIds } };
-    }
-    if (ps.epicAssignedTemplate !== undefined) {
-      updates.events = { epicAssigned: { template: ps.epicAssignedTemplate } };
-    }
-    if (ps.messagePoolSettings !== undefined) {
-      const existing = this.getSettings().messagePool?.projects ?? {};
-      updates.messagePool = { projects: { ...existing, [projectId]: ps.messagePoolSettings } };
-    }
-    if (Object.keys(updates).length > 0) {
-      await this.updateSettings(updates);
-      logger.info({ projectId, updates: Object.keys(updates) }, 'Project settings updated');
-    }
+    return this.coreDelegate.setProjectSettings(projectId, ps);
+  }
+  setProjectSettingsInTransaction(projectId: string, ps: ProjectSettings): void {
+    this.coreDelegate.setProjectSettingsInTransaction(projectId, ps);
   }
 
   // --- Registry ---
@@ -251,8 +253,17 @@ export class SettingsService {
   ): Promise<void> {
     return this.registryDelegate.setProjectTemplateMetadata(projectId, metadata);
   }
+  setProjectTemplateMetadataInTransaction(
+    projectId: string,
+    metadata: RegistryTemplateMetadataDto,
+  ): void {
+    this.registryDelegate.setProjectTemplateMetadataInTransaction(projectId, metadata);
+  }
   async clearProjectTemplateMetadata(projectId: string): Promise<void> {
     return this.registryDelegate.clearProjectTemplateMetadata(projectId);
+  }
+  clearProjectTemplateMetadataInTransaction(projectId: string): void {
+    this.registryDelegate.clearProjectTemplateMetadataInTransaction(projectId);
   }
   getAllTrackedProjects(): Array<{ projectId: string; metadata: RegistryTemplateMetadataDto }> {
     return this.registryDelegate.getAllTrackedProjects();
@@ -268,8 +279,28 @@ export class SettingsService {
   getProjectPresets(projectId: string): TemplatePresetDto[] {
     return this.presetDelegate.getProjectPresets(projectId);
   }
+  /** Returns undefined when the stored presets map or project list is unreadable. */
+  readProjectPresets(projectId: string) {
+    return this.presetDelegate.readProjectPresets(projectId);
+  }
+  /** Strict snapshot read. Undefined means there is no stored list for the project. */
+  readStoredProjectPresets(projectId: string): unknown[] | undefined {
+    return this.presetDelegate.readStoredProjectPresets(projectId);
+  }
+  async restoreStoredProjectPresets(
+    projectId: string,
+    stored: unknown[] | undefined,
+  ): Promise<void> {
+    return this.presetDelegate.restoreStoredProjectPresets(projectId, stored);
+  }
+  restoreStoredProjectPresetsInTransaction(projectId: string, stored: unknown[] | undefined): void {
+    this.presetDelegate.restoreStoredProjectPresetsInTransaction(projectId, stored);
+  }
   async setProjectPresets(projectId: string, presets: unknown[]): Promise<void> {
     return this.presetDelegate.setProjectPresets(projectId, presets);
+  }
+  setProjectPresetsInTransaction(projectId: string, presets: unknown[]): void {
+    this.presetDelegate.setProjectPresetsInTransaction(projectId, presets);
   }
   async mergeProjectTemplatePresets(
     projectId: string,
@@ -284,37 +315,24 @@ export class SettingsService {
       teamNames,
     );
   }
+  mergeProjectTemplatePresetsInTransaction(
+    projectId: string,
+    presets: readonly unknown[],
+    agentNames: readonly string[],
+    teamNames?: readonly string[],
+  ): void {
+    this.presetDelegate.mergeProjectTemplatePresetsInTransaction(
+      projectId,
+      presets,
+      agentNames,
+      teamNames,
+    );
+  }
   async clearProjectPresets(projectId: string): Promise<void> {
     return this.presetDelegate.clearProjectPresets(projectId);
   }
-  getAllProjectPresetsMap(): Map<string, TemplatePresetDto[]> {
-    return this.presetDelegate.getAllProjectPresetsMap();
-  }
-  async renameProviderConfigInProjectPresets(
-    projectId: string,
-    input: RenameProviderConfigInProjectPresetsInput,
-  ): Promise<void> {
-    return this.presetDelegate.renameProviderConfigInProjectPresets(projectId, input);
-  }
-  async renameTeamInProjectPresets(
-    projectId: string,
-    oldName: string,
-    newName: string,
-  ): Promise<void> {
-    return this.presetDelegate.renameTeamInProjectPresets(projectId, oldName, newName);
-  }
-  async removeTeamFromProjectPresets(projectId: string, teamName: string): Promise<void> {
-    return this.presetDelegate.removeTeamFromProjectPresets(projectId, teamName);
-  }
-  async renameProfileInProjectPresets(
-    projectId: string,
-    oldName: string,
-    newName: string,
-  ): Promise<void> {
-    return this.presetDelegate.renameProfileInProjectPresets(projectId, oldName, newName);
-  }
-  async removeAgentFromProjectPresets(projectId: string, agentName: string): Promise<void> {
-    return this.presetDelegate.removeAgentFromProjectPresets(projectId, agentName);
+  clearProjectPresetsInTransaction(projectId: string): void {
+    this.presetDelegate.clearProjectPresetsInTransaction(projectId);
   }
   async createProjectPreset(projectId: string, preset: unknown): Promise<TemplatePresetDto> {
     return this.presetDelegate.createProjectPreset(projectId, preset);
@@ -334,5 +352,8 @@ export class SettingsService {
   }
   async setProjectActivePreset(projectId: string, presetName: string | null): Promise<void> {
     return this.presetDelegate.setProjectActivePreset(projectId, presetName);
+  }
+  setProjectActivePresetInTransaction(projectId: string, presetName: string | null): void {
+    this.presetDelegate.setProjectActivePresetInTransaction(projectId, presetName);
   }
 }

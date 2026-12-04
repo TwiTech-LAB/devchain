@@ -4,6 +4,7 @@ import type { RemoteProjectBindingRow } from '@/ui/lib/backend-provider';
 import {
   POWER_ON_GRACE_MS,
   attentionItems,
+  canFixFileSync,
   createStatusContext,
   projectRecovery,
   projectStatus,
@@ -951,14 +952,13 @@ describe('API key rejection status', () => {
 it.each(['error', 'stalled', 'setup', 'connection', 'failed-files'] as const)(
   'offers a Fix action for %s without failed-file counts only when recoverable',
   (fileSyncProblem) => {
-    const ctx = context({
-      bindings: [binding({ fileSyncWarning: 'Sync needs attention.', fileSyncProblem })],
-    });
+    const row = binding({ fileSyncWarning: 'Sync needs attention.', fileSyncProblem });
+    const recoverable = ['error', 'stalled', 'setup'].includes(fileSyncProblem);
+    expect(canFixFileSync(row)).toBe(recoverable);
+    const ctx = context({ bindings: [row] });
     const item = attentionItems(ctx).find((item) => item.key === 'file-sync:p1');
     expect(item?.action).toEqual(
-      ['error', 'stalled', 'setup'].includes(fileSyncProblem)
-        ? { kind: 'fix-file-sync', label: 'Fix', projectId: 'p1' }
-        : null,
+      recoverable ? { kind: 'fix-file-sync', label: 'Fix', projectId: 'p1' } : null,
     );
   },
 );

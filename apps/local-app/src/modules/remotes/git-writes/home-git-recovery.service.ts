@@ -20,12 +20,16 @@ import {
   hasRecoveryRefs,
   listRecoveredRefs,
   prepareRecoveryRefs,
+  recoveryObjectAlternates,
   RECOVERY_MARKER,
   gitBackupRoot,
 } from './home-git-recovery-refs';
 import { HomeGitWriteStore } from './home-git-write.store';
 
 const logger = createLogger('HomeGitRecovery');
+// The local Git transport clears repository environment variables before it runs upload-pack.
+const RECOVERY_UPLOAD_PACK =
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES="$DEVCHAIN_GIT_RECOVERY_ALTERNATES" GIT_NO_LAZY_FETCH=1 git upload-pack';
 const PlanSchema = z
   .array(
     z.object({
@@ -42,14 +46,25 @@ const MarkerSchema = z.object({
   createdAt: z.number().int().nonnegative(),
   state: z.enum(['pending', 'fetched', 'recovered', 'nothing']),
   refs: z.array(z.string()).optional(),
-  stagedSkipped: z.literal('conflicts').optional(),
+  stagedSkipped: z.enum(['conflicts', 'unreadable']).optional(),
+  raw: z.literal(true).optional(),
+  rawIndex: z.literal(true).optional(),
+  pausedDigest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  unreadable: z.literal(true).optional(),
+  unrecoveredRefs: z.array(z.string()).optional(),
   writeId: z.string().optional(),
   plan: PlanSchema.optional(),
 });
 type Marker = z.infer<typeof MarkerSchema>;
 type Backup = { directory: string; time: string; marker: Marker };
 type BindingWarning = { remoteId: string; warning?: string; refreshing?: boolean };
-export type HomeGitRecovery = Omit<Marker, 'projectId' | 'writeId' | 'refs' | 'plan'> & {
+export type HomeGitRecovery = Omit<
+  Marker,
+  'projectId' | 'writeId' | 'refs' | 'plan' | 'pausedDigest'
+> & {
   time: string;
   refs: string[];
 };
@@ -98,6 +113,10 @@ export class HomeGitRecoveryService implements OnModuleDestroy {
       state: marker.state,
       refs: marker.refs ?? [],
       stagedSkipped: marker.stagedSkipped,
+      ...(marker.raw && { raw: marker.raw }),
+      ...(marker.rawIndex && { rawIndex: marker.rawIndex }),
+      ...(marker.unreadable && { unreadable: marker.unreadable }),
+      ...(marker.unrecoveredRefs && { unrecoveredRefs: marker.unrecoveredRefs }),
     }));
   }
 
@@ -133,37 +152,72 @@ export class HomeGitRecoveryService implements OnModuleDestroy {
   async warning(
     projectId: string,
     remoteId: string,
-    vm?: { name: string; forcedReclaim: NonNullable<GitCoordinatorRecord['forcedReclaim']> },
+    vm?: { name: string; forcedReclaim?: GitCoordinatorRecord['forcedReclaim'] },
   ): Promise<string | undefined> {
     try {
       const recoveries = (await this.list(projectId)).filter(
         (entry) => entry.remoteId === remoteId,
       );
       const pending = recoveries.filter(({ state }) => state === 'pending' || state === 'fetched');
-      const refs = pending.length
-        ? []
-        : await listRecoveredRefs(this.executor, await this.files.folderPath(projectId));
-      if (!pending.length && !refs.length) return;
+      const backupWarnings = recoveries.flatMap(
+        ({ time, raw, rawIndex, unreadable, state, unrecoveredRefs, stagedSkipped }) => {
+          const path = join(gitBackupRoot(this.paths, projectId), time);
+          const warnings: string[] = [];
+          if (unrecoveredRefs?.length)
+            warnings.push(
+              `Git could not recover ${unrecoveredRefs.join(', ')} from the backup at ${path}.`,
+            );
+          else if (raw && state === 'nothing')
+            warnings.push(
+              `No Git refs were recovered from this PC's partial repository. The raw backup is in ${path}.`,
+            );
+          if (unreadable) warnings.push(`Git could not read all refs in the backup at ${path}.`);
+          if (rawIndex) warnings.push(`The original Git index is in ${join(path, 'index')}.`);
+          if (stagedSkipped === 'unreadable')
+            warnings.push(
+              `Git could not recover the staged changes saved in ${join(path, 'index')}.`,
+            );
+          return warnings;
+        },
+      );
+      // Only the refs that this VM's backups recorded can support a warning about this VM.
+      const recorded = new Set(recoveries.flatMap((entry) => entry.refs));
+      const refs =
+        pending.length || recorded.size === 0
+          ? []
+          : (await listRecoveredRefs(this.executor, await this.files.folderPath(projectId))).filter(
+              (ref) => recorded.has(ref),
+            );
+      if (!pending.length && !refs.length) return backupWarnings.join(' ') || undefined;
 
-      if (!vm) {
-        const { forcedReclaim } = await this.host.gitCoordinatorStatus(remoteId, projectId);
-        if (!forcedReclaim) return;
-        vm = { name: (await this.storage.getRemote(remoteId)).name, forcedReclaim };
-      }
-      const takeover = `The VM '${vm.name}' took Git back at ${new Date(vm.forcedReclaim.at).toISOString()}`;
+      // A regular reclaim recovers the same way. Only a forced reclaim has a time and a reason.
+      vm ??= {
+        name: (await this.storage.getRemote(remoteId)).name,
+        forcedReclaim: await this.host.gitCoordinatorStatus(remoteId, projectId).then(
+          ({ forcedReclaim }) => forcedReclaim,
+          (error: unknown) => {
+            logger.debug({ error, projectId, remoteId }, 'VM Git record could not be read');
+            return undefined;
+          },
+        ),
+      };
+      const forced = vm.forcedReclaim;
+      const takeover = forced
+        ? `The VM '${vm.name}' took Git back at ${new Date(forced.at).toISOString()}`
+        : `The VM '${vm.name}' took Git back`;
       const message = pending.length
-        ? `${takeover} because this PC was away. Recovery of this PC's Git work is pending.`
+        ? `${takeover}${forced ? ' because this PC was away' : ''}. Recovery of this PC's Git work is pending.`
         : `${takeover}. This PC's work is in: ${refs.join(', ')}. Merge or delete these branches.`;
       const relevant = pending.length
         ? pending
         : recoveries.filter((entry) => entry.refs.some((ref) => refs.includes(ref)));
       const staged = relevant
-        .filter(({ stagedSkipped }) => stagedSkipped)
+        .filter(({ stagedSkipped }) => stagedSkipped === 'conflicts')
         .map(({ time }) => {
           const index = join(gitBackupRoot(this.paths, projectId), time, 'index');
           return `Staged changes had conflicts and are in ${index}.`;
         });
-      return [message, ...staged].join(' ');
+      return [message, ...staged, ...backupWarnings].join(' ');
     } catch (error) {
       logger.debug({ error, projectId, remoteId }, 'Git recovery warning could not be read');
       return undefined;
@@ -235,26 +289,42 @@ export class HomeGitRecoveryService implements OnModuleDestroy {
   private async fetch({ directory, time, marker }: Backup): Promise<void> {
     const { projectId, remoteId, pcName, createdAt } = marker;
     const root = await this.files.folderPath(projectId);
-    const options = { root, backup: directory, pcName, time, createdAt };
     const signal = this.stop.signal;
-    let plan = marker.plan;
-    let stagedSkipped = marker.stagedSkipped;
-    if (!plan) {
-      const prepared = await prepareRecoveryRefs(this.executor, options, signal);
-      stagedSkipped = prepared.stagedSkipped;
-      if (prepared.refs.length === 0) {
-        await this.save(directory, { ...marker, stagedSkipped, state: 'nothing', refs: [] });
-        return;
-      }
-      plan = PlanSchema.parse(prepared.refs);
-    }
-    const pending: Marker = {
+    const prepared = await prepareRecoveryRefs(
+      this.executor,
+      {
+        root,
+        backup: directory,
+        pcName,
+        time,
+        createdAt,
+        raw: marker.raw,
+        rawIndex: marker.rawIndex,
+        plan: marker.plan,
+      },
+      signal,
+    );
+    signal.throwIfAborted();
+    const unrecoveredRefs = [
+      ...new Set([...(marker.unrecoveredRefs ?? []), ...prepared.unrecoveredRefs]),
+    ];
+    const details: Marker = {
       ...marker,
+      stagedSkipped: prepared.stagedSkipped ?? marker.stagedSkipped,
+      ...(unrecoveredRefs.length > 0 && { unrecoveredRefs }),
+      ...(prepared.unreadable && { unreadable: true }),
+      writeId: undefined,
+    };
+    if (prepared.refs.length === 0) {
+      await this.save(directory, { ...details, state: 'nothing', plan: undefined, refs: [] });
+      return;
+    }
+    const plan = PlanSchema.parse(prepared.refs);
+    const pending: Marker = {
+      ...details,
       plan,
-      stagedSkipped,
       state: 'pending',
       refs: plan.map(({ destination }) => destination),
-      writeId: undefined,
     };
     await this.save(directory, pending);
     const { name } = await this.storage.getRemote(remoteId);
@@ -270,6 +340,7 @@ export class HomeGitRecoveryService implements OnModuleDestroy {
         '--no-write-fetch-head',
         '--atomic',
         '--update-shallow',
+        `--upload-pack=${RECOVERY_UPLOAD_PACK}`,
         directory,
         ...plan.map(({ oid, destination }) => `${oid}:${destination}`),
       ],
@@ -310,6 +381,7 @@ export class HomeGitRecoveryService implements OnModuleDestroy {
           DEVCHAIN_GIT_SIDE: 'home',
           DEVCHAIN_GIT_REMOTE_NAME: remoteName,
           DEVCHAIN_GIT_EXPECTED_REMOTE_ID: remoteId,
+          DEVCHAIN_GIT_RECOVERY_ALTERNATES: recoveryObjectAlternates(root),
         }),
         stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
       });

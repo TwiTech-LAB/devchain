@@ -99,6 +99,11 @@ interface LaunchOptions {
   contextWindowOverride: ModelBoundContextWindow | null;
 }
 
+export function launchPathPrependDirs(input: Pick<LaunchConfigInput, 'gitShimBin' | 'cliBin'>) {
+  const dirs = [input.gitShimBin, input.cliBin].filter((dir): dir is string => Boolean(dir));
+  return [...new Set(dirs)];
+}
+
 export function resolve(input: LaunchConfigInput, forkArgs?: BuildLaunchArgsResult): LaunchConfig {
   const options = resolveLaunchOptions(input);
   if (forkArgs) {
@@ -197,13 +202,12 @@ export function resolveLaunchOptions(input: LaunchConfigInput): LaunchOptions {
   // script, which prepends them to the pane shell's own $PATH at run time —
   // the resolver must not bake this server process's PATH into the session.
   const pathPrependDirs: string[] = [];
-  for (const dir of [input.cliBin, input.gitShimBin]) {
-    if (!dir) continue;
+  for (const dir of launchPathPrependDirs(input).reverse()) {
     if (env?.PATH !== undefined) {
       const path = env.PATH;
       if (path.split(delimiter)[0] !== dir)
         env = { ...env, PATH: path ? `${dir}${delimiter}${path}` : dir };
-    } else if (!pathPrependDirs.includes(dir)) {
+    } else {
       pathPrependDirs.unshift(dir);
     }
   }
@@ -243,8 +247,8 @@ export function buildForkHelperEnv(
   ]) {
     delete env[key];
   }
-  const inheritedRejection = rejectedLaunchEnv(adapter, env);
-  if (inheritedRejection) throw new ValidationError(inheritedRejection);
+  // `launchRejectEnv` refuses a configured key only. An inherited key stays unless
+  // `launchUnsetEnv` strips it: the helper keeps this process's own HOME, for example.
   return env;
 }
 

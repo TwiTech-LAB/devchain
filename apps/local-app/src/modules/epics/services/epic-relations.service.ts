@@ -145,7 +145,7 @@ export class EpicRelationsService {
       writeContext,
     );
     if (result.changed) {
-      await this.publishInvalidation(result.workspaceId);
+      this.publishInvalidation(result.workspaceId);
     }
 
     const relation = (await this.listRelations(epicId, { relatedEpicId, limit: 1, offset: 0 }))
@@ -164,13 +164,13 @@ export class EpicRelationsService {
     const writeContext = this.resolveWriteContext(context);
     const result = await this.storage.deleteEpicRelation(epicId, relatedEpicId, writeContext);
     if (result.deleted) {
-      await this.publishInvalidation(result.workspaceId);
+      this.publishInvalidation(result.workspaceId);
     }
     return result.deleted;
   }
 
-  async publishInvalidation(workspaceId: string): Promise<void> {
-    await this.events.publish('epic.relations.invalidated', { workspaceId });
+  private publishInvalidation(workspaceId: string): void {
+    this.events.publishHint('epic.relations.invalidated', { workspaceId });
   }
 
   private resolveWriteContext(context: EpicOperationContext | undefined) {

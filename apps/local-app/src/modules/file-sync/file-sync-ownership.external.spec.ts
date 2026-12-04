@@ -17,10 +17,12 @@ import {
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { createTestDatabase } from '../../common/test/test-database.helper';
+import { GitCoordinatorStore } from '../remotes/git-coordinator/git-coordinator.store';
 import { GitOwnerStore } from '../remotes/git-owner.store';
+import { HomeGitWriteService } from '../remotes/git-writes/home-git-write.service';
 import { FileSyncHandoff } from '../remotes/operations/file-sync-handoff';
+import { FolderPairs } from '../remotes/sync/folder-pair';
 import { RemoteHostClient } from '../remotes/operations/remote-host.client';
-import type { RemoteOperationStepRun } from '../remotes/operations/remote-operation.types';
 import { DB_CONNECTION } from '../storage/db/db.provider';
 import { STORAGE_SERVICE } from '../storage/interfaces/storage.interface';
 import { ChildProcessExecutor } from '../terminal/services/process-executor/child-process-executor';
@@ -106,6 +108,7 @@ describeOwnership('foreign VM owners with real privileged Syncthing', () => {
   let home: Side;
   let vm: Side;
   let handoffModule: TestingModule;
+  let coordinator: GitCoordinatorStore;
   let completed = false;
   const modules: TestingModule[] = [];
   const databases: Database.Database[] = [];
@@ -219,15 +222,20 @@ describeOwnership('foreign VM owners with real privileged Syncthing', () => {
     execFileSync('sudo', ['-n', 'chmod', '0777', path('vm', 'writable')]);
     home = await compile('home', plainBinary);
     vm = await compile('vm', privilegedBinary!);
+    coordinator = new GitCoordinatorStore(drizzle(vm.sqlite));
     handoffModule = await Test.createTestingModule({
       providers: [
         FileSyncHandoff,
+        FolderPairs,
         GitOwnerStore,
         { provide: DB_CONNECTION, useValue: drizzle(home.sqlite) },
         { provide: FileSyncService, useValue: home.sync },
         {
           provide: RemoteHostClient,
           useValue: {
+            gitCoordinatorStatus: async (_remote: string, projectId: string) =>
+              coordinator.read(projectId),
+            installGitGuard: async () => ({ warning: null }),
             syncFolderType: async (_remote: string, id: string, patch: SyncFolderPatch) =>
               vm.sync.updateFolder(id, patch),
           },
@@ -236,7 +244,8 @@ describeOwnership('foreign VM owners with real privileged Syncthing', () => {
           provide: FileSyncManagedExclusionsStore,
           useValue: home.moduleRef.get(FileSyncManagedExclusionsStore),
         },
-        { provide: HomeGitGuardService, useValue: home.moduleRef.get(HomeGitGuardService) },
+        { provide: HomeGitGuardService, useValue: { reinstall: async () => null } },
+        { provide: HomeGitWriteService, useValue: {} },
         { provide: ProcessExecutor, useValue: new ChildProcessExecutor() },
       ],
     }).compile();
@@ -309,8 +318,8 @@ describeOwnership('foreign VM owners with real privileged Syncthing', () => {
     owner('vm', 'app.txt', userId!, groupId!);
 
     const handoff = handoffModule.get(FileSyncHandoff);
-    const run = { operation: { remoteId: 'vm' } } as RemoteOperationStepRun;
-    await handoff.flipGit(run, 'p1', 'home');
+    coordinator.write('p1', { ...coordinator.read('p1'), owner: 'home', generation: 1 });
+    await handoff.flipBackToHost('vm', 'p1', false);
     expect(handoffModule.get(GitOwnerStore).get('p1')).toBe('home');
     await expect(config(vm, 'git')).resolves.toMatchObject({
       type: 'receiveonly',
@@ -323,7 +332,8 @@ describeOwnership('foreign VM owners with real privileged Syncthing', () => {
     expect(read('vm', '.git/refs/heads/new')).toBe('new PC ref');
     owner('vm', '.git/refs/heads/main', FOREIGN_ID, FOREIGN_ID);
     owner('vm', '.git/refs/heads/new', FOREIGN_ID, FOREIGN_ID);
-    await handoff.flipGit(run, 'p1', 'vm');
+    coordinator.write('p1', { ...coordinator.read('p1'), owner: 'vm', generation: 2 });
+    await handoff.flipBackToHost('vm', 'p1', false);
     expect(handoffModule.get(GitOwnerStore).get('p1')).toBe('vm');
     execFileSync('sudo', ['-n', 'tee', path('vm', '.git/refs/heads/main')], {
       input: 'VM owns Git again',

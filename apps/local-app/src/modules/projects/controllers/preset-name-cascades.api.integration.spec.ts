@@ -2,23 +2,6 @@ import { createApiTestApp, type ApiTestApp } from '../../../common/test/api-test
 import { SettingsService } from '../../settings/services/settings.service';
 import { TeamsService } from '../../teams/services/teams.service';
 
-const mockCascadeError = jest.fn();
-jest.mock('../../../common/logging/logger', () => {
-  const actual = jest.requireActual<typeof import('../../../common/logging/logger')>(
-    '../../../common/logging/logger',
-  );
-  return {
-    ...actual,
-    createLogger: (context: string) => {
-      const logger = actual.createLogger(context);
-      if (context === 'TeamsService' || context === 'ProfilesService') {
-        logger.error = (...args: unknown[]) => mockCascadeError(...args);
-      }
-      return logger;
-    },
-  };
-});
-
 // Real routes and SQLite storage verify the primary write and its preset cascade together.
 describe('Preset name cascades', () => {
   let api: ApiTestApp;
@@ -33,11 +16,6 @@ describe('Preset name cascades', () => {
     providerId = (await api.storage.createProvider({ name: 'claude' })).id;
   });
 
-  afterEach(() => {
-    jest.restoreAllMocks();
-    mockCascadeError.mockClear();
-  });
-
   afterAll(async () => {
     await api?.close();
   });
@@ -45,7 +23,7 @@ describe('Preset name cascades', () => {
   const preset = {
     name: 'Team setup',
     origin: 'user',
-    agentConfigs: [],
+    agentConfigs: [{ agentName: 'Coder1', providerConfigName: 'Default' }],
     teamConfigs: [
       {
         teamName: 'Builders',
@@ -82,11 +60,22 @@ describe('Preset name cascades', () => {
       profileIds: [profile.id],
     });
     await settings.setProjectPresets(project.id, [preset]);
-    return { projectId: project.id, profileId: profile.id, teamId: team.id };
+    return {
+      projectId: project.id,
+      profileId: profile.id,
+      teamId: team.id,
+      agentId: agent.id,
+      configId: config.id,
+    };
   }
 
-  it('updates preset entries after profile and team renames and removes them on disband', async () => {
-    const { projectId, profileId, teamId } = await seedProject('Cascade success');
+  it('updates preset entries after config, profile and team renames and removes them on disband', async () => {
+    const { projectId, profileId, teamId, configId } = await seedProject('Cascade success');
+    const config = await api.app.inject({
+      method: 'PUT',
+      url: `/api/provider-configs/${configId}`,
+      payload: { name: ' Tuned ' },
+    });
     const profileUrl = `/api/profiles/${profileId}`;
     const teamUrl = `/api/teams/${teamId}`;
     const profile = await api.app.inject({
@@ -99,14 +88,16 @@ describe('Preset name cascades', () => {
       url: teamUrl,
       payload: { name: 'Coders' },
     });
-    expect([profile.statusCode, team.statusCode]).toEqual([200, 200]);
+    expect([config.statusCode, profile.statusCode, team.statusCode]).toEqual([200, 200, 200]);
+    const renamedAgentConfigs = [{ agentName: 'Coder1', providerConfigName: 'Tuned' }];
     expect(settings.getProjectPresets(projectId)).toEqual([
       {
         ...preset,
+        agentConfigs: renamedAgentConfigs,
         teamConfigs: [
           {
             teamName: 'Coders',
-            profileSelections: [{ profileName: 'Developer', configNames: ['Default'] }],
+            profileSelections: [{ profileName: 'Developer', configNames: ['Tuned'] }],
           },
         ],
       },
@@ -114,7 +105,9 @@ describe('Preset name cascades', () => {
 
     const disband = await api.app.inject({ method: 'DELETE', url: teamUrl });
     expect(disband.statusCode).toBe(200);
-    expect(settings.getProjectPresets(projectId)).toEqual([{ ...preset, teamConfigs: [] }]);
+    expect(settings.getProjectPresets(projectId)).toEqual([
+      { ...preset, agentConfigs: renamedAgentConfigs, teamConfigs: [] },
+    ]);
   });
 
   it('keeps preset entries during project team teardown', async () => {
@@ -124,48 +117,81 @@ describe('Preset name cascades', () => {
     expect(settings.getProjectPresets(projectId)).toEqual([preset]);
   });
 
+  const malformedTeam = { teamConfigs: { first: preset.teamConfigs[0] } };
+  const snapshot = () =>
+    [
+      'agents',
+      'teams',
+      'team_members',
+      'team_profiles',
+      'agent_profiles',
+      'profile_provider_configs',
+      'settings',
+    ].map((table) => api.sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
+
   it.each([
     {
-      cascade: 'renameTeamInProjectPresets',
+      name: 'team rename',
       route: 'teams',
+      id: 'teamId',
       method: 'PUT',
-      message: 'Failed to rename team in project presets',
+      malformed: malformedTeam,
     },
     {
-      cascade: 'removeTeamFromProjectPresets',
+      name: 'explicit disband',
       route: 'teams',
+      id: 'teamId',
       method: 'DELETE',
-      message: 'Failed to remove disbanded team from project presets',
+      malformed: malformedTeam,
     },
     {
-      cascade: 'renameProfileInProjectPresets',
+      name: 'auto-disband',
+      route: 'agents',
+      id: 'agentId',
+      method: 'DELETE',
+      malformed: malformedTeam,
+    },
+    {
+      name: 'profile rename',
       route: 'profiles',
+      id: 'profileId',
       method: 'PUT',
-      message: 'Failed to rename profile in project presets',
+      malformed: {
+        teamConfigs: [
+          { teamName: 'Builders', profileSelections: { first: { profileName: 'Coder' } } },
+        ],
+      },
+    },
+    {
+      name: 'provider config rename',
+      route: 'provider-configs',
+      id: 'configId',
+      method: 'PUT',
+      malformed: { agentConfigs: [{ agentName: 'Coder1', providerConfigName: ['Default'] }] },
     },
   ] as const)(
-    'logs $cascade failures and returns success',
-    async ({ cascade, route, method, message }) => {
-      const { projectId, profileId, teamId } = await seedProject(cascade);
-      const failure = new Error('preset write failed');
-      jest.spyOn(settings, cascade).mockRejectedValueOnce(failure);
-      const id = route === 'profiles' ? profileId : teamId;
+    'rolls back entity and settings rows on an unreadable preset during $name',
+    async ({ name, route, id, method, malformed }) => {
+      const rows = await seedProject(name);
+      const setting = api.sqlite
+        .prepare("SELECT value FROM settings WHERE key = 'projectPresets'")
+        .get() as { value: string };
+      const map = JSON.parse(setting.value) as Record<string, unknown[]>;
+      map[rows.projectId] = [{ ...preset, ...malformed }];
+      api.sqlite
+        .prepare("UPDATE settings SET value = ? WHERE key = 'projectPresets'")
+        .run(JSON.stringify(map, null, 2));
+      const before = snapshot();
+
       const response = await api.app.inject({
         method,
-        url: `/api/${route}/${id}`,
+        url: `/api/${route}/${rows[id]}`,
         payload: method === 'PUT' ? { name: 'Renamed' } : undefined,
       });
 
-      expect(response.statusCode).toBe(200);
-      if (method === 'DELETE') {
-        expect(await teams.getTeam(teamId)).toBeNull();
-      } else {
-        expect(response.json()).toMatchObject({ name: 'Renamed' });
-      }
-      expect(mockCascadeError).toHaveBeenCalledWith(
-        expect.objectContaining({ error: failure, projectId }),
-        message,
-      );
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ code: 'PRESET_REFERENCE_UNREADABLE' });
+      expect(snapshot()).toEqual(before);
     },
   );
 });

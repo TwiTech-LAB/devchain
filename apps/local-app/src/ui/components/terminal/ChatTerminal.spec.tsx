@@ -109,7 +109,8 @@ import { ChatTerminal, TerminalPromptInsertError, type ChatTerminalHandle } from
 import { _resetThemeCacheForTesting, useTerminalThemeSync } from './hooks/useTerminalThemeSync';
 import { DEFAULT_TERMINAL_SCROLLBACK } from '@/common/constants/terminal';
 import { HISTORY_REQUEST_COOLDOWN_MS } from './scroll-history-detector';
-import { releaseAppSocket, setAppSocket } from '@/ui/lib/socket';
+import { terminalFocusIntent } from './focus-intent';
+import { getAppSocket, releaseAppSocket, setAppSocket } from '@/ui/lib/socket';
 import { toast } from '@/ui/hooks/use-toast';
 import { BackendContext } from '@/ui/lib/backend-context';
 import { buildApiUrl, createApiFetch, HOME_BACKEND } from '@/ui/lib/api-transport';
@@ -456,6 +457,110 @@ describe('ChatTerminal', () => {
     expect(socket.disconnect).toHaveBeenCalledTimes(1);
   });
 
+  it.each([false, true])(
+    'unsubscribes exactly once from a live shared socket on unmount with acknowledgement %s',
+    async (acknowledged) => {
+      const { socket, utils } = await renderTerminal();
+      getAppSocket(HOME_BACKEND);
+      try {
+        expect(socket.emit).toHaveBeenCalledWith(
+          'terminal:subscribe',
+          expect.objectContaining({ sessionId: 'chat-session' }),
+        );
+        if (acknowledged) {
+          act(() => {
+            socket.trigger('message', {
+              topic: 'terminal/chat-session',
+              type: 'subscribed',
+              payload: { currentSequence: 0 },
+            });
+          });
+        }
+        utils.unmount();
+        expect(
+          socket.emit.mock.calls.filter(([event]) => event === 'terminal:unsubscribe'),
+        ).toEqual([['terminal:unsubscribe', { sessionId: 'chat-session' }]]);
+        expect(socket.disconnect).not.toHaveBeenCalled();
+      } finally {
+        releaseAppSocket(HOME_BACKEND);
+      }
+    },
+  );
+
+  it('unsubscribes the previous session before attaching the new session', async () => {
+    const { socket, utils } = await renderTerminal();
+    socket.emit.mockClear();
+
+    utils.rerender(<ChatTerminal sessionId="next-session" />);
+
+    await waitFor(() => {
+      expect(
+        socket.emit.mock.calls.filter(
+          ([event]) => event === 'terminal:subscribe' || event === 'terminal:unsubscribe',
+        ),
+      ).toEqual([
+        ['terminal:unsubscribe', { sessionId: 'chat-session' }],
+        ['terminal:subscribe', expect.objectContaining({ sessionId: 'next-session' })],
+      ]);
+    });
+  });
+
+  it('leaves a closed socket without sending an unsubscribe', async () => {
+    const { socket, utils } = await renderTerminal();
+    act(() => {
+      socket.connected = false;
+      socket.trigger('disconnect');
+    });
+
+    utils.unmount();
+
+    expect(socket.emit).not.toHaveBeenCalledWith('terminal:unsubscribe', expect.anything());
+  });
+
+  it('seeds the replacement view when it opens the same session on the shared socket', async () => {
+    const { socket, utils } = await renderTerminal();
+    getAppSocket(HOME_BACKEND);
+    try {
+      utils.unmount();
+      const replacement = render(<ChatTerminal sessionId="chat-session" />);
+      await waitFor(() => {
+        expect(
+          socket.emit.mock.calls.filter(
+            ([event]) => event === 'terminal:subscribe' || event === 'terminal:unsubscribe',
+          ),
+        ).toEqual([
+          ['terminal:subscribe', expect.objectContaining({ sessionId: 'chat-session' })],
+          ['terminal:unsubscribe', { sessionId: 'chat-session' }],
+          ['terminal:subscribe', expect.objectContaining({ sessionId: 'chat-session' })],
+        ]);
+      });
+
+      act(() => {
+        socket.trigger('message', {
+          topic: 'terminal/chat-session',
+          type: 'subscribed',
+          payload: { currentSequence: 0, sequenceEpoch: 'epoch-A', replayStatus: 'seed' },
+        });
+        socket.trigger('message', {
+          topic: 'terminal/chat-session',
+          type: 'seed_ansi',
+          payload: { chunk: 0, totalChunks: 1, data: 'replacement seed' },
+        });
+      });
+
+      expect(socket.emit).toHaveBeenCalledWith('terminal:theme', expect.anything());
+      expect(await replacement.findByText('replacement seed')).toBeInTheDocument();
+      await waitFor(() => {
+        expect(socket.emit).toHaveBeenCalledWith('terminal:restore_viewport_modes', {
+          sessionId: 'chat-session',
+        });
+      });
+      replacement.unmount();
+    } finally {
+      releaseAppSocket(HOME_BACKEND);
+    }
+  });
+
   it('assembles seed chunks and writes content (unified seed_ansi contract)', async () => {
     const { socket, history } = await renderTerminal();
     const { termLog } = jest.requireMock('@/ui/lib/debug');
@@ -521,6 +626,65 @@ describe('ChatTerminal', () => {
     expect(jest.mocked(Terminal).mock.results.at(-1)?.value.modes.bracketedPasteMode).toBe(true);
   });
 
+  it.each([
+    ['seed', 'form'],
+    ['covered', 'tty'],
+  ] as const)(
+    'claims after a gesture before mount on a %s acknowledgement in %s mode',
+    async (replayStatus, inputMode) => {
+      resolveInputMode(inputMode);
+      const recent = jest.spyOn(terminalFocusIntent, 'recent').mockReturnValue({ time: 0 });
+      try {
+        const { socket } = await renderTerminal();
+        expect(socket.emit).not.toHaveBeenCalledWith('terminal:focus', expect.anything());
+        act(() => {
+          socket.trigger('message', {
+            topic: 'terminal/chat-session',
+            ts: new Date().toISOString(),
+            type: 'subscribed',
+            payload: { sequenceEpoch: 'epoch-A', replayStatus },
+          });
+        });
+        expect(socket.emit.mock.calls.filter(([event]) => event === 'terminal:focus')).toEqual([
+          ['terminal:focus', { sessionId: 'chat-session' }],
+        ]);
+      } finally {
+        recent.mockRestore();
+      }
+    },
+  );
+
+  it('reports the post-seed fit and claims before requesting viewport mode restoration', async () => {
+    const { socket } = await renderTerminal();
+    const envelope = { topic: 'terminal/chat-session', ts: new Date().toISOString() };
+    act(() => {
+      socket.trigger('message', {
+        ...envelope,
+        type: 'subscribed',
+        payload: { sequenceEpoch: 'epoch-A', replayStatus: 'seed' },
+      });
+    });
+    Object.assign(jest.mocked(Terminal).mock.results.at(-1)?.value, { cols: 89, rows: 28 });
+    const recent = jest.spyOn(terminalFocusIntent, 'recent').mockReturnValue({ time: 0 });
+    socket.emit.mockClear();
+    try {
+      act(() => {
+        socket.trigger('message', {
+          ...envelope,
+          type: 'seed_empty',
+          payload: { capturedSequence: 4 },
+        });
+      });
+      expect(socket.emit.mock.calls).toEqual([
+        ['terminal:resize', { sessionId: 'chat-session', cols: 89, rows: 28 }],
+        ['terminal:focus', { sessionId: 'chat-session' }],
+        ['terminal:restore_viewport_modes', { sessionId: 'chat-session' }],
+      ]);
+    } finally {
+      recent.mockRestore();
+    }
+  });
+
   // The component owns the imperative clear entry point.
   it.each([true, false])('preserves bracketed paste mode %s when cleared', async (mode) => {
     const handle = createRef<ChatTerminalHandle>();
@@ -568,55 +732,79 @@ describe('ChatTerminal', () => {
     });
   });
 
-  it('handles subscribed on reconnect and flushes bounded staged output', async () => {
-    const { socket, history } = await renderTerminal();
-    const { termLog } = jest.requireMock('@/ui/lib/debug');
+  it.each([
+    { interrupted: 'partial recovery seed', snapshot: 'replacement seed' },
+    { interrupted: 'recovery', snapshot: '' },
+  ])(
+    'applies a fresh seed after covered replay interrupts a $interrupted',
+    async ({ interrupted, snapshot }) => {
+      jest.useFakeTimers();
+      const { socket, history } = await renderTerminal(true);
+      const send = (type: string, payload: unknown) =>
+        socket.trigger('message', { topic: 'terminal/chat-session', type, payload });
 
-    // Begin seed to enable buffering
-    await act(async () => {
-      socket.trigger('message', {
-        topic: 'terminal/chat-session',
-        ts: new Date().toISOString(),
-        type: 'seed_ansi',
-        payload: { chunk: 0, totalChunks: 2, data: 'A' },
+      act(() => {
+        send('subscribed', { currentSequence: 4, sequenceEpoch: 'epoch-A', replayStatus: 'seed' });
+        send('seed_ansi', {
+          chunk: 0,
+          totalChunks: 1,
+          data: 'old seed',
+        });
+        send('data', { data: 'applied', sequence: 4 });
+        send('resync_required', { currentSequence: 5 });
+        if (interrupted === 'partial recovery seed') {
+          send('seed_ansi', {
+            chunk: 0,
+            totalChunks: 2,
+            data: 'partial seed',
+            sequenceEpoch: 'epoch-A',
+            recoveryEpoch: 1,
+            capturedSequence: 5,
+          });
+        }
+        socket.connected = false;
+        socket.trigger('disconnect');
+        socket.connected = true;
+        socket.trigger('connect');
+        send('subscribed', {
+          currentSequence: 5,
+          sequenceEpoch: 'epoch-A',
+          replayStatus: 'covered',
+        });
+        send('data', { data: 'discarded', sequence: 5 });
       });
-    });
 
-    // Buffer data while seed is incomplete
-    await act(async () => {
-      socket.trigger('message', {
-        topic: 'terminal/chat-session',
-        ts: new Date().toISOString(),
-        type: 'data',
-        payload: { data: 'B', sequence: 5 },
+      expect(socket.emit).toHaveBeenCalledWith(
+        'terminal:subscribe',
+        expect.objectContaining({ lastSequence: 4, sequenceEpoch: 'epoch-A' }),
+      );
+      expect(
+        socket.emit.mock.calls.filter(([event]) => event === 'terminal:resync_request'),
+      ).toEqual([
+        ['terminal:resync_request', { sessionId: 'chat-session', reason: 'client_write_overflow' }],
+      ]);
+      expect(history.textContent).not.toContain('discarded');
+
+      act(() => {
+        send('seed_ansi', {
+          chunk: 0,
+          totalChunks: 1,
+          data: snapshot,
+          sequenceEpoch: 'epoch-A',
+          recoveryEpoch: 1,
+          capturedSequence: 5,
+        });
+        send('data', { data: 'live after recovery', sequence: 6 });
+        jest.advanceTimersByTime(400);
       });
-    });
-    expect(history.innerHTML).toBe('');
 
-    // Simulate a reconnect scenario
-    await act(async () => {
-      socket.trigger('disconnect');
-      socket.connected = true;
-      socket.trigger('connect');
-    });
-
-    // Subscribed when not expecting a seed should flush pending writes and preserve sequence
-    await act(async () => {
-      socket.trigger('message', {
-        topic: 'terminal/chat-session',
-        ts: new Date().toISOString(),
-        type: 'subscribed',
-        payload: { currentSequence: 5 },
-      });
-    });
-
-    await waitFor(() => {
-      expect(history.innerHTML).toBe('B');
-    });
-
-    // Verify log reflects no seed expectation and sequence preserved
-    (termLog as jest.Mock).mock.calls.filter((c) => c[0] === 'subscribed');
-  });
+      expect(socket.emit).toHaveBeenCalledWith(
+        'terminal:resync_complete',
+        expect.objectContaining({ recoveryEpoch: 1, capturedSequence: 5 }),
+      );
+      expect(history.textContent).toBe(snapshot + 'live after recovery');
+    },
+  );
 
   it('claims authority before form input only after focus moves to another client', async () => {
     resolveInputMode('form');
@@ -695,19 +883,26 @@ describe('ChatTerminal', () => {
     ).toHaveLength(1);
   });
 
-  it('completes a watermarked recovery once, then appends its covered tail', async () => {
-    const { socket, history } = await renderTerminal();
+  it('completes a server-initiated recovery on first attach, then appends its covered tail', async () => {
+    jest.useFakeTimers();
+    const { socket, history } = await renderTerminal(true);
     holdXtermWriteCallbacks = true;
+    const envelope = { topic: 'terminal/chat-session', ts: new Date().toISOString() };
 
     await act(async () => {
       socket.trigger('message', {
-        topic: 'terminal/chat-session',
-        ts: new Date().toISOString(),
+        ...envelope,
+        type: 'subscribed',
+        payload: { currentSequence: 11, sequenceEpoch: 'epoch-A', replayStatus: 'seed' },
+      });
+      socket.trigger('message', {
+        ...envelope,
         type: 'seed_ansi',
         payload: {
           chunk: 0,
           totalChunks: 1,
           data: 'snapshot',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 6,
           capturedSequence: 12,
         },
@@ -716,6 +911,7 @@ describe('ChatTerminal', () => {
     expect(
       socket.emit.mock.calls.filter(([event]) => event === 'terminal:resync_complete'),
     ).toHaveLength(0);
+    expect(socket.emit).not.toHaveBeenCalledWith('terminal:resync_request', expect.anything());
 
     await act(async () => heldXtermWriteCallbacks.shift()?.());
     expect(
@@ -723,7 +919,12 @@ describe('ChatTerminal', () => {
     ).toEqual([
       [
         'terminal:resync_complete',
-        { sessionId: 'chat-session', recoveryEpoch: 6, capturedSequence: 12 },
+        {
+          sessionId: 'chat-session',
+          sequenceEpoch: 'epoch-A',
+          recoveryEpoch: 6,
+          capturedSequence: 12,
+        },
       ],
     ]);
 
@@ -746,6 +947,7 @@ describe('ChatTerminal', () => {
           chunk: 0,
           totalChunks: 1,
           data: 'duplicate',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 6,
           capturedSequence: 12,
         },
@@ -755,6 +957,10 @@ describe('ChatTerminal', () => {
     expect(
       socket.emit.mock.calls.filter(([event]) => event === 'terminal:resync_complete'),
     ).toHaveLength(1);
+    act(() => jest.advanceTimersByTime(400));
+    expect(socket.emit).toHaveBeenCalledWith('terminal:restore_viewport_modes', {
+      sessionId: 'chat-session',
+    });
   });
 
   it('aborts an incomplete recovery, retries once after acknowledgment, and converges on the fresh epoch', async () => {
@@ -771,6 +977,7 @@ describe('ChatTerminal', () => {
             chunk,
             totalChunks: 5,
             data: `partial-${chunk}`,
+            sequenceEpoch: 'epoch-A',
             recoveryEpoch: 6,
             capturedSequence: 12,
           },
@@ -786,7 +993,7 @@ describe('ChatTerminal', () => {
     expect(abortCalls).toHaveLength(1);
     expect(abortCalls[0]?.slice(0, 2)).toEqual([
       'terminal:resync_abort',
-      { sessionId: 'chat-session', recoveryEpoch: 6 },
+      { sessionId: 'chat-session', sequenceEpoch: 'epoch-A', recoveryEpoch: 6 },
     ]);
     expect(socket.emit.mock.calls.filter(([event]) => event === 'terminal:resync_request')).toEqual(
       [],
@@ -810,6 +1017,7 @@ describe('ChatTerminal', () => {
           chunk: 4,
           totalChunks: 5,
           data: 'late-final',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 6,
           capturedSequence: 12,
         },
@@ -822,6 +1030,7 @@ describe('ChatTerminal', () => {
           chunk: 0,
           totalChunks: 1,
           data: 'fresh-snapshot',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 7,
           capturedSequence: 19,
         },
@@ -833,7 +1042,12 @@ describe('ChatTerminal', () => {
       socket.emit.mock.calls.filter(([event]) => event === 'terminal:resync_complete'),
     ).toContainEqual([
       'terminal:resync_complete',
-      { sessionId: 'chat-session', recoveryEpoch: 7, capturedSequence: 19 },
+      {
+        sessionId: 'chat-session',
+        sequenceEpoch: 'epoch-A',
+        recoveryEpoch: 7,
+        capturedSequence: 19,
+      },
     ]);
     expect(socket.disconnect).not.toHaveBeenCalled();
   });
@@ -856,6 +1070,7 @@ describe('ChatTerminal', () => {
           chunk: 0,
           totalChunks: 2,
           data: 'first-attempt',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 6,
           capturedSequence: 12,
         },
@@ -876,6 +1091,7 @@ describe('ChatTerminal', () => {
           chunk: 0,
           totalChunks: 2,
           data: 'retry-attempt',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 7,
           capturedSequence: 19,
         },
@@ -904,6 +1120,7 @@ describe('ChatTerminal', () => {
           chunk: 0,
           totalChunks: 2,
           data: 'partial',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 6,
           capturedSequence: 12,
         },
@@ -2075,6 +2292,13 @@ describe('ChatTerminal', () => {
       return Terminal.mock.results.at(-1)?.value;
     };
 
+    const reconnectSocket = (socket: MockSocket) => {
+      socket.connected = false;
+      socket.trigger('disconnect');
+      socket.connected = true;
+      socket.trigger('connect');
+    };
+
     const historyRequestCount = (socket: MockSocket) =>
       socket.emit.mock.calls.filter(([e]: [string]) => e === 'terminal:request_full_history')
         .length;
@@ -2436,6 +2660,281 @@ describe('ChatTerminal', () => {
         lastSequence: 5,
         sequenceEpoch: 'epoch-A',
       });
+    });
+
+    it('keeps the reconnect cursor when a covered acknowledgement arrives during recovery', async () => {
+      const { socket, history } = await renderTerminal(true);
+      await seedLineProvider(socket);
+      const reconnect = () => reconnectSocket(socket);
+
+      act(() => {
+        socket.trigger('message', message('data', { data: 'applied', sequence: 5 }));
+        socket.trigger('message', message('resync_required', { currentSequence: 6 }));
+        reconnect();
+        socket.trigger(
+          'message',
+          message('subscribed', {
+            currentSequence: 6,
+            replayStatus: 'covered',
+            sequenceEpoch: 'epoch-A',
+          }),
+        );
+        socket.trigger('message', message('data', { data: 'discarded', sequence: 6 }));
+        socket.trigger('message', message('seed_empty', { capturedSequence: 6 }));
+      });
+      expect(history.textContent).toBe('seedapplied');
+
+      socket.emit.mockClear();
+      act(reconnect);
+
+      expect(socket.emit).toHaveBeenCalledWith(
+        'terminal:subscribe',
+        expect.objectContaining({ lastSequence: 5, sequenceEpoch: 'epoch-A' }),
+      );
+    });
+
+    describe('recovery after a seed acknowledgement on reconnect', () => {
+      // Mount ChatTerminal to test wire ordering and screen writes through the same handlers.
+      const setup = async ({ totalChunks = 1, settle = true } = {}) => {
+        const { socket, history } = await renderTerminal(true);
+        const send = (type: string, payload: unknown) =>
+          socket.trigger('message', message(type, payload));
+        const acknowledge = () =>
+          send('subscribed', {
+            currentSequence: 4,
+            sequenceEpoch: 'epoch-A',
+            replayStatus: 'seed',
+          });
+        const reconnect = () => reconnectSocket(socket);
+        const finishRecovery = (data: string) =>
+          send('seed_ansi', {
+            chunk: 0,
+            totalChunks: 1,
+            data,
+            sequenceEpoch: 'epoch-A',
+            recoveryEpoch: 1,
+            capturedSequence: 5,
+          });
+        const sent = (event: string) => socket.emit.mock.calls.filter(([name]) => name === event);
+
+        act(() => {
+          acknowledge();
+          send('seed_ansi', { chunk: 0, totalChunks, data: 'old snapshot\n' });
+          if (settle) jest.advanceTimersByTime(400);
+        });
+        socket.emit.mockClear();
+        return { socket, history, send, acknowledge, reconnect, finishRecovery, sent };
+      };
+
+      it.each([
+        { kind: 'nonempty', snapshot: 'ONLY_ONCE\n' },
+        { kind: 'empty', snapshot: '' },
+      ])('uses the $kind recovery snapshot and applies later output once', async ({ snapshot }) => {
+        const { socket, history, send, acknowledge, reconnect, finishRecovery, sent } =
+          await setup();
+
+        act(() => {
+          reconnect();
+          acknowledge();
+          send('data', { data: 'ONLY_ONCE\n', sequence: 5 });
+        });
+
+        expect(socket.emit).toHaveBeenCalledWith(
+          'terminal:subscribe',
+          expect.objectContaining({ lastSequence: undefined, sequenceEpoch: undefined }),
+        );
+        expect(sent('terminal:resync_request')).toEqual([
+          [
+            'terminal:resync_request',
+            { sessionId: 'chat-session', reason: 'client_write_overflow' },
+          ],
+        ]);
+        expect(history.textContent).toBe('old snapshot\n');
+
+        act(() => finishRecovery(snapshot));
+        expect(history.textContent).toBe(snapshot);
+        expect(sent('terminal:resync_complete')).toEqual([
+          [
+            'terminal:resync_complete',
+            {
+              sessionId: 'chat-session',
+              sequenceEpoch: 'epoch-A',
+              recoveryEpoch: 1,
+              capturedSequence: 5,
+            },
+          ],
+        ]);
+
+        act(() => send('data', { data: 'covered tail\n', sequence: 6 }));
+        expect(history.textContent).toBe(snapshot + 'covered tail\n');
+      });
+
+      it('discards ordinary seed messages that cross the recovery request', async () => {
+        const { history, send, acknowledge, reconnect, finishRecovery, sent } = await setup({
+          settle: false,
+        });
+
+        act(() => {
+          reconnect();
+          acknowledge();
+          send('seed_ansi', { chunk: 0, totalChunks: 2, data: 'leftover ' });
+          send('seed_ansi', { chunk: 1, totalChunks: 2, data: 'snapshot' });
+          send('seed_empty', { capturedSequence: 4 });
+          jest.advanceTimersByTime(400);
+        });
+        expect(history.textContent).toBe('old snapshot\n');
+        expect(sent('terminal:restore_viewport_modes')).toHaveLength(0);
+
+        act(() => {
+          finishRecovery('recovered');
+          jest.advanceTimersByTime(400);
+        });
+        expect(history.textContent).toBe('recovered');
+        expect(sent('terminal:resync_complete')).toHaveLength(1);
+        expect(sent('terminal:restore_viewport_modes')).toEqual([
+          ['terminal:restore_viewport_modes', { sessionId: 'chat-session' }],
+        ]);
+      });
+
+      it('requests recovery again after the server closes a socket without a seed', async () => {
+        const { history, send, acknowledge, reconnect, finishRecovery, sent } = await setup();
+
+        act(() => {
+          reconnect();
+          acknowledge();
+        });
+        expect(sent('terminal:resync_request')).toHaveLength(1);
+        act(() => {
+          reconnect();
+          acknowledge();
+        });
+        expect(sent('terminal:subscribe')).toHaveLength(2);
+        expect(sent('terminal:resync_request')).toHaveLength(2);
+
+        act(() => {
+          finishRecovery('recovered\n');
+          send('data', { data: 'live output', sequence: 6 });
+        });
+        expect(history.textContent).toBe('recovered\nlive output');
+      });
+
+      it('retires the old assembly timer when an ordinary seed was interrupted', async () => {
+        const { history, send, acknowledge, reconnect, finishRecovery, sent } = await setup({
+          totalChunks: 2,
+        });
+        act(() => {
+          send('data', { data: 'staged on the previous socket', sequence: 5 });
+          reconnect();
+          acknowledge();
+          jest.advanceTimersByTime(30000);
+        });
+        expect(sent('terminal:resync_request')).toHaveLength(1);
+        expect(history.textContent).toBe('');
+
+        act(() => finishRecovery('recovered'));
+        expect(history.textContent).toBe('recovered');
+        act(reconnect);
+        expect(sent('terminal:subscribe').at(-1)?.[1]).toMatchObject({
+          lastSequence: 5,
+          sequenceEpoch: 'epoch-A',
+        });
+      });
+    });
+
+    it.each([false, true])(
+      'applies healthy covered replay and reports size once with hidden reconnect %s',
+      async (hidden) => {
+        const { socket, history, viewport } = await renderTerminal(true);
+        act(() => {
+          socket.trigger(
+            'message',
+            message('subscribed', {
+              currentSequence: 0,
+              replayStatus: 'seed',
+              sequenceEpoch: 'epoch-A',
+            }),
+          );
+          socket.trigger('message', message('seed_empty', { capturedSequence: 0 }));
+        });
+        const terminal = getTerminal();
+        const observerMock = ResizeObserver as unknown as jest.Mock;
+        const observerIndex = observerMock.mock.results.findIndex(({ value }) =>
+          value.observe.mock.calls.some(([host]: [HTMLElement]) => host === viewport),
+        );
+        const [observeResize] = observerMock.mock.calls[observerIndex] as [ResizeObserverCallback];
+        const observe = () => observeResize([], {} as ResizeObserver);
+        let visible = !hidden;
+        Object.defineProperty(viewport, 'offsetParent', {
+          configurable: true,
+          get: () => (visible ? document.body : null),
+        });
+        const reconnect = () => reconnectSocket(socket);
+
+        socket.emit.mockClear();
+        act(() => {
+          observe();
+          reconnect();
+          Object.assign(terminal, { cols: 89, rows: 28 });
+          socket.trigger(
+            'message',
+            message('subscribed', {
+              currentSequence: 7,
+              replayStatus: 'covered',
+              sequenceEpoch: 'epoch-A',
+            }),
+          );
+          socket.trigger('message', message('data', { data: 'covered replay', sequence: 7 }));
+        });
+
+        const resizeCalls = () =>
+          socket.emit.mock.calls.filter(([event]) => event === 'terminal:resize');
+        if (hidden) {
+          expect(resizeCalls()).toEqual([]);
+          visible = true;
+        }
+        act(() => {
+          observe();
+          jest.advanceTimersByTime(250);
+        });
+
+        expect(socket.emit).toHaveBeenCalledWith(
+          'terminal:subscribe',
+          expect.objectContaining({ lastSequence: 0, sequenceEpoch: 'epoch-A' }),
+        );
+        expect(history.textContent).toBe('covered replay');
+        expect(socket.emit).not.toHaveBeenCalledWith('terminal:resync_request', expect.anything());
+        expect(resizeCalls()).toEqual([
+          ['terminal:resize', { sessionId: 'chat-session', cols: 89, rows: 28 }],
+        ]);
+
+        socket.emit.mockClear();
+        act(reconnect);
+        expect(socket.emit).toHaveBeenCalledWith(
+          'terminal:subscribe',
+          expect.objectContaining({ lastSequence: 7, sequenceEpoch: 'epoch-A' }),
+        );
+      },
+    );
+
+    it('starts a new cursor when the terminal view changes sessions', async () => {
+      const { socket, utils } = await renderTerminal(true);
+      await seedLineProvider(socket);
+      act(() => {
+        socket.trigger('message', message('data', { data: 'old session output', sequence: 5 }));
+      });
+      socket.emit.mockClear();
+
+      utils.rerender(<ChatTerminal sessionId="replacement-session" />);
+      act(() => jest.advanceTimersByTime(0));
+
+      expect(socket.emit).toHaveBeenCalledWith(
+        'terminal:subscribe',
+        expect.objectContaining({
+          sessionId: 'replacement-session',
+          lastSequence: undefined,
+          sequenceEpoch: undefined,
+        }),
+      );
     });
 
     it('S8: an alternate-screen provider stays non-refreshable (no scroll-up request)', async () => {

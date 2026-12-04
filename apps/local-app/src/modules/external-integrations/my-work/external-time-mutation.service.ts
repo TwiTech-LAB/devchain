@@ -69,6 +69,8 @@ function isProviderNotFound(error: unknown): boolean {
  */
 @Injectable()
 export class ExternalTimeMutationService {
+  private readonly runningEstimateDispatches = new Set<string>();
+
   constructor(
     @Inject(STORAGE_SERVICE)
     private readonly storage: ExternalEstimateLogStorage &
@@ -84,6 +86,22 @@ export class ExternalTimeMutationService {
     private readonly gate: ProviderOperationGate,
     private readonly store: ExternalTimeMutationStore,
   ) {}
+
+  beginEstimateDispatch(operationId: string): () => void {
+    if (this.runningEstimateDispatches.has(operationId)) {
+      throw new ConflictError('The request key was already used.', {
+        reason: 'request_key_reused',
+      });
+    }
+    this.runningEstimateDispatches.add(operationId);
+    return () => {
+      this.runningEstimateDispatches.delete(operationId);
+    };
+  }
+
+  isEstimateDispatchRunning(operationId: string): boolean {
+    return this.runningEstimateDispatches.has(operationId);
+  }
 
   inspectOperation(operationId: string): ExternalTimeOperationInspection | null {
     const receipt = this.store.get(operationId);

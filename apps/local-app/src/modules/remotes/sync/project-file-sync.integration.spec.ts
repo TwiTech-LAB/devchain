@@ -40,6 +40,7 @@ import { ProjectReplicaBuilder } from '../replica/project-replica.builder';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
 import { ProjectFileSyncController } from './project-file-sync.controller';
 import { RemoteFileSyncService } from './remote-file-sync.service';
+import { FolderPairs } from './folder-pair';
 import { GitOwnerStore } from '../git-owner.store';
 import { RemoteLiveSyncService } from './remote-live-sync.service';
 import { HomeGitRecoveryService } from '../git-writes/home-git-recovery.service';
@@ -98,6 +99,7 @@ describe('project file sync settings routes', () => {
       controllers: [ProjectFileSyncController, FileSyncController, RemotesController],
       providers: [
         RemoteFileSyncService,
+        FolderPairs,
         { provide: GitOwnerStore, useValue: { get: () => 'vm' } },
         {
           provide: FileSyncAutoFixStore,

@@ -6,6 +6,8 @@ import { basename, dirname, join } from 'node:path';
 /** The CLI file of this app, or null where sessions get no `devchain` launcher. */
 export const DEVCHAIN_CLI_PATH = Symbol('DEVCHAIN_CLI_PATH');
 
+export const DEVCHAIN_CLI_LAUNCHER_NAME = 'devchain';
+
 const MAX_LEVELS = 8;
 
 /**
@@ -52,7 +54,7 @@ export async function writeDevchainCliLauncher(
   cliPath: string,
   nodePath: string = process.execPath,
 ): Promise<string> {
-  const file = join(bin, 'devchain');
+  const file = join(bin, DEVCHAIN_CLI_LAUNCHER_NAME);
   const content = `#!/bin/sh\nexec ${shellQuote(nodePath)} ${shellQuote(cliPath)} "$@"\n`;
   const current = await readFile(file, 'utf8').catch(() => null);
   if (current === content) return file;

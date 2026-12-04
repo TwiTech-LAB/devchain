@@ -12,7 +12,6 @@ import { ProviderEffortSeedingService } from './provider-effort-seeding.service'
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { ValidationError } from '../../../common/errors/error-types';
 import type { Provider } from '../../storage/models/domain.models';
-import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
 import { disableClaudeAutoCompact, enableClaudeAutoCompact } from '../utils/claude-config';
 import { DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON } from '@devchain/shared';
 
@@ -54,7 +53,6 @@ describe('ProviderStateManager', () => {
   let service: ProviderStateManager;
   let managedInstaller: { editBinaryPath: jest.Mock };
   let mockStorage: Record<string, jest.Mock>;
-  let mockExecutor: jest.Mocked<Pick<ProcessExecutor, 'run'>>;
   let mockSyncService: { syncProviderToAllProjects: jest.Mock };
   let mockEffortSeeding: { seedForProvider: jest.Mock; backfillAll: jest.Mock };
 
@@ -74,7 +72,6 @@ describe('ProviderStateManager', () => {
       listAllProfileProviderConfigs: jest.fn().mockResolvedValue([]),
       listAgentProfiles: jest.fn().mockResolvedValue({ items: [] }),
     };
-    mockExecutor = { run: jest.fn() };
     mockSyncService = {
       syncProviderToAllProjects: jest.fn().mockResolvedValue({
         providerId: 'provider-1',
@@ -101,7 +98,6 @@ describe('ProviderStateManager', () => {
         { provide: ProviderCliInstallerService, useValue: managedInstaller },
         { provide: STORAGE_SERVICE, useValue: mockStorage },
         { provide: ProviderProjectSyncService, useValue: mockSyncService },
-        { provide: ProcessExecutor, useValue: mockExecutor },
         { provide: ProviderEffortSeedingService, useValue: mockEffortSeeding },
       ],
     }).compile();
@@ -253,32 +249,6 @@ describe('ProviderStateManager', () => {
       await expect(service.normalizeBinPath('/missing/claude')).rejects.toThrow(
         'Provider binary path does not exist.',
       );
-    });
-
-    it('keeps a command name when it is found on PATH', async () => {
-      mockExecutor.run.mockResolvedValue({
-        success: true,
-        exitCode: 0,
-        stdout: '/usr/local/bin/claude\n',
-        stderr: '',
-        timedOut: false,
-        truncated: false,
-      });
-
-      await expect(service.normalizeBinPath('claude')).resolves.toBe('claude');
-    });
-
-    it('rejects a command name missing from PATH', async () => {
-      mockExecutor.run.mockResolvedValue({
-        success: false,
-        exitCode: 1,
-        stdout: '',
-        stderr: '',
-        timedOut: false,
-        truncated: false,
-      });
-
-      await expect(service.normalizeBinPath('missing')).rejects.toThrow(ValidationError);
     });
   });
 });

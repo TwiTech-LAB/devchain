@@ -26,6 +26,12 @@ jest.mock('../../../../common/config/env.config', () => ({
   getEnvConfig: () => ({ HOST: '127.0.0.1', PORT: 3000 }),
 }));
 
+// Keep filesystem scheduling outside tests that drive prompt timing with a fake clock.
+jest.mock('../../../providers/services/provider-cli-version-probe.service', () => ({
+  ...jest.requireActual('../../../providers/services/provider-cli-version-probe.service'),
+  resolveExecutableEntry: async (entry: string) => entry,
+}));
+
 jest.mock('@devchain/shared', () => ({
   ...jest.requireActual('@devchain/shared'),
   HostResolver: {
@@ -47,12 +53,17 @@ jest.mock('../../utils/tmux-naming.util', () => ({
 // ── Imports ────────────────────────────────────────────────────────────
 
 import { readFileSync } from 'node:fs';
+import { NotFoundError } from '../../../../common/errors/error-types';
 import {
   createLaunchPipelineHarness,
+  fakeAgent,
   fakeProfile,
   fakeProfileProviderConfig,
+  fakeProject,
+  fakeProvider,
 } from './__test-utils__/pipeline-harness';
 import { isProjectProvisioningCapable } from '../../../providers/adapters/capabilities';
+import type { PreparedForkLaunch } from './prepared-fork-launch';
 import type { SessionDetailDto } from '../../dtos/sessions.dto';
 import { createHash } from 'crypto';
 import { mkdtemp, mkdir, rm, stat, writeFile } from 'fs/promises';
@@ -73,7 +84,7 @@ const mockIsProjectProvisioningCapable = isProjectProvisioningCapable as unknown
 
 /**
  * Helper that runs the promise while advancing fake timers so the
- * 7-second MIN_LAUNCH_DELAY_MS inside launchCliAndPastePrompt resolves.
+ * 7-second MIN_LAUNCH_DELAY_MS inside pasteInitialPrompt resolves.
  */
 async function runWithTimers<T>(promiseFn: () => Promise<T>): Promise<T> {
   const promise = promiseFn();
@@ -95,6 +106,8 @@ describe('SessionLaunchPipeline', () => {
     epicId: 'epic-1',
   };
 
+  const admit = () => undefined;
+
   beforeEach(() => {
     jest.useFakeTimers();
   });
@@ -103,161 +116,114 @@ describe('SessionLaunchPipeline', () => {
     jest.useRealTimers();
   });
 
-  const savePointId = 'save-point';
+  it('rejects an agent from another project before reading the launch target', async () => {
+    const { pipeline, mocks } = createLaunchPipelineHarness();
+    mocks.storage.getAgent.mockResolvedValue(
+      fakeAgent({ projectId: 'other-project', disabled: true }),
+    );
+
+    await expect(pipeline.launch(launchDto, admit)).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'validation_error',
+      details: { agentId: launchDto.agentId, projectId: launchDto.projectId },
+    });
+    expect(mocks.storage.getProject).not.toHaveBeenCalled();
+  });
+
+  it('refuses an explicit missing epic before reading the provider config', async () => {
+    const { pipeline, mocks } = createLaunchPipelineHarness();
+    const missing = new NotFoundError('Epic', launchDto.epicId);
+    mocks.storage.getEpic.mockRejectedValue(missing);
+
+    await expect(pipeline.launch(launchDto, admit)).rejects.toBe(missing);
+    expect(mocks.storage.listProfileProviderConfigsByProfile).not.toHaveBeenCalled();
+  });
+
   const binding = { providerSessionId: 'child-native-id', transcriptPath: '/test/child.jsonl' };
 
-  function setupForkLaunch(forkReadsSavePointTranscript: boolean) {
+  function setupPreparedFork() {
     const { pipeline, mocks } = createLaunchPipelineHarness();
-    const adapter = {
-      ...mocks.adapter,
-      createSavePoint: jest.fn(),
-      prepareForkLaunch: jest.fn(),
-      forkReadsSavePointTranscript,
-    };
-    mocks.savePoints.readableTranscript.mockResolvedValue('/test/validated-saved.jsonl');
-    mocks.savePoints.getForkSupport.mockResolvedValue({ adapter });
-    jest.spyOn(mocks.sessionRows, 'getSessionTreeRow').mockReturnValue({
-      id: savePointId,
-      agentId: launchDto.agentId,
-      agentName: null,
-      kind: 'save_point',
-      parentSessionId: null,
-      providerNameAtLaunch: 'test-provider',
-      providerSessionId: 'saved-native-id',
-      transcriptPath: '/test/saved.jsonl',
-      status: 'stopped',
+    const discard = jest.fn().mockResolvedValue(undefined);
+    const prepared: PreparedForkLaunch = {
+      sessionId: 'child',
+      tmuxSessionName: 'bound-tmux',
       startedAt: '2026-01-01T00:00:00Z',
-      endedAt: null,
-      lastActivityAt: null,
-      sizeBytes: null,
-      name: null,
-    });
-    const insert = jest
-      .spyOn(mocks.sessionRows, 'insertForkedSession')
-      .mockResolvedValue({ outcome: 'inserted' });
-    const bind = jest.spyOn(mocks.sessionRows, 'bindForkTranscript').mockResolvedValue(1);
-    mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Project prompt' });
-    const { createPlan } = mocks.providerRuntimePreparation;
-    const commitBoundTranscript = jest.fn().mockResolvedValue(undefined);
-    const discardUnboundTranscript = jest.fn().mockResolvedValue(undefined);
-    createPlan.mockResolvedValue({
-      mode: 'fork',
-      fork: binding,
-      commitBoundTranscript,
-      discardUnboundTranscript,
-    });
-    const launchFork = async (admit: jest.Mock) => {
-      await pipeline.validateFork(launchDto, savePointId);
-      const provider = await pipeline.assertCurrentForkProvider(launchDto, savePointId);
-      return pipeline.launch(launchDto, { savePointId, admit, provider });
+      agent: { ...fakeAgent(), disabled: false, isProjectOwner: false },
+      project: { ...fakeProject(), workspaceId: 'workspace-1' },
+      provider: fakeProvider(),
+      adapter: mocks.adapter,
+      plan: {
+        fork: binding,
+        discardUnboundTranscript: discard,
+      } as unknown as PreparedForkLaunch['plan'],
     };
-    return {
-      mocks,
-      insert,
-      bind,
-      createPlan,
-      commitBoundTranscript,
-      discardUnboundTranscript,
-      launchFork,
-    };
+    return { pipeline, mocks, prepared, discard };
   }
 
-  it.each([
-    ['an ID-based fork keeps the stored path unchecked', false, '/test/saved.jsonl'],
-    ['a copying fork uses the validated path', true, '/test/validated-saved.jsonl'],
-  ])(
-    'binds the child before publication and skips the initial prompt handshake: %s',
-    async (_name, forkReadsSavePointTranscript, forkTranscriptPath) => {
-      const {
-        mocks,
-        insert,
-        bind,
-        createPlan,
-        commitBoundTranscript,
-        discardUnboundTranscript,
-        launchFork,
-      } = setupForkLaunch(forkReadsSavePointTranscript);
-      const admit = jest.fn();
-      const launched: SessionDetailDto = await launchFork(admit);
+  // The pipeline's wiring is observable at the terminal and event boundaries.
+  it('starts the bound fork without a prompt and publishes the four launch events in order', async () => {
+    const { pipeline, mocks, prepared, discard } = setupPreparedFork();
+    const { typeCommand, waitForOutput, deliver, deliverImmediate, sessionExists } =
+      mocks.terminalIO;
+    const { afterCommand } = mocks.preparedProviderRuntime;
+    const { publish } = mocks.eventsService;
 
-      expect(insert).toHaveBeenCalledWith(
-        expect.objectContaining({ sessionId: launched.id, parentSessionId: savePointId, admit }),
-      );
-      expect(createPlan).toHaveBeenCalledWith(
-        expect.objectContaining({
-          mode: 'fork',
-          savePoint: expect.objectContaining({
-            providerSessionId: 'saved-native-id',
-            transcriptPath: forkTranscriptPath,
-          }),
-          sessionId: launched.id,
-        }),
-      );
-      expect(mocks.savePoints.readableTranscript).toHaveBeenCalledTimes(
-        forkReadsSavePointTranscript ? 2 : 0,
-      );
-      expect(bind).toHaveBeenCalledWith(
-        expect.objectContaining({ ...binding, sessionId: launched.id, admit }),
-      );
-      const { publish } = mocks.eventsService;
-      const startedIndex = publish.mock.calls.findIndex(([event]) => event === 'session.started');
-      expect(insert.mock.invocationCallOrder[0]).toBeLessThan(
-        createPlan.mock.invocationCallOrder[0],
-      );
-      expect(createPlan.mock.invocationCallOrder[0]).toBeLessThan(bind.mock.invocationCallOrder[0]);
-      expect(commitBoundTranscript).toHaveBeenCalledTimes(1);
-      expect(bind.mock.invocationCallOrder[0]).toBeLessThan(
-        commitBoundTranscript.mock.invocationCallOrder[0],
-      );
-      expect(discardUnboundTranscript).not.toHaveBeenCalled();
-      expect(bind.mock.invocationCallOrder[0]).toBeLessThan(
-        publish.mock.invocationCallOrder[startedIndex],
-      );
-      const { typeCommand, waitForOutput, deliver, deliverImmediate } = mocks.terminalIO;
-      const { afterCommand } = mocks.preparedProviderRuntime;
-      expect(typeCommand).toHaveBeenCalledWith(
-        { name: launched.tmuxSessionId },
-        mocks.preparedProviderRuntime.typedArgs,
-      );
-      expect(afterCommand).toHaveBeenCalledTimes(1);
-      expect(typeCommand.mock.invocationCallOrder[0]).toBeLessThan(
-        afterCommand.mock.invocationCallOrder[0],
-      );
-      expect(waitForOutput).not.toHaveBeenCalled();
-      expect(deliver).not.toHaveBeenCalled();
-      expect(deliverImmediate).not.toHaveBeenCalled();
-      expect(mocks.storage.getInitialSessionPrompt).not.toHaveBeenCalled();
-      expect(publish.mock.calls.map(([event]) => event)).toEqual([
-        'session.starting',
-        'session.started',
-        'session.transcript.discovered',
-        'session.presence.changed',
-      ]);
-      expect(mocks.eventsService.publish).toHaveBeenCalledWith(
-        'session.started',
-        expect.objectContaining({ sessionId: launched.id }),
-      );
-      expect(mocks.eventsService.publish).toHaveBeenCalledWith(
-        'session.transcript.discovered',
-        expect.objectContaining({
-          ...binding,
-          sessionId: launched.id,
-        }),
-      );
-    },
-  );
+    const launched: SessionDetailDto = await pipeline.launchPreparedFork(prepared);
 
-  // Pipeline unit layer: the bind outcome decides which plan callback runs, and a mocked row store
-  // can fail the bind without a database.
-  it('discards and does not commit the fork copy when the bind fails', async () => {
-    const { bind, commitBoundTranscript, discardUnboundTranscript, launchFork } =
-      setupForkLaunch(false);
-    bind.mockResolvedValue(0);
+    expect(launched).toMatchObject({ id: prepared.sessionId, ...binding });
+    expect(sessionExists).not.toHaveBeenCalled();
+    expect(mocks.storage.getInitialSessionPrompt).not.toHaveBeenCalled();
+    expect(mocks.vaultLaunch.hasAccess).not.toHaveBeenCalled();
+    expect(waitForOutput).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(deliverImmediate).not.toHaveBeenCalled();
+    expect(typeCommand).toHaveBeenCalledWith(
+      { name: prepared.tmuxSessionName },
+      mocks.preparedProviderRuntime.typedArgs,
+    );
+    expect(afterCommand).toHaveBeenCalledTimes(1);
+    expect(publish.mock.calls.map(([event]) => event)).toEqual([
+      'session.starting',
+      'session.started',
+      'session.transcript.discovered',
+      'session.presence.changed',
+    ]);
+    expect(publish).toHaveBeenCalledWith(
+      'session.transcript.discovered',
+      expect.objectContaining({ ...binding, sessionId: prepared.sessionId }),
+    );
+    expect(publish.mock.invocationCallOrder[0]).toBeLessThan(
+      typeCommand.mock.invocationCallOrder[0],
+    );
+    expect(typeCommand.mock.invocationCallOrder[0]).toBeLessThan(
+      afterCommand.mock.invocationCallOrder[0],
+    );
+    expect(afterCommand.mock.invocationCallOrder[0]).toBeLessThan(
+      publish.mock.invocationCallOrder[1],
+    );
+    expect(discard).not.toHaveBeenCalled();
+  });
 
-    await expect(launchFork(jest.fn())).rejects.toThrow();
+  // A failed command exercises all registered cleanup callbacks without a tmux process.
+  it('cleans up a failed prepared fork in reverse start order and preserves its copy', async () => {
+    const { pipeline, mocks, prepared, discard } = setupPreparedFork();
+    const error = new Error('typing failed');
+    mocks.terminalIO.typeCommand.mockRejectedValueOnce(error);
+    const markFailed = jest.spyOn(mocks.sessionRows, 'markLaunchFailed');
 
-    expect(discardUnboundTranscript).toHaveBeenCalledTimes(1);
-    expect(commitBoundTranscript).not.toHaveBeenCalled();
+    await expect(pipeline.launchPreparedFork(prepared)).rejects.toBe(error);
+
+    const cleanups = [
+      mocks.terminalSessionRegistry.dispose,
+      mocks.terminalIO.destroyExpectedSession,
+      mocks.preparedProviderRuntime.rollback,
+      markFailed,
+    ];
+    for (const cleanup of cleanups) expect(cleanup).toHaveBeenCalledTimes(1);
+    const callOrder = cleanups.map((cleanup) => cleanup.mock.invocationCallOrder[0]);
+    expect(callOrder).toEqual([...callOrder].sort((a, b) => a - b));
+    expect(markFailed).toHaveBeenCalledWith(prepared.sessionId, expect.any(String));
+    expect(discard).not.toHaveBeenCalled();
   });
 
   // Pipeline coverage keeps artifact orchestration and Claude filesystem cleanup real to catch orphan leaks.
@@ -291,7 +257,9 @@ describe('SessionLaunchPipeline', () => {
       });
       mocks.codexPluginProfiles.cleanupSession.mockRejectedValue(new Error('cleanup failed'));
 
-      const launched = await runWithTimers<SessionDetailDto>(() => pipeline.launch(launchDto));
+      const launched = await runWithTimers<SessionDetailDto>(() =>
+        pipeline.launch(launchDto, admit),
+      );
 
       expect(launched.status).toBe('running');
       expect(stopOrphan).toHaveBeenCalledWith(expect.any(String), expect.any(String), orphanId);
@@ -325,7 +293,7 @@ describe('SessionLaunchPipeline', () => {
         return { run: jest.fn().mockReturnValue({ changes: 1 }), get: jest.fn(), all: jest.fn() };
       });
 
-      const result = await runWithTimers(() => pipeline.launch(launchDto));
+      const result = await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       // session.started event published
       expect(mocks.eventsService.publish).toHaveBeenCalledWith('session.started', {
@@ -357,7 +325,7 @@ describe('SessionLaunchPipeline', () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Hello agent' });
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       const publishNames = mocks.eventsService.publish.mock.calls.map(([name]) => name);
       const startedIndex = publishNames.indexOf('session.started');
@@ -376,7 +344,7 @@ describe('SessionLaunchPipeline', () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Hello agent' });
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       const publishNames = mocks.eventsService.publish.mock.calls.map(([name]) => name);
       const startingIndex = publishNames.indexOf('session.starting');
@@ -413,7 +381,7 @@ describe('SessionLaunchPipeline', () => {
         return { run: jest.fn().mockReturnValue({ changes: 1 }), get: jest.fn(), all: jest.fn() };
       });
 
-      const result = await runWithTimers<SessionDetailDto>(() => pipeline.launch(launchDto));
+      const result = await runWithTimers<SessionDetailDto>(() => pipeline.launch(launchDto, admit));
 
       expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
         expect.objectContaining({ mode: 'new', sessionId: result.id }),
@@ -422,6 +390,7 @@ describe('SessionLaunchPipeline', () => {
 
     it('plans before insert and materializes after insert but before tmux creation', async () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
+      const startLaunch = jest.spyOn(mocks.runtimeStarter, 'startLaunch');
       const insertRun = jest.fn().mockReturnValue({ changes: 1 });
       mocks.sqliteMock.prepare.mockImplementation((sql: string) => {
         if (sql.includes('SELECT') && sql.includes("status = 'running'")) {
@@ -433,13 +402,18 @@ describe('SessionLaunchPipeline', () => {
         return { run: jest.fn(), get: jest.fn(), all: jest.fn() };
       });
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      const result = await runWithTimers<SessionDetailDto>(() => pipeline.launch(launchDto, admit));
+
+      expect(startLaunch).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: result.id, plan: mocks.providerRuntimePlan }),
+        expect.anything(),
+      );
 
       expect(mocks.providerRuntimePreparation.createPlan.mock.invocationCallOrder[0]).toBeLessThan(
         insertRun.mock.invocationCallOrder[0],
       );
       expect(insertRun.mock.invocationCallOrder[0]).toBeLessThan(
-        mocks.providerRuntimePreparation.materialize.mock.invocationCallOrder[0],
+        startLaunch.mock.invocationCallOrder[0],
       );
       expect(mocks.providerRuntimePreparation.materialize.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.terminalIO.createEmptySession.mock.invocationCallOrder[0],
@@ -449,7 +423,7 @@ describe('SessionLaunchPipeline', () => {
     it('runs provider readiness after typeCommand and before output wait and success publication', async () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       const startedCall = mocks.eventsService.publish.mock.calls.findIndex(
         ([event]: [string]) => event === 'session.started',
@@ -464,92 +438,6 @@ describe('SessionLaunchPipeline', () => {
         mocks.eventsService.publish.mock.invocationCallOrder[startedCall],
       );
     });
-
-    it('creates registry sessions with normalized capture policy for default adapters', async () => {
-      const { pipeline, mocks } = createLaunchPipelineHarness();
-
-      mocks.sqliteMock.prepare.mockImplementation((sql: string) => {
-        if (sql.includes('SELECT') && sql.includes("status = 'running'")) {
-          return {
-            run: jest.fn(),
-            get: jest.fn().mockReturnValue(undefined),
-            all: jest.fn().mockReturnValue([]),
-          };
-        }
-        return { run: jest.fn().mockReturnValue({ changes: 1 }), get: jest.fn(), all: jest.fn() };
-      });
-
-      await runWithTimers(() => pipeline.launch(launchDto));
-
-      expect(mocks.terminalSessionRegistry.create).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.any(String),
-        { normalizeCapturedLineEndings: true },
-      );
-    });
-  });
-
-  // Per-provider alternate-screen policy — launch matrix.
-  // The pipeline reads `adapter.terminalOutputBehavior?.usesAlternateScreen` and
-  // forwards it to tmux via `setAlternateScreen(target, <bool>)`. This is GATE 1
-  // of the two-gate invariant; GATE 2 (the PTY strip) reads the SAME adapter
-  // field via SessionTerminalRuntimeService.getDescriptor (see
-  // session-terminal-runtime.service.spec.ts).
-  // Layer: pipeline unit test with the shared harness — cheapest layer that
-  // proves the pipeline honors the adapter flag end-to-end through to tmux.
-  describe('per-provider alternate-screen policy (launch matrix)', () => {
-    const noRunningSelect = (sql: string) => {
-      if (sql.includes('SELECT') && sql.includes("status = 'running'")) {
-        return {
-          run: jest.fn(),
-          get: jest.fn().mockReturnValue(undefined),
-          all: jest.fn().mockReturnValue([]),
-        };
-      }
-      return { run: jest.fn().mockReturnValue({ changes: 1 }), get: jest.fn(), all: jest.fn() };
-    };
-
-    it('enables alternate-screen for a full-screen TUI adapter (usesAlternateScreen: true)', async () => {
-      const { pipeline, mocks } = createLaunchPipelineHarness();
-      (
-        mocks.adapter as { terminalOutputBehavior?: { usesAlternateScreen: boolean } }
-      ).terminalOutputBehavior = { usesAlternateScreen: true };
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
-
-      await runWithTimers(() => pipeline.launch(launchDto));
-
-      // setAlternateScreen called exactly once, with enabled=true (tmux alternate-screen on)
-      expect(mocks.terminalIO.setAlternateScreen).toHaveBeenCalledTimes(1);
-      expect(mocks.terminalIO.setAlternateScreen).toHaveBeenCalledWith(
-        { name: expect.any(String) },
-        true,
-      );
-    });
-
-    it('suppresses alternate-screen by default (adapter has no terminalOutputBehavior)', async () => {
-      const { pipeline, mocks } = createLaunchPipelineHarness();
-      // Default mock adapter has NO terminalOutputBehavior → usesAlternateScreen defaults to false
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
-
-      await runWithTimers(() => pipeline.launch(launchDto));
-
-      expect(mocks.terminalIO.setAlternateScreen).toHaveBeenCalledTimes(1);
-      expect(mocks.terminalIO.setAlternateScreen).toHaveBeenCalledWith(
-        { name: expect.any(String) },
-        false,
-      );
-    });
-
-    it('sets alternate-screen AFTER creating the tmux session (ordering — window option needs a target)', async () => {
-      const { pipeline, mocks } = createLaunchPipelineHarness();
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
-
-      await runWithTimers(() => pipeline.launch(launchDto));
-
-      const createOrder = mocks.terminalIO.createEmptySession.mock.invocationCallOrder[0];
-      const altOrder = mocks.terminalIO.setAlternateScreen.mock.invocationCallOrder[0];
-      expect(altOrder).toBeGreaterThan(createOrder);
-    });
   });
 
   // Scenario 2: Provider verify fails
@@ -560,7 +448,7 @@ describe('SessionLaunchPipeline', () => {
       // Make preflight fail
       mocks.preflightService.runChecks.mockResolvedValue({
         overall: 'fail',
-        checks: [{ name: 'binary', status: 'fail', message: 'binary not found' }],
+        checks: [{ name: 'tmux', status: 'fail', message: 'tmux not found' }],
         providers: [],
       });
 
@@ -572,7 +460,7 @@ describe('SessionLaunchPipeline', () => {
         return { run: jest.fn().mockReturnValue({ changes: 1 }), get: jest.fn(), all: jest.fn() };
       });
 
-      await expect(runWithTimers(() => pipeline.launch(launchDto))).rejects.toThrow(
+      await expect(runWithTimers(() => pipeline.launch(launchDto, admit))).rejects.toThrow(
         'Preflight checks failed',
       );
 
@@ -596,7 +484,7 @@ describe('SessionLaunchPipeline', () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       mocks.providerRuntimePreparation.createPlan.mockRejectedValue(new Error('planning failed'));
 
-      await expect(runWithTimers(() => pipeline.launch(launchDto))).rejects.toThrow(
+      await expect(runWithTimers(() => pipeline.launch(launchDto, admit))).rejects.toThrow(
         'planning failed',
       );
 
@@ -621,7 +509,7 @@ describe('SessionLaunchPipeline', () => {
       mocks.vaultLaunch.hasAccess.mockResolvedValue(true);
       mocks.vaultLaunch.grantedEntryCount.mockResolvedValue(2);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       expect(mocks.vaultLaunch.grantedEntryCount).toHaveBeenCalledWith('project-1', 'coder');
       const [planInput] = mocks.providerRuntimePreparation.createPlan.mock.calls[0];
@@ -655,7 +543,7 @@ describe('SessionLaunchPipeline', () => {
       // Make tmux creation fail
       mocks.terminalIO.createEmptySession.mockRejectedValue(new Error('tmux: server not found'));
 
-      await expect(runWithTimers(() => pipeline.launch(launchDto))).rejects.toThrow(
+      await expect(runWithTimers(() => pipeline.launch(launchDto, admit))).rejects.toThrow(
         'tmux: server not found',
       );
 
@@ -680,7 +568,9 @@ describe('SessionLaunchPipeline', () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       mocks.terminalIO.createEmptySession.mockRejectedValue(new Error('tmux failed'));
 
-      await expect(runWithTimers(() => pipeline.launch(launchDto))).rejects.toThrow('tmux failed');
+      await expect(runWithTimers(() => pipeline.launch(launchDto, admit))).rejects.toThrow(
+        'tmux failed',
+      );
 
       expect(mocks.preparedProviderRuntime.rollback).toHaveBeenCalledTimes(1);
     });
@@ -700,7 +590,7 @@ describe('SessionLaunchPipeline', () => {
         new Error('materialization failed'),
       );
 
-      await expect(runWithTimers(() => pipeline.launch(launchDto))).rejects.toThrow(
+      await expect(runWithTimers(() => pipeline.launch(launchDto, admit))).rejects.toThrow(
         'materialization failed',
       );
 
@@ -740,7 +630,7 @@ describe('SessionLaunchPipeline', () => {
         new Error('send-keys failed: session not responsive'),
       );
 
-      await expect(runWithTimers(() => pipeline.launch(launchDto))).rejects.toThrow(
+      await expect(runWithTimers(() => pipeline.launch(launchDto, admit))).rejects.toThrow(
         'send-keys failed',
       );
 
@@ -786,7 +676,7 @@ describe('SessionLaunchPipeline', () => {
         content: 'Hello agent',
       });
 
-      await expect(runWithTimers(() => pipeline.launch(launchDto))).rejects.toThrow(
+      await expect(runWithTimers(() => pipeline.launch(launchDto, admit))).rejects.toThrow(
         'paste confirmation timed out',
       );
 
@@ -834,7 +724,7 @@ describe('SessionLaunchPipeline', () => {
       ]);
 
       await runWithTimers(() =>
-        pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }),
+        pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }, admit),
       );
 
       expect(mocks.terminalIO.deliver).toHaveBeenCalled();
@@ -848,7 +738,7 @@ describe('SessionLaunchPipeline', () => {
       mocks.storage.getInitialSessionPrompt.mockResolvedValue(null);
 
       await runWithTimers(() =>
-        pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }),
+        pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }, admit),
       );
 
       expect(mocks.teamsService.listTeamsByAgent).not.toHaveBeenCalled();
@@ -863,7 +753,7 @@ describe('SessionLaunchPipeline', () => {
       mocks.teamsService.listTeamsByAgent.mockRejectedValue(new Error('DB connection lost'));
 
       await runWithTimers(() =>
-        pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }),
+        pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }, admit),
       );
 
       expect(mocks.terminalIO.deliver).toHaveBeenCalled();
@@ -879,7 +769,7 @@ describe('SessionLaunchPipeline', () => {
       });
 
       await runWithTimers(() =>
-        pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }),
+        pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }, admit),
       );
 
       expect(mocks.terminalIO.deliver).toHaveBeenCalled();
@@ -904,7 +794,7 @@ describe('SessionLaunchPipeline', () => {
         mocks.vaultLaunch.grantedEntryCount.mockResolvedValue(2);
 
         await runWithTimers(() =>
-          pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }),
+          pipeline.launch({ projectId: 'project-1', agentId: 'agent-1', epicId: 'epic-1' }, admit),
         );
 
         expect(mocks.vaultLaunch.hasAccess).toHaveBeenCalledWith('project-1', 'coder');
@@ -929,7 +819,7 @@ describe('SessionLaunchPipeline', () => {
       mocks.storage.getInitialSessionPrompt.mockResolvedValue(prompt);
       mocks.vaultLaunch.hasAccess.mockResolvedValue(true);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       expect(mocks.terminalIO.deliver).not.toHaveBeenCalled();
       expect(mocks.terminalIO.deliverImmediate).not.toHaveBeenCalled();
@@ -942,17 +832,6 @@ describe('SessionLaunchPipeline', () => {
   // post-launch (stdin) — and the fragile post-launch paste is SKIPPED. Default
   // adapters (no seed mode) keep the existing paste path unchanged.
   describe('initial-prompt seeding (opt-in initialPromptSeedMode)', () => {
-    const noRunningSelect = (sql: string) => {
-      if (sql.includes('SELECT') && sql.includes("status = 'running'")) {
-        return {
-          run: jest.fn(),
-          get: jest.fn().mockReturnValue(undefined),
-          all: jest.fn().mockReturnValue([]),
-        };
-      }
-      return { run: jest.fn().mockReturnValue({ changes: 1 }), get: jest.fn(), all: jest.fn() };
-    };
-
     // The full pipeline is the cheapest layer that can detect rollback and session-status regressions.
     it.each([undefined, 'stdin'] as const)(
       'keeps the session and pane when the %s prompt is refused',
@@ -960,16 +839,14 @@ describe('SessionLaunchPipeline', () => {
         const { pipeline, mocks } = createLaunchPipelineHarness();
         (mocks.adapter as { initialPromptSeedMode?: 'stdin' }).initialPromptSeedMode = seedMode;
         mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Hello agent' });
-        const run = jest.fn();
-        mocks.sqliteMock.prepare.mockImplementation((sql: string) => ({
-          ...noRunningSelect(sql),
-          run,
-        }));
+        const { run } = mocks.sqliteMock.defaultStmt;
         const refusal = new ShellForegroundError('agent-pane');
         mocks.terminalIO.deliver.mockRejectedValue(refusal);
         mocks.terminalIO.deliverImmediate.mockRejectedValue(refusal);
 
-        const result = await runWithTimers<SessionDetailDto>(() => pipeline.launch(launchDto));
+        const result = await runWithTimers<SessionDetailDto>(() =>
+          pipeline.launch(launchDto, admit),
+        );
 
         expect(result.status).toBe('running');
         expect(mocks.terminalIO.destroyExpectedSession).not.toHaveBeenCalled();
@@ -992,9 +869,8 @@ describe('SessionLaunchPipeline', () => {
       (mocks.adapter as { initialPromptSeedMode?: 'argv' | 'stdin' }).initialPromptSeedMode =
         'argv';
       mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Seed {{agent_name}}' });
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
         expect.objectContaining({ initialPrompt: expect.stringContaining('Seed test-agent') }),
@@ -1013,9 +889,8 @@ describe('SessionLaunchPipeline', () => {
         mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Seed {{agent_name}}' });
         mocks.vaultLaunch.hasAccess.mockResolvedValue(true);
         mocks.vaultLaunch.grantedEntryCount.mockResolvedValue(1);
-        mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
 
-        await runWithTimers(() => pipeline.launch(launchDto));
+        await runWithTimers(() => pipeline.launch(launchDto, admit));
 
         const seeded = `Seed test-agent\n\n${vaultInstructionBlock(1)}`;
         expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
@@ -1037,9 +912,8 @@ describe('SessionLaunchPipeline', () => {
       (mocks.adapter as { initialPromptSeedMode?: 'argv' | 'stdin' }).initialPromptSeedMode =
         'stdin';
       mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Seed {{agent_name}}' });
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
         expect.objectContaining({ initialPrompt: expect.stringContaining('Seed test-agent') }),
@@ -1059,9 +933,8 @@ describe('SessionLaunchPipeline', () => {
       (mocks.adapter as { initialPromptSeedMode?: 'argv' | 'stdin' }).initialPromptSeedMode =
         'stdin';
       mocks.storage.getInitialSessionPrompt.mockResolvedValue(null);
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
         expect.objectContaining({ initialPrompt: undefined }),
@@ -1074,9 +947,8 @@ describe('SessionLaunchPipeline', () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       // mocks.adapter.initialPromptSeedMode is undefined by default
       mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Hello {{agent_name}}' });
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       // No launch-time seeding for default providers
       expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
@@ -1097,9 +969,8 @@ describe('SessionLaunchPipeline', () => {
         mocks.adapter as { runtimePromptBehavior?: { followNote?: boolean } }
       ).runtimePromptBehavior = { followNote: true };
       mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Hello {{agent_name}}' });
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       expect(mocks.terminalIO.deliver).toHaveBeenCalledWith(
         { name: expect.any(String) },
@@ -1110,18 +981,7 @@ describe('SessionLaunchPipeline', () => {
   });
 
   // ── Trust-only project provisioning + MCP drift repair ────────────────
-  describe('verifyProvider: project provisioning and MCP drift', () => {
-    const noRunningSelect = (sql: string) => {
-      if (sql.includes('SELECT') && sql.includes("status = 'running'")) {
-        return {
-          run: jest.fn(),
-          get: jest.fn().mockReturnValue(undefined),
-          all: jest.fn().mockReturnValue([]),
-        };
-      }
-      return { run: jest.fn().mockReturnValue({ changes: 1 }), get: jest.fn(), all: jest.fn() };
-    };
-
+  describe('launch readiness and project provisioning', () => {
     afterEach(() => {
       mockIsProjectProvisioningCapable.mockReturnValue(false);
     });
@@ -1129,9 +989,8 @@ describe('SessionLaunchPipeline', () => {
     it('provisioning-capable provider runs the trust-only path instead of a second full ensureMcp', async () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       mockIsProjectProvisioningCapable.mockReturnValue(true);
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       const provider = await mocks.storage.getProvider.mock.results[0].value;
       expect(mocks.mcpEnsureService.ensureProjectProvisioning).toHaveBeenCalledWith(
@@ -1149,31 +1008,36 @@ describe('SessionLaunchPipeline', () => {
       { name: 'passes', overall: 'pass' as const, refused: false },
       { name: 'fails', overall: 'fail' as const, refused: true },
     ])(
-      'verifyAgentProvider provisions no project trust when preflight $name',
+      'verifyAgentProvider reads no epic or Vault grants and provisions no trust when preflight $name',
       async ({ overall, refused }) => {
-        const { pipeline, mocks } = createLaunchPipelineHarness();
+        const { mocks } = createLaunchPipelineHarness();
         mockIsProjectProvisioningCapable.mockReturnValue(true);
         mocks.preflightService.runChecks.mockResolvedValue({
           overall,
-          checks: [{ name: 'binary', status: overall, message: 'checked' }],
+          checks: [{ name: 'tmux', status: overall, message: 'checked' }],
           providers: [],
         });
 
-        const verified = pipeline.verifyAgentProvider(launchDto.agentId, launchDto.projectId);
+        const verified = mocks.providerReadiness.verifyAgentProvider(
+          launchDto.agentId,
+          launchDto.projectId,
+        );
 
         if (refused) await expect(verified).rejects.toThrow('Preflight checks failed');
         else await expect(verified).resolves.toBeUndefined();
         expect(mocks.preflightService.runChecks).toHaveBeenCalledTimes(1);
         expect(mocks.mcpEnsureService.ensureProjectProvisioning).not.toHaveBeenCalled();
+        expect(mocks.storage.getEpic).not.toHaveBeenCalled();
+        expect(mocks.vaultLaunch.hasAccess).not.toHaveBeenCalled();
+        expect(mocks.vaultLaunch.grantedEntryCount).not.toHaveBeenCalled();
       },
     );
 
     it('completes provisioning before runtime planning and before the provider command is typed', async () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       mockIsProjectProvisioningCapable.mockReturnValue(true);
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       const provisionOrder =
         mocks.mcpEnsureService.ensureProjectProvisioning.mock.invocationCallOrder[0];
@@ -1183,10 +1047,9 @@ describe('SessionLaunchPipeline', () => {
       expect(provisionOrder).toBeLessThan(mocks.terminalIO.typeCommand.mock.invocationCallOrder[0]);
     });
 
-    it('passes the effective provider and profile environment to project provisioning', async () => {
+    it('uses one provider environment snapshot for project provisioning and runtime planning', async () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       mockIsProjectProvisioningCapable.mockReturnValue(true);
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
       mocks.storage.getProviderEnvForProject.mockReturnValue({
         CODEX_HOME: '/provider/codex-home',
         PROVIDER_ONLY: 'provider',
@@ -1197,8 +1060,15 @@ describe('SessionLaunchPipeline', () => {
         }),
       ]);
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
+      expect(mocks.storage.getProviderEnvForProject).toHaveBeenCalledTimes(1);
+      expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'new',
+          providerEnv: { CODEX_HOME: '/provider/codex-home', PROVIDER_ONLY: 'provider' },
+        }),
+      );
       const provider = await mocks.storage.getProvider.mock.results[0].value;
       expect(mocks.mcpEnsureService.ensureProjectProvisioning).toHaveBeenCalledWith(
         provider,
@@ -1217,7 +1087,6 @@ describe('SessionLaunchPipeline', () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       const secretSentinel = 'FAKE_SECRET_SENTINEL';
       mockIsProjectProvisioningCapable.mockReturnValue(true);
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
       mocks.mcpEnsureService.ensureProjectProvisioning.mockResolvedValue({
         success: false,
         warnings: [
@@ -1230,7 +1099,7 @@ describe('SessionLaunchPipeline', () => {
         ],
       });
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       expect(mockLogger.warn).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1251,12 +1120,11 @@ describe('SessionLaunchPipeline', () => {
     it('a provisioning rejection stays non-fatal and startup continues', async () => {
       const { pipeline, mocks } = createLaunchPipelineHarness();
       mockIsProjectProvisioningCapable.mockReturnValue(true);
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
       mocks.mcpEnsureService.ensureProjectProvisioning.mockRejectedValue(
         new Error('provisioning exploded'),
       );
 
-      await runWithTimers(() => pipeline.launch(launchDto));
+      await runWithTimers(() => pipeline.launch(launchDto, admit));
 
       expect(mockLogger.warn).toHaveBeenCalledWith(
         expect.objectContaining({ providerName: 'test-provider' }),
@@ -1264,53 +1132,6 @@ describe('SessionLaunchPipeline', () => {
       );
       expect(JSON.stringify(mockLogger.warn.mock.calls)).not.toContain('provisioning exploded');
       expect(mocks.terminalIO.typeCommand).toHaveBeenCalled();
-    });
-
-    it('MCP drift still triggers the full ensureMcp and a recheck that clears the drift', async () => {
-      const { pipeline, mocks } = createLaunchPipelineHarness();
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
-      mocks.preflightService.runChecks
-        .mockResolvedValueOnce({
-          overall: 'pass',
-          checks: [],
-          providers: [{ id: 'provider-1', mcpStatus: 'fail', mcpMessage: 'not registered' }],
-        })
-        .mockResolvedValue({
-          overall: 'pass',
-          checks: [],
-          providers: [{ id: 'provider-1', mcpStatus: 'pass' }],
-        });
-
-      await runWithTimers(() => pipeline.launch(launchDto));
-
-      expect(mocks.mcpEnsureService.ensureMcp).toHaveBeenCalledTimes(1);
-      expect(mocks.preflightService.runChecks).toHaveBeenCalledTimes(2);
-      expect(mocks.eventsService.publish).toHaveBeenCalledWith(
-        'session.started',
-        expect.objectContaining({ agentId: 'agent-1' }),
-      );
-    });
-
-    it('unresolved MCP drift blocks the launch after the ensure-and-recheck retry', async () => {
-      const { pipeline, mocks } = createLaunchPipelineHarness();
-      mocks.sqliteMock.prepare.mockImplementation(noRunningSelect);
-      mocks.preflightService.runChecks.mockResolvedValue({
-        overall: 'pass',
-        checks: [],
-        providers: [{ id: 'provider-1', mcpStatus: 'fail', mcpMessage: 'still not registered' }],
-      });
-
-      await expect(runWithTimers(() => pipeline.launch(launchDto))).rejects.toThrow(
-        'MCP configuration failed after auto-ensure',
-      );
-
-      expect(mocks.mcpEnsureService.ensureMcp).toHaveBeenCalledTimes(1);
-      expect(mocks.preflightService.runChecks).toHaveBeenCalledTimes(2);
-      expect(mocks.terminalIO.typeCommand).not.toHaveBeenCalled();
-      const insertCalls = mocks.sqliteMock.prepare.mock.calls.filter(([sql]: [string]) =>
-        sql.includes('INSERT INTO sessions'),
-      );
-      expect(insertCalls).toHaveLength(0);
     });
   });
 });

@@ -99,11 +99,10 @@ describe('agentPlan — grouping', () => {
 
 describe('agentPlan — resolution / Step-1 filtering', () => {
   const profiles = makeProfiles();
-  const installed = ['claude', 'codex'];
 
   it('resolves a named config when its provider is selected', () => {
     const rows = initialAgentRows([agent({ name: 'A', providerConfigName: 'codex-cfg' })]);
-    const resolved = resolveAgentRow(rows['a'], profiles[0], ['claude', 'codex'], installed);
+    const resolved = resolveAgentRow(rows['a'], profiles[0], ['claude', 'codex']);
     expect(resolved).toEqual({
       agentName: 'A',
       resolvedConfigName: 'codex-cfg',
@@ -111,39 +110,27 @@ describe('agentPlan — resolution / Step-1 filtering', () => {
     });
   });
 
-  // Pure resolution is the cheapest layer that can distinguish popover choices from other pins.
-  it.each([
-    ['installed, manually chosen', installed, true, false],
-    ['installed, template-named', installed, undefined, true],
-    ['uninstalled, manually chosen', ['claude'], true, true],
-  ])(
-    'resolves a deselected provider according to its pin and installation: %s',
-    (_, providers, marked, unresolved) => {
-      const option = profiles[0].providerConfigs!.find(
-        ({ providerName }) => providerName === 'codex',
-      )!;
-      const rows = initialAgentRows([agent({ name: 'A', providerConfigName: option.name })]);
-      const row = marked ? { ...rows.a, userSelectedOption: marked } : rows.a;
+  it('marks a pin outside the selected providers unresolved', () => {
+    const rows = initialAgentRows([agent({ name: 'A', providerConfigName: 'codex-cfg' })]);
 
-      expect(resolveAgentRow(row, profiles[0], ['claude'], providers)).toEqual({
-        agentName: 'A',
-        resolvedConfigName: unresolved ? null : option.name,
-        unresolved,
-      });
-    },
-  );
+    expect(resolveAgentRow(rows.a, profiles[0], ['claude'])).toEqual({
+      agentName: 'A',
+      resolvedConfigName: null,
+      unresolved: true,
+    });
+  });
 
   it('auto-picks the first available config for an agent with no named config', () => {
     const rows = initialAgentRows([agent({ name: 'A' })]);
     // Only codex selected → claude-cfg filtered out, codex-cfg auto-picked.
-    const resolved = resolveAgentRow(rows['a'], profiles[0], ['codex'], installed);
+    const resolved = resolveAgentRow(rows['a'], profiles[0], ['codex']);
     expect(resolved.resolvedConfigName).toBe('codex-cfg');
     expect(resolved.unresolved).toBe(false);
   });
 
   it('marks unpinned agents unresolved when no config survives the selection', () => {
     const rows = initialAgentRows([agent({ name: 'A' })]);
-    const resolved = resolveAgentRow(rows['a'], profiles[0], ['openai'], installed);
+    const resolved = resolveAgentRow(rows['a'], profiles[0], ['openai']);
     expect(resolved).toEqual({ agentName: 'A', resolvedConfigName: null, unresolved: true });
   });
 });
@@ -273,7 +260,6 @@ describe('agentPlan — computeOverridePayload (delta 6)', () => {
 
 describe('agentPlan — buildAgentOverrides (emission)', () => {
   const profiles = makeProfiles();
-  const installed = ['claude', 'codex'];
 
   it('emits nothing for a fully untouched plan', () => {
     const agents = [
@@ -281,7 +267,7 @@ describe('agentPlan — buildAgentOverrides (emission)', () => {
       agent({ name: 'B', profileId: 'profile-2', providerConfigName: 'claude-only' }),
     ];
     const rows = initialAgentRows(agents);
-    const result = buildAgentOverrides(rows, agents, profiles, ['claude', 'codex'], installed);
+    const result = buildAgentOverrides(rows, agents, profiles, ['claude', 'codex']);
     expect(result.overrides).toEqual([]);
     expect(result.unresolvedAgents).toEqual([]);
   });
@@ -290,7 +276,7 @@ describe('agentPlan — buildAgentOverrides (emission)', () => {
     const agents = [agent({ name: 'A', providerConfigName: 'claude-cfg' })];
     const rows = initialAgentRows(agents);
     rows['a'] = { ...rows['a'], configName: 'codex-cfg', pinned: true };
-    const result = buildAgentOverrides(rows, agents, profiles, ['claude', 'codex'], installed);
+    const result = buildAgentOverrides(rows, agents, profiles, ['claude', 'codex']);
     expect(result.overrides).toEqual([{ agentName: 'A', providerConfigName: 'codex-cfg' }]);
   });
 
@@ -298,7 +284,7 @@ describe('agentPlan — buildAgentOverrides (emission)', () => {
     const agents = [agent({ name: 'A', providerConfigName: 'claude-cfg', modelOverride: 'opus' })];
     const rows = initialAgentRows(agents);
     rows['a'] = { ...rows['a'], modelOverride: null };
-    const result = buildAgentOverrides(rows, agents, profiles, ['claude', 'codex'], installed);
+    const result = buildAgentOverrides(rows, agents, profiles, ['claude', 'codex']);
     expect(result.overrides).toEqual([
       { agentName: 'A', providerConfigName: 'claude-cfg', modelOverride: null },
     ]);
@@ -308,7 +294,7 @@ describe('agentPlan — buildAgentOverrides (emission)', () => {
     const agents = [agent({ name: 'A', providerConfigName: 'claude-cfg' })];
     const rows = initialAgentRows(agents);
     rows['a'] = { ...rows['a'], modelOverride: 'opus' };
-    const result = buildAgentOverrides(rows, agents, profiles, ['claude', 'codex'], installed);
+    const result = buildAgentOverrides(rows, agents, profiles, ['claude', 'codex']);
     expect(result.overrides).toEqual([
       { agentName: 'A', providerConfigName: 'claude-cfg', modelOverride: 'opus' },
     ]);
@@ -317,7 +303,7 @@ describe('agentPlan — buildAgentOverrides (emission)', () => {
   it('collects unresolved agents and omits them from overrides', () => {
     const agents = [agent({ name: 'A', providerConfigName: 'codex-cfg' })];
     const rows = initialAgentRows(agents);
-    const result = buildAgentOverrides(rows, agents, profiles, ['claude'], installed);
+    const result = buildAgentOverrides(rows, agents, profiles, ['claude']);
     expect(result.overrides).toEqual([]);
     expect(result.unresolvedAgents).toEqual(['A']);
   });
@@ -326,7 +312,6 @@ describe('agentPlan — buildAgentOverrides (emission)', () => {
 describe('agentPlan — buildAgentPlanEmission', () => {
   const profiles = makeProfiles();
   const agents = [agent({ name: 'A', providerConfigName: 'claude-cfg' })];
-  const installedProviderNames = ['claude', 'codex'];
 
   function baseRows(): Record<string, AgentRow> {
     return initialAgentRows(agents);
@@ -338,7 +323,6 @@ describe('agentPlan — buildAgentPlanEmission', () => {
       agents,
       profiles,
       selectedProviderNames: ['claude', 'codex'],
-      installedProviderNames,
       presetName: 'Mixed',
       presetModified: false,
       selectablePresets: new Set(['Mixed']),
@@ -354,7 +338,6 @@ describe('agentPlan — buildAgentPlanEmission', () => {
       agents,
       profiles,
       selectedProviderNames: ['claude', 'codex'],
-      installedProviderNames,
       presetName: 'Mixed',
       presetModified: true,
       selectablePresets: new Set(['Mixed']),
@@ -370,7 +353,6 @@ describe('agentPlan — buildAgentPlanEmission', () => {
       agents,
       profiles,
       selectedProviderNames: ['claude'],
-      installedProviderNames,
       presetName: 'Mixed',
       presetModified: false,
       selectablePresets: new Set(['AllClaude']),
@@ -394,7 +376,6 @@ describe('agentPlan — buildAgentPlanEmission', () => {
       agents: twoAgents,
       profiles,
       selectedProviderNames: ['claude'],
-      installedProviderNames: ['claude'],
       presetName: 'OnlyA',
       presetModified: false,
       selectablePresets: new Set(['OnlyA']),
@@ -410,7 +391,6 @@ describe('agentPlan — buildAgentPlanEmission', () => {
       agents,
       profiles,
       selectedProviderNames: ['claude', 'codex'],
-      installedProviderNames,
       presetName: null,
       presetModified: false,
       selectablePresets: new Set(),

@@ -6,6 +6,7 @@
  * cases need a host that really stops and restarts.
  */
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { observeIndependentSqliteWrite } from '../../../common/test/test-database.helper';
 import {
   startTwoInstances,
   waitForValue,
@@ -225,14 +226,26 @@ describe('external task import into a remote-owned project', () => {
   });
 
   it('reuses the host epic after a failure between the host create and the link write', async () => {
-    jest
-      .spyOn(home.storage, 'createRemoteProjectExternalTaskLink')
-      .mockRejectedValueOnce(new Error('link write failed'));
+    const independent = observeIndependentSqliteWrite(home.sqlite);
+    home.sqlite.function('schedule_independent_write', independent.schedule);
+    home.sqlite.exec(`
+      CREATE TEMP TRIGGER fail_home_link BEFORE INSERT ON external_task_links
+      WHEN NEW.remote_task_id = 'ENG-2'
+      BEGIN
+        SELECT schedule_independent_write();
+        SELECT RAISE(ABORT, 'link write failed');
+      END;
+    `);
+    try {
+      const failed = await importTask('ENG-2');
+      expect(failed.status).toBe(500);
+    } finally {
+      home.sqlite.exec('DROP TRIGGER fail_home_link');
+    }
 
-    const failed = await importTask('ENG-2');
-    expect(failed.status).toBe(500);
     expect(hostEpicIds('ENG-2')).toHaveLength(1);
     expect(homeLinks('ENG-2')).toHaveLength(0);
+    expect(independent.count()).toBe(1);
 
     const retried = await importTask('ENG-2');
     expect(retried.status).toBe(201);

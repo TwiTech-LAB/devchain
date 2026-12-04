@@ -49,11 +49,10 @@ import { StorageModule } from '../storage/storage.module';
     {
       provide: TerminalSessionRegistry,
       useFactory: (settingsService: SettingsService, humanPromptState: HumanPromptStateService) =>
-        new TerminalSessionRegistry(() => {
-          const raw = settingsService.getSetting('activity.idleTimeoutMs');
-          const parsed = Number(raw);
-          return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-        }, humanPromptState),
+        new TerminalSessionRegistry(
+          () => settingsService.getActivityIdleTimeoutMs(),
+          humanPromptState,
+        ),
       inject: [SettingsService, HumanPromptStateService],
     },
     TerminalRegistryRehydrator,

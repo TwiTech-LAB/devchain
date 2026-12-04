@@ -91,8 +91,8 @@ describe('recorded transcript handoff', () => {
   }
 
   beforeAll(async () => {
-    // The restores below run the shared MCP readiness check against a real
-    // PreflightService; no provider CLIs exist here, so use the test mode.
+    // The restores use executable stand-ins and a mocked pane. Skip MCP preflight
+    // so a transcript handoff can be tested independently of provider registration.
     process.env.SKIP_PREFLIGHT = '1';
     instances = await startTwoInstances({
       transcriptRoots: (_name, dir) => ({
@@ -162,9 +162,7 @@ describe('recorded transcript handoff', () => {
     ).toEqual({ provider_session_id: 'codex-recorded' });
     expect(await readdir(dirname(files(host).path(codex)))).toEqual([codex.path.split('/').at(-1)]);
 
-    host.sqlite
-      .prepare("UPDATE providers SET bin_path = '/usr/bin/codex' WHERE name = 'codex'")
-      .run();
+    host.sqlite.prepare("UPDATE providers SET bin_path = '/bin/sh' WHERE name = 'codex'").run();
     const upload = jest.spyOn(client(), 'uploadTranscript');
     const report = jest.fn().mockResolvedValue(undefined);
     await home.app
@@ -187,9 +185,7 @@ describe('recorded transcript handoff', () => {
     const adapter = jest
       .spyOn(adapters, 'getAdapter')
       .mockImplementation((name) => host.app.get(name === 'claude' ? ClaudeAdapter : CodexAdapter));
-    host.sqlite
-      .prepare("UPDATE providers SET bin_path = '/usr/bin/claude' WHERE name = 'claude'")
-      .run();
+    host.sqlite.prepare("UPDATE providers SET bin_path = '/bin/sh' WHERE name = 'claude'").run();
     host.sqlite
       .prepare(
         "UPDATE profile_provider_configs SET provider_id = (SELECT id FROM providers WHERE name = 'claude') WHERE id = 'profile-a-config'",

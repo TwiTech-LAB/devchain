@@ -15,7 +15,8 @@ import {
 import { z } from 'zod';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { SessionsService } from '../services/sessions.service';
-import { SessionSavePointsService } from '../services/session-save-points.service';
+import { ConversationCopyService } from '../services/conversation-copy/conversation-copy.service';
+import { SessionTreeService } from '../services/session-tree.service';
 import { SessionRuntime } from '../services/session-runtime';
 import {
   SessionsMessagePoolService,
@@ -137,7 +138,8 @@ export class SessionsController {
     private readonly messagePoolService: SessionsMessagePoolService,
     private readonly sessionRuntime: SessionRuntime,
     private readonly gate: ProjectWriteGate,
-    private readonly savePoints: SessionSavePointsService,
+    private readonly conversationCopy: ConversationCopyService,
+    private readonly sessionTree: SessionTreeService,
   ) {}
 
   /**
@@ -488,7 +490,7 @@ export class SessionsController {
       throw new BadRequestException(parsed.error.errors.map((error) => error.message).join(', '));
     }
     const { projectId, cursor, limit, scope } = parsed.data;
-    return this.savePoints.getAgentSessionTree(agentId, projectId, cursor, limit, scope);
+    return this.sessionTree.getAgentSessionTree(agentId, projectId, cursor, limit, scope);
   }
 
   @Post(':id/save-points')
@@ -503,7 +505,7 @@ export class SessionsController {
     if (!parsed.success) {
       throw new BadRequestException(parsed.error.errors.map((error) => error.message).join(', '));
     }
-    return this.savePoints.createSavePoint(id, parsed.data.projectId);
+    return this.conversationCopy.createSavePoint(id, parsed.data.projectId);
   }
 
   @Post(':savePointId/start')

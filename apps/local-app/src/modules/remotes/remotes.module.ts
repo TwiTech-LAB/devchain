@@ -89,6 +89,7 @@ import { SessionsModule } from '../sessions/sessions.module';
 import { RemoteBindingsService } from './services/remote-bindings.service';
 import { ProjectSessionsStopper } from './services/project-sessions-stopper.service';
 import { RemoteLiveSyncService } from './sync/remote-live-sync.service';
+import { FolderPairs } from './sync/folder-pair';
 import { RemoteHostClient } from './operations/remote-host.client';
 import { AttachOperation } from './operations/attach.operation';
 import { DetachOperation } from './operations/detach.operation';
@@ -274,6 +275,7 @@ import {
     ProjectSessionsStopper,
     RemoteLiveSyncService,
     RemoteFileSyncService,
+    FolderPairs,
     FileSyncStatusService,
     GitOwnerStore,
     FileSyncSuggestionsService,

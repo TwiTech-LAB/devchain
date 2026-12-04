@@ -58,6 +58,7 @@ import { RemoteHostClient } from './remote-host.client';
 import { findBatchChild, type DisconnectAllDetails } from './disconnect-all.operation';
 import { isSharedVmGuardedKind, type SharedVmRetryConfirmation } from '../dtos/shared-vm.dto';
 import type { GitOwnerStatus } from './git-owner.dto';
+import { forceSyncStartRecoveryPending } from './file-sync-handoff';
 
 const logger = createLogger('RemoteOperationsService');
 
@@ -112,14 +113,14 @@ export class RemoteOperationsService {
         warnings.push("The VM could not be reached. Showing this PC's last known Git owner.");
         return null;
       });
-    if (record?.closed) warnings.push('The project is disconnecting; new Git writes wait.');
-    if (record?.forcedReclaim) {
-      const recovery = await this.homeWrites.recoveryWarning(projectId, binding.remoteId, {
-        name: remote.name,
-        forcedReclaim: record.forcedReclaim,
-      });
-      if (recovery) warnings.push(recovery);
-    }
+    if (record?.closed)
+      warnings.push('A project operation is in progress. New Git writes are paused.');
+    // Every reclaim can leave recovered refs; a forced reclaim also gives the time.
+    const recovery = await this.homeWrites.recoveryWarning(projectId, binding.remoteId, {
+      name: remote.name,
+      forcedReclaim: record?.forcedReclaim,
+    });
+    if (recovery) warnings.push(recovery);
     const unconfirmed = record?.homeWrites ?? {};
     const stuck = this.stuckHomeWrites(projectId, unconfirmed);
     if (stuck) warnings.push(stuck);
@@ -390,6 +391,9 @@ export class RemoteOperationsService {
     const offer = await this.files.forceSyncOffer(projectId);
     if (!offer.offered)
       throw new ConflictError(offer.reason ?? 'Force sync is not available for this project.');
+    const record = await this.host.gitCoordinatorRecord(remoteId, projectId);
+    if (await this.homeWrites.hasPendingRecovery(projectId, remoteId, record))
+      throw forceSyncStartRecoveryPending();
     return this.runner.start({
       kind: 'force_sync',
       remoteId,
@@ -428,18 +432,26 @@ export class RemoteOperationsService {
     await this.storage.getRemote(remoteId);
     await this.assertNoOpenVmOperation(remoteId);
     await this.storage.getProject(projectId);
-    const superseded = await this.supersedeOpenOperation(projectId, force);
-    const details: DetachDetails = { force, ...(dockerCopyBack && !force && { dockerCopyBack }) };
+    const superseded = await this.findOperationToSupersede(projectId, force);
+    const needsGitReopen = superseded?.details.gitAdmissionClosed === true;
+    const details: DetachDetails = {
+      force,
+      ...(dockerCopyBack && !force && { dockerCopyBack }),
+      ...(needsGitReopen && { gitAdmissionClosed: true }),
+    };
     const detach = await this.runner.start({
       kind: 'detach',
       remoteId,
       projectId,
       details: details as Record<string, unknown>,
+      ...(superseded && {
+        supersedes: {
+          id: superseded.id,
+          details: needsGitReopen ? { gitAdmissionClosed: false } : {},
+        },
+      }),
     });
     if (superseded) {
-      await this.storage.updateRemoteOperation(superseded.id, {
-        details: { ...superseded.details, supersededBy: detach.id },
-      });
       logger.info(
         { operationId: superseded.id, kind: superseded.kind, detachId: detach.id, projectId },
         'Failed operation taken over by a detach',
@@ -448,7 +460,7 @@ export class RemoteOperationsService {
     return detach;
   }
 
-  private async supersedeOpenOperation(
+  private async findOperationToSupersede(
     projectId: string,
     force: boolean,
   ): Promise<RemoteOperation | null> {
@@ -479,7 +491,7 @@ export class RemoteOperationsService {
     if (current.kind !== 'attach' && current.kind !== 'detach' && current.kind !== 'force_sync') {
       throw inProgress(current, 'Another operation is open for this project.');
     }
-    return this.runner.supersede(current, { supersededAt: new Date().toISOString() });
+    return current;
   }
 
   async disconnectAll(remoteId: string, input: DisconnectAllData): Promise<RemoteOperation> {

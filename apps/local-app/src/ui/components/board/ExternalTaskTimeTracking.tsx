@@ -5,7 +5,10 @@ import type {
   ExternalTaskTimeEntryInput,
 } from '@/modules/external-integrations/models/external-provider.models';
 import type { ExternalTimeEntryDeleteResult } from '@/modules/external-integrations/models/external-time-mutation.models';
-import { ExternalEstimateTimePanel } from '@/ui/components/board/ExternalEstimateTimePanel';
+import {
+  ExternalEstimatePendingAlert,
+  ExternalEstimateTimePanel,
+} from '@/ui/components/board/ExternalEstimateTimePanel';
 import { ExternalTimeEntryEditDialog } from '@/ui/components/board/ExternalTimeEntryEditDialog';
 import { Alert, AlertDescription, AlertTitle } from '@/ui/components/ui/alert';
 import { Button } from '@/ui/components/ui/button';
@@ -159,7 +162,8 @@ export function ExternalTaskTimeTracking({
     enabled: estimateSummaryEnabled,
   });
   const estimateLog = useExternalEstimateTimeLog(provider, taskId, {
-    enabled: estimateSummaryEnabled,
+    enabled: blockAccepted && timeTrackingEnabled,
+    pendingOnly: linkedEpicId === null,
     connectionEpoch,
     projectId,
     remoteScopeKey,
@@ -456,7 +460,36 @@ export function ExternalTaskTimeTracking({
                       />
                     ) : null}
                   </>
-                ) : null}
+                ) : (
+                  <>
+                    {/* A 404 means no pending operation and stays quiet; any other failure is shown. */}
+                    {estimateLog.query.isError ? (
+                      <div
+                        className="flex flex-wrap items-center gap-2 text-sm text-destructive"
+                        role="alert"
+                      >
+                        <span>
+                          The estimate checkpoint is unavailable. A pending estimate operation can
+                          still block time writes.
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={estimateLog.query.isFetching}
+                          onClick={() => void estimateLog.refetchCheckpoint()}
+                        >
+                          Reload checkpoint
+                        </Button>
+                      </div>
+                    ) : null}
+                    <ExternalEstimatePendingAlert
+                      estimateLog={estimateLog}
+                      sourceUrl={sourceUrl}
+                      onAnnounce={setAnnouncement}
+                    />
+                  </>
+                )}
                 <div className="grid items-start gap-4 xl:grid-cols-2">
                   <section className="space-y-3 rounded-md border bg-background/30 p-4">
                     <div className="space-y-1">

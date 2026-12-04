@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { hostname } from 'node:os';
-import { GitOwnerStore, type GitOwner } from '../git-owner.store';
+import { GitOwnerStore, followsVm, isTransitionVerdict, type GitOwner } from '../git-owner.store';
 import { createLogger } from '../../../common/logging/logger';
 import { ConflictError } from '../../../common/errors/error-types';
 import { HomeGitGuardService } from '../../file-sync/home-git-guard.service';
@@ -36,9 +36,17 @@ import {
   type RemoteStorage,
   type ProjectStorage,
 } from '../../storage/interfaces/storage.interface';
-import { RemoteHostRequestError, RemoteHostClient } from '../operations/remote-host.client';
+import { RemoteHostClient } from '../operations/remote-host.client';
 import { REMOTE_HEALTH_PORT, type RemoteHealthPort } from '../ports/remote-health.port';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
+import {
+  FolderPairs,
+  isMissingFolder,
+  opposite,
+  sharedGitStatus,
+  type FolderPair,
+  type FolderSide,
+} from './folder-pair';
 import {
   isStuckFileSyncProblem,
   type SaveProjectIgnoresResult,
@@ -85,13 +93,13 @@ interface ProjectState {
   ownershipScan?: { attemptedAt: number; inspectedSequence?: number };
   dockerExclusionsChecked?: boolean;
   /** Sides whose code folder a restart paused and has not yet resumed. */
-  resume?: Set<'home' | 'vm'>;
+  resume?: Set<FolderSide>;
   /** The HEAD reflog signature read by the previous tick. */
   reflog?: string;
   /** The last HEAD reflog signature that made both code folders due for a restart. */
   healedReflog?: string;
   /** Sides whose code folder must restart so that Syncthing watches re-created folders again. */
-  heal?: Set<'home' | 'vm'>;
+  heal?: Set<FolderSide>;
 }
 
 /** File upkeep shares live sync's queue; persisted operations can hold it across restarts. */
@@ -114,6 +122,7 @@ export class RemoteFileSyncService {
     private readonly suggestions: FileSyncSuggestionsService,
     private readonly dockerChecks: ManagedExclusionsCheckService,
     private readonly dockerRemovals: ManagedExclusionsRemovalStore,
+    @Inject(FolderPairs) private readonly folderPairs: Pick<FolderPairs, 'for'>,
   ) {}
 
   getIgnores(projectId: string): { ignores: string[]; revision: number } {
@@ -143,9 +152,16 @@ export class RemoteFileSyncService {
     return null;
   }
 
-  /** With the VM record, a home write, transition or Disconnect in progress also holds upkeep. */
+  /** With the VM record, Git activity or closed admission also holds upkeep. */
   async hasOpenHold(projectId: string, vm?: GitCoordinatorRecord): Promise<boolean> {
-    if (vm && (vm.transition || vm.closed || Object.keys(vm.homeWrites).length)) return true;
+    if (
+      vm &&
+      (vm.transition ||
+        vm.closed ||
+        Object.keys(vm.homeWrites).length ||
+        Object.keys(vm.vmHolds).length)
+    )
+      return true;
     const operations = await this.storage.listRemoteOperations({
       projectId,
       kinds: ['force_sync'],
@@ -171,15 +187,17 @@ export class RemoteFileSyncService {
     const refuse = (reason: string): ForceSyncOffer => ({ offered: false, reason, pending });
     const binding = await this.bindings.get(projectId);
     if (binding?.state !== 'remote') return refuse('The project must be connected to Force sync.');
+    const pair = this.folderPairs.for(binding.remoteId);
     const device = await this.host.syncDevice(binding.remoteId).catch(() => null);
     const ids = (['code', 'git'] as const).map((kind) => projectFolderId(projectId, kind));
     const reads = await Promise.allSettled([
       ...ids.map((id, index) =>
-        this.files.status(id, index === 0 ? device?.deviceId : undefined, { allErrors: true }),
+        pair.status('home', id, {
+          peer: index === 0 ? device?.deviceId : undefined,
+          allErrors: true,
+        }),
       ),
-      ...ids.map((id) =>
-        this.host.syncStatus(binding.remoteId, id, undefined, { allErrors: true }),
-      ),
+      ...ids.map((id) => pair.status('vm', id, { allErrors: true })),
     ]);
     const homeCode = reads[0];
     if (homeCode.status === 'fulfilled') {
@@ -189,12 +207,7 @@ export class RemoteFileSyncService {
     const errors: string[] = [];
     for (const [index, read] of reads.entries()) {
       if (read.status === 'rejected') {
-        const error: unknown = read.reason;
-        if (
-          (error instanceof SyncthingRestError || error instanceof RemoteHostRequestError) &&
-          error.status === 404
-        )
-          continue;
+        if (isMissingFolder(read.reason)) continue;
         return refuse(
           index < 2
             ? "DevChain could not read this PC's file sync status."
@@ -251,6 +264,10 @@ export class RemoteFileSyncService {
 
   forget(projectId: string): void {
     this.projects.delete(projectId);
+  }
+
+  gitReceiverReady(projectId: string, reset: boolean): void {
+    if (reset || this.projects.get(projectId)?.hasGit === false) this.forget(projectId);
   }
 
   /** The caller holds live sync's per-project queue until both pushes finish. */
@@ -310,14 +327,15 @@ export class RemoteFileSyncService {
       reason = 'the ignore list could not be prepared';
       const installed = codeIgnores(this.exclusions.get(projectId), ignores);
       const codeId = projectFolderId(projectId, 'code');
+      const pair = this.folderPairs.for(binding.remoteId);
       reason = 'the VM could not apply the list';
-      await this.host.syncFolderType(binding.remoteId, codeId, { ignores: installed });
-      await this.retryPullErrors(projectId, 'vm', binding.remoteId, active);
+      await pair.update('vm', codeId, { ignores: installed });
+      await this.retryPullErrors(projectId, 'vm', pair, active);
       if (!active()) return deferred('the connection is changing');
       reason = 'this PC could not apply the list';
       try {
-        await this.files.updateFolder(codeId, { ignores: installed });
-        await this.retryPullErrors(projectId, 'home', binding.remoteId, active);
+        await pair.update('home', codeId, { ignores: installed });
+        await this.retryPullErrors(projectId, 'home', pair, active);
       } catch (error) {
         if (error instanceof SyncthingRestError && error.status === 404)
           reason = 'the folder is not shared on this PC';
@@ -332,16 +350,16 @@ export class RemoteFileSyncService {
 
   private async retryPullErrors(
     projectId: string,
-    side: 'home' | 'vm',
-    remoteId: string,
+    side: FolderSide,
+    pair: FolderPair,
     active: () => boolean,
   ): Promise<void> {
     const codeId = projectFolderId(projectId, 'code');
     try {
       if (!active()) return;
-      const status = await this.folderStatus(side, remoteId, codeId);
+      const status = await pair.status(side, codeId);
       if (!active() || (status.pullErrors ?? 0) <= 0) return;
-      await this.restartCode(projectId, side, remoteId);
+      await this.restartCode(projectId, side, pair);
     } catch (error) {
       logger.warn(
         { error, projectId, side },
@@ -350,20 +368,16 @@ export class RemoteFileSyncService {
     }
   }
 
-  private async restartCode(
-    projectId: string,
-    side: 'home' | 'vm',
-    remoteId: string,
-  ): Promise<void> {
+  private async restartCode(projectId: string, side: FolderSide, pair: FolderPair): Promise<void> {
     const codeId = projectFolderId(projectId, 'code');
     const state = this.projects.get(projectId);
     // Owed until a resume succeeds; `tick` retries it, so a lost resume never strands a pause.
     if (state) (state.resume ??= new Set()).add(side);
     // Resume even if pausing reports an error: the remote response may have been lost.
     try {
-      await this.pauseCode(codeId, side, remoteId, true);
+      await pair.update(side, codeId, { paused: true });
     } finally {
-      await this.pauseCode(codeId, side, remoteId, false);
+      await pair.update(side, codeId, { paused: false });
       state?.resume?.delete(side);
     }
   }
@@ -375,12 +389,12 @@ export class RemoteFileSyncService {
    */
   private async healWatches(
     projectId: string,
-    remoteId: string,
+    pair: FolderPair,
     state: ProjectState,
     owner: GitOwner,
     active: () => boolean,
   ): Promise<void> {
-    const receiver: GitOwner = owner === 'vm' ? 'home' : 'vm';
+    const receiver = opposite(owner);
     try {
       const read = await this.git.headReflogSignature(await this.files.folderPath(projectId));
       const signature = read ? `${read.size}:${read.mtimeMs}` : undefined;
@@ -397,54 +411,37 @@ export class RemoteFileSyncService {
       // A paused folder watches everything again when it resumes, and the pause is someone
       // else's to undo, so it leaves the due set without a restart.
       if (heal.has(owner)) {
-        const { paused } = await this.folderConfig(owner, remoteId, codeId);
-        if (!paused) await this.restartCode(projectId, owner, remoteId);
+        const { paused } = await pair.configuration(owner, codeId);
+        if (!paused) await this.restartCode(projectId, owner, pair);
         heal.delete(owner);
       }
       if (!heal.has(receiver) || !active()) return;
-      if ((await this.folderConfig(receiver, remoteId, codeId)).paused) {
+      if ((await pair.configuration(receiver, codeId)).paused) {
         heal.delete(receiver);
         return;
       }
       const [ownerStatus, receiverStatus] = await Promise.all([
-        this.folderStatus(owner, remoteId, codeId),
-        this.folderStatus(receiver, remoteId, codeId),
+        pair.status(owner, codeId),
+        pair.status(receiver, codeId),
       ]);
       if (!active() || ownerStatus.state !== 'idle' || !receiverIdle(receiverStatus)) return;
-      await this.restartCode(projectId, receiver, remoteId);
+      await this.restartCode(projectId, receiver, pair);
       heal.delete(receiver);
     } catch (error) {
       logger.warn({ error, projectId }, 'File sync code folder restart will retry');
     }
   }
 
-  private pauseCode(
-    codeId: string,
-    side: 'home' | 'vm',
-    remoteId: string,
-    paused: boolean,
-  ): Promise<void> {
-    return side === 'vm'
-      ? this.host.syncFolderType(remoteId, codeId, { paused })
-      : this.files.updateFolder(codeId, { paused });
-  }
-
-  private folderConfig(side: 'home' | 'vm', remoteId: string, folderId: string) {
-    return side === 'vm'
-      ? this.host.syncFolderConfiguration(remoteId, folderId)
-      : this.files.folderConfiguration(folderId);
-  }
-
-  private folderStatus(side: 'home' | 'vm', remoteId: string, folderId: string) {
-    return side === 'vm' ? this.host.syncStatus(remoteId, folderId) : this.files.status(folderId);
-  }
-
   /** Completes resumes that a failed request left owed; each side stays owed until one succeeds. */
-  private async resumeOwed(projectId: string, state: ProjectState): Promise<void> {
+  private async resumeOwed(
+    projectId: string,
+    state: ProjectState,
+    pair: FolderPair,
+  ): Promise<void> {
     const codeId = projectFolderId(projectId, 'code');
     for (const side of [...(state.resume ?? [])]) {
       try {
-        await this.pauseCode(codeId, side, state.remoteId, false);
+        await pair.update(side, codeId, { paused: false });
         state.resume!.delete(side);
       } catch (error) {
         logger.warn({ error, projectId, side }, 'File sync folder resume will retry');
@@ -452,17 +449,19 @@ export class RemoteFileSyncService {
     }
   }
 
-  private async repairGitIgnores(projectId: string, remoteId: string): Promise<void> {
+  private async repairGitIgnores(
+    projectId: string,
+    remoteId: string,
+    pair: FolderPair,
+  ): Promise<void> {
     const id = projectFolderId(projectId, 'git');
     const ignores = gitIgnores(true);
     const [home, vm] = await Promise.all([
       this.files.installedIgnores(id),
       this.host.syncFolderIgnores(remoteId, id),
     ]);
-    if (home.ignore.join('\0') !== ignores.join('\0'))
-      await this.files.updateFolder(id, { ignores });
-    if (vm.ignore.join('\0') !== ignores.join('\0'))
-      await this.host.syncFolderType(remoteId, id, { ignores }, this.gitOwner.fence(projectId));
+    if (home.ignore.join('\0') !== ignores.join('\0')) await pair.update('home', id, { ignores });
+    if (vm.ignore.join('\0') !== ignores.join('\0')) await pair.update('vm', id, { ignores });
   }
 
   async tick(
@@ -482,10 +481,24 @@ export class RemoteFileSyncService {
       this.projects.set(projectId, state);
     }
     try {
-      if (state.resume?.size) await this.resumeOwed(projectId, state);
+      const pair = this.folderPairs.for(remoteId);
+      if (state.step === 'create') {
+        state.hasGit = (await this.files.initialFolders(projectId)).some(
+          (folder) => folder.kind === 'git',
+        );
+      }
+      if (!active()) return;
+      const vmBeforeUpkeep = await sharedGitStatus(this.files, this.host, projectId, remoteId);
+      const expectsGitShare = state.hasGit || vmBeforeUpkeep !== undefined;
+      if (vmBeforeUpkeep && (await this.hasOpenHold(projectId, vmBeforeUpkeep))) {
+        await this.checkSync(projectId, state, pair, active, 'observe', expectsGitShare);
+        return;
+      }
+      if (!active()) return;
+      if (state.resume?.size) await this.resumeOwed(projectId, state, pair);
       if (!active()) return;
       if (state.step !== 'done') {
-        await this.move(projectId, state, active);
+        await this.move(projectId, state, pair, active, state.hasGit ? vmBeforeUpkeep : undefined);
         // Migration's revert and ordinary upkeep must never run in the same tick.
         return;
       }
@@ -505,12 +518,12 @@ export class RemoteFileSyncService {
         (state.ignoresRepairedAt === undefined ||
           now - state.ignoresRepairedAt >= CHECK_INTERVAL_MS)
       ) {
-        await this.repairGitIgnores(projectId, remoteId);
+        await this.repairGitIgnores(projectId, remoteId, pair);
         state.ignoresRepairedAt = now;
       }
       if (!active()) return;
-      await this.checkSync(projectId, state, active);
-      if (!state.hasGit || !active()) return;
+      await this.checkSync(projectId, state, pair, active, 'maintain', expectsGitShare);
+      if (!state.hasGit || !vmBeforeUpkeep || !active()) return;
       const vm = await this.host.gitCoordinatorStatus(remoteId, projectId);
       if (!active() || (await this.hasOpenHold(projectId, vm))) return;
       const owner = this.followVmRecord(projectId, vm, state);
@@ -519,26 +532,25 @@ export class RemoteFileSyncService {
         await this.protectLaneBranches(projectId, remoteId, state, vm.worktreeBranches);
         if (!active()) return;
       }
-      await this.healWatches(projectId, remoteId, state, owner, active);
+      await this.healWatches(projectId, pair, state, owner, active);
       if (!active()) return;
       // Receiver maintenance only: it never changes the owner's side or the VM index.
       const id = projectFolderId(projectId, 'git');
-      const config =
-        owner === 'vm'
-          ? await this.files.folderConfiguration(id)
-          : await this.host.syncFolderConfiguration(remoteId, id);
+      const receiver = opposite(owner);
+      const config = await pair.configuration(receiver, id);
       if (!active() || config.type !== 'receiveonly' || config.paused) return;
-      const status =
-        owner === 'vm' ? await this.files.status(id) : await this.host.syncStatus(remoteId, id);
-      if (!active() || !receiverIdle(status)) return;
-      state.warning = null;
-      if (status.receiveOnlyChangedFiles > 0) {
-        if (owner === 'vm') await this.files.revertLocalChanges(id);
-        else await this.host.syncRevert(remoteId, id, this.gitOwner.fence(projectId));
+      const receiverStatus = await pair.status(receiver, id);
+      if (!active()) return;
+      const result = await pair.revertReceiver(receiver, id, { receiverStatus, stop: active });
+      if (
+        !active() ||
+        result === 'deferred' ||
+        (result === 'clean' && !receiverIdle(receiverStatus))
+      )
         return;
-      }
+      state.warning = null;
       // While the PC owns Git, the VM index changes only through confirmed checkpoints.
-      if (owner === 'home') return;
+      if (result !== 'clean' || owner === 'home') return;
       // Each change of Git control starts a new receiver lifetime, even when Git left and came
       // back between two ticks, so an earlier rebuild no longer applies.
       const revision = this.gitOwner.revision(projectId);
@@ -584,34 +596,28 @@ export class RemoteFileSyncService {
     vm: GitCoordinatorRecord,
     state: ProjectState,
   ): GitOwner | null {
-    const cached = this.gitOwner.get(projectId);
-    const generation = this.gitOwner.generation(projectId);
-    // `cached === 'home'` with a VM-owned record at the same generation is a PC that took Git with
-    // the removed manual take: its saved 'home' reads as generation 0, and the VM record starts at
-    // vm/0. It is not dead code.
-    if (vm.generation === generation && (vm.owner === cached || cached === 'home')) return cached;
-    // A force-reclaimed handover can leave this PC's cached owner at vm while its folder sends.
-    // Leave the generation and the local index for home Git recovery to settle together.
-    const reclaimed =
-      vm.owner === 'vm' &&
-      vm.forcedReclaim !== undefined &&
-      generation <= vm.forcedReclaim.fromGeneration &&
-      vm.generation > generation;
-    if (vm.owner === 'vm' && cached === 'vm' && !reclaimed) {
-      this.gitOwner.remember(projectId, vm);
+    const verdict = this.gitOwner.verdict(projectId, vm);
+    if (isTransitionVerdict(verdict)) return null;
+    const cachedOwner = this.gitOwner.get(projectId);
+    if (verdict === 'in_sync' || verdict === 'legacy_home') return cachedOwner;
+    if (followsVm(verdict, cachedOwner)) {
+      this.gitOwner.followVm(projectId, vm);
       return 'vm';
     }
     state.warning =
-      cached === 'home' || reclaimed
-        ? 'The VM took Git back while this PC was away. File sync continues after this PC gives up Git.'
-        : 'Git is moving to this PC. File sync continues after the move finishes.';
+      verdict === 'home_ahead'
+        ? 'Git is moving to this PC. File sync continues after the move finishes.'
+        : 'The VM took Git back while this PC was away. File sync continues after this PC gives up Git.';
     return null;
   }
 
   private async checkSync(
     projectId: string,
     state: ProjectState,
+    pair: FolderPair,
     active: () => boolean,
+    mode: 'observe' | 'maintain',
+    expectsGitShare: boolean,
   ): Promise<void> {
     const now = Date.now();
     if (!active() || (state.lastCheck !== undefined && now - state.lastCheck < CHECK_INTERVAL_MS))
@@ -622,27 +628,31 @@ export class RemoteFileSyncService {
       const configurations = await Promise.all(
         folders.map(async (folder) => ({
           ...folder,
-          config: await this.files.folderConfiguration(folder.id),
+          config: await pair.configuration('home', folder.id),
         })),
       );
       const code = configurations.find((folder) => folder.kind === 'code');
       const homeId = this.files.device().deviceId;
       const peers = code?.config.devices.filter((device) => device.deviceID !== homeId);
-      if (!code || peers?.length !== 1)
-        throw new Error('Expected one VM device in the code folder');
-      const peerId = peers[0].deviceID;
+      if (peers && peers.length !== 1) throw new Error('Expected one VM device in the code folder');
+      const peerId = peers?.[0]?.deviceID;
       const [connected, statuses, vmStatus] = await Promise.all([
-        this.files.isConnected(peerId),
+        peerId ? this.files.isConnected(peerId) : null,
         Promise.all(
           configurations.map(async (folder) => ({
             ...folder,
-            status: await this.files.status(folder.id, folder.kind === 'code' ? peerId : undefined),
+            status: await pair.status('home', folder.id, {
+              // Syncthing's completion endpoint responds 404 while the folder is paused.
+              peer: folder.kind === 'code' && !folder.config.paused ? peerId : undefined,
+            }),
           })),
         ),
-        this.host.syncStatus(state.remoteId, code.id).catch((error: unknown) => {
-          logger.warn({ error, projectId }, 'VM file sync status could not be read');
-          return null;
-        }),
+        code
+          ? pair.status('vm', code.id).catch((error: unknown) => {
+              logger.warn({ error, projectId }, 'VM file sync status could not be read');
+              return null;
+            })
+          : null,
       ]);
       if (!active()) return;
       const observations = new Map<string, SyncObservation>();
@@ -669,15 +679,25 @@ export class RemoteFileSyncService {
         warnings.push({ message: message(new Date(since).toTimeString().slice(0, 5)), problem });
         return count;
       };
+      for (const kind of expectsGitShare ? (['code', 'git'] as const) : (['code'] as const)) {
+        const label = kind === 'code' ? 'Project files' : 'Git history';
+        observe(
+          `missing:${kind}`,
+          folders.some((folder) => folder.kind === kind) ? 0 : 1,
+          PROBLEM_GRACE_MS,
+          (since) => `This PC has not shared the ${label} folder since ${since}.`,
+          'setup',
+        );
+      }
       observe(
         'connection',
-        connected ? 0 : 1,
+        connected === false ? 1 : 0,
         PROBLEM_GRACE_MS,
         (since) =>
           `No file sync connection to the VM since ${since}; changes do not move between this PC and the VM.`,
         'connection',
       );
-      const homeCode = statuses.find((folder) => folder.kind === 'code')!;
+      const homeCode = statuses.find((folder) => folder.kind === 'code');
       const vmCount = vmStatus
         ? (vmStatus.errors ?? 0)
         : (state.observations?.get('vm-failed')?.count ?? 0);
@@ -688,7 +708,7 @@ export class RemoteFileSyncService {
         (since) => `${vmCount} files on the VM fail to sync since ${since}.`,
         'failed-files',
       );
-      const homeCount = homeCode.status.errors ?? 0;
+      const homeCount = homeCode?.status.errors ?? 0;
       const homeFailed = observe(
         'home-failed',
         homeCount,
@@ -741,6 +761,7 @@ export class RemoteFileSyncService {
       state.checkWarning = warnings[0]?.message ?? null;
       state.checkProblem = warnings[0]?.problem;
       state.failed = homeFailed || vmFailed ? { home: homeFailed, vm: vmFailed } : undefined;
+      if (mode === 'observe') return;
       if (homeCount === 0 && vmCount === 0) state.autoFixAttempt = undefined;
       if (state.failed && active())
         await this.fixAutomatically(
@@ -804,7 +825,7 @@ export class RemoteFileSyncService {
     try {
       const [root, vm] = await Promise.all([
         this.files.folderPath(projectId),
-        state.hasGit ? this.host.gitCoordinatorStatus(remoteId, projectId) : undefined,
+        sharedGitStatus(this.files, this.host, projectId, remoteId),
       ]);
       const [binding, held] = await Promise.all([
         this.bindings.get(projectId),
@@ -903,22 +924,23 @@ export class RemoteFileSyncService {
     return saved.applied;
   }
 
-  private async move(projectId: string, state: ProjectState, active: () => boolean): Promise<void> {
+  private async move(
+    projectId: string,
+    state: ProjectState,
+    pair: FolderPair,
+    active: () => boolean,
+    vm?: GitCoordinatorRecord,
+  ): Promise<void> {
     const { remoteId } = state;
     const codeId = projectFolderId(projectId, 'code');
     const gitId = projectFolderId(projectId, 'git');
     if (state.step === 'create') {
       const folders = await this.files.projectFolders(projectId);
       if (!active() || !folders.some((folder) => folder.kind === 'code')) return;
-      state.hasGit = (await this.files.initialFolders(projectId)).some(
-        (folder) => folder.kind === 'git',
-      );
     }
     // Directions follow the VM record: a stale cache after a VM reclaim must not undo it.
     let owner: GitOwner = this.gitOwner.get(projectId);
-    if (state.hasGit) {
-      const vm = await this.host.gitCoordinatorStatus(remoteId, projectId);
-      if (!active() || (await this.hasOpenHold(projectId, vm))) return;
+    if (vm) {
       const followed = this.followVmRecord(projectId, vm, state);
       if (followed === null) return;
       owner = followed;
@@ -961,38 +983,25 @@ export class RemoteFileSyncService {
           await ensureVm();
           await ensureHome();
         }
-        await this.host.syncFolderType(remoteId, gitId, { paused: false }, fence);
-        await this.files.updateFolder(gitId, { paused: false });
-        await Promise.all([this.host.syncScan(remoteId, gitId, fence), this.files.rescan(gitId)]);
+        await pair.update('vm', gitId, { paused: false });
+        await pair.update('home', gitId, { paused: false });
+        await Promise.all([pair.scan('vm', gitId), pair.scan('home', gitId)]);
       }
       state.step = state.hasGit ? 'settle' : 'ignores';
     }
     if (!active()) return;
     if (state.step === 'settle') {
-      const config =
-        owner === 'vm'
-          ? await this.files.folderConfiguration(gitId)
-          : await this.host.syncFolderConfiguration(remoteId, gitId);
+      const receiver = opposite(owner);
+      const config = await pair.configuration(receiver, gitId);
       if (config.type !== 'receiveonly' || config.paused)
         throw new Error('Git share is not receiving');
-      const [sender, receiver] = await Promise.all(
-        owner === 'vm'
-          ? [
-              this.host.syncStatus(remoteId, gitId, this.files.device().deviceId),
-              this.files.status(gitId),
-            ]
-          : [
-              this.files.status(gitId, (await this.host.syncDevice(remoteId)).deviceId),
-              this.host.syncStatus(remoteId, gitId),
-            ],
-      );
+      const receiverStatus = await pair.status(receiver, gitId);
       if (!active()) return;
-      if (receiver.state === 'idle' && receiver.receiveOnlyChangedFiles > 0) {
-        if (owner === 'vm') await this.files.revertLocalChanges(gitId);
-        else await this.host.syncRevert(remoteId, gitId, fence);
-        return;
-      }
-      if (!evaluateCompletion(sender, receiver).done) {
+      const result = await pair.revertReceiver(receiver, gitId, { receiverStatus, stop: active });
+      if (!active() || result === 'reverted') return;
+      const sender = result === 'clean' ? await pair.status(owner, gitId, { peer: true }) : null;
+      if (!active()) return;
+      if (!sender || !evaluateCompletion(sender, receiverStatus).done) {
         state.warning =
           'Git sync is still settling. The file sync update will retry automatically.';
         return;
@@ -1002,15 +1011,15 @@ export class RemoteFileSyncService {
     if (!active()) return;
     if (state.step === 'ignores') {
       const ignores = codeIgnores(this.exclusions.get(projectId), this.files.getIgnores(projectId));
-      await this.host.syncFolderType(remoteId, codeId, { ignores });
-      await this.files.updateFolder(codeId, { ignores });
+      await pair.update('vm', codeId, { ignores });
+      await pair.update('home', codeId, { ignores });
       state.step = 'directions';
     }
     if (!active()) return;
     if (state.step === 'directions') {
       // Unpausing here also recovers a restart pause that a home restart forgot to resume.
-      await this.host.syncFolderType(remoteId, codeId, { type: 'sendreceive', paused: false });
-      await this.files.updateFolder(codeId, { type: 'sendreceive', paused: false });
+      await pair.update('vm', codeId, { type: 'sendreceive', paused: false });
+      await pair.update('home', codeId, { type: 'sendreceive', paused: false });
       state.step = 'guard';
     }
     if (!active()) return;

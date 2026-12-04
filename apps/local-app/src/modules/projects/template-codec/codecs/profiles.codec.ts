@@ -1,7 +1,6 @@
 /**
  * Profiles codec — owns the `profiles` section INCLUDING its embedded providerConfigs
- * (there is no standalone providerConfigs codec). Apply = the legacy
- * `createImportedProfiles` + `createImportedProviderConfigs`, moved verbatim:
+ * (there is no standalone providerConfigs codec). Apply:
  *  - create each selected profile, recording `profileIdMap`;
  *  - create the provider config for EVERY config backed by an installed provider (env preserved
  *    verbatim via `preserveImportedEnv` — the config-level env rule, DISTINCT from the
@@ -19,21 +18,30 @@
 import { createLogger } from '../../../../common/logging/logger';
 import {
   buildProviderConfigLookupKey,
-  preserveImportedEnv,
-} from '../../helpers/profile-mapping.helpers';
+  planStoredProfileConfigs,
+} from '../../helpers/template-agent-binding.helpers';
+import {
+  PlannedTemplateCodec,
+  sectionResult,
+  type CodecPlanRuntime,
+  type CodecProgramRuntime,
+  type SectionProgram,
+} from '../section-program';
 import type { ImportContext, SelectedProfilesByFamily } from '../import-context';
 import type {
   CodecApplyResult,
-  CodecApplyRuntime,
   ParsedTemplatePayload,
   PipelineMode,
-  TemplateSectionCodec,
 } from '../template-section-codec';
 
 const logger = createLogger('ProfilesCodec');
 
 type ProfilesSection = ParsedTemplatePayload['profiles'];
-type ProfilesToCreate = SelectedProfilesByFamily['profilesToCreate'];
+interface ProfilePlan {
+  key: string;
+  profile: SelectedProfilesByFamily['profilesToCreate'][number];
+  configs: ReturnType<typeof planStoredProfileConfigs>['configs'];
+}
 
 // --- Export build (moved from project-export.ts `buildExportProfiles`). ------------
 // `sanitizeEnv` is injected (rather than imported from project-export.ts) to keep the
@@ -105,7 +113,7 @@ export function buildExportProfiles(
   });
 }
 
-class ProfilesCodec implements TemplateSectionCodec<ProfilesSection> {
+class ProfilesCodec extends PlannedTemplateCodec<ProfilesSection, ProfilePlan[]> {
   readonly declaration = {
     section: 'profiles',
     reads: ['selectedProfilesByFamily'],
@@ -130,173 +138,81 @@ class ProfilesCodec implements TemplateSectionCodec<ProfilesSection> {
     return [];
   }
 
-  async apply(
+  protected prepare(
     _section: ProfilesSection,
     ctx: ImportContext,
     _mode: PipelineMode,
-    rt: CodecApplyRuntime,
-  ): Promise<CodecApplyResult> {
-    const { projectId, storage } = rt;
+    rt: CodecPlanRuntime,
+  ): ProfilePlan[] {
     const installed = rt.installedProviders ?? new Map<string, string>();
-    // No allowlist → every installed provider is selection-eligible, so eligible ≡ full.
     const selected = rt.selectedProviders ?? installed;
-    const profilesToCreate = ctx.get('selectedProfilesByFamily').profilesToCreate;
+    return ctx.get('selectedProfilesByFamily').profilesToCreate.map((profile) => {
+      const { configs, skippedExplicitProviders } = planStoredProfileConfigs(
+        profile,
+        installed,
+        selected,
+      );
+      for (const providerName of skippedExplicitProviders) {
+        logger.warn(
+          { profileName: profile.name, providerName },
+          'Provider not found for config, skipping',
+        );
+      }
+      return { key: profile.id || `name:${profile.name.trim().toLowerCase()}`, profile, configs };
+    });
+  }
 
-    const profileIdMap = await this.createProfiles(projectId, profilesToCreate, storage);
-    const { configLookupMap, selectionEligibleConfigLookupMap } = await this.createProviderConfigs(
-      profilesToCreate,
-      profileIdMap,
-      installed,
-      selected,
-      storage,
-    );
-
-    // Name(lowercased) -> new id, for downstream name-based resolution (watchers, teams).
+  protected *write(
+    plan: ProfilePlan[],
+    ctx: ImportContext,
+    _mode: PipelineMode,
+    { projectId, storage }: CodecProgramRuntime,
+  ): SectionProgram<CodecApplyResult> {
+    const profileIdMap: Record<string, string> = {};
     const profileNameToId = new Map<string, string>();
-    for (const profile of profilesToCreate) {
-      const key = profile.id || `name:${profile.name.trim().toLowerCase()}`;
-      const newId = profileIdMap[key];
-      if (newId) profileNameToId.set(profile.name.trim().toLowerCase(), newId);
+    const configLookupMap = new Map<string, string>();
+    const selectionEligibleConfigLookupMap = new Map<string, string>();
+
+    for (const { key, profile } of plan) {
+      const created = yield* sectionResult(
+        storage.createAgentProfile({
+          projectId,
+          name: profile.name,
+          familySlug: profile.familySlug ?? null,
+          systemPrompt: null,
+          instructions: profile.instructions ?? null,
+          temperature: profile.temperature ?? null,
+          maxTokens: profile.maxTokens ?? null,
+        }),
+      );
+      profileIdMap[key] = created.id;
+    }
+
+    for (const { key, profile, configs } of plan) {
+      const profileId = profileIdMap[key];
+      profileNameToId.set(profile.name.trim().toLowerCase(), profileId);
+      for (const { data, eligible } of configs) {
+        const created = yield* sectionResult(
+          storage.createProfileProviderConfig({ profileId, ...data }),
+        );
+        const lookupKey = buildProviderConfigLookupKey(profileId, data.name);
+        configLookupMap.set(lookupKey, created.id);
+        if (eligible) selectionEligibleConfigLookupMap.set(lookupKey, created.id);
+      }
     }
 
     ctx.set('profileIdMap', profileIdMap);
     ctx.set('profileNameToId', profileNameToId);
     ctx.set('configLookupMap', configLookupMap);
     ctx.set('selectionEligibleConfigLookupMap', selectionEligibleConfigLookupMap);
-
     return {
       section: 'profiles',
       log: {
-        profiles: profilesToCreate.length,
+        profiles: plan.length,
         configs: configLookupMap.size,
         eligibleConfigs: selectionEligibleConfigLookupMap.size,
       },
     };
-  }
-
-  private async createProfiles(
-    projectId: string,
-    profilesToCreate: ProfilesToCreate,
-    storage: CodecApplyRuntime['storage'],
-  ): Promise<Record<string, string>> {
-    const profileIdMap: Record<string, string> = {};
-
-    for (const profile of profilesToCreate) {
-      const created = await storage.createAgentProfile({
-        projectId,
-        name: profile.name,
-        familySlug: profile.familySlug ?? null,
-        systemPrompt: null,
-        instructions: profile.instructions ?? null,
-        temperature: profile.temperature ?? null,
-        maxTokens: profile.maxTokens ?? null,
-      });
-
-      const profileKey = profile.id || `name:${profile.name.trim().toLowerCase()}`;
-      profileIdMap[profileKey] = created.id;
-    }
-
-    return profileIdMap;
-  }
-
-  private async createProviderConfigs(
-    profilesToCreate: ProfilesToCreate,
-    profileIdMap: Record<string, string>,
-    installed: Map<string, string>,
-    selected: Map<string, string>,
-    storage: CodecApplyRuntime['storage'],
-  ): Promise<{
-    configLookupMap: Map<string, string>;
-    selectionEligibleConfigLookupMap: Map<string, string>;
-  }> {
-    const configLookupMap = new Map<string, string>();
-    const selectionEligibleConfigLookupMap = new Map<string, string>();
-
-    for (const profile of profilesToCreate) {
-      const profileKey = profile.id || `name:${profile.name.trim().toLowerCase()}`;
-      const newProfileId = profileIdMap[profileKey];
-      if (!newProfileId) {
-        continue;
-      }
-
-      const providerConfigs = (
-        profile as {
-          providerConfigs?: Array<{
-            name: string;
-            providerName: string;
-            description?: string | null;
-            options?: string | null;
-            env?: Record<string, string> | null;
-            model?: string | null;
-            effort?: string | null;
-            position?: number;
-          }>;
-        }
-      ).providerConfigs;
-
-      if (providerConfigs && providerConfigs.length > 0) {
-        for (const config of providerConfigs) {
-          const providerKey = config.providerName.trim().toLowerCase();
-          const providerId = installed.get(providerKey);
-          if (!providerId) {
-            logger.warn(
-              { profileName: profile.name, providerName: config.providerName },
-              'Provider not found for config, skipping',
-            );
-            continue;
-          }
-
-          const created = await storage.createProfileProviderConfig({
-            profileId: newProfileId,
-            providerId,
-            name: config.name,
-            description: config.description ?? null,
-            options: config.options ?? null,
-            env: preserveImportedEnv(config.env),
-            model: config.model ?? null,
-            effort: config.effort ?? null,
-            // Pass through verbatim; undefined keeps storage's max+1 auto-assign (legacy behavior).
-            position: config.position,
-          });
-
-          const lookupKey = buildProviderConfigLookupKey(newProfileId, config.name);
-          configLookupMap.set(lookupKey, created.id);
-          if (selected.has(providerKey)) {
-            selectionEligibleConfigLookupMap.set(lookupKey, created.id);
-          }
-        }
-        continue;
-      }
-
-      const providerName = profile.provider.name.trim().toLowerCase();
-      const providerId = installed.get(providerName);
-      if (!providerId) {
-        continue;
-      }
-
-      const options =
-        profile.options != null
-          ? typeof profile.options === 'string'
-            ? profile.options
-            : JSON.stringify(profile.options)
-          : null;
-
-      const created = await storage.createProfileProviderConfig({
-        profileId: newProfileId,
-        providerId,
-        name: 'default',
-        options,
-        env: null,
-      });
-
-      const lookupKey = buildProviderConfigLookupKey(newProfileId, 'default');
-      configLookupMap.set(lookupKey, created.id);
-      if (selected.has(providerName)) {
-        selectionEligibleConfigLookupMap.set(lookupKey, created.id);
-      }
-    }
-
-    return { configLookupMap, selectionEligibleConfigLookupMap };
   }
 }
 

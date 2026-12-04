@@ -191,7 +191,7 @@ export class ProviderMcpEnsureService {
       };
     }
 
-    const lockKey = `provision:${provider.id}:${projectPath}`;
+    const lockKey = `provision:${provider.id}:${projectPath}:${envDigest(context?.env)}`;
     const existingLock = this.provisionLocks.get(lockKey);
     if (existingLock) {
       logger.debug(

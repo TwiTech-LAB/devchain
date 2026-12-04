@@ -62,8 +62,14 @@ const createService = (opts?: {
   return { service, outputHandler, terminalActivity, sessionTerminalRuntime };
 };
 
-const makePtyProcessWithDims = (cols: number, rows: number) =>
-  Object.assign(makePtyProcess(), { cols, rows });
+const makePtyProcessWithDims = (cols: number, rows: number) => {
+  const process = Object.assign(makePtyProcess(), { cols, rows });
+  process.resize.mockImplementation((nextCols: number, nextRows: number) => {
+    process.cols = nextCols;
+    process.rows = nextRows;
+  });
+  return process;
+};
 
 describe('PtyService.startStreaming', () => {
   beforeEach(() => {
@@ -289,6 +295,42 @@ describe('PtyService.triggerRedraw', () => {
 
     expect(pty.resize).toHaveBeenCalledWith(120, 40);
     expect(terminalActivity.updateSuppression).toHaveBeenCalled();
+  });
+
+  // The native boundary supplies current dimensions, so the service owns the redraw race.
+  it.each(['resize', 'keep the shrunk size'] as const)(
+    'preserves an owner decision to %s during the redraw wait',
+    async (operation) => {
+      const { service } = createService();
+      const pty = makePtyProcessWithDims(120, 40);
+      ptyMod.spawn.mockReturnValue(pty);
+      await service.startStreaming('jiggle', 'tmux-jiggle');
+
+      const redraw = service.triggerRedraw('jiggle');
+      const dimensions = operation === 'resize' ? { cols: 89, rows: 28 } : { cols: 120, rows: 39 };
+      if (operation === 'resize') service.resize('jiggle', dimensions.cols, dimensions.rows);
+      else service.cancelRedraw('jiggle');
+
+      await jest.advanceTimersByTimeAsync(50);
+      await redraw;
+
+      expect(service.getDimensions('jiggle')).toEqual(dimensions);
+    },
+  );
+
+  it('keeps the native dimensions when a resize fails and reads the next successful size', async () => {
+    const { service } = createService();
+    const pty = makePtyProcessWithDims(80, 24);
+    pty.resize.mockImplementationOnce(() => {
+      throw new Error('native resize failed');
+    });
+    ptyMod.spawn.mockReturnValue(pty);
+    await service.startStreaming('resize', 'tmux-resize');
+
+    service.resize('resize', 120, 40);
+    expect(service.getDimensions('resize')).toEqual({ cols: 80, rows: 24 });
+    service.resize('resize', 120, 40);
+    expect(service.getDimensions('resize')).toEqual({ cols: 120, rows: 40 });
   });
 
   it('does not throw when pty resize fails (non-fatal)', async () => {

@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -120,6 +121,7 @@ function makeNewInput(
     configEffort: null,
     profileOptions: null,
     configEnv: null,
+    providerEnv: null,
     sessionId: 'session-1',
     tmuxSessionName: 'tmux-session-1',
     ...overrides,
@@ -145,6 +147,7 @@ function makeRestoreInput(
     configEffort: null,
     profileOptions: null,
     configEnv: null,
+    providerEnv: null,
     sessionId: 'session-1',
     tmuxSessionName: 'tmux-session-1',
     providerSessionId: 'provider-session-1',
@@ -279,6 +282,7 @@ describe('ProviderRuntimePreparationService', () => {
           ...input,
           initialPrompt: undefined,
           mode: 'fork',
+          providerEnv: null,
           adapter,
           savePoint,
           helperEnv: {},
@@ -303,7 +307,6 @@ describe('ProviderRuntimePreparationService', () => {
         defaultEffortValues: [],
         applyEffort,
       };
-      storage.getProviderEnvForProject.mockReturnValue({ SHARED: 'provider', PROVIDER: 'yes' });
       policy.resolveAll.mockResolvedValue([{ pluginId: 'plugin-a', enabled: true }]);
 
       await service.createPlan(
@@ -314,12 +317,13 @@ describe('ProviderRuntimePreparationService', () => {
           configModel: 'config-model',
           configEffort: 'config-effort',
           profileOptions: '--model raw-model --verbose',
+          providerEnv: { SHARED: 'provider', PROVIDER: 'yes' },
           configEnv: { SHARED: 'config', CONFIG: 'yes' },
           initialPrompt: 'hello',
         }),
       );
 
-      expect(storage.getProviderEnvForProject).toHaveBeenCalledWith('provider-1', 'project-1');
+      expect(storage.getProviderEnvForProject).not.toHaveBeenCalled();
       expect(policy.resolveAll).toHaveBeenCalledWith('project-1', 'provider-1');
       expect(buildHookEnv).toHaveBeenCalledWith({
         apiUrl: expect.stringMatching(/^http:\/\//),
@@ -503,11 +507,14 @@ describe('ProviderRuntimePreparationService', () => {
         name: 'OpenCode',
         binPath: '/bin/opencode',
       };
-      let probe: { probe: jest.Mock };
+      let probe: { probe: jest.Mock; probeInContext: jest.Mock };
       let probedService: ProviderRuntimePreparationService;
 
       beforeEach(async () => {
-        probe = { probe: jest.fn().mockResolvedValue('opencode v2.0.31') };
+        probe = {
+          probe: jest.fn().mockResolvedValue('opencode v2.0.31'),
+          probeInContext: jest.fn().mockResolvedValue('opencode v2.0.31'),
+        };
         const probedModule = await compileModule([
           { provide: ProviderCliVersionProbe, useValue: probe },
         ]);
@@ -527,9 +534,62 @@ describe('ProviderRuntimePreparationService', () => {
         const plan = await probedService.createPlan(opencodeRestoreInput());
         const { config } = await probedService.materialize(plan);
 
-        expect(probe.probe).toHaveBeenCalledWith('opencode', '/bin/opencode');
+        // The entry runs in the project with the session environment, as the session runs it.
+        expect(probe.probeInContext).toHaveBeenCalledWith(
+          'opencode',
+          '/bin/opencode',
+          expect.any(Object),
+          '/workspace/project-one',
+          { fresh: false },
+        );
+        expect(probe.probe).not.toHaveBeenCalled();
         expect(config.argv).toEqual(['--session', 'ses_abc', '--standalone']);
         expect(JSON.parse(config.env!.OPENCODE_CONFIG_CONTENT)).toEqual({ model: 'a/b' });
+      });
+
+      it.each([
+        {
+          caseName: 'reuses the approved version for the same environment',
+          pin: 'old',
+          probeCount: 1,
+          standalone: true,
+        },
+        {
+          caseName: 'probes again when the environment changes',
+          pin: 'new',
+          probeCount: 2,
+          standalone: false,
+        },
+      ])('$caseName', async ({ pin, probeCount, standalone }) => {
+        const input = makeNewInput(new OpencodeAdapter(), {
+          provider: opencodeProvider,
+          providerBinPath: '/bin/opencode',
+        });
+        const restartVersion = await probedService.verifyCliVersion({
+          ...input,
+          env: { VERSION_PIN: 'old' },
+        });
+        expect(probe.probeInContext).toHaveBeenLastCalledWith(
+          'opencode',
+          '/bin/opencode',
+          expect.objectContaining({ VERSION_PIN: 'old' }),
+          '/workspace/project-one',
+          { fresh: true },
+        );
+        probe.probeInContext.mockResolvedValue('opencode v1.0.12');
+
+        const plan = await probedService.createPlan({
+          ...input,
+          restartVersion,
+          configEnv: { VERSION_PIN: pin },
+        });
+        const prepared = await probedService.materialize(plan);
+        try {
+          expect(probe.probeInContext).toHaveBeenCalledTimes(probeCount);
+          expect(prepared.config.argv.includes('--standalone')).toBe(standalone);
+        } finally {
+          await prepared.rollback();
+        }
       });
 
       // The fake fork uses real launch configuration without copying a transcript or spawning a CLI.
@@ -567,6 +627,7 @@ describe('ProviderRuntimePreparationService', () => {
         const plan = await probedService.createPlan({
           ...input,
           mode: 'fork',
+          providerEnv: null,
           adapter,
           initialPrompt: undefined,
           savePoint: { providerSessionId: 'ses_parent', transcriptPath: '/test/opencode.db' },
@@ -584,6 +645,7 @@ describe('ProviderRuntimePreparationService', () => {
         expect(forkInput.helperEnv).not.toHaveProperty('DEVCHAIN_TMUX_SESSION_NAME');
         expect(forkInput.helperEnv).toEqual(helperEnv);
         expect(probe.probe).not.toHaveBeenCalled();
+        expect(probe.probeInContext).not.toHaveBeenCalled();
         expect(config.argv).toEqual(['--session', 'ses_child', '--standalone']);
         expect(config.env).toMatchObject({
           DEVCHAIN_HOOK_PROVIDER: 'test-hook',
@@ -597,7 +659,7 @@ describe('ProviderRuntimePreparationService', () => {
       });
 
       it('rejects an unsupported version before materialization', async () => {
-        probe.probe.mockResolvedValue('opencode v3.0.0');
+        probe.probeInContext.mockResolvedValue('opencode v3.0.0');
         await expect(probedService.createPlan(opencodeRestoreInput())).rejects.toThrow(
           "Unsupported OpenCode version 'opencode v3.0.0' at /bin/opencode.",
         );
@@ -612,7 +674,7 @@ describe('ProviderRuntimePreparationService', () => {
     });
 
     describe('adapters with an optional CLI version', () => {
-      let probe: { probe: jest.Mock };
+      let probe: { probe: jest.Mock; probeInContext: jest.Mock };
       let probedService: ProviderRuntimePreparationService;
       let adapter: TestAdapter & {
         optionalCliVersion: true;
@@ -621,7 +683,10 @@ describe('ProviderRuntimePreparationService', () => {
       };
 
       beforeEach(async () => {
-        probe = { probe: jest.fn().mockResolvedValue('1.5.18') };
+        probe = {
+          probe: jest.fn().mockResolvedValue('1.5.18'),
+          probeInContext: jest.fn().mockResolvedValue('1.5.18'),
+        };
         probedService = (
           await compileModule([{ provide: ProviderCliVersionProbe, useValue: probe }])
         ).get(ProviderRuntimePreparationService);
@@ -638,16 +703,18 @@ describe('ProviderRuntimePreparationService', () => {
         mockLogger.warn.mockClear();
       });
 
+      const forkHelperEnv = { PATH: '/workspace/project-one/bin:/usr/bin' };
       const inputs = {
         new: () => makeNewInput(adapter),
         restore: () => makeRestoreInput(adapter),
         fork: (cliVersion?: string) => ({
           ...makeNewInput(adapter),
           mode: 'fork' as const,
+          providerEnv: null,
           adapter,
           initialPrompt: undefined,
           savePoint: { providerSessionId: 'parent-1', transcriptPath: '/test/parent.db' },
-          helperEnv: {},
+          helperEnv: forkHelperEnv,
           ...(cliVersion !== undefined && { cliVersion }),
         }),
       };
@@ -662,7 +729,16 @@ describe('ProviderRuntimePreparationService', () => {
         async (mode) => {
           await probedService.createPlan(inputs[mode]());
 
-          expect(probe.probe).toHaveBeenCalledWith('other', '/usr/bin/other');
+          // Every mode probes the entry in the project. A copy uses the environment that its
+          // helper runs with; new and restore use the session environment.
+          expect(probe.probeInContext).toHaveBeenCalledWith(
+            'other',
+            '/usr/bin/other',
+            mode === 'fork' ? forkHelperEnv : expect.any(Object),
+            '/workspace/project-one',
+            ...(mode === 'fork' ? [] : [{ fresh: false }]),
+          );
+          expect(probe.probe).not.toHaveBeenCalled();
           expect(launchVersion(mode)).toBe('1.5.18');
           if (mode !== 'fork') {
             expect(adapter.buildLaunchArgs.mock.calls[0][0].providerBinPath).toBe('/usr/bin/other');
@@ -675,6 +751,7 @@ describe('ProviderRuntimePreparationService', () => {
         await probedService.createPlan(inputs.fork('1.6.0'));
 
         expect(probe.probe).not.toHaveBeenCalled();
+        expect(probe.probeInContext).not.toHaveBeenCalled();
         expect(launchVersion('fork')).toBe('1.6.0');
       });
 
@@ -694,6 +771,7 @@ describe('ProviderRuntimePreparationService', () => {
         ),
       )('plans the $mode launch without a version after $failure', async ({ mode, error }) => {
         probe.probe.mockRejectedValue(error);
+        probe.probeInContext.mockRejectedValue(error);
 
         await expect(probedService.createPlan(inputs[mode]())).resolves.toBeDefined();
 
@@ -755,7 +833,9 @@ describe('ProviderRuntimePreparationService', () => {
         const adapter = { ...makeAdapter(), optionalCliVersion: true as const };
         const started = Date.now();
 
-        await probedService.createPlan(makeNewInput(adapter, { providerBinPath: bin }));
+        await probedService.createPlan(
+          makeNewInput(adapter, { providerBinPath: bin, projectRootPath: tempRoot }),
+        );
 
         expect(Date.now() - started).toBeLessThan(BOUND_MS);
         expect(adapter.buildLaunchArgs.mock.calls[0][0].cliVersion).toBeUndefined();
@@ -773,12 +853,53 @@ describe('ProviderRuntimePreparationService', () => {
             makeRestoreInput(new OpencodeAdapter(), {
               provider: { ...provider, name: 'OpenCode', binPath: bin },
               providerBinPath: bin,
+              projectRootPath: tempRoot,
               providerSessionId: 'ses_abc',
             }),
           ),
         ).rejects.toMatchObject({ details: { reason: 'version_probe_timeout' } });
         expect(Date.now() - started).toBeLessThan(BOUND_MS);
       });
+    });
+
+    // A real dispatcher that, like a version manager, selects the version by the directory it
+    // runs in. The project pins 1.0.12; anywhere else it reports 1.5.18.
+    describe('a project-pinned version behind a project-relative entry', () => {
+      it.each(['new', 'restore'] as const)(
+        'reads the version that the project selects for a %s plan',
+        async (mode) => {
+          const project = join(tempRoot, 'pinned-project');
+          const dispatcher = join(tempRoot, 'dispatcher', 'agy');
+          mkdirSync(join(project, 'bin'), { recursive: true });
+          mkdirSync(dirname(dispatcher), { recursive: true });
+          writeFileSync(
+            dispatcher,
+            '#!/bin/sh\nif [ -f .agy-version ]; then cat .agy-version; else echo 1.5.18; fi\n',
+            { mode: 0o755 },
+          );
+          writeFileSync(join(project, '.agy-version'), '1.0.12\n');
+          const entry = join(project, 'bin', 'agy');
+          if (!existsSync(entry)) symlinkSync(dispatcher, entry);
+          const probedService = (
+            await compileModule([
+              {
+                provide: ProviderCliVersionProbe,
+                useValue: new ProviderCliVersionProbe(new ChildProcessExecutor()),
+              },
+            ])
+          ).get(ProviderRuntimePreparationService);
+          const adapter = { ...makeAdapter(), optionalCliVersion: true as const };
+          const overrides = { providerBinPath: entry, projectRootPath: project };
+
+          await probedService.createPlan(
+            mode === 'new'
+              ? makeNewInput(adapter, overrides)
+              : makeRestoreInput(adapter, overrides),
+          );
+
+          expect(adapter.buildLaunchArgs.mock.calls[0][0].cliVersion).toBe('1.0.12');
+        },
+      );
     });
   });
 
@@ -907,7 +1028,6 @@ describe('ProviderRuntimePreparationService', () => {
 
     it('re-resolves an active Claude overlay from the frozen base input with current precedence', async () => {
       const adapter = makeAdapter('claude');
-      storage.getProviderEnvForProject.mockReturnValue({ SHARED: 'provider', PROVIDER: 'yes' });
       claude.prepare.mockResolvedValue({
         optionArgs: ['--settings', '/private/settings.json'],
         runtimeEnv: { SHARED: 'runtime', RUNTIME: 'yes' },
@@ -921,6 +1041,7 @@ describe('ProviderRuntimePreparationService', () => {
         },
         providerBinPath: '/usr/bin/claude',
         profileOptions: '--model opus --verbose',
+        providerEnv: { SHARED: 'provider', PROVIDER: 'yes' },
         configEnv: { SHARED: 'config', CONFIG: 'yes' },
       });
       const plan = await service.createPlan(input);
@@ -1038,13 +1159,10 @@ describe('ProviderRuntimePreparationService', () => {
           transcriptPath: '/test/child.jsonl',
           argv: ['--resume', 'session-1'],
         });
-        storage.getProviderEnvForProject.mockReturnValue({
-          DEVCHAIN_SESSION_START_SOURCE: 'provider-override',
-          SHARED: 'provider',
-        });
         const input = makeNewInput(adapter, {
           provider: { ...provider, name: 'claude', binPath: providerBinPath },
           providerBinPath,
+          providerEnv: { DEVCHAIN_SESSION_START_SOURCE: 'provider-override', SHARED: 'provider' },
           configEnv: { DEVCHAIN_SESSION_START_SOURCE: 'profile-override', SHARED: 'profile' },
         });
         claude.prepare.mockResolvedValue({
@@ -1054,13 +1172,21 @@ describe('ProviderRuntimePreparationService', () => {
 
         const plan = await service.createPlan(
           mode === 'fork'
-            ? { ...input, mode, initialPrompt: undefined, adapter, savePoint, helperEnv: {} }
+            ? {
+                ...input,
+                mode,
+                initialPrompt: undefined,
+                adapter,
+                savePoint,
+                helperEnv: {},
+              }
             : mode === 'restore'
               ? { ...input, mode, initialPrompt: undefined, providerSessionId: 'original' }
               : input,
         );
         const prepared = await service.materialize(plan);
 
+        expect(storage.getProviderEnvForProject).not.toHaveBeenCalled();
         expect(prepared.config.env?.DEVCHAIN_SESSION_START_SOURCE).toBe(
           mode === 'fork' ? 'fork' : undefined,
         );
@@ -1108,9 +1234,11 @@ describe('ProviderRuntimePreparationService', () => {
       });
       codex.prepareProfile.mockResolvedValue(makePreparedCodex());
 
+      storage.getProviderEnvForProject.mockReturnValue({ FORK_TEST_PINNED: 'changed' });
       const plan = await service.createPlan({
         ...input,
         mode: 'fork',
+        providerEnv: { FORK_TEST_PINNED: 'checked' },
         adapter,
         savePoint,
         helperEnv: { CODEX_HOME: '/workspace/codex-home' },
@@ -1119,6 +1247,8 @@ describe('ProviderRuntimePreparationService', () => {
       const prepared = await service.materialize(plan);
 
       expect(plan.fork).toEqual(binding);
+      expect(prepared.config.env).toMatchObject({ FORK_TEST_PINNED: 'checked' });
+      expect(storage.getProviderEnvForProject).not.toHaveBeenCalled();
       expect(adapter.prepareForkLaunch).toHaveBeenCalledTimes(1);
       expect(adapter.prepareForkLaunch).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1174,6 +1304,7 @@ describe('ProviderRuntimePreparationService', () => {
       const plan = await service.createPlan({
         ...input,
         mode: 'fork',
+        providerEnv: null,
         adapter,
         savePoint: { providerSessionId: 'saved-thread', transcriptPath: '/rollouts/saved.jsonl' },
         helperEnv: {},

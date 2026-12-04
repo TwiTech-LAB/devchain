@@ -12,7 +12,9 @@ import {
   type ProjectReplicaScope,
   type ProjectReplicaSettingKey,
 } from '@devchain/shared';
+import { ValidationError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
+import { decodeProjectMapValue } from '../../settings/local/project-settings-slices';
 import { tryParseProviderEnv } from '../../storage/local/helpers/storage-helpers';
 import type {
   ProjectReplicaSource,
@@ -208,6 +210,8 @@ function assembleProjectReplica<S extends ProjectReplicaScope>(
       ? buildProviderInstanceTables(source, providersById, referencedProviderIds, configs, errors)
       : undefined;
 
+  // The source reader already limits the settings rows to the scope's keys.
+  const projectSettings = buildProjectSettings(source.settings, projectIds, errors);
   if (!errors.isEmpty() || !workspace) {
     return { ok: false, errors: errors.list() };
   }
@@ -222,8 +226,6 @@ function assembleProjectReplica<S extends ProjectReplicaScope>(
     }
   }
 
-  // The source reader already limits the settings rows to the scope's keys.
-  const projectSettings = buildProjectSettings(source.settings, [...projectIds]);
   const live: ProjectReplicaLiveTables = {
     projects: source.projects,
     statuses: source.statuses,
@@ -591,24 +593,26 @@ function buildCatalogRows(
 
 function buildProjectSettings(
   rows: ProjectReplicaSource['settings'],
-  projectIds: string[],
+  projectIds: ReadonlySet<string>,
+  errors: PreflightErrors,
 ): ProjectReplicaAttachTables['project_settings'] {
   const entries: ProjectReplicaAttachTables['project_settings'] = [];
   for (const row of rows) {
-    let map: unknown;
+    const key = row.key as ProjectReplicaSettingKey;
+    let map: Record<string, unknown>;
     try {
-      map = JSON.parse(row.value);
-    } catch {
-      // Unreadable maps are ignored by the settings readers too.
+      map = decodeProjectMapValue(row.value, key);
+    } catch (error) {
+      if (!(error instanceof ValidationError)) throw error;
+      errors.add({ code: 'SETTINGS_UNREADABLE', key });
       continue;
     }
-    if (typeof map !== 'object' || map === null || Array.isArray(map)) continue;
     for (const projectId of projectIds) {
-      const value = (map as Record<string, unknown>)[projectId];
+      const value = Object.hasOwn(map, projectId) ? map[projectId] : undefined;
       if (value !== undefined) {
         entries.push({
           project_id: projectId,
-          key: row.key as ProjectReplicaSettingKey,
+          key,
           value,
         });
       }

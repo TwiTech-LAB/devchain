@@ -19,6 +19,7 @@ describe('AgentTimeAccountingService', () => {
     Pick<
       EpicTimeStore,
       | 'activate'
+      | 'readIdleTimeoutMs'
       | 'listReconciliationSessionIds'
       | 'reconcileSession'
       | 'recordTaskTouch'
@@ -34,6 +35,7 @@ describe('AgentTimeAccountingService', () => {
     jest.useFakeTimers();
     store = {
       activate: jest.fn().mockResolvedValue(activation),
+      readIdleTimeoutMs: jest.fn().mockReturnValue(activation.idleTimeoutMs),
       listReconciliationSessionIds: jest.fn().mockReturnValue(['session-sweep']),
       reconcileSession: jest.fn().mockResolvedValue({
         sessionId: 'session-sweep',
@@ -85,28 +87,30 @@ describe('AgentTimeAccountingService', () => {
     expect(store.reconcileSession).toHaveBeenCalledWith(
       'session-sweep',
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       expect.any(Date),
       { forceCloseOpenSegment: true, excludedProjectIds: [] },
     );
     expect(store.processTeamBatches).toHaveBeenCalledWith(
       EPIC_TIME_DELIVERY_KEY,
-      activation.idleTimeoutMs,
       expect.any(Date),
       { excludedProjectIds: [] },
     );
 
     store.listReconciliationSessionIds.mockClear();
     store.reconcileSession.mockClear();
+    store.readIdleTimeoutMs.mockReturnValue(1_000);
     await jest.advanceTimersByTimeAsync(5_000);
     expect(store.listReconciliationSessionIds).toHaveBeenCalledTimes(1);
     expect(store.reconcileSession).toHaveBeenCalledWith(
       'session-sweep',
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       expect.any(Date),
       { forceCloseOpenSegment: false, excludedProjectIds: [] },
     );
+    await jest.advanceTimersByTimeAsync(499);
+    expect(store.listReconciliationSessionIds).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(store.listReconciliationSessionIds).toHaveBeenCalledTimes(2);
   });
 
   it('passes remote-owned projects to every sweep, hint and batch pass as exclusions', async () => {
@@ -124,12 +128,12 @@ describe('AgentTimeAccountingService', () => {
       'project-remote',
     ]);
     for (const call of store.reconcileSession.mock.calls) {
-      expect(call[4]).toEqual(expect.objectContaining({ excludedProjectIds: ['project-remote'] }));
+      expect(call[3]).toEqual(expect.objectContaining({ excludedProjectIds: ['project-remote'] }));
     }
     expect(store.reconcileSession).toHaveBeenCalledTimes(2);
     expect(store.processTeamBatches).toHaveBeenCalledTimes(3);
     for (const call of store.processTeamBatches.mock.calls) {
-      expect(call[3]).toEqual({ excludedProjectIds: ['project-remote'] });
+      expect(call[2]).toEqual({ excludedProjectIds: ['project-remote'] });
     }
   });
 

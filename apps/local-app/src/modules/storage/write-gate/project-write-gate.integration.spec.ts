@@ -4,6 +4,7 @@ import { Test, type TestingModule } from '@nestjs/testing';
 import { ProjectFrozenError, ProjectRemoteError } from '../../../common/errors/error-types';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { DB_CONNECTION } from '../db/db.provider';
+import { TransactionRunner } from '../db/transaction-runner';
 import { LocalStorageService } from '../local/local-storage.service';
 import { StorageModule } from '../storage.module';
 import { ProjectWriteGate } from './project-write-gate';
@@ -53,6 +54,21 @@ describe('ProjectWriteGate in StorageModule', () => {
       expect(gate.getFrozenAt(frozen.id)).toBe(frozenAt);
       expect(() => gate.assertWritable(frozen.id)).toThrow(ProjectFrozenError);
       expect(gate.listNonWritableProjectIds()).toEqual([frozen.id, owned.id]);
+
+      const boundStorage = module.get(LocalStorageService);
+      await expect(
+        new TransactionRunner(database.sqlite).runImmediateQueued(() =>
+          boundStorage.createStatusInTransaction({
+            projectId: frozen.id,
+            label: 'Refused',
+            color: '#123456',
+            position: 100,
+          }),
+        ),
+      ).rejects.toThrow(ProjectFrozenError);
+      expect(
+        boundStorage.listStatusesSync(frozen.id).items.map((status) => status.label),
+      ).not.toContain('Refused');
     } finally {
       await module?.close();
       database.sqlite.close();

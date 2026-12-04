@@ -61,7 +61,7 @@ export const externalMyWorkQueryKeys = {
     projectId: string,
     taskId: string,
     remoteScopeKey: string,
-    runtimeScope: 'active' | 'disabled',
+    runtimeScope: 'active' | 'recovery' | 'disabled',
   ) =>
     [
       ...externalMyWorkQueryKeys.epoch(provider, connectionEpoch),

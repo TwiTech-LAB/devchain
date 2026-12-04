@@ -55,6 +55,7 @@ describe('useTerminalResize', () => {
 
     (global as unknown as { ResizeObserver: unknown }).ResizeObserver = mockResizeObserver;
 
+    mockSocket.connected = true;
     jest.clearAllMocks();
     jest.useFakeTimers();
   });
@@ -63,13 +64,28 @@ describe('useTerminalResize', () => {
     jest.useRealTimers();
   });
 
+  function mountResize(overrides?: Partial<Parameters<typeof useTerminalResize>[0]>) {
+    const options = {
+      terminalRef: { current: mockContainerElement },
+      xtermRef: { current: mockTerminal },
+      fitAddonRef: { current: mockFitAddon },
+      sessionId: 'test-session',
+      isSubscribedRef: { current: true },
+      reportedDimensionsRef: { current: null },
+      ...overrides,
+    };
+    return renderHook(() => useTerminalResize(options));
+  }
+
+  function observeResize() {
+    const host = mockContainerElement as HTMLElement & { _resizeCallback?: ResizeObserverCallback };
+    host._resizeCallback?.([], {} as ResizeObserver);
+  }
+
   it('should debounce resize events (250ms)', () => {
-    const terminalRef = { current: mockContainerElement };
-    const xtermRef = { current: mockTerminal };
-    const fitAddonRef = { current: mockFitAddon };
     const sessionId = 'test-session';
 
-    renderHook(() => useTerminalResize(terminalRef, xtermRef, fitAddonRef, sessionId));
+    mountResize();
 
     // Trigger resize callback multiple times
     const callback = (
@@ -100,12 +116,9 @@ describe('useTerminalResize', () => {
   });
 
   it('should only emit when dimensions actually change', () => {
-    const terminalRef = { current: mockContainerElement };
-    const xtermRef = { current: mockTerminal };
-    const fitAddonRef = { current: mockFitAddon };
     const sessionId = 'test-session';
 
-    renderHook(() => useTerminalResize(terminalRef, xtermRef, fitAddonRef, sessionId));
+    mountResize();
 
     const callback = (
       mockContainerElement as HTMLElement & { _resizeCallback?: ResizeObserverCallback }
@@ -148,30 +161,14 @@ describe('useTerminalResize', () => {
     });
   });
 
-  it('should not setup observer if terminal is not ready', () => {
-    // When terminalRef.current is null, no container to observe
-    const terminalRef = { current: null };
-    const xtermRef = { current: null };
-    const fitAddonRef = { current: mockFitAddon };
-    const sessionId = 'test-session';
+  it('does not observe an absent terminal container', () => {
+    mountResize({ terminalRef: { current: null }, xtermRef: { current: null } });
 
-    renderHook(() => useTerminalResize(terminalRef, xtermRef, fitAddonRef, sessionId));
-
-    // ResizeObserver is created but observe() is not called since there's no container
-    expect(mockResizeObserver).toHaveBeenCalled();
-    const observerInstance = mockResizeObserver.mock.results[0].value;
-    expect(observerInstance.observe).not.toHaveBeenCalled();
+    expect(mockResizeObserver).not.toHaveBeenCalled();
   });
 
   it('should disconnect observer on unmount', () => {
-    const terminalRef = { current: mockContainerElement };
-    const xtermRef = { current: mockTerminal };
-    const fitAddonRef = { current: mockFitAddon };
-    const sessionId = 'test-session';
-
-    const { unmount } = renderHook(() =>
-      useTerminalResize(terminalRef, xtermRef, fitAddonRef, sessionId),
-    );
+    const { unmount } = mountResize();
 
     const observerInstance = mockResizeObserver.mock.results[0].value;
 
@@ -181,12 +178,7 @@ describe('useTerminalResize', () => {
   });
 
   it('scrolls to bottom on a non-initial resize without force-setting hasHistory', () => {
-    const terminalRef = { current: mockContainerElement };
-    const xtermRef = { current: mockTerminal };
-    const fitAddonRef = { current: mockFitAddon };
-    const sessionId = 'test-session';
-
-    renderHook(() => useTerminalResize(terminalRef, xtermRef, fitAddonRef, sessionId));
+    mountResize();
 
     const callback = (
       mockContainerElement as HTMLElement & { _resizeCallback?: ResizeObserverCallback }
@@ -224,12 +216,7 @@ describe('useTerminalResize', () => {
       get: () => null,
     });
 
-    const terminalRef = { current: mockContainerElement };
-    const xtermRef = { current: mockTerminal };
-    const fitAddonRef = { current: mockFitAddon };
-    const sessionId = 'test-session';
-
-    renderHook(() => useTerminalResize(terminalRef, xtermRef, fitAddonRef, sessionId));
+    mountResize();
 
     const callback = (
       mockContainerElement as HTMLElement & { _resizeCallback?: ResizeObserverCallback }
@@ -243,10 +230,58 @@ describe('useTerminalResize', () => {
     expect(mockSocket.emit).not.toHaveBeenCalled();
   });
 
+  it('reports the first visible fit after a subscribe that omitted the grid', () => {
+    let visible = false;
+    Object.defineProperty(mockContainerElement, 'offsetParent', {
+      configurable: true,
+      get: () => (visible ? document.body : null),
+    });
+    const onShow = jest.fn();
+    mountResize({ onShow });
+    act(() => observeResize());
+    expect(mockSocket.emit).not.toHaveBeenCalled();
+
+    visible = true;
+    act(() => observeResize());
+    expect(mockSocket.emit.mock.calls).toEqual([
+      ['terminal:resize', { sessionId: 'test-session', cols: 80, rows: 24 }],
+    ]);
+    expect(onShow).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports the current fit after dimensions changed during a seed', () => {
+    const expectingSeedRef = { current: true };
+    const seedStateRef: { current: object | null } = { current: null };
+    const { result } = mountResize({
+      expectingSeedRef,
+      seedStateRef,
+      reportedDimensionsRef: { current: { cols: 80, rows: 24 } },
+    });
+
+    Object.assign(mockTerminal, { cols: 100, rows: 30 });
+    act(() => {
+      observeResize();
+      jest.advanceTimersByTime(250);
+    });
+    expectingSeedRef.current = false;
+    seedStateRef.current = {};
+    act(() => {
+      observeResize();
+      jest.advanceTimersByTime(250);
+    });
+    expect(mockSocket.emit).not.toHaveBeenCalled();
+
+    seedStateRef.current = null;
+    act(() => {
+      result.current();
+      result.current();
+    });
+    expect(mockSocket.emit.mock.calls).toEqual([
+      ['terminal:resize', { sessionId: 'test-session', cols: 100, rows: 30 }],
+    ]);
+  });
+
   it('should emit resize via provided socket when supplied', () => {
-    const terminalRef = { current: mockContainerElement };
-    const xtermRef = { current: mockTerminal };
-    const fitAddonRef = { current: mockFitAddon };
     const sessionId = 'test-session';
     const providedSocket = {
       emit: jest.fn(),
@@ -254,16 +289,7 @@ describe('useTerminalResize', () => {
     };
     mockSocket.connected = false;
 
-    renderHook(() =>
-      useTerminalResize(
-        terminalRef,
-        xtermRef,
-        fitAddonRef,
-        sessionId,
-        undefined,
-        providedSocket as never,
-      ),
-    );
+    mountResize({ socket: providedSocket as never });
 
     const callback = (
       mockContainerElement as HTMLElement & { _resizeCallback?: ResizeObserverCallback }

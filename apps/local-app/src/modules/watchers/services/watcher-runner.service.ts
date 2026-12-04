@@ -63,7 +63,7 @@ export class WatcherRunnerService implements OnModuleInit, OnModuleDestroy {
       this.logger.info(`Found ${enabledWatchers.length} enabled watcher(s)`);
 
       for (const watcher of enabledWatchers) {
-        await this.startWatcher(watcher);
+        this.startWatcherSync(watcher);
       }
 
       this.logger.info('WatcherRunnerService initialized successfully');
@@ -110,11 +110,15 @@ export class WatcherRunnerService implements OnModuleInit, OnModuleDestroy {
       watcher = watcherOrId;
     }
 
+    this.startWatcherSync(watcher);
+  }
+
+  startWatcherSync(watcher: Watcher): void {
     const watcherId = watcher.id;
 
     // Stop existing if any
     if (this.pollIntervals.has(watcherId)) {
-      await this.stopWatcher(watcherId);
+      this.stopWatcherSync(watcherId);
     }
 
     // Cache watcher config
@@ -145,6 +149,10 @@ export class WatcherRunnerService implements OnModuleInit, OnModuleDestroy {
    * Clears polling interval and ALL related state.
    */
   async stopWatcher(watcherId: string): Promise<void> {
+    this.stopWatcherSync(watcherId);
+  }
+
+  stopWatcherSync(watcherId: string): void {
     // Clear interval
     const interval = this.pollIntervals.get(watcherId);
     if (interval) {
@@ -169,11 +177,11 @@ export class WatcherRunnerService implements OnModuleInit, OnModuleDestroy {
    */
   async restartWatcher(watcherId: string): Promise<void> {
     this.logger.debug({ watcherId }, 'Restarting watcher');
-    await this.stopWatcher(watcherId);
+    this.stopWatcherSync(watcherId);
 
     const watcher = await this.storage.getWatcher(watcherId);
     if (watcher && watcher.enabled) {
-      await this.startWatcher(watcher);
+      this.startWatcherSync(watcher);
     }
   }
 

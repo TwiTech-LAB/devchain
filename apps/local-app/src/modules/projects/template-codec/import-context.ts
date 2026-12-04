@@ -17,6 +17,7 @@
  */
 import type { ExportSchema } from '@devchain/shared';
 import type { selectProfilesForFamilies } from '../helpers/profile-mapping.helpers';
+import type { StatusIdResolver } from './status-matching';
 
 type ParsedTemplatePayload = ReturnType<typeof ExportSchema.parse>;
 
@@ -57,8 +58,9 @@ export interface ImportContextValues {
   profileNameRemapMap: Map<string, string>;
   selectedProfilesByFamily: SelectedProfilesByFamily;
   parkedByOldAgentId: Map<string, string[]>;
-  templateLabelToStatusId: Map<string, string>;
-  statusLabelToId: Map<string, string>;
+  resolveStatusId: StatusIdResolver;
+  /** Statuses that this import's status mappings deleted; written by the statuses codec. */
+  deletedStatusIds: readonly string[];
   /** Prompts created during import (id + title), consumed by initial-prompt resolution. */
   createdPrompts: Array<{ id: string; title: string }>;
   /** Watcher template id -> new watcher id; written by the watchers codec (response mapping). */

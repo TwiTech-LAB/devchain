@@ -4,6 +4,16 @@ import type { Socket } from 'socket.io-client';
 import { termLog } from '@/ui/lib/debug';
 import { resolveTerminalSocket } from '../socket';
 import type { TerminalHistorySync } from '../terminal-history-sync';
+import { isTerminalContainerVisible } from '../xterm-utils';
+
+/** The grid that a view last sent with a subscribe or a resize report. */
+export type ReportedTerminalSize = Pick<Terminal, 'cols' | 'rows'>;
+
+interface OpenTerminalSubscription {
+  socket: Socket;
+  socketId: string | undefined;
+  sessionId: string;
+}
 
 /**
  * Custom hook for managing terminal session subscription.
@@ -16,6 +26,7 @@ import type { TerminalHistorySync } from '../terminal-history-sync';
  */
 export function useTerminalSubscription(
   sessionId: string,
+  terminalRef: React.RefObject<HTMLDivElement>,
   xtermRef: React.RefObject<Terminal | null>,
   dispatchConn: React.Dispatch<{
     type:
@@ -31,12 +42,27 @@ export function useTerminalSubscription(
   historySync: TerminalHistorySync,
   socket?: Socket | null,
 ) {
-  const lastSequenceRef = useRef<number>(0);
+  const lastSequenceRef = useRef<number | null>(null);
   const isSubscribedRef = useRef<boolean>(false);
+  const openSubscriptionRef = useRef<OpenTerminalSubscription | null>(null);
   const expectingSeedRef = useRef<boolean>(false);
+  const reportedDimensionsRef = useRef<ReportedTerminalSize | null>(null);
   // Tracks whether this ChatTerminal instance has ever successfully sent a subscribe.
   // Used to decide when to request a full seed vs. replay, independent of lastSequenceRef.
   const hasEverSubscribedRef = useRef<boolean>(false);
+
+  const endSubscription = useCallback(
+    (reason: 'leave' | 'disconnect') => {
+      const open = openSubscriptionRef.current;
+      if (open && (open.sessionId !== sessionId || (socket && open.socket !== socket))) return;
+      openSubscriptionRef.current = null;
+      isSubscribedRef.current = false;
+      if (reason === 'leave' && open?.socket.connected && open.socket.id === open.socketId) {
+        open.socket.emit('terminal:unsubscribe', { sessionId: open.sessionId });
+      }
+    },
+    [sessionId, socket],
+  );
 
   /**
    * Attempts to subscribe to terminal session if all preconditions are met.
@@ -49,6 +75,10 @@ export function useTerminalSubscription(
   const attemptSubscription = useCallback(() => {
     const activeSocket = resolveTerminalSocket(socket);
     const terminal = xtermRef.current;
+    const dimensions =
+      terminal && isTerminalContainerVisible(terminalRef.current)
+        ? { cols: terminal.cols, rows: terminal.rows }
+        : null;
 
     // Guard: Check preconditions
     if (!activeSocket.connected) {
@@ -60,7 +90,7 @@ export function useTerminalSubscription(
       return false;
     }
 
-    if (!terminal || !terminal.cols || !terminal.rows) {
+    if (!terminal || (dimensions && (!dimensions.cols || !dimensions.rows))) {
       termLog('subscribe_blocked', {
         reason: 'terminal_not_ready',
         sessionId,
@@ -71,9 +101,9 @@ export function useTerminalSubscription(
       return false;
     }
 
-    if (isSubscribedRef.current) {
+    if (openSubscriptionRef.current) {
       termLog('subscribe_blocked', {
-        reason: 'already_subscribed',
+        reason: 'subscribe_already_sent',
         sessionId,
       });
       return false;
@@ -87,14 +117,12 @@ export function useTerminalSubscription(
     // even if lastSequenceRef was non-zero from a prior view.
     const isFirstAttach = !hasEverSubscribedRef.current;
 
-    // Reconnect cursor: send BOTH {sequenceEpoch, sequence} or NEITHER. The server reads a
-    // sequence without an epoch as a legacy gap and an epoch without a sequence as invalid, so the
-    // two travel together. A known domain epoch (adopted from a prior `subscribed`) means there is
-    // a domain to reconcile against; sequence 0 is a valid cursor inside it, so the epoch — not
-    // `sequence > 0` — decides whether a cursor is sent.
+    // Send the pair only when the screen has a known cursor. An ordinary nonempty seed has
+    // no capture watermark, so replay from zero could append output already in that snapshot.
     const sequenceEpoch = historySync.getSequenceEpoch();
-    const sendCursor = !isFirstAttach && sequenceEpoch !== null;
-    const lastSequenceToSend = sendCursor ? lastSequenceRef.current : undefined;
+    const lastSequence = lastSequenceRef.current;
+    const sendCursor = !isFirstAttach && sequenceEpoch !== null && lastSequence !== null;
+    const lastSequenceToSend = sendCursor ? lastSequence : undefined;
     const sequenceEpochToSend = sendCursor ? sequenceEpoch : undefined;
 
     termLog('subscribe_attempt', {
@@ -102,38 +130,34 @@ export function useTerminalSubscription(
       cols: terminal.cols,
       rows: terminal.rows,
       socketId: activeSocket.id,
-      lastSequence: lastSequenceToSend ?? 0,
+      lastSequence: lastSequenceToSend ?? null,
       sequenceEpoch: sequenceEpochToSend ?? null,
       isFirstAttach,
     });
 
-    // Mark that we're expecting a seed (only on first attach)
-    if (isFirstAttach) {
-      expectingSeedRef.current = true;
-    }
+    if (!sendCursor) expectingSeedRef.current = true;
+    reportedDimensionsRef.current = dimensions;
 
+    // The gateway can attach as soon as it receives this request, before the acknowledgement.
+    openSubscriptionRef.current = { socket: activeSocket, socketId: activeSocket.id, sessionId };
     activeSocket.emit('terminal:subscribe', {
       sessionId,
       lastSequence: lastSequenceToSend,
       sequenceEpoch: sequenceEpochToSend,
-      cols: terminal.cols,
-      rows: terminal.rows,
+      ...dimensions,
     });
-
-    // Initial authority now originates server-side at subscribe time (the gateway's
-    // claimInitialAuthority latch + TerminalSession.subscribe()'s first-subscriber grant), so
-    // the subscribe hook no longer auto-steals it. Genuine user intent (focusin) still claims
-    // authority via useTerminalFocus. Resize likewise rides the subscribe payload's cols/rows.
 
     termLog('subscribe_success', { sessionId, expectingSeed: expectingSeedRef.current });
     hasEverSubscribedRef.current = true;
     return true;
-  }, [sessionId, xtermRef, dispatchConn, historySync, socket]);
+  }, [sessionId, terminalRef, xtermRef, dispatchConn, historySync, socket]);
 
   return {
     lastSequenceRef,
     isSubscribedRef,
     expectingSeedRef,
+    reportedDimensionsRef,
     attemptSubscription,
+    endSubscription,
   };
 }

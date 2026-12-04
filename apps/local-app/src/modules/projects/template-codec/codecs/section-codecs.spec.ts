@@ -13,10 +13,7 @@ jest.mock('../../../../common/logging/logger', () => ({
 }));
 
 type SettingsMock = jest.Mocked<
-  Pick<
-    SettingsService,
-    'updateSettings' | 'getSettings' | 'setProjectPoolSettings' | 'mergeProjectTemplatePresets'
-  >
+  Pick<SettingsService, 'setProjectSettings' | 'mergeProjectTemplatePresets'>
 >;
 type StorageMock = jest.Mocked<Pick<StorageService, 'createSubscriber' | 'listAgents'>>;
 
@@ -24,9 +21,7 @@ function makeRt(
   overrides: Partial<CodecApplyRuntime> = {},
 ): CodecApplyRuntime & { settings: SettingsMock; storage: StorageMock } {
   const settings: SettingsMock = {
-    updateSettings: jest.fn().mockResolvedValue(undefined),
-    getSettings: jest.fn().mockReturnValue({}),
-    setProjectPoolSettings: jest.fn().mockResolvedValue(undefined),
+    setProjectSettings: jest.fn().mockResolvedValue(undefined),
     mergeProjectTemplatePresets: jest.fn().mockResolvedValue(undefined),
   };
   const storage: StorageMock = {
@@ -49,12 +44,12 @@ function makeRt(
 function seedCtxForSettings(opts: {
   createdPrompts: Array<{ id: string; title: string }>;
   promptIdMap?: Record<string, string>;
-  templateLabelToStatusId?: Map<string, string>;
 }): ImportContext {
   return new ImportContext({
     createdPrompts: opts.createdPrompts,
     promptIdMap: opts.promptIdMap ?? {},
-    templateLabelToStatusId: opts.templateLabelToStatusId ?? new Map(),
+    resolveStatusId: () => undefined,
+    deletedStatusIds: [],
   });
 }
 
@@ -70,8 +65,7 @@ describe('projectSettings codec — initialPrompt resolution', () => {
 
     const result = await projectSettingsCodec.apply(section, ctx, 'replace', rt);
 
-    expect(rt.settings.updateSettings).toHaveBeenCalledWith({
-      projectId: 'proj-1',
+    expect(rt.settings.setProjectSettings).toHaveBeenCalledWith('proj-1', {
       initialSessionPromptId: 'new-1',
     });
     expect(result.log).toMatchObject({ initialPromptSet: true });
@@ -93,8 +87,7 @@ describe('projectSettings codec — initialPrompt resolution', () => {
 
     const result = await projectSettingsCodec.apply(section, ctx, 'replace', rt);
 
-    expect(rt.settings.updateSettings).toHaveBeenCalledWith({
-      projectId: 'proj-1',
+    expect(rt.settings.setProjectSettings).toHaveBeenCalledWith('proj-1', {
       initialSessionPromptId: 'new-1',
     });
     expect(result.log).toMatchObject({ initialPromptSet: true });
@@ -130,8 +123,7 @@ describe('projectSettings codec — initialPrompt resolution', () => {
 
       const result = await projectSettingsCodec.apply(section, ctx, 'replace', rt);
 
-      expect(rt.settings.updateSettings).toHaveBeenCalledWith({
-        projectId: 'proj-1',
+      expect(rt.settings.setProjectSettings).toHaveBeenCalledWith('proj-1', {
         initialSessionPromptId: expectedNewId,
       });
       expect(result.log).toMatchObject({ initialPromptSet: true });
@@ -156,8 +148,7 @@ describe('projectSettings codec — initialPrompt resolution', () => {
 
     await projectSettingsCodec.apply(section, ctx, 'replace', rt);
 
-    expect(rt.settings.updateSettings).toHaveBeenCalledWith({
-      projectId: 'proj-1',
+    expect(rt.settings.setProjectSettings).toHaveBeenCalledWith('proj-1', {
       initialSessionPromptId: 'new-custom',
     });
   });
@@ -187,8 +178,7 @@ describe('projectSettings codec — initialPrompt resolution', () => {
 
     await projectSettingsCodec.apply(section, ctx, 'replace', rt);
 
-    expect(rt.settings.updateSettings).toHaveBeenCalledWith({
-      projectId: 'proj-1',
+    expect(rt.settings.setProjectSettings).toHaveBeenCalledWith('proj-1', {
       initialSessionPromptId: 'new-system',
     });
   });
@@ -211,8 +201,7 @@ describe('projectSettings codec — initialPrompt resolution', () => {
 
     await projectSettingsCodec.apply(section, ctx, 'replace', rt);
 
-    expect(rt.settings.updateSettings).toHaveBeenCalledWith({
-      projectId: 'proj-1',
+    expect(rt.settings.setProjectSettings).toHaveBeenCalledWith('proj-1', {
       initialSessionPromptId: 'new-custom',
     });
   });
@@ -228,9 +217,7 @@ describe('projectSettings codec — initialPrompt resolution', () => {
 
     const result = await projectSettingsCodec.apply(section, ctx, 'replace', rt);
 
-    expect(rt.settings.updateSettings).not.toHaveBeenCalledWith(
-      expect.objectContaining({ initialSessionPromptId: expect.anything() }),
-    );
+    expect(rt.settings.setProjectSettings).not.toHaveBeenCalled();
     expect(result.log).toMatchObject({ initialPromptSet: false });
   });
 

@@ -125,7 +125,7 @@ export const restartAgentAction: ActionDefinition = {
 
       // 4. Perform restart
       // Refuse before the terminate so a refused launch never leaves the agent stopped.
-      await sessionRuntime.verifyAgentProvider(resolvedAgentId, projectId);
+      const restartProof = await sessionRuntime.verifyAgentProvider(resolvedAgentId, projectId);
 
       // Terminate and launch each acquire the per-agent lock internally and in
       // sequence. Never wrap restart in an outer/composite lock: the coordinator
@@ -160,7 +160,7 @@ export const restartAgentAction: ActionDefinition = {
         // epicId intentionally omitted for independent session
         options: { silent: true },
       };
-      const newSession = await sessionRuntime.launch(launchData);
+      const newSession = await sessionRuntime.launch(launchData, restartProof);
 
       const result = {
         previousSessionId,

@@ -25,7 +25,7 @@ export class WorktreeStorageDelegate extends BaseStorageDelegate implements Work
     if (!Number.isSafeInteger(maxWorktrees) || maxWorktrees < 0) {
       throw new ValidationError('Worktree cap must be a non-negative integer.');
     }
-    return this.txRunner.runImmediateAsync(async () => {
+    return this.txRunner.runImmediateQueued(() => {
       const { count } = this.db
         .select({ count: sql<number>`count(*)` })
         .from(worktrees)

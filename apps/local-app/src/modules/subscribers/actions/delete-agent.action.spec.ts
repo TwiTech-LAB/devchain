@@ -468,27 +468,25 @@ describe('DeleteAgentAction', () => {
     expect(result.error).toContain('Agent Parked is disabled');
   });
 
-  it('reports preset cleanup failure after recording the committed agent deletion', async () => {
+  it('reports a preset write failure as a failed deletion', async () => {
     const target = makeAgent('target-id', 'Target Name');
     storage.getAgentByName.mockResolvedValue(target);
-    teamsService.deleteAgentForAutomation.mockResolvedValue({
-      presetCleanupError: 'preset write failed',
-    });
+    teamsService.deleteAgentForAutomation.mockRejectedValue(new Error('preset write failed'));
 
     const result = await deleteAgentAction.execute(context, { agentName: 'Target Name' });
     const data = result.data as DeleteAgentResultData;
 
     expect(result).toMatchObject({ success: false, retryable: false });
-    expect(data.deleted).toEqual([{ id: 'target-id', name: 'Target Name' }]);
+    expect(data.deleted).toEqual([]);
     expect(data.failed).toEqual([
       {
         id: 'target-id',
         name: 'Target Name',
-        stage: 'preset_cleanup',
-        error: 'agent deleted, but project preset cleanup failed (preset write failed)',
+        stage: 'deletion',
+        error: 'deletion failed (preset write failed)',
       },
     ]);
-    expect(result.error).toContain('Deleted (1): "Target Name" [target-id]');
+    expect(result.error).toContain('Deleted (0): none');
     expect(result.error).toContain('Failed (1): "Target Name" [target-id]');
     expect(result.error).toContain('preset write failed');
   });

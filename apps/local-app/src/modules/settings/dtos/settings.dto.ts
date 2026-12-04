@@ -1,16 +1,24 @@
 import { z } from 'zod';
 import { PresetTeamConfigsSchema, ProviderUsageSettingsSchema } from '@devchain/shared';
 import {
-  MIN_TERMINAL_SCROLLBACK,
+  MAX_ACTIVITY_IDLE_TIMEOUT_MS,
+  MAX_MESSAGE_POOL_DELAY_MS,
+  MAX_MESSAGE_POOL_MAX_MESSAGES,
+  MAX_MESSAGE_POOL_MAX_WAIT_MS,
   MAX_TERMINAL_SCROLLBACK,
-} from '../../../common/constants/terminal';
+  MAX_TERMINAL_SEED_MAX_BYTES,
+  MIN_ACTIVITY_IDLE_TIMEOUT_MS,
+  MIN_MESSAGE_POOL_DELAY_MS,
+  MIN_MESSAGE_POOL_MAX_MESSAGES,
+  MIN_MESSAGE_POOL_MAX_WAIT_MS,
+  MIN_TERMINAL_SCROLLBACK,
+  MIN_TERMINAL_SEED_MAX_BYTES,
+  TERMINAL_INPUT_MODES,
+} from '../services/settings.constants';
 
 const EventTemplateSchema = z.object({
   template: z.string().nullable().optional(),
 });
-
-// Terminal input modes (exposed in Settings API)
-export const TERMINAL_INPUT_MODES = ['form', 'tty'] as const;
 
 const EventsSettingsSchema = z.object({
   epicAssigned: EventTemplateSchema.optional(),
@@ -30,8 +38,8 @@ const TerminalSettingsSchema = z.object({
     .number()
     .int()
     .positive()
-    .min(64 * 1024)
-    .max(4 * 1024 * 1024)
+    .min(MIN_TERMINAL_SEED_MAX_BYTES)
+    .max(MAX_TERMINAL_SEED_MAX_BYTES)
     .optional(),
   inputMode: z.enum(TERMINAL_INPUT_MODES).optional(),
   suppressCtrlCWithSelection: z.boolean().optional(),
@@ -99,30 +107,40 @@ const CloudSettingsSchema = z.object({
 });
 
 // Message pool settings for batching messages to agent sessions
-const MessagePoolSettingsSchema = z.object({
+const MessagePoolConfigSchema = z.object({
   // Whether message pooling is enabled (default: true)
   enabled: z.boolean().optional(),
   // Debounce delay before flushing in milliseconds (default: 10000)
-  delayMs: z.number().int().positive().min(1000).max(60000).optional(),
+  delayMs: z
+    .number()
+    .int()
+    .positive()
+    .min(MIN_MESSAGE_POOL_DELAY_MS)
+    .max(MAX_MESSAGE_POOL_DELAY_MS)
+    .optional(),
   // Maximum wait time from first enqueue in milliseconds (default: 30000)
-  maxWaitMs: z.number().int().positive().min(5000).max(120000).optional(),
+  maxWaitMs: z
+    .number()
+    .int()
+    .positive()
+    .min(MIN_MESSAGE_POOL_MAX_WAIT_MS)
+    .max(MAX_MESSAGE_POOL_MAX_WAIT_MS)
+    .optional(),
   // Maximum messages before forced flush (default: 10)
-  maxMessages: z.number().int().positive().min(1).max(100).optional(),
+  maxMessages: z
+    .number()
+    .int()
+    .positive()
+    .min(MIN_MESSAGE_POOL_MAX_MESSAGES)
+    .max(MAX_MESSAGE_POOL_MAX_MESSAGES)
+    .optional(),
   // Separator between concatenated messages (default: '\n---\n')
   separator: z.string().max(100).optional(),
+});
+
+const MessagePoolSettingsSchema = MessagePoolConfigSchema.extend({
   // Per-project overrides: projectId -> pool settings
-  projects: z
-    .record(
-      z.string(),
-      z.object({
-        enabled: z.boolean().optional(),
-        delayMs: z.number().int().positive().min(1000).max(60000).optional(),
-        maxWaitMs: z.number().int().positive().min(5000).max(120000).optional(),
-        maxMessages: z.number().int().positive().min(1).max(100).optional(),
-        separator: z.string().max(100).optional(),
-      }),
-    )
-    .optional(),
+  projects: z.record(z.string(), MessagePoolConfigSchema).optional(),
 });
 
 // Messaging delivery settings
@@ -148,8 +166,8 @@ export const SettingsSchema = z.object({
         .number()
         .int()
         .positive()
-        .min(1000)
-        .max(24 * 60 * 60 * 1000)
+        .min(MIN_ACTIVITY_IDLE_TIMEOUT_MS)
+        .max(MAX_ACTIVITY_IDLE_TIMEOUT_MS)
         .optional(),
     })
     .optional(),
@@ -176,7 +194,6 @@ export type SettingsDto = z.infer<typeof SettingsSchema>;
 export type MessagePoolSettingsDto = z.infer<typeof MessagePoolSettingsSchema>;
 export type MessagingSettingsDto = z.infer<typeof MessagingSettingsSchema>;
 export type TerminalSettingsDto = z.infer<typeof TerminalSettingsSchema>;
-export type TerminalInputMode = (typeof TERMINAL_INPUT_MODES)[number];
 export type RegistryTemplateMetadataDto = z.infer<typeof RegistryTemplateMetadataSchema>;
 export type RegistryConfigDto = z.infer<typeof RegistryConfigSchema>;
 export type TemplatePresetAgentConfigDto = z.infer<typeof TemplatePresetAgentConfigSchema>;

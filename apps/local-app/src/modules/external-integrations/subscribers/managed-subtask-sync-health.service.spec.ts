@@ -94,7 +94,7 @@ describe('ManagedSubtaskSyncHealthService', () => {
 
   it('returns bounded provider health without credentials or handler internals', async () => {
     storage.listExternalManagedSubtaskLinksByConnection.mockResolvedValue([
-      row(),
+      row({ operationPhase: 'dispatch_admitted' }),
       row({
         id: '22222222-2222-4222-8222-222222222222',
         operationPhase: 'needs_attention',
@@ -111,8 +111,8 @@ describe('ManagedSubtaskSyncHealthService', () => {
       status: 'orphan_risk',
       counts: {
         total: 2,
-        pending: 0,
-        outcomeUnknown: 1,
+        pending: 1,
+        outcomeUnknown: 0,
         needsAttention: 1,
         orphanRisk: 1,
       },
@@ -122,7 +122,7 @@ describe('ManagedSubtaskSyncHealthService', () => {
           canRetry: false,
           openInSourceUrl: 'https://app.clickup.com/t/remote-task',
         }),
-        expect.objectContaining({ canVerify: true, canRetry: false }),
+        expect.objectContaining({ canVerify: false, canRetry: false }),
       ],
     });
     expect(JSON.stringify(result)).not.toMatch(/secret-token|delivery_key|handler/i);

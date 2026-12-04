@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   ScheduledEpicStorage,
   ListResult,
@@ -15,13 +16,20 @@ import type {
   CreateScheduledEpicRun,
   UpdateScheduledEpicRun,
 } from '../../models/domain.models';
-import { and as andSync, eq as eqSync } from 'drizzle-orm';
+import {
+  and as andSync,
+  count,
+  eq as eqSync,
+  inArray as inArraySync,
+  isNull,
+  sql,
+} from 'drizzle-orm';
 import {
   NotFoundError,
   ConflictError,
   OptimisticLockError,
 } from '../../../../common/errors/error-types';
-import { scheduledEpics as scheduledEpicsTable } from '../../db/schema';
+import { scheduledEpicRuns, scheduledEpics as scheduledEpicsTable } from '../../db/schema';
 import { normalizeListOptions } from '../helpers/storage-helpers';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 
@@ -45,9 +53,14 @@ export class ScheduledEpicStorageDelegate
   }
 
   async createScheduledEpic(data: CreateScheduledEpic): Promise<ScheduledEpic> {
-    const { randomUUID } = await import('crypto');
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.createScheduledEpicInTransaction(data),
+    );
+  }
+
+  createScheduledEpicInTransaction(data: CreateScheduledEpic): ScheduledEpic {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
-    const { scheduledEpics } = await import('../../db/schema');
 
     const id = randomUUID();
     const record: ScheduledEpic = {
@@ -74,29 +87,32 @@ export class ScheduledEpicStorageDelegate
       updatedAt: now,
     };
 
-    await this.db.insert(scheduledEpics).values({
-      id: record.id,
-      projectId: record.projectId,
-      name: record.name,
-      cronExpression: record.cronExpression,
-      timezone: record.timezone,
-      enabled: record.enabled,
-      titleTemplate: record.titleTemplate,
-      descriptionTemplate: record.descriptionTemplate,
-      templateStatusId: record.templateStatusId,
-      templateParentEpicId: record.templateParentEpicId,
-      templateAgentId: record.templateAgentId,
-      templateTags: record.templateTags,
-      allowOverlap: record.allowOverlap,
-      missedRunPolicy: record.missedRunPolicy,
-      configVersion: record.configVersion,
-      nextRunAt: record.nextRunAt,
-      lastRunAt: record.lastRunAt,
-      lastRunStatus: record.lastRunStatus,
-      lastError: record.lastError,
-      createdAt: record.createdAt,
-      updatedAt: record.updatedAt,
-    });
+    this.db
+      .insert(scheduledEpicsTable)
+      .values({
+        id: record.id,
+        projectId: record.projectId,
+        name: record.name,
+        cronExpression: record.cronExpression,
+        timezone: record.timezone,
+        enabled: record.enabled,
+        titleTemplate: record.titleTemplate,
+        descriptionTemplate: record.descriptionTemplate,
+        templateStatusId: record.templateStatusId,
+        templateParentEpicId: record.templateParentEpicId,
+        templateAgentId: record.templateAgentId,
+        templateTags: record.templateTags,
+        allowOverlap: record.allowOverlap,
+        missedRunPolicy: record.missedRunPolicy,
+        configVersion: record.configVersion,
+        nextRunAt: record.nextRunAt,
+        lastRunAt: record.lastRunAt,
+        lastRunStatus: record.lastRunStatus,
+        lastError: record.lastError,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      })
+      .run();
 
     return record;
   }
@@ -105,7 +121,7 @@ export class ScheduledEpicStorageDelegate
     return this.getScheduledEpicSync(id);
   }
 
-  private getScheduledEpicSync(id: string): ScheduledEpic {
+  getScheduledEpicSync(id: string): ScheduledEpic {
     const row = this.db
       .select()
       .from(scheduledEpicsTable)
@@ -124,31 +140,40 @@ export class ScheduledEpicStorageDelegate
     projectId: string,
     options: ListScheduledEpicsOptions = {},
   ): Promise<ListResult<ScheduledEpic>> {
-    const { scheduledEpics } = await import('../../db/schema');
-    const { eq, and, count } = await import('drizzle-orm');
+    return this.listScheduledEpicsSync(projectId, options);
+  }
 
-    const { limit, offset } = normalizeListOptions(options);
+  listScheduledEpicsSync(
+    projectId: string,
+    options: ListScheduledEpicsOptions = {},
+  ): ListResult<ScheduledEpic> {
+    // Export and replacement use the same full-project read for schedules.
+    const maxLimit = options.limit === Number.MAX_SAFE_INTEGER ? options.limit : undefined;
+    const { limit, offset } = normalizeListOptions(options, { maxLimit });
 
-    const conditions = [eq(scheduledEpics.projectId, projectId)];
+    const conditions = [eqSync(scheduledEpicsTable.projectId, projectId)];
     if (options.enabled !== undefined) {
-      conditions.push(eq(scheduledEpics.enabled, options.enabled));
+      conditions.push(eqSync(scheduledEpicsTable.enabled, options.enabled));
     }
-    const where = conditions.length === 1 ? conditions[0]! : and(...conditions)!;
+    const where = conditions.length === 1 ? conditions[0]! : andSync(...conditions)!;
 
-    const [rows, totalResult] = await Promise.all([
-      this.db
-        .select()
-        .from(scheduledEpics)
-        .where(where)
-        .limit(limit)
-        .offset(offset)
-        .orderBy(scheduledEpics.createdAt),
-      this.db.select({ count: count() }).from(scheduledEpics).where(where),
-    ]);
+    const rows = this.db
+      .select()
+      .from(scheduledEpicsTable)
+      .where(where)
+      .limit(limit)
+      .offset(offset)
+      .orderBy(scheduledEpicsTable.createdAt, sql`${scheduledEpicsTable}.rowid`)
+      .all();
+    const totalResult = this.db
+      .select({ count: count() })
+      .from(scheduledEpicsTable)
+      .where(where)
+      .get();
 
     return {
       items: rows.map((r) => this.mapScheduledEpicRow(r as unknown as Record<string, unknown>)),
-      total: totalResult[0]?.count ?? 0,
+      total: totalResult?.count ?? 0,
       limit,
       offset,
     };
@@ -160,8 +185,19 @@ export class ScheduledEpicStorageDelegate
     expectedVersion: number,
     options?: UpdateScheduledEpicOptions,
   ): Promise<ScheduledEpic> {
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.updateScheduledEpicInTransaction(id, data, expectedVersion, options),
+    );
+  }
+
+  updateScheduledEpicInTransaction(
+    id: string,
+    data: UpdateScheduledEpic,
+    expectedVersion: number,
+    options?: UpdateScheduledEpicOptions,
+  ): ScheduledEpic {
     try {
-      return await this.versionedMutationExecutor.execute({
+      return this.versionedMutationExecutor.executeInTransaction({
         resource: 'ScheduledEpic',
         id,
         expectedVersion,
@@ -217,9 +253,12 @@ export class ScheduledEpicStorageDelegate
   }
 
   async deleteScheduledEpic(id: string): Promise<void> {
-    const { scheduledEpics } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    await this.db.delete(scheduledEpics).where(eq(scheduledEpics.id, id));
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.deleteScheduledEpicInTransaction(id));
+  }
+
+  deleteScheduledEpicInTransaction(id: string): void {
+    this.txRunner.assertActiveOwnership();
+    this.db.delete(scheduledEpicsTable).where(eqSync(scheduledEpicsTable.id, id)).run();
   }
 
   async updateScheduledEpicRuntimeState(
@@ -238,6 +277,30 @@ export class ScheduledEpicStorageDelegate
       .where(eq(scheduledEpics.id, id));
 
     return this.getScheduledEpic(id);
+  }
+
+  async advanceScheduledEpicCursor(
+    id: string,
+    observed: Pick<ScheduledEpic, 'cronExpression' | 'timezone' | 'nextRunAt'>,
+    nextRunAt: string | null,
+  ): Promise<boolean> {
+    const table = scheduledEpicsTable;
+    const { changes } = this.db
+      .update(table)
+      .set({ nextRunAt, updatedAt: new Date().toISOString() })
+      .where(
+        andSync(
+          eqSync(table.id, id),
+          eqSync(table.enabled, true),
+          eqSync(table.cronExpression, observed.cronExpression),
+          eqSync(table.timezone, observed.timezone),
+          observed.nextRunAt === null
+            ? isNull(table.nextRunAt)
+            : eqSync(table.nextRunAt, observed.nextRunAt),
+        ),
+      )
+      .run();
+    return changes === 1;
   }
 
   async listDueScheduledEpics(projectId: string, before: string): Promise<ScheduledEpic[]> {
@@ -369,6 +432,23 @@ export class ScheduledEpicStorageDelegate
       limit,
       offset,
     };
+  }
+
+  listProjectOpenScheduledEpicRunsSync(
+    projectId: string,
+  ): Array<Pick<ScheduledEpicRun, 'id' | 'scheduleId'>> {
+    return this.db
+      .select({ id: scheduledEpicRuns.id, scheduleId: scheduledEpicRuns.scheduleId })
+      .from(scheduledEpicsTable)
+      .innerJoin(scheduledEpicRuns, eqSync(scheduledEpicRuns.scheduleId, scheduledEpicsTable.id))
+      .where(
+        andSync(
+          eqSync(scheduledEpicsTable.projectId, projectId),
+          inArraySync(scheduledEpicRuns.status, ['pending', 'running']),
+        ),
+      )
+      .orderBy(scheduledEpicRuns.id)
+      .all();
   }
 
   async claimScheduledEpicRun(runId: string): Promise<ClaimRunResult> {

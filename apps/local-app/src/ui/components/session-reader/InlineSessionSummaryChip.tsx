@@ -170,7 +170,7 @@ export function InlineSessionSummaryChip({
     windowPct > 80 ? 'bg-destructive' : windowPct > 50 ? 'bg-status-warn' : 'bg-primary/60';
 
   const parts: React.ReactNode[] = [
-    <span key="model" className="max-w-[120px] truncate" title={metrics.primaryModel}>
+    <span key="model" title={metrics.primaryModel}>
       {metrics.primaryModel}
     </span>,
     ...(visibleItems.tokens
@@ -189,7 +189,7 @@ export function InlineSessionSummaryChip({
       : []),
     ...(visibleItems.context
       ? [
-          <span key="context" className="inline-flex items-center gap-1">
+          <span key="context" className="inline-flex items-center gap-1 align-middle">
             <span className="tabular-nums">{formattedWindowPct}</span>
             <span
               className="inline-block h-1.5 w-10 overflow-hidden rounded-full bg-muted/60"
@@ -245,20 +245,20 @@ export function InlineSessionSummaryChip({
             onClick={handleClick}
             aria-label={ariaLabel}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border border-border/60 bg-muted/50 px-2.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              'inline-flex min-w-0 items-center gap-1.5 rounded-full border border-border/60 bg-muted/50 px-2.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-muted/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
               className,
             )}
           >
             <span
               className={cn(
-                'inline-block h-1.5 w-1.5 rounded-full',
+                'inline-block h-1.5 w-1.5 shrink-0 rounded-full',
                 metrics.isOngoing
                   ? 'bg-status-ok animate-activity-pulse'
                   : 'bg-muted-foreground/50',
               )}
               aria-hidden="true"
             />
-            {inlineParts}
+            <span className="min-w-0 truncate space-x-1.5 text-left">{inlineParts}</span>
           </button>
         </TooltipTrigger>
         <TooltipContent align="end" className="w-64 p-3">

@@ -1,6 +1,15 @@
+import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { Test } from '@nestjs/testing';
+import { TemplateCacheService } from '../../registry/services/template-cache.service';
+import { UnifiedTemplateService } from '../../registry/services/unified-template.service';
+import { SettingsService } from '../../settings/services/settings.service';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
+import { mockReplaceStorage } from '../testing/mock-replace-storage';
 import { importProjectWithHelper } from './project-import';
 import { preserveImportedEnv } from './profile-mapping.helpers';
+import { createMockSessionPlanCounts } from '../../../../test/factories';
 
 jest.mock('../../../common/logging/logger', () => ({
   createLogger: () => ({ info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() }),
@@ -39,8 +48,7 @@ describe('preserveImportedEnv', () => {
   });
 });
 
-// ─── importProjectWithHelper — session preservation ────────────────────────
-describe('importProjectWithHelper — session preservation', () => {
+describe('importProjectWithHelper', () => {
   // Fixed template-level IDs used across tests
   const PROFILE_TPL_ID = '11111111-1111-1111-1111-111111111111';
   const AGENT_TPL_1_ID = '22222222-2222-2222-2222-222222222221';
@@ -73,107 +81,226 @@ describe('importProjectWithHelper — session preservation', () => {
   // Storage mock factory — all methods return sensible defaults; pass overrides to customise
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const makeStorage = (overrides: Record<string, jest.Mock> = {}): Record<string, jest.Mock> => ({
-    listProviders: jest.fn().mockResolvedValue({
+    listProviders: jest.fn().mockReturnValue({
       items: [{ id: 'provider-claude', name: 'claude' }],
       total: 1,
       limit: 100,
       offset: 0,
     }),
-    listPrompts: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
-    listAgentProfiles: jest
-      .fn()
-      .mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
-    listAgents: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
-    listStatuses: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
-    listWatchers: jest.fn().mockResolvedValue([]),
-    listSubscribers: jest.fn().mockResolvedValue([]),
-    listScheduledEpics: jest.fn().mockResolvedValue({ items: [], total: 0 }),
-    listEpics: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
-    countEpicsByStatus: jest.fn().mockResolvedValue(0),
-    deleteAgent: jest.fn().mockResolvedValue(undefined),
-    deleteAgentProfile: jest.fn().mockResolvedValue(undefined),
-    deletePrompt: jest.fn().mockResolvedValue(undefined),
-    deleteStatus: jest.fn().mockResolvedValue(undefined),
-    updateStatus: jest.fn().mockImplementation(async (id: string) => ({ id })),
-    deleteSubscriber: jest.fn().mockResolvedValue(undefined),
-    deleteScheduledEpic: jest.fn().mockResolvedValue(undefined),
-    createAgentProfile: jest.fn().mockImplementation(async (data: { name: string }) => ({
+    listPrompts: jest.fn().mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+    listAgentProfiles: jest.fn().mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+    listAgents: jest.fn().mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+    listStatuses: jest.fn().mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+    listWatchers: jest.fn().mockReturnValue([]),
+    listSubscribers: jest.fn().mockReturnValue([]),
+    listScheduledEpics: jest.fn().mockReturnValue({ items: [], total: 0 }),
+    listEpics: jest.fn().mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+    countEpicsByStatus: jest.fn().mockReturnValue(0),
+    deleteAgent: jest.fn().mockReturnValue(undefined),
+    deleteAgentProfile: jest.fn().mockReturnValue(undefined),
+    deletePrompt: jest.fn().mockReturnValue(undefined),
+    deleteStatus: jest.fn().mockReturnValue(undefined),
+    updateStatus: jest.fn().mockImplementation((id: string) => ({ id })),
+    deleteSubscriber: jest.fn().mockReturnValue(undefined),
+    deleteScheduledEpic: jest.fn().mockReturnValue(undefined),
+    createAgentProfile: jest.fn().mockImplementation((data: { name: string }) => ({
       id: `new-profile-${data.name.toLowerCase().replace(/\s+/g, '-')}`,
       ...data,
     })),
-    createProfileProviderConfig: jest
-      .fn()
-      .mockImplementation(async (data: { profileId: string }) => ({
-        id: `new-config-${data.profileId}`,
-      })),
-    createAgent: jest.fn().mockImplementation(async (data: { name: string }) => ({
+    createProfileProviderConfig: jest.fn().mockImplementation((data: { profileId: string }) => ({
+      id: `new-config-${data.profileId}`,
+    })),
+    createAgent: jest.fn().mockImplementation((data: { name: string }) => ({
       id: `new-agent-${data.name.trim().toLowerCase().replace(/\s+/g, '-')}`,
       ...data,
     })),
-    createPrompt: jest.fn().mockImplementation(async (data: { title: string }) => ({
+    createPrompt: jest.fn().mockImplementation((data: { title: string }) => ({
       id: `new-prompt-${data.title}`,
       ...data,
     })),
-    createStatus: jest.fn().mockImplementation(async (data: { label: string }) => ({
+    createStatus: jest.fn().mockImplementation((data: { label: string }) => ({
       id: `new-status-${data.label}`,
       ...data,
     })),
-    parkSessionsFromAgents: jest.fn().mockResolvedValue(new Map()),
-    applySessionPlan: jest.fn().mockResolvedValue(undefined),
-    updateProvider: jest.fn().mockResolvedValue(undefined),
-    updateEpic: jest.fn().mockResolvedValue(undefined),
-    listProvidersByIds: jest.fn().mockResolvedValue([]),
-    listProviderModelsByProviderIds: jest.fn().mockResolvedValue([]),
-    bulkCreateProviderModels: jest.fn().mockResolvedValue({ added: [], existing: [] }),
-    listProfileProviderConfigsByProfile: jest.fn().mockResolvedValue([]),
+    parkSessionsFromAgents: jest.fn().mockReturnValue(new Map()),
+    applySessionPlan: jest.fn().mockReturnValue(createMockSessionPlanCounts()),
+    mergeProviderSettings: jest.fn().mockReturnValue(false),
+    updateEpic: jest.fn().mockReturnValue(undefined),
+    updateAgent: jest.fn(),
+    listProvidersByIds: jest.fn().mockReturnValue([]),
+    listProviderModelsByProviderIds: jest.fn().mockReturnValue([]),
+    bulkCreateProviderModels: jest.fn().mockReturnValue({ added: [], existing: [] }),
+    listProfileProviderConfigsByProfile: jest.fn().mockReturnValue([]),
     ...overrides,
   });
 
-  // Deps factory — wires the storage mock into the full ImportProjectDeps shape
   const makeDeps = (
     storage: ReturnType<typeof makeStorage>,
     sessionsMock = jest.fn().mockReturnValue([]),
-  ) => ({
-    storage: storage as unknown as StorageService,
-    sessions: { getActiveSessionsForProject: sessionsMock },
-    settings: {
-      updateSettings: jest.fn().mockResolvedValue(undefined),
-      setProjectTemplateMetadata: jest.fn().mockResolvedValue(undefined),
-      mergeProjectTemplatePresets: jest.fn().mockResolvedValue(undefined),
-    } as unknown as import('../../settings/services/settings.service').SettingsService,
-    watchersService: { deleteWatcher: jest.fn().mockResolvedValue(undefined) },
-    unifiedTemplateService: {
-      getBundledTemplate: jest.fn().mockImplementation(() => {
-        throw new Error('not bundled');
-      }),
-    },
-    computeFamilyAlternatives: jest
-      .fn()
-      .mockResolvedValue({ alternatives: [], missingProviders: [], canImport: true }),
-    createWatchersFromPayload: jest.fn().mockResolvedValue({ created: 0, watcherIdMap: {} }),
-    createSubscribersFromPayload: jest.fn().mockResolvedValue({ created: 0, subscriberIdMap: {} }),
-    applyProjectSettings: jest.fn().mockResolvedValue({ initialPromptSet: false }),
-    getImportErrorMessage: jest.fn().mockImplementation((e: unknown) => String(e)),
-    applyAgentConfigs: jest.fn().mockResolvedValue({ applied: 0, warnings: [] }),
-    applyPreset: jest.fn().mockResolvedValue({ applied: 0, warnings: [], teamsApplied: 0 }),
+  ) => {
+    let projectPresets: unknown[] = [];
+    const applyAgentConfigs = storage.updateAgent;
+    const applyPreset = jest.fn().mockImplementation(() => projectPresets);
+    const mergeProjectTemplatePresets = jest.fn((_projectId, presets: unknown[]) => {
+      projectPresets = presets;
+    });
+    return {
+      storage: mockReplaceStorage(storage) as unknown as StorageService,
+      gate: { assertWritable: jest.fn() },
+      sessions: { getActiveSessionsForProject: sessionsMock },
+      settings: {
+        assertProjectMapsReadable: jest.fn(),
+        readTemplatePlanSettings: jest.fn().mockReturnValue({}),
+        readStoredProjectPresets: jest.fn(),
+        setProjectSettingsInTransaction: jest.fn(),
+        getAutoCleanStatusIds: jest.fn().mockReturnValue([]),
+        setProjectTemplateMetadataInTransaction: jest.fn(),
+        mergeProjectTemplatePresetsInTransaction: mergeProjectTemplatePresets,
+        getProjectPresets: applyPreset,
+        setProjectActivePresetInTransaction: jest.fn(),
+      } as unknown as import('../../settings/services/settings.service').SettingsService,
+      watchersService: {
+        createWatcherInTransaction: jest.fn(),
+        deleteWatcherInTransaction: jest.fn(),
+      },
+      teamsService: {
+        listTeamsSync: jest.fn().mockReturnValue({ items: [] }),
+        getTeamSync: jest.fn().mockReturnValue(null),
+        deleteTeamsByProjectInTransaction: jest.fn(),
+        createTeamInTransaction: jest.fn(),
+        applyPresetTeamSelectionsInTransaction: jest.fn(),
+        listTeams: jest.fn().mockReturnValue({ items: [] }),
+        getTeam: jest.fn().mockReturnValue(null),
+        createTeam: jest.fn(),
+        deleteTeamsByIds: jest.fn(),
+      },
+      unifiedTemplateService: {
+        hasVersion: jest.fn().mockReturnValue(false),
+        getBundledTemplate: jest.fn().mockImplementation(() => {
+          throw new Error('not bundled');
+        }),
+      },
+      computeFamilyAlternatives: jest
+        .fn()
+        .mockReturnValue({ alternatives: [], missingProviders: [], canImport: true }),
+      getImportErrorMessage: jest.fn().mockImplementation((e: unknown) => String(e)),
+      applyAgentConfigs,
+      applyPreset,
+    };
+  };
+
+  // The import helper exercises metadata recording with the real cache lookup without a database.
+  describe('template source detection', () => {
+    const bundledSlug = 'teams-dev';
+    const cachedVersion = '2.0.0';
+
+    it.each([
+      { scenario: 'the exact version is cached', source: 'registry', version: cachedVersion },
+      { scenario: 'only a different version is cached', source: 'bundled', version: '1.0.0' },
+      { scenario: 'the bundled export has no version', source: 'bundled' },
+      {
+        scenario: 'the slug is not bundled and has no version',
+        source: 'registry',
+        slug: 'registry-only',
+      },
+      {
+        scenario: 'the slug is not bundled and the version is uncached',
+        source: 'registry',
+        slug: 'registry-only',
+        version: '1.0.0',
+      },
+      {
+        scenario: 'both lookups reject the slug',
+        source: 'registry',
+        slug: 'invalid/slug',
+        version: cachedVersion,
+      },
+      {
+        scenario: 'the cache lookup throws',
+        source: 'bundled',
+        version: cachedVersion,
+        corruptCache: true,
+      },
+    ])(
+      'records $source when $scenario',
+      async ({ source, slug = bundledSlug, version, corruptCache }) => {
+        const cacheDir = await mkdtemp(join(tmpdir(), 'project-import-cache-'));
+
+        try {
+          if (corruptCache) {
+            await writeFile(
+              join(cacheDir, 'index.json'),
+              JSON.stringify({ templates: { [bundledSlug]: { versions: null } } }),
+            );
+          }
+
+          const module = await Test.createTestingModule({
+            providers: [
+              UnifiedTemplateService,
+              TemplateCacheService,
+              { provide: SettingsService, useValue: { getRegistryConfig: () => ({ cacheDir }) } },
+            ],
+          }).compile();
+          try {
+            await module.init();
+            if (!corruptCache) {
+              await module
+                .get(TemplateCacheService)
+                .saveTemplate(
+                  bundledSlug,
+                  cachedVersion,
+                  { _manifest: { name: 'Teams Dev', slug: bundledSlug, version: cachedVersion } },
+                  { cachedAt: '2026-01-01T00:00:00Z', checksum: 'test-checksum', size: 100 },
+                );
+            }
+
+            const deps = makeDeps(makeStorage());
+            const result = await importProjectWithHelper(
+              {
+                projectId: PROJECT_ID,
+                payload: { _manifest: { name: 'Imported Template', slug, version } },
+              },
+              { ...deps, unifiedTemplateService: module.get(UnifiedTemplateService) },
+            );
+
+            expect(result).toMatchObject({ success: true });
+            expect(deps.settings.setProjectTemplateMetadataInTransaction).toHaveBeenCalledWith(
+              PROJECT_ID,
+              {
+                templateSlug: slug,
+                source,
+                installedVersion: version ?? null,
+                registryUrl: null,
+                installedAt: expect.any(String),
+              },
+            );
+          } finally {
+            await module.close();
+          }
+        } finally {
+          await rm(cacheDir, { recursive: true, force: true });
+        }
+      },
+    );
   });
 
   it('(a) preserves sessions when old agent name matches new template agent name', async () => {
     const storage = makeStorage({
-      listAgentProfiles: jest.fn().mockResolvedValue({
+      listAgentProfiles: jest.fn().mockReturnValue({
         items: [{ id: 'old-profile-1', name: 'Default Profile' }],
         total: 1,
         limit: 10000,
         offset: 0,
       }),
-      listAgents: jest.fn().mockResolvedValue({
+      listAgents: jest.fn().mockReturnValue({
         items: [{ id: 'old-agent-1', name: 'Coder', profileId: 'old-profile-1' }],
         total: 1,
         limit: 10000,
         offset: 0,
       }),
-      parkSessionsFromAgents: jest.fn().mockResolvedValue(new Map([['old-agent-1', ['sess-1']]])),
-      createAgent: jest.fn().mockResolvedValue({ id: 'new-coder-id', name: 'Coder' }),
+      applySessionPlan: jest.fn().mockReturnValue({ byName: 1, byFamily: 0, deleted: 0 }),
+      parkSessionsFromAgents: jest.fn().mockReturnValue(new Map([['old-agent-1', ['sess-1']]])),
+      createAgent: jest.fn().mockReturnValue({ id: 'new-coder-id', name: 'Coder' }),
     });
     const deps = makeDeps(storage);
 
@@ -189,14 +316,19 @@ describe('importProjectWithHelper — session preservation', () => {
     expect(storage.applySessionPlan).toHaveBeenCalledWith(
       [{ sessionId: 'sess-1', newAgentId: 'new-coder-id' }],
       [],
+      [],
     );
   });
 
   it('applies agentOverrides after the profiles+agents batch and leaves batch-6 preset semantics untouched', async () => {
     const storage = makeStorage();
+    storage.listAgents.mockImplementation(() => {
+      const items = storage.createAgent.mock.results.map(({ value }) => value);
+      return { items, total: items.length };
+    });
     const deps = makeDeps(storage);
     const agentOverrides = [
-      { agentName: 'Coder', providerConfigName: 'claude-config', modelOverride: 'openai/gpt-5' },
+      { agentName: 'Coder', providerConfigName: 'default', modelOverride: 'openai/gpt-5' },
     ];
 
     const result = await importProjectWithHelper(
@@ -210,15 +342,10 @@ describe('importProjectWithHelper — session preservation', () => {
 
     expect(result).toMatchObject({ success: true });
 
-    // agentOverrides are applied via the shared helper, using the freshly-built name maps that
-    // the profiles/agents codecs published (proving the apply runs AFTER that batch).
-    expect(deps.applyAgentConfigs).toHaveBeenCalledTimes(1);
-    const [calledProjectId, calledConfigs, calledMaps] = deps.applyAgentConfigs.mock.calls[0];
-    expect(calledProjectId).toBe(PROJECT_ID);
-    expect(calledConfigs).toEqual(agentOverrides);
-    expect(calledMaps.agentNameToId).toBeInstanceOf(Map);
-    expect(calledMaps.agentNameToId.get('coder')).toBe('new-agent-coder');
-    expect(calledMaps.configLookupMap).toBeInstanceOf(Map);
+    expect(storage.updateAgent).toHaveBeenCalledWith('new-agent-coder', {
+      providerConfigId: 'new-config-new-profile-default-profile',
+      modelOverride: 'openai/gpt-5',
+    });
   });
 
   it('does not invoke applyAgentConfigs when no agentOverrides are provided', async () => {
@@ -236,6 +363,10 @@ describe('importProjectWithHelper — session preservation', () => {
 
   it('applies presetName only after the presets codec stores it, using fresh import maps', async () => {
     const storage = makeStorage();
+    storage.listAgents.mockImplementation(() => {
+      const items = storage.createAgent.mock.results.map(({ value }) => value);
+      return { items, total: items.length };
+    });
     const deps = makeDeps(storage);
     const payload = {
       ...makePayload([makeTemplateAgent('Coder')]),
@@ -253,20 +384,15 @@ describe('importProjectWithHelper — session preservation', () => {
     );
 
     expect(result).toMatchObject({ success: true });
-    expect(deps.applyPreset).toHaveBeenCalledWith(
-      PROJECT_ID,
-      'Fast',
-      expect.objectContaining({
-        agentNameToId: expect.any(Map),
-        configLookupMap: expect.any(Map),
-      }),
-      new Set(),
-    );
-    const settings = deps.settings as unknown as { mergeProjectTemplatePresets: jest.Mock };
-    expect(settings.mergeProjectTemplatePresets.mock.invocationCallOrder[0]).toBeLessThan(
-      deps.applyPreset.mock.invocationCallOrder[0],
-    );
-    expect(deps.applyAgentConfigs).not.toHaveBeenCalled();
+    expect(storage.updateAgent).toHaveBeenCalledWith('new-agent-coder', {
+      providerConfigId: 'new-config-new-profile-default-profile',
+    });
+    const settings = deps.settings as unknown as {
+      mergeProjectTemplatePresetsInTransaction: jest.Mock;
+    };
+    expect(
+      settings.mergeProjectTemplatePresetsInTransaction.mock.invocationCallOrder[0],
+    ).toBeLessThan(storage.updateAgent.mock.invocationCallOrder[0]);
   });
 
   it('returns structured readiness and does not mutate when presetName is absent from the template', async () => {
@@ -297,7 +423,7 @@ describe('importProjectWithHelper — session preservation', () => {
   it('uses selected-preset provider coverage to bypass an otherwise impossible family default', async () => {
     const storage = makeStorage();
     const deps = makeDeps(storage);
-    deps.computeFamilyAlternatives.mockResolvedValue({
+    deps.computeFamilyAlternatives.mockReturnValue({
       alternatives: [
         {
           familySlug: 'coder',
@@ -348,7 +474,7 @@ describe('importProjectWithHelper — session preservation', () => {
   it('does not report providerMappingRequired when the submitted family mapping is valid', async () => {
     const storage = makeStorage();
     const deps = makeDeps(storage);
-    deps.computeFamilyAlternatives.mockResolvedValue({
+    deps.computeFamilyAlternatives.mockReturnValue({
       alternatives: [
         {
           familySlug: 'coder',
@@ -398,7 +524,7 @@ describe('importProjectWithHelper — session preservation', () => {
   it('does not let an empty family mapping object bypass unresolved provider selection', async () => {
     const storage = makeStorage();
     const deps = makeDeps(storage);
-    deps.computeFamilyAlternatives.mockResolvedValue({
+    deps.computeFamilyAlternatives.mockReturnValue({
       alternatives: [
         {
           familySlug: 'coder',
@@ -467,13 +593,13 @@ describe('importProjectWithHelper — session preservation', () => {
     // Both old agents have the same lowercased name 'coder', each with one session.
     // New template has one 'Coder' agent — both sessions should be reassigned to it.
     const storage = makeStorage({
-      listAgentProfiles: jest.fn().mockResolvedValue({
+      listAgentProfiles: jest.fn().mockReturnValue({
         items: [{ id: 'old-profile-1', name: 'Default Profile' }],
         total: 1,
         limit: 10000,
         offset: 0,
       }),
-      listAgents: jest.fn().mockResolvedValue({
+      listAgents: jest.fn().mockReturnValue({
         items: [
           { id: 'old-a1', name: 'Coder', profileId: 'old-profile-1' },
           { id: 'old-a2', name: 'coder', profileId: 'old-profile-1' },
@@ -482,13 +608,14 @@ describe('importProjectWithHelper — session preservation', () => {
         limit: 10000,
         offset: 0,
       }),
-      parkSessionsFromAgents: jest.fn().mockResolvedValue(
+      applySessionPlan: jest.fn().mockReturnValue({ byName: 2, byFamily: 0, deleted: 0 }),
+      parkSessionsFromAgents: jest.fn().mockReturnValue(
         new Map([
           ['old-a1', ['sess-1']],
           ['old-a2', ['sess-2']],
         ]),
       ),
-      createAgent: jest.fn().mockResolvedValue({ id: 'new-coder-id', name: 'Coder' }),
+      createAgent: jest.fn().mockReturnValue({ id: 'new-coder-id', name: 'Coder' }),
     });
     const deps = makeDeps(storage);
 
@@ -511,7 +638,7 @@ describe('importProjectWithHelper — session preservation', () => {
   it('(e) returns structured duplicate-name readiness before any DB mutation', async () => {
     // Both 'Coder' and 'coder' normalise to the same key — hard-fail before touching storage.
     const storage = makeStorage({
-      listAgents: jest.fn().mockResolvedValue({
+      listAgents: jest.fn().mockReturnValue({
         items: [{ id: 'old-a1', name: 'Coder', profileId: 'old-profile-1' }],
         total: 1,
         limit: 10000,
@@ -548,7 +675,7 @@ describe('importProjectWithHelper — session preservation', () => {
 
   it('uses the same prompt partitions for template dry-run counts', async () => {
     const storage = makeStorage({
-      listPrompts: jest.fn().mockResolvedValue({
+      listPrompts: jest.fn().mockReturnValue({
         items: [
           { id: 'existing-system', title: 'System', tags: ['type:system'] },
           { id: 'existing-untyped', title: 'Untyped', tags: ['legacy'] },
@@ -606,7 +733,7 @@ describe('importProjectWithHelper — session preservation', () => {
 
   it('counts only unmatched statuses with epics as required status deletions', async () => {
     const storage = makeStorage({
-      listStatuses: jest.fn().mockResolvedValue({
+      listStatuses: jest.fn().mockReturnValue({
         items: [
           { id: 'matching', label: 'Ready', color: '#111111', position: 0 },
           { id: 'mapped', label: 'Legacy', color: '#222222', position: 1 },
@@ -618,7 +745,7 @@ describe('importProjectWithHelper — session preservation', () => {
       }),
       countEpicsByStatus: jest
         .fn()
-        .mockImplementation(async (statusId: string) => (statusId === 'mapped' ? 4 : 0)),
+        .mockImplementation((statusId: string) => (statusId === 'mapped' ? 4 : 0)),
     });
     const deps = makeDeps(storage);
     const payload = {
@@ -640,7 +767,7 @@ describe('importProjectWithHelper — session preservation', () => {
 
   it('keeps dry-run status deletion count in parity with the wet-run codec deletion set', async () => {
     const storage = makeStorage({
-      listStatuses: jest.fn().mockResolvedValue({
+      listStatuses: jest.fn().mockReturnValue({
         items: [
           { id: 'matching', label: 'Ready', color: '#111111', position: 0 },
           { id: 'mapped', label: 'Legacy', color: '#222222', position: 1 },
@@ -652,8 +779,8 @@ describe('importProjectWithHelper — session preservation', () => {
       }),
       countEpicsByStatus: jest
         .fn()
-        .mockImplementation(async (statusId: string) => (statusId === 'mapped' ? 4 : 0)),
-      updateEpicsStatus: jest.fn().mockResolvedValue(4),
+        .mockImplementation((statusId: string) => (statusId === 'mapped' ? 4 : 0)),
+      updateEpicsStatus: jest.fn().mockReturnValue(4),
     });
     const deps = makeDeps(storage);
     const payload = {
@@ -679,7 +806,7 @@ describe('importProjectWithHelper — session preservation', () => {
 
   it('replaces matching Custom rows while preserving unrelated and whitespace-different rows', async () => {
     const storage = makeStorage({
-      listPrompts: jest.fn().mockResolvedValue({
+      listPrompts: jest.fn().mockReturnValue({
         items: [
           { id: 'existing-system', title: 'System', tags: ['type:system'] },
           { id: 'existing-untyped', title: 'Untyped', tags: ['legacy'] },
@@ -784,16 +911,16 @@ describe('importProjectWithHelper — session preservation', () => {
       },
     ];
     const storage = makeStorage({
-      listPrompts: jest.fn().mockImplementation(async () => ({
+      listPrompts: jest.fn().mockImplementation(() => ({
         items: [...prompts],
         total: prompts.length,
         limit: 10000,
         offset: 0,
       })),
-      deletePrompt: jest.fn().mockImplementation(async (id: string) => {
+      deletePrompt: jest.fn().mockImplementation((id: string) => {
         prompts = prompts.filter((prompt) => prompt.id !== id);
       }),
-      createPrompt: jest.fn().mockImplementation(async (data: Omit<StatefulPrompt, 'id'>) => {
+      createPrompt: jest.fn().mockImplementation((data: Omit<StatefulPrompt, 'id'>) => {
         const created = {
           ...data,
           id: `created-${nextPromptId++}`,

@@ -1,5 +1,15 @@
 // Backend integration: real in-memory SQLite and the real coordinator are the cheapest layer that
 // shows which rows each restore, rollback and stop writes when they interleave across agents.
+import { Test, type TestingModule } from '@nestjs/testing';
+import { ConversationCopyService } from './conversation-copy/conversation-copy.service';
+import { ProviderRuntimePreparationService } from './provider-runtime-preparation/provider-runtime-preparation.service';
+import { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
+import { ProviderCliVersionProbe } from '../../providers/services/provider-cli-version-probe.service';
+import { TranscriptPathValidator } from '../../session-reader/services/transcript-path-validator.service';
+import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
+import { DB_CONNECTION } from '../../storage/db/db.provider';
+import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { TeamsStore } from '../../teams/storage/teams.store';
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
@@ -8,7 +18,8 @@ import { SessionCoordinatorService } from './session-coordinator.service';
 import { SessionsService } from './sessions.service';
 import { SessionTerminalRuntimeService } from '../../session-terminal-runtime/session-terminal-runtime.service';
 import { SessionRestorePipeline } from './session-runtime/session-restore-pipeline.service';
-import { SessionLaunchPipeline } from './session-runtime/session-launch-pipeline.service';
+import { SessionRuntimeStarter } from './session-runtime/session-runtime-starter.service';
+import { SessionProviderReadinessService } from './session-runtime/session-provider-readiness.service';
 import { SessionRuntime } from './session-runtime';
 import { EpicTimeStore } from '../../epic-time/services/epic-time.store';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
@@ -75,6 +86,7 @@ describe('restore of a family session into another agent', () => {
   let coordinator: SessionCoordinatorService;
   let sessions: SessionsService;
   let runtime: SessionRuntime;
+  let copyModule: TestingModule;
   let liveTmux: Set<string>;
   let terminalIO: Record<string, jest.Mock>;
   let streamService: {
@@ -86,9 +98,10 @@ describe('restore of a family session into another agent', () => {
   let providerRuntimePreparation: { createPlan: jest.Mock; materialize: jest.Mock };
   let preflightService: { runChecks: jest.Mock };
   let mcpEnsureService: { ensureMcp: jest.Mock };
+  let installHooks: jest.Mock;
   let projectRoot: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     projectRoot = '/tmp/family';
     ({ sqlite } = createTestDatabase());
     db = drizzle(sqlite);
@@ -108,7 +121,11 @@ describe('restore of a family session into another agent', () => {
       typeCommand: jest.fn().mockResolvedValue(undefined),
       startHealthCheck: jest.fn(),
     };
-    const ptyService = { startStreaming: jest.fn(), stopStreaming: jest.fn() };
+    const ptyService = {
+      startStreaming: jest.fn(),
+      stopStreaming: jest.fn(),
+      isStreaming: jest.fn().mockReturnValue(false),
+    };
     const registry = { create: jest.fn(), bind: jest.fn(), dispose: jest.fn(), get: jest.fn() };
     eventsService = { publish: jest.fn().mockResolvedValue(undefined) };
     streamService = {
@@ -116,16 +133,36 @@ describe('restore of a family session into another agent', () => {
       scheduleClear: jest.fn(),
       retireReplay: jest.fn(),
     };
-    const adapter = { providerName: 'test-provider' };
-    const providerAdapterFactory = { getAdapter: jest.fn().mockReturnValue(adapter) };
+    const adapter = {
+      providerName: 'test-provider',
+      hooksEnabled: true,
+      createSavePoint: jest.fn(),
+      prepareForkLaunch: jest.fn(),
+    };
+    const providerAdapterFactory = {
+      getAdapter: jest.fn().mockReturnValue(adapter),
+      isSupported: jest.fn().mockReturnValue(true),
+    };
     mcpEnsureService = { ensureMcp: jest.fn().mockResolvedValue(undefined) };
     preflightService = {
-      runChecks: jest.fn(async (_path: string, opts?: { providerIds?: string[] }) => ({
-        overall: 'pass',
-        checks: [],
-        providers: (opts?.providerIds ?? []).map((id) => ({ id, mcpStatus: 'pass' })),
-      })),
+      runChecks: jest.fn(
+        async (_path: string, opts?: Parameters<PreflightService['runChecks']>[1]) => ({
+          overall: 'pass',
+          checks: [],
+          providers: opts?.session
+            ? [{ id: opts.session.providerOverride.id, mcpStatus: 'pass' }]
+            : [],
+        }),
+      ),
     };
+    const providerReadiness = new SessionProviderReadinessService(
+      storage() as never,
+      preflightService as never,
+      mcpEnsureService as never,
+      providerAdapterFactory as never,
+      terminalIO as never,
+      {} as never,
+    );
     providerRuntimePreparation = {
       createPlan: jest.fn(async (input: { mode: string }) =>
         input.mode === 'fork'
@@ -141,28 +178,17 @@ describe('restore of a family session into another agent', () => {
         rollback: jest.fn().mockResolvedValue(undefined),
       })),
     };
-    const forkCollaborators = {
-      requireForkSupport: jest.fn().mockResolvedValue({
-        adapter,
-        providerBinPath: '/usr/bin/test-provider',
-        helperEnv: {},
-      }),
-      readableForkSource: jest.fn(async (source: unknown) => source),
-      setupHooksConfig: jest.fn().mockResolvedValue(undefined),
-      verifyProvider: jest.fn().mockResolvedValue(undefined),
-      verifyAgentProvider: jest.fn().mockResolvedValue(undefined),
-      validateFork: jest.fn().mockResolvedValue({
-        provider: { name: 'test-provider' },
-        project: { rootPath: '/tmp/family' },
-        configEnv: null,
-      }),
-      assertCurrentForkProvider: jest.fn().mockResolvedValue({}),
-      launchUnderLock: jest.fn().mockResolvedValue({ status: 'running' }),
-    };
-    const savePoints = {
-      isTeamMember: jest.fn().mockResolvedValue(false),
-      readableTranscript: jest.fn(async (path: string) => path),
-    };
+    installHooks = jest.fn().mockResolvedValue(undefined);
+    const runtimeStarter = new SessionRuntimeStarter(
+      providerRuntimePreparation as never,
+      { ensureHooksConfig: installHooks } as never,
+      {} as never,
+      {} as never,
+      terminalIO as never,
+      ptyService as never,
+      registry as never,
+      eventsService as never,
+    );
     const runtimeProviders = {
       prepare: jest.fn(),
       cleanupSessionSync: jest.fn(),
@@ -177,24 +203,6 @@ describe('restore of a family session into another agent', () => {
       runtimeProviders as never,
       runtimeProviders as never,
       new SessionRowStore(db),
-    );
-    const restorePipeline = new SessionRestorePipeline(
-      db,
-      storage() as never,
-      coordinator,
-      providerAdapterFactory as never,
-      terminalIO as never,
-      ptyService as never,
-      registry as never,
-      eventsService as never,
-      streamService as never,
-      providerRuntimePreparation as never,
-      preflightService as never,
-      mcpEnsureService as never,
-      new SessionRowStore(db),
-      forkCollaborators as never,
-      savePoints as never,
-      { fenceRuntime: jest.fn() } as never,
     );
     sessions = new SessionsService(
       db,
@@ -213,17 +221,51 @@ describe('restore of a family session into another agent', () => {
       { listRemoteOwnedProjectIds: () => [] } as never,
       new SessionRowStore(db),
     );
+    const gate = createProjectWriteGateStub();
+    copyModule = await Test.createTestingModule({
+      providers: [
+        ConversationCopyService,
+        SessionRowStore,
+        TeamsStore,
+        { provide: DB_CONNECTION, useValue: db },
+        { provide: STORAGE_SERVICE, useValue: storage() },
+        { provide: SessionsService, useValue: sessions },
+        { provide: SessionCoordinatorService, useValue: coordinator },
+        { provide: ProviderAdapterFactory, useValue: providerAdapterFactory },
+        { provide: ProviderCliVersionProbe, useValue: {} },
+        { provide: TranscriptPathValidator, useValue: {} },
+        { provide: ProjectWriteGate, useValue: gate },
+        { provide: ProviderRuntimePreparationService, useValue: providerRuntimePreparation },
+      ],
+    }).compile();
+    const conversationCopy = copyModule.get(ConversationCopyService);
+    const restorePipeline = new SessionRestorePipeline(
+      db,
+      storage() as never,
+      coordinator,
+      runtimeStarter,
+      eventsService as never,
+      streamService as never,
+      providerRuntimePreparation as never,
+      providerReadiness,
+      new SessionRowStore(db),
+      conversationCopy,
+      { fenceRuntime: jest.fn() } as never,
+    );
     runtime = new SessionRuntime(
-      forkCollaborators as never,
+      {} as never,
       restorePipeline,
-      createProjectWriteGateStub() as never,
+      gate as never,
       sessions,
       coordinator,
+      conversationCopy,
+      providerReadiness,
     );
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     jest.restoreAllMocks();
+    await copyModule.close();
     sqlite.close();
   });
 
@@ -292,7 +334,7 @@ describe('restore of a family session into another agent', () => {
     ]) {
       insert(
         `INSERT INTO providers (id, name, bin_path, mcp_configured, created_at, updated_at)
-         VALUES (?, ?, '/usr/bin/test-provider', 0, ?, ?)`,
+         VALUES (?, ?, '/bin/sh', 0, ?, ?)`,
         id,
         name,
         NOW,
@@ -420,6 +462,7 @@ describe('restore of a family session into another agent', () => {
     const restored = await runtime.restore(S, PROJECT, { targetAgentId: B });
 
     expect(restored).toMatchObject({ id: S, agentId: B, status: 'running' });
+    expect(installHooks).toHaveBeenCalledWith(projectRoot);
     expect(restored.tmuxSessionId).toContain(B.slice(0, 8));
     expect(owners()).toEqual({ [S]: B, [SAVE_POINT]: B, [BEFORE_ROLLBACK]: B, [FORK]: A });
     expect(eventsService.publish).toHaveBeenCalledWith(
@@ -485,10 +528,10 @@ describe('restore of a family session into another agent', () => {
   /** Preflight answers with this check for every provider the restore names. */
   function preflightReports(check: Record<string, unknown>): void {
     preflightService.runChecks.mockImplementation(
-      async (_path: string, opts?: { providerIds?: string[] }) => ({
+      async (_path: string, opts?: Parameters<PreflightService['runChecks']>[1]) => ({
         overall: 'fail',
         checks: [],
-        providers: (opts?.providerIds ?? []).map((id) => ({ id, ...check })),
+        providers: opts?.session ? [{ id: opts.session.providerOverride.id, ...check }] : [],
       }),
     );
   }
@@ -499,6 +542,7 @@ describe('restore of a family session into another agent', () => {
     let root: string;
     let binary: string;
     let registered: boolean;
+    let executor: FakeProcessExecutor;
 
     beforeEach(async () => {
       root = await mkdtemp(join(tmpdir(), 'family-restore-'));
@@ -510,7 +554,7 @@ describe('restore of a family session into another agent', () => {
       registered = true;
       const env = getEnvConfig();
       const endpoint = `${HostResolver.buildInternalBaseUrl({ host: env.HOST, port: env.PORT })}/mcp`;
-      const executor = new FakeProcessExecutor();
+      executor = new FakeProcessExecutor();
       executor.setDefaultResponse({ type: 'success', stdout: 'tmux 3.3a' });
       const byIds = (table: string, columns: string) => async (ids: string[]) =>
         sqlite
@@ -556,17 +600,42 @@ describe('restore of a family session into another agent', () => {
       sqlite.prepare("UPDATE providers SET bin_path = ? WHERE id = 'provider-test'").run(path);
     const restoreReplacing = () =>
       runtime.restore(S, PROJECT, { targetAgentId: B, replaceRunningSessionId: sid(11) });
-    const REFUSAL =
-      'Provider test-provider failed the binary check: test-provider binary not accessible';
+    const preflightRefusal = {
+      statusCode: 400,
+      message: 'Preflight checks failed',
+      details: { failedChecks: expect.stringContaining('test-provider binary not accessible') },
+    };
+    const binaryRefusal = {
+      statusCode: 400,
+      details: {
+        reason: 'binary_not_found',
+        providerName: 'test-provider',
+      },
+    };
     const expectStillRunning = () => {
       expect(row(sid(11)).status).toBe('running');
       expect(terminalIO.destroyExpectedSession).not.toHaveBeenCalled();
     };
 
+    it('refuses a failed system check before stopping the replacement or repairing MCP', async () => {
+      useBinary(binary);
+      registered = false;
+      executor.setDefaultResponse({ type: 'failure', exitCode: 1 });
+
+      await expect(restoreReplacing()).rejects.toMatchObject({
+        statusCode: 400,
+        message: 'Preflight checks failed',
+        details: { failedChecks: expect.stringContaining('tmux: tmux not found') },
+      });
+      expect(mcpEnsureService.ensureMcp).not.toHaveBeenCalled();
+      expectStillRunning();
+      expect(row(S)).toMatchObject({ agentId: A, status: 'stopped' });
+    });
+
     it('refuses a configured absolute binary that does not exist, with MCP passing', async () => {
       useBinary(join(root, 'missing', 'test-provider'));
 
-      await expect(restoreReplacing()).rejects.toThrow(REFUSAL);
+      await expect(restoreReplacing()).rejects.toMatchObject(binaryRefusal);
 
       expect(mcpEnsureService.ensureMcp).not.toHaveBeenCalled();
       expectStillRunning();
@@ -581,7 +650,7 @@ describe('restore of a family session into another agent', () => {
         await unlink(binary);
       });
 
-      await expect(restoreReplacing()).rejects.toThrow(REFUSAL);
+      await expect(restoreReplacing()).rejects.toMatchObject(preflightRefusal);
 
       expect(mcpEnsureService.ensureMcp).toHaveBeenCalledTimes(1);
       expectStillRunning();
@@ -589,40 +658,10 @@ describe('restore of a family session into another agent', () => {
     });
 
     // A restart stops the running session first, so the provider check must come before it. The
-    // real launch pipeline runs the check. The web route has its own test in
+    // shared readiness service runs the check. The web route has its own test in
     // sessions-history.integration.spec.ts, through HTTP.
     describe('facade restart of an agent whose provider binary is inaccessible', () => {
-      let realRuntime: SessionRuntime;
-
       beforeEach(() => {
-        const launchPipeline = new SessionLaunchPipeline(
-          db,
-          storage() as never,
-          coordinator,
-          { getAdapter: () => ({ providerName: 'test-provider' }) } as never,
-          terminalIO as never,
-          {} as never,
-          {} as never,
-          {} as never,
-          {} as never,
-          {} as never,
-          preflightService as never,
-          mcpEnsureService as never,
-          eventsService as never,
-          {} as never,
-          {} as never,
-          providerRuntimePreparation as never,
-          new SessionRowStore(db),
-          { hasAccess: jest.fn().mockResolvedValue(false) } as never,
-          {} as never,
-        );
-        realRuntime = new SessionRuntime(
-          launchPipeline,
-          {} as never,
-          createProjectWriteGateStub() as never,
-          sessions,
-          coordinator,
-        );
         useBinary(join(root, 'missing', 'test-provider'));
         sqlite.prepare("UPDATE sessions SET tmux_session_id = 'tmux-b' WHERE id = ?").run(sid(11));
         liveTmux.add('tmux-b');
@@ -630,14 +669,14 @@ describe('restore of a family session into another agent', () => {
 
       it('facade restart (mobile and team lead) refuses and leaves the session running', async () => {
         const facade = new SessionLifecycleFacade(
-          realRuntime,
+          runtime,
           sessions,
           createProjectWriteGateStub() as never,
           coordinator,
           {} as never,
         );
 
-        await expect(facade.restart(B, PROJECT)).rejects.toThrow(REFUSAL);
+        await expect(facade.restart(B, PROJECT)).rejects.toMatchObject(binaryRefusal);
 
         expectStillRunning();
       });
@@ -892,7 +931,7 @@ describe('restore of a family session into another agent', () => {
       (error: Error) => error,
     );
     await claimed.promise;
-    await new LocalStorageService(db).deleteAgent(A);
+    await new LocalStorageService(db).deleteAgent(A, { presets: 'remove' });
     release.resolve();
 
     expect(await outcome).toMatchObject({ message: 'tmux server unavailable' });
@@ -1053,7 +1092,7 @@ describe('restore of a family session into another agent', () => {
         name: 'a destination provider with no binary path',
         refuse: () =>
           sqlite.prepare("UPDATE providers SET bin_path = NULL WHERE id = 'provider-test'").run(),
-        message: 'Provider test-provider is missing a binary path',
+        message: 'missing a binary path',
       },
       {
         name: 'a destination with no preflight result',
@@ -1069,7 +1108,11 @@ describe('restore of a family session into another agent', () => {
       seedSession({ id: sid(11), agentId: OTHER_PROVIDER, status: 'running' });
       refuse();
 
-      await expect(switchRestore({ replaceRunningSessionId: sid(11) })).rejects.toThrow(message);
+      await expect(switchRestore({ replaceRunningSessionId: sid(11) })).rejects.toMatchObject({
+        statusCode: 400,
+        message: 'Preflight checks failed',
+        details: { failedChecks: expect.stringContaining(message) },
+      });
 
       expect(row(sid(11)).status).toBe('running');
       expect(terminalIO.destroyExpectedSession).not.toHaveBeenCalled();
@@ -1198,6 +1241,7 @@ describe('restore of a family session into another agent', () => {
     function teamsService(getActiveSession: () => Promise<unknown>): TeamsService {
       const gate = createProjectWriteGateStub() as never;
       const team = { id: 'team-crew', projectId: PROJECT, name: 'Crew', teamLeadAgentId: C };
+      const agentStorage = actionStorage();
       return new TeamsService(
         {
           getTeamLeadTeams: jest.fn().mockResolvedValue([team]),
@@ -1206,15 +1250,15 @@ describe('restore of a family session into another agent', () => {
             .mockResolvedValue({ ...team, members: [{ agentId: A }, { agentId: C }] }),
           listTeamsByAgent: jest.fn().mockResolvedValue([team]),
         } as never,
-        actionStorage() as never,
+        agentStorage as never,
         { get: () => sessions } as never,
-        { removeAgentFromProjectPresets: jest.fn().mockResolvedValue(undefined) } as never,
         gate,
         new SessionLifecycleFacade(runtime, sessions, gate, coordinator, {} as never),
         { getActiveSession: jest.fn(getActiveSession) } as never,
         {} as never,
         {} as never,
         {} as never,
+        { delete: (id: string) => agentStorage.getAgent(id) } as never,
       );
     }
 
@@ -1227,8 +1271,8 @@ describe('restore of a family session into another agent', () => {
         sessions,
         coordinator,
         runtime,
-        {} as never,
         createProjectWriteGateStub() as never,
+        {} as never,
         {} as never,
       );
 

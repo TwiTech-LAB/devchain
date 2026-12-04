@@ -81,10 +81,14 @@ export class OpencodeAdapter implements ProviderAdapter, EffortCapability, Sessi
     return ['--version'];
   }
 
+  assertSupportedCliVersion(cliVersion: string, binPath: string) {
+    return assertSupportedOpencodeVersion(cliVersion, binPath);
+  }
+
   /** Without `cliVersion` (callers that skip the launch-pipeline probe) this builds OpenCode 1 argv. */
   buildLaunchArgs(input: BuildLaunchArgsInput): BuildLaunchArgsResult {
     if (input.cliVersion === undefined) return buildOpencodeLaunchArgsV1(input);
-    const { major } = assertSupportedOpencodeVersion(
+    const { major } = this.assertSupportedCliVersion(
       input.cliVersion,
       input.providerBinPath ?? this.providerName,
     );

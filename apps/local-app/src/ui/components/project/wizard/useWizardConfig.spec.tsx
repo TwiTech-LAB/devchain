@@ -2,8 +2,8 @@ import { renderHook } from '@testing-library/react';
 import type { Dispatch, SetStateAction } from 'react';
 import { buildProviderSummary } from '@/modules/projects/helpers/profile-mapping.helpers';
 import { teamsDevSetupPreview } from '../../../../../test/helpers/teams-dev-setup-preview';
+import { familyVariantPreview } from '../../../../../test/helpers/family-variant-template';
 import { agentKey, buildAgentOverrides, type TemplateProviderConfig } from './agentPlan';
-import { installedProviderNames } from './providerSelection';
 import { configPickPatch, type ProviderCatalogs } from './useProviderCatalogs';
 import {
   buildConfigEmission,
@@ -169,7 +169,6 @@ describe('teams-dev setup with installed providers', () => {
           preview.payload.agents ?? [],
           preview.payload.profiles ?? [],
           state.selectedProviderNames,
-          installedProviderNames(preview),
         ).unresolvedAgents,
       ).toEqual([]);
       expect(state.agentPresetName).toBeNull();
@@ -199,18 +198,14 @@ describe('teams-dev setup with installed providers', () => {
 
       expect(emission.selectedProviderNames).toEqual([provider]);
       expect(emission.presetName).toBeUndefined();
-      expect(emission.agentOverrides).toContainEqual({
-        agentName: 'Epic Manager',
-        providerConfigName: provider,
-        modelOverride: null,
-      });
-      expect(emission.agentOverrides).toHaveLength(4);
-      expect(emission.familyProviderMappings).toEqual({
-        architect: provider,
-        'code reviewer': provider,
-        'epic manager': provider,
-        'sub-architect': provider,
-      });
+      expect(emission.agentOverrides).toEqual([
+        {
+          agentName: 'Epic Manager',
+          providerConfigName: provider,
+          modelOverride: null,
+        },
+      ]);
+      expect(emission.familyProviderMappings).toBeUndefined();
       expect(emission.teamOverrides).toEqual([
         {
           teamName: 'Builders',
@@ -454,6 +449,27 @@ describe('useWizardConfigHandlers', () => {
     expect(next.agentPresetModified).toBe(true);
   });
 
+  it('clears the model and effort when changing providers inside the resolved substitute variant', () => {
+    const preview = familyVariantPreview(['codex', 'agy']);
+    const profile = preview.payload.profiles.find(({ name }) => name === 'Worker Z Codex')!;
+    profile.providerConfigs?.push({ name: 'Agy option', providerName: 'agy' });
+    const initial = wizardConfigStateFor(preview, ['codex', 'agy']);
+
+    const edited = runHandler(preview, initial, (handlers) => {
+      handlers.onAgentRowChange('Worker', { modelOverride: 'gpt-custom', effortOverride: 'high' });
+      handlers.onAgentRowChange('Worker', { configName: 'Agy option', pinned: true });
+    });
+
+    expect(buildConfigEmission(preview, edited).agentOverrides).toEqual([
+      {
+        agentName: 'Worker',
+        providerConfigName: 'Agy option',
+        modelOverride: null,
+        effortOverride: null,
+      },
+    ]);
+  });
+
   /** The Codex option of the fixture profile. */
   const codexOption = (preview: SetupPreviewResponse) =>
     preview.payload.profiles![0].providerConfigs!.find(
@@ -464,25 +480,25 @@ describe('useWizardConfigHandlers', () => {
   const popoverChoice = (configName: string) => ({
     configName,
     pinned: true,
-    userSelectedOption: true,
   });
 
-  // The shared config hook and emission builder expose both sides of the request contract.
-  it('emits a marked template option whose provider is outside the selection', () => {
+  it('omits an option outside the provider selection and flags the row for validation', () => {
     const preview = makePreview();
     const [agent] = preview.payload.agents!;
     const option = codexOption(preview);
-    agent.providerConfigName = option.name;
     const state = runHandler(preview, wizardConfigStateFor(preview, ['claude']), (h) =>
       h.onAgentRowChange(agent.name, popoverChoice(option.name)),
     );
 
-    const emission = buildConfigEmission(preview, state);
-    expect(emission.selectedProviderNames).toEqual(['claude']);
-    expect(emission.agentOverrides).toEqual([
-      { agentName: agent.name, providerConfigName: option.name },
-    ]);
-    expect(emission.presetName).toBeUndefined();
+    expect(buildConfigEmission(preview, state).agentOverrides).toBeUndefined();
+    expect(
+      buildAgentOverrides(
+        state.agentRows,
+        preview.payload.agents,
+        preview.payload.profiles,
+        state.selectedProviderNames,
+      ).unresolvedAgents,
+    ).toEqual([agent.name]);
   });
 
   // The shared hook exposes the rebuilt row and its matching emission without rendering a dialog.
@@ -493,7 +509,9 @@ describe('useWizardConfigHandlers', () => {
       ({ name }) => !partialSetup.agentConfigs.some(({ agentName }) => agentName === name),
     )!;
     const option = codexOption(preview);
-    const seeded = wizardConfigStateFor(preview, ['claude'], { useSuggestedPreset: false });
+    const seeded = wizardConfigStateFor(preview, ['claude', 'codex'], {
+      useSuggestedPreset: false,
+    });
     const edited = runHandler(preview, seeded, (h) =>
       h.onAgentRowChange(agent.name, popoverChoice(option.name)),
     );

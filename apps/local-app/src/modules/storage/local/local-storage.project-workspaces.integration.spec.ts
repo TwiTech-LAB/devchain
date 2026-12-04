@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
@@ -34,17 +35,6 @@ describe('LocalStorageService project workspaces', () => {
 
   async function createWorkspace(name: string): Promise<ProjectWorkspace> {
     return service.createProjectWorkspace(name);
-  }
-
-  function holdTransaction(): { held: Promise<void>; release: () => void } {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    return {
-      held: service.runInTransaction(async () => gate),
-      release,
-    };
   }
 
   function grant(deviceKid: string, workspaceId: string): void {
@@ -136,8 +126,8 @@ describe('LocalStorageService project workspaces', () => {
       projectInput('Engineering Project', engineering.id),
     );
     const shellId = randomUUID();
-    const shell = await service.runInTransaction(() =>
-      service.createProjectShell(projectInput('Engineering Shell', engineering.id), {
+    const shell = await service.runInSyncTransaction(() =>
+      service.createProjectShellInTransaction(projectInput('Engineering Shell', engineering.id), {
         projectId: shellId,
       }),
     );
@@ -198,8 +188,8 @@ describe('LocalStorageService project workspaces', () => {
 
     const shellId = randomUUID();
     await expect(
-      service.runInTransaction(async () => {
-        await service.createProjectShell(projectInput('Rolled Back Shell', engineering.id), {
+      service.runInSyncTransaction(() => {
+        service.createProjectShellInTransaction(projectInput('Rolled Back Shell', engineering.id), {
           projectId: shellId,
         });
         throw new Error('rollback shell');
@@ -326,7 +316,7 @@ describe('LocalStorageService project workspaces', () => {
     const deleteFirstProject = await service.createProject(projectInput('Delete First Project'));
     grant('delete-first-device', deleteFirstWorkspace.id);
 
-    const firstBlocker = holdTransaction();
+    const firstBlocker = holdTransactionAdmission(sqlite);
     const deleteFirst = service.deleteProjectWorkspace(
       deleteFirstWorkspace.id,
       DEFAULT_PROJECT_WORKSPACE_ID,
@@ -348,7 +338,7 @@ describe('LocalStorageService project workspaces', () => {
     const moveFirstProject = await service.createProject(projectInput('Move First Project'));
     grant('move-first-device', moveFirstWorkspace.id);
 
-    const secondBlocker = holdTransaction();
+    const secondBlocker = holdTransactionAdmission(sqlite);
     const acceptedMove = service.updateProject(moveFirstProject.id, {
       workspaceId: moveFirstWorkspace.id,
     });

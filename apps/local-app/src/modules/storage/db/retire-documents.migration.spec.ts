@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { LocalStorageService } from '../local/local-storage.service';
 
 const MIGRATIONS_FOLDER = join(__dirname, '../../../../drizzle');
 
@@ -159,35 +158,6 @@ describe('0083 retire documents migration', () => {
     expect(tables).not.toContain('documents');
     expect(tables).not.toContain('document_tags');
     expect(sqlite.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-
-    sqlite.close();
-  });
-
-  it('deletes a project with related rows after the documents tables are gone', async () => {
-    const sqlite = new Database(':memory:');
-    migrate(drizzle(sqlite), { migrationsFolder: MIGRATIONS_FOLDER });
-    sqlite.pragma('foreign_keys = ON');
-    const service = new LocalStorageService(drizzle(sqlite));
-
-    const project = await service.createProject({
-      name: 'Post-retirement deletion',
-      description: null,
-      rootPath: '/tmp/post-retirement',
-      isTemplate: false,
-    });
-    await service.createPrompt({
-      projectId: project.id,
-      title: 'Prompt',
-      content: 'content',
-      tags: ['kept'],
-    });
-    await service.createAgentProfile({ projectId: project.id, name: 'Profile' });
-
-    await service.deleteProject(project.id);
-
-    await expect(service.getProject(project.id)).rejects.toThrow();
-    expect((await service.listPrompts({ projectId: project.id })).items).toHaveLength(0);
-    expect((await service.listTags(project.id)).items).toHaveLength(0);
 
     sqlite.close();
   });

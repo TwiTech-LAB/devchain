@@ -5,15 +5,29 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ConflictError } from '../../../common/errors/error-types';
+import { JiraProviderError } from '../../external-integrations/errors/external-provider.errors';
+import { ExternalTaskProviderRegistry } from '../../external-integrations/external-task-provider.registry';
+import { ProviderOperationGate } from '../../external-integrations/sessions/provider-operation-gate';
 import { IntegrationCredentialCipher } from '../../storage/local/integration-credential-cipher';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { EXTERNAL_ESTIMATE_TIME_ENTRY_NOTE } from '../models/epic-time.models';
-import { timeEntryNoteFingerprint } from '../../external-integrations/sessions/external-time-mutation.store';
+import {
+  ExternalTimeMutationStore,
+  timeEntryNoteFingerprint,
+} from '../../external-integrations/sessions/external-time-mutation.store';
 import type { EpicTimeService } from './epic-time.service';
 import { EpicEstimateLoggingService } from './epic-estimate-logging.service';
-import type { ExternalTimeMutationService } from '../../external-integrations/my-work/external-time-mutation.service';
+import { ExternalTimeMutationService } from '../../external-integrations/my-work/external-time-mutation.service';
 
 const LEGACY_UNASSIGNED = '00000000-0000-0000-0000-000000000000';
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 interface ProjectContext {
   projectId: string;
@@ -29,6 +43,8 @@ describe('EpicEstimateLoggingService project contributions and legacy recovery',
   let service: EpicEstimateLoggingService;
   let epicTime: { getDailyProjection: jest.Mock };
   let timeMutations: {
+    beginEstimateDispatch: jest.Mock;
+    isEstimateDispatchRunning: jest.Mock;
     inspectOperation: jest.Mock;
     createEstimateTimeEntry: jest.Mock;
     verifyOperation: jest.Mock;
@@ -207,6 +223,8 @@ describe('EpicEstimateLoggingService project contributions and legacy recovery',
     );
     epicTime = { getDailyProjection: jest.fn() };
     timeMutations = {
+      beginEstimateDispatch: jest.fn().mockReturnValue(jest.fn()),
+      isEstimateDispatchRunning: jest.fn().mockReturnValue(false),
       inspectOperation: jest.fn().mockImplementation(inspectionFromPendingRow),
       createEstimateTimeEntry: jest.fn().mockResolvedValue({ outcome: 'created' }),
       verifyOperation: jest.fn(),
@@ -225,6 +243,110 @@ describe('EpicEstimateLoggingService project contributions and legacy recovery',
   afterEach(() => {
     sqlite.close();
     rmSync(secretDirectory, { recursive: true, force: true });
+  });
+
+  it('blocks manual resolution during the vendor baseline read and recovers after a restart', async () => {
+    const context = taskContext(contextA);
+    const activityDate = '2026-08-30';
+    projectProjection(contextA.epicId, activityDate, 30);
+    const reachedBaseline = deferred();
+    const releaseBaseline = deferred();
+    const listOwnTimeEntryIdsInRange = jest.fn(async () => ({ ids: [], complete: true }));
+    listOwnTimeEntryIdsInRange.mockImplementationOnce(async () => {
+      reachedBaseline.resolve();
+      await releaseBaseline.promise;
+      return { ids: [], complete: true };
+    });
+    const createTimeEntry = jest.fn(async () => ({ remoteEntryId: 'first-worklog' }));
+    const providers = new ExternalTaskProviderRegistry([
+      {
+        provider: 'jira',
+        descriptor: { provider: 'jira', displayName: 'Jira', capabilities: { myWork: false } },
+        verifyCredentials: jest.fn(),
+        timeEntryMutations: {
+          listOwnTimeEntryIdsInRange,
+          createTimeEntry,
+          readTimeEntryExact: jest.fn(),
+          updateTimeEntry: jest.fn(),
+          deleteTimeEntry: jest.fn(),
+          assertTimeEntryEditable: jest.fn(),
+          assertTimeEntryDeletable: jest.fn(),
+        },
+      },
+    ]);
+    const startService = () =>
+      new EpicEstimateLoggingService(
+        storage,
+        epicTime as unknown as EpicTimeService,
+        new ExternalTimeMutationService(
+          storage,
+          providers,
+          new ProviderOperationGate(),
+          new ExternalTimeMutationStore(),
+        ),
+        { pullNow: jest.fn().mockResolvedValue(undefined) },
+      );
+    const runningService = startService();
+    const create = runningService.createTimeEntry({
+      ...context,
+      requestKey: '11111111-1111-4111-8111-111111111111',
+      timeZone: 'UTC',
+      estimateTotalMinutes: 30,
+      expectedRevision: 0,
+      dailySnapshot: [{ activityDate, minutes: 30 }],
+    });
+    await Promise.race([reachedBaseline.promise, create]);
+    try {
+      const duringDispatch = await runningService.getState(context);
+      const resolution = runningService.resolveOperation({
+        ...context,
+        action: 'not_logged',
+        expectedRevision: duringDispatch.revision,
+        operationId: duringDispatch.state!.pendingOperationId!,
+      });
+      await expect(resolution).rejects.toMatchObject({
+        details: { reason: 'operation_in_progress' },
+      });
+      expect(duringDispatch).toMatchObject({ pendingDisposition: 'busy', canVerify: false });
+    } finally {
+      releaseBaseline.resolve();
+      await create;
+    }
+    const expectedLedger = [{ activityDate, loggedMinutes: 30 }];
+    await expect(create).resolves.toMatchObject({
+      entriesLogged: 1,
+      snapshot: { revision: 2, loggedMinutes: 30, days: expectedLedger },
+    });
+    expect(createTimeEntry).toHaveBeenCalledTimes(1);
+
+    projectProjection(contextA.epicId, activityDate, 40);
+    createTimeEntry.mockRejectedValueOnce(
+      new JiraProviderError('timeout', undefined, { dispatched: true }),
+    );
+    const unknown = await runningService.createTimeEntry({
+      ...context,
+      requestKey: '22222222-2222-4222-8222-222222222222',
+      timeZone: 'UTC',
+      estimateTotalMinutes: 40,
+      expectedRevision: 2,
+      dailySnapshot: [{ activityDate, minutes: 40 }],
+    });
+    expect(unknown.snapshot.pendingDisposition).toBe('outcome_unknown');
+    const restartedService = startService();
+    const recovered = await restartedService.getState(context);
+    expect(recovered).toMatchObject({ pendingDisposition: 'manual_review', canVerify: false });
+    await expect(
+      restartedService.resolveOperation({
+        ...context,
+        action: 'not_logged',
+        expectedRevision: recovered.revision,
+        operationId: recovered.state!.pendingOperationId!,
+      }),
+    ).resolves.toMatchObject({
+      outcome: 'not_logged',
+      snapshot: { loggedMinutes: 30, days: expectedLedger },
+    });
+    expect(createTimeEntry).toHaveBeenCalledTimes(2);
   });
 
   it('exports independent 30 and 20 minute contributions for one remote identity', async () => {

@@ -10,12 +10,16 @@ import {
 import { createLogger } from '../../../common/logging/logger';
 import type { EpicExternalLinkChangedEventPayload } from '../../events/catalog/epic.external_link.changed';
 import type { RemoteProjectSyncedEventPayload } from '../../events/catalog/remote.project.synced';
-import type { CommittedEvent } from '../../events/services/durable-event-registry.service';
+import type {
+  CommittedEvent,
+  PreparedEvent,
+} from '../../events/services/durable-event-registry.service';
 import { EventsService } from '../../events/services/events.service';
 import {
   STORAGE_SERVICE,
   type StorageService,
   type IntegrationStorage,
+  type ManagedSubtaskRemovalEventFactory,
   type ProjectStorage,
 } from '../../storage/interfaces/storage.interface';
 import type {
@@ -30,6 +34,22 @@ import {
   isOrdinaryExternalTaskLink,
   MANAGED_PROJECTION_SOURCE_CHANGED,
 } from '../../storage/models/domain.models';
+import {
+  isManagedSubtaskRetryBlockedReason,
+  isManagedSubtaskVersionOnlyChange,
+  isOutcomeUnknownPhase,
+  isRemovalTombstone,
+  managedSubtaskFenceMatches,
+  managedSubtaskRetryDecision,
+  managedSubtaskVerifyDecision,
+  REMOTE_SCOPE_MISMATCH,
+  sameManagedSubtaskState,
+  transitionManagedSubtask,
+} from '../../storage/models/managed-subtask-state';
+import type {
+  ManagedSubtaskEvent,
+  RemovalTombstone,
+} from '../../storage/models/managed-subtask-state';
 import { ExternalProviderError } from '../errors/external-provider.errors';
 import { ExternalTaskProviderRegistry } from '../external-task-provider.registry';
 import type {
@@ -39,11 +59,6 @@ import type {
 } from '../models/external-provider.models';
 import { jiraSiteHostname, normalizeExternalTaskSourceUrl } from '../models/external-task-source';
 import { ProviderOperationGate } from '../sessions/provider-operation-gate';
-import {
-  isManagedSubtaskRetryBlockedReason,
-  isOutcomeUnknownPhase,
-  managedSubtaskRetryDecision,
-} from './managed-subtask-recovery-policy';
 import { ManagedProjectionLock } from './managed-projection-lock';
 import { IntegrationVmCacheService } from '../vm-cache/integration-vm-cache.service';
 import {
@@ -55,8 +70,6 @@ import {
 const logger = createLogger('ExternalSubtaskSyncSubscriber');
 export const MANAGED_SUBTASK_DELIVERY_KEY = 'managed-subtask-sync';
 const RETRY_DELAY_MS = 30_000;
-/** Safe error code of a projection whose connection now serves another remote scope. */
-export const REMOTE_SCOPE_MISMATCH = 'remote_scope_mismatch';
 
 /** Unwinds a reconcile before any vendor call; `reconcileExisting` records it on the row. */
 class RemoteScopeMismatchError extends Error {}
@@ -114,15 +127,29 @@ interface ProviderAccess {
 }
 
 interface MutationFailure {
-  phase: 'pre_dispatch' | 'outcome_unknown' | 'needs_attention';
   safeErrorCode: string;
   retryAt: string | null;
   retry: boolean;
 }
 
+type ScopeMismatch = Extract<ManagedSubtaskEvent, { type: 'remote_scope_mismatch' }>;
+
+function connectionFence(connection: IntegrationConnection) {
+  return {
+    connectionIdSnapshot: connection.id,
+    connectionGeneration: connection.generation,
+    syncSettingRevision: connection.syncSettingRevision,
+  };
+}
+
+function isTransitionConflict(error: unknown): error is ConflictError {
+  return error instanceof ConflictError && typeof error.details?.event === 'string';
+}
+
 @Injectable()
 export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDestroy {
   private unregister?: () => void;
+  private readonly removalsAwaitingUnlock = new Map<string, string>();
 
   constructor(
     @Inject(STORAGE_SERVICE)
@@ -149,6 +176,7 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         'integration.connection.created',
         'integration.connection.updated',
         'integration.connection.deleted',
+        'integration.managed_subtask.removed',
         'remote.project.synced',
       ],
       handle: (event) => this.handleCommittedEvent(event),
@@ -197,6 +225,21 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         event.payload.provider,
         event.payload.connectionId,
       );
+    } else if (event.name === 'integration.managed_subtask.removed') {
+      const { epicId, provider, connectionId } = event.payload;
+      const removingProjection = this.removalsAwaitingUnlock.get(event.id);
+      if (removingProjection) {
+        // The dispatcher can claim the committed event before the manual caller releases its lock.
+        await this.withProjectionLock(removingProjection, () => Promise.resolve());
+      }
+      const connection = await this.storage.getIntegrationConnectionById(connectionId);
+      if (
+        connection?.projectId &&
+        connection.provider === provider &&
+        connection.subtaskSyncEnabled
+      ) {
+        results = await this.reconcileEpic(epicId, provider, connection);
+      }
     } else if (event.name === 'remote.project.synced') {
       // Mirror writes publish no `epic.*` events, so this is the only wake-up
       // for mirrored sub-epic changes. A null remoteId means this instance is
@@ -238,10 +281,14 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       ? await this.desiredProjections(epic, providerFilter, connectionFilter)
       : new Map<string, DesiredProjection>();
     const results: ManagedSubtaskReconcileResult[] = [];
-    const obsolete = existing.filter((row) => !desired.has(row.parentSourceLinkIdSnapshot));
-    const current = existing.filter((row) => desired.has(row.parentSourceLinkIdSnapshot));
+    const obsolete = existing.filter(
+      (row) =>
+        isRemovalTombstone(row.tombstoneState) || !desired.has(row.parentSourceLinkIdSnapshot),
+    );
     const obsoleteIds = new Set(obsolete.map((row) => row.id));
+    const current = existing.filter((row) => !obsoleteIds.has(row.id));
     const replacementBlockedProviders = new Set<IntegrationProvider>();
+    const existingSourceIds = new Set(existing.map((row) => row.parentSourceLinkIdSnapshot));
 
     for (const row of [...obsolete, ...current]) {
       const result = await this.reconcileLocked(
@@ -250,6 +297,9 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         desired.get(row.parentSourceLinkIdSnapshot) ?? null,
       );
       results.push(result);
+      if (result.outcome === 'deleted') {
+        existingSourceIds.delete(row.parentSourceLinkIdSnapshot);
+      }
       if (
         obsoleteIds.has(row.id) &&
         (result.outcome === 'retry' || result.outcome === 'needs_attention')
@@ -286,7 +336,6 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       return results;
     }
 
-    const existingSourceIds = new Set(existing.map((row) => row.parentSourceLinkIdSnapshot));
     for (const projection of desired.values()) {
       if (existingSourceIds.has(projection.parentSource.id)) {
         continue;
@@ -476,56 +525,78 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     id: string,
     expectedConnectionId?: string,
   ): Promise<ManagedSubtaskReconcileResult> {
-    return this.withProjectionLock(id, async () => {
-      const row = await this.storage.getExternalManagedSubtaskLink(id);
-      this.assertExpectedConnection(row, expectedConnectionId);
-      if (
-        row.operationPhase === 'dispatch_admitted' ||
-        row.operationPhase === 'outcome_unknown' ||
-        row.operationPhase === 'needs_attention'
-      ) {
-        await this.storage.updateExternalManagedSubtaskLink(id, {
-          operationPhase: 'outcome_unknown',
-          retryAt: null,
-        });
-      }
-      return this.reconcileManagedLinkUnlocked(id, expectedConnectionId);
-    });
+    return this.runManualRecovery(id, 'verify_requested', expectedConnectionId);
   }
 
   async retryManagedLink(
     id: string,
     expectedConnectionId?: string,
   ): Promise<ManagedSubtaskReconcileResult> {
-    return this.withProjectionLock(id, async () => {
+    return this.runManualRecovery(id, 'retry_requested', expectedConnectionId);
+  }
+
+  private async runManualRecovery(
+    id: string,
+    action: 'verify_requested' | 'retry_requested',
+    expectedConnectionId?: string,
+  ): Promise<ManagedSubtaskReconcileResult> {
+    const followUp: { event?: PreparedEvent<'integration.managed_subtask.removed'> } = {};
+    const result = await this.withProjectionLock(id, async () => {
       const row = await this.storage.getExternalManagedSubtaskLink(id);
       this.assertExpectedConnection(row, expectedConnectionId);
-      const decision = managedSubtaskRetryDecision(row);
-      if (!decision.allowed) {
-        throw new ConflictError(
-          decision.reason === 'verification_required'
-            ? 'Unknown managed-subtask outcomes must be verified before retry.'
-            : 'Managed-subtask state does not allow Retry.',
-          {
+      if (action === 'verify_requested') {
+        const decision = managedSubtaskVerifyDecision(row);
+        if (!decision.allowed) {
+          throw new ConflictError('Managed-subtask state does not allow Verify.', {
             managedLinkId: id,
             reason: decision.reason,
+          });
+        }
+      } else {
+        const decision = managedSubtaskRetryDecision(row);
+        if (!decision.allowed) {
+          throw new ConflictError(
+            decision.reason === 'verification_required'
+              ? 'Unknown managed-subtask outcomes must be verified before retry.'
+              : 'Managed-subtask state does not allow Retry.',
+            { managedLinkId: id, reason: decision.reason },
+          );
+        }
+        // A locked Vault throws before the row loses its error code.
+        await this.storage.getIntegrationConnectionCredentialsById(row.connectionIdSnapshot);
+      }
+      await this.storage.transitionExternalManagedSubtaskLink(id, { type: action });
+      return this.reconcileManagedLinkUnlocked(id, expectedConnectionId, (scope) => {
+        const event = this.events.prepareCommitted('integration.managed_subtask.removed', scope);
+        followUp.event = event;
+        this.removalsAwaitingUnlock.set(event.id, id);
+        return event;
+      });
+    }).finally(() => {
+      if (followUp.event) this.removalsAwaitingUnlock.delete(followUp.event.id);
+    });
+    if (result.outcome === 'deleted' && followUp.event) {
+      try {
+        this.events.emitCommitted(followUp.event);
+        await this.handleCommittedEvent(followUp.event);
+      } catch (error) {
+        logger.warn(
+          {
+            epicId: result.epicId,
+            eventId: followUp.event.id,
+            errorName: error instanceof Error ? error.name : 'UnknownError',
           },
+          'Immediate managed subtask reconciliation failed after removal',
         );
       }
-      // A locked Vault throws here, before the row loses its state and error code.
-      await this.storage.getIntegrationConnectionCredentialsById(row.connectionIdSnapshot);
-      await this.storage.updateExternalManagedSubtaskLink(id, {
-        operationPhase: 'pre_dispatch',
-        safeErrorCode: null,
-        retryAt: null,
-      });
-      return this.reconcileManagedLinkUnlocked(id, expectedConnectionId);
-    });
+    }
+    return result;
   }
 
   private async reconcileManagedLinkUnlocked(
     id: string,
     expectedConnectionId?: string,
+    removalEvent?: ManagedSubtaskRemovalEventFactory,
   ): Promise<ManagedSubtaskReconcileResult> {
     const row = await this.storage.getExternalManagedSubtaskLink(id);
     this.assertExpectedConnection(row, expectedConnectionId);
@@ -543,6 +614,7 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       epic,
       desired.get(row.parentSourceLinkIdSnapshot) ?? null,
       allowUnassignedConnection,
+      removalEvent,
     );
   }
 
@@ -559,52 +631,60 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     epic: Epic | null,
     desired: DesiredProjection | null,
     allowUnassignedConnection = false,
+    removalEvent?: ManagedSubtaskRemovalEventFactory,
   ): Promise<ManagedSubtaskReconcileResult> {
     const before = await this.storage.getExternalManagedSubtaskLink(original.id);
+    if (before.tombstoneState === 'orphan_risk') {
+      return this.orphanRiskResult(before);
+    }
     if (desired?.scopeMismatch) {
       return this.markRemoteScopeMismatch(before);
     }
     try {
-      return await this.reconcileExistingInScope(before, epic, desired, allowUnassignedConnection);
+      return await this.reconcileExistingInScope(
+        before,
+        epic,
+        desired,
+        allowUnassignedConnection,
+        removalEvent,
+      );
     } catch (error) {
-      if (!(error instanceof RemoteScopeMismatchError)) {
-        throw error;
+      if (error instanceof RemoteScopeMismatchError) {
+        return this.markRemoteScopeMismatch(before);
       }
-      return this.markRemoteScopeMismatch(before);
+      if (isTransitionConflict(error)) {
+        const stored = await this.storage.getExternalManagedSubtaskLink(before.id);
+        if (
+          stored.tombstoneState === 'orphan_risk' ||
+          (error.details?.event === 'dispatch_admitted' &&
+            isManagedSubtaskRetryBlockedReason(stored.safeErrorCode))
+        ) {
+          return this.orphanRiskResult(stored);
+        }
+        if (error.details?.reason === 'connection_generation_changed') {
+          return this.result(stored, 'retry', 'connection_changed_during_verification');
+        }
+      }
+      throw error;
     }
   }
 
+  private orphanRiskResult(row: ExternalManagedSubtaskLink): ManagedSubtaskReconcileResult {
+    return this.result(row, 'needs_attention', row.safeErrorCode ?? 'orphan_risk');
+  }
+
   private async markRemoteScopeMismatch(
-    before: ExternalManagedSubtaskLink,
+    row: ExternalManagedSubtaskLink,
+    removal?: ScopeMismatch['removal'],
   ): Promise<ManagedSubtaskReconcileResult> {
-    const row = await this.storage.getExternalManagedSubtaskLink(before.id);
-    // An unknown outcome stays unknown: only a verification may settle it.
-    const operationPhase = isOutcomeUnknownPhase(row.operationPhase)
-      ? 'outcome_unknown'
-      : 'needs_attention';
-    // A reason that already refuses Retry (an incomplete ownership scan, for
-    // example) stays: once the site is restored, Retry must still need proof
-    // that another create is safe.
-    const safeErrorCode = isManagedSubtaskRetryBlockedReason(row.safeErrorCode)
-      ? row.safeErrorCode
-      : REMOTE_SCOPE_MISMATCH;
-    if (
-      row.operationPhase === operationPhase &&
-      row.safeErrorCode === safeErrorCode &&
-      row.retryAt === null &&
-      row.tombstoneState === before.tombstoneState
-    ) {
-      return this.result(row, 'needs_attention', REMOTE_SCOPE_MISMATCH);
+    const event: ManagedSubtaskEvent = { type: 'remote_scope_mismatch', removal };
+    // A later pass over a row that is already stopped changes nothing: no write, no new warning.
+    const stored = await this.storage.getExternalManagedSubtaskLink(row.id);
+    const next = transitionManagedSubtask(stored, event, new Date().toISOString());
+    if (next.allowed && sameManagedSubtaskState(stored, next.state)) {
+      return this.result(stored, 'needs_attention', REMOTE_SCOPE_MISMATCH);
     }
-    // A removal found during this pass may already have tombstoned the row
-    // before a fence saw the replaced site; that removal never dispatched.
-    const updated = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase,
-      safeErrorCode,
-      retryAt: null,
-      tombstoneState: before.tombstoneState,
-      tombstonedAt: before.tombstonedAt,
-    });
+    const updated = await this.storage.transitionExternalManagedSubtaskLink(row.id, event);
     logger.warn(
       { epicId: row.epicIdSnapshot, managedLinkId: row.id, provider: row.provider },
       'Managed subtask connection serves another remote scope; dispatch stopped',
@@ -628,6 +708,7 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     epic: Epic | null,
     desired: DesiredProjection | null,
     allowUnassignedConnection: boolean,
+    removalEvent?: ManagedSubtaskRemovalEventFactory,
   ): Promise<ManagedSubtaskReconcileResult> {
     let row = current;
     const connection = await this.servingConnection(row);
@@ -644,16 +725,15 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
 
     const fence = await this.refreshConnectionFence(row, connection);
     row = fence.row;
+    if (row.tombstoneState === 'orphan_risk') {
+      return this.orphanRiskResult(row);
+    }
     if (!fence.current) {
       // The row stays on its prior connection with its state; nothing below
       // may run until a later pass verifies the remote child on this one.
       return this.result(
         row,
-        row.operationPhase === 'needs_attention' ||
-          row.tombstoneState === 'orphan_risk' ||
-          !row.retryAt
-          ? 'needs_attention'
-          : 'retry',
+        row.operationPhase === 'needs_attention' || !row.retryAt ? 'needs_attention' : 'retry',
         row.safeErrorCode ?? 'connection_fence_verification_pending',
       );
     }
@@ -662,12 +742,11 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       (row.operationPhase === 'pre_dispatch' ||
         (row.operationPhase === 'needs_attention' &&
           row.safeErrorCode?.startsWith('provider_') === true));
-    if ((!epic || !desired) && safeAbsentProjection) {
-      await this.storage.removeExternalManagedSubtaskLink(row.id);
-      await this.publishEpicTimeScopeHint(row.epicIdSnapshot);
-      return this.result(row, 'deleted');
+    const removing = !epic || !desired || isRemovalTombstone(row.tombstoneState);
+    if (removing && safeAbsentProjection) {
+      return this.deleteProjection(row, removalEvent);
     }
-    if (row.operationPhase === 'needs_attention' || row.tombstoneState === 'orphan_risk') {
+    if (row.operationPhase === 'needs_attention') {
       return this.result(row, 'needs_attention', row.safeErrorCode ?? 'needs_attention');
     }
     if (this.retryIsInFuture(row.retryAt)) {
@@ -675,53 +754,35 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     }
 
     if (row.operationPhase === 'dispatch_admitted') {
-      row = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        operationPhase: 'outcome_unknown',
-        safeErrorCode: 'recovered_dispatched_operation',
+      row = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+        type: 'dispatch_recovered',
       });
     }
 
-    if (!epic || !desired) {
-      const tombstoneState = epic ? 'move_out' : 'local_deleted';
+    if (removing) {
+      const tombstone = epic ? 'move_out' : 'local_deleted';
       if (row.operationPhase === 'outcome_unknown' && !row.remoteTaskId) {
-        return this.resolveUnknownCreateForRemoval(row, tombstoneState);
+        return this.resolveUnknownCreateForRemoval(row, tombstone, removalEvent);
       }
-      row = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        tombstoneState,
-        tombstonedAt: row.tombstonedAt ?? new Date().toISOString(),
+      const tombstoned = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+        type: 'removal_tombstoned',
+        tombstone,
       });
-      return this.deleteProjection(row);
+      return this.deleteAfterTombstone(row, tombstoned, removalEvent);
     }
 
     const versionOnlyChange =
       row.operationPhase === 'confirmed' &&
-      row.remoteTaskId !== null &&
-      row.confirmedFingerprint === desired.desiredFingerprint &&
-      row.desiredFingerprint === desired.desiredFingerprint;
-    let confirmationUpdate: {
-      operationPhase?: 'pre_dispatch';
-      confirmedVersion?: number;
-      confirmedFingerprint?: string;
-    } = {};
-    if (versionOnlyChange) {
-      confirmationUpdate = {
-        confirmedVersion: epic.version,
-        confirmedFingerprint: desired.desiredFingerprint,
-      };
-    } else if (row.operationPhase === 'confirmed') {
-      confirmationUpdate = { operationPhase: 'pre_dispatch' };
-    }
+      isManagedSubtaskVersionOnlyChange(row, desired.desiredFingerprint);
     // The connection epoch belongs to the fence above; this records only the desired content.
     const desiredChanged =
       row.desiredVersion !== epic.version || row.desiredFingerprint !== desired.desiredFingerprint;
     if (desiredChanged) {
-      row = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        desiredVersion: epic.version,
-        desiredFingerprint: desired.desiredFingerprint,
-        ...confirmationUpdate,
-        safeErrorCode: null,
-        retryAt: null,
-      });
+      row = await this.storage.transitionExternalManagedSubtaskLink(
+        row.id,
+        { type: 'desired_changed', version: epic.version, fingerprint: desired.desiredFingerprint },
+        versionOnlyChange ? { confirmedVersion: epic.version } : undefined,
+      );
     }
 
     if (row.operationPhase === 'outcome_unknown') {
@@ -774,7 +835,7 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     epic: Epic,
     desired: DesiredProjection,
   ): Promise<ManagedSubtaskReconcileResult> {
-    const admission = await this.admitMutation(row);
+    const admission = await this.admitMutation(row, 'create');
     if (!admission) {
       return this.result(row, 'retry', 'admission_changed');
     }
@@ -786,12 +847,12 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         description: desired.content.description,
       });
       if (!(await this.fenceStillCurrent(admission.connection))) {
-        await this.markUnknown(row, 'connection_changed_after_dispatch');
-        return this.result(row, 'retry', 'connection_changed_after_dispatch');
+        return this.keepUnknownForRetry(row, 'connection_changed_after_dispatch');
       }
       this.assertOwnedSnapshot(row, snapshot);
       const confirmed = await this.storage.confirmExternalManagedSubtaskLink({
         managedLinkId: row.id,
+        observedFence: connectionFence(admission.connection),
         remoteTaskId: snapshot.remoteTaskId,
         remoteKey: snapshot.remoteKey,
         confirmedVersion: row.desiredVersion,
@@ -813,11 +874,11 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     if (!row.remoteTaskId) {
       return this.createProjection(row, epic, desired);
     }
-    const ownershipFailure = await this.verifyOwnershipBeforeMutation(row);
+    const ownershipFailure = await this.verifyOwnershipBeforeMutation(row, row.remoteTaskId);
     if (ownershipFailure) {
       return ownershipFailure;
     }
-    const admission = await this.admitMutation(row);
+    const admission = await this.admitMutation(row, 'update');
     if (!admission) {
       return this.result(row, 'retry', 'admission_changed');
     }
@@ -835,8 +896,7 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         row.remoteTaskId,
       );
       if (!(await this.fenceStillCurrent(admission.connection))) {
-        await this.markUnknown(row, 'connection_changed_after_dispatch');
-        return this.result(row, 'retry', 'connection_changed_after_dispatch');
+        return this.keepUnknownForRetry(row, 'connection_changed_after_dispatch');
       }
       if (!snapshot) {
         return this.keepUnknownForRetry(row, 'remote_task_missing_after_update');
@@ -847,6 +907,7 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       }
       const confirmed = await this.storage.confirmExternalManagedSubtaskLink({
         managedLinkId: row.id,
+        observedFence: connectionFence(admission.connection),
         remoteTaskId: snapshot.remoteTaskId,
         remoteKey: snapshot.remoteKey,
         confirmedVersion: row.desiredVersion,
@@ -860,29 +921,48 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     }
   }
 
+  private async deleteAfterTombstone(
+    before: ExternalManagedSubtaskLink,
+    row: ExternalManagedSubtaskLink,
+    removalEvent?: ManagedSubtaskRemovalEventFactory,
+  ): Promise<ManagedSubtaskReconcileResult> {
+    try {
+      return await this.deleteProjection(row, removalEvent);
+    } catch (error) {
+      if (!(error instanceof RemoteScopeMismatchError)) {
+        throw error;
+      }
+      const removal =
+        before.tombstoneState !== 'orphan_risk' &&
+        isRemovalTombstone(row.tombstoneState) &&
+        (before.tombstoneState !== row.tombstoneState || before.tombstonedAt !== row.tombstonedAt)
+          ? {
+              before: { tombstoneState: before.tombstoneState, tombstonedAt: before.tombstonedAt },
+              applied: { tombstoneState: row.tombstoneState, tombstonedAt: row.tombstonedAt },
+            }
+          : undefined;
+      return this.markRemoteScopeMismatch(row, removal);
+    }
+  }
+
   private async deleteProjection(
     row: ExternalManagedSubtaskLink,
+    removalEvent?: ManagedSubtaskRemovalEventFactory,
   ): Promise<ManagedSubtaskReconcileResult> {
     if (!row.remoteTaskId) {
-      await this.storage.removeExternalManagedSubtaskLink(row.id);
+      await this.storage.removeExternalManagedSubtaskLink(row.id, undefined, removalEvent);
       await this.publishEpicTimeScopeHint(row.epicIdSnapshot);
       return this.result(row, 'deleted');
     }
     const remoteTaskId = row.remoteTaskId;
-    if (row.operationPhase === 'dispatch_admitted') {
-      row = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        operationPhase: 'outcome_unknown',
-        safeErrorCode: 'recovered_dispatched_operation',
-      });
-    }
     if (row.operationPhase === 'outcome_unknown') {
-      return this.resolveUnknownDelete(row);
+      return this.resolveUnknownDelete(row, remoteTaskId, removalEvent);
     }
-    const ownershipFailure = await this.verifyOwnershipBeforeMutation(row);
+    const ownershipFailure = await this.verifyOwnershipBeforeMutation(row, remoteTaskId);
     if (ownershipFailure) {
       return ownershipFailure;
     }
-    const admission = await this.admitMutation(row);
+    const admission = await this.admitMutation(row, 'delete');
     if (!admission) {
       return this.result(row, 'retry', 'admission_changed');
     }
@@ -892,16 +972,60 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         expectedParentRemoteTaskId: row.parentRemoteTaskId,
         ownershipToken: row.ownershipToken,
       });
-      if (!(await this.fenceStillCurrent(admission.connection))) {
-        await this.markUnknown(row, 'connection_changed_after_dispatch');
-        return this.result(row, 'retry', 'connection_changed_after_dispatch');
-      }
-      await this.storage.removeExternalManagedSubtaskLink(row.id);
-      await this.publishEpicTimeScopeHint(row.epicIdSnapshot);
-      return this.result(row, 'deleted');
+      return await this.finishProvedRemoval(
+        row,
+        admission.connection,
+        'connection_changed_after_dispatch',
+        removalEvent,
+      );
     } catch (error) {
       return this.persistPostAdmissionFailure(row, error);
     }
+  }
+
+  private async finishProvedRemoval(
+    row: ExternalManagedSubtaskLink,
+    connection: IntegrationConnection,
+    staleReason: string,
+    removalEvent?: ManagedSubtaskRemovalEventFactory,
+  ): Promise<ManagedSubtaskReconcileResult> {
+    let liveFenceCurrent: boolean;
+    try {
+      liveFenceCurrent = await this.providerGate.run(
+        this.connectionOperationScope(connection),
+        async () => {
+          if (!(await this.fenceStillCurrent(connection))) {
+            return false;
+          }
+          // The gate keeps a credential replacement, which could mark this row as an orphan, from
+          // running between the fence check and the delete.
+          await this.storage.removeExternalManagedSubtaskLink(
+            row.id,
+            connectionFence(connection),
+            removalEvent,
+          );
+          return true;
+        },
+      );
+    } catch (error) {
+      // Another provider operation holds the gate: the removal stays unknown, as on a stale fence.
+      if (error instanceof BusyError) {
+        return this.keepUnknownForRetry(row, 'provider_operation_busy');
+      }
+      if (
+        error instanceof ConflictError &&
+        error.details?.managedLinkId === row.id &&
+        error.details?.reason === 'connection_generation_changed'
+      ) {
+        return this.result(row, 'retry', staleReason);
+      }
+      throw error;
+    }
+    if (!liveFenceCurrent) {
+      return this.keepUnknownForRetry(row, staleReason);
+    }
+    await this.publishEpicTimeScopeHint(row.epicIdSnapshot);
+    return this.result(row, 'deleted');
   }
 
   private async resolveUnknown(
@@ -926,12 +1050,17 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         return this.keepUnknownForRetry(row, 'connection_changed_during_verification');
       }
       if (!snapshot) {
-        return this.markNeedsAttention(row, 'remote_task_missing_after_unknown_update');
+        return this.markVerificationBlocked(
+          row,
+          'remote_task_missing_after_unknown_update',
+          access.connection,
+        );
       }
       this.assertOwnedSnapshot(row, snapshot);
       if (managedSubtaskContentMatches(row.provider, snapshot, desired.content)) {
         const confirmed = await this.storage.confirmExternalManagedSubtaskLink({
           managedLinkId: row.id,
+          observedFence: connectionFence(access.connection),
           remoteTaskId: snapshot.remoteTaskId,
           remoteKey: snapshot.remoteKey,
           confirmedVersion: row.desiredVersion,
@@ -941,17 +1070,13 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         await this.publishEpicTimeScopeHint(confirmed.managedLink.epicIdSnapshot);
         return this.result(confirmed.managedLink, 'confirmed');
       }
-      const retryable = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        operationPhase: 'pre_dispatch',
-        safeErrorCode: null,
-        retryAt: null,
+      const retryable = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+        type: 'verification_proved_dispatch_safe',
+        observedFence: connectionFence(access.connection),
       });
       return this.updateProjection(retryable, epic, desired);
     } catch (error) {
-      if (this.isOwnershipFailure(error)) {
-        return this.markNeedsAttention(row, this.ownershipFailureCode(error));
-      }
-      return this.persistVerificationFailure(row, error);
+      return this.persistVerificationFailure(row, error, access.connection);
     }
   }
 
@@ -964,136 +1089,131 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     if (!access) {
       return this.result(row, 'retry', 'verification_unavailable');
     }
-    let adopted: ExternalManagedSubtaskLink | null = null;
-    let adoptedFingerprint: string | null = null;
-    let adoptedMatchesDesired = false;
     try {
-      const children = await access.capability.listOwnedDirectChildren(
-        access.credentials,
-        access.context,
-        row.parentRemoteTaskId,
-        row.ownershipToken,
-      );
-      if (!(await this.fenceStillCurrent(access.connection))) {
+      const scan = await this.scanOwnedChildren(row, access);
+      if (scan.kind === 'fence_changed') {
         return this.keepUnknownForRetry(row, 'connection_changed_during_verification');
       }
-      const matches = children.items.filter(
-        (item) =>
-          item.ownershipToken === row.ownershipToken &&
-          item.parentRemoteTaskId === row.parentRemoteTaskId,
-      );
-      if (matches.length === 1) {
-        const snapshot = matches[0];
-        this.assertOwnedSnapshot(row, snapshot);
-        adoptedMatchesDesired = managedSubtaskContentMatches(
-          row.provider,
-          snapshot,
-          desired.content,
-        );
-        adoptedFingerprint = adoptedMatchesDesired
+      if (scan.kind === 'blocked') {
+        return this.markVerificationBlocked(row, scan.reason, access.connection);
+      }
+      if (!scan.match) {
+        const retryable = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+          type: 'verification_proved_dispatch_safe',
+          observedFence: connectionFence(access.connection),
+        });
+        return this.createProjection(retryable, epic, desired);
+      }
+      const snapshot = scan.match;
+      this.assertOwnedSnapshot(row, snapshot);
+      const matchesDesired = managedSubtaskContentMatches(row.provider, snapshot, desired.content);
+      const confirmed = await this.storage.confirmExternalManagedSubtaskLink({
+        managedLinkId: row.id,
+        observedFence: connectionFence(access.connection),
+        remoteTaskId: snapshot.remoteTaskId,
+        remoteKey: snapshot.remoteKey,
+        confirmedVersion: row.desiredVersion,
+        confirmedFingerprint: matchesDesired
           ? row.desiredFingerprint
           : this.projectionFingerprint(
               snapshot.title,
               snapshot.description,
               row.parentSourceLinkIdSnapshot,
               row.parentRemoteTaskId,
-            );
-        const confirmed = await this.storage.confirmExternalManagedSubtaskLink({
-          managedLinkId: row.id,
-          remoteTaskId: snapshot.remoteTaskId,
-          remoteKey: snapshot.remoteKey,
-          confirmedVersion: row.desiredVersion,
-          confirmedFingerprint: adoptedFingerprint,
-          sourceSnapshot: this.sourceSnapshot(row, desired, snapshot, access.credentials),
-        });
-        await this.publishEpicTimeScopeHint(confirmed.managedLink.epicIdSnapshot);
-        adopted = confirmed.managedLink;
-      }
-      if (!adopted && matches.length === 0 && children.complete) {
-        const retryable = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-          operationPhase: 'pre_dispatch',
-          safeErrorCode: null,
-          retryAt: null,
-        });
-        return this.createProjection(retryable, epic, desired);
-      }
-      if (!adopted) {
-        return this.markNeedsAttention(
-          row,
-          matches.length > 1 ? 'multiple_owned_children' : 'ownership_scan_incomplete',
-        );
-      }
+            ),
+        sourceSnapshot: this.sourceSnapshot(row, desired, snapshot, access.credentials),
+      });
+      await this.publishEpicTimeScopeHint(confirmed.managedLink.epicIdSnapshot);
+      return matchesDesired
+        ? this.result(confirmed.managedLink, 'confirmed')
+        : this.updateProjection(confirmed.managedLink, epic, desired);
     } catch (error) {
-      return this.persistVerificationFailure(row, error);
+      return this.persistVerificationFailure(row, error, access.connection);
     }
-    if (adoptedMatchesDesired) {
-      return this.result(adopted, 'confirmed');
+  }
+
+  /**
+   * Lists the row's owned children for recovery. A scan that is incomplete, or that finds more
+   * than one owned child, is blocked; otherwise it returns the one match, or null.
+   */
+  private async scanOwnedChildren(
+    row: ExternalManagedSubtaskLink,
+    access: ProviderAccess,
+  ): Promise<
+    | { kind: 'fence_changed' }
+    | { kind: 'blocked'; reason: 'multiple_owned_children' | 'ownership_scan_incomplete' }
+    | { kind: 'scanned'; match: ExternalSubtaskSnapshot | null }
+  > {
+    const children = await access.capability.listOwnedDirectChildren(
+      access.credentials,
+      access.context,
+      row.parentRemoteTaskId,
+      row.ownershipToken,
+    );
+    if (!(await this.fenceStillCurrent(access.connection))) {
+      return { kind: 'fence_changed' };
     }
-    return this.updateProjection(adopted, epic, desired);
+    const matches = children.items.filter(
+      (item) =>
+        item.ownershipToken === row.ownershipToken &&
+        item.parentRemoteTaskId === row.parentRemoteTaskId,
+    );
+    if (!children.complete || matches.length > 1) {
+      return {
+        kind: 'blocked',
+        reason: matches.length > 1 ? 'multiple_owned_children' : 'ownership_scan_incomplete',
+      };
+    }
+    return { kind: 'scanned', match: matches[0] ?? null };
   }
 
   private async resolveUnknownCreateForRemoval(
     row: ExternalManagedSubtaskLink,
-    tombstoneState: 'local_deleted' | 'move_out',
+    tombstone: RemovalTombstone,
+    removalEvent?: ManagedSubtaskRemovalEventFactory,
   ): Promise<ManagedSubtaskReconcileResult> {
     const access = await this.captureReadAccess(row);
     if (!access) {
       return this.result(row, 'retry', 'verification_unavailable');
     }
     try {
-      const children = await access.capability.listOwnedDirectChildren(
-        access.credentials,
-        access.context,
-        row.parentRemoteTaskId,
-        row.ownershipToken,
-      );
-      if (!(await this.fenceStillCurrent(access.connection))) {
+      const scan = await this.scanOwnedChildren(row, access);
+      if (scan.kind === 'fence_changed') {
         return this.keepUnknownForRetry(row, 'connection_changed_during_verification');
       }
-      const matches = children.items.filter(
-        (item) =>
-          item.ownershipToken === row.ownershipToken &&
-          item.parentRemoteTaskId === row.parentRemoteTaskId,
-      );
-      if (matches.length === 0 && children.complete) {
-        await this.storage.removeExternalManagedSubtaskLink(row.id);
-        await this.publishEpicTimeScopeHint(row.epicIdSnapshot);
-        return this.result(row, 'deleted');
+      if (scan.kind === 'blocked') {
+        return this.markVerificationBlocked(row, scan.reason, access.connection);
       }
-      if (matches.length !== 1) {
-        return this.markNeedsAttention(
+      if (!scan.match) {
+        return await this.finishProvedRemoval(
           row,
-          matches.length > 1 ? 'multiple_owned_children' : 'ownership_scan_incomplete',
+          access.connection,
+          'connection_changed_during_verification',
+          removalEvent,
         );
       }
-      const snapshot = matches[0];
+      const snapshot = scan.match;
       this.assertOwnedSnapshot(row, snapshot);
-      const adopted = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        remoteTaskId: snapshot.remoteTaskId,
-        remoteKey: snapshot.remoteKey,
-        operationPhase: 'pre_dispatch',
-        safeErrorCode: null,
-        retryAt: null,
-        tombstoneState,
-        tombstonedAt: row.tombstonedAt ?? new Date().toISOString(),
-      });
-      return this.deleteProjection(adopted);
+      const adopted = await this.storage.transitionExternalManagedSubtaskLink(
+        row.id,
+        {
+          type: 'verification_proved_dispatch_safe',
+          observedFence: connectionFence(access.connection),
+          tombstone,
+        },
+        { remoteTaskId: snapshot.remoteTaskId, remoteKey: snapshot.remoteKey },
+      );
+      return this.deleteAfterTombstone(row, adopted, removalEvent);
     } catch (error) {
-      if (this.isOwnershipFailure(error)) {
-        return this.markNeedsAttention(row, this.ownershipFailureCode(error));
-      }
-      return this.persistVerificationFailure(row, error);
+      return this.persistVerificationFailure(row, error, access.connection);
     }
   }
 
   private async resolveUnknownDelete(
     row: ExternalManagedSubtaskLink,
+    remoteTaskId: string,
+    removalEvent?: ManagedSubtaskRemovalEventFactory,
   ): Promise<ManagedSubtaskReconcileResult> {
-    if (!row.remoteTaskId) {
-      await this.storage.removeExternalManagedSubtaskLink(row.id);
-      await this.publishEpicTimeScopeHint(row.epicIdSnapshot);
-      return this.result(row, 'deleted');
-    }
     const access = await this.captureReadAccess(row);
     if (!access) {
       return this.result(row, 'retry', 'verification_unavailable');
@@ -1102,28 +1222,27 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       const snapshot = await access.capability.readExact(
         access.credentials,
         access.context,
-        row.remoteTaskId,
+        remoteTaskId,
       );
+      if (!snapshot) {
+        return await this.finishProvedRemoval(
+          row,
+          access.connection,
+          'connection_changed_during_verification',
+          removalEvent,
+        );
+      }
       if (!(await this.fenceStillCurrent(access.connection))) {
         return this.keepUnknownForRetry(row, 'connection_changed_during_verification');
       }
-      if (!snapshot) {
-        await this.storage.removeExternalManagedSubtaskLink(row.id);
-        await this.publishEpicTimeScopeHint(row.epicIdSnapshot);
-        return this.result(row, 'deleted');
-      }
       this.assertOwnedSnapshot(row, snapshot);
-      const retryable = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        operationPhase: 'pre_dispatch',
-        safeErrorCode: null,
-        retryAt: null,
+      const retryable = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+        type: 'verification_proved_dispatch_safe',
+        observedFence: connectionFence(access.connection),
       });
-      return this.deleteProjection(retryable);
+      return this.deleteProjection(retryable, removalEvent);
     } catch (error) {
-      if (this.isOwnershipFailure(error)) {
-        return this.markNeedsAttention(row, this.ownershipFailureCode(error));
-      }
-      return this.persistVerificationFailure(row, error);
+      return this.persistVerificationFailure(row, error, access.connection);
     }
   }
 
@@ -1149,11 +1268,12 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         return this.keepUnknownForRetry(row, 'connection_changed_during_verification');
       }
       if (!snapshot) {
-        return this.markNeedsAttention(row, 'remote_task_missing');
+        return this.markVerificationBlocked(row, 'remote_task_missing', access.connection);
       }
       this.assertOwnedSnapshot(row, snapshot);
       const repaired = await this.storage.confirmExternalManagedSubtaskLink({
         managedLinkId: row.id,
+        observedFence: connectionFence(access.connection),
         remoteTaskId: snapshot.remoteTaskId,
         remoteKey: snapshot.remoteKey,
         confirmedVersion: row.desiredVersion,
@@ -1163,19 +1283,14 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       await this.publishEpicTimeScopeHint(repaired.managedLink.epicIdSnapshot);
       return this.result(repaired.managedLink, 'confirmed', 'recognition_repaired');
     } catch (error) {
-      if (this.isOwnershipFailure(error)) {
-        return this.markNeedsAttention(row, this.ownershipFailureCode(error));
-      }
-      return this.persistVerificationFailure(row, error);
+      return this.persistVerificationFailure(row, error, access.connection);
     }
   }
 
   private async verifyOwnershipBeforeMutation(
     row: ExternalManagedSubtaskLink,
+    remoteTaskId: string,
   ): Promise<ManagedSubtaskReconcileResult | null> {
-    if (!row.remoteTaskId) {
-      return this.markNeedsAttention(row, 'remote_identity_missing');
-    }
     const access = await this.captureReadAccess(row);
     if (!access) {
       return this.result(row, 'retry', 'ownership_verification_unavailable');
@@ -1184,25 +1299,25 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       const snapshot = await access.capability.readExact(
         access.credentials,
         access.context,
-        row.remoteTaskId,
+        remoteTaskId,
       );
       if (!(await this.fenceStillCurrent(access.connection))) {
         return this.keepUnknownForRetry(row, 'connection_changed_during_verification');
       }
       if (!snapshot) {
-        return this.markNeedsAttention(row, 'remote_task_missing');
+        return this.markVerificationBlocked(row, 'remote_task_missing', access.connection);
       }
       this.assertOwnedSnapshot(row, snapshot);
       return null;
     } catch (error) {
-      if (this.isOwnershipFailure(error)) {
-        return this.markNeedsAttention(row, this.ownershipFailureCode(error));
-      }
-      return this.persistVerificationFailure(row, error);
+      return this.persistVerificationFailure(row, error, access.connection);
     }
   }
 
-  private async admitMutation(row: ExternalManagedSubtaskLink): Promise<ProviderAccess | null> {
+  private async admitMutation(
+    row: ExternalManagedSubtaskLink,
+    operation: Extract<ManagedSubtaskEvent, { type: 'dispatch_admitted' }>['operation'],
+  ): Promise<ProviderAccess | null> {
     const scopedConnection = await this.storage.getIntegrationConnectionById(
       row.connectionIdSnapshot,
     );
@@ -1246,10 +1361,9 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
             return null;
           }
           this.assertCredentialScope(row, credentials);
-          await this.storage.updateExternalManagedSubtaskLink(row.id, {
-            operationPhase: 'dispatch_admitted',
-            safeErrorCode: null,
-            retryAt: null,
+          await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+            type: 'dispatch_admitted',
+            operation,
           });
           return {
             connection,
@@ -1261,9 +1375,10 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       );
     } catch (error) {
       if (error instanceof BusyError) {
-        await this.storage.updateExternalManagedSubtaskLink(row.id, {
-          operationPhase: 'pre_dispatch',
-          safeErrorCode: 'provider_operation_busy',
+        await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+          type: 'pre_dispatch_deferred',
+          reason: 'provider_operation_busy',
+          retryable: true,
           retryAt: new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
         });
         return null;
@@ -1365,21 +1480,16 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       return { row, current: true };
     }
     if (!row.remoteTaskId) {
-      const moved = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        connectionIdSnapshot: connection.id,
-        connectionGeneration: connection.generation,
-        syncSettingRevision: connection.syncSettingRevision,
-      });
+      const moved = await this.storage.updateExternalManagedSubtaskLink(
+        row.id,
+        connectionFence(connection),
+      );
       return { row: moved, current: true };
     }
 
     const access = await this.captureReadAccess(row, connection.id);
     if (!access) {
-      return this.deferConnectionFence(row, {
-        operationPhase: 'pre_dispatch',
-        safeErrorCode: 'connection_fence_verification_pending',
-        retryAt: new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
-      });
+      return this.deferConnectionFence(row);
     }
     try {
       const snapshot = await access.capability.readExact(
@@ -1387,35 +1497,49 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
         access.context,
         row.remoteTaskId,
       );
+      const observedFence = connectionFence(access.connection);
+      if (
+        !snapshot &&
+        isOutcomeUnknownPhase(row.operationPhase) &&
+        isRemovalTombstone(row.tombstoneState) &&
+        managedSubtaskFenceMatches(row, observedFence) &&
+        row.syncSettingRevision !== observedFence.syncSettingRevision
+      ) {
+        const moved = await this.providerGate
+          .run(this.connectionOperationScope(access.connection), async () => {
+            if (!(await this.fenceStillCurrent(access.connection))) {
+              return null;
+            }
+            return this.storage.transitionExternalManagedSubtaskLink(
+              row.id,
+              { type: 'settings_fence_refreshed', observedFence },
+              { syncSettingRevision: observedFence.syncSettingRevision },
+            );
+          })
+          .catch((error: unknown) => {
+            if (error instanceof BusyError) return null;
+            throw error;
+          });
+        return moved ? { row: moved, current: true } : this.deferConnectionFence(row);
+      }
       if (!(await this.fenceStillCurrent(access.connection))) {
-        return this.deferConnectionFence(row, {
-          operationPhase: 'pre_dispatch',
-          safeErrorCode: 'connection_fence_verification_pending',
-          retryAt: new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
-        });
+        return this.deferConnectionFence(row);
       }
       if (!snapshot) {
         return this.stopConnectionFence(row, 'connection_generation_changed');
       }
       this.assertOwnedSnapshot(row, snapshot);
-      const moved = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-        connectionIdSnapshot: access.connection.id,
-        connectionGeneration: access.connection.generation,
-        syncSettingRevision: access.connection.syncSettingRevision,
-        // A row that needs attention keeps its reason: it decides whether Retry is allowed.
-        ...(row.operationPhase === 'needs_attention' ? {} : { safeErrorCode: null, retryAt: null }),
-      });
+      const moved = await this.storage.transitionExternalManagedSubtaskLink(
+        row.id,
+        { type: 'connection_fence_refreshed' },
+        observedFence,
+      );
       return { row: moved, current: true };
     } catch (error) {
       if (this.isOwnershipFailure(error)) {
         return this.stopConnectionFence(row, this.ownershipFailureCode(error));
       }
-      const failure = this.classifyFailure(error);
-      return this.deferConnectionFence(row, {
-        operationPhase: failure.retry ? 'pre_dispatch' : 'needs_attention',
-        safeErrorCode: failure.safeErrorCode,
-        retryAt: failure.retryAt,
-      });
+      return this.deferConnectionFence(row, this.classifyFailure(error));
     }
   }
 
@@ -1424,10 +1548,9 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     row: ExternalManagedSubtaskLink,
     safeErrorCode: string,
   ): Promise<{ row: ExternalManagedSubtaskLink; current: false }> {
-    const stopped = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'needs_attention',
-      safeErrorCode,
-      retryAt: null,
+    const stopped = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+      type: 'connection_fence_blocked',
+      reason: safeErrorCode,
     });
     return { row: stopped, current: false };
   }
@@ -1440,21 +1563,21 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
    */
   private async deferConnectionFence(
     row: ExternalManagedSubtaskLink,
-    failure: {
-      operationPhase: 'pre_dispatch' | 'needs_attention';
-      safeErrorCode: string;
-      retryAt: string | null;
+    failure: MutationFailure = {
+      safeErrorCode: 'connection_fence_verification_pending',
+      retry: true,
+      retryAt: new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
     },
   ): Promise<{ row: ExternalManagedSubtaskLink; current: false }> {
     if (row.operationPhase === 'needs_attention') {
       return { row, current: false };
     }
-    const deferred = await this.storage.updateExternalManagedSubtaskLink(
-      row.id,
-      isOutcomeUnknownPhase(row.operationPhase)
-        ? { ...failure, operationPhase: 'outcome_unknown' }
-        : failure,
-    );
+    const deferred = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+      type: 'pre_dispatch_deferred',
+      reason: failure.safeErrorCode,
+      retryable: failure.retry,
+      retryAt: failure.retryAt,
+    });
     return { row: deferred, current: false };
   }
 
@@ -1590,14 +1713,8 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
     ).filter((row) => row.provider === provider);
     return Promise.all(
       rows.map(async (row) => {
-        // A reason that already refuses Retry stays: after a reconnect and a
-        // rebind, Retry must still need proof that another create is safe.
-        const safeErrorCode = isManagedSubtaskRetryBlockedReason(row.safeErrorCode)
-          ? row.safeErrorCode
-          : 'connection_missing';
-        const updated = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-          safeErrorCode,
-          retryAt: null,
+        const updated = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+          type: 'connection_disconnected',
         });
         return this.result(updated, 'paused', 'connection_missing');
       }),
@@ -1614,97 +1731,79 @@ export class ExternalSubtaskSyncSubscriber implements OnModuleInit, OnModuleDest
       : failure.safeErrorCode === 'unexpected_provider_failure'
         ? 'post_dispatch_local_failure'
         : failure.safeErrorCode;
-    const updated = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'outcome_unknown',
-      safeErrorCode,
-      retryAt: failure.retryAt ?? new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
-    });
-    return this.result(updated, 'retry', safeErrorCode);
+    return this.keepUnknownForRetry(row, safeErrorCode, failure.retryAt);
   }
 
+  /** An ownership failure blocks the row; any other failure is recorded for a retry. */
   private async persistVerificationFailure(
     row: ExternalManagedSubtaskLink,
     error: unknown,
+    connection: IntegrationConnection,
   ): Promise<ManagedSubtaskReconcileResult> {
-    const failure = this.classifyFailure(error);
-    if (!failure.retry) {
-      return this.markNeedsAttention(row, failure.safeErrorCode);
+    if (this.isOwnershipFailure(error)) {
+      return this.markVerificationBlocked(row, this.ownershipFailureCode(error), connection);
     }
-    const updated = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'outcome_unknown',
-      safeErrorCode: failure.safeErrorCode,
-      retryAt: failure.retryAt,
+    const failure = this.classifyFailure(error);
+    const updated = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+      type: 'verification_failed',
+      reason: failure.safeErrorCode,
+      retryable: failure.retry,
+      retryAt: failure.retryAt ?? new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
     });
-    return this.result(updated, 'retry', failure.safeErrorCode);
+    return this.result(
+      updated,
+      updated.operationPhase === 'needs_attention' ? 'needs_attention' : 'retry',
+      failure.safeErrorCode,
+    );
   }
 
   private classifyFailure(error: unknown): MutationFailure {
+    if (isTransitionConflict(error) || error instanceof RemoteScopeMismatchError) {
+      throw error;
+    }
     if (error instanceof ExternalProviderError) {
       const reason =
         typeof error.details?.reason === 'string' ? error.details.reason : 'provider_error';
+      const retry = error.details?.dispatched === true || error.details?.retryable === true;
       const retryAt =
         typeof error.details?.retryAt === 'string'
           ? error.details.retryAt
           : new Date(Date.now() + RETRY_DELAY_MS).toISOString();
-      if (error.details?.dispatched === true) {
-        return {
-          phase: 'outcome_unknown',
-          safeErrorCode: `provider_${reason}`,
-          retryAt,
-          retry: true,
-        };
-      }
-      if (error.details?.retryable === true) {
-        return {
-          phase: 'pre_dispatch',
-          safeErrorCode: `provider_${reason}`,
-          retryAt,
-          retry: true,
-        };
-      }
       return {
-        phase: 'needs_attention',
         safeErrorCode: `provider_${reason}`,
-        retryAt: null,
-        retry: false,
+        retryAt: retry ? retryAt : null,
+        retry,
       };
     }
     return {
-      phase: 'needs_attention',
       safeErrorCode: 'unexpected_provider_failure',
       retryAt: null,
       retry: false,
     };
   }
 
-  private async markNeedsAttention(
+  private async markVerificationBlocked(
     row: ExternalManagedSubtaskLink,
     reason: string,
+    connection: IntegrationConnection,
   ): Promise<ManagedSubtaskReconcileResult> {
-    const updated = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'needs_attention',
-      safeErrorCode: reason,
-      retryAt: null,
+    const updated = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+      type: 'verification_blocked',
+      reason,
+      observedFence: connectionFence(connection),
     });
     return this.result(updated, 'needs_attention', reason);
-  }
-
-  private async markUnknown(row: ExternalManagedSubtaskLink, reason: string): Promise<void> {
-    await this.storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'outcome_unknown',
-      safeErrorCode: reason,
-      retryAt: new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
-    });
   }
 
   private async keepUnknownForRetry(
     row: ExternalManagedSubtaskLink,
     reason: string,
+    retryAt: string | null = null,
   ): Promise<ManagedSubtaskReconcileResult> {
-    const updated = await this.storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'outcome_unknown',
-      safeErrorCode: reason,
-      retryAt: new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
+    const updated = await this.storage.transitionExternalManagedSubtaskLink(row.id, {
+      type: 'outcome_uncertain',
+      reason,
+      retryAt: retryAt ?? new Date(Date.now() + RETRY_DELAY_MS).toISOString(),
     });
     return this.result(updated, 'retry', reason);
   }

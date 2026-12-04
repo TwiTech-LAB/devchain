@@ -5,7 +5,8 @@ import type {
   ProjectReplicaApplySummary,
 } from '../../interfaces/storage.interface';
 import { mergeSourceSwitches } from '../helpers/skill-source-switches';
-import { SkillsSettingsDelegate } from '../../../settings/local/delegates/skills-settings.delegate';
+import { readSettingValue } from '../../../settings/local/project-settings-slices';
+import { settingsCodecs } from '../../../settings/local/settings-codecs';
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import {
@@ -29,6 +30,9 @@ import type { PreparedEvent } from '../../../events/services/durable-event-regis
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 import { assertVmImportAllowed } from '../../../../common/config/vm-destroy-fence';
 import { clearAbandonedProjects } from '../helpers/host-abandoned-projects';
+import { ProjectLinkSet, type LinkRef, type LinkSetChanges } from '../helpers/project-link-set';
+import { agentNameKey } from '../../models/agent-name-key';
+import { familyKey, selectSessionHeir } from '../../sessions/session-row.store';
 
 const logger = createLogger('ProjectReplicaStorageDelegate');
 
@@ -41,16 +45,27 @@ interface HomeLinkRow {
   project_id: string;
   epic_id: string;
   source_snapshot: string;
-  connection_id: string | null;
   provider: string;
   remote_scope_key: string;
   remote_task_id: string;
 }
-/** An external_task_links row, by what deleting it needs. */
-interface LinkRef {
+type LinkTask = Pick<HomeLinkRow, 'epic_id' | 'provider' | 'remote_scope_key' | 'remote_task_id'>;
+
+interface ReplicaSessionOwner {
   id: string;
-  epic_id: string;
-  project_id: string;
+  projectId: string;
+  nameKey: string;
+  familyKey: string | null;
+}
+
+/** Both rows name the same epic and remote task. */
+function sameLinkTask(a: LinkTask, b: LinkTask): boolean {
+  return (
+    a.epic_id === b.epic_id &&
+    a.provider === b.provider &&
+    a.remote_scope_key === b.remote_scope_key &&
+    a.remote_task_id === b.remote_task_id
+  );
 }
 /** Live-tier tables are always present; the others depend on the scope. */
 type Tables = ProjectReplicaLiveTables &
@@ -60,8 +75,8 @@ type Tables = ProjectReplicaLiveTables &
  * Applies a `ProjectReplicaV1` with preserved IDs. Contract: parents before
  * children, deletes last, `ON CONFLICT DO UPDATE` only (epics are never deleted
  * and reinserted: `external_task_links` cascade from them). Global rows
- * (`project_id NULL`) and home-only history (sessions, open or batch segments)
- * are never deleted.
+ * (`project_id NULL`) and open or batch segments are kept. Sessions of a pruned
+ * agent move to a kept namesake or family heir, or are deleted if neither exists.
  */
 export class ProjectReplicaStorageDelegate
   extends BaseStorageDelegate
@@ -143,6 +158,7 @@ class ReplicaApplyRun {
   private readonly frozenAt: string | undefined;
   private readonly lockedProjectionIds: ReadonlySet<string> | undefined;
   private readonly releasedProjectionIds = new Set<string>();
+  private readonly linkSet: ProjectLinkSet;
 
   constructor(
     private readonly db: Database.Database,
@@ -157,6 +173,7 @@ class ReplicaApplyRun {
     this.tables = replica.tables;
     this.projectIds = replica.tables.projects.map((project) => project.id);
     this.full = mode === 'full';
+    this.linkSet = new ProjectLinkSet(db);
   }
 
   execute(): ProjectReplicaApplySummary[] {
@@ -176,6 +193,9 @@ class ReplicaApplyRun {
       this.upsertAll('prompts', t.prompts);
       this.reconcileJunction('prompt_tags', 'prompt_id', 'tag_id', t.prompts, t.prompt_tags ?? []);
     }
+    const keptAgentIds = new Set(t.agents.map(({ id }) => id));
+    // Applying profiles clears family slugs on project profiles omitted by the replica.
+    const removedAgents = this.readSessionOwners().filter(({ id }) => !keptAgentIds.has(id));
     this.applyProfiles();
     this.applyProviderConfigs();
     this.applyAgents();
@@ -213,7 +233,7 @@ class ReplicaApplyRun {
       'session_id',
     ]);
 
-    const deletedEpicIds = this.deleteMissing();
+    const deletedEpicIds = this.deleteMissing(removedAgents, keptAgentIds);
     this.assertReleasesLocked();
     const epicProject = new Map(t.epics.map((epic) => [epic.id, epic.project_id]));
     const linkChangedEpics = this.inIdsAll<{ id: string; project_id: string }>(
@@ -504,31 +524,67 @@ class ReplicaApplyRun {
    * writes nothing (a resnapshot without `keepInstanceConfig` is still a no-op).
    */
   private applyInstanceSettings(settings: ProjectReplicaTables['instance_settings']): void {
+    const skillKey = 'skills.sources';
+    const storedSkills =
+      settingsCodecs[skillKey].decode(readSettingValue(this.db, skillKey), true) ?? {};
+    const mergedSkills = mergeSourceSwitches(settings.skillsSources, storedSkills);
     const entries: Array<[string, string]> = [
-      ['messagePool.enabled', String(settings.messagePool.enabled)],
-      ['messagePool.delayMs', String(settings.messagePool.delayMs)],
-      ['messagePool.maxWaitMs', String(settings.messagePool.maxWaitMs)],
-      ['messagePool.maxMessages', String(settings.messagePool.maxMessages)],
-      ['messagePool.separator', JSON.stringify(settings.messagePool.separator)],
-      ['events.epicAssigned.template', JSON.stringify(settings.eventsEpicAssignedTemplate)],
       [
-        'skills.sources',
-        // The stored map (always-enabled keys kept) keeps the merged JSON stable across re-applies.
-        JSON.stringify(
-          mergeSourceSwitches(
-            settings.skillsSources,
-            new SkillsSettingsDelegate({ sqlite: this.db }).getStoredSkillSourcesEnabled(),
-          ),
+        'messagePool.enabled',
+        settingsCodecs['messagePool.enabled'].encode(settings.messagePool.enabled),
+      ],
+      [
+        'messagePool.delayMs',
+        settingsCodecs['messagePool.delayMs'].encode(settings.messagePool.delayMs),
+      ],
+      [
+        'messagePool.maxWaitMs',
+        settingsCodecs['messagePool.maxWaitMs'].encode(settings.messagePool.maxWaitMs),
+      ],
+      [
+        'messagePool.maxMessages',
+        settingsCodecs['messagePool.maxMessages'].encode(settings.messagePool.maxMessages),
+      ],
+      [
+        'messagePool.separator',
+        settingsCodecs['messagePool.separator'].encode(settings.messagePool.separator),
+      ],
+      [
+        'events.epicAssigned.template',
+        settingsCodecs['events.epicAssigned.template'].encode(settings.eventsEpicAssignedTemplate),
+      ],
+      // Keep the always-enabled keys in storage so repeated imports encode the same map.
+      [skillKey, settingsCodecs[skillKey].encode(mergedSkills, true)],
+      [
+        'activity.idleTimeoutMs',
+        settingsCodecs['activity.idleTimeoutMs'].encode(settings.activityIdleTimeoutMs),
+      ],
+      [
+        'terminal.scrollback.lines',
+        settingsCodecs['terminal.scrollback.lines'].encode(settings.terminal.scrollbackLines),
+      ],
+      [
+        'terminal.seeding.maxBytes',
+        settingsCodecs['terminal.seeding.maxBytes'].encode(settings.terminal.seedingMaxBytes),
+      ],
+      [
+        'terminal.inputMode',
+        settingsCodecs['terminal.inputMode'].encode(settings.terminal.inputMode),
+      ],
+      [
+        'terminal.suppressCtrlCWithSelection',
+        settingsCodecs['terminal.suppressCtrlCWithSelection'].encode(
+          settings.terminal.suppressCtrlCWithSelection,
         ),
       ],
-      ['activity.idleTimeoutMs', String(settings.activityIdleTimeoutMs)],
-      ['terminal.scrollback.lines', String(settings.terminal.scrollbackLines)],
-      ['terminal.seeding.maxBytes', String(settings.terminal.seedingMaxBytes)],
-      // The settings writer stores inputMode as the raw string, not JSON-encoded.
-      ['terminal.inputMode', settings.terminal.inputMode],
-      ['terminal.suppressCtrlCWithSelection', String(settings.terminal.suppressCtrlCWithSelection)],
-      ['skills.syncOnStartup', String(settings.skillsSyncOnStartup)],
-      ['messaging.followNote', String(settings.messagingFollowNote)],
+      [
+        'skills.syncOnStartup',
+        settingsCodecs['skills.syncOnStartup'].encode(settings.skillsSyncOnStartup),
+      ],
+      [
+        'messaging.followNote',
+        settingsCodecs['messaging.followNote'].encode(settings.messagingFollowNote),
+      ],
     ];
     for (const [key, value] of entries) {
       const row = this.get<{ value: string }>('SELECT value FROM settings WHERE key = ?', key);
@@ -824,12 +880,7 @@ class ReplicaApplyRun {
         receipt.id,
       );
       if (marker?.project_id === project) continue;
-      const link = this.get<HomeLinkRow>(
-        `SELECT project_id, epic_id, source_snapshot, connection_id, provider, remote_scope_key,
-                remote_task_id
-         FROM external_task_links WHERE id = ?`,
-        receipt.link_id,
-      );
+      const link = this.homeLink(receipt.link_id);
       // A receipt names an ordinary link: a recognition link changes only with its projection.
       if (
         marker ||
@@ -842,17 +893,18 @@ class ReplicaApplyRun {
         skipped += 1;
         continue;
       }
+      const linkRef = { id: receipt.link_id, projectId: project, epicId: receipt.epic_id };
       if (receipt.kind === 'set') {
-        this.releaseProjections(project, 'epic_id_snapshot = ?', receipt.epic_id);
-        if (link) this.rebindLink(receipt, link, incoming.get(receipt.link_id));
+        this.applyLinkRelease('external_managed_subtask_links', receipt.epic_id, () =>
+          this.linkSet.releaseByChildEpic(linkRef),
+        );
+        if (link) this.rebindFromReceipt(receipt, linkRef, link, incoming.get(receipt.link_id));
       } else if (link && !incoming.has(receipt.link_id)) {
-        this.releaseOrdinaryLink({
-          id: receipt.link_id,
-          epic_id: link.epic_id,
-          project_id: project,
-        });
+        this.releaseOrdinaryLink(linkRef);
       } else {
-        this.releaseChildProjections(project, receipt.link_id, receipt.epic_id);
+        this.applyLinkRelease('external_managed_subtask_links', receipt.link_id, () =>
+          this.linkSet.releaseByParentLink(linkRef),
+        );
       }
       this.linkChangedEpicIds.add(receipt.epic_id);
       this.upsertAll('external_link_receipts', [receipt]);
@@ -869,32 +921,32 @@ class ReplicaApplyRun {
     // 2. An ordinary link the VM no longer has, on an epic known to stay, was unlinked.
     const staysEpic = this.epicSurvives();
     for (const link of this.inProjectsAll<LinkRef>(
-      `SELECT id, epic_id, project_id FROM external_task_links
+      `SELECT id, epic_id AS epicId, project_id AS projectId FROM external_task_links
        WHERE json_extract(source_snapshot, '$.managedProjectionId') IS NULL AND project_id IN`,
     )) {
-      if (incoming.has(link.id) || !staysEpic(link.epic_id)) continue;
+      if (incoming.has(link.id) || !staysEpic(link.epicId)) continue;
       this.releaseOrdinaryLink(link);
     }
 
     for (const link of links) {
       const project = link.project_id;
-      const existing = this.get<{ epic_id: string; source_snapshot: string }>(
-        'SELECT epic_id, source_snapshot FROM external_task_links WHERE id = ?',
-        link.id,
-      );
+      const existing = this.homeLink(link.id);
+      // No writer changes a link's remote task, and home's connection is bound to it: a row
+      // that changes it is malformed, and must not take over another link's task.
       if (
         this.get<{ project_id: string }>('SELECT project_id FROM epics WHERE id = ?', link.epic_id)
           ?.project_id !== project ||
         (existing &&
-          (existing.epic_id !== link.epic_id ||
+          (!sameLinkTask(existing, link) ||
             parseJsonObject(existing.source_snapshot)?.managedProjectionId != null))
       ) {
         skipped += 1;
         continue;
       }
       // 3. The owner's link wins its remote task.
-      for (const taken of this.all<LinkRef & { source_snapshot: string }>(
-        `SELECT id, epic_id, project_id, source_snapshot FROM external_task_links
+      const taken = this.get<LinkRef & { sourceSnapshot: string }>(
+        `SELECT id, epic_id AS epicId, project_id AS projectId, source_snapshot AS sourceSnapshot
+         FROM external_task_links
          WHERE project_id = ? AND provider = ? AND remote_scope_key = ? AND remote_task_id = ?
            AND id != ?`,
         project,
@@ -902,179 +954,101 @@ class ReplicaApplyRun {
         link.remote_scope_key,
         link.remote_task_id,
         link.id,
-      )) {
-        const projectionId = parseJsonObject(taken.source_snapshot)?.managedProjectionId;
+      );
+      if (taken) {
+        // A link the VM still sends keeps its task. The VM has the same unique task index, so a
+        // second row for that task contradicts it, and home keeps the row that proves it.
+        if (incoming.has(taken.id)) {
+          skipped += 1;
+          continue;
+        }
+        const projectionId = parseJsonObject(taken.sourceSnapshot)?.managedProjectionId;
         if (typeof projectionId === 'string') {
-          this.releaseProjections(project, 'id = ?', projectionId);
-          this.deleteLink(taken.id);
-          this.linkChangedEpicIds.add(taken.epic_id);
-        } else if (staysEpic(taken.epic_id)) {
+          const changes = this.applyLinkRelease(
+            'external_managed_subtask_links',
+            projectionId,
+            () => this.linkSet.releaseRecognitionLink(taken, projectionId),
+          );
+          // A recognition link that survives the ownership check still occupies the task identity.
+          if (!changes.removedLinks.some((removed) => removed.id === taken.id)) {
+            skipped += 1;
+            continue;
+          }
+          this.linkChangedEpicIds.add(taken.epicId);
+        } else if (staysEpic(taken.epicId)) {
           this.releaseOrdinaryLink(taken);
         } else {
           // An epic an incremental pull omits was deleted, or kept without a change: a
           // VM unlink changes the epic and writes a receipt. So its children keep their
           // projections, which managed sync deletes once the full pull removes the tree.
-          this.deleteLink(taken.id);
+          this.write('external_task_links', taken.id, () => this.linkSet.deleteLink(taken));
         }
       }
-      // 4. `connection_id` is home's: set once, on insert, to a connection of the project.
+      // 4. `connection_id` is home's. An insert may bind it to the matching project and provider.
       const { connection_id, ...rest } = link;
-      const connectionId =
-        connection_id &&
-        this.get(
-          'SELECT 1 FROM integration_connections WHERE id = ? AND project_id = ?',
-          connection_id,
-          project,
-        )
-          ? connection_id
-          : null;
       this.upsertAll('external_task_links', [
-        existing ? rest : { ...rest, connection_id: connectionId },
+        existing
+          ? rest
+          : {
+              ...rest,
+              connection_id: this.write('external_task_links', link.id, () =>
+                this.linkSet.resolveIncomingConnection(project, link.provider, connection_id),
+              ),
+            },
       ]);
       if (!existing) this.linkChangedEpicIds.add(link.epic_id);
     }
     if (skipped > 0) {
       logger.warn(
         { projectIds: this.projectIds, skipped },
-        'Skipped VM link rows that reference another project',
+        'Skipped VM link rows that conflict with home links',
       );
     }
   }
 
-  /**
-   * A set receipt for a link home already has is a rebind: a VM set either gives a
-   * detached link a connection and keeps its id, or inserts a link with a new id. The
-   * link takes the VM link's current connection only when that is home's connection
-   * of the same project and provider and home's link is detached, so a stale receipt
-   * binds nothing. The receipt's epic is link-changed, so managed sync reconciles its
-   * children on the bound connection.
-   */
-  private rebindLink(
+  /** The receipt, VM link and home link must agree on the remote task before rebinding. */
+  private rebindFromReceipt(
     receipt: ProjectReplicaRow<'external_link_receipts'>,
+    linkRef: LinkRef,
     link: HomeLinkRow,
     vmLink: ProjectReplicaRow<'external_task_links'> | undefined,
   ): void {
     const connectionId = vmLink?.connection_id;
     if (
       !connectionId ||
-      vmLink.epic_id !== link.epic_id ||
-      vmLink.provider !== link.provider ||
-      vmLink.remote_scope_key !== link.remote_scope_key ||
-      vmLink.remote_task_id !== link.remote_task_id ||
+      !sameLinkTask(vmLink, link) ||
       link.provider !== receipt.provider ||
       link.remote_scope_key !== receipt.remote_scope_key ||
-      link.remote_task_id !== receipt.remote_task_id ||
-      (link.connection_id !== null &&
-        this.get('SELECT 1 FROM integration_connections WHERE id = ?', link.connection_id)) ||
-      !this.get(
-        'SELECT 1 FROM integration_connections WHERE id = ? AND project_id = ? AND provider = ?',
-        connectionId,
-        receipt.project_id,
-        receipt.provider,
-      )
+      link.remote_task_id !== receipt.remote_task_id
     ) {
       return;
     }
     this.write('external_task_links', receipt.link_id, () =>
-      this.run(
-        'UPDATE external_task_links SET connection_id = ? WHERE id = ?',
-        connectionId,
-        receipt.link_id,
-      ),
+      this.linkSet.rebindDetachedLink({ ...linkRef, provider: receipt.provider }, connectionId),
     );
   }
 
-  /** Deletes an ordinary link with the managed projections it is the parent source of. */
+  private homeLink(id: string): HomeLinkRow | undefined {
+    return this.get<HomeLinkRow>(
+      `SELECT project_id, epic_id, source_snapshot, provider, remote_scope_key, remote_task_id
+       FROM external_task_links WHERE id = ?`,
+      id,
+    );
+  }
+
   private releaseOrdinaryLink(link: LinkRef): void {
-    this.releaseChildProjections(link.project_id, link.id, link.epic_id);
-    this.deleteLink(link.id);
-    this.linkChangedEpicIds.add(link.epic_id);
+    this.applyLinkRelease('external_task_links', link.id, () => this.linkSet.releaseLink(link));
+    this.linkChangedEpicIds.add(link.epicId);
   }
 
-  /** Releases the managed projections whose parent source is link `linkId` of `epicId`. */
-  private releaseChildProjections(projectId: string, linkId: string, epicId: string): void {
-    this.releaseProjections(
-      projectId,
-      'parent_source_link_id_snapshot = ? AND parent_epic_id_snapshot = ?',
-      linkId,
-      epicId,
-    );
-  }
-
-  private deleteLink(id: string): void {
-    this.write('external_task_links', id, () =>
-      this.run('DELETE FROM external_task_links WHERE id = ?', id),
-    );
-  }
-
-  /**
-   * Forgets managed projections of `projectId` and their recognition links; remote
-   * subtasks stay. Projection rows carry no project: one belongs to the project when its
-   * child epic, parent epic, connection and recognition link, as far as they still
-   * exist, are all in it, and at least one does.
-   */
-  private releaseProjections(projectId: string, where: string, ...params: string[]): void {
-    for (const row of this.all<{
-      id: string;
-      epic_id_snapshot: string;
-      parent_epic_id_snapshot: string;
-      connection_id_snapshot: string;
-      provider: string;
-      remote_scope_key: string;
-      remote_task_id: string | null;
-    }>(
-      `SELECT id, epic_id_snapshot, parent_epic_id_snapshot, connection_id_snapshot, provider,
-              remote_scope_key, remote_task_id
-       FROM external_managed_subtask_links WHERE ${where}`,
-      ...params,
-    )) {
-      const recognition = row.remote_task_id
-        ? this.all<{ project_id: string }>(
-            `SELECT project_id FROM external_task_links
-             WHERE epic_id = ? AND provider = ? AND remote_scope_key = ? AND remote_task_id = ?
-               AND json_extract(source_snapshot, '$.managedProjectionId') IS NOT NULL`,
-            row.epic_id_snapshot,
-            row.provider,
-            row.remote_scope_key,
-            row.remote_task_id,
-          )
-        : [];
-      const owners = [
-        this.get<{ project_id: string }>(
-          'SELECT project_id FROM epics WHERE id = ?',
-          row.epic_id_snapshot,
-        ),
-        this.get<{ project_id: string }>(
-          'SELECT project_id FROM epics WHERE id = ?',
-          row.parent_epic_id_snapshot,
-        ),
-        this.get<{ project_id: string | null }>(
-          'SELECT project_id FROM integration_connections WHERE id = ?',
-          row.connection_id_snapshot,
-        ),
-        ...recognition,
-      ].flatMap((owner) => (owner ? [owner.project_id] : []));
-      if (owners.length === 0 || owners.some((owner) => owner !== projectId)) continue;
-      if (row.remote_task_id) {
-        this.write('external_task_links', row.id, () =>
-          this.run(
-            `DELETE FROM external_task_links
-             WHERE epic_id = ? AND provider = ? AND remote_scope_key = ? AND remote_task_id = ?
-               AND project_id = ?
-               AND json_extract(source_snapshot, '$.managedProjectionId') IS NOT NULL`,
-            row.epic_id_snapshot,
-            row.provider,
-            row.remote_scope_key,
-            row.remote_task_id,
-            projectId,
-          ),
-        );
-      }
-      this.write('external_managed_subtask_links', row.id, () =>
-        this.run('DELETE FROM external_managed_subtask_links WHERE id = ?', row.id),
-      );
-      this.releasedProjectionIds.add(row.id);
-    }
+  private applyLinkRelease(
+    table: 'external_task_links' | 'external_managed_subtask_links',
+    rowId: string,
+    release: () => LinkSetChanges,
+  ): LinkSetChanges {
+    const changes = this.write(table, rowId, release);
+    for (const id of changes.releasedManagedLinkIds) this.releasedProjectionIds.add(id);
+    return changes;
   }
 
   /** Throwing rolls the whole apply back, so nothing it released is committed unlocked. */
@@ -1263,7 +1237,10 @@ class ReplicaApplyRun {
   // Deletes (children first)
   // ---------------------------------------------------------------------------
 
-  private deleteMissing(): Array<{ id: string; project_id: string }> {
+  private deleteMissing(
+    removedAgents: ReplicaSessionOwner[],
+    keptAgentIds: ReadonlySet<string>,
+  ): Array<{ id: string; project_id: string }> {
     const t = this.tables;
     const ids = <T extends { id: string }>(rows: T[] | undefined) =>
       new Set((rows ?? []).map((row) => row.id));
@@ -1353,7 +1330,7 @@ class ReplicaApplyRun {
       this.deleteMissingPluginOverrides(t.project_provider_plugin_overrides);
     }
 
-    this.deleteAgents(ids(t.agents));
+    this.pruneAgents(removedAgents, keptAgentIds);
     this.deleteNotIn(
       'profile_provider_configs',
       `SELECT c.id FROM profile_provider_configs c
@@ -1412,16 +1389,58 @@ class ReplicaApplyRun {
     }
   }
 
-  /** `sessions.agent_id` is RESTRICT: an agent's home sessions go before the agent. */
-  private deleteAgents(keep: Set<string>): void {
-    const gone = this.inProjectsAll<{ id: string }>('SELECT id FROM agents WHERE project_id IN')
-      .map((row) => row.id)
-      .filter((id) => !keep.has(id));
-    for (const agentId of gone) {
-      this.write('sessions', agentId, () =>
-        this.run('DELETE FROM sessions WHERE agent_id = ?', agentId),
-      );
-      this.write('agents', agentId, () => this.run('DELETE FROM agents WHERE id = ?', agentId));
+  private readSessionOwners(): ReplicaSessionOwner[] {
+    return this.inProjectsAll<{
+      id: string;
+      projectId: string;
+      name: string;
+      familySlug: string | null;
+    }>(
+      `SELECT a.id, a.project_id AS projectId, a.name, p.family_slug AS familySlug
+       FROM agents a LEFT JOIN agent_profiles p ON p.id = a.profile_id
+       WHERE a.project_id IN`,
+    ).map(({ id, projectId, name, familySlug }) => ({
+      id,
+      projectId,
+      nameKey: agentNameKey(name),
+      familyKey: familyKey(familySlug),
+    }));
+  }
+
+  /** `sessions.agent_id` is RESTRICT: reassign or delete sessions before removing the agent. */
+  private pruneAgents(removed: ReplicaSessionOwner[], keep: ReadonlySet<string>): void {
+    if (removed.length === 0) return;
+    const kept = this.readSessionOwners().filter(({ id }) => keep.has(id));
+    for (const agent of removed) {
+      const candidates = kept.filter(({ projectId }) => projectId === agent.projectId);
+      const sameName = candidates.find(({ nameKey }) => nameKey === agent.nameKey);
+      const heir =
+        sameName?.id ??
+        selectSessionHeir(
+          this.db,
+          candidates
+            .filter(({ familyKey }) => familyKey !== null && familyKey === agent.familyKey)
+            .map(({ id }) => id),
+        );
+      this.write('sessions', agent.id, () => {
+        if (heir === null) {
+          return this.run('DELETE FROM sessions WHERE agent_id = ?', agent.id);
+        }
+        // The VM parks sessions during import. Stop stale mirrors in the same write so
+        // several sessions can move to one heir without hitting the running-session index.
+        return this.run(
+          `UPDATE sessions SET agent_id = ?,
+             ended_at = CASE WHEN status IN ('stopped', 'failed') THEN ended_at ELSE ? END,
+             status = CASE WHEN status IN ('stopped', 'failed') THEN status ELSE 'stopped' END,
+             updated_at = ?
+           WHERE agent_id = ?`,
+          heir,
+          this.now,
+          this.now,
+          agent.id,
+        );
+      });
+      this.write('agents', agent.id, () => this.run('DELETE FROM agents WHERE id = ?', agent.id));
     }
   }
 

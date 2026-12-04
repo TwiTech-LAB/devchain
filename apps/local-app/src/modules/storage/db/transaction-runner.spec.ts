@@ -1,5 +1,13 @@
 import Database from 'better-sqlite3';
+import { AsyncResource } from 'node:async_hooks';
+import { execFile } from 'node:child_process';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
+import type { StorageService } from '../interfaces/storage.interface';
 import { TransactionRunner } from './transaction-runner';
+
+declare const storage: Pick<StorageService, 'runInSyncTransaction'>;
 
 function recordExecStatements(sqlite: Database.Database, statements: string[]): Database.Database {
   return new Proxy(sqlite, {
@@ -13,14 +21,6 @@ function recordExecStatements(sqlite: Database.Database, statements: string[]): 
       return (target as unknown as Record<string | symbol, unknown>)[prop];
     },
   }) as Database.Database;
-}
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
 }
 
 describe('TransactionRunner', () => {
@@ -127,110 +127,158 @@ describe('TransactionRunner', () => {
     expect(execCalls[1]).toBe('COMMIT');
   });
 
-  describe('runImmediateAsync', () => {
-    it('commits on success with async callback', async () => {
-      await runner.runImmediateAsync(async () => {
-        sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('async-alpha');
-        sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('async-beta');
-      });
-
-      const rows = sqlite.prepare('SELECT name FROM items ORDER BY id').all() as { name: string }[];
-      expect(rows.map((r) => r.name)).toEqual(['async-alpha', 'async-beta']);
-    });
-
-    it('rolls back on thrown error in async callback', async () => {
-      sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('pre-existing');
-
-      await expect(
-        runner.runImmediateAsync(async () => {
-          sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('should-vanish');
-          throw new Error('async domain error');
-        }),
-      ).rejects.toThrow('async domain error');
-
-      const rows = sqlite.prepare('SELECT name FROM items').all() as { name: string }[];
-      expect(rows.map((r) => r.name)).toEqual(['pre-existing']);
-    });
-
-    it('returns the async callback result', async () => {
-      const result = await runner.runImmediateAsync(async () => {
-        sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('value-item');
-        return { count: 1 };
-      });
-
-      expect(result).toEqual({ count: 1 });
-    });
-
-    it('shares FIFO admission across runner instances over one client', async () => {
-      const secondRunner = new TransactionRunner(sqlite);
-      const order: string[] = [];
-      const firstGate = deferred();
-
-      const first = runner.runImmediateAsync(async () => {
-        order.push('first:start');
-        await firstGate.promise;
-        order.push('first:end');
-      });
-      const second = secondRunner.runImmediateAsync(async () => {
-        order.push('second');
-      });
-
-      await Promise.resolve();
-      expect(order).toEqual(['first:start']);
-
-      firstGate.resolve();
-      await Promise.all([first, second]);
-
-      expect(order).toEqual(['first:start', 'first:end', 'second']);
-    });
-
-    it('reserves queue positions synchronously before callers yield', async () => {
-      const secondRunner = new TransactionRunner(sqlite);
-      const order: string[] = [];
-      const blocker = deferred();
-
-      const held = runner.runImmediateAsync(async () => {
-        await blocker.promise;
-      });
-      const queuedSync = secondRunner.runImmediateQueued(() => {
-        order.push('queued-sync');
-      });
-      const queuedAsync = runner.runImmediateAsync(async () => {
-        order.push('queued-async');
-      });
-
-      blocker.resolve();
-      await Promise.all([held, queuedSync, queuedAsync]);
-
-      expect(order).toEqual(['queued-sync', 'queued-async']);
-    });
-
-    it('rolls back a rejected job and admits the next job', async () => {
-      const secondRunner = new TransactionRunner(sqlite);
-      const rejected = runner.runImmediateAsync(async () => {
+  it('rejects a thenable and rolls back the work it did before returning', () => {
+    expect(() =>
+      runner.runImmediate<unknown>(() => {
         sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('should-rollback');
-        throw new Error('job failed');
-      });
-      const next = secondRunner.runImmediateQueued(() => {
-        sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('survived');
-      });
+        return { then: () => undefined };
+      }),
+    ).toThrow('runImmediate callback must be synchronous.');
 
-      await expect(rejected).rejects.toThrow('job failed');
-      await expect(next).resolves.toBeUndefined();
+    expect(sqlite.prepare('SELECT name FROM items').all()).toEqual([]);
+  });
 
-      const rows = sqlite.prepare('SELECT name FROM items ORDER BY id').all() as { name: string }[];
-      expect(rows.map((row) => row.name)).toEqual(['survived']);
+  it('requires synchronous callbacks in the type system', () => {
+    if (false) {
+      // @ts-expect-error Async callbacks return promises.
+      runner.runImmediate(async () => 1);
+      // @ts-expect-error Async callbacks return promises.
+      void runner.runImmediateQueued(async () => 1);
+      // @ts-expect-error Async callbacks return promises.
+      void runner.runImmediateQueuedOrJoin(async () => 1);
+      // @ts-expect-error A possible promise is enough to reject the callback.
+      void runner.runImmediateQueued(() => (Math.random() ? 1 : Promise.resolve(1)));
+    }
+  });
+
+  it('requires synchronous callbacks with an explicit void result in lint', () => {
+    if (false) {
+      const asyncWrite = async () => {};
+      // eslint-disable-next-line @typescript-eslint/no-misused-promises -- proves the rule refuses a void async callback
+      runner.runImmediate<void>(async () => {});
+      // eslint-disable-next-line @typescript-eslint/no-misused-promises -- proves the rule refuses a void async callback
+      void runner.runImmediateQueued<void>(async () => {});
+      // eslint-disable-next-line @typescript-eslint/no-misused-promises -- proves the rule refuses a void async callback
+      void runner.runImmediateQueuedOrJoin<void>(async () => {});
+      // eslint-disable-next-line @typescript-eslint/no-misused-promises -- proves the rule refuses a void async callback
+      void storage.runInSyncTransaction<void>(asyncWrite);
+    }
+  });
+
+  it('accepts synchronous blocks and void helpers', async () => {
+    const insert = sqlite.prepare('INSERT INTO items (name) VALUES (?)');
+    function insertFromHelper(): void {
+      insert.run('helper');
+    }
+    runner.runImmediate(() => {
+      insert.run('inferred');
+    });
+    await runner.runImmediateQueued(insertFromHelper);
+    await runner.runImmediateQueuedOrJoin<void>(() => {
+      insert.run('explicit');
     });
 
-    it('rejects nested queued admission on the same client across runner instances', async () => {
-      const secondRunner = new TransactionRunner(sqlite);
+    expect(sqlite.prepare('SELECT name FROM items ORDER BY id').pluck().all()).toEqual([
+      'inferred',
+      'helper',
+      'explicit',
+    ]);
+  });
 
-      await runner.runImmediateAsync(async () => {
-        await expect(secondRunner.runImmediateQueued(() => undefined)).rejects.toThrow(
-          'Nested queued transaction admission on the same SQLite client is not allowed.',
-        );
-      });
+  // Strict rejection mode in a separate process catches a rejection that escapes the caller.
+  it.each([
+    ['immediate', 'runImmediate'],
+    ['queued', 'runImmediateQueued'],
+    ['standalone', 'runImmediateQueuedOrJoin'],
+    ['joined', 'runImmediateQueuedOrJoin'],
+    ['savepoint', 'runInSavepoint'],
+  ])(
+    'rolls back a refused callback and contains its rejection through %s',
+    async (path, entryPoint) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NODE_ENV: 'production',
+        LOG_LEVEL: 'error',
+        MCP_STDIO: 'false',
+        TS_NODE_PROJECT: join(__dirname, '../../../../tsconfig.json'),
+      };
+      delete env.JEST_WORKER_ID;
+      const { stderr } = await promisify(execFile)(
+        process.execPath,
+        [
+          '--unhandled-rejections=strict',
+          '-r',
+          require.resolve('ts-node/register/transpile-only'),
+          join(__dirname, 'transaction-runner-refusal.fixture.ts'),
+          path,
+          entryPoint,
+        ],
+        { env, timeout: 10_000 },
+      );
+      const logs = stderr
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+
+      expect(logs).toEqual([
+        expect.objectContaining({
+          level: 50,
+          context: 'TransactionRunner',
+          entryPoint,
+          err: expect.objectContaining({ code: 'SQLITE_CONSTRAINT_UNIQUE' }),
+        }),
+      ]);
+    },
+    15_000,
+  );
+
+  it('reserves FIFO positions before callers yield across runner instances', async () => {
+    const secondRunner = new TransactionRunner(sqlite);
+    const order: string[] = [];
+    const { held, release } = holdTransactionAdmission(sqlite);
+    const first = runner.runImmediateQueued(() => {
+      order.push('first');
     });
+    const second = secondRunner.runImmediateQueuedOrJoin(() => {
+      order.push('second');
+    });
+
+    try {
+      await Promise.resolve();
+      expect(sqlite.inTransaction).toBe(false);
+      expect(order).toEqual([]);
+    } finally {
+      release();
+      await Promise.all([held, first, second]);
+    }
+
+    expect(order).toEqual(['first', 'second']);
+  });
+
+  it('admits the next queued writer after a rollback', async () => {
+    const rejected = runner.runImmediateQueued(() => {
+      sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('should-rollback');
+      throw new Error('job failed');
+    });
+    const next = new TransactionRunner(sqlite).runImmediateQueued(() => {
+      sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('survived');
+    });
+
+    await expect(rejected).rejects.toThrow('job failed');
+    await next;
+
+    expect(sqlite.prepare('SELECT name FROM items').all()).toEqual([{ name: 'survived' }]);
+  });
+
+  it('rejects strict queued admission from the same owner across runner instances', async () => {
+    const secondRunner = new TransactionRunner(sqlite);
+    const { nested } = await runner.runImmediateQueued(() => ({
+      nested: secondRunner.runImmediateQueued(() => undefined),
+    }));
+
+    await expect(nested).rejects.toThrow(
+      'Nested queued transaction admission on the same SQLite client is not allowed.',
+    );
   });
 
   describe('runImmediateQueued', () => {
@@ -250,7 +298,7 @@ describe('TransactionRunner', () => {
 
     it('rejects Promise-returning callbacks and rolls back their synchronous work', async () => {
       await expect(
-        runner.runImmediateQueued(() => {
+        runner.runImmediateQueued<unknown>(() => {
           sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('should-rollback');
           return Promise.resolve('not-synchronous');
         }),
@@ -267,11 +315,12 @@ describe('TransactionRunner', () => {
       const owner = new TransactionRunner(proxy);
       const participant = new TransactionRunner(proxy);
 
-      await owner.runImmediateAsync(async () => {
-        await participant.runImmediateQueuedOrJoin(() => {
+      const { joined } = await owner.runImmediateQueued(() => ({
+        joined: participant.runImmediateQueuedOrJoin(() => {
           sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('joined');
-        });
-      });
+        }),
+      }));
+      await joined;
 
       expect(statements[0]).toBe('BEGIN IMMEDIATE');
       expect(statements[1]).toMatch(/^SAVEPOINT devchain_vm_\d+$/);
@@ -285,14 +334,16 @@ describe('TransactionRunner', () => {
     it('includes successful joined work in an outer rollback', async () => {
       const participant = new TransactionRunner(sqlite);
 
+      let joined!: Promise<void>;
       await expect(
-        runner.runImmediateAsync(async () => {
-          await participant.runImmediateQueuedOrJoin(() => {
+        runner.runImmediateQueued(() => {
+          joined = participant.runImmediateQueuedOrJoin(() => {
             sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('joined');
           });
           throw new Error('outer failure');
         }),
       ).rejects.toThrow('outer failure');
+      await joined;
 
       expect(sqlite.prepare('SELECT name FROM items').all()).toEqual([]);
     });
@@ -300,18 +351,16 @@ describe('TransactionRunner', () => {
     it('rolls back a caught joined failure without rolling back outer work', async () => {
       const participant = new TransactionRunner(sqlite);
 
-      await runner.runImmediateAsync(async () => {
+      const { failed } = await runner.runImmediateQueued(() => {
         sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('before');
-
-        await expect(
-          participant.runImmediateQueuedOrJoin(() => {
-            sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('failed-join');
-            throw new Error('joined failure');
-          }),
-        ).rejects.toThrow('joined failure');
-
+        const failed = participant.runImmediateQueuedOrJoin(() => {
+          sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('failed-join');
+          throw new Error('joined failure');
+        });
         sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('after');
+        return { failed };
       });
+      await expect(failed).rejects.toThrow('joined failure');
 
       const rows = sqlite.prepare('SELECT name FROM items ORDER BY id').all() as { name: string }[];
       expect(rows.map((row) => row.name)).toEqual(['before', 'after']);
@@ -321,7 +370,7 @@ describe('TransactionRunner', () => {
       const participant = new TransactionRunner(sqlite);
       const order: string[] = [];
 
-      await runner.runImmediateAsync(async () => {
+      const { first, second } = await runner.runImmediateQueued(() => {
         const first = participant.runImmediateQueuedOrJoin(() => {
           order.push('first');
         });
@@ -330,8 +379,9 @@ describe('TransactionRunner', () => {
         });
         order.push('scheduled');
 
-        await Promise.all([first, second]);
+        return { first, second };
       });
+      await Promise.all([first, second]);
 
       expect(order).toEqual(['first', 'second', 'scheduled']);
     });
@@ -342,10 +392,11 @@ describe('TransactionRunner', () => {
       const owner = new TransactionRunner(proxy);
       const participant = new TransactionRunner(proxy);
 
-      await owner.runImmediateAsync(async () => {
-        await participant.runImmediateQueuedOrJoin(() => undefined);
-        await participant.runImmediateQueuedOrJoin(() => undefined);
-      });
+      const joined = await owner.runImmediateQueued(() => [
+        participant.runImmediateQueuedOrJoin(() => undefined),
+        participant.runImmediateQueuedOrJoin(() => undefined),
+      ]);
+      await Promise.all(joined);
 
       const savepoints = statements
         .filter((statement) => statement.startsWith('SAVEPOINT '))
@@ -356,7 +407,7 @@ describe('TransactionRunner', () => {
 
     it('rejects thenables and rolls back standalone synchronous work', async () => {
       await expect(
-        runner.runImmediateQueuedOrJoin(() => {
+        runner.runImmediateQueuedOrJoin<unknown>(() => {
           sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('should-rollback');
           return Promise.resolve('not-synchronous');
         }),
@@ -368,15 +419,17 @@ describe('TransactionRunner', () => {
     it('rejects thenables and rolls back only the joined savepoint', async () => {
       const participant = new TransactionRunner(sqlite);
 
-      await runner.runImmediateAsync(async () => {
+      const { failed } = await runner.runImmediateQueued(() => {
         sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('outer');
-        await expect(
-          participant.runImmediateQueuedOrJoin(() => {
-            sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('should-rollback');
-            return Promise.resolve('not-synchronous');
-          }),
-        ).rejects.toThrow('runImmediateQueuedOrJoin callback must be synchronous.');
+        const failed = participant.runImmediateQueuedOrJoin<unknown>(() => {
+          sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('should-rollback');
+          return Promise.resolve('not-synchronous');
+        });
+        return { failed };
       });
+      await expect(failed).rejects.toThrow(
+        'runImmediateQueuedOrJoin callback must be synchronous.',
+      );
 
       const rows = sqlite.prepare('SELECT name FROM items').all() as { name: string }[];
       expect(rows.map((row) => row.name)).toEqual(['outer']);
@@ -401,91 +454,38 @@ describe('TransactionRunner', () => {
 
     it('queues an unrelated context instead of joining an active transaction', async () => {
       const participant = new TransactionRunner(sqlite);
+      const unrelated = new AsyncResource('unrelated request');
       const order: string[] = [];
-      const started = deferred();
-      const ownerGate = deferred();
 
-      const owner = runner.runImmediateAsync(async () => {
-        order.push('owner:start');
-        started.resolve();
-        await ownerGate.promise;
-        order.push('owner:end');
-      });
-      await started.promise;
-
-      const unrelated = participant.runImmediateQueuedOrJoin(() => {
-        order.push('unrelated');
-      });
-      await Promise.resolve();
-      expect(order).toEqual(['owner:start']);
-
-      ownerGate.resolve();
-      await Promise.all([owner, unrelated]);
-      expect(order).toEqual(['owner:start', 'owner:end', 'unrelated']);
-    });
-
-    it('admits a stale inherited context as a new queued transaction', async () => {
-      const participant = new TransactionRunner(sqlite);
-      const staleGate = deferred();
-      let staleCall!: Promise<void>;
-
-      await runner.runImmediateAsync(async () => {
-        staleCall = staleGate.promise.then(() =>
+      const { pending } = await runner.runImmediateQueued(() => {
+        const pending = unrelated.runInAsyncScope(() =>
           participant.runImmediateQueuedOrJoin(() => {
-            sqlite.prepare('INSERT INTO items (name) VALUES (?)').run('stale-context');
+            order.push('unrelated');
           }),
         );
+        order.push('owner');
+        return { pending };
       });
-
-      staleGate.resolve();
-      await staleCall;
-      expect(sqlite.prepare('SELECT name FROM items').all()).toHaveLength(1);
+      await pending;
+      expect(order).toEqual(['owner', 'unrelated']);
     });
 
     it('does not let a stale token join a newer owner on the same client', async () => {
       const participant = new TransactionRunner(sqlite);
+      const stale = await runner.runImmediateQueued(() => new AsyncResource('previous owner'));
       const order: string[] = [];
-      const staleGate = deferred();
-      let staleCall!: Promise<void>;
 
-      await runner.runImmediateAsync(async () => {
-        staleCall = staleGate.promise.then(() =>
+      const { pending } = await runner.runImmediateQueued(() => {
+        const pending = stale.runInAsyncScope(() =>
           participant.runImmediateQueuedOrJoin(() => {
-            order.push('stale');
+            order.push('stale request');
           }),
         );
+        order.push('new owner');
+        return { pending };
       });
-
-      const started = deferred();
-      const newerGate = deferred();
-      const newerOwner = runner.runImmediateAsync(async () => {
-        order.push('newer:start');
-        started.resolve();
-        await newerGate.promise;
-        order.push('newer:end');
-      });
-      await started.promise;
-
-      staleGate.resolve();
-      await Promise.resolve();
-      expect(order).toEqual(['newer:start']);
-
-      newerGate.resolve();
-      await Promise.all([newerOwner, staleCall]);
-      expect(order).toEqual(['newer:start', 'newer:end', 'stale']);
-    });
-
-    it('keeps both existing queued entry points strict for an active owner', async () => {
-      const participant = new TransactionRunner(sqlite);
-
-      await runner.runImmediateAsync(async () => {
-        await expect(participant.runImmediateQueued(() => undefined)).rejects.toThrow(
-          'Nested queued transaction admission on the same SQLite client is not allowed.',
-        );
-        await expect(participant.runImmediateAsync(async () => undefined)).rejects.toThrow(
-          'Nested queued transaction admission on the same SQLite client is not allowed.',
-        );
-      });
+      await pending;
+      expect(order).toEqual(['new owner', 'stale request']);
     });
 
     it('releases admission after standalone failure', async () => {

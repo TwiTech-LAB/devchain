@@ -40,8 +40,8 @@ describe('CopilotAdapter', () => {
     it('guards COPILOT_HOME on both surfaces — strip ambient + reject explicit (R4)', () => {
       // Ambient/inherited COPILOT_HOME is stripped from the child env...
       expect(adapter.launchUnsetEnv).toEqual(['COPILOT_HOME']);
-      // ...and an explicit provider/config COPILOT_HOME is hard-rejected.
-      expect(adapter.launchRejectEnv).toEqual(['COPILOT_HOME']);
+      // ...and an explicit provider/config COPILOT_HOME or HOME is hard-rejected.
+      expect(adapter.launchRejectEnv).toEqual(['COPILOT_HOME', 'HOME']);
     });
   });
 

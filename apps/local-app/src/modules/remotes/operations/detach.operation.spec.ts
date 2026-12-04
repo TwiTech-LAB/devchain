@@ -95,7 +95,7 @@ describe('DetachOperation rollback', () => {
   );
 
   it.each([false, true])(
-    'reopens VM Git admission after flipping back unless forced (force=%s)',
+    'reopens VM Git admission after flipping back (force=%s)',
     async (force) => {
       const { detach, host, fileSync } = setup();
       await detach.rollback(
@@ -106,13 +106,10 @@ describe('DetachOperation rollback', () => {
           force,
         }),
       );
-      if (force) expect(host.gitCoordinatorReopen).not.toHaveBeenCalled();
-      else {
-        expect(host.gitCoordinatorReopen).toHaveBeenCalledWith('remote-1', 'A');
-        expect(fileSync.flipBackToHost.mock.invocationCallOrder[0]).toBeLessThan(
-          host.gitCoordinatorReopen.mock.invocationCallOrder[0],
-        );
-      }
+      expect(host.gitCoordinatorReopen).toHaveBeenCalledWith('remote-1', 'A');
+      expect(fileSync.flipBackToHost.mock.invocationCallOrder[0]).toBeLessThan(
+        host.gitCoordinatorReopen.mock.invocationCallOrder[0],
+      );
     },
   );
 

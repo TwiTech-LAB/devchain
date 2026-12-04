@@ -4,6 +4,15 @@ export interface FamilyAlternative {
   defaultProviderAvailable: boolean;
   availableProviders: string[];
   hasAlternatives: boolean;
+  installableProviders?: string[];
+}
+
+export interface TemplateAgentBindingFailure {
+  agentName: string;
+  profileId: string | null;
+  profileName: string | null;
+  reason: 'profile_not_stored' | 'no_selectable_config';
+  providerNames: string[];
 }
 
 export interface PreservationOption {

@@ -37,6 +37,23 @@ interface SessionRow {
   updated_at: string;
 }
 
+export interface RestoreSourceRow {
+  id: string;
+  kind: 'session' | 'save_point';
+  parent_session_id: string | null;
+  epic_id: string | null;
+  agent_id: string;
+  tmux_session_id: string | null;
+  status: SessionRow['status'];
+  started_at: string;
+  ended_at: string | null;
+  transcript_path: string | null;
+  provider_session_id: string | null;
+  provider_name_at_launch: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 interface ActiveSessionRow {
   id: string;
   agent_id: string;
@@ -148,6 +165,54 @@ export function resolveFamilyAgentIds(sqlite: Database.Database, agentId: string
         agent.profileId === self.profileId || (key !== null && familyKey(agent.familySlug) === key),
     )
     .map(({ id }) => id);
+}
+
+/**
+ * The ids of the project's agents whose profile has family key `key`, compared as in
+ * `resolveFamilyAgentIds`. Import needs it: its old agent and old profile no longer exist.
+ */
+function findAgentsByFamilyKey(
+  sqlite: Database.Database,
+  projectId: string,
+  key: string,
+): string[] {
+  return sqlite
+    .prepare<{ projectId: string }, { id: string; familySlug: string | null }>(
+      `SELECT agent.id, profile.family_slug AS familySlug
+       FROM agents agent
+       JOIN agent_profiles profile ON profile.id = agent.profile_id
+       WHERE agent.project_id = @projectId`,
+    )
+    .all({ projectId })
+    .filter(({ familySlug }) => familyKey(familySlug) === key)
+    .map(({ id }) => id);
+}
+
+/**
+ * The member that keeps the sessions of an agent that goes away: enabled first, then SQLite
+ * `LOWER(name)`, then id. Agent deletion and import use it. Keep the order in SQL: a TypeScript
+ * sort orders non-ASCII names differently and would change the heir.
+ */
+export function selectSessionHeir(sqlite: Database.Database, members: string[]): string | null {
+  if (members.length === 0) return null;
+  const heir = sqlite
+    .prepare<{ members: string }, { id: string }>(
+      `SELECT id FROM agents WHERE id IN (SELECT value FROM json_each(@members))
+       ORDER BY disabled, LOWER(name), id LIMIT 1`,
+    )
+    .get({ members: JSON.stringify(members) });
+  return heir?.id ?? null;
+}
+
+/** The heir among the project's agents of family `familySlug`; null for a blank slug or no member. */
+export function findFamilyHeir(
+  sqlite: Database.Database,
+  projectId: string,
+  familySlug: string | null,
+): string | null {
+  const key = familyKey(familySlug);
+  if (key === null) return null;
+  return selectSessionHeir(sqlite, findAgentsByFamilyKey(sqlite, projectId, key));
 }
 
 /** Selects the sessions a list of one agent shows. Queries using `where` must bind `params`. */
@@ -312,6 +377,16 @@ export class SessionRowStore {
       .prepare(`SELECT ${TREE_COLUMNS} FROM sessions WHERE id = ?`)
       .get(sessionId) as SessionTreeRow | undefined;
     return row ?? null;
+  }
+
+  getRestoreSourceRow(sessionId: string): RestoreSourceRow | undefined {
+    return this.sqlite
+      .prepare(
+        `SELECT id, kind, parent_session_id, epic_id, agent_id, tmux_session_id, status, started_at, ended_at,
+                transcript_path, provider_session_id, provider_name_at_launch, created_at, updated_at
+         FROM sessions WHERE id = ?`,
+      )
+      .get(sessionId) as RestoreSourceRow | undefined;
   }
 
   listSessionTreeRows(agentId: string): SessionTreeRow[] {
@@ -594,30 +669,34 @@ export class SessionRowStore {
     return result.changes > 0;
   }
 
-  insertSession(
-    sessionId: string,
-    epicId: string | null,
-    agentId: string,
-    tmuxSessionName: string,
-    providerName: string,
-    now: string,
-  ): void {
-    this.sqlite
-      .prepare(
-        `INSERT INTO sessions (id, epic_id, agent_id, tmux_session_id, status, started_at, provider_name_at_launch, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        sessionId,
-        epicId,
-        agentId,
-        tmuxSessionName,
-        'running',
-        now,
-        providerName.toLowerCase(),
-        now,
-        now,
-      );
+  insertSession(input: {
+    sessionId: string;
+    epicId: string | null;
+    agentId: string;
+    tmuxSessionName: string;
+    providerName: string;
+    now: string;
+    admit: () => void;
+  }): Promise<void> {
+    return this.txRunner.runImmediateQueued(() => {
+      input.admit();
+      this.sqlite
+        .prepare(
+          `INSERT INTO sessions (id, epic_id, agent_id, tmux_session_id, status, started_at, provider_name_at_launch, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.sessionId,
+          input.epicId,
+          input.agentId,
+          input.tmuxSessionName,
+          'running',
+          input.now,
+          input.providerName.toLowerCase(),
+          input.now,
+          input.now,
+        );
+    });
   }
 
   /** Inserts a running fork, unless a running row shares an id of its identity set. */

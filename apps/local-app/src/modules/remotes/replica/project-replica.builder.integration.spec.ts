@@ -7,6 +7,8 @@ import { BUILT_IN_SKILL_SOURCE_NAMES } from '../../../common/constants/built-in-
  */
 import type Database from 'better-sqlite3';
 import { ProjectReplicaV1Schema } from '@devchain/shared';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { SettingsService } from '../../settings/services/settings.service';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { ProjectReplicaBuilder } from './project-replica.builder';
 import {
@@ -27,12 +29,14 @@ const builtInsOn = Object.fromEntries(
 describe('ProjectReplicaBuilder (integration)', () => {
   let sqlite: Database.Database;
   let builder: ProjectReplicaBuilder;
+  let settings: SettingsService;
   let seed: ReturnType<typeof replicaSeeder>;
 
   beforeEach(() => {
     const created = createReplicaDb();
     sqlite = created.sqlite;
     builder = new ProjectReplicaBuilder(new LocalStorageService(created.db));
+    settings = new SettingsService(created.db, new EventEmitter2());
     seedReplicaSource(sqlite);
     sqlite
       .prepare(
@@ -52,6 +56,25 @@ describe('ProjectReplicaBuilder (integration)', () => {
   });
 
   const ids = (rows: Array<{ id: string }>): string[] => rows.map((row) => row.id).sort();
+
+  it.each([
+    ['attach', 'autoClean.statusIds', '{'],
+    ['detach', 'autoClean.statusIds', '[]'],
+    ['live', 'projectPresets', 'null'],
+  ] as const)('refuses a %s replica with an unreadable %s map', async (scope, key, value) => {
+    sqlite.prepare('UPDATE settings SET value = ? WHERE key = ?').run(value, key);
+    await expect(builder.build({ projectIds: ['A'], scope })).resolves.toEqual({
+      ok: false,
+      errors: [{ code: 'SETTINGS_UNREADABLE', key }],
+    });
+  });
+
+  it('ignores unreadable maps outside the live replica scope', async () => {
+    sqlite.prepare("UPDATE settings SET value = ? WHERE key = 'autoClean.statusIds'").run('{');
+    await expect(builder.build({ projectIds: ['A'], scope: 'live' })).resolves.toMatchObject({
+      ok: true,
+    });
+  });
 
   it('carries only the attached workspace grants and retained device authority, never on detach/live', async () => {
     seed.insert('project_workspaces', {
@@ -293,6 +316,77 @@ describe('ProjectReplicaBuilder (integration)', () => {
       seedingMaxBytes: 4 * 1024 * 1024,
     });
   });
+
+  it.each([
+    {
+      name: 'floats',
+      follow: 'TRUE',
+      scroll: '1200.25',
+      seedSize: '"131072.75"',
+      expected: [1200, 131072],
+    },
+    {
+      name: 'blank values',
+      follow: '',
+      scroll: ' ',
+      seedSize: '""',
+      expected: [10000, 1024 * 1024],
+    },
+    {
+      name: 'nonpositive seeding size',
+      follow: 'TRUE',
+      scroll: '1200',
+      seedSize: '0',
+      expected: [1200, 64 * 1024],
+    },
+  ])(
+    'reads legacy instance settings consistently with $name',
+    async ({ follow, scroll, seedSize, expected }) => {
+      const update = sqlite.prepare('UPDATE settings SET value = ? WHERE key = ?');
+      update.run(follow, 'messaging.followNote');
+      update.run('', 'skills.syncOnStartup');
+      update.run(scroll, 'terminal.scrollback.lines');
+      update.run(seedSize, 'terminal.seeding.maxBytes');
+      update.run('99999999.5', 'activity.idleTimeoutMs');
+      update.run('12345.75', 'messagePool.delayMs');
+      update.run(
+        JSON.stringify(JSON.stringify({ ' TEAM ': false, Community: true })),
+        'skills.sources',
+      );
+
+      const stored = settings.getSettings();
+      const result = await builder.build({ projectIds: ['A'], scope: 'attach' });
+      if (!result.ok) throw new Error(JSON.stringify(result.errors));
+      const replica = result.replica.tables.instance_settings;
+      const [scrollbackLines, seedingMaxBytes] = expected;
+      const terminal = { scrollbackLines, seedingMaxBytes };
+      const skills = { team: false, community: true };
+      const idleTimeoutMs = 86_400_000;
+
+      expect(stored).toMatchObject({
+        messaging: { followNote: true },
+        skills: { syncOnStartup: true, sources: skills },
+        terminal,
+        activity: { idleTimeoutMs },
+        messagePool: { delayMs: 12345 },
+      });
+      expect(settings.getFollowNoteEnabled()).toBe(true);
+      expect(settings.getSkillsSyncOnStartup()).toBe(true);
+      expect(settings.getSkillSourcesEnabled()).toEqual(skills);
+      expect(settings.getScrollbackLines()).toBe(scrollbackLines);
+      expect(settings.getTerminalSeedingMaxBytes()).toBe(seedingMaxBytes);
+      expect(settings.getActivityIdleTimeoutMs()).toBe(idleTimeoutMs);
+      expect(settings.getMessagePoolConfig().delayMs).toBe(12345);
+      expect(replica).toMatchObject({
+        messagingFollowNote: true,
+        skillsSyncOnStartup: true,
+        skillsSources: { ...builtInsOn, ...skills },
+        terminal,
+        activityIdleTimeoutMs: idleTimeoutMs,
+        messagePool: { delayMs: 12345 },
+      });
+    },
+  );
 
   it('carries instance settings on attach only, never on detach or live', async () => {
     const detach = await builder.build({ projectIds: ['A'], scope: 'detach' });

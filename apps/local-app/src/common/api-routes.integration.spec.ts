@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
+import { utils } from 'ssh2';
+import { BASE_URL_MESSAGE } from '../modules/remotes/dtos/remote.dto';
+import { SshKeyService } from '../modules/remotes/host-install/ssh-key.service';
 import { SafeVendorHttpClient } from '../modules/external-integrations/transport/safe-vendor-http-client';
 import { createApiTestApp } from './test/api-test-app';
 
@@ -20,6 +24,8 @@ const matches = (expected: () => object) => (body: unknown) => {
 const equals = (expected: unknown) => (body: unknown) => {
   expect(body).toEqual(expected);
 };
+const invalidBody = matches(() => ({ code: 'validation_error', message: 'Bad Request' }));
+const notAHost = matches(() => ({ code: 'conflict', details: { code: 'NOT_A_HOST' } }));
 
 // HTTP integration is the cheapest proof of route registration, guards, validation,
 // serialization and real SQLite wiring; only the process and vendor HTTP edges are fake.
@@ -34,6 +40,7 @@ describe('API route groups', () => {
   let reviewId: string;
   let workspaceId: string;
   let connectionEpoch: number;
+  let sshPublicKey: string;
   const sessionId = randomUUID();
 
   const persisted = (table: string, expected: () => object) => (body: unknown) => {
@@ -67,8 +74,17 @@ describe('API route groups', () => {
     fixture = await createApiTestApp((builder) =>
       builder
         .overrideProvider(SafeVendorHttpClient)
-        .useValue(new SafeVendorHttpClient({ fetchImpl: fetchVendor })),
+        .useValue(new SafeVendorHttpClient({ fetchImpl: fetchVendor }))
+        // Jest's process.env changes don't retarget the native homedir() lookup.
+        .overrideProvider(SshKeyService)
+        .useValue(new SshKeyService(join(process.env.HOME!, '.ssh'))),
     );
+    const sshDir = join(fixture.rootDir, '.ssh');
+    mkdirSync(sshDir);
+    const sshKey = utils.generateKeyPairSync('ed25519');
+    sshPublicKey = `${sshKey.public} API fixture`;
+    writeFileSync(join(sshDir, 'id_ed25519.pub'), `${sshPublicKey}\n`);
+    writeFileSync(join(sshDir, 'id_ed25519'), sshKey.private, { mode: 0o600 });
     const rootPath = join(fixture.rootDir, 'project');
     mkdirSync(join(rootPath, '.git'), { recursive: true });
     const templatePath = join(fixture.rootDir, 'template.json');
@@ -256,6 +272,89 @@ describe('API route groups', () => {
       })),
     ],
     ['GET', '/api/e2ee/devices', undefined, 200, equals([])],
+    [
+      'POST',
+      '/api/e2ee/pairing/begin',
+      () => ({}),
+      400,
+      matches(() => ({ code: 'validation_error', message: 'channelId is required' })),
+    ],
+    [
+      'POST',
+      '/api/e2ee/pairing/complete',
+      () => ({ channelId: 'fixture-channel' }),
+      400,
+      matches(() => ({
+        code: 'validation_error',
+        message: 'deviceEncPubKey, deviceEncKid and pairingMac are required',
+      })),
+    ],
+    ['POST', '/api/host/claim', undefined, 409, notAHost],
+    ['POST', '/api/host/update', () => ({ version: 'latest' }), 400, invalidBody],
+    ['POST', '/api/host/update', () => ({ version: '1.2.3' }), 409, notAHost],
+    ['POST', '/api/host/docker', () => ({ unexpected: true }), 400, invalidBody],
+    ['POST', '/api/host/docker', () => ({}), 409, notAHost],
+    ['POST', '/api/host/projects/roots', () => ({}), 400, invalidBody],
+    ['POST', '/api/host/projects/roots', () => ({ path: '/srv/fixture' }), 409, notAHost],
+    [
+      'GET',
+      '/api/remotes/host-install/ssh-keys',
+      undefined,
+      200,
+      equals({
+        available: true,
+        keys: [{ name: 'id_ed25519', type: 'ssh-ed25519', encrypted: false }],
+      }),
+    ],
+    [
+      'GET',
+      '/api/remotes/host-install/ssh-public-keys',
+      undefined,
+      200,
+      matches(() => ({
+        available: true,
+        keys: [
+          {
+            name: 'id_ed25519.pub',
+            type: 'ssh-ed25519',
+            fingerprint: expect.stringMatching(/^SHA256:[A-Za-z0-9+/]+$/),
+            comment: 'API fixture',
+            content: sshPublicKey,
+          },
+        ],
+      })),
+    ],
+    [
+      'GET',
+      '/api/remotes/host-install/identity',
+      undefined,
+      200,
+      matches(() => ({ user: userInfo().username, homePath: homedir() })),
+    ],
+    [
+      'POST',
+      '/api/remotes/host-install/estimate',
+      () => ({ projectIds: [] }),
+      201,
+      equals({ projects: [], requiredDiskGib: 8 }),
+    ],
+    [
+      'POST',
+      '/api/remotes/host-install',
+      () => ({
+        address: 'http://192.0.2.20',
+        ssh: { user: 'vm-admin', password: 'fixture-password' },
+        providerAuth: {},
+        minDiskGib: 12,
+      }),
+      400,
+      matches(() => ({
+        code: 'validation_error',
+        details: expect.arrayContaining([expect.objectContaining({ message: BASE_URL_MESSAGE })]),
+      })),
+    ],
+    ['POST', '/api/remotes/claim', () => ({}), 400, invalidBody],
+    ['POST', '/api/remotes/bindings/not-a-uuid/pull', undefined, 400, invalidBody],
     [
       'GET',
       '/api/integrations/connections?projectId=:project',
@@ -493,5 +592,15 @@ describe('API route groups', () => {
       ...(response.statusCode !== expectedStatus && { body: response.json() }),
     }).toEqual({ status: expectedStatus });
     assert(response.json());
+  });
+
+  it('returns an empty 200 response when pulling a home-owned project', async () => {
+    const response = await fixture.app.inject({
+      method: 'POST',
+      url: `/api/remotes/bindings/${projectId}/pull`,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toBe('');
   });
 });

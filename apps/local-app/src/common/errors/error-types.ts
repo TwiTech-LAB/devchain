@@ -4,8 +4,9 @@ export class AppError extends Error {
     public readonly code: string,
     public readonly statusCode: number = 500,
     public readonly details?: Record<string, unknown>,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = this.constructor.name;
     Error.captureStackTrace(this, this.constructor);
   }
@@ -22,14 +23,30 @@ export class NotFoundError extends AppError {
 }
 
 export class ValidationError extends AppError {
-  constructor(message: string, details?: Record<string, unknown>) {
-    super(message, 'validation_error', 400, details);
+  constructor(message: string, details?: Record<string, unknown>, code = 'validation_error') {
+    super(message, code, 400, details);
+  }
+}
+
+export class PresetNotFoundError extends ValidationError {
+  constructor(projectId: string, presetName: string) {
+    super(`Preset "${presetName}" not found`, { projectId, presetName });
+  }
+}
+
+export class PresetNameConflictError extends ValidationError {
+  constructor(projectId: string, presetName: string, hint: string) {
+    super(`Preset with name "${presetName}" already exists (case-insensitive)`, {
+      projectId,
+      presetName,
+      hint,
+    });
   }
 }
 
 export class ConflictError extends AppError {
-  constructor(message: string, details?: Record<string, unknown>) {
-    super(message, 'conflict', 409, details);
+  constructor(message: string, details?: Record<string, unknown>, options?: ErrorOptions) {
+    super(message, 'conflict', 409, details, options);
   }
 }
 
@@ -51,8 +68,8 @@ export class OptimisticLockError extends AppError {
 }
 
 export class StorageError extends AppError {
-  constructor(message: string, details?: Record<string, unknown>) {
-    super(message, 'storage_error', 500, details);
+  constructor(message: string, details?: Record<string, unknown>, options?: ErrorOptions) {
+    super(message, 'storage_error', 500, details, options);
   }
 }
 

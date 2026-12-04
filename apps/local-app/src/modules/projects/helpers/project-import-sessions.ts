@@ -1,5 +1,10 @@
 import { ValidationError } from '../../../common/errors/error-types';
-import type { StorageService } from '../../storage/interfaces/storage.interface';
+import { agentNameKey } from '../../storage/models/agent-name-key';
+import type {
+  SessionFamilyGroup,
+  SessionPlanCounts,
+  StorageService,
+} from '../../storage/interfaces/storage.interface';
 
 export function ensureNoDuplicateAgentNames(templateAgents: Array<{ name: string }>): void {
   const duplicates = findDuplicateAgentNames(templateAgents);
@@ -15,39 +20,71 @@ export function findDuplicateAgentNames(templateAgents: Array<{ name: string }>)
   const seen = new Map<string, string>();
   const duplicates: string[] = [];
   for (const a of templateAgents) {
-    const lower = a.name.trim().toLowerCase();
-    if (seen.has(lower)) duplicates.push(a.name);
-    else seen.set(lower, a.name);
+    const key = agentNameKey(a.name);
+    if (seen.has(key)) duplicates.push(a.name);
+    else seen.set(key, a.name);
   }
   return duplicates;
 }
 
 export async function planAndApplySessionPreservation(
+  projectId: string,
   parkedByOldAgentId: Map<string, string[]>,
-  oldAgents: Array<{ id: string; name: string }>,
+  oldAgents: Array<{ id: string; name: string; familySlug: string | null }>,
   newAgentNameToId: Record<string, string>,
   storage: Pick<StorageService, 'applySessionPlan'>,
-): Promise<{ preservedCount: number; removedCount: number }> {
-  const oldAgentIdToNameLower = new Map<string, string>();
-  for (const a of oldAgents) oldAgentIdToNameLower.set(a.id, a.name.trim().toLowerCase());
+): Promise<SessionPlanCounts> {
+  const { toReassign, familyGroups } = planSessionPreservation(
+    projectId,
+    parkedByOldAgentId,
+    oldAgents,
+    newAgentNameToId,
+  );
+  return storage.applySessionPlan(toReassign, [], familyGroups);
+}
+
+export function applySessionPreservationInTransaction(
+  projectId: string,
+  parkedByOldAgentId: Map<string, string[]>,
+  oldAgents: Array<{ id: string; name: string; familySlug: string | null }>,
+  newAgentNameToId: Record<string, string>,
+  storage: Pick<StorageService, 'applySessionPlanInTransaction'>,
+): SessionPlanCounts {
+  const { toReassign, familyGroups } = planSessionPreservation(
+    projectId,
+    parkedByOldAgentId,
+    oldAgents,
+    newAgentNameToId,
+  );
+  return storage.applySessionPlanInTransaction(toReassign, [], familyGroups);
+}
+
+function planSessionPreservation(
+  projectId: string,
+  parkedByOldAgentId: Map<string, string[]>,
+  oldAgents: Array<{ id: string; name: string; familySlug: string | null }>,
+  newAgentNameToId: Record<string, string>,
+) {
+  const oldAgentById = new Map(oldAgents.map((agent) => [agent.id, agent]));
 
   const toReassign: Array<{ sessionId: string; newAgentId: string }> = [];
-  const toDelete: string[] = [];
+  const familyGroups: SessionFamilyGroup[] = [];
 
   for (const [oldAgentId, sessionIds] of parkedByOldAgentId) {
-    const oldNameLower = oldAgentIdToNameLower.get(oldAgentId);
-    if (!oldNameLower) {
-      toDelete.push(...sessionIds);
-      continue;
-    }
-    const newAgentId = newAgentNameToId[oldNameLower];
+    const oldAgent = oldAgentById.get(oldAgentId);
+    const oldNameKey = oldAgent ? agentNameKey(oldAgent.name) : undefined;
+    const newAgentId =
+      oldNameKey !== undefined && Object.hasOwn(newAgentNameToId, oldNameKey)
+        ? newAgentNameToId[oldNameKey]
+        : undefined;
     if (newAgentId) {
       for (const sessionId of sessionIds) toReassign.push({ sessionId, newAgentId });
     } else {
-      toDelete.push(...sessionIds);
+      // A parked row has no agent, and often no epic. The group carries the import project, so
+      // write admission checks it for a family move and for a delete (null or blank slug) alike.
+      familyGroups.push({ projectId, familySlug: oldAgent?.familySlug ?? null, sessionIds });
     }
   }
 
-  await storage.applySessionPlan(toReassign, toDelete);
-  return { preservedCount: toReassign.length, removedCount: toDelete.length };
+  return { toReassign, familyGroups };
 }

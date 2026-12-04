@@ -17,6 +17,8 @@ import type {
   AgentProfile,
   ProfileProviderConfig,
 } from '../../storage/models/domain.models';
+import { agentNameKey } from '../../storage/models/agent-name-key';
+import { findTemplateOptionNameCollisions } from '../../../common/template-option-names';
 import type { TeamsService } from '../../teams/services/teams.service';
 import {
   hasAvailableProfileOption,
@@ -740,13 +742,9 @@ export function resolvePreservedRoster(input: {
       const options = optionDefinitions(originalProfiles.get(profile.id)).filter(
         ({ providerName }) => installedProviders.has(key(providerName)),
       );
-      const seen = new Set<string>();
-      const duplicates = options.flatMap(({ configName }) => {
-        const normalized = key(configName);
-        if (seen.has(normalized)) return [configName];
-        seen.add(normalized);
-        return [];
-      });
+      const duplicates = findTemplateOptionNameCollisions(
+        options.map(({ configName }) => configName),
+      ).map((names) => names[1]);
       if (duplicates.length) {
         issues.push({
           code: 'preserve_ambiguous_options',
@@ -785,7 +783,8 @@ export function resolvePreservedRoster(input: {
 
   const resolvedAgents = Array.from(candidates.values(), (candidate) => {
     const { agent, incoming } = candidate;
-    const profileId = selectedProfiles.agentProfileMap.get(agent.id) ?? agent.profileId;
+    const profileId =
+      selectedProfiles.agentProfileMap.get(agentNameKey(agent.name)) ?? agent.profileId;
     const targetProfile = profileId ? originalProfiles.get(profileId) : undefined;
     const persistedProfile = persistedProfiles.get(profileId);
     const sourceProfile = incoming?.profileId

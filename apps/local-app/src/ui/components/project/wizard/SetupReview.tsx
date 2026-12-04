@@ -1,8 +1,10 @@
 import type { ReactNode } from 'react';
+import { Alert, AlertDescription, AlertTitle } from '@/ui/components/ui/alert';
 import {
   CreatedAgentsSection,
   FallbackNotice,
   ProvidersSection,
+  ReviewSection,
   SetupPresetSection,
 } from './SetupReviewSections';
 import {
@@ -58,6 +60,14 @@ export function ReplaceReview() {
   }
   return (
     <div className="space-y-5">
+      {precheck.scheduleReviewStale && (
+        <Alert variant="warn">
+          <AlertTitle>Schedule review is stale</AlertTitle>
+          <AlertDescription>
+            The deletions changed. Review the latest list before confirming.
+          </AlertDescription>
+        </Alert>
+      )}
       <ReplacePrecheckAlert {...precheck} />
       {!selected && precheck.isPending && <ReplacePrecheckPending />}
       <SetupReviewLayout
@@ -72,6 +82,17 @@ export function ReplaceReview() {
           <>
             {roster}
             <CurrentSetupRemovals />
+            {!!precheck.deletedSchedules?.length && (
+              <ReviewSection title="Schedules and run history to delete">
+                <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+                  {precheck.deletedSchedules.map(({ id, name, titleTemplate }) => (
+                    <li key={id} className="break-words">
+                      <strong>{name}</strong> — {titleTemplate}
+                    </li>
+                  ))}
+                </ul>
+              </ReviewSection>
+            )}
           </>
         }
       />

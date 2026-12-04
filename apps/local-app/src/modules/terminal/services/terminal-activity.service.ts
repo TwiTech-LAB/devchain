@@ -125,6 +125,11 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     this.refreshIdleTimeout();
   }
 
+  @OnCatalogEvent('settings.activity.changed', { async: true })
+  handleActivitySettingsChanged(): void {
+    this.refreshIdleTimeout();
+  }
+
   @OnEvent(SESSION_TURN_HOOK_SIGNAL)
   handleTurnHook(signal: SessionTurnHookSignal): void {
     try {
@@ -145,9 +150,7 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
   }
 
   private refreshIdleTimeout(): void {
-    const configured = Number(this.settingsService.getSetting('activity.idleTimeoutMs'));
-    const resolved =
-      Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
+    const resolved = this.settingsService.getActivityIdleTimeoutMs();
     if (resolved === this.idleAfterMs) return;
     logger.info({ idleTimeoutMs: resolved }, 'Idle timeout refreshed');
     this.idleAfterMs = resolved;
@@ -450,12 +453,13 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
 
   /**
    * Agent time accounting reads `last_activity_at` and splits on gaps longer than the idle
-   * timeout. An open turn stamps it more often than that, so a quiet tool run or a question
-   * wait stays one continuous stretch of agent time.
+   * timeout. An open turn stamps it at a third of the timeout, so a quiet tool run or a
+   * question wait stays one continuous stretch of agent time, also when a timer fires late.
    */
   private armHeartbeat(sessionId: string): void {
     this.clearTimer(this.heartbeatTimers, sessionId);
-    const intervalMs = Math.max(1000, Math.floor(this.idleAfterMs / 3));
+    // No floor: the settings codec keeps the timeout at 1,000 ms or more.
+    const intervalMs = Math.floor(this.idleAfterMs / 3);
     const timer = setInterval(() => {
       const row = this.readSession(sessionId);
       if (row?.status !== 'running' || row.activity_state !== 'busy') {

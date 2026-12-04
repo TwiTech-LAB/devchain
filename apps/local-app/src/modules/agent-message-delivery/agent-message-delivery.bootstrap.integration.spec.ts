@@ -121,16 +121,4 @@ describe('AgentMessageDeliveryModule bootstrap', () => {
       }),
     ]);
   });
-
-  it('delivers guest messages through GuestDeliveryService facade', async () => {
-    const service = moduleRef.get(AgentMessageDeliveryService);
-
-    await expect(service.deliverToGuest('tmux-guest', 'hello', ['Enter'])).resolves.toEqual({
-      delivered: true,
-    });
-
-    expect(guestDelivery.deliverToGuest).toHaveBeenCalledWith({ name: 'tmux-guest' }, 'hello', {
-      submitKeys: ['Enter'],
-    });
-  });
 });

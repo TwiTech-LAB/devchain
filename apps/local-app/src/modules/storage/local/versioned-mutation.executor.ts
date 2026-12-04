@@ -1,5 +1,5 @@
 import { OptimisticLockError, StorageError } from '../../../common/errors/error-types';
-import { TransactionRunner } from '../db/transaction-runner';
+import { TransactionRunner, type SynchronousTransactionResult } from '../db/transaction-runner';
 
 interface MutationContext<TCurrent> {
   current: TCurrent;
@@ -8,7 +8,7 @@ interface MutationContext<TCurrent> {
 }
 
 type MutationPreparation<TState, TResult> =
-  | { kind: 'no_change'; result: TResult }
+  | { kind: 'no_change'; result: SynchronousTransactionResult<TResult> }
   | { kind: 'write'; state: TState };
 
 export interface VersionedMutationSpec<TCurrent, TState, TResult> {
@@ -20,7 +20,7 @@ export interface VersionedMutationSpec<TCurrent, TState, TResult> {
   prepare: (context: MutationContext<TCurrent>) => MutationPreparation<TState, TResult>;
   write: (context: MutationContext<TCurrent>, state: TState) => number;
   afterWrite?: (context: MutationContext<TCurrent>, state: TState) => void;
-  loadResult: () => TResult;
+  loadResult: () => SynchronousTransactionResult<TResult>;
 }
 
 export class VersionedMutationExecutor {
@@ -29,45 +29,55 @@ export class VersionedMutationExecutor {
   execute<TCurrent, TState, TResult>(
     spec: VersionedMutationSpec<TCurrent, TState, TResult>,
   ): Promise<TResult> {
-    return this.transactionRunner.runImmediateQueuedOrJoin(() => {
-      const current = spec.loadCurrent();
-      const actualVersion = spec.versionOf(current);
+    return this.transactionRunner.runImmediateQueuedOrJoin<TResult>(() =>
+      this.executeInTransaction(spec),
+    );
+  }
 
-      if (spec.expectedVersion !== undefined && spec.expectedVersion !== actualVersion) {
-        throw this.optimisticLockError(spec.resource, spec.id, spec.expectedVersion, actualVersion);
-      }
+  /** A compound writer owns the transaction and handles any synchronous failure. */
+  executeInTransaction<TCurrent, TState, TResult>(
+    spec: VersionedMutationSpec<TCurrent, TState, TResult>,
+  ): SynchronousTransactionResult<TResult> {
+    if (!this.transactionRunner.hasActiveOwnership()) {
+      throw new StorageError('Versioned mutation requires ownership of the current transaction.');
+    }
+    const current = spec.loadCurrent();
+    const actualVersion = spec.versionOf(current);
 
-      const context: MutationContext<TCurrent> = {
-        current,
+    if (spec.expectedVersion !== undefined && spec.expectedVersion !== actualVersion) {
+      throw this.optimisticLockError(spec.resource, spec.id, spec.expectedVersion, actualVersion);
+    }
+
+    const context: MutationContext<TCurrent> = {
+      current,
+      actualVersion,
+      nextVersion: actualVersion + 1,
+    };
+    const preparation = spec.prepare(context);
+    if (preparation.kind === 'no_change') {
+      return preparation.result;
+    }
+
+    const changes = spec.write(context, preparation.state);
+    if (changes === 0) {
+      const reloaded = spec.loadCurrent();
+      throw this.optimisticLockError(
+        spec.resource,
+        spec.id,
         actualVersion,
-        nextVersion: actualVersion + 1,
-      };
-      const preparation = spec.prepare(context);
-      if (preparation.kind === 'no_change') {
-        return preparation.result;
-      }
+        spec.versionOf(reloaded),
+      );
+    }
+    if (changes !== 1) {
+      throw new StorageError('Versioned mutation changed an unexpected number of rows.', {
+        resource: spec.resource,
+        id: spec.id,
+        changes,
+      });
+    }
 
-      const changes = spec.write(context, preparation.state);
-      if (changes === 0) {
-        const reloaded = spec.loadCurrent();
-        throw this.optimisticLockError(
-          spec.resource,
-          spec.id,
-          actualVersion,
-          spec.versionOf(reloaded),
-        );
-      }
-      if (changes !== 1) {
-        throw new StorageError('Versioned mutation changed an unexpected number of rows.', {
-          resource: spec.resource,
-          id: spec.id,
-          changes,
-        });
-      }
-
-      spec.afterWrite?.(context, preparation.state);
-      return spec.loadResult();
-    });
+    spec.afterWrite?.(context, preparation.state);
+    return spec.loadResult();
   }
 
   private optimisticLockError(

@@ -234,34 +234,40 @@ export class ReviewStorageDelegate extends BaseStorageDelegate implements Review
       updatedAt: now,
     };
 
-    await this.txRunner.runImmediateAsync(async () => {
-      await this.db.insert(reviewComments).values({
-        id: comment.id,
-        reviewId: comment.reviewId,
-        filePath: comment.filePath,
-        parentId: comment.parentId,
-        lineStart: comment.lineStart,
-        lineEnd: comment.lineEnd,
-        side: comment.side,
-        content: comment.content,
-        commentType: comment.commentType,
-        status: comment.status,
-        authorType: comment.authorType,
-        authorAgentId: comment.authorAgentId,
-        version: comment.version,
-        editedAt: comment.editedAt,
-        createdAt: comment.createdAt,
-        updatedAt: comment.updatedAt,
-      });
+    await this.txRunner.runImmediateQueued(() => {
+      this.db
+        .insert(reviewComments)
+        .values({
+          id: comment.id,
+          reviewId: comment.reviewId,
+          filePath: comment.filePath,
+          parentId: comment.parentId,
+          lineStart: comment.lineStart,
+          lineEnd: comment.lineEnd,
+          side: comment.side,
+          content: comment.content,
+          commentType: comment.commentType,
+          status: comment.status,
+          authorType: comment.authorType,
+          authorAgentId: comment.authorAgentId,
+          version: comment.version,
+          editedAt: comment.editedAt,
+          createdAt: comment.createdAt,
+          updatedAt: comment.updatedAt,
+        })
+        .run();
 
       if (targetAgentIds && targetAgentIds.length > 0) {
         for (const agentId of targetAgentIds) {
-          await this.db.insert(reviewCommentTargets).values({
-            id: randomUUID(),
-            commentId: comment.id,
-            agentId,
-            createdAt: now,
-          });
+          this.db
+            .insert(reviewCommentTargets)
+            .values({
+              id: randomUUID(),
+              commentId: comment.id,
+              agentId,
+              createdAt: now,
+            })
+            .run();
         }
       }
     });

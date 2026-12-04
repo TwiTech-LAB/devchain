@@ -59,6 +59,7 @@ import {
   type VaultRequestCandidate,
 } from './vault-request-fulfill.service';
 import { VaultRequestNotifierSubscriber } from './vault-request-notifier.subscriber';
+import { settleVaultNotices } from './vault-notices.fixture';
 import { VaultRequestService } from './vault-request.service';
 import { VaultRequestStore } from './vault-request.store';
 import { VaultRequestsController } from './vault-requests.controller';
@@ -84,6 +85,7 @@ describe('Vault request answers', () => {
   let root: string;
   let sharedId: string;
   let claimed = false;
+  let onResolved: jest.SpiedFunction<VaultRequestNotifierSubscriber['onResolved']>;
   const published: Array<{ name: EventName; payload: unknown }> = [];
   const candidateBodies: string[] = [];
   const deliver = jest.fn().mockResolvedValue({ status: 'delivered', results: [] });
@@ -197,6 +199,8 @@ describe('Vault request answers', () => {
     });
     app.useGlobalFilters(new AllExceptionsFilter());
     await app.init();
+    // Nest reads the handler's decorator metadata during init.
+    onResolved = jest.spyOn(app.get(VaultRequestNotifierSubscriber), 'onResolved');
     await app.getHttpAdapter().getInstance().ready();
     await vault.setup('file');
     await storage.setVaultFamilyAccess('A', { mode: 'all' });
@@ -211,8 +215,7 @@ describe('Vault request answers', () => {
     ).id;
   });
 
-  // The notifier listens asynchronously: let notices of earlier answers land first.
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const settle = () => settleVaultNotices(published, () => onResolved);
   beforeEach(async () => {
     await settle();
     deliver.mockClear();
@@ -220,9 +223,14 @@ describe('Vault request answers', () => {
 
   afterAll(async () => {
     app.get(VaultRequestStore).onModuleDestroy();
-    await app.close();
-    sqlite.close();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await settle();
+    } finally {
+      await app.close();
+      sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+      onResolved?.mockRestore();
+    }
   });
 
   const ask = (name: string, sessionId = CODER, agentId = 'a-coder') =>

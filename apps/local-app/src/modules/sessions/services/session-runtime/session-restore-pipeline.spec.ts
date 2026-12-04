@@ -45,13 +45,18 @@ jest.mock('../../utils/tmux-naming.util', () => ({
 
 import {
   createRestorePipelineHarness,
+  fakeAgent,
+  fakeProject,
   fakeProfileProviderConfig,
   fakeProvider,
 } from './__test-utils__/pipeline-harness';
-import { ConflictError, ValidationError } from '../../../../common/errors/error-types';
+import {
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from '../../../../common/errors/error-types';
 import { TerminalStreamService } from '../../../terminal/services/terminal-stream.service';
 import type { MetricsService } from '../../../metrics/services/metrics.service';
-import { beforeRollbackRecordId } from '../../../storage/sessions/session-row.store';
 
 // ── Tests ──────────────────────────────────────────────────────────────
 
@@ -84,17 +89,33 @@ describe('SessionRestorePipeline', () => {
     expect(mocks.terminalIO.createEmptySession).not.toHaveBeenCalled();
   });
 
+  it('restores the stored epic ID when the epic record is gone', async () => {
+    const { pipeline, stoppedSessionRow, mocks } = createRestorePipelineHarness();
+    const epicId = 'deleted-epic';
+    stoppedSessionRow.epic_id = epicId;
+    mocks.storage.getEpic.mockRejectedValue(new NotFoundError('Epic', epicId));
+
+    await expect(pipeline.restore(restoreRequest)).resolves.toMatchObject({ epicId, epic: null });
+    expect(mocks.storage.getEpic).toHaveBeenCalledWith(epicId);
+  });
+
   describe('prepared provider runtime', () => {
     it('plans before flip and materializes after flip but before tmux creation', async () => {
       const { pipeline, mocks } = createRestorePipelineHarness();
+      const startRestore = jest.spyOn(mocks.runtimeStarter, 'startRestore');
 
       await pipeline.restore(restoreRequest);
+
+      expect(startRestore).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId, plan: mocks.providerRuntimePlan }),
+        expect.anything(),
+      );
 
       expect(mocks.providerRuntimePreparation.createPlan.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.updateStmt.run.mock.invocationCallOrder[0],
       );
       expect(mocks.updateStmt.run.mock.invocationCallOrder[0]).toBeLessThan(
-        mocks.providerRuntimePreparation.materialize.mock.invocationCallOrder[0],
+        startRestore.mock.invocationCallOrder[0],
       );
       expect(mocks.providerRuntimePreparation.materialize.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.terminalIO.createEmptySession.mock.invocationCallOrder[0],
@@ -239,7 +260,7 @@ describe('SessionRestorePipeline', () => {
       expect(statusFlipBacks.length).toBeGreaterThanOrEqual(1);
     });
 
-    it('rolls back registry, tmux, provider runtime, durable row, then replay retention', async () => {
+    it('rolls back streaming, registry, tmux, provider runtime, durable row, then replay retention', async () => {
       const { pipeline, createTrackedPrepare, mocks } = createRestorePipelineHarness();
       const order: string[] = [];
       const trackedPrepare = createTrackedPrepare();
@@ -256,6 +277,8 @@ describe('SessionRestorePipeline', () => {
       });
       mocks.streamService.cancelScheduledClear.mockReturnValue(60_000);
       mocks.streamService.scheduleClear.mockImplementation(() => order.push('retention'));
+      mocks.ptyService.isStreaming.mockReturnValueOnce(false).mockReturnValueOnce(true);
+      mocks.ptyService.stopStreaming.mockImplementation(() => order.push('pty'));
       mocks.terminalSessionRegistry.dispose.mockImplementation(() => order.push('registry'));
       mocks.terminalIO.destroyExpectedSession.mockImplementation(async () => {
         order.push('tmux');
@@ -268,95 +291,7 @@ describe('SessionRestorePipeline', () => {
 
       await expect(pipeline.restore(restoreRequest)).rejects.toThrow('send-keys failed');
 
-      expect(order).toEqual(['registry', 'tmux', 'provider', 'durable', 'retention']);
-    });
-  });
-
-  // Scenario 7: Call ordering — registry.create before typeCommand
-  describe('Scenario 7: call ordering — registry.create before typeCommand', () => {
-    it('terminalSessionRegistry.create is called before terminalIO.typeCommand', async () => {
-      const { pipeline, createTrackedPrepare, mocks } = createRestorePipelineHarness();
-
-      mocks.sqliteMock.prepare.mockImplementation(createTrackedPrepare());
-
-      const callOrder: string[] = [];
-
-      mocks.terminalSessionRegistry.create.mockImplementation(() => {
-        callOrder.push('registry.create');
-      });
-      mocks.terminalIO.typeCommand.mockImplementation(async () => {
-        callOrder.push('typeCommand');
-      });
-
-      await pipeline.restore(restoreRequest);
-
-      const registryIdx = callOrder.indexOf('registry.create');
-      const typeCommandIdx = callOrder.indexOf('typeCommand');
-
-      expect(registryIdx).toBeGreaterThanOrEqual(0);
-      expect(typeCommandIdx).toBeGreaterThanOrEqual(0);
-      expect(registryIdx).toBeLessThan(typeCommandIdx);
-    });
-
-    it('creates registry sessions with normalized capture policy for default adapters', async () => {
-      const { pipeline, createTrackedPrepare, mocks } = createRestorePipelineHarness();
-      mocks.sqliteMock.prepare.mockImplementation(createTrackedPrepare());
-
-      await pipeline.restore(restoreRequest);
-
-      expect(mocks.terminalSessionRegistry.create).toHaveBeenCalledWith(
-        sessionId,
-        expect.any(String),
-        { normalizeCapturedLineEndings: true },
-      );
-    });
-  });
-
-  // Per-provider alternate-screen policy — restore matrix.
-  // Restore MUST apply the same alt-screen policy as launch (the tmux window is
-  // freshly created on restore too). This is GATE 1 of the two-gate invariant;
-  // the PTY strip (GATE 2) reads the SAME adapter field — see
-  // session-terminal-runtime.service.spec.ts → getDescriptor.
-  // Layer: pipeline unit test with the shared restore harness.
-  describe('per-provider alternate-screen policy (restore matrix)', () => {
-    it('enables alternate-screen for a full-screen TUI adapter (usesAlternateScreen: true)', async () => {
-      const { pipeline, createTrackedPrepare, mocks } = createRestorePipelineHarness();
-      mocks.sqliteMock.prepare.mockImplementation(createTrackedPrepare());
-      (
-        mocks.adapter as { terminalOutputBehavior?: { usesAlternateScreen: boolean } }
-      ).terminalOutputBehavior = { usesAlternateScreen: true };
-
-      await pipeline.restore(restoreRequest);
-
-      expect(mocks.terminalIO.setAlternateScreen).toHaveBeenCalledTimes(1);
-      expect(mocks.terminalIO.setAlternateScreen).toHaveBeenCalledWith(
-        { name: expect.any(String) },
-        true,
-      );
-    });
-
-    it('suppresses alternate-screen by default (adapter has no terminalOutputBehavior)', async () => {
-      const { pipeline, createTrackedPrepare, mocks } = createRestorePipelineHarness();
-      mocks.sqliteMock.prepare.mockImplementation(createTrackedPrepare());
-
-      await pipeline.restore(restoreRequest);
-
-      expect(mocks.terminalIO.setAlternateScreen).toHaveBeenCalledTimes(1);
-      expect(mocks.terminalIO.setAlternateScreen).toHaveBeenCalledWith(
-        { name: expect.any(String) },
-        false,
-      );
-    });
-
-    it('sets alternate-screen AFTER creating the tmux session (ordering — window option needs a target)', async () => {
-      const { pipeline, createTrackedPrepare, mocks } = createRestorePipelineHarness();
-      mocks.sqliteMock.prepare.mockImplementation(createTrackedPrepare());
-
-      await pipeline.restore(restoreRequest);
-
-      const createOrder = mocks.terminalIO.createEmptySession.mock.invocationCallOrder[0];
-      const altOrder = mocks.terminalIO.setAlternateScreen.mock.invocationCallOrder[0];
-      expect(altOrder).toBeGreaterThan(createOrder);
+      expect(order).toEqual(['pty', 'registry', 'tmux', 'provider', 'durable', 'retention']);
     });
   });
 
@@ -534,35 +469,6 @@ describe('SessionRestorePipeline', () => {
     });
   });
 
-  // Scenario 12: a stale registry entry (tmux died but the entry was never
-  // disposed — e.g. flipped to stopped by the orphan reconciler) must not
-  // block restore with "TerminalSession already exists".
-  describe('Scenario 12: stale registry entry — disposed, restore proceeds', () => {
-    it('disposes the stale entry (and its streaming) before creating a fresh one', async () => {
-      const { pipeline, mocks } = createRestorePipelineHarness();
-      mocks.terminalSessionRegistry.get.mockReturnValue({ sessionId });
-
-      const callOrder: string[] = [];
-      mocks.terminalSessionRegistry.dispose.mockImplementation(() => callOrder.push('dispose'));
-      mocks.terminalSessionRegistry.create.mockImplementation(() => callOrder.push('create'));
-
-      await pipeline.restore(restoreRequest);
-
-      expect(mocks.ptyService.stopStreaming).toHaveBeenCalledWith(sessionId);
-      expect(mocks.terminalSessionRegistry.dispose).toHaveBeenCalledWith(sessionId);
-      expect(callOrder).toEqual(['dispose', 'create']);
-    });
-
-    it('does not dispose anything when no stale entry exists', async () => {
-      const { pipeline, mocks } = createRestorePipelineHarness();
-
-      await pipeline.restore(restoreRequest);
-
-      expect(mocks.terminalSessionRegistry.dispose).not.toHaveBeenCalled();
-      expect(mocks.ptyService.stopStreaming).not.toHaveBeenCalled();
-    });
-  });
-
   // Scenario 9: stopped-session replay retention is cancelled SYNCHRONOUSLY at restore start.
   describe('Scenario 9: replay retention cancelled synchronously at restore start', () => {
     function realStreamService() {
@@ -643,109 +549,36 @@ describe('SessionRestorePipeline', () => {
     });
   });
 
-  // Restore shares launch's MCP drift repair (ensureMcpReadiness).
-  describe('MCP registration check (shared with launch)', () => {
-    const preflightWithMcp = (mcpStatus: 'pass' | 'fail', mcpMessage?: string) => ({
-      overall: 'pass',
-      checks: [],
-      providers: [{ id: 'provider-1', mcpStatus, ...(mcpMessage ? { mcpMessage } : {}) }],
+  it('passes the same resolved environment to readiness and restore planning', async () => {
+    const { pipeline, mocks } = createRestorePipelineHarness();
+    const providerEnv = { PROVIDER_ONLY: 'provider', SHARED: 'provider' };
+    const configEnv = { CONFIG_ONLY: 'config', SHARED: 'config' };
+    mocks.storage.getProviderEnvForProject.mockReturnValue(providerEnv);
+    mocks.storage.listProfileProviderConfigsByProfile.mockResolvedValue([
+      fakeProfileProviderConfig({ env: configEnv }),
+    ]);
+
+    await pipeline.restore(restoreRequest);
+
+    expect(mocks.storage.getAgent).toHaveBeenCalledTimes(3);
+    expect(mocks.storage.getProviderEnvForProject).toHaveBeenCalledTimes(1);
+    expect(mocks.preflightService.runChecks).toHaveBeenCalledWith('/tmp/project', {
+      session: expect.objectContaining({ env: { ...providerEnv, ...configEnv } }),
     });
-
-    it('repairs drift through the full ensureMcp with the merged provider and config env, then completes', async () => {
-      const { pipeline, mocks } = createRestorePipelineHarness();
-      mocks.storage.getProviderEnvForProject.mockReturnValue({
-        PROVIDER_ONLY: 'provider',
-        SHARED: 'provider',
-      });
-      mocks.storage.listProfileProviderConfigsByProfile.mockResolvedValue([
-        fakeProfileProviderConfig({
-          env: { CONFIG_ONLY: 'config', SHARED: 'config' },
-        }),
-      ]);
-      mocks.preflightService.runChecks
-        .mockResolvedValueOnce(preflightWithMcp('fail', 'not registered'))
-        .mockResolvedValue(preflightWithMcp('pass'));
-
-      await pipeline.restore(restoreRequest);
-
-      const provider = await mocks.storage.getProvider.mock.results[0].value;
-      expect(mocks.mcpEnsureService.ensureMcp).toHaveBeenCalledTimes(1);
-      expect(mocks.mcpEnsureService.ensureMcp).toHaveBeenCalledWith(provider, '/tmp/project', {
-        env: { PROVIDER_ONLY: 'provider', CONFIG_ONLY: 'config', SHARED: 'config' },
-      });
-      expect(mocks.mcpEnsureService.ensureProjectProvisioning).not.toHaveBeenCalled();
-      expect(mocks.eventsService.publish).toHaveBeenCalledWith(
-        'session.restored',
-        expect.objectContaining({ sessionId }),
-      );
-    });
-
-    it('makes no repair when preflight reports mcpStatus pass', async () => {
-      const { pipeline, mocks } = createRestorePipelineHarness();
-
-      await pipeline.restore(restoreRequest);
-
-      expect(mocks.preflightService.runChecks).toHaveBeenCalledTimes(1);
-      expect(mocks.mcpEnsureService.ensureMcp).not.toHaveBeenCalled();
-      expect(mocks.mcpEnsureService.ensureProjectProvisioning).not.toHaveBeenCalled();
-      expect(mocks.eventsService.publish).toHaveBeenCalledWith(
-        'session.restored',
-        expect.objectContaining({ sessionId }),
-      );
-    });
-
-    it('stops with ValidationError, no tmux, unchanged row, and an untouched replay clear when the repair fails', async () => {
-      const streamService = {
-        scheduleClear: jest.fn(),
-        cancelScheduledClear: jest.fn().mockReturnValue(60_000),
-        setClearExpiryHandler: jest.fn(),
-      };
-      const { pipeline, mocks } = createRestorePipelineHarness({ streamService });
-      mocks.preflightService.runChecks.mockResolvedValue(
-        preflightWithMcp('fail', 'still not registered'),
-      );
-
-      await expect(pipeline.restore(restoreRequest)).rejects.toThrow(
-        'MCP configuration failed after auto-ensure',
-      );
-
-      expect(mocks.mcpEnsureService.ensureMcp).toHaveBeenCalledTimes(1);
-      expect(mocks.terminalIO.createEmptySession).not.toHaveBeenCalled();
-      expect(mocks.terminalIO.typeCommand).not.toHaveBeenCalled();
-      expect(mocks.updateStmt.run).not.toHaveBeenCalled();
-      expect(mocks.eventsService.publish).not.toHaveBeenCalledWith(
-        'session.restored',
-        expect.anything(),
-      );
-      // The clear is cancelled only after the claim, so a failure before it leaves the clear armed.
-      expect(streamService.cancelScheduledClear).not.toHaveBeenCalled();
-      expect(streamService.scheduleClear).not.toHaveBeenCalled();
-    });
-
-    it('runs the MCP repair before createPlan and before the session row update', async () => {
-      const { pipeline, mocks } = createRestorePipelineHarness();
-      mocks.preflightService.runChecks
-        .mockResolvedValueOnce(preflightWithMcp('fail', 'not registered'))
-        .mockResolvedValue(preflightWithMcp('pass'));
-
-      await pipeline.restore(restoreRequest);
-
-      const repairOrder = mocks.mcpEnsureService.ensureMcp.mock.invocationCallOrder[0];
-      expect(repairOrder).toBeLessThan(
-        mocks.providerRuntimePreparation.createPlan.mock.invocationCallOrder[0],
-      );
-      expect(repairOrder).toBeLessThan(mocks.updateStmt.run.mock.invocationCallOrder[0]);
-    });
+    expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: 'restore', providerEnv, configEnv }),
+    );
   });
-  // Module unit layer: the pipeline owns the step order and the commit boundary; mocked
-  // collaborators show which steps run on each side of it without a provider or tmux.
-  describe('rollback', () => {
-    const savePointId = 'save-point-1';
+
+  // Module unit: drive the restore pipeline under the lock at its copy and terminal boundaries.
+  describe('rollbackUnderLock', () => {
     const copy = { providerSessionId: 'copy-native', transcriptPath: '/test/copy.jsonl' };
+    const ownerId = 'agent-1';
+    const committedAt = '2025-01-01T02:00:00Z';
     const request = (keepCurrent = true) => ({
       sessionId,
       projectId,
-      savePointId,
+      savePointId: 'save-point-1',
       keepCurrent,
       admit: jest.fn(),
     });
@@ -755,108 +588,95 @@ describe('SessionRestorePipeline', () => {
       const plan = {
         mode: 'fork',
         fork: copy,
-        commitBoundTranscript: jest.fn().mockResolvedValue(undefined),
-        discardUnboundTranscript: jest.fn().mockResolvedValue(undefined),
+        discardUnboundTranscript: jest.fn(),
       };
-      harness.mocks.providerRuntimePreparation.createPlan.mockResolvedValue(plan);
-      harness.stoppedSessionRow.transcript_path = '/test/current.jsonl';
-      const commit = jest
-        .spyOn(harness.mocks.sessionRows, 'commitRollback')
-        .mockResolvedValue({ outcome: 'committed' });
-      return { ...harness, plan, commit };
+      const snapshot = {
+        session: harness.stoppedSessionRow,
+        target: {
+          agent: fakeAgent(),
+          project: fakeProject(),
+          epic: null,
+          provider: fakeProvider(),
+          configEnv: { SWITCHED: '1' },
+          providerEnv: { PROVIDER: 'checked' },
+        },
+        fork: { adapter: harness.mocks.adapter, providerBinPath: '/resolved/test-provider' },
+      };
+      const { prepareRollback, afterRollbackStop } = harness.mocks.conversationCopy;
+      afterRollbackStop.mockResolvedValue(snapshot);
+      prepareRollback.mockResolvedValue({
+        plan,
+        binding: copy,
+        tmuxSessionName: 'rolled-tmux',
+        committedAt,
+      });
+      return { ...harness, plan, prepareRollback, snapshot };
     }
 
-    it('keeps the current conversation before the fork plan and types only the launch line', async () => {
-      const { pipeline, mocks, commit } = rollbackHarness();
+    it('fences the old runtime, verifies the snapshot and starts the committed conversation', async () => {
+      const streamService = {
+        cancelScheduledClear: jest.fn().mockReturnValue(null),
+        retireReplay: jest.fn(),
+      };
+      const { pipeline, mocks, plan, snapshot, prepareRollback } = rollbackHarness({
+        streamService,
+      });
+      const input = request();
 
-      const result = await pipeline.rollback(request());
+      const result = await pipeline.rollbackUnderLock(input, ownerId);
 
-      const { createSavePoint } = mocks.forkAdapter;
-      const { createPlan } = mocks.providerRuntimePreparation;
-      expect(createSavePoint).toHaveBeenCalledWith(
-        expect.objectContaining({
-          providerSessionId: 'provider-session-1',
-          transcriptPath: '/test/current.jsonl',
-        }),
-      );
-      const [{ sessionId: recordCopyId }] = createSavePoint.mock.calls[0];
-      expect(recordCopyId).toMatch(/^[0-9a-f-]{36}$/);
-      expect(recordCopyId).not.toBe(beforeRollbackRecordId(sessionId));
-      expect(createSavePoint.mock.invocationCallOrder[0]).toBeLessThan(
-        createPlan.mock.invocationCallOrder[0],
-      );
-      // The runtime preparation spec shows that mode 'fork' sets the hook start source 'fork'.
-      expect(createPlan).toHaveBeenCalledWith(
-        expect.objectContaining({
-          mode: 'fork',
-          sessionId,
-          savePoint: {
-            providerSessionId: 'save-point-native',
-            transcriptPath: '/test/save-point.jsonl',
-          },
-        }),
-      );
-      expect(commit).toHaveBeenCalledWith(
-        expect.objectContaining({
-          ...copy,
-          sessionId,
-          record: {
-            providerSessionId: 'record-native',
-            transcriptPath: '/test/record.jsonl',
-            sizeBytes: null,
-          },
-        }),
-      );
       expect(mocks.hooks.fenceRuntime).toHaveBeenCalledWith(sessionId);
-      expect(mocks.hooks.fenceRuntime.mock.invocationCallOrder[0]).toBeLessThan(
-        commit.mock.invocationCallOrder[0],
-      );
+      expect(mocks.verifyCopyProvider).toHaveBeenCalledWith(snapshot);
+      expect(mocks.conversationCopy.assertCopySettingsUnchanged).toHaveBeenCalledWith(snapshot);
+      expect(prepareRollback).toHaveBeenCalledWith(snapshot, input.admit);
+      expect(mocks.providerRuntimePreparation.materialize).toHaveBeenCalledWith(plan);
+      const order = [
+        mocks.conversationCopy.afterRollbackStop,
+        mocks.hooks.fenceRuntime,
+        streamService.cancelScheduledClear,
+        mocks.verifyCopyProvider,
+        mocks.conversationCopy.assertCopySettingsUnchanged,
+        input.admit,
+        prepareRollback,
+        mocks.providerRuntimePreparation.materialize,
+      ].map((step) => step.mock.invocationCallOrder[0]);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
       expect(mocks.terminalIO.typeCommand).toHaveBeenCalledTimes(1);
       expect(mocks.terminalIO.typeCommand).toHaveBeenCalledWith(
-        expect.anything(),
+        { name: 'rolled-tmux' },
         mocks.preparedProviderRuntime.typedArgs,
+      );
+      expect(mocks.eventsService.publish).toHaveBeenCalledWith(
+        'session.restored',
+        expect.objectContaining({ sessionId }),
       );
       expect(mocks.eventsService.publish).toHaveBeenCalledWith(
         'session.transcript.discovered',
         expect.objectContaining({ sessionId, ...copy }),
       );
-      expect(result).toMatchObject({ id: sessionId, transcriptPath: copy.transcriptPath });
+      expect(result).toMatchObject({
+        id: sessionId,
+        transcriptPath: copy.transcriptPath,
+        updatedAt: committedAt,
+      });
     });
 
-    it.each([
-      { failure: 'the re-resolved target is not ready', step: 'readiness', copies: false },
-      { failure: 'the plan fails', step: 'plan', copies: true },
-    ] as const)(
-      'writes nothing and re-arms the replay clear when $failure before the commit',
-      async ({ step, copies }) => {
+    it.each(['readiness', 'preparation'] as const)(
+      're-arms the replay clear when %s fails before the commit',
+      async (failure) => {
         const streamService = {
           scheduleClear: jest.fn(),
           cancelScheduledClear: jest.fn().mockReturnValue(60000),
           retireReplay: jest.fn(),
         };
-        const { pipeline, mocks, commit } = rollbackHarness({ streamService });
-        const failing =
-          step === 'readiness'
-            ? mocks.launchPipeline.verifyProvider
-            : mocks.providerRuntimePreparation.createPlan;
-        failing.mockRejectedValue(new Error(`${step} failed`));
-        // The agent switched to another config of the same provider after the preflight.
-        const switched = fakeProfileProviderConfig({ id: 'ppc-2', env: { SWITCHED: '1' } });
-        mocks.storage.listProfileProviderConfigsByProfile.mockResolvedValue([switched]);
+        const { pipeline, mocks, prepareRollback } = rollbackHarness({ streamService });
+        const failing = failure === 'readiness' ? mocks.verifyCopyProvider : prepareRollback;
+        const error = new Error(`${failure} failed`);
+        failing.mockRejectedValueOnce(error);
 
-        await expect(pipeline.rollback(request())).rejects.toThrow(`${step} failed`);
+        await expect(pipeline.rollbackUnderLock(request(), ownerId)).rejects.toBe(error);
 
-        expect(mocks.forkAdapter.createSavePoint).toHaveBeenCalledTimes(copies ? 1 : 0);
-        if (step === 'readiness') {
-          expect(mocks.launchPipeline.verifyProvider).toHaveBeenCalledWith(
-            expect.objectContaining({ name: 'test-provider', binPath: '/usr/bin/test-provider' }),
-            expect.any(String),
-            projectId,
-            switched.env,
-          );
-          expect(mocks.providerRuntimePreparation.createPlan).not.toHaveBeenCalled();
-        }
-        expect(commit).not.toHaveBeenCalled();
+        expect(prepareRollback).toHaveBeenCalledTimes(failure === 'preparation' ? 1 : 0);
         expect(mocks.updateStmt.run).not.toHaveBeenCalled();
         expect(streamService.retireReplay).not.toHaveBeenCalled();
         expect(streamService.scheduleClear).toHaveBeenCalledWith(sessionId, 60000);
@@ -864,54 +684,18 @@ describe('SessionRestorePipeline', () => {
       },
     );
 
-    it('keeps SESSION_LINEAGE_RUNNING and discards the record copy when the runtime discard fails', async () => {
-      const { pipeline, mocks, plan, commit } = rollbackHarness();
-      const discardRecord = jest.fn().mockResolvedValue(undefined);
-      mocks.forkAdapter.createSavePoint.mockResolvedValueOnce({
-        providerSessionId: 'record-native',
-        transcriptPath: '/test/record.jsonl',
-        discardUnboundTranscript: discardRecord,
-      });
-      const running = { sessionId: 'related', agentId: 'agent-2', agentName: 'Clone' };
-      commit.mockResolvedValueOnce({ outcome: 'lineageRunning', running });
-      plan.discardUnboundTranscript.mockRejectedValueOnce(new Error('discard failed'));
-
-      await expect(pipeline.rollback(request())).rejects.toMatchObject({
-        statusCode: 409,
-        details: { code: 'SESSION_LINEAGE_RUNNING', sessionId: 'related' },
-      });
-
-      expect(plan.discardUnboundTranscript).toHaveBeenCalledTimes(1);
-      expect(discardRecord).toHaveBeenCalledTimes(1);
-      expect(plan.commitBoundTranscript).not.toHaveBeenCalled();
-      expect(mocks.terminalIO.createEmptySession).not.toHaveBeenCalled();
-    });
-
     it('reports ROLLBACK_START_FAILED after the commit and leaves the row restorable', async () => {
-      const { pipeline, mocks, plan, commit, stoppedSessionRow } = rollbackHarness();
+      const { pipeline, mocks, plan, stoppedSessionRow } = rollbackHarness();
       mocks.terminalIO.createEmptySession.mockRejectedValueOnce(new Error('tmux unavailable'));
-      // Both copies are bound by the commit, so a later start failure must keep them.
-      const discardRecord = jest.fn().mockResolvedValue(undefined);
-      mocks.forkAdapter.createSavePoint.mockResolvedValueOnce({
-        providerSessionId: 'record-native',
-        transcriptPath: '/test/record.jsonl',
-        discardUnboundTranscript: discardRecord,
-      });
 
-      await expect(pipeline.rollback(request())).rejects.toMatchObject({
+      await expect(pipeline.rollbackUnderLock(request(), ownerId)).rejects.toMatchObject({
         details: { code: 'ROLLBACK_START_FAILED' },
       });
 
-      expect(commit).toHaveBeenCalledWith(
-        expect.objectContaining({ ...copy, record: expect.anything() }),
-      );
-      expect(plan.commitBoundTranscript).toHaveBeenCalledTimes(1);
       expect(plan.discardUnboundTranscript).not.toHaveBeenCalled();
-      expect(discardRecord).not.toHaveBeenCalled();
-      // The compensator restores the lifecycle fields and owner; the binding stays on the copy.
       expect(mocks.updateStmt.run).toHaveBeenCalledWith(
         expect.objectContaining({
-          owner: 'agent-1',
+          owner: ownerId,
           status: 'stopped',
           endedAt: '2025-01-01T01:00:00Z',
           tmux: null,
@@ -935,28 +719,32 @@ describe('SessionRestorePipeline', () => {
       });
     });
 
-    it('starts a new replay epoch and refreshes the hook config after the commit', async () => {
+    it('starts a new replay epoch before starting the committed runtime', async () => {
       const metricsService = { registerStatsProvider: jest.fn() } as unknown as MetricsService;
       const streamService = new TerminalStreamService(metricsService);
       streamService.initializeBuffer(sessionId);
       streamService.addFrame(sessionId, 'old conversation');
       const oldEpoch = streamService.getSequenceEpoch(sessionId);
-      const { pipeline, mocks, commit } = rollbackHarness({ streamService });
+      const { pipeline, mocks, prepareRollback, snapshot } = rollbackHarness({ streamService });
+      snapshot.session.provider_name_at_launch = null;
+      const startRestore = jest.spyOn(mocks.runtimeStarter, 'startRestore');
+      const bindProvider = jest.spyOn(mocks.sessionRows, 'bindRestoredProvider');
 
-      await pipeline.rollback(request(false));
+      await pipeline.rollbackUnderLock(request(false), ownerId);
 
       expect(streamService.getFramesSince(sessionId)).toMatchObject({ frames: [] });
       streamService.initializeBuffer(sessionId);
       expect(streamService.getSequenceEpoch(sessionId)).not.toBe(oldEpoch);
-      const { setupHooksConfig } = mocks.launchPipeline;
-      expect(setupHooksConfig).toHaveBeenCalledWith(
-        expect.objectContaining({ name: 'test-provider' }),
-        expect.any(String),
+      expect(prepareRollback.mock.invocationCallOrder[0]).toBeLessThan(
+        startRestore.mock.invocationCallOrder[0],
       );
-      expect(commit.mock.invocationCallOrder[0]).toBeLessThan(
-        setupHooksConfig.mock.invocationCallOrder[0],
+      expect(bindProvider).toHaveBeenCalledWith(sessionId, 'test-provider');
+      expect(mocks.preparedProviderRuntime.afterCommand.mock.invocationCallOrder[0]).toBeLessThan(
+        bindProvider.mock.invocationCallOrder[0],
       );
-      expect(mocks.forkAdapter.createSavePoint).not.toHaveBeenCalled();
+      expect(bindProvider.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.eventsService.publish.mock.invocationCallOrder[0],
+      );
     });
   });
 });

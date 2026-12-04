@@ -21,6 +21,8 @@ import type {
 import {
   ConflictError,
   NotFoundError,
+  ProjectFrozenError,
+  ProjectRemoteError,
   StorageError,
   ValidationError,
 } from '../../../../common/errors/error-types';
@@ -35,15 +37,21 @@ import {
   normalizeSourceNameForSourceEnablement,
 } from '../helpers/storage-helpers';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
-import type { ProjectWriteGate } from '../../write-gate/project-write-gate';
 
 const logger = createLogger('SkillSourceStorageDelegate');
 
+/** A refusal that a source create returns as it is: a conflict, a validation or an admission error. */
+function isCreateRefusal(error: unknown): boolean {
+  return (
+    error instanceof ConflictError ||
+    error instanceof ValidationError ||
+    error instanceof ProjectFrozenError ||
+    error instanceof ProjectRemoteError
+  );
+}
+
 export class SkillSourceStorageDelegate extends BaseStorageDelegate implements SkillSourceStorage {
-  constructor(
-    context: StorageDelegateContext,
-    private readonly gate?: ProjectWriteGate,
-  ) {
+  constructor(context: StorageDelegateContext) {
     super(context);
   }
 
@@ -194,9 +202,9 @@ export class SkillSourceStorageDelegate extends BaseStorageDelegate implements S
       updatedAt: now,
     };
 
-    this.assertSelectedProjectsWritable(options);
     try {
       await this.txRunner.runImmediateQueued(() => {
+        this.assertSelectedProjectsWritable(options);
         const oppositeKind = this.db
           .select({ id: localSkillSources.id })
           .from(localSkillSources)
@@ -225,9 +233,7 @@ export class SkillSourceStorageDelegate extends BaseStorageDelegate implements S
         }
       });
     } catch (error) {
-      if (error instanceof ConflictError || error instanceof ValidationError) {
-        throw error;
-      }
+      if (isCreateRefusal(error)) throw error;
       if (isSqliteUniqueConstraint(error)) {
         const rawMessage =
           typeof error === 'object' && error !== null && 'message' in error
@@ -341,9 +347,9 @@ export class SkillSourceStorageDelegate extends BaseStorageDelegate implements S
       updatedAt: now,
     };
 
-    this.assertSelectedProjectsWritable(options);
     try {
       await this.txRunner.runImmediateQueued(() => {
+        this.assertSelectedProjectsWritable(options);
         const oppositeKind = this.db
           .select({ id: communitySkillSources.id })
           .from(communitySkillSources)
@@ -370,9 +376,7 @@ export class SkillSourceStorageDelegate extends BaseStorageDelegate implements S
         }
       });
     } catch (error) {
-      if (error instanceof ConflictError || error instanceof ValidationError) {
-        throw error;
-      }
+      if (isCreateRefusal(error)) throw error;
       if (isSqliteUniqueConstraint(error)) {
         const rawMessage =
           typeof error === 'object' && error !== null && 'message' in error
@@ -453,7 +457,9 @@ export class SkillSourceStorageDelegate extends BaseStorageDelegate implements S
       }
     }
 
-    const writableRows = projectRows.filter((project) => this.gate?.isWritable(project.id) ?? true);
+    const writableRows = projectRows.filter(
+      (project) => this.writeGate?.isWritable(project.id) ?? true,
+    );
     if (writableRows.length === 0) {
       return;
     }
@@ -478,12 +484,12 @@ export class SkillSourceStorageDelegate extends BaseStorageDelegate implements S
   private assertSelectedProjectsWritable(options: CreateSkillSourceOptions | undefined): void {
     const choice = options?.existingProjects;
     if (choice?.mode === 'selected') {
-      for (const projectId of choice.projectIds) this.gate?.assertWritable(projectId);
+      for (const projectId of choice.projectIds) this.writeGate?.assertWritable(projectId);
     }
   }
 
   private deleteWritableProjectSwitches(sourceName: string): void {
-    const blockedProjectIds = this.gate?.listNonWritableProjectIds() ?? [];
+    const blockedProjectIds = this.writeGate?.listNonWritableProjectIds() ?? [];
     this.db
       .delete(sourceProjectEnabled)
       .where(

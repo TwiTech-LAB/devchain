@@ -15,6 +15,15 @@ import { createLogger } from '../../../common/logging/logger';
 import { ImportContext } from './import-context';
 import type { ImportContextKey, StorageStateFlag } from './import-context';
 import { REPLACE_MODE_CODECS } from './codec-registry';
+import {
+  SyncSectionOperations,
+  isPlannedTemplateCodec,
+  type CodecPlanRuntime,
+  type PlannedCodecApply,
+  type PlannedTemplateSectionCodec,
+  type SyncCodecRuntime,
+} from './section-program';
+import type { ProjectStorage } from '../../storage/interfaces/storage.interface';
 import type {
   CodecApplyResult,
   CodecApplyRuntime,
@@ -24,6 +33,11 @@ import type {
 } from './template-section-codec';
 
 const logger = createLogger('TemplatePipeline');
+
+export interface PlannedSection {
+  readonly codec: PlannedTemplateSectionCodec;
+  readonly apply: PlannedCodecApply;
+}
 
 export class TemplateTopologyError extends Error {
   constructor(message: string) {
@@ -171,6 +185,73 @@ export class TemplatePipeline {
     for (let i = 0; i < codecs.length; i++) {
       if (color[i] === WHITE) visit(i, []);
     }
+  }
+
+  planSections(
+    sectionIds: readonly string[],
+    payload: ParsedTemplatePayload,
+    context: ImportContext,
+    mode: PipelineMode,
+    runtime: CodecPlanRuntime,
+  ): PlannedSection[] {
+    const requested = new Set(sectionIds);
+    const plans: PlannedSection[] = [];
+    for (const codec of this.codecs) {
+      const { section, modes } = codec.declaration;
+      if (!requested.has(section) || !modes.includes(mode)) continue;
+      if (!isPlannedTemplateCodec(codec))
+        throw new Error(`Section "${section}" has no synchronous apply`);
+      plans.push({ codec, apply: codec.plan(codec.pick(payload), context, mode, runtime) });
+    }
+    return plans;
+  }
+
+  applyPlannedSections(
+    plans: readonly PlannedSection[],
+    context: ImportContext,
+    runtime: SyncCodecRuntime,
+  ): CodecApplyResult[] {
+    const operations = new SyncSectionOperations(runtime);
+    return plans.map(({ codec, apply }) => {
+      for (const state of codec.declaration.requiresState ?? []) context.requireState(state);
+      const result = apply(context, operations);
+      for (const state of codec.declaration.producesState ?? []) context.markState(state);
+      return result;
+    });
+  }
+
+  async applyCreateSections(
+    sectionIds: readonly string[],
+    payload: ParsedTemplatePayload,
+    context: ImportContext,
+    runtime: CodecApplyRuntime & SyncCodecRuntime,
+    storage: Pick<ProjectStorage, 'runInSyncTransaction'>,
+  ): Promise<CodecApplyResult[]> {
+    const requested = new Set(sectionIds);
+    const results: CodecApplyResult[] = [];
+    for (const codec of this.codecs) {
+      const { section, modes, onFailure } = codec.declaration;
+      if (!requested.has(section) || !modes.includes('create')) continue;
+      if (!isPlannedTemplateCodec(codec)) {
+        results.push(...(await this.applySections([section], payload, context, 'create', runtime)));
+        continue;
+      }
+      let result: CodecApplyResult;
+      try {
+        const plans = this.planSections([section], payload, context, 'create', runtime);
+        [result] = await storage.runInSyncTransaction(() =>
+          this.applyPlannedSections(plans, context, runtime),
+        );
+      } catch (error) {
+        if (onFailure?.create !== 'swallow') throw error;
+        logger.warn({ section, mode: 'create', error }, 'Codec apply failed; continuing');
+        results.push({ section, log: { failedNonFatal: true } });
+        continue;
+      }
+      codec.afterCommit(result, runtime);
+      results.push(result);
+    }
+    return results;
   }
 
   /**

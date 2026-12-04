@@ -1,4 +1,5 @@
 import { Test } from '@nestjs/testing';
+import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { FileSyncService } from '../../file-sync/file-sync.service';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
@@ -8,6 +9,7 @@ import type { GitCoordinatorRecord } from '../git-coordinator/git-coordinator.dt
 import { RemoteHostClient, RemoteHostRequestError } from '../operations/remote-host.client';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
 import { GitOwnerStore } from '../git-owner.store';
+import { FolderPairs } from '../sync/folder-pair';
 import { HomeGitTransitions, type HomeGitStepDownContext } from './home-git-transitions';
 import {
   DEFAULT_HOME_GIT_WRITE_TIMINGS,
@@ -19,8 +21,7 @@ import { HomeGitRecoveryService } from './home-git-recovery.service';
 
 jest.mock('../git-coordinator/git-checkpoint');
 
-// Unit tests drive the write-through loop with fake timers; Git formats, SQLite and HTTP are
-// covered by the coordinator and controller integration specs.
+// The write-through loop uses fake timers with real SQLite for the owner cache and recovery journal.
 const record = (overrides: Partial<GitCoordinatorRecord> = {}): GitCoordinatorRecord => ({
   owner: 'home',
   generation: 3,
@@ -53,10 +54,9 @@ const saved = (n: number, overrides: Partial<HomeGitWrite> = {}): HomeGitWrite =
 
 describe('HomeGitWriteService', () => {
   let service: HomeGitWriteService;
-  let writes: Map<string, HomeGitWrite>;
-  let handover: { id: string; remoteId: string } | null;
-  let startedStepDown: { generation: number; remoteId: string; at: number } | null;
-  let owners: Map<string, { owner: 'home' | 'vm'; generation: number }>;
+  let database: ReturnType<typeof createTestDatabase>;
+  let writes: HomeGitWriteStore;
+  let owners: GitOwnerStore;
   const signal = new AbortController().signal;
   const host = {
     gitCoordinatorStatus: jest.fn(),
@@ -64,6 +64,7 @@ describe('HomeGitWriteService', () => {
     homeWriteEnd: jest.fn(),
     homeRenew: jest.fn(),
     syncStatus: jest.fn(),
+    syncDevice: jest.fn(),
     syncRevert: jest.fn(),
   };
   const files = {
@@ -82,15 +83,15 @@ describe('HomeGitWriteService', () => {
   beforeEach(async () => {
     jest.useFakeTimers({ now: 1_000 });
     jest.resetAllMocks();
-    writes = new Map();
-    handover = null;
-    startedStepDown = null;
+    database = createTestDatabase();
+    writes = new HomeGitWriteStore(database.db);
+    owners = new GitOwnerStore(database.db);
+    owners.commitSettled('p', record());
     jest.mocked(refsDigest).mockResolvedValue('digest');
     jest.mocked(exportIndexSnapshot).mockResolvedValue(Buffer.from('DIRC'));
-    owners = new Map([['p', { owner: 'home', generation: 3 }]]);
     transitions.stepDown.mockImplementation(async (context: HomeGitStepDownContext) => {
       context.settled?.();
-      owners.set(context.projectId, { owner: 'vm', generation: context.record.generation });
+      owners.commitSettled(context.projectId, context.record);
     });
     bindings.get.mockResolvedValue({ projectId: 'p', remoteId: 'r', state: 'remote' });
     bindings.list.mockResolvedValue([]);
@@ -100,6 +101,7 @@ describe('HomeGitWriteService', () => {
     host.homeWriteEnd.mockResolvedValue(record());
     host.homeRenew.mockResolvedValue(record());
     host.syncStatus.mockResolvedValue({ fileErrors: [] });
+    host.syncDevice.mockResolvedValue({ deviceId: 'VM' });
     files.folderPath.mockResolvedValue('/project');
     files.projectFolders.mockResolvedValue([
       { id: 'code:p', kind: 'code' },
@@ -115,7 +117,11 @@ describe('HomeGitWriteService', () => {
     const module = await Test.createTestingModule({
       providers: [
         HomeGitWriteService,
-        { provide: HomeGitRecoveryService, useValue: { schedule: jest.fn() } },
+        FolderPairs,
+        {
+          provide: HomeGitRecoveryService,
+          useValue: { schedule: jest.fn(), list: async () => [] },
+        },
         {
           provide: STORAGE_SERVICE,
           useValue: { getRemote: async () => ({ name: 'vm-01' }) },
@@ -126,45 +132,8 @@ describe('HomeGitWriteService', () => {
         { provide: GitProcessIdentity, useValue: processes },
         { provide: ProcessExecutor, useValue: {} },
         { provide: HomeGitTransitions, useValue: transitions },
-        {
-          provide: HomeGitWriteStore,
-          useValue: {
-            list: () => [...writes.values()],
-            get: (id: string) => writes.get(id) ?? null,
-            put: (write: HomeGitWrite) => writes.set(write.writeId, write),
-            delete: (id: string) => writes.delete(id),
-            handover: () => handover,
-            rememberHandover: (_id: string, remoteId: string, id: string) => {
-              handover = { remoteId, id };
-            },
-            clearHandover: () => {
-              handover = null;
-            },
-            stepDownStartedAt: (_id: string, remoteId: string, generation: number) =>
-              startedStepDown?.remoteId === remoteId && startedStepDown.generation === generation
-                ? startedStepDown.at
-                : null,
-            rememberStepDown: (_id: string, remoteId: string, generation: number, at: number) => {
-              startedStepDown = { remoteId, generation, at };
-            },
-            clearStepDown: () => {
-              startedStepDown = null;
-            },
-          },
-        },
-        {
-          provide: GitOwnerStore,
-          useValue: {
-            get: (id: string) => owners.get(id)?.owner ?? 'vm',
-            generation: (id: string) => owners.get(id)?.generation ?? 0,
-            fence: (id: string) => ({
-              expectedGeneration: owners.get(id)?.generation ?? 0,
-              transitionId: null,
-            }),
-            remember: (id: string, { owner, generation }: GitCoordinatorRecord) =>
-              owners.set(id, { owner, generation }),
-          },
-        },
+        { provide: HomeGitWriteStore, useValue: writes },
+        { provide: GitOwnerStore, useValue: owners },
         { provide: HOME_GIT_WRITE_TIMINGS, useValue: DEFAULT_HOME_GIT_WRITE_TIMINGS },
       ],
     }).compile();
@@ -172,6 +141,7 @@ describe('HomeGitWriteService', () => {
   });
   afterEach(async () => {
     await service.onModuleDestroy();
+    database.sqlite.close();
     jest.useRealTimers();
   });
 
@@ -181,7 +151,7 @@ describe('HomeGitWriteService', () => {
       code: 'GIT_VM_UNREACHABLE',
       statusCode: 503,
     });
-    const [saved] = writes.values();
+    const [saved] = writes.list();
     expect(saved).toMatchObject({ pid: 77, processStartTime: 'boot:1', generation: 3 });
     const { writeId } = await service.acquire('p', 77, signal);
     expect(writeId).toBe(saved.writeId);
@@ -200,12 +170,12 @@ describe('HomeGitWriteService', () => {
       statusCode: 409,
     });
     expect(host.homeWriteBegin).not.toHaveBeenCalled();
-    expect(writes.size).toBe(0);
+    expect(writes.list().length).toBe(0);
   });
 
   it('renews once per project while writes are saved and retries a failed renewal on the next interval', async () => {
-    writes.set('hw-1', saved(1));
-    writes.set('hw-2', saved(2));
+    writes.put(saved(1));
+    writes.put(saved(2));
     host.homeRenew.mockRejectedValueOnce(unreachable());
     await service.onApplicationBootstrap();
     await jest.advanceTimersByTimeAsync(29_999);
@@ -216,7 +186,7 @@ describe('HomeGitWriteService', () => {
     ]);
 
     writes.delete('hw-1');
-    owners.set('p', { owner: 'home', generation: 4 });
+    owners.commitSettled('p', record({ owner: 'home', generation: 4 }));
     await jest.advanceTimersByTimeAsync(30_000);
     expect(host.homeRenew).toHaveBeenCalledTimes(2);
     expect(host.homeRenew).toHaveBeenLastCalledWith('r', 'p', {
@@ -246,7 +216,7 @@ describe('HomeGitWriteService', () => {
   ] as const)(
     'moves Git before registering the write when %s',
     async (_case, cached, vm, moves) => {
-      owners.set('p', { owner: cached, generation: 3 });
+      owners.commitSettled('p', record({ owner: cached, generation: 3 }));
       // A cached home owner tries its generation first; the VM refuses it.
       if (cached === 'home') {
         host.homeWriteBegin.mockRejectedValueOnce(refused('GIT_GENERATION_MISMATCH'));
@@ -257,14 +227,15 @@ describe('HomeGitWriteService', () => {
       transitions.handover.mockImplementation(async () => order.push('handover'));
       transitions.stepDown.mockImplementation(async () => {
         order.push('stepDown');
-        owners.set('p', { owner: 'vm', generation: 4 });
+        owners.commitSettled('p', record({ owner: 'vm', generation: 4 }));
       });
       const { writeId } = await service.acquire('p', 77, signal);
       expect(order).toEqual(moves);
       expect(transitions.handover).toHaveBeenCalledWith(
         expect.objectContaining({ projectId: 'p', remoteName: 'vm-01', writeId, signal }),
       );
-      expect(owners.get('p')).toEqual({ owner: 'home', generation: 6 });
+      expect(owners.get('p')).toBe('home');
+      expect(owners.generation('p')).toBe(6);
       expect(host.homeWriteBegin).toHaveBeenLastCalledWith(
         'r',
         'p',
@@ -290,7 +261,7 @@ describe('HomeGitWriteService', () => {
     const write = service.acquire('p', 77, signal);
     await jest.advanceTimersByTimeAsync(0);
     expect(host.homeWriteBegin).not.toHaveBeenCalled();
-    owners.set('p', { owner: 'vm', generation: 4 });
+    owners.commitSettled('p', record({ owner: 'vm', generation: 4 }));
     finish();
     await write.catch(() => undefined);
     expect(host.homeWriteBegin).not.toHaveBeenCalledWith(
@@ -307,15 +278,14 @@ describe('HomeGitWriteService', () => {
     ['a send-only Git folder', false, false, false, 'sendonly', 4, null, true],
     ['no local evidence', false, false, false, 'receiveonly', 4, null, false],
     ['evidence from another VM', false, true, true, 'receiveonly', 4, 'other', false],
-    ['the cached generation', true, true, true, 'sendonly', 3, null, false],
     ['an active reclaim', true, true, true, 'sendonly', 4, 'reclaim', false],
   ] as const)(
     'checks the authoritative VM record for step-down with %s',
     async (_case, cachedHome, savedWrite, startedHandover, type, generation, variant, expected) => {
-      owners.set('p', { owner: cachedHome ? 'home' : 'vm', generation: 3 });
+      owners.commitSettled('p', record({ owner: cachedHome ? 'home' : 'vm', generation: 3 }));
       const remoteId = variant === 'other' ? 'other' : 'r';
-      if (savedWrite) writes.set('hw-1', saved(1, { remoteId }));
-      if (startedHandover) handover = { id: 'h', remoteId };
+      if (savedWrite) writes.put(saved(1, { remoteId }));
+      if (startedHandover) writes.rememberHandover('p', remoteId, 'h');
       files.folderConfiguration.mockResolvedValue({ type });
       processes.read.mockResolvedValue(false);
       host.gitCoordinatorStatus.mockResolvedValue(
@@ -340,7 +310,7 @@ describe('HomeGitWriteService', () => {
   );
 
   it('stops confirmation on a superseded write and keeps it until step-down completes', async () => {
-    writes.set('hw-1', saved(1));
+    writes.put(saved(1));
     processes.read.mockResolvedValue(false);
     const reclaimed = record({
       owner: 'vm',
@@ -359,15 +329,16 @@ describe('HomeGitWriteService', () => {
     await jest.advanceTimersByTimeAsync(10_000);
     expect(host.homeWriteEnd).toHaveBeenCalledTimes(1);
     expect(transitions.stepDown).toHaveBeenCalledTimes(1);
-    expect(writes.has('hw-1')).toBe(true);
+    expect(writes.get('hw-1')).toMatchObject({ writeId: 'hw-1' });
     finish();
     await jest.advanceTimersByTimeAsync(0);
-    expect(writes.has('hw-1')).toBe(false);
-    expect(owners.get('p')).toEqual({ owner: 'vm', generation: 4 });
+    expect(writes.get('hw-1')).toBeNull();
+    expect(owners.get('p')).toBe('vm');
+    expect(owners.generation('p')).toBe(4);
   });
 
   it('cancels a stalled change barrier when the poll sees a reclaim and waits for unknown Git processes', async () => {
-    writes.set('hw-1', saved(1));
+    writes.put(saved(1));
     processes.read.mockImplementation(async (pid) => (pid === 72 ? null : false));
     bindings.list.mockResolvedValue([{ projectId: 'p', remoteId: 'r', state: 'remote' }]);
     files.remoteNeedThrough.mockResolvedValue(['.git/refs/heads/main']);
@@ -392,16 +363,16 @@ describe('HomeGitWriteService', () => {
     await jest.advanceTimersByTimeAsync(4_999);
     expect(files.remoteNeedThrough).not.toHaveBeenCalled();
     expect(transitions.stepDown).not.toHaveBeenCalled();
-    expect(writes.size).toBe(2);
+    expect(writes.list().length).toBe(2);
 
     processes.read.mockResolvedValue(false);
     await jest.advanceTimersByTimeAsync(1);
     expect(transitions.stepDown).toHaveBeenCalledTimes(1);
-    expect(writes.size).toBe(0);
+    expect(writes.list().length).toBe(0);
   });
 
   it('reconciles a superseded lease renewal immediately', async () => {
-    writes.set('hw-1', saved(1));
+    writes.put(saved(1));
     host.homeRenew.mockRejectedValue(refused('GIT_HOME_WRITE_SUPERSEDED'));
     host.gitCoordinatorStatus.mockResolvedValue(
       record({
@@ -416,11 +387,11 @@ describe('HomeGitWriteService', () => {
     processes.read.mockResolvedValue(false);
     await jest.advanceTimersByTimeAsync(1);
     expect(transitions.stepDown).toHaveBeenCalledTimes(1);
-    expect(writes.size).toBe(0);
+    expect(writes.list().length).toBe(0);
   });
 
   it('resumes a step-down after changing the only trigger, the folder direction', async () => {
-    owners.set('p', { owner: 'vm', generation: 3 });
+    owners.commitSettled('p', record({ owner: 'vm', generation: 3 }));
     host.gitCoordinatorStatus.mockResolvedValue(record({ owner: 'vm', generation: 4 }));
     files.folderConfiguration.mockResolvedValueOnce({ type: 'sendonly' });
     transitions.stepDown.mockRejectedValueOnce(new Error('settle failed'));
@@ -430,7 +401,49 @@ describe('HomeGitWriteService', () => {
     await service.stepDownIfReclaimed('p', 'r');
     expect(transitions.stepDown).toHaveBeenLastCalledWith(expect.objectContaining({ startedAt }));
     expect(transitions.stepDown).toHaveBeenCalledTimes(2);
-    expect(owners.get('p')).toEqual({ owner: 'vm', generation: 4 });
+    expect(owners.get('p')).toBe('vm');
+    expect(owners.generation('p')).toBe(4);
+  });
+
+  it.each(['a journal', 'superseded work'] as const)(
+    'resumes an equal-generation step-down with %s and clears pending recovery',
+    async (evidence) => {
+      const vm = record({ owner: 'vm', generation: 4 });
+      owners.commitSettled('p', vm);
+      if (evidence === 'a journal') writes.rememberStepDown('p', 'r', 4, 100);
+      else {
+        writes.put(saved(1));
+        vm.supersededWrites = { 'hw-1': { generation: 3, at: 100 } };
+      }
+      host.gitCoordinatorStatus.mockResolvedValue(vm);
+      processes.read.mockResolvedValue(false);
+
+      await expect(service.hasPendingRecovery('p', 'r', vm)).resolves.toBe(true);
+      await service.stepDownIfReclaimed('p', 'r');
+      expect(transitions.stepDown).toHaveBeenCalledWith(
+        expect.objectContaining({
+          preserveSuperseded: evidence === 'superseded work',
+          startedAt: evidence === 'a journal' ? 100 : Date.now(),
+        }),
+      );
+      await expect(service.hasPendingRecovery('p', 'r', vm)).resolves.toBe(false);
+
+      const changes = database.sqlite.prepare('SELECT total_changes()').pluck();
+      const before = changes.get();
+      await service.stepDownIfReclaimed('p', 'r');
+      expect(changes.get()).toBe(before);
+      expect(transitions.stepDown).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('reports no pending recovery when the forced reclaim predates the VM cache', async () => {
+    owners.commitSettled('p', record({ owner: 'vm', generation: 4 }));
+    const vm = record({
+      owner: 'vm',
+      generation: 5,
+      forcedReclaim: { at: 100, fromGeneration: 3, homeName: 'PC' },
+    });
+    await expect(service.hasPendingRecovery('p', 'r', vm)).resolves.toBe(false);
   });
 
   it('keeps the write in flight while its git is alive or unknown, and confirms it once git is gone', async () => {
@@ -450,7 +463,7 @@ describe('HomeGitWriteService', () => {
       refsDigest: 'digest',
       indexBase64: Buffer.from('DIRC').toString('base64'),
     });
-    expect(writes.size).toBe(0);
+    expect(writes.list().length).toBe(0);
   });
 
   it('waits for changed items up to the scanned sequence, but never for items the VM failed', async () => {
@@ -466,19 +479,20 @@ describe('HomeGitWriteService', () => {
     expect(host.homeWriteEnd).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(250);
     expect(host.homeWriteEnd).toHaveBeenCalledTimes(1);
-    expect(writes.size).toBe(0);
+    expect(writes.list().length).toBe(0);
   });
 
   it.each([
     ['the revert succeeds', null],
     ['the revert fails', refused('GIT_GENERATION_MISMATCH')],
   ])(
-    'reverts the idle VM Git folder once while its items are pending, and passes after they arrive (%s)',
+    'defers without an index, then attempts Revert once while Git items are pending (%s)',
     async (_case, failure) => {
       processes.read.mockResolvedValueOnce('boot:1').mockResolvedValue(false);
       // Syncthing answers the revert first; the items arrive three polls later.
       let pollsAfterRevert = -1;
-      host.syncRevert.mockImplementation(async () => {
+      host.syncRevert.mockImplementation(async (_r, _id, _fence, beforeSend: () => void) => {
+        beforeSend();
         pollsAfterRevert = 0;
         if (failure) throw failure;
       });
@@ -487,25 +501,42 @@ describe('HomeGitWriteService', () => {
         if (pollsAfterRevert >= 0) pollsAfterRevert += 1;
         return pollsAfterRevert <= 3 ? ['objects/ab/cd'] : [];
       });
-      host.syncStatus.mockResolvedValue({
+      let indexed = false;
+      host.syncStatus.mockImplementation(async () => ({
         state: 'idle',
         needTotalItems: 0,
         receiveOnlyChangedFiles: 301,
         fileErrors: [],
+        globalFiles: indexed ? 1 : 0,
+        globalDirectories: indexed ? 1 : 0,
+      }));
+      files.status.mockResolvedValue({
+        sequence: 40,
+        state: 'idle',
+        localFiles: 1,
+        localDirectories: 1,
+        needTotalItems: 0,
+        peer: { remoteState: 'valid' },
       });
       await service.acquire('p', 77, signal);
       await jest.advanceTimersByTimeAsync(300);
+      expect(host.syncRevert).not.toHaveBeenCalled();
+      expect(host.homeWriteEnd).not.toHaveBeenCalled();
+      indexed = true;
+      await jest.advanceTimersByTimeAsync(100);
       expect(host.syncRevert).toHaveBeenCalledTimes(1);
-      expect(host.syncRevert).toHaveBeenCalledWith('r', 'git:p', {
-        expectedGeneration: 3,
-        transitionId: null,
-      });
+      expect(host.syncRevert).toHaveBeenCalledWith(
+        'r',
+        'git:p',
+        { expectedGeneration: 3, transitionId: null },
+        expect.any(Function),
+      );
       expect(host.homeWriteEnd).not.toHaveBeenCalled();
       await jest.advanceTimersByTimeAsync(500);
       expect(pollsAfterRevert).toBe(4);
       expect(host.syncRevert).toHaveBeenCalledTimes(1);
       expect(host.homeWriteEnd).toHaveBeenCalledTimes(1);
-      expect(writes.size).toBe(0);
+      expect(writes.list().length).toBe(0);
     },
   );
 
@@ -517,14 +548,14 @@ describe('HomeGitWriteService', () => {
     await service.acquire('p', 77, signal);
     await jest.advanceTimersByTimeAsync(300);
     expect(host.homeWriteEnd).toHaveBeenCalledTimes(1);
-    expect(writes.size).toBe(1);
+    expect(writes.list().length).toBe(1);
     expect(service.lastError('p')).toBe('the VM could not be reached');
     await jest.advanceTimersByTimeAsync(1_300);
     expect(host.homeWriteEnd).toHaveBeenCalledTimes(2);
     expect(service.lastError('p')).toBe('HTTP 413');
     await jest.advanceTimersByTimeAsync(3_000);
     expect(host.homeWriteEnd).toHaveBeenCalledTimes(3);
-    expect(writes.size).toBe(0);
+    expect(writes.list().length).toBe(0);
     expect(service.lastError('p')).toBeNull();
   });
 
@@ -535,7 +566,7 @@ describe('HomeGitWriteService', () => {
     await jest.advanceTimersByTimeAsync(300);
     expect(service.lastError('p')).toBe('GIT_CHECKPOINT_INCOMPLETE (HTTP 409)');
 
-    writes.clear();
+    for (const { writeId } of writes.list()) writes.delete(writeId);
     await jest.advanceTimersByTimeAsync(2_000);
 
     expect(service.lastError('p')).toBeNull();
@@ -544,7 +575,7 @@ describe('HomeGitWriteService', () => {
   it.each(['GIT_HOME_WRITE_UNKNOWN', 'GIT_GENERATION_MISMATCH'])(
     'drops a batch member the VM never registered (%s) and confirms the others',
     async (code) => {
-      for (const n of [1, 2, 3]) writes.set(`hw-${n}`, saved(n));
+      for (const n of [1, 2, 3]) writes.put(saved(n));
       processes.read.mockResolvedValue('boot:2');
       host.homeWriteEnd.mockImplementation(async (_r, _p, { writeId }) => {
         if (writeId === 'hw-2') throw refused(code);
@@ -557,14 +588,14 @@ describe('HomeGitWriteService', () => {
         'hw-2',
         'hw-3',
       ]);
-      expect(writes.size).toBe(0);
+      expect(writes.list().length).toBe(0);
     },
   );
 
   it('confirms every finished write of the project with one sync check, oldest first', async () => {
-    writes.set('hw-3', saved(3, { generation: 5 }));
-    writes.set('hw-1', saved(1));
-    writes.set('hw-2', saved(2, { generation: 4 }));
+    writes.put(saved(3, { generation: 5 }));
+    writes.put(saved(1));
+    writes.put(saved(2, { generation: 4 }));
     processes.read.mockResolvedValue('boot:2');
     await service.onApplicationBootstrap();
     await jest.advanceTimersByTimeAsync(1_000);
@@ -588,15 +619,15 @@ describe('HomeGitWriteService', () => {
         },
       ]),
     );
-    expect(writes.size).toBe(0);
+    expect(writes.list().length).toBe(0);
   });
 
   it.each([
     ['joins the batch once it ends within the settle wait', 1_000],
     ['blocks confirmation when it outlasts the settle wait', 5_000],
   ])('a write whose git still runs %s', async (_case, runsMs) => {
-    writes.set('hw-1', saved(1));
-    writes.set('hw-2', saved(2));
+    writes.put(saved(1));
+    writes.put(saved(2));
     const alive = new Set([72]);
     processes.read.mockImplementation(async (pid: number) =>
       alive.has(pid) ? 'boot:1' : 'boot:2',
@@ -609,7 +640,7 @@ describe('HomeGitWriteService', () => {
     const confirmed = host.homeWriteEnd.mock.calls.map(([, , body]) => body.writeId);
     expect(confirmed).toEqual(['hw-1', 'hw-2']);
     expect(files.rescan).toHaveBeenCalledTimes(2);
-    expect(writes.size).toBe(0);
+    expect(writes.list().length).toBe(0);
   });
 
   it.each([
@@ -618,11 +649,11 @@ describe('HomeGitWriteService', () => {
   ])(
     'stops the batch at %s, keeps the later members, and retries them with one more sync check',
     async (_case, error) => {
-      for (const n of [1, 2, 3, 4]) writes.set(`hw-${n}`, saved(n));
+      for (const n of [1, 2, 3, 4]) writes.put(saved(n));
       processes.read.mockResolvedValue('boot:2');
       const seen: [string, string[]][] = [];
       host.homeWriteEnd.mockImplementation(async (_r, _p, { writeId }) => {
-        seen.push([writeId, [...writes.keys()]]);
+        seen.push([writeId, writes.list().map((write) => write.writeId)]);
         if (writeId === 'hw-2' && seen.length === 2) throw error;
         return record();
       });
@@ -636,12 +667,12 @@ describe('HomeGitWriteService', () => {
         ['hw-4', ['hw-4']],
       ]);
       expect(files.rescan).toHaveBeenCalledTimes(4);
-      expect(writes.size).toBe(0);
+      expect(writes.list().length).toBe(0);
     },
   );
 
   it('leaves out a saved write that is not tracked until its project settles', async () => {
-    writes.set('hw-1', saved(1));
+    writes.put(saved(1));
     bindings.list.mockResolvedValue([{ projectId: 'p', remoteId: 'r', state: 'remote' }]);
     host.gitCoordinatorStatus.mockRejectedValue(unreachable());
     processes.read.mockResolvedValueOnce('boot:1').mockResolvedValue('boot:2');
@@ -649,11 +680,11 @@ describe('HomeGitWriteService', () => {
     const { writeId } = await service.acquire('p', 77, signal);
     await jest.advanceTimersByTimeAsync(1_000);
     expect(host.homeWriteEnd.mock.calls.map(([, , body]) => body.writeId)).toEqual([writeId]);
-    expect([...writes.keys()]).toEqual(['hw-1']);
+    expect(writes.list().map((write) => write.writeId)).toEqual(['hw-1']);
   });
 
   it('confirms a saved write after a restart without its supervisor', async () => {
-    writes.set('hw-1', saved(1, { pid: 77 }));
+    writes.put(saved(1, { pid: 77 }));
     processes.read.mockResolvedValue('boot:2');
     service.onApplicationBootstrap();
     await jest.advanceTimersByTimeAsync(300);

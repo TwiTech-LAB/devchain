@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { pickAgentProviderConfig } from '../../profiles/services/profile-config-ownership';
 import { STORAGE_SERVICE, type StorageService } from '../../storage/interfaces/storage.interface';
 import type { Agent, ProfileProviderConfig, Provider } from '../../storage/models/domain.models';
 import type { ProviderUsageAccount } from '../provider-usage.types';
@@ -71,10 +72,7 @@ export class ProviderUsageAccountsService {
       configs = this.storage.listProfileProviderConfigsByProfile(agent.profileId);
       memo.configsByProfile.set(agent.profileId, configs);
     }
-    const profileConfigs = await configs;
-    const config =
-      profileConfigs.find((candidate) => candidate.id === agent.providerConfigId) ??
-      profileConfigs[0];
+    const config = pickAgentProviderConfig(await configs, agent.providerConfigId);
     if (!config) return null;
     const resultKey = `${config.id}\0${agent.projectId}`;
     const known = memo.results.get(resultKey);

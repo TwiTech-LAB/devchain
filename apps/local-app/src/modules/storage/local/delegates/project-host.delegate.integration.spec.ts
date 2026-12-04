@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { writeSettingValue } from '../../../settings/local/project-settings-slices';
 import { ProjectHostStorageDelegate } from './project-host.delegate';
 import { ProviderStorageDelegate } from './provider.delegate';
 import { createStorageDelegateContext } from './base-storage.delegate';
@@ -141,5 +142,32 @@ describe('ProjectHostStorageDelegate — release keeps scoped provider env scope
     expect(providerEnvKeys(providerId)).toEqual(['GLOBAL_KEY', 'SOLO_KEY']);
     expect(scopeRows(providerId)).toEqual([{ env_key: 'SOLO_KEY', project_id: released }]);
     expect(sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(released)).toBeDefined();
+  });
+
+  // Real host release exercises the same store within its own transaction and admission rules.
+  it('clears the released project settings and skips maps without its entry', async () => {
+    const released = await seedFrozenProject('Released with settings');
+    const survivor = seedProject('Survivor with settings');
+    writeSettingValue(sqlite, 'projectActivePresets', { [released]: 'Base', [survivor]: 'Keep' });
+    writeSettingValue(sqlite, 'messagePool.projects', { [survivor]: { enabled: true } });
+    sqlite.exec(`
+      CREATE TRIGGER reject_unrelated_map_update BEFORE UPDATE ON settings
+      WHEN NEW.key = 'messagePool.projects'
+      BEGIN SELECT RAISE(ABORT, 'unrelated settings map updated'); END;
+    `);
+
+    await delegate.releaseProject(released);
+
+    expect(sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(released)).toBeUndefined();
+    expect(
+      sqlite.prepare('SELECT value FROM settings WHERE key = ?').get('projectActivePresets'),
+    ).toEqual({
+      value: JSON.stringify({ [survivor]: 'Keep' }),
+    });
+    expect(
+      sqlite.prepare('SELECT value FROM settings WHERE key = ?').get('messagePool.projects'),
+    ).toEqual({
+      value: JSON.stringify({ [survivor]: { enabled: true } }),
+    });
   });
 });

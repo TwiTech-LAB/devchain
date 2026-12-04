@@ -423,7 +423,7 @@ export function FallbackNotice() {
   for (const agent of preview.payload.agents ?? []) {
     const row = state.agentRows[agentKey(agent.name)];
     if (!row?.fallbackFromConfigName) continue;
-    const provider = configProviderName(profileForAgent(agent, profiles), row.configName);
+    const provider = configProviderName(profileForAgent(row, profiles), row.configName);
     if (provider) providers.add(provider);
   }
   for (const teamState of state.teamStates.values()) {

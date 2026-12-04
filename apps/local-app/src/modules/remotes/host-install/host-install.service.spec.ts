@@ -2,7 +2,35 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { resetEnvConfig } from '../../../common/config/env.config';
+import * as hostInstallBlock from './host-install-block';
+import {
+  ProcessExecutor,
+  type ProcessExecutorOptions,
+} from '../../terminal/services/process-executor/process-executor.port';
 import { findHostInstallDist, HostInstallService } from './host-install.service';
+
+class FakePackExecutor extends ProcessExecutor {
+  calls: ProcessExecutorOptions[] = [];
+
+  async run(options: ProcessExecutorOptions) {
+    this.calls.push(options);
+    const destination = options.argv[options.argv.indexOf('--pack-destination') + 1];
+    mkdirSync(destination, { recursive: true });
+    writeFileSync(join(destination, 'devchain-host-bootstrap-0.1.0.tgz'), 'bootstrap archive');
+    return {
+      success: true,
+      exitCode: 0,
+      stdout: JSON.stringify([{ filename: 'devchain-host-bootstrap-0.1.0.tgz' }]),
+      stderr: '',
+      timedOut: false,
+      truncated: false,
+    };
+  }
+
+  async spawnDaemon(): Promise<{ pid: number }> {
+    throw new Error('not used');
+  }
+}
 
 function writePackedInputs(packageRoot: string): string {
   const inputDirectory = join(packageRoot, 'dist/host-install');
@@ -28,7 +56,7 @@ function writePackedInputs(packageRoot: string): string {
   return inputDirectory;
 }
 
-describe('HostInstallService packaged inputs', () => {
+describe('HostInstallService inputs', () => {
   const originalEnv = process.env;
   let directory: string;
 
@@ -71,6 +99,43 @@ describe('HostInstallService packaged inputs', () => {
     );
     expect(block).toContain('DEVCHAIN_MIN_DISK_GIB=12');
     expect(processExecutor.run).not.toHaveBeenCalled();
+  });
+
+  it('loads source inputs once and passes the requested disk and registry to the generator', async () => {
+    const executor = new FakePackExecutor();
+    const service = new HostInstallService(executor, {
+      moduleDirectory: __dirname,
+      cwd: process.cwd(),
+      dataDirectory: directory,
+    });
+    const renderOptions = {
+      homePort: 3000,
+      imageVersion: '1.4.0',
+      homeUser: 'devchain',
+      homePath: '/home/devchain',
+      devchainVersion: '1.0.0',
+    };
+    const generate = jest
+      .spyOn(hostInstallBlock, 'generateHostInstallBlock')
+      .mockReturnValue('block');
+    try {
+      await expect(service.render({ ...renderOptions, minDiskGib: 17 })).resolves.toBe('block');
+      await expect(service.render({ ...renderOptions, minDiskGib: 18 })).resolves.toBe('block');
+
+      expect(executor.calls).toHaveLength(1);
+      expect(generate).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          minDiskGib: 17,
+          homePort: 3000,
+          imageVersion: '1.4.0',
+          pins: expect.objectContaining({ npmRegistry: 'https://registry.override.test/' }),
+        }),
+      );
+      expect(generate).toHaveBeenNthCalledWith(2, expect.objectContaining({ minDiskGib: 18 }));
+    } finally {
+      generate.mockRestore();
+    }
   });
 
   it('finds the packed inputs under an npm prefix that contains src', () => {

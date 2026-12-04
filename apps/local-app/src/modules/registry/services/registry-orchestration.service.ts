@@ -251,9 +251,17 @@ export class RegistryOrchestrationService implements OnApplicationBootstrap {
       }
     }
 
-    await Promise.allSettled(
+    const checkWrites = await Promise.allSettled(
       projectsToCheck.map(({ projectId }) => this.settingsService.updateLastUpdateCheck(projectId)),
     );
+    for (const [index, result] of checkWrites.entries()) {
+      if (result.status === 'rejected') {
+        logger.warn(
+          { projectId: projectsToCheck[index].projectId, error: result.reason },
+          'Failed to record startup registry update check',
+        );
+      }
+    }
 
     this.updateCheckState = 'complete';
     logger.info(

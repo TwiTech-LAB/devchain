@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import type { ExportData } from '@devchain/shared';
 import type { PreserveTeamSetup } from '@/common/project-preservation.contract';
+import { SCHEDULE_DELETIONS_CHANGED } from '@/common/project-replace.contract';
 import {
   formatProjectPreMutationFailure,
   isProjectPreMutationFailure,
 } from '@/ui/pages/projects/lib/project-failures';
 import type {
+  ConfiguredReplaceCommitInput,
   ImportDryRunResponse,
   ImportDryRunSuccess,
   ImportProjectSuccess,
@@ -115,7 +117,7 @@ interface ReplaceFlowAdapter<
   ) => Record<string, unknown>;
   commit: (
     target: TTarget,
-    body: Record<string, unknown>,
+    body: ConfiguredReplaceCommitInput,
   ) => Promise<TSuccess | ProjectPreMutationFailure | UpgradeProjectFailure>;
   isTerminalFailure: (failure: ProjectPreMutationFailure | UpgradeProjectFailure) => boolean;
   successDescription: (target: TTarget, result: TSuccess) => string;
@@ -186,6 +188,7 @@ function useConfiguredReplaceWizard<
   const [state, setState] = useState<ReplaceWizardState | null>(null);
   const [dryRun, setDryRun] = useState<ImportDryRunSuccess | null>(null);
   const [preflightFailure, setPreflightFailure] = useState<ProjectPreMutationFailure | null>(null);
+  const [scheduleReviewStale, setScheduleReviewStale] = useState(false);
   const [isDryRunPending, setIsDryRunPending] = useState(false);
   const [checkedBody, setCheckedBody] = useState<Record<string, unknown> | null>(null);
   const [isCommitting, setIsCommitting] = useState(false);
@@ -352,6 +355,7 @@ function useConfiguredReplaceWizard<
   const isFresh = checkedBody === dryRunBody;
   const currentFailure = isFresh ? preflightFailure : null;
   const isReviewCurrent = isFresh && !isDryRunPending && dryRun !== null;
+  const deletedSchedules = isReviewCurrent ? dryRun.deletedSchedules : undefined;
   const reviewReady =
     isOpen &&
     isReviewCurrent &&
@@ -362,7 +366,12 @@ function useConfiguredReplaceWizard<
 
   const submit = useCallback(async () => {
     if (!target || !preview || !state || !reviewReady || isCommitting) return;
-    const body = adapter.buildCommitBody(target, preview, state);
+    const body: ConfiguredReplaceCommitInput = {
+      ...adapter.buildCommitBody(target, preview, state),
+      expectedDeletedScheduleIds: deletedSchedules?.map(({ id }) => id) ?? [],
+    };
+    const reviewedRun = precheckRunRef.current;
+    setScheduleReviewStale(false);
     setIsCommitting(true);
     try {
       const result = await adapter.commit(target, body);
@@ -378,6 +387,13 @@ function useConfiguredReplaceWizard<
       }
 
       if (result.mutationStarted === false) {
+        if (result.code === SCHEDULE_DELETIONS_CHANGED) {
+          if (reviewedRun === precheckRunRef.current) {
+            setScheduleReviewStale(true);
+            await runDryRun();
+          }
+          return;
+        }
         const failure: ProjectPreMutationFailure = {
           ...result,
           mutationStarted: false,
@@ -412,7 +428,19 @@ function useConfiguredReplaceWizard<
     } finally {
       setIsCommitting(false);
     }
-  }, [adapter, invalidate, isCommitting, onCompleted, preview, reviewReady, state, target, toast]);
+  }, [
+    adapter,
+    deletedSchedules,
+    invalidate,
+    isCommitting,
+    onCompleted,
+    preview,
+    reviewReady,
+    runDryRun,
+    state,
+    target,
+    toast,
+  ]);
 
   const checkAgain = useCallback(() => void runDryRun(), [runDryRun]);
 
@@ -421,9 +449,19 @@ function useConfiguredReplaceWizard<
       operationName: adapter.name,
       isPending: isDryRunPending || !isFresh,
       failure: currentFailure,
+      deletedSchedules,
+      scheduleReviewStale,
       onCheckAgain: checkAgain,
     }),
-    [adapter.name, checkAgain, currentFailure, isDryRunPending, isFresh],
+    [
+      adapter.name,
+      checkAgain,
+      currentFailure,
+      deletedSchedules,
+      isDryRunPending,
+      isFresh,
+      scheduleReviewStale,
+    ],
   );
 
   const currentSetup: CurrentSetupValue = {
@@ -476,6 +514,7 @@ function useConfiguredReplaceWizard<
       setState(null);
       setDryRun(null);
       setPreflightFailure(null);
+      setScheduleReviewStale(false);
       setIsDryRunPending(false);
       setCheckedBody(null);
       reset();

@@ -1,4 +1,5 @@
 import { ExportSchema } from '@devchain/shared';
+import { DEFAULT_PROJECT_STATUSES } from '../../../common/constants/project-statuses';
 import { ValidationError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
 import {
@@ -7,29 +8,36 @@ import {
 } from '../../../common/prompt-references';
 import { PROMPT_TRANSFER_POLICY, type PromptTransferCounts } from '../../../common/prompt-transfer';
 import type {
-  StorageService,
   ProjectStorage,
-  WatcherStorage,
+  TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
 import type { SettingsService } from '../../settings/services/settings.service';
-import type { UnifiedTemplateService } from '../../registry/services/unified-template.service';
+import type {
+  UnifiedTemplateContent,
+  UnifiedTemplateService,
+} from '../../registry/services/unified-template.service';
 import {
   collectReferencedProviderNames,
   derivePresetProviderCoverage,
-  extractTemplatePresets,
-  hasPresetName,
+  inspectProfileAdmission,
   resolveProvidersFromStorage,
   selectProfilesForFamilies,
   type FamilyAlternativesResult,
-  type ProjectSettingsTemplateInput,
 } from './profile-mapping.helpers';
+import { familyMapping } from '../../../common/template-family-variants';
 import type { ApplyPresetFn, PresetAgentConfig } from './project-presets.helpers';
 import { getPresetSkippedTeamNames } from './team-overrides.helpers';
 import type { TeamsService } from '../../teams/services/teams.service';
 import type { WatchersService } from '../../watchers/services/watchers.service';
 import { ImportContext } from '../template-codec/import-context';
 import { TemplatePipeline } from '../template-codec/template-pipeline';
-import type { CodecApplyRuntime } from '../template-codec/template-section-codec';
+import type { SyncCodecRuntime } from '../template-codec/section-program';
+import {
+  validateTemplateProviderCatalogNames,
+  type CodecApplyRuntime,
+} from '../template-codec/template-section-codec';
+import { getTemplateProjectSettingsMapKeys } from '../template-codec/codecs/project-settings.codec';
+import { ensureNoDuplicateAgentNames } from './project-import-sessions';
 
 const logger = createLogger('TemplateLoader');
 
@@ -77,40 +85,24 @@ export interface CreateFromTemplateInputLike {
 
 type ParsedTemplatePayload = ReturnType<typeof ExportSchema.parse>;
 
+export interface AcquiredRegistryTemplate extends UnifiedTemplateContent {
+  slug: string;
+  source: 'registry';
+  version: string;
+}
+
 interface CreateFromTemplateDeps {
-  storage: CodecApplyRuntime['storage'] & ProjectStorage & WatcherStorage;
+  storage: CodecApplyRuntime['storage'] &
+    SyncCodecRuntime['storage'] &
+    Pick<ProjectStorage, 'runInSyncTransaction'> &
+    Pick<TransactionalStorage, 'createProjectShellInTransaction'>;
   settings: SettingsService;
   unifiedTemplateService: UnifiedTemplateService;
-  deriveSlugFromPath: (templatePath: string) => string;
   computeFamilyAlternatives: (
     profiles: ParsedTemplatePayload['profiles'],
     agents: ParsedTemplatePayload['agents'],
     selectedProviderNames?: string[],
   ) => Promise<FamilyAlternativesResult>;
-  normalizeProfileOptions: (options: unknown) => string | null;
-  applyProjectSettings: (
-    projectId: string,
-    projectSettings: ProjectSettingsTemplateInput | undefined,
-    maps: {
-      promptTitleToId: Map<string, string>;
-      statusLabelToId: Map<string, string>;
-    },
-    archiveStatusId: string | null,
-  ) => Promise<{ initialPromptSet: boolean }>;
-  createWatchersFromPayload: (
-    projectId: string,
-    watchers: ParsedTemplatePayload['watchers'],
-    maps: {
-      agentNameToId: Map<string, string>;
-      profileNameToId: Map<string, string>;
-      providerNameToId: Map<string, string>;
-      profileNameRemapMap?: Map<string, string>;
-    },
-  ) => Promise<{ created: number; watcherIdMap: Record<string, string> }>;
-  createSubscribersFromPayload: (
-    projectId: string,
-    subscribers: ParsedTemplatePayload['subscribers'],
-  ) => Promise<{ created: number; subscriberIdMap: Record<string, string> }>;
   applyPreset: ApplyPresetFn;
   applyAgentConfigs: (
     projectId: string,
@@ -121,11 +113,7 @@ interface CreateFromTemplateDeps {
     },
   ) => Promise<{ applied: number; warnings: string[] }>;
   teamsService?: TeamsService;
-  /**
-   * Real watchers service (starts runners on create) for the watchers codec. Optional: when
-   * absent (reduced/test deps), the create orchestrator falls back to `storage.createWatcher`.
-   */
-  watchersService?: Pick<WatchersService, 'createWatcher'>;
+  watchersService: Pick<WatchersService, 'createWatcher' | 'createWatcherInTransaction'>;
   scheduledEpicsRefresh?: {
     refreshScheduleWindow: () => void;
   };
@@ -136,7 +124,6 @@ type FamilyMappingResolution =
   | {
       success: true;
       payload: ParsedTemplatePayload;
-      templateSlug: string;
       templateResult: Awaited<ReturnType<UnifiedTemplateService['getTemplate']>>;
       /** Full installed-provider map (name(lowercased) → id) — for persistence + validation. */
       installedProviders: Map<string, string>;
@@ -161,10 +148,13 @@ type FamilyMappingResolution =
 export async function createFromTemplateWithHelper(
   input: CreateFromTemplateInputLike,
   deps: CreateFromTemplateDeps,
+  template?: AcquiredRegistryTemplate,
 ) {
   logger.info({ input }, 'createFromTemplate');
 
-  const { payload, templateResult, templateSlug } = await loadTemplate(input, deps);
+  const { payload, templateResult, templateSlug } = await loadTemplate(input, deps, template);
+  ensureNoDuplicateAgentNames(payload.agents);
+  validateTemplateProviderCatalogNames(payload);
 
   // When a preset is selected, resolve which agents are fully covered by it via the shared
   // preset→provider derivation (agentConfig → agent → profileId → profile.providerConfigs).
@@ -218,14 +208,11 @@ export async function createFromTemplateWithHelper(
     }
   }
 
-  const mappingResolution = await resolveFamilyMappings(
-    input,
-    payload,
-    templateSlug,
-    templateResult,
-    deps,
-    { presetCoveredAgentNames, presetAgentResolvedProviders, presetCoversAllAgents },
-  );
+  const mappingResolution = await resolveFamilyMappings(input, payload, templateResult, deps, {
+    presetCoveredAgentNames,
+    presetAgentResolvedProviders,
+    presetCoversAllAgents,
+  });
   if (!mappingResolution.success) {
     return mappingResolution.response;
   }
@@ -236,8 +223,38 @@ export async function createFromTemplateWithHelper(
     selectedProfilesByFamily,
     payload: resolvedPayload,
     templateResult: resolvedTemplateResult,
-    templateSlug: resolvedTemplateSlug,
   } = mappingResolution;
+
+  const { unavailableProfiles, duplicateFamilies, agentBindingIssue, ambiguousOptionNames } =
+    inspectProfileAdmission(selectedProfilesByFamily.profilesToCreate, installedProviders, {
+      agents: resolvedPayload.agents,
+      agentProfileMap: selectedProfilesByFamily.agentProfileMap,
+      selectedProviders,
+    });
+  if (ambiguousOptionNames) {
+    throw new ValidationError(ambiguousOptionNames.message, ambiguousOptionNames.details);
+  }
+  if (duplicateFamilies) {
+    throw new ValidationError(duplicateFamilies.message, duplicateFamilies.details);
+  }
+  if (unavailableProfiles.length > 0) {
+    const profiles = unavailableProfiles
+      .map(({ profileName, missingProviders }) => `${profileName} (${missingProviders.join(', ')})`)
+      .join(', ');
+    const message = `Template profiles need an installed provider. ${profiles}.`;
+    throw new ValidationError(
+      agentBindingIssue ? `${message} ${agentBindingIssue.message}` : message,
+      { profiles: unavailableProfiles, ...agentBindingIssue?.details },
+    );
+  }
+  if (agentBindingIssue) {
+    throw new ValidationError(agentBindingIssue.message, agentBindingIssue.details);
+  }
+  if (installedProviders.size === 0 && resolvedPayload.profiles.length > 0) {
+    throw new ValidationError(
+      'No providers are installed. At least one provider is required to create a project from a template.',
+    );
+  }
 
   const promptReferenceFailure = buildPromptReferenceValidationFailure(
     findSkippedTemplatePromptReferences(
@@ -265,33 +282,18 @@ export async function createFromTemplateWithHelper(
     });
   }
 
-  // ---- Pipeline-driven create (one pipeline, both flows). ------------------------------
-  // CREATE-CORE runs inside a single IMMEDIATE transaction: project row + sourceProjectEnabled
-  // seeding (createProjectShell) + statuses + prompts + profiles(+configs) + agents. A mid-core
-  // throw rolls the whole project back — no orphan project row. Reusing the section codecs is
-  // what makes the create path carry agent effortOverride + config model/effort (parity #1/#2);
-  // providerModels/providerEfforts are seeded by their codecs post-core (parity #3).
   const pipelineCtx = new ImportContext(
     { selectedProfilesByFamily },
     // Fresh project: nothing to clear, no epics to load — both preconditions trivially hold.
     ['existingDataCleared', 'epicsLoaded'],
   );
 
-  // Watcher-creation seam (mirrors the import path): prefer the real service's `createWatcher`
-  // (starts runners in production), else fall back to `storage.createWatcher` (reduced/test deps).
-  const watcherServiceForCodec = {
-    createWatcher: (data: Parameters<StorageService['createWatcher']>[0]) => {
-      const svc = deps.watchersService;
-      return svc?.createWatcher ? svc.createWatcher(data) : deps.storage.createWatcher(data);
-    },
-  };
-
   const buildRuntime = (projectId: string) => ({
     projectId,
     promptTransferPolicy: PROMPT_TRANSFER_POLICY.Template,
     storage: deps.storage,
     settings: deps.settings,
-    watchersService: watcherServiceForCodec,
+    watchersService: deps.watchersService,
     installedProviders,
     selectedProviders,
     existingStatuses: [] as const,
@@ -301,9 +303,32 @@ export async function createFromTemplateWithHelper(
     computeNextRunAt: deps.computeNextRunAt,
   });
 
-  let coreResults: Awaited<ReturnType<TemplatePipeline['applySections']>> = [];
-  const project = await deps.storage.runInTransaction(async () => {
-    const created = await deps.storage.createProjectShell(
+  const presetName = input.presetName;
+  const selectedPreset = presetName
+    ? resolvedPayload.presets.find((preset) => preset.name === presetName)
+    : undefined;
+  const corePayload =
+    resolvedPayload.statuses.length > 0
+      ? resolvedPayload
+      : {
+          ...resolvedPayload,
+          statuses: DEFAULT_PROJECT_STATUSES.map((status) => ({ ...status, mcpHidden: false })),
+        };
+  const keys = getTemplateProjectSettingsMapKeys(corePayload, {
+    mode: 'create',
+    changesActivePreset: Boolean(selectedPreset),
+  });
+
+  const corePlans = CREATE_TEMPLATE_PIPELINE.planSections(
+    ['statuses', 'prompts', 'profiles', 'agents'],
+    corePayload,
+    pipelineCtx,
+    'create',
+    buildRuntime(''),
+  );
+  const { project, coreResults } = await deps.storage.runInSyncTransaction(() => {
+    deps.settings.assertProjectMapsReadable(keys);
+    const created = deps.storage.createProjectShellInTransaction(
       {
         name: input.name,
         description: input.description ?? null,
@@ -313,20 +338,18 @@ export async function createFromTemplateWithHelper(
       },
       input.projectId ? { projectId: input.projectId } : undefined,
     );
-    coreResults = await CREATE_TEMPLATE_PIPELINE.applySections(
-      ['statuses', 'prompts', 'profiles', 'agents'],
-      resolvedPayload,
-      pipelineCtx,
-      'create',
-      buildRuntime(created.id),
-    );
-    return created;
+    return {
+      project: created,
+      coreResults: CREATE_TEMPLATE_PIPELINE.applyPlannedSections(
+        corePlans,
+        pipelineCtx,
+        buildRuntime(created.id),
+      ),
+    };
   });
 
-  // POST-TX (non-transactional): watchers, subscribers, teams (non-fatal on create),
-  // scheduledEpics, projectSettings + initialPrompt, presets, providerSettings, providerModels,
-  // providerEfforts, vaultAccess — in registry order.
-  const postResults = await CREATE_TEMPLATE_PIPELINE.applySections(
+  // Each target section owns its write so a non-fatal team failure rolls back before it is reported.
+  const postResults = await CREATE_TEMPLATE_PIPELINE.applyCreateSections(
     [
       'watchers',
       'subscribers',
@@ -341,8 +364,8 @@ export async function createFromTemplateWithHelper(
     ],
     resolvedPayload,
     pipelineCtx,
-    'create',
     buildRuntime(project.id),
+    deps.storage,
   );
 
   const logOf = (section: string): Record<string, unknown> =>
@@ -372,15 +395,12 @@ export async function createFromTemplateWithHelper(
   await applyTemplateMetadata(
     project.id,
     resolvedPayload,
-    resolvedTemplateSlug,
+    templateSlug,
     resolvedTemplateResult,
     deps.settings,
   );
 
-  const presetName = input.presetName;
   if (presetName) {
-    const templatePresets = extractTemplatePresets(resolvedPayload as { presets?: unknown });
-    const selectedPreset = templatePresets.find((preset) => hasPresetName(preset, presetName));
     if (!selectedPreset) {
       logger.warn({ projectId: project.id, presetName }, 'Selected preset not found in template');
     } else {
@@ -411,7 +431,7 @@ export async function createFromTemplateWithHelper(
   }
 
   return {
-    success: true,
+    success: true as const,
     project,
     imported: {
       prompts: promptTransfer.imported,
@@ -430,14 +450,21 @@ export async function createFromTemplateWithHelper(
   };
 }
 
-async function loadTemplate(input: CreateFromTemplateInputLike, deps: CreateFromTemplateDeps) {
-  let templateResult: Awaited<ReturnType<UnifiedTemplateService['getTemplate']>>;
+async function loadTemplate(
+  input: CreateFromTemplateInputLike,
+  deps: CreateFromTemplateDeps,
+  template?: AcquiredRegistryTemplate,
+) {
+  let templateResult: UnifiedTemplateContent;
   let templateSlug: string;
 
-  if (input.templatePath) {
+  if (template) {
+    templateResult = template;
+    templateSlug = template.slug;
+  } else if (input.templatePath) {
     templateResult = deps.unifiedTemplateService.getTemplateFromFilePath(input.templatePath);
-    const manifest = templateResult.content._manifest as { slug?: string } | undefined;
-    templateSlug = manifest?.slug ?? deps.deriveSlugFromPath(input.templatePath);
+    const manifest = templateResult.content._manifest as { slug: string };
+    templateSlug = manifest.slug;
   } else if (input.slug) {
     templateResult = await deps.unifiedTemplateService.getTemplate(
       input.slug,
@@ -452,7 +479,10 @@ async function loadTemplate(input: CreateFromTemplateInputLike, deps: CreateFrom
     const payload = ExportSchema.parse(templateResult.content);
     return { payload, templateResult, templateSlug };
   } catch (error) {
-    logger.error({ error, slug: templateSlug, version: input.version }, 'Invalid template format');
+    logger.error(
+      { error, slug: templateSlug, version: template?.version ?? input.version },
+      'Invalid template format',
+    );
     throw new ValidationError('Invalid template format', {
       hint: 'Template file does not match expected export schema',
     });
@@ -462,7 +492,6 @@ async function loadTemplate(input: CreateFromTemplateInputLike, deps: CreateFrom
 async function resolveFamilyMappings(
   input: CreateFromTemplateInputLike,
   payload: ParsedTemplatePayload,
-  templateSlug: string,
   templateResult: Awaited<ReturnType<UnifiedTemplateService['getTemplate']>>,
   deps: CreateFromTemplateDeps,
   presetOptions?: {
@@ -476,54 +505,24 @@ async function resolveFamilyMappings(
     payload.agents,
     input.selectedProviderNames,
   );
-  const needsMapping = familyResult.alternatives.some((alt) => !alt.defaultProviderAvailable);
-  let effectiveFamilyProviderMappings = input.familyProviderMappings;
-
-  if (!presetOptions?.presetCoversAllAgents) {
-    if (needsMapping && !effectiveFamilyProviderMappings) {
-      const autoMappings: Record<string, string> = {};
-      let canAutoSelect = familyResult.canImport;
-
-      for (const alt of familyResult.alternatives) {
-        if (alt.defaultProviderAvailable) continue;
-        if (alt.availableProviders.length === 1) {
-          autoMappings[alt.familySlug] = alt.availableProviders[0];
-        } else {
-          canAutoSelect = false;
-        }
-      }
-
-      if (canAutoSelect) {
-        effectiveFamilyProviderMappings = autoMappings;
-        logger.info({ autoMappings, templateSlug }, 'Auto-selected provider mappings for template');
-      } else {
-        return {
-          success: false,
-          response: {
-            success: false,
-            providerMappingRequired: {
-              missingProviders: familyResult.missingProviders,
-              familyAlternatives: familyResult.alternatives,
-              canImport: familyResult.canImport,
-            },
-          },
-        };
-      }
-    }
-
-    if (!familyResult.canImport) {
-      return {
+  const needsMapping = familyResult.alternatives.some((family) => {
+    const mapping = familyMapping(input.familyProviderMappings, family.familySlug);
+    return (
+      !family.defaultProviderAvailable && (!mapping || !family.availableProviders.includes(mapping))
+    );
+  });
+  if (!presetOptions?.presetCoversAllAgents && (!familyResult.canImport || needsMapping)) {
+    return {
+      success: false,
+      response: {
         success: false,
-        response: {
-          success: false,
-          providerMappingRequired: {
-            missingProviders: familyResult.missingProviders,
-            familyAlternatives: familyResult.alternatives,
-            canImport: false,
-          },
+        providerMappingRequired: {
+          missingProviders: familyResult.missingProviders,
+          familyAlternatives: familyResult.alternatives,
+          canImport: familyResult.canImport,
         },
-      };
-    }
+      },
+    };
   }
 
   const referencedProviderNames = collectReferencedProviderNames(payload.profiles);
@@ -533,32 +532,21 @@ async function resolveFamilyMappings(
     input.selectedProviderNames,
   );
 
-  // Fail-fast if no providers are installed but template requires profiles
-  if (installed.size === 0 && payload.profiles.length > 0) {
-    throw new ValidationError(
-      'No providers are installed. At least one provider is required to create a project from a template.',
-    );
-  }
-
-  // Validate against the FULL installed map: an installed-but-deselected provider is available for
-  // creation/binding — deselection only narrows the wizard's family alternatives.
   const selectedProfilesByFamily = selectProfilesForFamilies(
     payload.profiles,
     payload.agents,
-    effectiveFamilyProviderMappings,
+    input.familyProviderMappings,
     installed,
-    presetOptions
-      ? {
-          presetCoveredAgentNames: presetOptions.presetCoveredAgentNames,
-          presetAgentResolvedProviders: presetOptions.presetAgentResolvedProviders,
-        }
-      : undefined,
+    {
+      familySelectionProviders: selected,
+      presetCoveredAgentNames: presetOptions?.presetCoveredAgentNames,
+      presetAgentResolvedProviders: presetOptions?.presetAgentResolvedProviders,
+    },
   );
 
   return {
     success: true,
     payload,
-    templateSlug,
     templateResult,
     installedProviders: installed,
     selectedProviders: selected,

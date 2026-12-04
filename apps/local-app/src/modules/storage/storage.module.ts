@@ -1,5 +1,9 @@
 import { Inject, Module } from '@nestjs/common';
+import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { DbModule } from './db/db.module';
+import { DB_CONNECTION } from './db/db.provider';
+import { getRawSqliteClient } from './db/sqlite-raw';
+import { TransactionRunner } from './db/transaction-runner';
 import { LocalStorageService } from './local/local-storage.service';
 import {
   STORAGE_SERVICE,
@@ -18,6 +22,11 @@ import { VaultStoreKey } from './local/vault-store-key';
     VaultStoreKey,
     LocalStorageService,
     {
+      provide: TransactionRunner,
+      useFactory: (db: BetterSQLite3Database) => new TransactionRunner(getRawSqliteClient(db)),
+      inject: [DB_CONNECTION],
+    },
+    {
       provide: STORAGE_SERVICE,
       useExisting: LocalStorageService,
     },
@@ -26,7 +35,13 @@ import { VaultStoreKey } from './local/vault-store-key';
       useExisting: LocalStorageService,
     },
   ],
-  exports: [STORAGE_SERVICE, SNAPSHOT_PROMPT_WRITER, ProjectWriteGate, VaultStoreKey],
+  exports: [
+    STORAGE_SERVICE,
+    SNAPSHOT_PROMPT_WRITER,
+    ProjectWriteGate,
+    TransactionRunner,
+    VaultStoreKey,
+  ],
 })
 export class StorageModule {
   constructor(

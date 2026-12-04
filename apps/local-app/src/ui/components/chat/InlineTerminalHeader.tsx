@@ -175,7 +175,7 @@ export function InlineTerminalHeader({
           ref={setHeaderElement}
           tabIndex={-1}
           onKeyDown={handleRootKeyDown}
-          className="flex items-center justify-between border-b bg-muted/40 px-3 py-1.5 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+          className="flex items-center justify-between gap-2 border-b bg-muted/40 px-3 py-1.5 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <div className="flex min-w-0 items-center gap-2">
             {showChatToggle && onBackToChat && (
@@ -234,7 +234,7 @@ export function InlineTerminalHeader({
                 <span className="shrink-0 text-xs font-medium text-foreground">Terminal</span>
               )}
               {agentName ? (
-                <span className="shrink-0 text-xs text-muted-foreground">· {agentName}</span>
+                <span className="truncate text-xs text-muted-foreground">· {agentName}</span>
               ) : null}
               {showSessionChip && (
                 <SessionNameChip
@@ -248,7 +248,7 @@ export function InlineTerminalHeader({
               )}
             </div>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             {unloggedAction && (
               <TooltipProvider delayDuration={300}>
                 <Tooltip>

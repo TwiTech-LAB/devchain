@@ -11,7 +11,6 @@ import { SetupReviewProvider } from './SetupReviewContext';
 import type { WizardConfigHandlers, WizardConfigState } from './wizardConfigTypes';
 import {
   defaultSelectedProviders,
-  deriveFamilyProviderMappings,
   installedProviderNames,
   setupProviderList,
 } from './providerSelection';
@@ -24,6 +23,7 @@ import {
   eqName,
   profileForAgent,
   resolveAgentRow,
+  resolveWizardFamilyPlan,
   selectablePresetNames,
   selectablePresetsNewestFirst,
   templateAgentRows,
@@ -67,7 +67,11 @@ export function wizardConfigStateFor(
   selectedProviderNames: string[],
   choice: PresetChoice = {},
 ): WizardConfigState {
-  let agentRows = templateAgentRows(preview.payload, selectedProviderNames);
+  let agentRows = templateAgentRows(
+    preview.payload,
+    selectedProviderNames,
+    installedProviderNames(preview),
+  );
   const preset = presetFor(preview, selectedProviderNames, choice);
   if (preset) {
     agentRows = applyPresetToRows(agentRows, preset);
@@ -210,18 +214,10 @@ function patchAgentRow(
   if (patch.configName === undefined || patch.configName === existing.configName) {
     return { ...existing, ...patch };
   }
-  const agent = preview?.payload.agents?.find(
-    (a) => agentKey(a.name) === agentKey(existing.agentName),
-  );
-  const profile = agent ? profileForAgent(agent, preview?.payload.profiles ?? []) : undefined;
+  const profile = profileForAgent(existing, preview?.payload.profiles ?? []);
   const currentConfigName =
     existing.configName ??
-    resolveAgentRow(
-      existing,
-      profile,
-      selectedProviderNames,
-      preview ? installedProviderNames(preview) : [],
-    ).resolvedConfigName;
+    resolveAgentRow(existing, profile, selectedProviderNames).resolvedConfigName;
   const fromProvider = configProviderName(profile, currentConfigName);
   const toProvider = configProviderName(profile, patch.configName);
   const providerChanged =
@@ -257,7 +253,6 @@ export function buildSetupStep(params: {
           preview.payload.agents ?? [],
           preview.payload.profiles ?? [],
           state.selectedProviderNames,
-          installedProviderNames(preview),
         ).unresolvedAgents
       : [];
 
@@ -318,9 +313,10 @@ export function buildConfigEmission(
   const emission: ConfigEmission = selectedProvidersEmission(state);
 
   if (preview) {
-    const familyProviderMappings = deriveFamilyProviderMappings(
-      preview.familyAlternatives,
+    const { mappings: familyProviderMappings } = resolveWizardFamilyPlan(
+      preview.payload,
       state.selectedProviderNames,
+      installedProviderNames(preview),
     );
     if (Object.keys(familyProviderMappings).length > 0) {
       emission.familyProviderMappings = familyProviderMappings;
@@ -331,7 +327,6 @@ export function buildConfigEmission(
       agents: preview.payload.agents ?? [],
       profiles: preview.payload.profiles ?? [],
       selectedProviderNames: state.selectedProviderNames,
-      installedProviderNames: installedProviderNames(preview),
       presetName: state.agentPresetName,
       presetModified: state.agentPresetModified,
       selectablePresets: selectablePresetNames(

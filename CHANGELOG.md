@@ -2,6 +2,16 @@
 
 Release notes for each published `devchain-cli` version, newest first. The `changelog` field in `package.json` keeps the newest 10 versions for the CLI update notice.
 
+## 0.29.1 — 2026-12-04
+
+- Terminal: the terminal keeps the right size across windows and screens
+- Chat: the session list loads more sessions as you scroll
+- Projects: safer imports and template upgrades that keep your schedules and session history
+- Remote VMs: more reliable Git recovery and Force sync
+- Notifications: more reliable phone notifications
+- Stability: fixes for settings, presets and changes made at the same time
+- Mobile app 1.15.1: smoother scrolling on Android, select text with a press and hold, and launch a new session from the session list
+
 ## 0.29.0 — 2026-11-27
 
 - https://devchain.cc/releases/0.29.0/

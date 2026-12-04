@@ -7,7 +7,9 @@ import type {
   ReplicaInstanceSettings,
 } from '@devchain/shared';
 import type { FeatureFlagConfig } from '../../../common/config/feature-flags';
+import type { IntegrationManagedSubtaskRemovedEventPayload } from '../../events/catalog/integration.managed_subtask.removed';
 import type { PreparedEvent } from '../../events/services/durable-event-registry.service';
+import type { SynchronousTransactionCallback } from '../db/transaction-runner';
 import {
   Project,
   CreateProject,
@@ -151,9 +153,19 @@ import {
   VaultResolvedEntry,
   VaultSnapshot,
   VaultUseFamilyApproval,
+  Team,
 } from '../models/domain.models';
+import type {
+  ManagedSubtaskEvent,
+  ManagedSubtaskFence,
+  ManagedSubtaskPlainUpdate,
+} from '../models/managed-subtask-state';
 
 export type VerifyIntegrationCredentials = (credentials: IntegrationCredentials) => Promise<void>;
+
+export type ManagedSubtaskRemovalEventFactory = (
+  scope: IntegrationManagedSubtaskRemovedEventPayload,
+) => PreparedEvent<'integration.managed_subtask.removed'>;
 
 export interface ListOptions {
   limit?: number;
@@ -326,17 +338,13 @@ export type FactualEventFactory<TCurrent, TPrevious = never> = (
 
 export interface ProjectStorage {
   createProject(data: CreateProject): Promise<Project>;
+  /** Run a synchronous callback in a queued IMMEDIATE transaction or join its exact owner. */
+  runInSyncTransaction<T>(fn: SynchronousTransactionCallback<T>): Promise<T>;
+  runInTransactionSavepoint<T>(fn: SynchronousTransactionCallback<T>): T;
   /**
-   * Run `fn` inside a single WAL-safe IMMEDIATE transaction. Storage calls made by `fn`
-   * (which share the connection) participate in the transaction and roll back together on
-   * throw. Used by the pipeline create-new core so the project row + statuses + prompts +
-   * profiles + configs + agents are atomic (no orphan project row on mid-core failure).
-   */
-  runInTransaction<T>(fn: () => Promise<T>): Promise<T>;
-  /**
-   * Insert a project row and seed enabled skill sources without default statuses. The method
-   * joins the exact outer `runInTransaction` owner when present, otherwise it opens its own
-   * queued transaction. The template supplies statuses via the statuses codec.
+   * Insert a project row and seed enabled skill sources without default statuses.
+   * Join the exact synchronous owner if one exists. Otherwise, open a queued transaction.
+   * The template supplies statuses through the statuses codec.
    */
   createProjectShell(
     data: CreateProject,
@@ -569,8 +577,9 @@ export interface FrozenProject {
 }
 
 export interface ProjectHostStorage {
-  /** `frozenAt` null thaws. Throws `NotFoundError` for an unknown project. */
-  setProjectFrozen(projectId: string, frozenAt: string | null): Promise<void>;
+  /** Returns the effective freeze timestamp. Null thaws. Unknown projects throw `NotFoundError`. */
+  setProjectFrozen(projectId: string, frozenAt: string): Promise<string>;
+  setProjectFrozen(projectId: string, frozenAt: string | null): Promise<string | null>;
   listFrozenProjects(): Promise<FrozenProject[]>;
   /**
    * Throws `ConflictError` (`PROJECT_NOT_FROZEN`) unless the project is frozen, and
@@ -800,17 +809,44 @@ export interface StatusStorage {
   deleteStatus(id: string): Promise<void>;
 }
 
+export interface EpicAgentCascadeUpdateResult {
+  epic: Epic;
+  clearedSubEpics: Array<{ epic: Epic; previousAgentId: string; previousVersion: number }>;
+}
+
+/** Sets the ordinary link or clears it, selecting the exact link when an ID is supplied. */
+export type EpicExternalTaskChange =
+  | { set: ExternalTaskLinkInput }
+  | { clear: true; linkId?: string };
+
+export interface EpicExternalTaskOutcome extends ExternalTaskLinkChangeResult {
+  change: 'set' | 'clear';
+}
+
+export interface LinkedEpicUpdateInput {
+  epicId: string;
+  data: UpdateEpic;
+  expectedVersion: number;
+  change: EpicExternalTaskChange;
+  lockedProjectionIds: readonly string[];
+  clearSubEpicAgents: boolean;
+  linkOptions: ExternalTaskLinkWriteOptions;
+}
+
+export interface LinkedEpicUpdateEventFactories {
+  link: (link: ExternalTaskLink) => PreparedEvent | null;
+  epic: (
+    current: Epic,
+    previous: Epic,
+    externalTask: EpicExternalTaskOutcome,
+  ) => PreparedEvent | null;
+}
+
+// A void callback would also accept an async function.
+export type EpicBeforeEventAppend = (epic: Epic) => undefined;
+
 export interface EpicStorage {
   createEpic(data: CreateEpic, eventFactory?: (epic: Epic) => PreparedEvent | null): Promise<Epic>;
-  /**
-   * The optional hook runs after the Epic and tags exist but before the durable event is
-   * appended. It runs inside the caller-owned transaction; throwing rolls back all three.
-   */
-  createEpicWithinTransaction(
-    data: CreateEpic,
-    eventFactory?: (epic: Epic) => PreparedEvent | null,
-    beforeEventAppend?: (epic: Epic) => Promise<void>,
-  ): Promise<Epic>;
   getEpic(id: string): Promise<Epic>;
   listEpics(projectId: string, options?: ListOptions): Promise<ListResult<Epic>>;
   listEpicsByStatus(statusId: string, options?: ListOptions): Promise<ListResult<Epic>>;
@@ -830,6 +866,12 @@ export interface EpicStorage {
     expectedVersion: number,
     eventFactory?: FactualEventFactory<Epic, Epic>,
   ): Promise<Epic>;
+  updateEpicAndClearSubEpicAgents(
+    id: string,
+    data: UpdateEpic,
+    expectedVersion: number,
+    eventFactory?: FactualEventFactory<Epic, Epic>,
+  ): Promise<EpicAgentCascadeUpdateResult>;
   deleteEpic(
     id: string,
     eventFactory?: (epic: Epic, workspaceId: string) => PreparedEvent | null,
@@ -955,6 +997,11 @@ export interface ProviderStorage {
   listProviders(options?: ListOptions): Promise<ListResult<Provider>>;
   listProvidersByIds(ids: string[]): Promise<Provider[]>;
   updateProvider(id: string, data: UpdateProvider): Promise<Provider>;
+  /** Fills absent provider settings from a template. Returns whether any settings changed. */
+  mergeProviderSettings(
+    id: string,
+    settings: Pick<UpdateProvider, 'autoCompactThreshold' | 'env'>,
+  ): Promise<boolean>;
   deleteProvider(id: string): Promise<void>;
   getProviderEnvForProject(providerId: string, projectId: string): Record<string, string> | null;
   listEnvScopesByProviderIds(providerIds: string[]): Map<string, EnvScopesMap>;
@@ -1098,10 +1145,17 @@ export interface AgentUpdateResult {
 }
 
 export interface DeleteAgentOptions {
+  presets: 'remove' | 'keep';
   protectProjectOwner?: boolean;
   protectTeamLead?: boolean;
   /** Reject a disabled agent with AGENT_DISABLED. */
   protectDisabled?: boolean;
+}
+
+/** Agent and team facts captured by the delete transaction. */
+export interface AgentDeleteResult {
+  agent: Pick<Agent, 'id' | 'name' | 'projectId'>;
+  memberTeams: Array<Pick<Team, 'id' | 'name' | 'teamLeadAgentId'> & { survived: boolean }>;
 }
 
 /** Reads include disabled agents unless `excludeDisabled` is set. */
@@ -1126,7 +1180,7 @@ export interface AgentStorage {
   updateAgent(id: string, data: UpdateAgent): Promise<Agent>;
   /** `updateAgent` that also reports every agent row the update wrote. */
   updateAgentReportingWrites(id: string, data: UpdateAgent): Promise<AgentUpdateResult>;
-  deleteAgent(id: string, options?: DeleteAgentOptions): Promise<void>;
+  deleteAgent(id: string, options: DeleteAgentOptions): Promise<AgentDeleteResult>;
   /**
    * Set the disabled flag. An enabled agent must be in a team, lead no team and not be the
    * Project Owner (ConflictError codes AGENT_NOT_IN_TEAM, AGENT_IS_TEAM_LEAD,
@@ -1223,6 +1277,11 @@ export interface ScheduledEpicStorage {
     id: string,
     data: UpdateScheduledEpicRuntimeState,
   ): Promise<ScheduledEpic>;
+  advanceScheduledEpicCursor(
+    id: string,
+    observed: Pick<ScheduledEpic, 'cronExpression' | 'timezone' | 'nextRunAt'>,
+    nextRunAt: string | null,
+  ): Promise<boolean>;
   listDueScheduledEpics(projectId: string, before: string): Promise<ScheduledEpic[]>;
   createScheduledEpicRun(data: CreateScheduledEpicRun): Promise<ClaimRunResult>;
   getScheduledEpicRun(id: string): Promise<ScheduledEpicRun>;
@@ -1257,12 +1316,25 @@ export interface ReviewStorage {
   deleteNonResolvedComments(reviewId: string): Promise<number>;
 }
 
+export interface SessionFamilyGroup {
+  projectId: string;
+  familySlug: string | null;
+  sessionIds: string[];
+}
+
+export interface SessionPlanCounts {
+  byName: number;
+  byFamily: number;
+  deleted: number;
+}
+
 export interface SessionStorage {
   parkSessionsFromAgents(agentIds: string[]): Promise<Map<string, string[]>>;
   applySessionPlan(
     toReassign: Array<{ sessionId: string; newAgentId: string }>,
     toDelete: string[],
-  ): Promise<void>;
+    familyGroups?: SessionFamilyGroup[],
+  ): Promise<SessionPlanCounts>;
 }
 
 export interface IntegrationStorage {
@@ -1333,12 +1405,14 @@ export interface IntegrationStorage {
     eventFactory?: FactualEventFactory<IntegrationConnection, IntegrationConnection>,
   ): Promise<IntegrationConnection>;
   createExternalTaskLink(data: CreateExternalTaskLink): Promise<ExternalTaskLink>;
-  /**
-   * Writes the link row for an epic of a remote-owned project after the host
-   * created that epic. Home owns link rows, so this write skips the project
-   * write gate; use `createExternalTaskLink` for every other link.
-   */
-  createRemoteProjectExternalTaskLink(data: CreateExternalTaskLink): Promise<ExternalTaskLink>;
+  listProjectionIdsReleasedByEpicLinkChange(
+    epicId: string,
+    change: EpicExternalTaskChange,
+  ): Promise<string[]>;
+  updateLinkedEpic(
+    input: LinkedEpicUpdateInput,
+    events: LinkedEpicUpdateEventFactories,
+  ): Promise<EpicAgentCascadeUpdateResult & { externalTask: EpicExternalTaskOutcome }>;
   /**
    * Gives the epic its one ordinary link, joining the caller's transaction
    * when there is one. Rechecks the connection epoch, then refuses with
@@ -1439,12 +1513,17 @@ export interface IntegrationStorage {
     parentSourceLinkId: string,
   ): Promise<ExternalManagedSubtaskLink[]>;
   /**
-   * Moving a confirmed row to another connection also moves its recognition
+   * Updates projection metadata. Moving a confirmed row to another connection also moves its recognition
    * link, in the same transaction.
    */
   updateExternalManagedSubtaskLink(
     id: string,
     data: UpdateExternalManagedSubtaskLink,
+  ): Promise<ExternalManagedSubtaskLink>;
+  transitionExternalManagedSubtaskLink(
+    id: string,
+    event: ManagedSubtaskEvent,
+    plainFields?: ManagedSubtaskPlainUpdate,
   ): Promise<ExternalManagedSubtaskLink>;
   findRecognizedManagedSubtask(
     epicId: string,
@@ -1455,7 +1534,11 @@ export interface IntegrationStorage {
   confirmExternalManagedSubtaskLink(
     data: ConfirmExternalManagedSubtaskLink,
   ): Promise<ConfirmExternalManagedSubtaskLinkResult>;
-  removeExternalManagedSubtaskLink(id: string): Promise<boolean>;
+  removeExternalManagedSubtaskLink(
+    id: string,
+    observedFence?: ManagedSubtaskFence,
+    eventFactory?: ManagedSubtaskRemovalEventFactory,
+  ): Promise<boolean>;
 }
 
 export interface ExternalEstimateLogStorage {
@@ -1524,6 +1607,127 @@ export interface ExternalEstimateLogStorage {
   ): Promise<ExternalEstimateLogState>;
 }
 
+/** Synchronous reads and writes for compound project mutations. Writes require an exact owner. */
+export interface TransactionalStorage {
+  listVaultFamilyAccessSync(filter?: { projectId?: string }): VaultFamilyAccess[];
+  setVaultFamilyAccessInTransaction(
+    projectId: string,
+    access: VaultGrantAccess,
+  ): VaultFamilyAccess[];
+  createProjectShellInTransaction(
+    data: CreateProject,
+    options?: CreateProjectWithTemplateOptions,
+  ): Project;
+  createStatusInTransaction(data: CreateStatus): Status;
+  updateStatusInTransaction(id: string, data: UpdateStatus): Status;
+  deleteStatusInTransaction(id: string): void;
+  getStatusSync(id: string): Status;
+  listStatusesSync(projectId: string, options?: ListOptions): ListResult<Status>;
+  updateEpicsStatusInTransaction(oldStatusId: string, newStatusId: string): number;
+  /**
+   * The optional hook runs after the Epic and tags exist but before the durable event is
+   * appended. It runs inside the caller-owned transaction; throwing rolls back all three.
+   */
+  createEpicInTransaction(
+    data: CreateEpic,
+    eventFactory?: (epic: Epic) => PreparedEvent | null,
+    beforeEventAppend?: EpicBeforeEventAppend,
+  ): Epic;
+  updateEpicInTransaction(
+    id: string,
+    data: UpdateEpic,
+    expectedVersion: number,
+    eventFactory?: FactualEventFactory<Epic, Epic>,
+  ): Epic;
+  getEpicSync(id: string): Epic;
+  listEpicsSync(projectId: string, options?: ListOptions): ListResult<Epic>;
+  getWorkspaceEpicsByIdPrefixSync(
+    epicId: string,
+    prefix: string,
+    options?: EpicRelationReadOptions,
+  ): EpicRelationCandidate[];
+  setEpicRelationInTransaction(
+    data: SetEpicRelation,
+    context?: EpicRelationWriteContext,
+  ): SetEpicRelationResult;
+  findExternalTaskLinkSync(
+    projectId: string,
+    provider: IntegrationProvider,
+    remoteScopeKey: string,
+    remoteTaskId: string,
+  ): ExternalTaskLink | null;
+  /**
+   * Writes the link row for an epic of a remote-owned project after the host
+   * created that epic. Home owns link rows, so this write skips the project
+   * write gate; use `createExternalTaskLink` for every other link.
+   */
+  createRemoteProjectExternalTaskLinkInTransaction(data: CreateExternalTaskLink): ExternalTaskLink;
+  setEpicExternalTaskLinkInTransaction(
+    epicId: string,
+    link: ExternalTaskLinkInput,
+    eventFactory?: (link: ExternalTaskLink) => PreparedEvent | null,
+    options?: ExternalTaskLinkWriteOptions,
+  ): ExternalTaskLinkChangeResult;
+  deleteExternalTaskLinkInTransaction(
+    epicId: string,
+    linkId: string | null,
+    eventFactory?: (link: ExternalTaskLink) => PreparedEvent | null,
+    options?: ExternalTaskLinkWriteOptions,
+  ): ExternalTaskLinkChangeResult;
+  createPromptInTransaction(data: CreatePrompt): Prompt;
+  deletePromptInTransaction(id: string): void;
+  listPromptsSync(filters?: PromptListFilters): ListResult<PromptSummary>;
+  listProvidersSync(options?: ListOptions): ListResult<Provider>;
+  createAgentProfileInTransaction(data: CreateAgentProfile): AgentProfile;
+  deleteAgentProfileInTransaction(id: string): void;
+  getAgentProfileSync(id: string): AgentProfile;
+  listAgentProfilesSync(options?: ProfileListOptions): ListResult<AgentProfile>;
+  listProjectProfilePromptLinksSync(
+    projectId: string,
+  ): Array<{ profileId: string; promptId: string }>;
+  createProfileProviderConfigInTransaction(
+    data: CreateProfileProviderConfig,
+  ): ProfileProviderConfig;
+  getProfileProviderConfigSync(id: string): ProfileProviderConfig;
+  listProfileProviderConfigsByProfileSync(profileId: string): ProfileProviderConfig[];
+  listProfileProviderConfigsByIdsSync(ids: string[]): ProfileProviderConfig[];
+  createAgentInTransaction(data: CreateAgent): Agent;
+  updateAgentInTransaction(id: string, data: UpdateAgent): Agent;
+  deleteAgentInTransaction(id: string, options: DeleteAgentOptions): AgentDeleteResult;
+  getAgentSync(id: string): Agent;
+  listAgentsSync(projectId: string, options?: ListOptions & AgentReadOptions): ListResult<Agent>;
+  createWatcherInTransaction(data: CreateWatcher): Watcher;
+  updateWatcherInTransaction(id: string, data: UpdateWatcher): Watcher;
+  deleteWatcherInTransaction(id: string): void;
+  getWatcherSync(id: string): Watcher | null;
+  listWatchersSync(projectId: string): Watcher[];
+  createSubscriberInTransaction(data: CreateSubscriber): Subscriber;
+  deleteSubscriberInTransaction(id: string): void;
+  listSubscribersSync(projectId: string): Subscriber[];
+  createScheduledEpicInTransaction(data: CreateScheduledEpic): ScheduledEpic;
+  updateScheduledEpicInTransaction(
+    id: string,
+    data: UpdateScheduledEpic,
+    expectedVersion: number,
+    options?: UpdateScheduledEpicOptions,
+  ): ScheduledEpic;
+  deleteScheduledEpicInTransaction(id: string): void;
+  getScheduledEpicSync(id: string): ScheduledEpic;
+  listScheduledEpicsSync(
+    projectId: string,
+    options?: ListScheduledEpicsOptions,
+  ): ListResult<ScheduledEpic>;
+  listProjectOpenScheduledEpicRunsSync(
+    projectId: string,
+  ): Array<Pick<ScheduledEpicRun, 'id' | 'scheduleId'>>;
+  parkSessionsFromAgentsInTransaction(agentIds: string[]): Map<string, string[]>;
+  applySessionPlanInTransaction(
+    toReassign: Array<{ sessionId: string; newAgentId: string }>,
+    toDelete: string[],
+    familyGroups?: SessionFamilyGroup[],
+  ): SessionPlanCounts;
+}
+
 export interface StorageService
   extends ProjectStorage,
     ProjectWorkspaceStorage,
@@ -1552,6 +1756,7 @@ export interface StorageService
     ScheduledEpicStorage,
     SessionStorage,
     IntegrationStorage,
-    ExternalEstimateLogStorage {}
+    ExternalEstimateLogStorage,
+    TransactionalStorage {}
 
 export const STORAGE_SERVICE = 'STORAGE_SERVICE';

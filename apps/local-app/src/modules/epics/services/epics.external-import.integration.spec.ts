@@ -1,17 +1,20 @@
-import { createTestDatabase } from '../../../common/test/test-database.helper';
+import {
+  createTestDatabase,
+  observeIndependentWriteOnEpicInsert,
+} from '../../../common/test/test-database.helper';
 import Database from 'better-sqlite3';
-import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
-import type { EventsService } from '../../events/services/events.service';
+import type { EventLogService } from '../../events/services/event-log.service';
+import { EventsService } from '../../events/services/events.service';
 import type { SettingsService } from '../../settings/services/settings.service';
-import { TransactionRunner } from '../../storage/db/transaction-runner';
 import type { CreateEpicWithExternalTaskLink } from '../../storage/models/domain.models';
 import { IntegrationCredentialCipher } from '../../storage/local/integration-credential-cipher';
+import { markLinkProjectsSeeded } from '../../storage/local/helpers/external-link-receipts';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { ManagedProjectionLock } from '../../external-integrations/subscribers/managed-projection-lock';
 import { EpicsService } from './epics.service';
@@ -21,11 +24,8 @@ describe('EpicsService external task import', () => {
   let sqlite: Database.Database;
   let storage: LocalStorageService;
   let service: EpicsService;
-  let eventsService: {
-    publish: jest.Mock;
-    prepareCommitted?: jest.Mock;
-    emitCommitted?: jest.Mock;
-  };
+  let hintListener: jest.Mock;
+  let emitted: jest.SpiedFunction<EventsService['emitCommitted']>;
   let secretDirectory: string;
   let projectId: string;
   let workspaceId: string;
@@ -43,13 +43,23 @@ describe('EpicsService external task import', () => {
         machineIdentity: 'test-host:test-user',
       }),
     );
-    eventsService = { publish: jest.fn().mockResolvedValue('event-id') };
-    enableAtomicEventPath();
+    const emitter = new EventEmitter2();
+    hintListener = jest.fn();
+    emitter.on('epic.time.scope.invalidated', hintListener);
+    const events = new EventsService(emitter, {
+      announceCommitted: jest.fn(),
+    } as unknown as EventLogService);
+    const prepareCommitted = events.prepareCommitted.bind(events);
+    jest.spyOn(events, 'prepareCommitted').mockImplementation((...args) => {
+      expect(sqlite.inTransaction).toBe(true);
+      return prepareCommitted(...args);
+    });
+    emitted = jest.spyOn(events, 'emitCommitted');
     service = new EpicsService(
       storage,
-      eventsService as unknown as EventsService,
+      events,
       { getAutoCleanStatusIds: jest.fn().mockReturnValue([]) } as unknown as SettingsService,
-      { emit: jest.fn() } as unknown as EventEmitter2,
+      emitter,
       createProjectWriteGateStub() as never,
       {} as never,
       { pullNow: jest.fn() } as never,
@@ -141,20 +151,6 @@ describe('EpicsService external task import', () => {
     );
   }
 
-  function enableAtomicEventPath(): void {
-    eventsService.prepareCommitted = jest.fn((name: string, payload: Record<string, unknown>) => {
-      expect(sqlite.inTransaction).toBe(true);
-      return {
-        id: randomUUID(),
-        name,
-        payload,
-        requestId: null,
-        publishedAt: new Date().toISOString(),
-      };
-    });
-    eventsService.emitCommitted = jest.fn();
-  }
-
   function persistedEpicCreatedPayload(): Record<string, unknown> {
     const row = sqlite
       .prepare(
@@ -177,8 +173,6 @@ describe('EpicsService external task import', () => {
 
   describe('transactional epic.created status snapshot', () => {
     it('persists statusName through createEpic', async () => {
-      enableAtomicEventPath();
-
       await service.createEpic({
         projectId,
         title: 'Direct creation',
@@ -193,13 +187,11 @@ describe('EpicsService external task import', () => {
         statusId,
         statusName,
       });
-      expect(eventsService.publish).not.toHaveBeenCalled();
-      expect(eventsService.emitCommitted).toHaveBeenCalledTimes(1);
+      expect(hintListener).not.toHaveBeenCalled();
+      expect(emitted).toHaveBeenCalledTimes(1);
     });
 
     it('persists the resolved default statusName through createEpicForProject', async () => {
-      enableAtomicEventPath();
-
       await service.createEpicForProject(projectId, { title: 'Project creation' });
 
       expect(persistedEpicCreatedPayload()).toMatchObject({
@@ -207,13 +199,11 @@ describe('EpicsService external task import', () => {
         statusId,
         statusName,
       });
-      expect(eventsService.publish).not.toHaveBeenCalled();
-      expect(eventsService.emitCommitted).toHaveBeenCalledTimes(1);
+      expect(hintListener).not.toHaveBeenCalled();
+      expect(emitted).toHaveBeenCalledTimes(1);
     });
 
     it('persists statusName through createEpicWithExternalTaskLink', async () => {
-      enableAtomicEventPath();
-
       await service.createEpicWithExternalTaskLink(importInput());
 
       expect(persistedEpicCreatedPayload()).toMatchObject({
@@ -223,12 +213,12 @@ describe('EpicsService external task import', () => {
       });
       // The link row reshapes linked-boundary rollups, so the scope hint rides
       // after commit as a transient publish — never inside the transaction.
-      expect(eventsService.publish).toHaveBeenCalledTimes(1);
-      expect(eventsService.publish).toHaveBeenCalledWith('epic.time.scope.invalidated', {
+      expect(hintListener).toHaveBeenCalledTimes(1);
+      expect(hintListener).toHaveBeenCalledWith({
         workspaceId,
         externalLinks: true,
       });
-      expect(eventsService.emitCommitted).toHaveBeenCalledTimes(1);
+      expect(emitted).toHaveBeenCalledTimes(1);
     });
 
     it('persists status names inside an epic.updated status change', async () => {
@@ -257,23 +247,21 @@ describe('EpicsService external task import', () => {
           },
         },
       });
-      expect(eventsService.publish).not.toHaveBeenCalled();
+      expect(hintListener).not.toHaveBeenCalled();
     });
   });
 
   it('commits the Epic and link in one outer transaction before emitting epic.created', async () => {
-    const runImmediateAsync = jest.spyOn(TransactionRunner.prototype, 'runImmediateAsync');
-    eventsService.emitCommitted!.mockImplementation(
-      (event: { name: string; payload: { epicId: string } }) => {
-        expect(event.name).toBe('epic.created');
-        expect(sqlite.inTransaction).toBe(false);
-        expect(
-          sqlite
-            .prepare('SELECT COUNT(*) AS count FROM external_task_links WHERE epic_id = ?')
-            .get(event.payload.epicId),
-        ).toEqual({ count: 1 });
-      },
-    );
+    emitted.mockImplementation(({ name, payload }) => {
+      expect(name).toBe('epic.created');
+      expect(sqlite.inTransaction).toBe(false);
+      const epicId = 'epicId' in payload ? payload.epicId : null;
+      expect(
+        sqlite
+          .prepare('SELECT COUNT(*) AS count FROM external_task_links WHERE epic_id = ?')
+          .get(epicId),
+      ).toEqual({ count: 1 });
+    });
 
     const result = await service.createEpicWithExternalTaskLink(importInput());
 
@@ -290,14 +278,49 @@ describe('EpicsService external task import', () => {
       tags: ['Imported'],
       skillsRequired: ['openai/review'],
     });
-    expect(runImmediateAsync).toHaveBeenCalledTimes(1);
-    expect(eventsService.publish).toHaveBeenCalledTimes(1);
-    expect(eventsService.publish).toHaveBeenCalledWith('epic.time.scope.invalidated', {
+    expect(hintListener).toHaveBeenCalledTimes(1);
+    expect(hintListener).toHaveBeenCalledWith({
       workspaceId,
       externalLinks: true,
     });
-    expect(eventsService.emitCommitted).toHaveBeenCalledTimes(1);
+    expect(emitted).toHaveBeenCalledTimes(1);
     expect(sqlite.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  });
+
+  // Integration exercises the actual import transaction and its post-commit hint.
+  it.each([true, false])(
+    'returns the import result despite a throwing hint listener (created=%s)',
+    async (created) => {
+      const existing = created
+        ? undefined
+        : await service.createEpicWithExternalTaskLink(importInput());
+      hintListener.mockClear().mockImplementation(() => {
+        throw new Error('refresh failed');
+      });
+
+      const result = await service.createEpicWithExternalTaskLink(importInput());
+
+      expect(result.created).toBe(created);
+      if (existing) expect(result.epic.id).toBe(existing.epic.id);
+      await expect(storage.getEpic(result.epic.id)).resolves.toEqual(result.epic);
+      expect(hintListener).toHaveBeenCalledTimes(1);
+      expect(hintListener).toHaveBeenCalledWith({ workspaceId, externalLinks: true });
+      expect(emitted).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('commits the import when the workspace lookup fails before the write', async () => {
+    const getProject = jest
+      .spyOn(storage, 'getProject')
+      .mockRejectedValue(new Error('project read failed'));
+    const write = jest.spyOn(storage, 'createEpicWithExternalTaskLink');
+
+    const result = await service.createEpicWithExternalTaskLink(importInput());
+
+    expect(result.created).toBe(true);
+    expect(getProject).toHaveBeenCalledTimes(1);
+    expect(getProject.mock.invocationCallOrder[0]).toBeLessThan(write.mock.invocationCallOrder[0]);
+    expect(hintListener).not.toHaveBeenCalled();
   });
 
   it('rolls back the Epic when the external link cannot satisfy its connection FK', async () => {
@@ -310,6 +333,7 @@ describe('EpicsService external task import', () => {
         sourceSnapshot: { title: 'ENG-1' },
       },
     });
+    const independent = observeIndependentWriteOnEpicInsert(sqlite);
 
     await expect(service.createEpicWithExternalTaskLink(input)).rejects.toBeInstanceOf(
       NotFoundError,
@@ -319,14 +343,42 @@ describe('EpicsService external task import', () => {
     expect(sqlite.prepare('SELECT COUNT(*) AS count FROM external_task_links').get()).toEqual({
       count: 0,
     });
-    expect(eventsService.publish).not.toHaveBeenCalled();
-    expect(eventsService.emitCommitted).not.toHaveBeenCalled();
+    expect(hintListener).not.toHaveBeenCalled();
+    expect(emitted).not.toHaveBeenCalled();
     expect(
       sqlite.prepare("SELECT COUNT(*) AS count FROM events WHERE name = 'epic.created'").get(),
     ).toEqual({
       count: 0,
     });
     expect(sqlite.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    expect(independent.count()).toBe(1);
+  });
+
+  it('rolls back the hosted import on a connection generation mismatch', async () => {
+    const connection = await connectClickUp(projectId, 'initial-token');
+    await storage.runInSyncTransaction(() => markLinkProjectsSeeded(sqlite, [projectId]));
+    const { epic, externalTaskLink } = importInput();
+    const independent = observeIndependentWriteOnEpicInsert(sqlite);
+
+    await expect(
+      storage.importHostedExternalTask({
+        idempotencyKey: 'import:clickup:workspace-1:task-1',
+        epic,
+        link: {
+          ...externalTaskLink,
+          connectionId: connection.id,
+          connectionGeneration: connection.generation + 1,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'INTEGRATION_CONNECTION_CHANGED',
+      statusCode: 409,
+    });
+
+    expect(sqlite.prepare('SELECT id FROM epics').all()).toEqual([]);
+    expect(sqlite.prepare('SELECT id FROM external_task_links').all()).toEqual([]);
+    expect(sqlite.prepare('SELECT id FROM external_link_receipts').all()).toEqual([]);
+    expect(independent.count()).toBe(1);
   });
 
   it('rolls back an atomic import when the connection belongs to another project', async () => {
@@ -364,7 +416,7 @@ describe('EpicsService external task import', () => {
     expect(sqlite.prepare('SELECT COUNT(*) AS count FROM external_task_links').get()).toEqual({
       count: 0,
     });
-    expect(eventsService.emitCommitted).not.toHaveBeenCalled();
+    expect(emitted).not.toHaveBeenCalled();
     expect(sqlite.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   });
 
@@ -517,7 +569,7 @@ describe('EpicsService external task import', () => {
     expect(sqlite.prepare('SELECT COUNT(*) AS count FROM external_task_links').get()).toEqual({
       count: 2,
     });
-    expect(eventsService.emitCommitted).toHaveBeenCalledTimes(2);
+    expect(emitted).toHaveBeenCalledTimes(2);
     expect(sqlite.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   });
 
@@ -530,6 +582,7 @@ describe('EpicsService external task import', () => {
         sourceSnapshot: { title: 'Imported task', listId: 'list-b' },
       },
     });
+    const independent = observeIndependentWriteOnEpicInsert(sqlite);
 
     const results = await Promise.all([
       service.createEpicWithExternalTaskLink(firstInput),
@@ -545,14 +598,15 @@ describe('EpicsService external task import', () => {
     });
     // Both racing callers resolve (one creates, one recovers), so both emit
     // the post-commit scope hint; only the winner emits epic.created.
-    expect(eventsService.publish).toHaveBeenCalledTimes(2);
+    expect(hintListener).toHaveBeenCalledTimes(2);
     for (let i = 0; i < 2; i += 1) {
-      expect(eventsService.publish).toHaveBeenNthCalledWith(i + 1, 'epic.time.scope.invalidated', {
+      expect(hintListener).toHaveBeenNthCalledWith(i + 1, {
         workspaceId,
         externalLinks: true,
       });
     }
-    expect(eventsService.emitCommitted).toHaveBeenCalledTimes(1);
+    expect(emitted).toHaveBeenCalledTimes(1);
     expect(sqlite.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    expect(independent.count()).toBe(2);
   });
 });

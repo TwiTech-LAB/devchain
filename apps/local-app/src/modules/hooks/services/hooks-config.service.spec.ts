@@ -114,18 +114,115 @@ describe('HooksConfigService', () => {
       expect(devchainHook.hooks[0].command).toContain('devchain-relay.sh');
     });
 
-    it('should handle invalid JSON in settings gracefully', async () => {
+    it.each([
+      ['invalid JSON', '{"permissions": {"deny": ["Bash(rm:*)"]},}\n'],
+      ['a root that is not an object', '["Bash(rm:*)"]\n'],
+      ['hooks that are not an object', '{"hooks": ["/user/hook.sh"]}\n'],
+      ['an event that is not a list', '{"hooks": {"Stop": {"command": "/user/notify.sh"}}}\n'],
+    ])('leaves a settings file with %s unchanged', async (_shape, content) => {
       const settingsDir = join(tempDir, '.claude');
       await mkdir(settingsDir, { recursive: true });
-      await writeFile(join(settingsDir, 'settings.local.json'), 'not valid json {{{');
+      await writeFile(join(settingsDir, 'settings.local.json'), content);
 
       await service.ensureHooksConfig(tempDir);
 
-      // Should create fresh settings
+      expect(await readFile(join(settingsDir, 'settings.local.json'), 'utf-8')).toBe(content);
+    });
+
+    it('updates the relay entry of a project that moved, and adds no second one', async () => {
+      const settingsDir = join(tempDir, '.claude');
+      await mkdir(settingsDir, { recursive: true });
+      const oldRelay = '"/old/place/my project/.claude/hooks/devchain-relay.sh"';
+      await writeFile(
+        join(settingsDir, 'settings.local.json'),
+        JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: oldRelay }] }] } }),
+      );
+
+      await service.ensureHooksConfig(tempDir);
+
+      const settings = JSON.parse(
+        await readFile(join(settingsDir, 'settings.local.json'), 'utf-8'),
+      );
+      expect(settings.hooks.Stop).toEqual([
+        {
+          hooks: [
+            {
+              type: 'command',
+              command: `"${join(settingsDir, 'hooks', 'devchain-relay.sh')}"`,
+              timeout: 2,
+            },
+          ],
+        },
+      ]);
+    });
+
+    it('starts a blank settings file empty', async () => {
+      const settingsDir = join(tempDir, '.claude');
+      await mkdir(settingsDir, { recursive: true });
+      await writeFile(join(settingsDir, 'settings.local.json'), '  \n');
+
+      await service.ensureHooksConfig(tempDir);
+
       const settings = JSON.parse(
         await readFile(join(settingsDir, 'settings.local.json'), 'utf-8'),
       );
       expect(settings.hooks.SessionStart).toHaveLength(1);
+    });
+
+    it('keeps the user commands in its own hook group', async () => {
+      const settingsDir = join(tempDir, '.claude');
+      await mkdir(settingsDir, { recursive: true });
+      const relayCmd = `"${join(settingsDir, 'hooks', 'devchain-relay.sh')}"`;
+      await writeFile(
+        join(settingsDir, 'settings.local.json'),
+        JSON.stringify({
+          hooks: {
+            Stop: [
+              {
+                hooks: [
+                  { type: 'command', command: relayCmd, timeout: 10 },
+                  { type: 'command', command: '/user/notify.sh' },
+                  // Only mentions the relay script: the user's command, not DevChain's.
+                  { type: 'command', command: '/usr/bin/logger "devchain-relay.sh finished"' },
+                ],
+              },
+            ],
+            PreToolUse: [
+              {
+                matcher: 'AskUserQuestion',
+                hooks: [
+                  { type: 'command', command: relayCmd, timeout: 10 },
+                  { type: 'command', command: '/user/audit.sh', timeout: 5 },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+
+      await service.ensureHooksConfig(tempDir);
+
+      const settings = JSON.parse(
+        await readFile(join(settingsDir, 'settings.local.json'), 'utf-8'),
+      );
+      expect(settings.hooks.Stop).toEqual([
+        {
+          hooks: [
+            { type: 'command', command: relayCmd, timeout: 2 },
+            { type: 'command', command: '/user/notify.sh' },
+            { type: 'command', command: '/usr/bin/logger "devchain-relay.sh finished"' },
+          ],
+        },
+      ]);
+      expect(settings.hooks.PreToolUse).toEqual([
+        {
+          matcher: 'AskUserQuestion',
+          hooks: [
+            { type: 'command', command: relayCmd, timeout: 10 },
+            { type: 'command', command: '/user/audit.sh', timeout: 5 },
+          ],
+        },
+      ]);
     });
 
     it('should be idempotent — calling twice produces same result', async () => {

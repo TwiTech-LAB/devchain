@@ -8,18 +8,20 @@ import { AlertTriangle, Loader2 } from 'lucide-react';
 import { FOLLOW_NOTE } from '@/common/follow-note';
 import { useSettingsData } from './useSettingsData';
 
-const DEFAULT_POOL_ENABLED = true;
-const DEFAULT_POOL_DELAY_MS = 10000;
-const MIN_POOL_DELAY_MS = 1000;
-const MAX_POOL_DELAY_MS = 60000;
-const DEFAULT_POOL_MAX_WAIT_MS = 30000;
-const MIN_POOL_MAX_WAIT_MS = 5000;
-const MAX_POOL_MAX_WAIT_MS = 120000;
-const DEFAULT_POOL_MAX_MESSAGES = 10;
-const MIN_POOL_MAX_MESSAGES = 1;
-const MAX_POOL_MAX_MESSAGES = 50;
-const DEFAULT_POOL_SEPARATOR = '\n---\n';
-const DEFAULT_FOLLOW_NOTE = true;
+import {
+  DEFAULT_MESSAGE_POOL_ENABLED as DEFAULT_POOL_ENABLED,
+  DEFAULT_MESSAGE_POOL_DELAY_MS as DEFAULT_POOL_DELAY_MS,
+  MIN_MESSAGE_POOL_DELAY_MS as MIN_POOL_DELAY_MS,
+  MAX_MESSAGE_POOL_DELAY_MS as MAX_POOL_DELAY_MS,
+  DEFAULT_MESSAGE_POOL_MAX_WAIT_MS as DEFAULT_POOL_MAX_WAIT_MS,
+  MIN_MESSAGE_POOL_MAX_WAIT_MS as MIN_POOL_MAX_WAIT_MS,
+  MAX_MESSAGE_POOL_MAX_WAIT_MS as MAX_POOL_MAX_WAIT_MS,
+  DEFAULT_MESSAGE_POOL_MAX_MESSAGES as DEFAULT_POOL_MAX_MESSAGES,
+  MIN_MESSAGE_POOL_MAX_MESSAGES as MIN_POOL_MAX_MESSAGES,
+  MAX_MESSAGE_POOL_MAX_MESSAGES as MAX_POOL_MAX_MESSAGES,
+  DEFAULT_MESSAGE_POOL_SEPARATOR as DEFAULT_POOL_SEPARATOR,
+  DEFAULT_MESSAGING_FOLLOW_NOTE as DEFAULT_FOLLOW_NOTE,
+} from '@/modules/settings/services/settings.constants';
 
 export function MessagingSection() {
   const { settings, updateMessagePoolMutation, updateMessagingMutation } = useSettingsData();
@@ -179,7 +181,8 @@ export function MessagingSection() {
                 disabled={updateMessagePoolMutation.isPending}
               />
               <p className="text-xs text-muted-foreground">
-                Default-lane flush threshold and idle-lane hard capacity. Range: 1 - 50
+                Default-lane flush threshold and idle-lane hard capacity. Range:{' '}
+                {MIN_POOL_MAX_MESSAGES}–{MAX_POOL_MAX_MESSAGES}
               </p>
             </div>
 

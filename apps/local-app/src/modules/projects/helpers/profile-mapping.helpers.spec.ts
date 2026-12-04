@@ -4,6 +4,7 @@ import {
   computeFamilyAlternatives,
   computeFamilyAlternativesFromStorage,
   derivePresetProviderCoverage,
+  inspectProfileAdmission,
   resolveProvidersFromStorage,
   selectProfilesForFamilies,
 } from './profile-mapping.helpers';
@@ -20,6 +21,63 @@ function fakeProviderStorage(names: string[]) {
     }),
   } as never;
 }
+
+// The shared pre-write check can inspect a final selection without repository state.
+it('reports duplicate family slugs even when every selected profile has an installed provider', () => {
+  const provider = { name: 'codex' };
+  const profiles = [
+    { name: 'Staff A', familySlug: 'staff', provider },
+    { name: 'Staff B', familySlug: 'staff', provider },
+    { name: 'Other staff', familySlug: 'Staff', provider },
+    { name: 'Standalone A', familySlug: null, provider },
+    { name: 'Standalone B', familySlug: null, provider },
+  ];
+
+  const installed = new Map([['codex', 'provider-id']]);
+  expect(
+    inspectProfileAdmission(profiles, installed, {
+      agents: [],
+      agentProfileMap: new Map(),
+      selectedProviders: installed,
+    }),
+  ).toEqual({
+    unavailableProfiles: [],
+    ambiguousOptionNames: null,
+    duplicateFamilies: {
+      message: 'Template selects more than one profile for each of these families: "staff".',
+      details: { familySlugs: ['staff'] },
+    },
+    agentBindingIssue: null,
+  });
+});
+
+it('finds folded option collisions only among configs the profile will store', () => {
+  const profiles = [
+    {
+      id: 'profile',
+      name: 'Worker',
+      provider: { name: 'copilot' },
+      providerConfigs: [
+        { name: 'Standard', providerName: 'copilot' },
+        { name: ' standard ', providerName: 'codex' },
+        { name: 'STANDARD', providerName: 'claude' },
+      ],
+    },
+  ];
+  const installed = new Map([
+    ['copilot', 'copilot-id'],
+    ['codex', 'codex-id'],
+  ]);
+  expect(
+    inspectProfileAdmission(profiles, installed, {
+      agents: [],
+      agentProfileMap: new Map(),
+      selectedProviders: new Map([['copilot', 'copilot-id']]),
+    }).ambiguousOptionNames?.details,
+  ).toEqual({
+    profiles: [{ profileName: 'Worker', configNames: ['Standard', ' standard '] }],
+  });
+});
 
 describe('profile-mapping.helpers — setup-preview derivation', () => {
   describe('derivePresetProviderCoverage', () => {
@@ -437,8 +495,7 @@ describe('profile-mapping.helpers — transient selectedProviderNames choice met
       );
 
       // The agent is re-pointed at the gemini-config owner (p-codex), NOT the claude default.
-      expect(result.agentProfileMap.get('a1')).toBe('p-codex');
-      expect(result.agentProfileMap.get('a1')).not.toBe('p-claude');
+      expect(result.agentProfileMap.get('coder')).toBe('p-codex');
       expect(result.profilesToCreate.some((p) => p.id === 'p-codex')).toBe(true);
     });
 
@@ -451,7 +508,95 @@ describe('profile-mapping.helpers — transient selectedProviderNames choice met
       const result = selectProfilesForFamilies(profiles, agents, undefined, available);
 
       // No mapping → the agent keeps its default-provider profile (claude), unchanged behavior.
-      expect(result.agentProfileMap.get('a1')).toBe('p-claude');
+      expect(result.agentProfileMap.get('coder')).toBe('p-claude');
     });
+  });
+
+  it('keeps the referenced variant when several variants offer the same installed provider', () => {
+    const first = {
+      id: 'first',
+      name: 'First',
+      provider: { name: 'copilot' },
+      familySlug: 'coder',
+    };
+    const referenced = { ...first, id: 'referenced', name: 'Referenced' };
+    const agents = [{ name: ' Coder ', profileId: referenced.id }];
+    const installed = new Map([['copilot', 'provider-id']]);
+
+    for (const profiles of [
+      [first, referenced],
+      [referenced, first],
+    ]) {
+      const selection = selectProfilesForFamilies(profiles, agents, undefined, installed);
+      expect(selection.profilesToCreate).toEqual([referenced]);
+      expect(selection.agentProfileMap.get('coder')).toBe(referenced.id);
+    }
+  });
+
+  it('requires a choice between substitute variants even when they share a provider', () => {
+    const referenced = {
+      id: 'missing',
+      name: 'Missing',
+      provider: { name: 'claude' },
+      familySlug: 'coder',
+    };
+    const first = { ...referenced, id: 'first', name: 'First', provider: { name: 'copilot' } };
+    const second = { ...first, id: 'second', name: 'Second' };
+    const agents = [{ name: 'Coder', profileId: referenced.id }];
+    const installed = new Map([['copilot', 'provider-id']]);
+
+    for (const profiles of [
+      [referenced, first, second],
+      [second, referenced, first],
+    ]) {
+      const readiness = computeFamilyAlternatives(profiles, agents, new Set(installed.keys()));
+      expect(readiness).toMatchObject({
+        canImport: true,
+        alternatives: [{ defaultProviderAvailable: false, availableProviders: ['copilot'] }],
+      });
+      const selection = selectProfilesForFamilies(
+        profiles,
+        agents,
+        { coder: 'copilot' },
+        installed,
+      );
+      expect(selection.profilesToCreate).toEqual([first]);
+      expect(selection.agentProfileMap.get('coder')).toBe(first.id);
+    }
+  });
+
+  it('resolves a sole substitute variant that offers multiple installed providers', () => {
+    const referenced = {
+      id: 'missing',
+      name: 'Missing',
+      provider: { name: 'claude' },
+      familySlug: 'coder',
+    };
+    const substitute = {
+      ...referenced,
+      id: 'substitute',
+      name: 'Substitute',
+      provider: { name: 'copilot' },
+      providerConfigs: [
+        { name: 'Copilot option', providerName: 'copilot' },
+        { name: 'Codex option', providerName: 'codex' },
+      ],
+    };
+    const agents = [{ name: 'Coder', profileId: referenced.id }];
+    const installed = new Map([
+      ['copilot', 'copilot-id'],
+      ['codex', 'codex-id'],
+    ]);
+    const profiles = [referenced, substitute];
+    const readiness = computeFamilyAlternatives(profiles, agents, new Set(installed.keys()));
+    expect(readiness.alternatives).toEqual([
+      expect.objectContaining({
+        defaultProviderAvailable: true,
+        availableProviders: ['codex', 'copilot'],
+      }),
+    ]);
+    expect(
+      selectProfilesForFamilies(profiles, agents, undefined, installed).profilesToCreate,
+    ).toEqual([substitute]);
   });
 });

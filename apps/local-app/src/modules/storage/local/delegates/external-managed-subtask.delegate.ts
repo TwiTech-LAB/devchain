@@ -1,4 +1,7 @@
-import type { IntegrationStorage } from '../../interfaces/storage.interface';
+import type {
+  IntegrationStorage,
+  ManagedSubtaskRemovalEventFactory,
+} from '../../interfaces/storage.interface';
 import { randomUUID } from 'node:crypto';
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import {
@@ -24,8 +27,19 @@ import {
   isOrdinaryExternalTaskLink,
   MANAGED_PROJECTION_SOURCE_CHANGED,
 } from '../../models/domain.models';
+import {
+  managedSubtaskFenceMatches,
+  transitionManagedSubtask,
+} from '../../models/managed-subtask-state';
+import type {
+  ManagedSubtaskEvent,
+  ManagedSubtaskFence,
+  ManagedSubtaskPlainUpdate,
+  ManagedSubtaskState,
+} from '../../models/managed-subtask-state';
 import { isSqliteUniqueConstraint } from '../helpers/storage-helpers';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
+import type { PreparedEvent } from '../../../events/services/durable-event-registry.service';
 
 export class ExternalManagedSubtaskStorageDelegate
   extends BaseStorageDelegate
@@ -39,12 +53,16 @@ export class ExternalManagedSubtaskStorageDelegate
       | 'listExternalManagedSubtaskLinksForEpicSnapshot'
       | 'listExternalManagedSubtaskLinksByParentSourceLink'
       | 'updateExternalManagedSubtaskLink'
+      | 'transitionExternalManagedSubtaskLink'
       | 'findRecognizedManagedSubtask'
       | 'confirmExternalManagedSubtaskLink'
       | 'removeExternalManagedSubtaskLink'
     >
 {
-  constructor(context: StorageDelegateContext) {
+  constructor(
+    context: StorageDelegateContext,
+    private readonly appendEvent: (event: PreparedEvent) => void,
+  ) {
     super(context);
   }
 
@@ -61,10 +79,10 @@ export class ExternalManagedSubtaskStorageDelegate
         remoteKey: null,
         confirmedVersion: null,
         confirmedFingerprint: null,
-        operationPhase: normalized.operationPhase ?? 'pre_dispatch',
+        operationPhase: 'pre_dispatch',
         safeErrorCode: null,
         retryAt: null,
-        tombstoneState: normalized.tombstoneState ?? 'active',
+        tombstoneState: 'active',
         tombstonedAt: null,
         createdAt: now,
         updatedAt: now,
@@ -144,39 +162,108 @@ export class ExternalManagedSubtaskStorageDelegate
     id: string,
     data: UpdateExternalManagedSubtaskLink,
   ): Promise<ExternalManagedSubtaskLink> {
+    return this.txRunner.runImmediateQueued(() =>
+      this.writeUpdate(this.getSync(id), data, new Date().toISOString()),
+    );
+  }
+
+  async transitionExternalManagedSubtaskLink(
+    id: string,
+    event: ManagedSubtaskEvent,
+    plainFields: ManagedSubtaskPlainUpdate = {},
+  ): Promise<ExternalManagedSubtaskLink> {
     return this.txRunner.runImmediateQueued(() => {
       const current = this.getSync(id);
-      const update = this.normalizeUpdate(data);
-      const updatedAt = new Date().toISOString();
-      this.db
-        .update(externalManagedSubtaskLinks)
-        .set({ ...update, updatedAt })
-        .where(eq(externalManagedSubtaskLinks.id, id))
-        .run();
-      const updated = this.getSync(id);
-      if (updated.connectionIdSnapshot !== current.connectionIdSnapshot && updated.remoteTaskId) {
-        // A link names only a live connection; one that is gone leaves it detached.
-        const connection = this.db
-          .select({ id: integrationConnections.id })
-          .from(integrationConnections)
-          .where(eq(integrationConnections.id, updated.connectionIdSnapshot))
-          .get();
-        this.db
-          .update(externalTaskLinks)
-          .set({ connectionId: connection?.id ?? null, updatedAt })
-          .where(
-            and(
-              eq(externalTaskLinks.epicId, updated.epicIdSnapshot),
-              eq(externalTaskLinks.provider, updated.provider),
-              eq(externalTaskLinks.remoteScopeKey, updated.remoteScopeKey),
-              eq(externalTaskLinks.remoteTaskId, updated.remoteTaskId),
-              sql`json_extract(${externalTaskLinks.sourceSnapshot}, '$.managedProjectionId') = ${updated.id}`,
-            ),
-          )
-          .run();
+      const now = new Date().toISOString();
+      const state = this.requireTransition(current, event, now);
+      const { connectionIdSnapshot, connectionGeneration } = plainFields;
+      if (
+        'observedFence' in event &&
+        ((connectionIdSnapshot !== undefined &&
+          connectionIdSnapshot.trim() !== current.connectionIdSnapshot) ||
+          (connectionGeneration !== undefined &&
+            connectionGeneration !== current.connectionGeneration))
+      ) {
+        throw new ConflictError('Managed subtask proof cannot move the connection fence.', {
+          managedLinkId: id,
+          event: event.type,
+          reason: 'connection_generation_changed',
+        });
       }
-      return updated;
+      return this.writeUpdate(
+        current,
+        {
+          ...plainFields,
+          ...(event.type === 'desired_changed'
+            ? { desiredVersion: event.version, desiredFingerprint: event.fingerprint }
+            : {}),
+        },
+        now,
+        state,
+      );
     });
+  }
+
+  private requireTransition(
+    row: ExternalManagedSubtaskLink,
+    event: ManagedSubtaskEvent,
+    now: string,
+  ): ManagedSubtaskState {
+    const result = transitionManagedSubtask(row, event, now);
+    if (!result.allowed) {
+      throw new ConflictError('Managed subtask state does not allow this transition.', {
+        managedLinkId: row.id,
+        event: event.type,
+        reason: result.reason,
+      });
+    }
+    return result.state;
+  }
+
+  private writeState(
+    id: string,
+    data: UpdateExternalManagedSubtaskLink,
+    updatedAt: string,
+    state?: ManagedSubtaskState,
+  ): void {
+    const update = this.normalizeUpdate(data, state);
+    this.db
+      .update(externalManagedSubtaskLinks)
+      .set({ ...update, updatedAt })
+      .where(eq(externalManagedSubtaskLinks.id, id))
+      .run();
+  }
+
+  private writeUpdate(
+    current: ExternalManagedSubtaskLink,
+    data: UpdateExternalManagedSubtaskLink,
+    updatedAt: string,
+    state?: ManagedSubtaskState,
+  ): ExternalManagedSubtaskLink {
+    this.writeState(current.id, data, updatedAt, state);
+    const updated = this.getSync(current.id);
+    if (updated.connectionIdSnapshot !== current.connectionIdSnapshot && updated.remoteTaskId) {
+      // A link names only a live connection; one that is gone leaves it detached.
+      const connection = this.db
+        .select({ id: integrationConnections.id })
+        .from(integrationConnections)
+        .where(eq(integrationConnections.id, updated.connectionIdSnapshot))
+        .get();
+      this.db
+        .update(externalTaskLinks)
+        .set({ connectionId: connection?.id ?? null, updatedAt })
+        .where(
+          and(
+            eq(externalTaskLinks.epicId, updated.epicIdSnapshot),
+            eq(externalTaskLinks.provider, updated.provider),
+            eq(externalTaskLinks.remoteScopeKey, updated.remoteScopeKey),
+            eq(externalTaskLinks.remoteTaskId, updated.remoteTaskId),
+            sql`json_extract(${externalTaskLinks.sourceSnapshot}, '$.managedProjectionId') = ${updated.id}`,
+          ),
+        )
+        .run();
+    }
+    return updated;
   }
 
   async findRecognizedManagedSubtask(
@@ -218,12 +305,18 @@ export class ExternalManagedSubtaskStorageDelegate
   ): Promise<ConfirmExternalManagedSubtaskLinkResult> {
     return this.txRunner.runImmediateQueued(() => {
       const managed = this.getSync(data.managedLinkId);
-      if (!managed.epicId || managed.tombstoneState !== 'active') {
+      if (!managed.epicId) {
         throw new ConflictError('Managed subtask no longer has a live local Epic.', {
           managedLinkId: managed.id,
           tombstoneState: managed.tombstoneState,
         });
       }
+      const now = new Date().toISOString();
+      const state = this.requireTransition(
+        managed,
+        { type: 'confirmed', observedFence: data.observedFence },
+        now,
+      );
       const remoteTaskId = data.remoteTaskId.trim();
       const remoteKey = data.remoteKey.trim();
       const confirmedFingerprint = data.confirmedFingerprint.trim();
@@ -274,7 +367,6 @@ export class ExternalManagedSubtaskStorageDelegate
         });
       }
 
-      const now = new Date().toISOString();
       if (!externalTaskLink) {
         externalTaskLink = {
           id: randomUUID(),
@@ -295,29 +387,29 @@ export class ExternalManagedSubtaskStorageDelegate
         this.db.insert(externalTaskLinks).values(externalTaskLink).run();
       }
 
-      this.db
-        .update(externalManagedSubtaskLinks)
-        .set({
-          remoteTaskId,
-          remoteKey,
-          confirmedVersion: data.confirmedVersion,
-          confirmedFingerprint,
-          operationPhase: 'confirmed',
-          safeErrorCode: null,
-          retryAt: null,
-          updatedAt: now,
-        })
-        .where(eq(externalManagedSubtaskLinks.id, managed.id))
-        .run();
       return {
-        managedLink: this.getSync(managed.id),
+        managedLink: this.writeUpdate(
+          managed,
+          {
+            remoteTaskId,
+            remoteKey,
+            confirmedVersion: data.confirmedVersion,
+            confirmedFingerprint,
+          },
+          now,
+          state,
+        ),
         externalTaskLink:
           externalTaskLink as ConfirmExternalManagedSubtaskLinkResult['externalTaskLink'],
       };
     });
   }
 
-  async removeExternalManagedSubtaskLink(id: string): Promise<boolean> {
+  async removeExternalManagedSubtaskLink(
+    id: string,
+    observedFence?: ManagedSubtaskFence,
+    eventFactory?: ManagedSubtaskRemovalEventFactory,
+  ): Promise<boolean> {
     return this.txRunner.runImmediateQueued(() => {
       const managed = this.db
         .select()
@@ -327,6 +419,12 @@ export class ExternalManagedSubtaskStorageDelegate
         .get() as ExternalManagedSubtaskLink | undefined;
       if (!managed) {
         return false;
+      }
+      if (observedFence && !managedSubtaskFenceMatches(managed, observedFence)) {
+        throw new ConflictError('Managed subtask removal proof has a stale connection fence.', {
+          managedLinkId: id,
+          reason: 'connection_generation_changed',
+        });
       }
       if (managed.remoteTaskId) {
         this.db
@@ -345,6 +443,27 @@ export class ExternalManagedSubtaskStorageDelegate
         .delete(externalManagedSubtaskLinks)
         .where(eq(externalManagedSubtaskLinks.id, managed.id))
         .run();
+      if (eventFactory) {
+        const connection = this.db
+          .select({ projectId: integrationConnections.projectId })
+          .from(integrationConnections)
+          .where(
+            and(
+              eq(integrationConnections.id, managed.connectionIdSnapshot),
+              eq(integrationConnections.provider, managed.provider),
+            ),
+          )
+          .get();
+        if (connection?.projectId) {
+          this.appendEvent(
+            eventFactory({
+              epicId: managed.epicIdSnapshot,
+              provider: managed.provider,
+              connectionId: managed.connectionIdSnapshot,
+            }),
+          );
+        }
+      }
       return true;
     });
   }
@@ -355,7 +474,7 @@ export class ExternalManagedSubtaskStorageDelegate
     acknowledgeOrphanRisk: boolean,
   ): void {
     const risky = this.db
-      .select({ id: externalManagedSubtaskLinks.id })
+      .select()
       .from(externalManagedSubtaskLinks)
       .where(
         and(
@@ -383,21 +502,12 @@ export class ExternalManagedSubtaskStorageDelegate
       );
     }
     const now = new Date().toISOString();
-    this.db
-      .update(externalManagedSubtaskLinks)
-      .set({
-        tombstoneState: 'orphan_risk',
-        tombstonedAt: now,
-        safeErrorCode: 'connection_changed_with_unresolved_outcome',
-        updatedAt: now,
-      })
-      .where(
-        inArray(
-          externalManagedSubtaskLinks.id,
-          risky.map((row) => row.id),
-        ),
-      )
-      .run();
+    for (const row of risky) {
+      const state = this.requireTransition(row, { type: 'orphan_risk_acknowledged' }, now);
+      if (state.tombstoneState !== row.tombstoneState) {
+        this.writeState(row.id, {}, now, state);
+      }
+    }
   }
 
   private getSync(id: string): ExternalManagedSubtaskLink {
@@ -497,13 +607,31 @@ export class ExternalManagedSubtaskStorageDelegate
     ) {
       throw new ValidationError('Managed subtask connection fence does not match current state.');
     }
-    return { ...data, ...required };
+    return {
+      ...required,
+      provider: data.provider,
+      connectionGeneration: data.connectionGeneration,
+      syncSettingRevision: data.syncSettingRevision,
+      desiredVersion: data.desiredVersion,
+    };
   }
 
   private normalizeUpdate(
     data: UpdateExternalManagedSubtaskLink,
-  ): UpdateExternalManagedSubtaskLink {
-    const update = { ...data };
+    state?: ManagedSubtaskState,
+  ): UpdateExternalManagedSubtaskLink & Partial<ManagedSubtaskState> {
+    const update = {
+      connectionIdSnapshot: data.connectionIdSnapshot,
+      connectionGeneration: data.connectionGeneration,
+      syncSettingRevision: data.syncSettingRevision,
+      remoteTaskId: data.remoteTaskId,
+      remoteKey: data.remoteKey,
+      desiredVersion: data.desiredVersion,
+      confirmedVersion: data.confirmedVersion,
+      desiredFingerprint: data.desiredFingerprint,
+      confirmedFingerprint: data.confirmedFingerprint,
+      ...state,
+    };
     for (const key of [
       'connectionIdSnapshot',
       'remoteTaskId',
@@ -517,7 +645,7 @@ export class ExternalManagedSubtaskStorageDelegate
         if (!value) {
           throw new ValidationError(`Managed subtask ${key} cannot be empty.`);
         }
-        (update as Record<string, unknown>)[key] = value;
+        update[key] = value;
       }
     }
     if (

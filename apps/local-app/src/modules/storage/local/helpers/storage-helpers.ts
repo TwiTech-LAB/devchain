@@ -356,62 +356,6 @@ export function isSqliteUniqueConstraint(error: unknown): boolean {
   );
 }
 
-export function extractPromptId(value: unknown): string | null {
-  if (value === undefined || value === null) {
-    return null;
-  }
-
-  if (typeof value === 'object') {
-    if ('initialSessionPromptId' in (value as Record<string, unknown>)) {
-      return extractPromptId(
-        (value as { initialSessionPromptId?: unknown }).initialSessionPromptId,
-      );
-    }
-    if ('value' in (value as Record<string, unknown>)) {
-      return extractPromptId((value as { value?: unknown }).value);
-    }
-    return null;
-  }
-
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed) {
-      return null;
-    }
-
-    try {
-      const parsed = JSON.parse(trimmed);
-      return extractPromptId(parsed);
-    } catch {
-      // not JSON encoded
-    }
-
-    if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
-      return trimmed.slice(1, -1).trim() || null;
-    }
-
-    return trimmed;
-  }
-
-  return String(value).trim() || null;
-}
-
-export function extractPromptIdFromMap(value: unknown, projectId: string | null): string | null {
-  try {
-    const obj = typeof value === 'string' ? JSON.parse(value) : value;
-    if (obj && typeof obj === 'object') {
-      const map = obj as Record<string, unknown>;
-      if (projectId && typeof map[projectId] === 'string') {
-        const selectedPromptId = (map[projectId] as string).trim();
-        return selectedPromptId || null;
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
 export function normalizeTagList(tags?: string[]): string[] {
   if (!tags?.length) {
     return [];

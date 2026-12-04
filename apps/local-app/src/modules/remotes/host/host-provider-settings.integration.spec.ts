@@ -174,7 +174,6 @@ describe('Host provider settings API', () => {
       'a project release',
       async () => {
         await storage.setProjectFrozen(onVm, frozenAt);
-        gate.markFrozen(onVm, frozenAt);
         await storage.releaseProject(onVm);
       },
     ],
@@ -201,7 +200,6 @@ describe('Host provider settings API', () => {
 
   it('applies a push while a project is frozen', async () => {
     await storage.setProjectFrozen(onVm, frozenAt);
-    gate.markFrozen(onVm, frozenAt);
 
     const revision = await pushHome();
 

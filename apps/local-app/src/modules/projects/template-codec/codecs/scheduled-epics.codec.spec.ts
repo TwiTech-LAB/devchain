@@ -1,6 +1,6 @@
 /**
  * ScheduledEpics codec unit tests — verifies refs resolve through the ImportContext maps
- * (agentNameToId, templateLabelToStatusId) and live storage (parent epic titles), the
+ * (agentNameToId, resolveStatusId) and live storage (parent epic titles), the
  * nextRunAt + refresh hook fire, and the legacy empty-section short-circuit is preserved.
  */
 import type { StorageService } from '../../../storage/interfaces/storage.interface';
@@ -11,7 +11,7 @@ import { scheduledEpicsCodec } from './scheduled-epics.codec';
 function seedCtx(): ImportContext {
   const ctx = new ImportContext({} as Partial<ImportContextValues>);
   ctx.set('agentNameToId', { 'builder agent': 'agent-9' });
-  ctx.set('templateLabelToStatusId', new Map([['to do', 'status-3']]));
+  ctx.set('resolveStatusId', (label) => (label === 'To Do' ? 'status-3' : undefined));
   return ctx;
 }
 

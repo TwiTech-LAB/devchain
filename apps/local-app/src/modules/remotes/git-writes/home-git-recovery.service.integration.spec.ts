@@ -1,15 +1,17 @@
 import { Test, type TestingModule } from '@nestjs/testing';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { findDevchainCli } from '../../../common/devchain-cli-launcher';
+import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { waitForValue } from '../../../common/test/two-instance.fixture';
 import { FILE_SYNC_PATHS, createProductionFileSyncPaths } from '../../file-sync/file-sync-paths';
 import { FileSyncService } from '../../file-sync/file-sync.service';
 import { HomeGitGuardService } from '../../file-sync/home-git-guard.service';
 import { GitService } from '../../git/services/git.service';
+import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { ChildProcessExecutor } from '../../terminal/services/process-executor/child-process-executor';
 import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
@@ -21,12 +23,14 @@ import { GIT_SHIM_HOME } from '../git-shim/git-shim-registry.service';
 import { RemoteHostClient } from '../operations/remote-host.client';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
 import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
+import { RemoteFileSyncService } from '../sync/remote-file-sync.service';
 import {
   DEFAULT_HOME_GIT_HANDOVER_TIMINGS,
   HOME_GIT_HANDOVER_TIMINGS,
   HomeGitHandoverService,
 } from './home-git-handover.service';
 import { HomeGitRecoveryService } from './home-git-recovery.service';
+import { FolderPairs } from '../sync/folder-pair';
 import { HomeGitWriteStore } from './home-git-write.store';
 
 jest.mock('../../../common/devchain-cli-launcher');
@@ -77,6 +81,10 @@ function supportsReftable(): boolean {
   }
 }
 
+function objectFile(gitDir: string, oid: string): string {
+  return join(gitDir, 'objects', oid.slice(0, 2), oid.slice(2));
+}
+
 // Ref storage and shallow negotiation require real Git. Ownership and sync are service boundaries.
 describe('Home Git backup recovery', () => {
   const startedAt = 1_000;
@@ -93,14 +101,17 @@ describe('Home Git backup recovery', () => {
   let directory: string;
   let root: string;
   let testing: TestingModule;
+  let database: ReturnType<typeof createTestDatabase>;
 
   beforeEach(async () => {
     mockRecoveryWarn.mockClear();
+    database = createTestDatabase();
     directory = await mkdtemp(join(tmpdir(), 'devchain-git-recovery-'));
     root = join(directory, 'pc');
     testing = await Test.createTestingModule({
       providers: [
         HomeGitHandoverService,
+        FolderPairs,
         HomeGitRecoveryService,
         { provide: FILE_SYNC_PATHS, useValue: createProductionFileSyncPaths(directory) },
         { provide: GIT_SHIM_HOME, useValue: join(directory, '.devchain', 'git-shim') },
@@ -118,20 +129,24 @@ describe('Home Git backup recovery', () => {
           provide: FileSyncService,
           useValue: {
             folderPath: () => root,
+            folderConfiguration: async () => ({ paused: false, type: 'sendonly', devices: [] }),
             updateFolder: jest.fn(),
+            status: async () => ({ state: 'idle' }),
             device: () => ({ deviceId: 'PC' }),
             waitForComplete: jest.fn(),
           },
         },
         { provide: HomeGitGuardService, useValue: { install: jest.fn() } },
         { provide: GitCoordinatorIndexService, useValue: {} },
-        { provide: GitOwnerStore, useValue: { remember: jest.fn() } },
+        GitOwnerStore,
+        { provide: DB_CONNECTION, useValue: database.db },
         { provide: GitService, useValue: { refreshIndexFromHead: jest.fn() } },
         {
           provide: RemoteLiveSyncService,
           useValue: { runExclusive: (_: string, work: () => Promise<void>) => work() },
         },
         { provide: HOME_GIT_HANDOVER_TIMINGS, useValue: DEFAULT_HOME_GIT_HANDOVER_TIMINGS },
+        { provide: RemoteFileSyncService, useValue: { gitReceiverReady: jest.fn() } },
         { provide: HomeGitWriteStore, useValue: { get: () => null } },
       ],
     }).compile();
@@ -140,6 +155,7 @@ describe('Home Git backup recovery', () => {
   afterEach(async () => {
     jest.restoreAllMocks();
     await testing.close();
+    database.sqlite.close();
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -153,6 +169,34 @@ describe('Home Git backup recovery', () => {
       signal: new AbortController().signal,
     });
     return join(directory, '.devchain', 'backups', 'git', 'p', time);
+  }
+
+  async function installSupervisor(waitForTrigger = false): Promise<HomeGitRecoveryService> {
+    const supervisor = join(directory, 'lib', 'git-supervisor.js');
+    await mkdir(dirname(supervisor));
+    await writeFile(
+      supervisor,
+      `
+      const { existsSync } = require('node:fs');
+      const { execFileSync } = require('node:child_process');
+      process.once('message', ({ ready }) => {
+        if (ready !== 'test-write') process.exit(1);
+        if (${!waitForTrigger} || existsSync('run-fetch')) execFileSync('git', process.argv.slice(2));
+        process.disconnect();
+      });
+      process.send({ writeId: 'test-write' });
+    `,
+    );
+    jest.mocked(findDevchainCli).mockReturnValue(join(directory, 'cli.js'));
+    return testing.get(HomeGitRecoveryService);
+  }
+
+  async function recoverBackup(recovery: HomeGitRecoveryService) {
+    return waitForValue(async () => {
+      recovery.schedule('p', 'r');
+      const [entry] = await recovery.list('p');
+      return entry.state === 'recovered' && entry;
+    }, 5_000);
   }
 
   const reftable = supportsReftable();
@@ -174,7 +218,7 @@ describe('Home Git backup recovery', () => {
     },
   );
 
-  it('recovers a shallow branch and keeps the backup pending when a zero exit creates no ref', async () => {
+  it('keeps recovery pending after a zero exit without the planned ref', async () => {
     const upstream = join(directory, 'upstream');
     const vm = join(directory, 'vm');
     git(directory, 'init', '-qb', 'main', upstream);
@@ -190,24 +234,7 @@ describe('Home Git backup recovery', () => {
     expect(await readFile(join(saved, 'shallow'), 'utf8')).toBe(`${tip}\n`);
     root = vm;
 
-    const supervisor = join(directory, 'lib', 'git-supervisor.js');
-    await mkdir(dirname(supervisor));
-    // The IPC stand-in admits the write and can skip Git to simulate a successful no-op fetch.
-    await writeFile(
-      supervisor,
-      `
-      const { existsSync } = require('node:fs');
-      const { execFileSync } = require('node:child_process');
-      process.once('message', ({ ready }) => {
-        if (ready !== 'test-write') process.exit(1);
-        if (existsSync('run-fetch')) execFileSync('git', process.argv.slice(2));
-        process.disconnect();
-      });
-      process.send({ writeId: 'test-write' });
-    `,
-    );
-    jest.mocked(findDevchainCli).mockReturnValue(join(directory, 'cli.js'));
-    const recovery = testing.get(HomeGitRecoveryService);
+    const recovery = await installSupervisor(true);
     recovery.schedule('p', 'r');
     const [error] = await waitForValue(async () => mockRecoveryWarn.mock.calls[0], 5_000);
     expect(error).toMatchObject({
@@ -235,4 +262,195 @@ describe('Home Git backup recovery', () => {
     expect(git(root, 'rev-parse', destination)).toBe(tip);
     expect(await readFile(join(root, '.git', 'shallow'), 'utf8')).toBe(`${tip}\n`);
   }, 15_000);
+
+  it('checks a saved plan again and clears it when its objects are missing', async () => {
+    const vm = join(directory, 'vm');
+    git(directory, 'init', '-qb', 'main', root);
+    git(root, 'commit', '-qm', 'base', '--allow-empty');
+    git(directory, 'clone', '-q', root, vm);
+    await writeFile(join(root, 'lost.txt'), 'PC-only object\n');
+    git(root, 'add', 'lost.txt');
+    git(root, 'commit', '-qm', 'PC-only ref');
+    const oid = git(root, 'rev-parse', 'HEAD');
+    const blob = git(root, 'rev-parse', 'HEAD:lost.txt');
+    const path = await backup();
+    await rm(objectFile(path, blob));
+    const markerPath = join(path, 'recovery.json');
+    const marker = JSON.parse(await readFile(markerPath, 'utf8')) as Record<string, unknown>;
+    const destination = 'refs/heads/devchain-recovered/PC/broken';
+    await writeFile(
+      markerPath,
+      JSON.stringify({
+        ...marker,
+        plan: [{ source: 'refs/heads/main', destination, oid }],
+        refs: [destination],
+      }),
+    );
+    root = vm;
+    const recovery = testing.get(HomeGitRecoveryService);
+    recovery.schedule('p', 'r');
+    await waitForValue(async () => (await recovery.list('p'))[0]?.state === 'nothing', 5_000);
+    expect(await recovery.list('p')).toEqual([
+      expect.objectContaining({ state: 'nothing', refs: [], unrecoveredRefs: ['refs/heads/main'] }),
+    ]);
+    expect(JSON.parse(await readFile(markerPath, 'utf8'))).not.toHaveProperty('plan');
+    expect(git(root, 'for-each-ref', destination)).toBe('');
+    expect(await recovery.warning('p', 'r')).toContain(path);
+  });
+
+  it('fetches both branches when only the receiving project has a needed blob', async () => {
+    const vm = join(directory, "VM owner's checkout:live");
+    git(directory, 'init', '-qb', 'main', root);
+    git(root, 'commit', '-qm', 'base', '--allow-empty');
+    git(directory, 'clone', '-q', '--no-hardlinks', root, vm);
+    git(root, 'switch', '-qc', 'needs-project-blob');
+    const contents = 'same content in divergent trees\n';
+    await writeFile(join(root, 'pc.txt'), contents);
+    git(root, 'add', 'pc.txt');
+    git(root, 'commit', '-qm', 'PC adds the blob in its own tree');
+    const pcTip = git(root, 'rev-parse', 'HEAD');
+    const blob = git(root, 'rev-parse', 'HEAD:pc.txt');
+    git(root, 'switch', '-qc', 'healthy', 'main');
+    git(root, 'commit', '-qm', 'independent PC branch', '--allow-empty');
+    const healthy = git(root, 'rev-parse', 'HEAD');
+    const path = await backup();
+    await rm(objectFile(path, blob));
+    await writeFile(join(vm, 'vm.txt'), contents);
+    git(vm, 'add', 'vm.txt');
+    git(vm, 'commit', '-qm', 'VM adds the same blob in its own tree');
+    expect(git(vm, 'rev-parse', 'HEAD:vm.txt')).toBe(blob);
+    root = vm;
+
+    const recovery = await installSupervisor();
+    const recovered = await recoverBackup(recovery);
+    expect(recovered.unrecoveredRefs).toBeUndefined();
+    expect(recovered.refs).toEqual([
+      expect.stringMatching(/\/healthy$/),
+      expect.stringMatching(/\/needs-project-blob$/),
+    ]);
+    expect(git(vm, 'rev-parse', recovered.refs[0])).toBe(healthy);
+    expect(git(vm, 'rev-parse', recovered.refs[1])).toBe(pcTip);
+    expect(git(vm, 'show', `${recovered.refs[1]}:pc.txt`)).toBe(contents.trim());
+  }, 15_000);
+
+  describe.each(['new plan', 'saved plan'] as const)('%s', (planKind) => {
+    (process.getuid?.() === 0 ? it.skip : it)(
+      'retries a branch whose object folder cannot be read for a time',
+      async () => {
+        const vm = join(directory, 'vm');
+        git(directory, 'init', '-qb', 'main', root);
+        git(root, 'commit', '-qm', 'base', '--allow-empty');
+        git(directory, 'clone', '-q', '--no-hardlinks', root, vm);
+        git(root, 'switch', '-qc', 'kept');
+        await writeFile(join(root, 'kept.txt'), 'PC-only work\n');
+        git(root, 'add', 'kept.txt');
+        git(root, 'commit', '-qm', 'PC-only commit');
+        const pcTip = git(root, 'rev-parse', 'HEAD');
+        const blob = git(root, 'rev-parse', 'HEAD:kept.txt');
+        const path = await backup();
+        const markerPath = join(path, 'recovery.json');
+        if (planKind === 'saved plan') {
+          const saved = JSON.parse(await readFile(markerPath, 'utf8')) as Record<string, unknown>;
+          const destination = 'refs/heads/devchain-recovered/PC/kept';
+          await writeFile(
+            markerPath,
+            JSON.stringify({
+              ...saved,
+              plan: [{ source: 'refs/heads/kept', destination, oid: pcTip }],
+              refs: [destination],
+            }),
+          );
+        }
+        const marker = await readFile(markerPath);
+        root = vm;
+        const recovery = await installSupervisor();
+
+        // Without search permission, Git can neither read nor rule out the loose blob.
+        const folder = dirname(objectFile(path, blob));
+        try {
+          await chmod(folder, 0o644);
+          recovery.schedule('p', 'r');
+          await waitForValue(async () => mockRecoveryWarn.mock.calls[0], 5_000);
+          expect(await readFile(markerPath)).toEqual(marker);
+        } finally {
+          await chmod(folder, 0o755);
+        }
+        const now = Date.now.bind(Date);
+        jest.spyOn(Date, 'now').mockImplementation(() => now() + 5_001);
+
+        const recovered = await recoverBackup(recovery);
+        expect(recovered.unrecoveredRefs).toBeUndefined();
+        expect(recovered.refs).toEqual([expect.stringMatching(/\/kept$/)]);
+        expect(git(vm, 'rev-parse', recovered.refs[0])).toBe(pcTip);
+      },
+      15_000,
+    );
+  });
+
+  describe.each(['HEAD tree held by the project', 'backup objects folder unwritable'] as const)(
+    '%s',
+    (condition) => {
+      const needsPermissions = condition === 'backup objects folder unwritable';
+      const testStaged = needsPermissions && process.getuid?.() === 0 ? it.skip : it;
+      testStaged(
+        'recovers the exact staged contents',
+        async () => {
+          const vm = join(directory, 'vm');
+          git(directory, 'init', '-qb', 'main', root);
+          await writeFile(join(root, 'base.txt'), 'base\n');
+          git(root, 'add', 'base.txt');
+          git(root, 'commit', '-qm', 'common tree');
+          const tree = git(root, 'rev-parse', 'HEAD^{tree}');
+          git(directory, 'clone', '-q', '--no-hardlinks', root, vm);
+          git(vm, 'commit', '-qm', 'VM advances', '--allow-empty');
+          await writeFile(join(root, 'staged.txt'), 'exact saved staged work\n');
+          git(root, 'add', 'staged.txt');
+          const path = await backup();
+          const savedIndex = await readFile(join(path, 'index'));
+          root = vm;
+          const recovery = await installSupervisor();
+
+          if (!needsPermissions) {
+            await rm(objectFile(path, tree));
+          } else {
+            const objects = join(path, 'objects');
+            const entries = await readdir(objects, { withFileTypes: true });
+            const folders = [
+              objects,
+              ...entries
+                .filter((entry) => entry.isDirectory())
+                .map(({ name }) => join(objects, name)),
+            ];
+            const markerPath = join(path, 'recovery.json');
+            const marker = await readFile(markerPath);
+            try {
+              for (const folder of folders) await chmod(folder, 0o555);
+              recovery.schedule('p', 'r');
+              const [failure] = await waitForValue(
+                async () => mockRecoveryWarn.mock.calls[0],
+                5_000,
+              );
+              expect(failure).toMatchObject({
+                error: { message: expect.stringContaining('write-tree') },
+              });
+              expect(await readFile(markerPath)).toEqual(marker);
+            } finally {
+              for (const folder of folders) await chmod(folder, 0o755);
+            }
+            const now = Date.now.bind(Date);
+            jest.spyOn(Date, 'now').mockImplementation(() => now() + 5_001);
+          }
+
+          const recovered = await recoverBackup(recovery);
+          expect(recovered.stagedSkipped).toBeUndefined();
+          expect(recovered.refs).toEqual([expect.stringMatching(/\/staged$/)]);
+          expect(git(vm, 'show', `${recovered.refs[0]}:staged.txt`)).toBe(
+            'exact saved staged work',
+          );
+          expect(await readFile(join(path, 'index'))).toEqual(savedIndex);
+        },
+        15_000,
+      );
+    },
+  );
 });

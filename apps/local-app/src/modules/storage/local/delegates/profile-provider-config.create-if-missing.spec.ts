@@ -7,8 +7,8 @@ function createMockChain() {
   return {
     from: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
-    limit: jest.fn().mockResolvedValue([]),
-    values: jest.fn().mockResolvedValue(undefined),
+    limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
+    values: jest.fn().mockReturnValue({ run: jest.fn() }),
   };
 }
 
@@ -26,7 +26,9 @@ function createDelegate(overrides?: {
   } as unknown as BetterSQLite3Database;
 
   const mockRawClient = (
-    overrides?.rawClient !== undefined ? overrides.rawClient : { exec: jest.fn() }
+    overrides?.rawClient !== undefined
+      ? overrides.rawClient
+      : { exec: jest.fn(), inTransaction: true }
   ) as Database.Database;
 
   const context: StorageDelegateContext = {
@@ -34,9 +36,7 @@ function createDelegate(overrides?: {
     rawClient: mockRawClient,
   };
 
-  const delegate = new ProfileProviderConfigStorageDelegate(context, {
-    getProfileProviderConfig: jest.fn(),
-  });
+  const delegate = new ProfileProviderConfigStorageDelegate(context);
 
   return { delegate, mockDb, mockRawClient };
 }
@@ -57,20 +57,20 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
         }
         return {
           from: jest.fn().mockReturnValue({
-            where: jest.fn().mockResolvedValue([{ maxPos: 2 }]),
+            where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: 2 }) }),
           }),
         };
       });
 
       const insertImpl = jest.fn().mockReturnValue({
-        values: jest.fn().mockResolvedValue(undefined),
+        values: jest.fn().mockReturnValue({ run: jest.fn() }),
       });
 
       const { delegate, mockRawClient } = createDelegate({ selectImpl, insertImpl });
@@ -79,7 +79,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
 
       expect(result).toEqual({ inserted: true });
       expect((mockRawClient.exec as jest.Mock).mock.calls[0][0]).toBe('BEGIN IMMEDIATE');
-      expect((mockRawClient.exec as jest.Mock).mock.calls[1][0]).toBe('COMMIT');
+      expect((mockRawClient.exec as jest.Mock).mock.calls.at(-1)?.[0]).toBe('COMMIT');
     });
 
     it('persists CLI string options verbatim and serializes env as JSON', async () => {
@@ -90,14 +90,14 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
         }
         return {
           from: jest.fn().mockReturnValue({
-            where: jest.fn().mockResolvedValue([{ maxPos: -1 }]),
+            where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: -1 }) }),
           }),
         };
       });
@@ -106,7 +106,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       const insertImpl = jest.fn().mockReturnValue({
         values: jest.fn().mockImplementation((data: Record<string, unknown>) => {
           insertedValues = data;
-          return Promise.resolve(undefined);
+          return { run: jest.fn() };
         }),
       });
 
@@ -141,14 +141,14 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
         }
         return {
           from: jest.fn().mockReturnValue({
-            where: jest.fn().mockResolvedValue([{ maxPos: -1 }]),
+            where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: -1 }) }),
           }),
         };
       });
@@ -157,7 +157,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       const insertImpl = jest.fn().mockReturnValue({
         values: jest.fn().mockImplementation((data: Record<string, unknown>) => {
           insertedValues = data;
-          return Promise.resolve(undefined);
+          return { run: jest.fn() };
         }),
       });
 
@@ -188,7 +188,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       const selectImpl = jest.fn().mockReturnValue({
         from: jest.fn().mockReturnValue({
           where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([existingDbRow]),
+            limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(existingDbRow) }),
           }),
         }),
       });
@@ -225,7 +225,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       const selectImpl = jest.fn().mockReturnValue({
         from: jest.fn().mockReturnValue({
           where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([existingDbRow]),
+            limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(existingDbRow) }),
           }),
         }),
       });
@@ -262,7 +262,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
@@ -270,7 +270,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
         if (selectCallCount === 2) {
           return {
             from: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue([{ maxPos: 0 }]),
+              where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: 0 }) }),
             }),
           };
         }
@@ -278,7 +278,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
         return {
           from: jest.fn().mockReturnValue({
             where: jest.fn().mockReturnValue({
-              limit: jest.fn().mockResolvedValue([concurrentRow]),
+              limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(concurrentRow) }),
             }),
           }),
         };
@@ -288,7 +288,11 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       (constraintError as unknown as Record<string, unknown>).code = 'SQLITE_CONSTRAINT_UNIQUE';
 
       const insertImpl = jest.fn().mockReturnValue({
-        values: jest.fn().mockRejectedValue(constraintError),
+        values: jest.fn().mockReturnValue({
+          run: () => {
+            throw constraintError;
+          },
+        }),
       });
 
       const { delegate } = createDelegate({ selectImpl, insertImpl });
@@ -321,7 +325,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
@@ -329,14 +333,14 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
         if (selectCallCount === 2) {
           return {
             from: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue([{ maxPos: 0 }]),
+              where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: 0 }) }),
             }),
           };
         }
         return {
           from: jest.fn().mockReturnValue({
             where: jest.fn().mockReturnValue({
-              limit: jest.fn().mockResolvedValue([concurrentRow]),
+              limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(concurrentRow) }),
             }),
           }),
         };
@@ -346,7 +350,11 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       (constraintError as unknown as Record<string, unknown>).code = 'SQLITE_CONSTRAINT_UNIQUE';
 
       const insertImpl = jest.fn().mockReturnValue({
-        values: jest.fn().mockRejectedValue(constraintError),
+        values: jest.fn().mockReturnValue({
+          run: () => {
+            throw constraintError;
+          },
+        }),
       });
 
       const { delegate } = createDelegate({ selectImpl, insertImpl });
@@ -379,7 +387,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
@@ -387,7 +395,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
         if (selectCallCount === 2) {
           return {
             from: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue([{ maxPos: 0 }]),
+              where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: 0 }) }),
             }),
           };
         }
@@ -396,7 +404,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
@@ -405,7 +413,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
         return {
           from: jest.fn().mockReturnValue({
             where: jest.fn().mockReturnValue({
-              limit: jest.fn().mockResolvedValue([posRow]),
+              limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(posRow) }),
             }),
           }),
         };
@@ -415,7 +423,11 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       (constraintError as unknown as Record<string, unknown>).code = 'SQLITE_CONSTRAINT_UNIQUE';
 
       const insertImpl = jest.fn().mockReturnValue({
-        values: jest.fn().mockRejectedValue(constraintError),
+        values: jest.fn().mockReturnValue({
+          run: () => {
+            throw constraintError;
+          },
+        }),
       });
 
       const { delegate } = createDelegate({ selectImpl, insertImpl });
@@ -437,14 +449,14 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
             return {
               from: jest.fn().mockReturnValue({
                 where: jest.fn().mockReturnValue({
-                  limit: jest.fn().mockResolvedValue([]),
+                  limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
                 }),
               }),
             };
           }
           return {
             from: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue([{ maxPos: 0 }]),
+              where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: 0 }) }),
             }),
           };
         }
@@ -452,7 +464,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
         return {
           from: jest.fn().mockReturnValue({
             where: jest.fn().mockReturnValue({
-              limit: jest.fn().mockResolvedValue([]),
+              limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
             }),
           }),
         };
@@ -462,7 +474,11 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       (constraintError as unknown as Record<string, unknown>).code = 'SQLITE_CONSTRAINT_UNIQUE';
 
       const insertImpl = jest.fn().mockReturnValue({
-        values: jest.fn().mockRejectedValue(constraintError),
+        values: jest.fn().mockReturnValue({
+          run: () => {
+            throw constraintError;
+          },
+        }),
       });
 
       const { delegate } = createDelegate({ selectImpl, insertImpl });
@@ -483,30 +499,31 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
         }
         return {
           from: jest.fn().mockReturnValue({
-            where: jest.fn().mockResolvedValue([{ maxPos: 0 }]),
+            where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: 0 }) }),
           }),
         };
       });
 
       const diskError = new Error('disk I/O error');
       const insertImpl = jest.fn().mockReturnValue({
-        values: jest.fn().mockRejectedValue(diskError),
+        values: jest.fn().mockReturnValue({
+          run: () => {
+            throw diskError;
+          },
+        }),
       });
 
       const { delegate, mockRawClient } = createDelegate({ selectImpl, insertImpl });
 
       await expect(delegate.createIfMissing(baseInput)).rejects.toThrow('disk I/O error');
-      expect((mockRawClient.exec as jest.Mock).mock.calls).toEqual([
-        ['BEGIN IMMEDIATE'],
-        ['ROLLBACK'],
-      ]);
+      expect((mockRawClient.exec as jest.Mock).mock.calls.at(-1)).toEqual(['ROLLBACK']);
     });
   });
 
@@ -539,7 +556,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       const selectImpl = jest.fn().mockReturnValue({
         from: jest.fn().mockReturnValue({
           where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([existingDbRow]),
+            limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(existingDbRow) }),
           }),
         }),
       });
@@ -575,7 +592,7 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
           return {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                limit: jest.fn().mockResolvedValue([]),
+                limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(undefined) }),
               }),
             }),
           };
@@ -583,14 +600,14 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
         if (selectCallCount === 2) {
           return {
             from: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue([{ maxPos: 0 }]),
+              where: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue({ maxPos: 0 }) }),
             }),
           };
         }
         return {
           from: jest.fn().mockReturnValue({
             where: jest.fn().mockReturnValue({
-              limit: jest.fn().mockResolvedValue([concurrentRow]),
+              limit: jest.fn().mockReturnValue({ get: jest.fn().mockReturnValue(concurrentRow) }),
             }),
           }),
         };
@@ -600,17 +617,18 @@ describe('ProfileProviderConfigStorageDelegate.createIfMissing', () => {
       (constraintError as unknown as Record<string, unknown>).code = 'SQLITE_CONSTRAINT_UNIQUE';
 
       const insertImpl = jest.fn().mockReturnValue({
-        values: jest.fn().mockRejectedValue(constraintError),
+        values: jest.fn().mockReturnValue({
+          run: () => {
+            throw constraintError;
+          },
+        }),
       });
 
       const { delegate, mockRawClient } = createDelegate({ selectImpl, insertImpl });
 
       await delegate.createIfMissing(baseInput);
 
-      expect((mockRawClient.exec as jest.Mock).mock.calls).toEqual([
-        ['BEGIN IMMEDIATE'],
-        ['COMMIT'],
-      ]);
+      expect((mockRawClient.exec as jest.Mock).mock.calls.at(-1)).toEqual(['COMMIT']);
     });
   });
 });

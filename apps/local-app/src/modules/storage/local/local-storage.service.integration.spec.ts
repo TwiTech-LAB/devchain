@@ -4,6 +4,10 @@ import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { LocalStorageService } from './local-storage.service';
 import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import type { Epic, Project, Provider, AgentProfile, Agent, Status } from '../models/domain.models';
+import {
+  writeRawSettingValue,
+  writeSettingValue,
+} from '../../settings/local/project-settings-slices';
 
 describe('LocalStorageService', () => {
   let sqlite: Database.Database;
@@ -782,6 +786,116 @@ describe('LocalStorageService', () => {
   // ==========================================
 
   describe('Prompts', () => {
+    it('lists no prompts when the search term does not match', async () => {
+      const project = await seedProject();
+      await service.createPrompt({
+        projectId: project.id,
+        title: 'Hello World',
+        content: '',
+        tags: [],
+      });
+
+      await expect(
+        service.listPrompts({ projectId: project.id, q: 'unmatched' }),
+      ).resolves.toMatchObject({
+        items: [],
+        total: 0,
+      });
+    });
+
+    it('lists only prompts for the selected project', async () => {
+      const project = await seedProject('Included');
+      const other = await seedProject('Excluded');
+      const first = await service.createPrompt({
+        projectId: project.id,
+        title: 'First',
+        content: '',
+        tags: [],
+      });
+      const second = await service.createPrompt({
+        projectId: project.id,
+        title: 'Second',
+        content: '',
+        tags: [],
+      });
+      await service.createPrompt({
+        projectId: other.id,
+        title: 'Other project',
+        content: '',
+        tags: [],
+      });
+
+      const { items } = await service.listPrompts({ projectId: project.id });
+
+      expect(items.map(({ id }) => id)).toEqual([first.id, second.id]);
+    });
+
+    it('filters prompts by title search within the selected project', async () => {
+      const project = await seedProject('Included');
+      const other = await seedProject('Excluded');
+      await service.createPrompt({
+        projectId: project.id,
+        title: 'Hello World Prompt',
+        content: '',
+        tags: [],
+      });
+      await service.createPrompt({
+        projectId: project.id,
+        title: 'Goodbye World Prompt',
+        content: '',
+        tags: [],
+      });
+      await service.createPrompt({
+        projectId: other.id,
+        title: 'Hello Universe Prompt',
+        content: '',
+        tags: [],
+      });
+
+      const { items } = await service.listPrompts({ projectId: project.id, q: 'hello' });
+
+      expect(items.map(({ title }) => title)).toEqual(['Hello World Prompt']);
+    });
+
+    it('paginates the global prompts in title order', async () => {
+      const project = await seedProject();
+      for (const title of ['Gamma', 'Alpha', 'Beta']) {
+        await service.createPrompt({ projectId: null, title, content: '', tags: [] });
+      }
+      await service.createPrompt({
+        projectId: project.id,
+        title: 'Project prompt',
+        content: '',
+        tags: [],
+      });
+
+      const result = await service.listPrompts({ projectId: null, limit: 1, offset: 1 });
+
+      expect(result.items.map(({ title }) => title)).toEqual(['Beta']);
+      expect(result).toMatchObject({ total: 3, limit: 1, offset: 1 });
+    });
+
+    it('lists prompt tags and a content preview without the full content field', async () => {
+      const project = await seedProject();
+      const prompt = await service.createPrompt({
+        projectId: project.id,
+        title: 'Hello World Prompt',
+        content: 'Test content',
+        tags: ['test-tag'],
+      });
+
+      const { items } = await service.listPrompts({ projectId: project.id });
+
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({
+        id: prompt.id,
+        title: prompt.title,
+        tags: expect.arrayContaining(['test-tag']),
+        contentPreview: 'Test content',
+      });
+      expect(items[0]).not.toHaveProperty('content');
+    });
+
     it('defaults an untyped prompt to Custom and canonicalizes explicit types', async () => {
       const project = await seedProject();
 
@@ -845,18 +959,32 @@ describe('LocalStorageService', () => {
         tags: [],
       });
 
-      const { randomUUID } = await import('crypto');
-      const now = new Date().toISOString();
-      sqlite
-        .prepare(
-          'INSERT INTO settings (id, key, value, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
-        )
-        .run(randomUUID(), 'initialSessionPromptId', prompt.id, now, now);
+      writeSettingValue(sqlite, 'initialSessionPromptIds', { [project.id]: prompt.id });
 
       const result = await service.getInitialSessionPrompt(project.id);
-      expect(result).not.toBeNull();
-      expect(result!.id).toBe(prompt.id);
+      expect(result).toMatchObject({ id: prompt.id });
     });
+
+    it.each(['missing', 'null'])(
+      'selects no initial prompt for a %s project entry despite a legacy default',
+      async (entry) => {
+        const project = await seedProject();
+        const prompt = await service.createPrompt({
+          projectId: project.id,
+          title: 'Legacy default',
+          content: 'Welcome',
+          tags: [],
+        });
+        writeRawSettingValue(sqlite, 'initialSessionPromptId', prompt.id);
+        writeSettingValue(
+          sqlite,
+          'initialSessionPromptIds',
+          entry === 'null' ? { [project.id]: null } : {},
+        );
+
+        await expect(service.getInitialSessionPrompt(project.id)).resolves.toBeNull();
+      },
+    );
   });
 
   // ==========================================
@@ -991,7 +1119,7 @@ describe('LocalStorageService', () => {
       expect(owners.map((agent) => agent.id)).toEqual([other.agent.id]);
 
       await service.updateAgent(first.agent.id, { isProjectOwner: true });
-      await service.deleteAgent(first.agent.id);
+      await service.deleteAgent(first.agent.id, { presets: 'remove' });
       owners = await service.listProjectOwners([project.id, otherProject.id]);
       expect(owners.map((agent) => agent.id)).toEqual([other.agent.id]);
       expect(await service.listProjectOwners([])).toEqual([]);
@@ -999,30 +1127,26 @@ describe('LocalStorageService', () => {
 
     it('validates profile belongs to the same project on create', async () => {
       const otherProject = await seedProject('Other');
-      const provider = await seedProvider();
       const profile = await seedProfile(otherProject.id, 'Wrong Project Profile');
-      const config = await service.createProfileProviderConfig({
-        profileId: profile.id,
-        providerId: provider.id,
-        name: 'config',
-        options: null,
-        env: null,
-      });
 
       await expect(
         service.createAgent({
           projectId: project.id,
           profileId: profile.id,
           name: 'Bad Agent',
-          providerConfigId: config.id,
+          providerConfigId: 'missing-config',
         }),
-      ).rejects.toThrow(ValidationError);
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        details: { code: 'PROFILE_PROJECT_MISMATCH', profileId: profile.id, projectId: project.id },
+      });
     });
 
     it('validates providerConfigId belongs to the profile on create', async () => {
       const provider = await seedProvider();
       const profileA = await seedProfile(project.id, 'Profile A');
-      const profileB = await seedProfile(project.id, 'Profile B');
+      const otherProject = await seedProject('Other');
+      const profileB = await seedProfile(otherProject.id, 'Profile B');
       const configB = await service.createProfileProviderConfig({
         profileId: profileB.id,
         providerId: provider.id,
@@ -1038,7 +1162,11 @@ describe('LocalStorageService', () => {
           name: 'Mismatched Agent',
           providerConfigId: configB.id,
         }),
-      ).rejects.toThrow(ValidationError);
+      ).rejects.toHaveProperty('details', {
+        code: 'CONFIG_PROFILE_MISMATCH',
+        configId: configB.id,
+        expectedProfileId: profileA.id,
+      });
     });
 
     it('validates providerConfigId on update when config changes', async () => {
@@ -1053,9 +1181,28 @@ describe('LocalStorageService', () => {
         env: null,
       });
 
-      await expect(service.updateAgent(agent.id, { providerConfigId: configB.id })).rejects.toThrow(
-        ValidationError,
-      );
+      await expect(
+        service.updateAgent(agent.id, { providerConfigId: configB.id }),
+      ).rejects.toHaveProperty('details', {
+        code: 'CONFIG_PROFILE_MISMATCH',
+        configId: configB.id,
+        expectedProfileId: agent.profileId,
+      });
+    });
+
+    it('checks the destination name key when moving an agent to a different project', async () => {
+      const otherProject = await seedProject('Name Conflict Destination');
+      const { agent } = await seedFullAgent(project.id, 'Coder');
+      const destination = await seedFullAgent(otherProject.id, 'CODER');
+
+      await expect(
+        service.updateAgent(agent.id, {
+          projectId: otherProject.id,
+          profileId: destination.profile.id,
+          providerConfigId: destination.configId,
+        }),
+      ).rejects.toMatchObject({ details: { code: 'AGENT_NAME_EXISTS', agentName: 'Coder' } });
+      await expect(service.getAgent(agent.id)).resolves.toMatchObject({ projectId: project.id });
     });
 
     it.each(['should-be-preserved', null])(
@@ -1109,7 +1256,7 @@ describe('LocalStorageService', () => {
         updatedAt: now,
       });
 
-      await service.deleteAgent(agent.id);
+      await service.deleteAgent(agent.id, { presets: 'remove' });
 
       await expect(service.getAgent(agent.id)).rejects.toThrow(NotFoundError);
     });
@@ -1191,6 +1338,56 @@ describe('LocalStorageService', () => {
   // ==========================================
   // Provider MCP Metadata
   // ==========================================
+
+  describe('Profile provider configs', () => {
+    // SQLite's FAIL conflict policy can retain earlier changes within the failed statement.
+    it('discards partial trigger writes before returning a skipped config insert', async () => {
+      const project = await seedProject();
+      const profile = await seedProfile(project.id);
+      const provider = await seedProvider();
+      sqlite.exec(`
+        CREATE TABLE config_audit (name TEXT UNIQUE);
+        INSERT INTO config_audit VALUES ('taken');
+        CREATE TRIGGER record_config BEFORE INSERT ON profile_provider_configs
+        BEGIN
+          INSERT OR FAIL INTO config_audit VALUES (NEW.name), ('taken');
+        END;
+      `);
+
+      await expect(
+        service.createIfMissing({ profileId: profile.id, providerId: provider.id, name: 'new' }),
+      ).resolves.toEqual({ inserted: false, reason: 'unknown_constraint' });
+      expect(sqlite.prepare('SELECT name FROM config_audit').all()).toEqual([{ name: 'taken' }]);
+      expect(await service.listProfileProviderConfigsByProfile(profile.id)).toEqual([]);
+    });
+
+    // The unique position index enforces the temporary and final positions during a reorder.
+    it('swaps two configs with occupied positions', async () => {
+      const project = await seedProject();
+      const profile = await seedProfile(project.id);
+      const provider = await seedProvider();
+      const input = {
+        profileId: profile.id,
+        providerId: provider.id,
+        options: null,
+        env: null,
+      };
+      const first = await service.createProfileProviderConfig({ ...input, name: 'first' });
+      const second = await service.createProfileProviderConfig({ ...input, name: 'second' });
+
+      await service.reorderProfileProviderConfigs(profile.id, [second.id, first.id]);
+
+      expect(
+        (await service.listProfileProviderConfigsByProfile(profile.id)).map(({ id, position }) => ({
+          id,
+          position,
+        })),
+      ).toEqual([
+        { id: second.id, position: 0 },
+        { id: first.id, position: 1 },
+      ]);
+    });
+  });
 
   describe('Provider MCP Metadata', () => {
     it('reads and updates metadata', async () => {

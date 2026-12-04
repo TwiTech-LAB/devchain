@@ -24,7 +24,7 @@ describe('MessagingSection', () => {
     messagingMutate.mockReset();
   });
 
-  it('keeps capacity editable and ignores delay ordering while ordinary pooling is disabled', () => {
+  it('saves the server maximum capacity and ignores delay ordering while ordinary pooling is disabled', () => {
     mockSettingsData({
       messagePool: {
         enabled: false,
@@ -48,14 +48,14 @@ describe('MessagingSection', () => {
       screen.getByText(/Default-lane flush threshold and idle-lane hard capacity/),
     ).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('Maximum Messages'), { target: { value: '12' } });
+    fireEvent.change(screen.getByLabelText('Maximum Messages'), { target: { value: '100' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     expect(poolMutate).toHaveBeenCalledWith({
       enabled: false,
       delayMs: 30000,
       maxWaitMs: 5000,
-      maxMessages: 12,
+      maxMessages: 100,
       separator: '\n---\n',
     });
   });

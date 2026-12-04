@@ -1,5 +1,5 @@
 import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
-import type { EpicStorage } from '../../storage/interfaces/storage.interface';
+import type { EpicStorage, TransactionalStorage } from '../../storage/interfaces/storage.interface';
 import type { EpicRelationCandidate } from '../../storage/models/domain.models';
 
 const EXACT_EPIC_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -18,10 +18,33 @@ export async function resolveEpicRelationTarget(
   relatedEpicAddress: string,
   options: { excludeMcpHidden?: boolean } = {},
 ): Promise<EpicRelationCandidate> {
-  const exact = EXACT_EPIC_ID_PATTERN.test(relatedEpicAddress);
-  const matches = await storage.getWorkspaceEpicsByIdPrefix(focalEpicId, relatedEpicAddress, {
-    excludeMcpHidden: exact ? false : options.excludeMcpHidden,
-  });
+  const matches = await storage.getWorkspaceEpicsByIdPrefix(
+    focalEpicId,
+    relatedEpicAddress,
+    targetReadOptions(relatedEpicAddress, options.excludeMcpHidden),
+  );
+  return requireSingleTarget(matches);
+}
+
+/** The synchronous form for a transaction body; it always hides MCP-hidden prefix matches. */
+export function resolveEpicRelationTargetSync(
+  storage: Pick<TransactionalStorage, 'getWorkspaceEpicsByIdPrefixSync'>,
+  focalEpicId: string,
+  relatedEpicAddress: string,
+): EpicRelationCandidate {
+  const matches = storage.getWorkspaceEpicsByIdPrefixSync(
+    focalEpicId,
+    relatedEpicAddress,
+    targetReadOptions(relatedEpicAddress, true),
+  );
+  return requireSingleTarget(matches);
+}
+
+function targetReadOptions(address: string, excludeMcpHidden: boolean | undefined) {
+  return { excludeMcpHidden: EXACT_EPIC_ID_PATTERN.test(address) ? false : excludeMcpHidden };
+}
+
+function requireSingleTarget(matches: EpicRelationCandidate[]): EpicRelationCandidate {
   if (matches.length === 0) {
     throw new NotFoundError('Related Epic');
   }

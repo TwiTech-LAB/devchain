@@ -37,6 +37,8 @@ export class EgressQueueService implements OnModuleDestroy {
   private queue: QueueEntry[] = [];
   private drainTimer: ReturnType<typeof setInterval> | null = null;
   private paused = false;
+  /** True while one delivery attempt runs. The timer fires every 100 ms; a send can take longer. */
+  private draining = false;
   private pauseBackoffMs = BASE_BACKOFF_MS;
 
   constructor(
@@ -45,7 +47,14 @@ export class EgressQueueService implements OnModuleDestroy {
     @Inject(REALTIME_BROADCASTER)
     private readonly broadcaster: RealtimeBroadcaster,
   ) {
-    this.drainTimer = setInterval(() => this.drainOnce(), DRAIN_INTERVAL_MS);
+    this.drainTimer = setInterval(() => {
+      void this.drainOnce().catch((error: unknown) => {
+        logger.error(
+          { errorName: error instanceof Error ? error.name : undefined },
+          'Failed to drain egress queue',
+        );
+      });
+    }, DRAIN_INTERVAL_MS);
   }
 
   onModuleDestroy(): void {
@@ -68,7 +77,7 @@ export class EgressQueueService implements OnModuleDestroy {
   }
 
   private async drainOnce(): Promise<void> {
-    if (this.paused || this.queue.length === 0) return;
+    if (this.draining || this.paused || this.queue.length === 0) return;
 
     const now = Date.now();
     const entry = this.queue[0];
@@ -79,6 +88,15 @@ export class EgressQueueService implements OnModuleDestroy {
 
     if (entry.firstAttemptAt === 0) entry.firstAttemptAt = now;
 
+    this.draining = true;
+    try {
+      await this.deliver(entry, token);
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  private async deliver(entry: QueueEntry, token: string): Promise<void> {
     try {
       // Read at call-time (consistent with devices-proxy / preferences-proxy /
       // project-activity-reporter), so an env override is honored without a module reload.
@@ -96,7 +114,7 @@ export class EgressQueueService implements OnModuleDestroy {
       // ONLY a successful 2xx removes an entry as delivered. 200/201/`retried:true`
       // are all successful ingest outcomes from this producer's point of view.
       if (response.ok) {
-        this.queue.shift();
+        this.remove(entry);
         return;
       }
 
@@ -153,7 +171,7 @@ export class EgressQueueService implements OnModuleDestroy {
    * emitted. This is a producer failure, never a delivery.
    */
   private failEntry(entry: QueueEntry, reason: string): void {
-    this.queue.shift();
+    this.remove(entry);
     logger.warn(
       { sourceEventId: entry.payload.sourceEventId, reason },
       'Event delivery failed terminally',
@@ -162,6 +180,15 @@ export class EgressQueueService implements OnModuleDestroy {
       reason: 'delivery_failed',
       detail: reason,
     });
+  }
+
+  /**
+   * Removes this entry, wherever it is now. During its send, an overflow or a permanent
+   * refresh failure can drop it, and the head is then another entry that was never sent.
+   */
+  private remove(entry: QueueEntry): void {
+    const index = this.queue.indexOf(entry);
+    if (index !== -1) this.queue.splice(index, 1);
   }
 
   private async handle401(): Promise<void> {

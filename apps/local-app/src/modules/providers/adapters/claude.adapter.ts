@@ -276,19 +276,40 @@ export class ClaudeAdapter
 
     await mkdir(settingsDir, { recursive: true });
 
-    let settings: ClaudeSettingsLocal;
+    let content = '';
     try {
-      const content = await readFile(settingsPath, 'utf-8');
-      settings = JSON.parse(content);
-    } catch {
-      settings = { permissions: { allow: [], deny: [], ask: [] } };
+      content = await readFile(settingsPath, 'utf-8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
 
-    if (!settings.permissions) {
+    // A file that cannot be merged without losing user content stays untouched; the caller
+    // reports the error as a non-fatal warning.
+    let settings: ClaudeSettingsLocal = {};
+    if (content.trim() !== '') {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(content);
+      } catch {
+        throw new Error(`${settingsPath} is not valid JSON; left unchanged`);
+      }
+      if (!isRecord(parsed)) {
+        throw new Error(`${settingsPath} root is not an object; left unchanged`);
+      }
+      settings = parsed as ClaudeSettingsLocal;
+    }
+
+    if (settings.permissions === undefined) {
       settings.permissions = { allow: [], deny: [], ask: [] };
     }
-    if (!Array.isArray(settings.permissions.allow)) {
+    if (!isRecord(settings.permissions)) {
+      throw new Error(`${settingsPath} "permissions" is not an object; left unchanged`);
+    }
+    if (settings.permissions.allow === undefined) {
       settings.permissions.allow = [];
+    }
+    if (!Array.isArray(settings.permissions.allow)) {
+      throw new Error(`${settingsPath} "permissions.allow" is not a list; left unchanged`);
     }
 
     if (!settings.permissions.allow.includes(permission)) {

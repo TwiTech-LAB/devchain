@@ -5,6 +5,7 @@ import {
   type ClaimRunResult,
   type ProjectStorage,
   type ScheduledEpicStorage,
+  type TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
 import type {
   ScheduledEpic,
@@ -14,6 +15,7 @@ import type {
 import { EpicsService } from '../../epics/services/epics.service';
 import { EventsService } from '../../events/services/events.service';
 import { createLogger } from '../../../common/logging/logger';
+import { NotFoundError } from '../../../common/errors/error-types';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { getNextRunAt } from '../helpers/cron-helpers';
 import { renderScheduledEpicTemplate } from '../helpers/template-helpers';
@@ -28,6 +30,8 @@ const MAX_CATCHUP_RUNS_PER_SCAN = 10;
 const CATCHUP_HORIZON_MS = 24 * 60 * 60 * 1_000;
 const STALE_RUNNING_THRESHOLD_MS = 15 * 60 * 1_000;
 
+class ScheduleChangedBeforeInsertError extends Error {}
+
 @Injectable()
 export class ScheduledEpicRunnerService
   implements ScheduledEpicRunnerRefresh, OnModuleInit, OnModuleDestroy
@@ -38,7 +42,10 @@ export class ScheduledEpicRunnerService
   private readonly skippedProjects = new Set<string>();
 
   constructor(
-    @Inject(STORAGE_SERVICE) private readonly storage: ProjectStorage & ScheduledEpicStorage,
+    @Inject(STORAGE_SERVICE)
+    private readonly storage: ProjectStorage &
+      ScheduledEpicStorage &
+      Pick<TransactionalStorage, 'getScheduledEpicSync'>,
     private readonly epicsService: EpicsService,
     private readonly eventsService: EventsService,
     private readonly gate: ProjectWriteGate,
@@ -61,7 +68,11 @@ export class ScheduledEpicRunnerService
   private scheduleNextWake(delayMs: number): void {
     this.clearWakeTimer();
     const clamped = Math.max(MIN_WAKE_MS, delayMs);
-    this.wakeTimer = setTimeout(() => this.wake(), clamped);
+    this.wakeTimer = setTimeout(() => {
+      void this.wake().catch((error: unknown) => {
+        logger.error({ error: String(error) }, 'Scheduled epic wake failed');
+      });
+    }, clamped);
   }
 
   private clearWakeTimer(): void {
@@ -180,9 +191,12 @@ export class ScheduledEpicRunnerService
         }
         if (missedSlots.length > MAX_CATCHUP_RUNS_PER_SCAN) {
           const firstUnprocessed = missedSlots[MAX_CATCHUP_RUNS_PER_SCAN]!;
-          await this.storage.updateScheduledEpicRuntimeState(schedule.id, {
-            nextRunAt: firstUnprocessed,
-          });
+          const advanced = await this.storage.advanceScheduledEpicCursor(
+            schedule.id,
+            schedule,
+            firstUnprocessed,
+          );
+          if (!advanced) break;
           logger.info(
             {
               scheduleId: schedule.id,
@@ -234,7 +248,7 @@ export class ScheduledEpicRunnerService
     });
 
     const runId = insertResult.run.id;
-    const claimResult = await this.atomicClaim(schedule, runId);
+    const claimResult = await this.atomicClaim(runId);
 
     if (!claimResult.claimed) {
       logger.debug(
@@ -244,10 +258,10 @@ export class ScheduledEpicRunnerService
       return;
     }
 
-    await this.executeClaimedRun(claimResult.run, schedule);
+    await this.executeClaimedRun(claimResult.run);
   }
 
-  private async atomicClaim(schedule: ScheduledEpic, runId: string): Promise<ClaimRunResult> {
+  private async atomicClaim(runId: string): Promise<ClaimRunResult> {
     let result = await this.storage.claimScheduledEpicRun(runId);
 
     if (!result.claimed && result.run.status === 'pending') {
@@ -264,21 +278,9 @@ export class ScheduledEpicRunnerService
     });
 
     for (const run of runs.items) {
-      let schedule: ScheduledEpic;
-      try {
-        schedule = await this.storage.getScheduledEpic(run.scheduleId);
-      } catch {
-        await this.storage.updateScheduledEpicRun(run.id, {
-          status: 'failed',
-          finishedAt: new Date().toISOString(),
-          errorMessage: 'Schedule not found',
-        });
-        continue;
-      }
-
-      const claimResult = await this.atomicClaim(schedule, run.id);
+      const claimResult = await this.atomicClaim(run.id);
       if (!claimResult.claimed) continue;
-      await this.executeClaimedRun(claimResult.run, schedule);
+      await this.executeClaimedRun(claimResult.run);
     }
   }
 
@@ -303,13 +305,26 @@ export class ScheduledEpicRunnerService
 
     if (!this.admitProject(schedule.projectId)) return;
 
-    const claimResult = await this.atomicClaim(schedule, run.id);
+    const claimResult = await this.atomicClaim(run.id);
     if (!claimResult.claimed) return;
 
-    await this.executeClaimedRun(claimResult.run, schedule);
+    await this.executeClaimedRun(claimResult.run);
   }
 
-  private async executeClaimedRun(run: ScheduledEpicRun, schedule: ScheduledEpic): Promise<void> {
+  private async executeClaimedRun(run: ScheduledEpicRun): Promise<void> {
+    const runningRuns = await this.storage.listScheduledEpicRuns(run.scheduleId, {
+      status: 'running',
+      limit: 2,
+    });
+    let schedule: ScheduledEpic;
+    try {
+      schedule = await this.storage.getScheduledEpic(run.scheduleId);
+    } catch (error) {
+      // Deleting the schedule cascades to its claimed run.
+      if (error instanceof NotFoundError) return;
+      throw error;
+    }
+
     const finishedAt = new Date().toISOString();
 
     if (!schedule.enabled && run.source !== 'manual') {
@@ -329,32 +344,25 @@ export class ScheduledEpicRunnerService
       return;
     }
 
-    if (!schedule.allowOverlap) {
-      const runningRuns = await this.storage.listScheduledEpicRuns(schedule.id, {
-        status: 'running',
-        limit: 2,
+    if (!schedule.allowOverlap && runningRuns.items.some(({ id }) => id !== run.id)) {
+      logger.debug(
+        { scheduleId: schedule.id, runId: run.id },
+        'Overlap not allowed and another run is in progress, skipping',
+      );
+      await this.storage.updateScheduledEpicRun(run.id, {
+        status: 'skipped',
+        finishedAt,
+        errorMessage: 'Overlap not allowed',
       });
-      const otherRunning = runningRuns.items.filter((r) => r.id !== run.id);
-      if (otherRunning.length > 0) {
-        logger.debug(
-          { scheduleId: schedule.id, runId: run.id },
-          'Overlap not allowed and another run is in progress, skipping',
-        );
-        await this.storage.updateScheduledEpicRun(run.id, {
-          status: 'skipped',
-          finishedAt,
-          errorMessage: 'Overlap not allowed',
-        });
-        await this.publishRunOutcome(run, schedule, {
-          status: 'skipped',
-          finishedAt,
-          errorCode: 'DUPLICATE_CLAIM',
-          errorMessage: 'Overlap not allowed',
-          createdEpicId: null,
-          createdEpicTitle: null,
-        });
-        return;
-      }
+      await this.publishRunOutcome(run, schedule, {
+        status: 'skipped',
+        finishedAt,
+        errorCode: 'DUPLICATE_CLAIM',
+        errorMessage: 'Overlap not allowed',
+        createdEpicId: null,
+        createdEpicTitle: null,
+      });
+      return;
     }
 
     let errorCode: ScheduledEpicErrorCode | null = null;
@@ -385,7 +393,12 @@ export class ScheduledEpicRunnerService
 
       let epic: Awaited<ReturnType<typeof this.epicsService.createEpicForProject>>;
       try {
-        epic = await this.epicsService.createEpicForProject(schedule.projectId, epicInput);
+        epic = await this.epicsService.createEpicForProject(
+          schedule.projectId,
+          epicInput,
+          undefined,
+          () => this.checkScheduleBeforeInsert(schedule),
+        );
       } catch (err) {
         errorCode = 'EPIC_CREATE_FAILED';
         throw err;
@@ -417,6 +430,10 @@ export class ScheduledEpicRunnerService
         createdEpicTitle: epic.title,
       });
     } catch (error) {
+      if (error instanceof ScheduleChangedBeforeInsertError) {
+        return this.executeClaimedRun(run);
+      }
+
       const errorMessage = error instanceof Error ? error.message : String(error);
       const resolvedErrorCode: ScheduledEpicErrorCode = errorCode ?? 'UNKNOWN';
 
@@ -445,6 +462,26 @@ export class ScheduledEpicRunnerService
         createdEpicId: null,
         createdEpicTitle: null,
       });
+    }
+  }
+
+  private checkScheduleBeforeInsert(observed: ScheduledEpic): undefined {
+    let current: ScheduledEpic;
+    try {
+      current = this.storage.getScheduledEpicSync(observed.id);
+    } catch (error) {
+      if (error instanceof NotFoundError) throw new ScheduleChangedBeforeInsertError();
+      throw error;
+    }
+
+    // Reference deletions can clear template IDs without bumping the schedule's version.
+    if (
+      current.configVersion !== observed.configVersion ||
+      current.templateStatusId !== observed.templateStatusId ||
+      current.templateAgentId !== observed.templateAgentId ||
+      current.templateParentEpicId !== observed.templateParentEpicId
+    ) {
+      throw new ScheduleChangedBeforeInsertError();
     }
   }
 
@@ -524,9 +561,11 @@ export class ScheduledEpicRunnerService
 
   private async advanceNextRunAt(schedule: ScheduledEpic): Promise<void> {
     const nextRunAt = getNextRunAt(schedule.cronExpression, schedule.timezone);
-    await this.storage.updateScheduledEpicRuntimeState(schedule.id, {
-      nextRunAt: nextRunAt?.toISOString() ?? null,
-    });
+    await this.storage.advanceScheduledEpicCursor(
+      schedule.id,
+      schedule,
+      nextRunAt?.toISOString() ?? null,
+    );
   }
 
   private buildTemplateVars(

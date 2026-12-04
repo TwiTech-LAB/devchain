@@ -55,6 +55,7 @@ import { VAULT_VM_CACHE_FILE, VaultVmCacheService } from '../vault/vault-vm-cach
 import { ProviderAdapterFactory } from '../providers/adapters/provider-adapter.factory';
 import { HostVaultRequestsController } from './host-vault-requests.controller';
 import { VaultRequestNotifierSubscriber } from './vault-request-notifier.subscriber';
+import { settleVaultNotices } from './vault-notices.fixture';
 import { VaultRequestService } from './vault-request.service';
 import { VaultRequestStore } from './vault-request.store';
 import { VaultRequestVmAnswerService } from './vault-request-vm-answer.service';
@@ -128,6 +129,7 @@ describe('Host Vault request routes on a claimed VM', () => {
   let store: VaultRequestStore;
   let cache: VaultVmCacheService;
   let sessionValues: VaultSessionValueStore;
+  let onResolved: jest.SpiedFunction<VaultRequestNotifierSubscriber['onResolved']>;
   const published: Array<{ name: EventName; payload: unknown }> = [];
   const deliver = jest.fn().mockResolvedValue({ status: 'delivered', results: [] });
 
@@ -236,6 +238,8 @@ describe('Host Vault request routes on a claimed VM', () => {
     });
     app.useGlobalFilters(new AllExceptionsFilter());
     await app.init();
+    // Nest reads the handler's decorator metadata during init.
+    onResolved = jest.spyOn(app.get(VaultRequestNotifierSubscriber), 'onResolved');
     await app.getHttpAdapter().getInstance().ready();
     store = moduleRef.get(VaultRequestStore);
     cache = moduleRef.get(VaultVmCacheService);
@@ -248,10 +252,14 @@ describe('Host Vault request routes on a claimed VM', () => {
 
   afterEach(async () => {
     store.onModuleDestroy();
-    await app.close();
-    sqlite.close();
-    rmSync(root, { recursive: true, force: true });
-    jest.restoreAllMocks();
+    try {
+      await settle();
+    } finally {
+      await app.close();
+      sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+      jest.restoreAllMocks();
+    }
   });
 
   // app.inject calls come from 127.0.0.1, as a VM agent's would.
@@ -271,7 +279,7 @@ describe('Host Vault request routes on a claimed VM', () => {
       url: '/api/vault/sessions/resolve',
       payload: { sessionId: CODER, names: ['API_TOKEN'] },
     });
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const settle = () => settleVaultNotices(published, () => onResolved);
   const notices = async () => {
     await settle();
     return deliver.mock.calls.map((call) => (call[1] as { body: string }).body);

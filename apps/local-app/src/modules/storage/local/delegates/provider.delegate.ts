@@ -171,22 +171,31 @@ export class ProviderStorageDelegate
   }
 
   async getProvider(id: string): Promise<Provider> {
-    const { providers } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const result = await this.db.select().from(providers).where(eq(providers.id, id)).limit(1);
-    if (!result[0]) {
+    return this.getProviderSync(id);
+  }
+
+  getProviderSync(id: string): Provider {
+    const row = this.db
+      .select()
+      .from(providersTable)
+      .where(eq(providersTable.id, id))
+      .limit(1)
+      .get();
+    if (!row) {
       throw new NotFoundError('Provider', id);
     }
-    const row = result[0];
     return { ...row, env: parseProviderEnv(row.env, row.id) } as Provider;
   }
 
   async listProviders(options: ListOptions = {}): Promise<ListResult<Provider>> {
-    const { providers } = await import('../../db/schema');
+    return this.listProvidersSync(options);
+  }
+
+  listProvidersSync(options: ListOptions = {}): ListResult<Provider> {
     const limit = options.limit || 100;
     const offset = options.offset || 0;
 
-    const rows = await this.db.select().from(providers).limit(limit).offset(offset);
+    const rows = this.db.select().from(providersTable).limit(limit).offset(offset).all();
     const items = rows.map((row) => ({
       ...row,
       env: parseProviderEnv(row.env, row.id),
@@ -214,10 +223,45 @@ export class ProviderStorageDelegate
   }
 
   async updateProvider(id: string, data: UpdateProvider): Promise<Provider> {
-    const { providers } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
+    return this.txRunner.runImmediateQueuedOrJoin(() => {
+      this.writeProviderUpdate(this.getProviderSync(id), data);
+      return this.getProviderSync(id);
+    });
+  }
+
+  async mergeProviderSettings(
+    id: string,
+    settings: Pick<UpdateProvider, 'autoCompactThreshold' | 'env'>,
+  ): Promise<boolean> {
+    return this.txRunner.runImmediateQueued(() => {
+      const current = this.getProviderSync(id);
+      const updates: UpdateProvider = {};
+
+      if (current.autoCompactThreshold === null && settings.autoCompactThreshold != null) {
+        updates.autoCompactThreshold = settings.autoCompactThreshold;
+      }
+
+      if (settings.env && Object.keys(settings.env).length > 0) {
+        const currentEnv = current.env;
+        if (currentEnv === null) {
+          updates.env = settings.env;
+        } else {
+          const additions = Object.entries(settings.env).filter(([key]) => !(key in currentEnv));
+          if (additions.length > 0) {
+            updates.env = { ...currentEnv, ...Object.fromEntries(additions) };
+          }
+        }
+      }
+
+      if (Object.keys(updates).length === 0) return false;
+      this.writeProviderUpdate(current, updates);
+      return true;
+    });
+  }
+
+  private writeProviderUpdate(existing: Provider, data: UpdateProvider): void {
+    const id = existing.id;
     const now = new Date().toISOString();
-    const existing = await this.getProvider(id);
     const resultingName = data.name ?? existing.name;
     const resultingClaudeLaunchSettingsJson =
       data.claudeLaunchSettingsJson !== undefined
@@ -237,10 +281,9 @@ export class ProviderStorageDelegate
       updateData.claudeLaunchSettingsJson = data.claudeLaunchSettingsJson;
     if (data.env !== undefined) updateData.env = normalizeEnvForStorage(data.env);
 
-    await this.db.update(providers).set(updateData).where(eq(providers.id, id));
+    this.db.update(providersTable).set(updateData).where(eq(providersTable.id, id)).run();
 
     logger.info({ providerId: id }, 'Updated provider');
-    return this.getProvider(id);
   }
 
   async deleteProvider(id: string): Promise<void> {

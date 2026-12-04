@@ -517,7 +517,7 @@ describe('ScheduledEpicStorageDelegate (integration)', () => {
       );
       expect(schedule.templateAgentId).toBe(agent.id);
 
-      await service.deleteAgent(agent.id);
+      await service.deleteAgent(agent.id, { presets: 'remove' });
 
       const afterDelete = await service.getScheduledEpic(schedule.id);
       expect(afterDelete.templateAgentId).toBeNull();

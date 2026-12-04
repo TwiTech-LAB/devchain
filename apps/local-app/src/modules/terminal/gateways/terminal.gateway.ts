@@ -43,7 +43,7 @@ import {
 } from '../dtos/ws-envelope.dto';
 import type { TerminalPromptPasteAck, TerminalPromptPasteInput } from '../dtos/ws-envelope.dto';
 import type { FrameEvent } from '../services/terminal-session/terminal-frame-stream';
-import type { TerminalSession } from '../services/terminal-session/terminal-session';
+import type { Dimensions, TerminalSession } from '../services/terminal-session/terminal-session';
 import { SessionTerminalRuntimeService } from '../../session-terminal-runtime/session-terminal-runtime.service';
 import { normalizeLineEndings, stripFinalLineEnding } from '../utils/normalize-line-endings';
 import { RealtimeBroadcastService } from '../../realtime/services/realtime-broadcast.service';
@@ -72,11 +72,16 @@ interface ThemeStyle {
   backgroundHex: string;
 }
 
+interface TerminalAttachAttempt {
+  pendingInitialAuthority?: TerminalSession;
+}
+
 interface ClientSession {
   socket: Socket;
   sessionId: string;
   lastHeartbeat: Date;
   subscriptions: Set<string>;
+  terminalAttaches: Map<string, TerminalAttachAttempt>;
 }
 
 const HEARTBEAT_INTERVAL = 30000;
@@ -256,6 +261,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       sessionId: '',
       lastHeartbeat: new Date(),
       subscriptions: new Set(),
+      terminalAttaches: new Map(),
     });
     this.sendScheduler.registerSocket(client);
     this.sendHeartbeat(client);
@@ -276,7 +282,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
    * settle, so a client that latches authority then dies inside that window holds only
    * `session/<id>`. A terminal/-only sweep would leak that authority and wedge the session — the
    * latch would then see `authority !== null` forever and no later subscriber could apply
-   * geometry or send input until a live focusin steal.
+   * geometry or send input until an explicit `terminal:focus` claim.
    */
   private releaseClientSession(clientId: string): void {
     const clientSession = this.clientSessions.get(clientId);
@@ -288,7 +294,8 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
         else if (sub.startsWith('terminal/')) sessionIds.add(sub.slice('terminal/'.length));
       }
       for (const sessionId of sessionIds) {
-        this.registry.get(sessionId)?.unsubscribe(clientId);
+        const session = this.registry.get(sessionId);
+        if (session) this.applyPtyDimensions(session, session.unsubscribe(clientId));
       }
     }
     this.pruneInputRateEntries((key) => key.startsWith(`${clientId}:`));
@@ -338,6 +345,13 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     const cursor = classifySubscribeCursor(lastSequence, sequenceEpoch);
 
     const session = this.registry.get(sessionId);
+    // A retry can inherit a latch grant that has yet to reach the terminal room.
+    const pendingInitialAuthority =
+      clientSession.terminalAttaches.get(sessionId)?.pendingInitialAuthority;
+    const attach: TerminalAttachAttempt = {
+      pendingInitialAuthority: pendingInitialAuthority === session ? session : undefined,
+    };
+    clientSession.terminalAttaches.set(sessionId, attach);
     if (!session) {
       logger.warn({ sessionId }, 'No registry entry — using fallback seed path');
       const decision = this.resolveSubscribeReplay(sessionId, cursor);
@@ -355,39 +369,38 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       return;
     }
 
+    session.recordSubscribeDimensions(client.id, { cols, rows });
+    const isCurrentSubscribe = () => this.isCurrentAttach(client.id, sessionId, attach, session);
+
     const tmuxAlive = await this.terminalIO.sessionExists({ name: session.tmuxSessionName });
+    if (!isCurrentSubscribe()) return;
     if (!tmuxAlive) {
       await this.handleDeadTmuxSession(sessionId, client);
       return;
     }
 
-    await this.ensurePtyStreaming(sessionId, session.tmuxSessionName, { cols, rows });
+    const startedPty = await this.ensurePtyStreaming(
+      sessionId,
+      session.tmuxSessionName,
+      session.getReportedDimensions(client.id),
+    );
+    if (!isCurrentSubscribe()) {
+      if (startedPty && this.registry.get(sessionId) === session) {
+        this.applyPtyDimensions(session, session.getAuthorityDimensions());
+      }
+      return;
+    }
 
     // A seed attach reseeds from a fresh capture (first attach, or an invalid/malformed cursor).
     const isSeedAttach = cursor.kind === 'first-attach' || cursor.kind === 'invalid';
-    const validDims = typeof rows === 'number' && rows > 0 && typeof cols === 'number' && cols > 0;
-    // Gate the pty geometry apply on the initial-authority latch: exactly one subscriber wins
-    // per session lifecycle, so a reconnect/mount burst flips geometry ONCE instead of per view.
-    // Losers (and dimensionless subscribes) fall through to subscribe()'s first-subscriber grant.
-    // Seed-invalidation + the 50ms settle bind to a seed attach that also won authority — two
-    // independent predicates: a reconnecting winner resizes without invalidating; a seed-attach
-    // loser does neither and seeds at the winner's width.
-    let wonInitialAuthority = false;
-    if (validDims && session.claimInitialAuthority(client.id)) {
-      wonInitialAuthority = true;
-      this.ptyService.resize(sessionId, cols, rows);
-      if (isSeedAttach) {
-        this.seedService.invalidateCache(sessionId);
-        await new Promise((r) => setTimeout(r, this.seedSettleMs));
-      }
-    }
-
-    // Post-await liveness guard: the awaits above (sessionExists, ensurePtyStreaming, the 50ms
-    // seed settle) can resume after the client already disconnected. Bail before wiring/subscribing;
-    // the disconnect sweep releases any latched authority keyed on the now-dead client id.
-    if (!this.clientSessions.has(client.id)) {
-      logger.info({ sessionId, clientId: client.id }, 'Client gone mid-subscribe — skipping');
-      return;
+    const initialDimensions = session.claimInitialAuthority(client.id);
+    if (initialDimensions) attach.pendingInitialAuthority = session;
+    const wonInitialAuthority = attach.pendingInitialAuthority === session;
+    this.applyPtyDimensions(session, initialDimensions ?? session.getAuthorityDimensions());
+    if (wonInitialAuthority && isSeedAttach) {
+      this.seedService.invalidateCache(sessionId);
+      await new Promise((r) => setTimeout(r, this.seedSettleMs));
+      if (!isCurrentSubscribe()) return;
     }
 
     // Resolve the replay AFTER the settle so the ack's epoch + sequence and the replay decision come
@@ -409,9 +422,10 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     // terminal:<id>. subscribe() below no-ops its own grant for the winner (authority already
     // set), so this is the sole focus_changed for an initial latch grant.
     if (wonInitialAuthority) {
+      attach.pendingInitialAuthority = undefined;
       session.notifyInitialAuthority(client.id);
     }
-    session.subscribe(client.id);
+    this.applyPtyDimensions(session, session.subscribe(client.id));
     this.streamService.resumeRetention(sessionId);
 
     await this.applySubscribeReplay(client, sessionId, cursor, decision, cols, rows, true);
@@ -562,17 +576,22 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     const { maxBytes } = this.seedService.resolveSeedingConfig();
     const recoveryKey = this.recoveryKey(client.id, sessionId);
     const seedAttempt = Symbol();
+    const attach = this.clientSessions.get(client.id)?.terminalAttaches.get(sessionId);
+    const isCurrentAttempt = () => {
+      const clientSession = this.clientSessions.get(client.id);
+      return (
+        this.targetedSeedAttempts.get(recoveryKey) === seedAttempt &&
+        clientSession?.terminalAttaches.get(sessionId) === attach &&
+        clientSession?.subscriptions.has(`terminal/${sessionId}`)
+      );
+    };
     this.targetedSeedAttempts.set(recoveryKey, seedAttempt);
     let failedAdmission: TerminalSendAdmissionResult | undefined;
+    let captureFailed = false;
     try {
-      await this.seedService.emitSeedToClient({
+      const result = await this.seedService.emitSeedToClient({
         deliver: (envelope) => {
-          const clientSession = this.clientSessions.get(client.id);
-          if (
-            this.targetedSeedAttempts.get(recoveryKey) !== seedAttempt ||
-            !clientSession?.subscriptions.has(`terminal/${sessionId}`) ||
-            this.recoveries.has(recoveryKey)
-          ) {
+          if (!isCurrentAttempt() || this.recoveries.has(recoveryKey)) {
             return TerminalSeedDelivery.Abort;
           }
           const admission = this.sendScheduler.enqueueRecovery(client, envelope);
@@ -591,24 +610,23 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
         allowEmpty: true,
         getCurrentSequence: () => this.streamService.getCurrentSequence(sessionId),
       });
-      if (
-        failedAdmission &&
-        this.targetedSeedAttempts.get(recoveryKey) === seedAttempt &&
-        this.clientSessions.get(client.id)?.subscriptions.has(`terminal/${sessionId}`)
-      ) {
-        logger.warn(
-          { sessionId, clientId: client.id, admission: failedAdmission },
-          'Initial targeted seed admission failed; starting bounded recovery',
-        );
-        await this.startRecovery(client, sessionId, cols, rows);
-      }
+      captureFailed = result === 'capture_failed';
     } catch (error) {
+      captureFailed = true;
       logger.error({ sessionId, clientId: client.id, error }, 'Targeted terminal seed failed');
-    } finally {
-      if (this.targetedSeedAttempts.get(recoveryKey) === seedAttempt) {
-        this.targetedSeedAttempts.delete(recoveryKey);
-      }
     }
+
+    const shouldRecover = (captureFailed || failedAdmission) && isCurrentAttempt();
+    if (this.targetedSeedAttempts.get(recoveryKey) === seedAttempt) {
+      this.targetedSeedAttempts.delete(recoveryKey);
+    }
+    if (!shouldRecover) return;
+
+    logger.warn(
+      { sessionId, clientId: client.id, failedAdmission, captureFailed },
+      'Initial targeted seed failed; starting bounded recovery',
+    );
+    await this.startRecovery(client, sessionId, cols, rows);
   }
 
   @SubscribeMessage('terminal:resync_request')
@@ -706,6 +724,17 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     rows?: number,
     replacementAttempt: number = 0,
   ): Promise<void> {
+    // A retired terminal has no capture source. A recovery for it cannot succeed, and its failure
+    // closes the socket that the other consumers of this connection share. Each entry to a
+    // recovery (subscribe gap, failed ordinary seed, client request, replacement) comes through here.
+    if (!this.seedService.hasCaptureSource(sessionId)) {
+      logger.warn(
+        { clientId: client.id, sessionId },
+        'Terminal has no capture source; recovery not started',
+      );
+      return;
+    }
+
     // The recovery counter lives in the FrameBuffer, so it survives a quick stop→restore (same
     // domain: A/6 → A/7) and resets only when a new domain is minted (B/1). Sample the domain epoch
     // atomically with allocating the counter — both read/mutate the same live buffer.
@@ -851,6 +880,23 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     );
   }
 
+  /**
+   * True while `attach` is the client's current attach attempt for the session and the registry
+   * still holds `session`. An attach attempt belongs to one client session, so its identity also
+   * proves that the client session is the same. Check it after each await of an attach or resize.
+   */
+  private isCurrentAttach(
+    clientId: string,
+    sessionId: string,
+    attach: TerminalAttachAttempt,
+    session: TerminalSession,
+  ): boolean {
+    return (
+      this.clientSessions.get(clientId)?.terminalAttaches.get(sessionId) === attach &&
+      this.registry.get(sessionId) === session
+    );
+  }
+
   private recoveryKey(socketId: string, sessionId: string): string {
     return `${socketId}:${sessionId}`;
   }
@@ -875,11 +921,12 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
 
     cs.subscriptions.delete(`terminal/${sessionId}`);
     cs.subscriptions.delete(`session/${sessionId}`);
+    cs.terminalAttaches.delete(sessionId);
     client.leave(`terminal:${sessionId}`);
     client.leave(`session:${sessionId}`);
 
     const session = this.registry.get(sessionId);
-    if (session) session.unsubscribe(client.id);
+    if (session) this.applyPtyDimensions(session, session.unsubscribe(client.id));
     const recoveryKey = this.recoveryKey(client.id, sessionId);
     this.recoveries.delete(recoveryKey);
     this.targetedSeedAttempts.delete(recoveryKey);
@@ -954,7 +1001,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       );
       return;
     }
-    session.claimAuthority(client.id);
+    this.applyPtyDimensions(session, session.claimAuthority(client.id));
   }
 
   @SubscribeMessage('terminal:resize')
@@ -963,26 +1010,23 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     @MessageBody() payload: { sessionId: string; rows: number; cols: number },
   ) {
     const { sessionId, rows, cols } = payload;
+    const clientSession = this.clientSessions.get(client.id);
+    const attach = clientSession?.terminalAttaches.get(sessionId);
     const session = this.registry.get(sessionId);
-    if (!session) return;
+    if (!clientSession || !attach || !session?.resize(client.id, { cols, rows })) return;
 
     const tmuxAlive = await this.terminalIO.sessionExists({ name: session.tmuxSessionName });
+    if (
+      !this.isCurrentAttach(client.id, sessionId, attach, session) ||
+      !session.hasSubscriber(client.id)
+    )
+      return;
     if (!tmuxAlive) {
       await this.handleDeadTmuxSession(sessionId, client);
       return;
     }
 
-    const result = session.resize(client.id, { cols, rows });
-    if (result.ptyDimensions) {
-      this.ptyService.resize(sessionId, result.ptyDimensions.cols, result.ptyDimensions.rows);
-      this.server.to(`terminal:${sessionId}`).emit(
-        'message',
-        createEnvelope(`terminal/${sessionId}`, 'resize', {
-          rows: result.ptyDimensions.rows,
-          cols: result.ptyDimensions.cols,
-        }),
-      );
-    }
+    this.applyPtyDimensions(session, session.getAuthorityDimensions());
   }
 
   @SubscribeMessage('terminal:image-begin')
@@ -1680,11 +1724,24 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     sessionId: string,
     tmuxSessionName: string,
     options?: { cols?: number; rows?: number },
-  ): Promise<void> {
-    if (this.ptyService.isStreaming(sessionId)) return;
-    const alive = await this.terminalIO.sessionExists({ name: tmuxSessionName });
-    if (!alive) return;
+  ): Promise<boolean> {
+    if (this.ptyService.isStreaming(sessionId)) return false;
     await this.ptyService.startStreaming(sessionId, tmuxSessionName, options);
+    return true;
+  }
+
+  private applyPtyDimensions(session: TerminalSession, dimensions?: Dimensions): void {
+    if (!dimensions) return;
+    const { sessionId } = session;
+    const current = this.ptyService.getDimensions(sessionId);
+    if (!current) return;
+    if (current.cols === dimensions.cols && current.rows === dimensions.rows) {
+      // The owner can select the same size as a redraw's temporary shrink.
+      this.ptyService.cancelRedraw(sessionId);
+      return;
+    }
+    session.suppressResizeActivity();
+    this.ptyService.resize(sessionId, dimensions.cols, dimensions.rows);
   }
 
   /**

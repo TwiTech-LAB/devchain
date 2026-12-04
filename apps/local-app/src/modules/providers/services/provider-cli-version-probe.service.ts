@@ -13,8 +13,7 @@ const PROVIDER_CLI_VERSION_PROBE_TIMEOUT_MS = 10_000;
 
 /**
  * Runs `<bin> --version` and returns the trimmed stdout. Successful results are
- * cached by binary file (realpath + mtime + size) and, for forks, invocation
- * path and helper context.
+ * cached by binary file (realpath + mtime + size) and, when supplied, invocation path and context.
  */
 @Injectable()
 export class ProviderCliVersionProbe {
@@ -42,13 +41,28 @@ export class ProviderCliVersionProbe {
     cwd: string,
   ): Promise<{ providerBinPath: string; cliVersion: string } | null> {
     const { env } = getProviderCliNoUpdateOptions(provider, helperEnv);
-    const executable = await resolveForkExecutable(binPath, env.PATH, cwd);
+    const executable = await resolveExecutable(binPath, env.PATH, cwd);
     if (!executable) return null;
     const cliVersion = await this.probeExecutable(provider, executable.realPath, env, {
       cwd,
       invocationPath: executable.entryPath,
     });
     return { providerBinPath: executable.entryPath, cliVersion };
+  }
+
+  async probeInContext(
+    provider: string,
+    entryPath: string,
+    sessionEnv: Readonly<Record<string, string>>,
+    cwd: string,
+    options?: { fresh?: boolean; displayPath?: string },
+  ): Promise<string> {
+    const { env } = getProviderCliNoUpdateOptions(provider, sessionEnv);
+    return this.probeExecutable(provider, await realpath(entryPath), env, {
+      ...options,
+      cwd,
+      invocationPath: entryPath,
+    });
   }
 
   private async probeExecutable(
@@ -59,7 +73,8 @@ export class ProviderCliVersionProbe {
       cwd,
       invocationPath = realPath,
       displayPath = invocationPath,
-    }: { cwd?: string; invocationPath?: string; displayPath?: string },
+      fresh = false,
+    }: { cwd?: string; invocationPath?: string; displayPath?: string; fresh?: boolean },
   ): Promise<string> {
     const { mtimeMs, size } = await stat(realPath);
     let key = `${provider}\0${realPath}\0${mtimeMs}\0${size}`;
@@ -75,7 +90,7 @@ export class ProviderCliVersionProbe {
     }
 
     const cached = this.cache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.version;
+    if (!fresh && cached && cached.expiresAt > Date.now()) return cached.version;
 
     const result = await this.executor.run({
       argv: [invocationPath, '--version'],
@@ -98,7 +113,19 @@ export class ProviderCliVersionProbe {
   }
 }
 
-async function resolveForkExecutable(
+/**
+ * The entry that a child process started with `helperPath` in `cwd` runs for `binPath`, or null
+ * when no entry is executable. The entry keeps its symlink name, which a version manager can read.
+ */
+export async function resolveExecutableEntry(
+  binPath: string,
+  helperPath: string | undefined,
+  cwd: string,
+): Promise<string | null> {
+  return (await resolveExecutable(binPath, helperPath, cwd))?.entryPath ?? null;
+}
+
+async function resolveExecutable(
   binPath: string,
   helperPath: string | undefined,
   cwd: string,

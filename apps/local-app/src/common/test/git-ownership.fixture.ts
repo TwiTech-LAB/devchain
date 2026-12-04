@@ -107,7 +107,7 @@ export async function startGitOwnership(
     vmAcquireMs?: number;
     vmGraceMs?: number;
     homeWrites?: Partial<typeof DEFAULT_HOME_GIT_WRITE_TIMINGS>;
-    stepDownSettleMs?: number;
+    homeHandover?: Partial<typeof DEFAULT_HOME_GIT_HANDOVER_TIMINGS>;
     recoverBackups?: boolean;
   } = {},
 ): Promise<GitOwnershipPair> {
@@ -142,10 +142,10 @@ export async function startGitOwnership(
         stepDownPollMs: 300,
         ...options.homeWrites,
       });
-      if (options.stepDownSettleMs !== undefined) {
+      if (options.homeHandover) {
         builder.overrideProvider(HOME_GIT_HANDOVER_TIMINGS).useValue({
           ...DEFAULT_HOME_GIT_HANDOVER_TIMINGS,
-          settleMs: options.stepDownSettleMs,
+          ...options.homeHandover,
         });
       }
     }

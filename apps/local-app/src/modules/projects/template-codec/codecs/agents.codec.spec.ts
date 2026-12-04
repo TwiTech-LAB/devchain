@@ -3,12 +3,47 @@ import type { CodecApplyRuntime } from '../template-section-codec';
 import { agentsCodec, buildExportAgents } from './agents.codec';
 import { createMockAgent } from '../../../../../test/factories/agent';
 
+// The codec creates the dictionary used for same-name matches, so its output verifies key safety.
+it('maps an agent named __proto__ to its persisted ID', async () => {
+  const ctx = new ImportContext({
+    selectedProfilesByFamily: {
+      profilesToCreate: [],
+      agentProfileMap: new Map(),
+      profileNameRemapMap: new Map(),
+      providerSubstitutions: new Map(),
+    },
+    profileIdMap: { 'source-profile': 'new-profile' },
+    selectionEligibleConfigLookupMap: new Map([['new-profile:default', 'config-id']]),
+  });
+  const createAgent = jest.fn().mockResolvedValue({ id: 'new-agent' });
+  const rt: CodecApplyRuntime = {
+    projectId: 'project',
+    storage: { createAgent } as unknown as CodecApplyRuntime['storage'],
+  };
+
+  await agentsCodec.apply(
+    [
+      {
+        name: '__proto__',
+        profileId: 'source-profile',
+        providerConfigName: 'default',
+        isProjectOwner: false,
+      },
+    ],
+    ctx,
+    'replace',
+    rt,
+  );
+
+  expect(Object.entries(ctx.get('agentNameToId'))).toEqual([['__proto__', 'new-agent']]);
+});
+
 // The codec boundary can reproduce a missing persisted option with another option still available.
 it('refuses to substitute an option for a preserved agent when the planned option cannot be bound', async () => {
   const ctx = new ImportContext({
     selectedProfilesByFamily: {
       profilesToCreate: [],
-      agentProfileMap: new Map([['planned-agent', 'source-profile']]),
+      agentProfileMap: new Map([['worker', 'source-profile']]),
       profileNameRemapMap: new Map(),
       providerSubstitutions: new Map(),
     },

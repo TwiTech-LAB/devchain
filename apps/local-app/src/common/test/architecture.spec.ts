@@ -498,7 +498,12 @@ describe('provider-seam', () => {
     'session-reader/services/transcript-watcher.service.ts',
     'sessions/services/provider-runtime-preparation/provider-runtime-preparation.service.ts',
     'sessions/services/sessions.service.ts',
+    'sessions/services/conversation-copy/conversation-copy.service.ts',
+    'sessions/services/conversation-copy/conversation-copy.errors.ts',
+    'sessions/services/session-tree.service.ts',
+    'sessions/services/session-tree-node.ts',
     'sessions/services/session-runtime/session-launch-pipeline.service.ts',
+    'sessions/services/session-runtime/session-runtime-starter.service.ts',
     'session-terminal-runtime/session-terminal-runtime.service.ts',
   ];
 
@@ -663,7 +668,12 @@ describe('Phase 7 architecture invariants', () => {
       join(MODULES_ROOT, 'worktrees', 'worktrees.service.external.spec.ts'),
       join(MODULES_ROOT, 'remotes', 'git-writes', 'home-git-recovery-refs.ts'),
       join(MODULES_ROOT, 'remotes', 'git-writes', 'home-git-recovery-refs.spec.ts'),
-      join(MODULES_ROOT, 'remotes', 'git-writes', 'git-ownership.two-instance.integration.spec.ts'),
+      join(
+        MODULES_ROOT,
+        'remotes',
+        'git-writes',
+        'git-ownership.recovery.two-instance.integration.spec.ts',
+      ),
     ]);
     const offenders = listTypeScriptFiles(SRC_ROOT).flatMap((file) => {
       const content = readText(file);

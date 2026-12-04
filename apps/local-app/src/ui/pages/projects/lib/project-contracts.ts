@@ -2,6 +2,7 @@ import type {
   FamilyAlternative,
   PreservationIssue,
   PreservationReview,
+  TemplateAgentBindingFailure,
 } from '@/common/project-preservation.contract';
 export type {
   FamilyAlternative,
@@ -11,6 +12,7 @@ export type {
 import type { ExportData, ManifestData } from '@devchain/shared';
 import type { PromptTransferCounts } from '@/common/prompt-transfer';
 import type { PromptReferenceValidationFailure } from '@/common/prompt-references';
+import type { ReviewedScheduleDeletions } from '@/common/project-replace.contract';
 
 export interface AgentOverridePayload {
   agentName: string;
@@ -38,8 +40,6 @@ export interface SetupPreviewProviderSummary {
   agentCount: number;
 }
 
-export type SetupPreviewFamilyAlternative = FamilyAlternative;
-
 export interface SetupPreviewPresetCoverage {
   presetName: string;
   referencedProviders: string[];
@@ -51,7 +51,7 @@ export interface SetupPreviewPresetCoverage {
 export interface SetupPreviewResponse {
   payload: ExportData;
   providerSummary: SetupPreviewProviderSummary[];
-  familyAlternatives: SetupPreviewFamilyAlternative[];
+  familyAlternatives: FamilyAlternative[];
   presetProviderCoverage: SetupPreviewPresetCoverage[];
   localAvailability: { installedProviders: Array<{ id: string; name: string }> };
 }
@@ -164,7 +164,25 @@ export type ImportReadinessIssue =
   | {
       code: 'selected_profiles_unavailable';
       message: string;
-      details: { providerNames: string[] };
+      details: {
+        providerNames: string[];
+        profiles?: Array<{ profileName: string; missingProviders: string[] }>;
+      };
+    }
+  | {
+      code: 'duplicate_profile_families';
+      message: string;
+      details: { familySlugs: string[] };
+    }
+  | {
+      code: 'ambiguous_profile_options';
+      message: string;
+      details: { profiles: Array<{ profileName: string; configNames: string[] }> };
+    }
+  | {
+      code: 'agent_binding_unavailable';
+      message: string;
+      details: { agents: TemplateAgentBindingFailure[] };
     }
   | {
       code: 'active_sessions';
@@ -175,6 +193,11 @@ export type ImportReadinessIssue =
       code: 'duplicate_agent_names';
       message: string;
       details: { agentNames: string[] };
+    }
+  | {
+      code: 'template_plan_failed';
+      message: string;
+      details?: Record<string, unknown>;
     };
 
 export interface ImportReadiness {
@@ -186,6 +209,7 @@ export interface ProjectPreMutationFailure {
   preservationPlan?: PreservationReview;
   success: false;
   mutationStarted: false;
+  code?: string;
   error: string;
   readiness?: ImportReadiness;
   promptReferenceValidation?: ProjectPromptReferenceFailure['promptReferenceValidation'];
@@ -246,12 +270,15 @@ export interface ImportDryRunSuccess {
   promptReferenceValidation?: ProjectPromptReferenceFailure['promptReferenceValidation'];
   missingProviders: string[];
   unmatchedStatuses?: Array<{ id: string; label: string; color: string; epicCount: number }>;
+  deletedSchedules?: Array<{ id: string; name: string; titleTemplate: string }>;
   templateStatuses?: Array<{ label: string; color: string }>;
   counts: { toImport: Record<string, number>; toDelete: Record<string, number> };
   promptTransfer?: PromptTransferCounts;
 }
 
 export type ImportDryRunResponse = ImportDryRunSuccess;
+
+export type ConfiguredReplaceCommitInput = Record<string, unknown> & ReviewedScheduleDeletions;
 
 export interface ImportProjectSuccess {
   preservationPlan?: PreservationReview;
@@ -260,6 +287,7 @@ export interface ImportProjectSuccess {
   mappings: Record<string, Record<string, string>>;
   initialPromptSet?: boolean;
   message?: string;
+  warnings?: Array<{ effect: string; message: string }>;
   provisioningWarnings?: ProvisioningWarning[];
   promptTransfer?: PromptTransferCounts;
 }
@@ -277,6 +305,7 @@ export interface UpgradeProjectFailure {
   preservationPlan?: PreservationReview;
   success: false;
   error?: string;
+  code?: string;
   mutationStarted?: boolean;
   promptReferenceValidation?: ProjectPromptReferenceFailure['promptReferenceValidation'];
   restored?: boolean;

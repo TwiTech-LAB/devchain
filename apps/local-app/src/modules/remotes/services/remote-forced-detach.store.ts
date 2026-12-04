@@ -9,7 +9,11 @@ import { TransactionRunner } from '../../storage/db/transaction-runner';
 
 const SETTINGS_KEY = 'remotes.forcedDetachTombstones';
 const TombstonesSchema = z.array(
-  z.object({ remoteId: z.string().uuid(), projectId: z.string().min(1) }),
+  z.object({
+    remoteId: z.string().uuid(),
+    projectId: z.string().min(1),
+    gitAdmissionClosed: z.literal(true).optional(),
+  }),
 );
 export type ForcedDetachTombstone = z.infer<typeof TombstonesSchema>[number];
 
@@ -38,11 +42,21 @@ export class RemoteForcedDetachStore {
     return remoteId ? tombstones.filter((entry) => entry.remoteId === remoteId) : tombstones;
   }
 
-  async record(remoteId: string, projectId: string): Promise<void> {
+  async record(remoteId: string, projectId: string, gitAdmissionClosed: boolean): Promise<void> {
     await this.transactions.runImmediateQueued(() => {
       const pending = this.pending();
-      if (!pending.some((entry) => entry.remoteId === remoteId && entry.projectId === projectId))
-        this.write([...pending, { remoteId, projectId }]);
+      const existing = pending.find(
+        (entry) => entry.remoteId === remoteId && entry.projectId === projectId,
+      );
+      if (!existing) {
+        this.write([
+          ...pending,
+          { remoteId, projectId, ...(gitAdmissionClosed && { gitAdmissionClosed: true }) },
+        ]);
+      } else if (gitAdmissionClosed && !existing.gitAdmissionClosed) {
+        existing.gitAdmissionClosed = true;
+        this.write(pending);
+      }
     });
   }
 
@@ -53,6 +67,18 @@ export class RemoteForcedDetachStore {
           (entry) => entry.remoteId !== remoteId || entry.projectId !== projectId,
         ),
       );
+    });
+  }
+
+  async clearGitReopen(remoteId: string, projectId: string): Promise<void> {
+    await this.transactions.runImmediateQueued(() => {
+      const pending = this.pending();
+      const entry = pending.find(
+        (item) => item.remoteId === remoteId && item.projectId === projectId,
+      );
+      if (!entry?.gitAdmissionClosed) return;
+      delete entry.gitAdmissionClosed;
+      this.write(pending);
     });
   }
 

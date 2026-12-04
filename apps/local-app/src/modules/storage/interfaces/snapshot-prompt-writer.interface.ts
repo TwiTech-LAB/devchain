@@ -6,6 +6,7 @@ import type { CreatePrompt, Prompt } from '../models/domain.models';
  */
 export interface SnapshotPromptWriter {
   createPromptFromSnapshot(data: CreatePrompt): Promise<Prompt>;
+  createPromptFromSnapshotInTransaction(data: CreatePrompt): Prompt;
 }
 
 export const SNAPSHOT_PROMPT_WRITER = Symbol('SNAPSHOT_PROMPT_WRITER');

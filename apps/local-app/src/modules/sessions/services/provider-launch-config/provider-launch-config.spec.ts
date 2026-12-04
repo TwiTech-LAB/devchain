@@ -444,7 +444,7 @@ describe('ProviderLaunchConfig.resolve', () => {
       return {
         providerName: 'copilot',
         launchUnsetEnv: ['COPILOT_HOME'],
-        launchRejectEnv: ['COPILOT_HOME'],
+        launchRejectEnv: ['COPILOT_HOME', 'HOME'],
         buildLaunchArgs: jest.fn().mockReturnValue({ argv: [] }),
       } as unknown as LaunchConfigInput['adapter'];
     }
@@ -470,6 +470,31 @@ describe('ProviderLaunchConfig.resolve', () => {
         processEnv.restore();
       }
     });
+
+    // Save point, Fork and Roll back all build this helper environment.
+    it("keeps this process's HOME in the fork helper environment of the real adapter", () => {
+      const processEnv = jest.replaceProperty(process, 'env', {
+        ...process.env,
+        HOME: '/home/service',
+        COPILOT_HOME: '/tmp/inherited-store',
+      });
+      try {
+        const env = buildForkHelperEnv(new CopilotAdapter({} as never, {} as never), {});
+        expect(env.HOME).toBe('/home/service');
+        expect(env).not.toHaveProperty('COPILOT_HOME');
+      } finally {
+        processEnv.restore();
+      }
+    });
+
+    it.each(['COPILOT_HOME', 'HOME'])(
+      'rejects a configured %s in the fork helper environment',
+      (key) => {
+        expect(() =>
+          buildForkHelperEnv(new CopilotAdapter({} as never, {} as never), { [key]: '/tmp/x' }),
+        ).toThrow(new RegExp(`^${key} is not supported`));
+      },
+    );
 
     it.each(['providerEnv', 'configEnv'] as const)(
       'rejects explicit COPILOT_HOME in %s',

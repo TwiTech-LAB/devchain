@@ -17,6 +17,13 @@ The page harness at `apps/local-app/src/ui/pages/cloud/testing/remote-vm-section
 supplies the API through `RemoteVmApiProvider` and handles router, query-client and socket setup.
 `in-memory-remote-vm-api.spec.ts` checks the fake's own contracts in the UI Jest project.
 
+## Test IntersectionObserver
+
+`intersection-observer.ts` exports `installIntersectionObserver()` for UI suites, because jsdom
+has no `IntersectionObserver`. Like a browser, each observer reports a target's state after
+`observe()`. Every target starts out of view. `putInView(container)` puts the targets inside
+`container` in view and reports them. Call `restore()` after each test.
+
 ## Test Database Utilities
 
 The `test-db.ts` module provides utilities for managing a temporary SQLite database for tests.

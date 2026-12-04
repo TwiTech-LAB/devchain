@@ -2,28 +2,35 @@ import type { ReplicaExternalTaskLinkRow } from '@devchain/shared';
 import type {
   DeliveredIntegrationsResult,
   DeliveredLinkSync,
+  EpicAgentCascadeUpdateResult,
+  EpicExternalTaskChange,
+  EpicExternalTaskOutcome,
   FactualEventFactory,
   IntegrationStorage,
+  LinkedEpicUpdateEventFactories,
+  LinkedEpicUpdateInput,
   VerifyIntegrationCredentials,
 } from '../../interfaces/storage.interface';
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import {
   AppError,
   ConflictError,
   NotFoundError,
+  OptimisticLockError,
+  ProjectionLockCoverageError,
   StorageError,
   ValidationError,
   VaultUnavailableError,
 } from '../../../../common/errors/error-types';
 import {
   epics,
-  externalEstimateLogStates,
   externalManagedSubtaskLinks,
   externalTaskLinks,
   integrationConnections,
   projects,
 } from '../../db/schema';
+import { isOrdinaryExternalTaskLink } from '../../models/domain.models';
 import type {
   CreateExternalTaskLink,
   DeliveredIntegrationConnection,
@@ -44,10 +51,9 @@ import type {
   ReplaceIntegrationConnection,
   VaultStoreMigrationResult,
 } from '../../models/domain.models';
-import { isOrdinaryExternalTaskLink } from '../../models/domain.models';
 import { closeLinkReleaseAttempt, openLinkReleaseAttempt } from '../helpers/pending-link-releases';
 import { isSqliteUniqueConstraint } from '../helpers/storage-helpers';
-import { externalImportIdempotencyKey } from '../helpers/external-import-key';
+import { ProjectLinkSet, ProjectLinkSetRefusal } from '../helpers/project-link-set';
 import {
   assertLinkProjectSeeded,
   markLinkProjectsSeeded,
@@ -64,17 +70,8 @@ import {
   type StoredSecretCodec,
 } from '../stored-secret-codec';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
+import type { EpicStorageDelegate } from './epic.delegate';
 import type { PreparedEvent } from '../../../events/services/durable-event-registry.service';
-
-/** Recognition links belong to managed sync; no unlink removes one. */
-function managedLinkRefusal(epicId: string, linkId: string): AppError {
-  return new AppError(
-    'This link belongs to a managed subtask; managed sync removes it.',
-    'EXTERNAL_TASK_LINK_MANAGED',
-    409,
-    { epicId, linkId },
-  );
-}
 
 function credentialBinding(connectionId: string): StoredSecretBinding {
   return {
@@ -98,8 +95,9 @@ const CONNECTION_STATE_COLUMNS = {
 };
 
 export interface IntegrationStorageDelegateDependencies {
-  createEpicWithinTransaction: (data: CreateEpicWithExternalTaskLink['epic']) => Promise<Epic>;
-  getEpic: (id: string) => Promise<Epic>;
+  createEpicInTransaction: (data: CreateEpicWithExternalTaskLink['epic']) => Epic;
+  getEpicSync: (id: string) => Epic;
+  updateEpicInTransaction: EpicStorageDelegate['updateEpicWithOptionalCascadeInTransaction'];
   appendEvent: (event: PreparedEvent) => void;
   handleConnectionMutation: (
     connectionId: string,
@@ -134,9 +132,10 @@ export class IntegrationStorageDelegate
       | 'updateIntegrationConnectionSyncSetting'
       | 'updateIntegrationConnectionSyncSettingById'
       | 'createExternalTaskLink'
-      | 'createRemoteProjectExternalTaskLink'
       | 'setEpicExternalTaskLink'
       | 'deleteExternalTaskLink'
+      | 'listProjectionIdsReleasedByEpicLinkChange'
+      | 'updateLinkedEpic'
       | 'createEpicWithExternalTaskLink'
       | 'importHostedExternalTask'
       | 'findExternalTaskLink'
@@ -146,12 +145,15 @@ export class IntegrationStorageDelegate
       | 'listExternalTaskLinksForEpics'
     >
 {
+  private readonly linkSet: ProjectLinkSet;
+
   constructor(
     context: StorageDelegateContext,
     private readonly codec: StoredSecretCodec,
     private readonly dependencies: IntegrationStorageDelegateDependencies,
   ) {
     super(context);
+    this.linkSet = new ProjectLinkSet(context.rawClient);
   }
 
   async replaceIntegrationConnection(
@@ -702,7 +704,11 @@ export class IntegrationStorageDelegate
   }
 
   async createExternalTaskLink(data: CreateExternalTaskLink): Promise<ExternalTaskLink> {
-    const normalized = await this.normalizeLinkInput(data);
+    return this.insertExternalTaskLink(data);
+  }
+
+  private insertExternalTaskLink(data: CreateExternalTaskLink): ExternalTaskLink {
+    const normalized = this.normalizeLinkInput(data);
     const link: ExternalTaskLink = {
       ...normalized,
       id: randomUUID(),
@@ -710,7 +716,7 @@ export class IntegrationStorageDelegate
       updatedAt: new Date().toISOString(),
     };
     try {
-      await this.db.insert(externalTaskLinks).values(link);
+      this.db.insert(externalTaskLinks).values(link).run();
     } catch (error) {
       if (isSqliteUniqueConstraint(error)) {
         throw new ConflictError('External task is already linked to this project.', {
@@ -725,10 +731,98 @@ export class IntegrationStorageDelegate
     return link;
   }
 
-  async createRemoteProjectExternalTaskLink(
-    data: CreateExternalTaskLink,
-  ): Promise<ExternalTaskLink> {
-    return this.createExternalTaskLink(data);
+  createRemoteProjectExternalTaskLinkInTransaction(data: CreateExternalTaskLink): ExternalTaskLink {
+    this.txRunner.assertActiveOwnership();
+    return this.insertExternalTaskLink(data);
+  }
+
+  async listProjectionIdsReleasedByEpicLinkChange(
+    epicId: string,
+    change: EpicExternalTaskChange,
+  ): Promise<string[]> {
+    return this.listProjectionIdsReleasedByEpicLinkChangeSync(epicId, change);
+  }
+
+  private listProjectionIdsReleasedByEpicLinkChangeSync(
+    epicId: string,
+    change: EpicExternalTaskChange,
+  ): string[] {
+    const projections = externalManagedSubtaskLinks;
+    let scope = eq(projections.epicIdSnapshot, epicId);
+    if ('clear' in change) {
+      const links = this.listExternalTaskLinksForEpicSync(epicId);
+      const link = change.linkId
+        ? links.find((candidate) => candidate.id === change.linkId)
+        : links.find(isOrdinaryExternalTaskLink);
+      if (!link) return [];
+      scope = eq(projections.parentSourceLinkIdSnapshot, link.id);
+    }
+    return this.db
+      .select({ id: projections.id })
+      .from(projections)
+      .where(scope)
+      .orderBy(asc(projections.createdAt), asc(projections.id))
+      .all()
+      .map(({ id }) => id);
+  }
+
+  updateLinkedEpic(
+    input: LinkedEpicUpdateInput,
+    events: LinkedEpicUpdateEventFactories,
+  ): Promise<EpicAgentCascadeUpdateResult & { externalTask: EpicExternalTaskOutcome }> {
+    const { epicId, data, expectedVersion, change, lockedProjectionIds, linkOptions } = input;
+    return this.txRunner.runImmediateQueuedOrJoin(() => {
+      const lockedIds = new Set(lockedProjectionIds);
+      const unlocked = this.listProjectionIdsReleasedByEpicLinkChangeSync(epicId, change).filter(
+        (id) => !lockedIds.has(id),
+      );
+      if (unlocked.length > 0) throw new ProjectionLockCoverageError(unlocked);
+
+      const current = this.db
+        .select({ projectId: epics.projectId, version: epics.version })
+        .from(epics)
+        .where(eq(epics.id, epicId))
+        .get();
+      if (!current) throw new NotFoundError('Epic', epicId);
+      // A stale unlink reports a version conflict even when its link has since changed.
+      if (current.version !== expectedVersion) {
+        throw new OptimisticLockError('Epic', epicId, {
+          expectedVersion,
+          actualVersion: current.version,
+        });
+      }
+      this.writeGate?.assertWritable(current.projectId);
+      if (data.projectId !== undefined) this.writeGate?.assertWritable(data.projectId);
+
+      const externalTask: EpicExternalTaskOutcome =
+        'clear' in change
+          ? {
+              change: 'clear',
+              ...this.deleteExternalTaskLinkInTransaction(
+                epicId,
+                change.linkId ?? null,
+                events.link,
+                linkOptions,
+              ),
+            }
+          : {
+              change: 'set',
+              ...this.setEpicExternalTaskLinkInTransaction(
+                epicId,
+                change.set,
+                events.link,
+                linkOptions,
+              ),
+            };
+      const result = this.dependencies.updateEpicInTransaction(
+        epicId,
+        data,
+        expectedVersion,
+        input.clearSubEpicAgents,
+        (updated, previous) => events.epic(updated, previous, externalTask),
+      );
+      return { ...result, externalTask };
+    });
   }
 
   async setEpicExternalTaskLink(
@@ -737,6 +831,18 @@ export class IntegrationStorageDelegate
     eventFactory?: (link: ExternalTaskLink) => PreparedEvent | null,
     options: ExternalTaskLinkWriteOptions = {},
   ): Promise<ExternalTaskLinkChangeResult> {
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.setEpicExternalTaskLinkInTransaction(epicId, input, eventFactory, options),
+    );
+  }
+
+  setEpicExternalTaskLinkInTransaction(
+    epicId: string,
+    input: ExternalTaskLinkInput,
+    eventFactory?: (link: ExternalTaskLink) => PreparedEvent | null,
+    options: ExternalTaskLinkWriteOptions = {},
+  ): ExternalTaskLinkChangeResult {
+    this.txRunner.assertActiveOwnership();
     const remoteScopeKey = input.remoteScopeKey.trim();
     const remoteTaskId = input.remoteTaskId.trim();
     if (!epicId.trim() || !remoteScopeKey || !remoteTaskId) {
@@ -749,120 +855,48 @@ export class IntegrationStorageDelegate
     ) {
       throw new ValidationError('External task source snapshot must be an object.');
     }
-    return this.txRunner.runImmediateQueuedOrJoin(() => {
-      const epic = this.db
-        .select({ projectId: epics.projectId })
-        .from(epics)
-        .where(eq(epics.id, epicId))
-        .get();
-      if (!epic) {
-        throw new NotFoundError('Epic', epicId);
-      }
-      if (options.vmHosted) assertLinkProjectSeeded(this.rawClient, epic.projectId);
-      const connection = this.db
-        .select(CONNECTION_STATE_COLUMNS)
-        .from(integrationConnections)
-        .where(eq(integrationConnections.id, input.connectionId))
-        .get();
-      if (
-        !connection ||
-        connection.projectId !== epic.projectId ||
-        connection.provider !== input.provider ||
-        connection.generation !== input.connectionGeneration
-      ) {
-        throw new AppError(
-          'The integration connection changed after the remote task was read; try again.',
-          'INTEGRATION_CONNECTION_CHANGED',
-          409,
-          { provider: input.provider, retryable: true },
-        );
-      }
-
-      const ordinary = this.listEpicLinksSync(epicId).find(isOrdinaryExternalTaskLink);
-      if (
-        ordinary &&
-        ordinary.provider === input.provider &&
-        ordinary.remoteScopeKey === remoteScopeKey &&
-        ordinary.remoteTaskId === remoteTaskId &&
-        this.isDetachedSync(ordinary)
-      ) {
-        // The link keeps its id, so a pending estimate on this task stays
-        // attached and can be resolved through the new connection.
-        const rebound: ExternalTaskLink = {
-          ...ordinary,
-          connectionId: connection.id,
-          updatedAt: new Date().toISOString(),
-        };
-        this.db
-          .update(externalTaskLinks)
-          .set({ connectionId: rebound.connectionId, updatedAt: rebound.updatedAt })
-          .where(eq(externalTaskLinks.id, ordinary.id))
-          .run();
-        const event = eventFactory?.(rebound);
-        if (event) {
-          this.dependencies.appendEvent(event);
-        }
-        return {
-          link: rebound,
-          releasedManagedLinkIds: [],
-          rebound: true,
-          ...this.receiptFor(options, 'set', rebound),
-        };
-      }
-      if (ordinary) {
-        throw new AppError(
-          'This epic is already linked to an external task; unlink it first.',
-          'EPIC_ALREADY_LINKED',
-          409,
-          { epicId, linkId: ordinary.id },
-        );
-      }
-      const { releasedManagedLinkIds, removedLinks } = this.releaseManagedProjectionsSync(
-        eq(externalManagedSubtaskLinks.epicIdSnapshot, epicId),
+    const projectId = this.linkEpicProjectId(epicId, options);
+    const connection = this.db
+      .select(CONNECTION_STATE_COLUMNS)
+      .from(integrationConnections)
+      .where(eq(integrationConnections.id, input.connectionId))
+      .get();
+    if (
+      !connection ||
+      connection.projectId !== projectId ||
+      connection.provider !== input.provider ||
+      connection.generation !== input.connectionGeneration
+    ) {
+      throw new AppError(
+        'The integration connection changed after the remote task was read; try again.',
+        'INTEGRATION_CONNECTION_CHANGED',
+        409,
+        { provider: input.provider, retryable: true },
       );
-      const taken = this.db
-        .select({ id: externalTaskLinks.id, epicId: externalTaskLinks.epicId })
-        .from(externalTaskLinks)
-        .where(
-          and(
-            eq(externalTaskLinks.projectId, epic.projectId),
-            eq(externalTaskLinks.provider, input.provider),
-            eq(externalTaskLinks.remoteScopeKey, remoteScopeKey),
-            eq(externalTaskLinks.remoteTaskId, remoteTaskId),
-          ),
-        )
-        .get();
-      if (taken) {
-        throw new AppError(
-          'The external task is already linked to an epic in this project.',
-          'EXTERNAL_TASK_ALREADY_LINKED',
-          409,
-          { epicId: taken.epicId, linkId: taken.id },
-        );
-      }
+    }
 
-      const now = new Date().toISOString();
-      const link: ExternalTaskLink = {
-        id: randomUUID(),
-        epicId,
-        projectId: epic.projectId,
-        connectionId: connection.id,
-        provider: input.provider,
-        remoteScopeKey,
-        remoteTaskId,
-        sourceSnapshot: input.sourceSnapshot,
-        createdAt: now,
-        updatedAt: now,
-      };
-      this.db.insert(externalTaskLinks).values(link).run();
-      // After the insert: linking the epic to its own managed subtask keeps that task linked.
-      this.assertNoPendingEstimateSync(removedLinks);
-      const event = eventFactory?.(link);
-      if (event) {
-        this.dependencies.appendEvent(event);
-      }
-      return { link, releasedManagedLinkIds, ...this.receiptFor(options, 'set', link) };
-    });
+    const { link, releasedManagedLinkIds, rebound } = this.applyLinkSet(() =>
+      this.linkSet.set(
+        { epicId, projectId },
+        {
+          connectionId: connection.id,
+          provider: input.provider,
+          remoteScopeKey,
+          remoteTaskId,
+          sourceSnapshot: input.sourceSnapshot,
+        },
+      ),
+    );
+    const event = eventFactory?.(link);
+    if (event) {
+      this.dependencies.appendEvent(event);
+    }
+    return {
+      link,
+      releasedManagedLinkIds,
+      ...(rebound ? { rebound } : {}),
+      ...this.receiptFor(options, 'set', link),
+    };
   }
 
   async deleteExternalTaskLink(
@@ -871,59 +905,41 @@ export class IntegrationStorageDelegate
     eventFactory?: (link: ExternalTaskLink) => PreparedEvent | null,
     options: ExternalTaskLinkWriteOptions = {},
   ): Promise<ExternalTaskLinkChangeResult> {
-    return this.txRunner.runImmediateQueuedOrJoin(() => {
-      const epic = this.db
-        .select({ projectId: epics.projectId })
-        .from(epics)
-        .where(eq(epics.id, epicId))
-        .get();
-      if (!epic) {
-        throw new NotFoundError('Epic', epicId);
-      }
-      if (options.vmHosted) assertLinkProjectSeeded(this.rawClient, epic.projectId);
-      const links = this.listEpicLinksSync(epicId);
-      const link = linkId
-        ? links.find((candidate) => candidate.id === linkId)
-        : links.find(isOrdinaryExternalTaskLink);
-      if (!link) {
-        if (linkId) {
-          throw new AppError(
-            'This epic is no longer linked to that task; refresh and try again.',
-            'EXTERNAL_TASK_LINK_STALE',
-            409,
-            { epicId, linkId },
-          );
-        }
-        throw new AppError('This epic is not linked to an external task.', 'EPIC_NOT_LINKED', 409, {
-          epicId,
-        });
-      }
-      if (!isOrdinaryExternalTaskLink(link)) throw managedLinkRefusal(epicId, link.id);
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.deleteExternalTaskLinkInTransaction(epicId, linkId, eventFactory, options),
+    );
+  }
 
-      const { releasedManagedLinkIds, removedLinks } = this.releaseManagedProjectionsSync(
-        eq(externalManagedSubtaskLinks.parentSourceLinkIdSnapshot, link.id),
-      );
-      this.db.delete(externalTaskLinks).where(eq(externalTaskLinks.id, link.id)).run();
-      // An import's key finds an epic it never linked; after an unlink of that task it must
-      // not. The key travels with the epic, so an unlink at home retires it too. Only this
-      // task's key goes: an unfinished import of another task keeps its own.
-      this.rawClient
-        .prepare(
-          `UPDATE epics SET data = json_remove(data, '$.idempotencyKey'), updated_at = ?
-           WHERE id = ? AND json_extract(data, '$.idempotencyKey') = ?`,
-        )
-        .run(
-          new Date().toISOString(),
-          epicId,
-          externalImportIdempotencyKey(link.provider, link.remoteScopeKey, link.remoteTaskId),
-        );
-      this.assertNoPendingEstimateSync([link, ...removedLinks]);
-      const event = eventFactory?.(link);
-      if (event) {
-        this.dependencies.appendEvent(event);
-      }
-      return { link, releasedManagedLinkIds, ...this.receiptFor(options, 'release', link) };
-    });
+  /** Returns the epic's project; a VM-hosted link write also needs that project seeded. */
+  private linkEpicProjectId(epicId: string, options: ExternalTaskLinkWriteOptions): string {
+    const epic = this.db
+      .select({ projectId: epics.projectId })
+      .from(epics)
+      .where(eq(epics.id, epicId))
+      .get();
+    if (!epic) {
+      throw new NotFoundError('Epic', epicId);
+    }
+    if (options.vmHosted) assertLinkProjectSeeded(this.rawClient, epic.projectId);
+    return epic.projectId;
+  }
+
+  deleteExternalTaskLinkInTransaction(
+    epicId: string,
+    linkId: string | null,
+    eventFactory?: (link: ExternalTaskLink) => PreparedEvent | null,
+    options: ExternalTaskLinkWriteOptions = {},
+  ): ExternalTaskLinkChangeResult {
+    this.txRunner.assertActiveOwnership();
+    this.linkEpicProjectId(epicId, options);
+    const { link, releasedManagedLinkIds } = this.applyLinkSet(() =>
+      this.linkSet.unlink(epicId, linkId),
+    );
+    const event = eventFactory?.(link);
+    if (event) {
+      this.dependencies.appendEvent(event);
+    }
+    return { link, releasedManagedLinkIds, ...this.receiptFor(options, 'release', link) };
   }
 
   /** Home replays the receipt to release the managed projections the VM never holds. */
@@ -935,149 +951,20 @@ export class IntegrationStorageDelegate
     return options.vmHosted ? { receiptId: writeLinkReceipt(this.rawClient, kind, link) } : {};
   }
 
-  /** A disconnect leaves the link's connection unset; a dangling id counts too. */
-  private isDetachedSync(link: ExternalTaskLink): boolean {
-    if (link.connectionId === null) {
-      return true;
-    }
-    return !this.db
-      .select({ id: integrationConnections.id })
-      .from(integrationConnections)
-      .where(eq(integrationConnections.id, link.connectionId))
-      .get();
-  }
-
-  private listEpicLinksSync(epicId: string): ExternalTaskLink[] {
-    return this.db
-      .select()
-      .from(externalTaskLinks)
-      .where(eq(externalTaskLinks.epicId, epicId))
-      .orderBy(asc(externalTaskLinks.createdAt), asc(externalTaskLinks.id))
-      .all() as ExternalTaskLink[];
-  }
-
-  /**
-   * Refuses a write that leaves a remote task with a pending estimate
-   * operation but no link in its project: resolving that operation needs the
-   * link. Run it after every link change of the write, inside its transaction.
-   * Settled estimate history is never touched.
-   */
-  private assertNoPendingEstimateSync(
-    removedLinks: readonly ExternalTaskLink[],
-    /** Links still stored that the caller's write would delete, for a check before it. */
-    alsoRemoved: ReadonlySet<string> = new Set(),
-  ): void {
-    for (const removed of removedLinks) {
-      const identity = and(
-        eq(externalTaskLinks.projectId, removed.projectId),
-        eq(externalTaskLinks.provider, removed.provider),
-        eq(externalTaskLinks.remoteScopeKey, removed.remoteScopeKey),
-        eq(externalTaskLinks.remoteTaskId, removed.remoteTaskId),
-        alsoRemoved.size > 0 ? notInArray(externalTaskLinks.id, [...alsoRemoved]) : undefined,
-      );
-      if (
-        this.db.select({ id: externalTaskLinks.id }).from(externalTaskLinks).where(identity).get()
-      ) {
-        continue;
+  private applyLinkSet<T>(change: () => T): T {
+    try {
+      return change();
+    } catch (error) {
+      if (error instanceof ProjectLinkSetRefusal) {
+        throw new AppError(error.message, error.code, 409, error.details);
       }
-      const pending = this.db
-        .select({ operationId: externalEstimateLogStates.pendingOperationId })
-        .from(externalEstimateLogStates)
-        .where(
-          and(
-            eq(externalEstimateLogStates.projectId, removed.projectId),
-            eq(externalEstimateLogStates.provider, removed.provider),
-            eq(externalEstimateLogStates.remoteScopeKey, removed.remoteScopeKey),
-            eq(externalEstimateLogStates.remoteTaskId, removed.remoteTaskId),
-            isNotNull(externalEstimateLogStates.pendingOperationId),
-          ),
-        )
-        .get();
-      if (pending?.operationId) {
-        const remoteKey =
-          typeof removed.sourceSnapshot.remoteKey === 'string' && removed.sourceSnapshot.remoteKey
-            ? removed.sourceSnapshot.remoteKey
-            : removed.remoteTaskId;
-        throw new AppError(
-          `Task ${remoteKey} has a pending time estimate. Verify or resolve it on its epic first, then change the link.`,
-          'EXTERNAL_TASK_ESTIMATE_PENDING',
-          409,
-          { epicId: removed.epicId, remoteKey, operationId: pending.operationId },
-        );
-      }
+      throw error;
     }
-  }
-
-  /**
-   * Forgets managed projections without any vendor call: their remote
-   * subtasks stay as they are. Deletes each projection's recognition link
-   * with it, so managed sync never sees the subtask again.
-   */
-  private releaseManagedProjectionsSync(condition: SQL | undefined): {
-    releasedManagedLinkIds: string[];
-    removedLinks: ExternalTaskLink[];
-  } {
-    const rows = this.managedProjectionsSync(condition);
-    const removedLinks: ExternalTaskLink[] = [];
-    for (const row of rows) {
-      if (row.remoteTaskId) {
-        const recognitionLinks = this.recognitionLinksSync({
-          ...row,
-          remoteTaskId: row.remoteTaskId,
-        });
-        for (const recognition of recognitionLinks) {
-          this.db.delete(externalTaskLinks).where(eq(externalTaskLinks.id, recognition.id)).run();
-        }
-        removedLinks.push(...recognitionLinks);
-      }
-      this.db
-        .delete(externalManagedSubtaskLinks)
-        .where(eq(externalManagedSubtaskLinks.id, row.id))
-        .run();
-    }
-    return { releasedManagedLinkIds: rows.map((row) => row.id), removedLinks };
-  }
-
-  private managedProjectionsSync(condition: SQL | undefined) {
-    return this.db
-      .select({
-        id: externalManagedSubtaskLinks.id,
-        epicIdSnapshot: externalManagedSubtaskLinks.epicIdSnapshot,
-        provider: externalManagedSubtaskLinks.provider,
-        remoteScopeKey: externalManagedSubtaskLinks.remoteScopeKey,
-        remoteTaskId: externalManagedSubtaskLinks.remoteTaskId,
-      })
-      .from(externalManagedSubtaskLinks)
-      .where(condition)
-      .orderBy(asc(externalManagedSubtaskLinks.id))
-      .all();
-  }
-
-  /** The recognition links of one managed projection: the projected epic's managed links. */
-  private recognitionLinksSync(projection: {
-    epicIdSnapshot: string;
-    provider: IntegrationProvider;
-    remoteScopeKey: string;
-    remoteTaskId: string;
-  }): ExternalTaskLink[] {
-    return this.db
-      .select()
-      .from(externalTaskLinks)
-      .where(
-        and(
-          eq(externalTaskLinks.epicId, projection.epicIdSnapshot),
-          eq(externalTaskLinks.provider, projection.provider),
-          eq(externalTaskLinks.remoteScopeKey, projection.remoteScopeKey),
-          eq(externalTaskLinks.remoteTaskId, projection.remoteTaskId),
-          sql`json_extract(${externalTaskLinks.sourceSnapshot}, '$.managedProjectionId') IS NOT NULL`,
-        ),
-      )
-      .all() as ExternalTaskLink[];
   }
 
   async beginExternalLinkRelease(epicId: string, linkId: string): Promise<string | null> {
     return this.txRunner.runImmediateQueuedOrJoin(() => {
-      const tasks = this.externalLinkReleaseTasksSync(epicId, linkId);
+      const tasks = this.previewExternalLinkRelease(epicId, linkId);
       const projectId = tasks[0]?.projectId;
       return projectId
         ? openLinkReleaseAttempt(this.rawClient, linkId, { projectId, epicId, tasks })
@@ -1095,29 +982,15 @@ export class IntegrationStorageDelegate
     epicId: string,
     linkId: string,
   ): Promise<ExternalEstimateLogIdentity[]> {
-    return this.externalLinkReleaseTasksSync(epicId, linkId);
+    return this.previewExternalLinkRelease(epicId, linkId);
   }
 
-  private externalLinkReleaseTasksSync(
+  private previewExternalLinkRelease(
     epicId: string,
     linkId: string,
   ): ExternalEstimateLogIdentity[] {
-    const link = this.listEpicLinksSync(epicId).find((candidate) => candidate.id === linkId);
-    if (!link) return [];
-    // Home owns recognition links; the VM has none to unlink. Refuse before an attempt opens.
-    if (!isOrdinaryExternalTaskLink(link)) throw managedLinkRefusal(epicId, linkId);
-    const removed = [link];
-    for (const projection of this.managedProjectionsSync(
-      eq(externalManagedSubtaskLinks.parentSourceLinkIdSnapshot, link.id),
-    )) {
-      if (projection.remoteTaskId) {
-        removed.push(
-          ...this.recognitionLinksSync({ ...projection, remoteTaskId: projection.remoteTaskId }),
-        );
-      }
-    }
-    this.assertNoPendingEstimateSync(removed, new Set(removed.map((candidate) => candidate.id)));
-    return removed.map(({ projectId, provider, remoteScopeKey, remoteTaskId }) => ({
+    const { removedLinks } = this.applyLinkSet(() => this.linkSet.previewRelease(epicId, linkId));
+    return removedLinks.map(({ projectId, provider, remoteScopeKey, remoteTaskId }) => ({
       projectId,
       provider,
       remoteScopeKey,
@@ -1130,9 +1003,10 @@ export class IntegrationStorageDelegate
     epicCreatedEvent?: (epic: Epic) => PreparedEvent | null,
   ): Promise<ImportHostedExternalTaskResult> {
     const projectId = data.epic.projectId;
-    return this.txRunner.runImmediateAsync(async () => {
+    return this.txRunner.runImmediateQueued(() => {
+      this.writeGate?.assertWritable(projectId.trim());
       assertLinkProjectSeeded(this.rawClient, projectId);
-      const existing = await this.findExternalTaskLink(
+      const existing = this.findExternalTaskLinkSync(
         projectId,
         data.link.provider,
         data.link.remoteScopeKey.trim(),
@@ -1149,9 +1023,9 @@ export class IntegrationStorageDelegate
         .get(projectId, data.idempotencyKey) as { id: string } | undefined;
       const createdEpic = unfinished
         ? undefined
-        : await this.dependencies.createEpicWithinTransaction(data.epic);
+        : this.dependencies.createEpicInTransaction(data.epic);
       const epicId = unfinished?.id ?? createdEpic!.id;
-      const { link } = await this.setEpicExternalTaskLink(epicId, data.link, undefined, {
+      const { link } = this.setEpicExternalTaskLinkInTransaction(epicId, data.link, undefined, {
         vmHosted: true,
       });
       const event = createdEpic && epicCreatedEvent?.(createdEpic);
@@ -1174,7 +1048,7 @@ export class IntegrationStorageDelegate
       throw new ValidationError('Project identity is required to link an external task.');
     }
 
-    const existing = await this.findExternalTaskLink(
+    const existing = this.findExternalTaskLinkSync(
       projectId,
       data.externalTaskLink.provider,
       remoteScopeKey,
@@ -1184,11 +1058,10 @@ export class IntegrationStorageDelegate
       return this.loadExistingImport(existing);
     }
 
-    let uniquenessConflict: ConflictError | null = null;
     try {
-      return await this.txRunner.runImmediateAsync(async () => {
-        const epic = await this.dependencies.createEpicWithinTransaction(data.epic);
-        const externalTaskLink = await this.createExternalTaskLink({
+      return await this.txRunner.runImmediateQueued(() => {
+        const epic = this.dependencies.createEpicInTransaction(data.epic);
+        const externalTaskLink = this.insertExternalTaskLink({
           ...data.externalTaskLink,
           epicId: epic.id,
           remoteScopeKey,
@@ -1213,19 +1086,15 @@ export class IntegrationStorageDelegate
       ) {
         throw error;
       }
-      uniquenessConflict = error;
+      const winner = this.findExternalTaskLinkSync(
+        projectId,
+        data.externalTaskLink.provider,
+        remoteScopeKey,
+        remoteTaskId,
+      );
+      if (!winner) throw error;
+      return this.loadExistingImport(winner);
     }
-
-    const winner = await this.findExternalTaskLink(
-      projectId,
-      data.externalTaskLink.provider,
-      remoteScopeKey,
-      remoteTaskId,
-    );
-    if (!winner) {
-      throw uniquenessConflict;
-    }
-    return this.loadExistingImport(winner);
   }
 
   async findExternalTaskLink(
@@ -1234,7 +1103,16 @@ export class IntegrationStorageDelegate
     remoteScopeKey: string,
     remoteTaskId: string,
   ): Promise<ExternalTaskLink | null> {
-    const rows = await this.db
+    return this.findExternalTaskLinkSync(projectId, provider, remoteScopeKey, remoteTaskId);
+  }
+
+  findExternalTaskLinkSync(
+    projectId: string,
+    provider: IntegrationProvider,
+    remoteScopeKey: string,
+    remoteTaskId: string,
+  ): ExternalTaskLink | null {
+    const row = this.db
       .select()
       .from(externalTaskLinks)
       .where(
@@ -1245,8 +1123,9 @@ export class IntegrationStorageDelegate
           eq(externalTaskLinks.remoteTaskId, remoteTaskId),
         ),
       )
-      .limit(1);
-    return (rows[0] as ExternalTaskLink | undefined) ?? null;
+      .limit(1)
+      .get();
+    return (row as ExternalTaskLink | undefined) ?? null;
   }
 
   async listExternalTaskLinksByRemoteScope(
@@ -1282,11 +1161,16 @@ export class IntegrationStorageDelegate
   }
 
   async listExternalTaskLinksForEpic(epicId: string): Promise<ExternalTaskLink[]> {
+    return this.listExternalTaskLinksForEpicSync(epicId);
+  }
+
+  private listExternalTaskLinksForEpicSync(epicId: string): ExternalTaskLink[] {
     return this.db
       .select()
       .from(externalTaskLinks)
       .where(eq(externalTaskLinks.epicId, epicId))
-      .orderBy(asc(externalTaskLinks.createdAt)) as Promise<ExternalTaskLink[]>;
+      .orderBy(asc(externalTaskLinks.createdAt))
+      .all() as ExternalTaskLink[];
   }
 
   /**
@@ -1381,9 +1265,9 @@ export class IntegrationStorageDelegate
     }
   }
 
-  private async normalizeLinkInput(
+  private normalizeLinkInput(
     data: CreateExternalTaskLink,
-  ): Promise<CreateExternalTaskLink & { projectId: string }> {
+  ): CreateExternalTaskLink & { projectId: string } {
     const remoteScopeKey = data.remoteScopeKey.trim();
     const remoteTaskId = data.remoteTaskId.trim();
     if (!data.epicId.trim() || !remoteScopeKey || !remoteTaskId) {
@@ -1396,9 +1280,9 @@ export class IntegrationStorageDelegate
     ) {
       throw new ValidationError('External task source snapshot must be an object.');
     }
-    const epic = await this.dependencies.getEpic(data.epicId);
+    const epic = this.dependencies.getEpicSync(data.epicId);
     if (data.connectionId) {
-      const connection = await this.getIntegrationConnectionById(data.connectionId);
+      const connection = this.getIntegrationConnectionSync({ connectionId: data.connectionId });
       if (!connection) {
         throw new NotFoundError('Integration connection', data.connectionId);
       }
@@ -1414,11 +1298,11 @@ export class IntegrationStorageDelegate
     return { ...data, projectId: epic.projectId, remoteScopeKey, remoteTaskId };
   }
 
-  private async loadExistingImport(
+  private loadExistingImport(
     externalTaskLink: ExternalTaskLink,
-  ): Promise<CreateEpicWithExternalTaskLinkResult> {
+  ): CreateEpicWithExternalTaskLinkResult {
     return {
-      epic: await this.dependencies.getEpic(externalTaskLink.epicId),
+      epic: this.dependencies.getEpicSync(externalTaskLink.epicId),
       externalTaskLink,
       created: false,
     };

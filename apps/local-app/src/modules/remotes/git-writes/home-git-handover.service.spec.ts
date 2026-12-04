@@ -3,8 +3,10 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { FILE_SYNC_PATHS, createProductionFileSyncPaths } from '../../file-sync/file-sync-paths';
 import { FileSyncService } from '../../file-sync/file-sync.service';
+import { FolderPairs } from '../sync/folder-pair';
 import type { WaitForCompleteOptions } from '../../file-sync/file-sync.service';
 import type { FolderSyncStatus } from '../../file-sync/file-sync.dto';
 import { HomeGitGuardService } from '../../file-sync/home-git-guard.service';
@@ -16,6 +18,7 @@ import { exportIndexSnapshot, refsDigest } from '../git-coordinator/git-checkpoi
 import { GitOwnerStore } from '../git-owner.store';
 import { RemoteHostClient, RemoteHostRequestError } from '../operations/remote-host.client';
 import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
+import { RemoteFileSyncService } from '../sync/remote-file-sync.service';
 import {
   DEFAULT_HOME_GIT_HANDOVER_TIMINGS,
   HOME_GIT_HANDOVER_TIMINGS,
@@ -71,6 +74,7 @@ describe('HomeGitHandoverService', () => {
   let calls: string[];
   let directory: string;
   let root: string;
+  let database: ReturnType<typeof createTestDatabase>;
   const host = {
     handoverBegin: jest.fn(),
     handoverPhase: jest.fn(),
@@ -80,11 +84,15 @@ describe('HomeGitHandoverService', () => {
     gitCoordinatorStatus: jest.fn(),
     gitCoordinatorIndex: jest.fn(),
     syncRemoteNeedThrough: jest.fn(),
+    syncDevice: jest.fn(),
+    syncScan: jest.fn(),
     syncOverride: jest.fn(),
     syncStatus: jest.fn(),
   };
   const files = {
     device: jest.fn(),
+    folderConfiguration: jest.fn(),
+    rescan: jest.fn(),
     status: jest.fn(),
     updateFolder: jest.fn(),
     folderPath: jest.fn(),
@@ -94,7 +102,6 @@ describe('HomeGitHandoverService', () => {
   };
   const guard = { install: jest.fn(), remove: jest.fn(), protectBranches: jest.fn() };
   const indexes = { save: jest.fn(), replace: jest.fn() };
-  const owners = { remember: jest.fn() };
   const git = { refreshIndexFromHead: jest.fn() };
   const log = (entry: string) => async () => {
     calls.push(entry);
@@ -113,6 +120,8 @@ describe('HomeGitHandoverService', () => {
 
   beforeEach(async () => {
     jest.resetAllMocks();
+    database = createTestDatabase();
+    const owners = new GitOwnerStore(database.db);
     calls = [];
     vm = vmOwned();
     directory = await mkdtemp(join(tmpdir(), 'home-git-handover-'));
@@ -157,8 +166,13 @@ describe('HomeGitHandoverService', () => {
     host.gitCoordinatorIndex.mockResolvedValue(Buffer.from('DIRC'));
     host.syncRemoteNeedThrough.mockResolvedValue([]);
     host.syncOverride.mockImplementation(log('vm:override'));
+    host.syncStatus.mockResolvedValue(synced());
+    host.syncDevice.mockResolvedValue({ deviceId: 'VM' });
+    host.syncScan.mockResolvedValue(undefined);
     files.device.mockReturnValue({ deviceId: 'HOME' });
-    files.status.mockResolvedValue({ fileErrors: [] });
+    files.rescan.mockResolvedValue(undefined);
+    files.status.mockResolvedValue(synced());
+    files.folderConfiguration.mockResolvedValue({ paused: false, type: 'sendonly', devices: [] });
     files.folderPath.mockResolvedValue(root);
     files.updateFolder.mockImplementation(async (_id, { type }) => calls.push(`home:${type}`));
     files.waitForComplete.mockImplementation(log('settle'));
@@ -176,15 +190,18 @@ describe('HomeGitHandoverService', () => {
     });
     indexes.save.mockImplementation(log('index-save'));
     indexes.replace.mockImplementation(log('index-install'));
-    owners.remember.mockImplementation(async (_p, { owner, generation }) =>
-      calls.push(`cache:${owner}:${generation}`),
-    );
+    const commit = owners.commitSettled.bind(owners);
+    jest.spyOn(owners, 'commitSettled').mockImplementation((id, record) => {
+      commit(id, record);
+      calls.push(`cache:${owners.get(id)}:${owners.generation(id)}`);
+    });
     git.refreshIndexFromHead.mockImplementation(log('index-from-head'));
     jest.mocked(refsDigest).mockResolvedValue('refs');
     jest.mocked(exportIndexSnapshot).mockResolvedValue(Buffer.from('DIRC'));
     const module = await Test.createTestingModule({
       providers: [
         HomeGitHandoverService,
+        FolderPairs,
         { provide: RemoteHostClient, useValue: host },
         { provide: FileSyncService, useValue: files },
         { provide: HomeGitGuardService, useValue: guard },
@@ -196,6 +213,7 @@ describe('HomeGitHandoverService', () => {
           provide: RemoteLiveSyncService,
           useValue: { runExclusive: (_id: string, work: () => Promise<unknown>) => work() },
         },
+        { provide: RemoteFileSyncService, useValue: { gitReceiverReady: jest.fn() } },
         { provide: FILE_SYNC_PATHS, useValue: createProductionFileSyncPaths(directory) },
         {
           provide: HOME_GIT_HANDOVER_TIMINGS,
@@ -210,7 +228,10 @@ describe('HomeGitHandoverService', () => {
     }).compile();
     service = module.get(HomeGitHandoverService);
   });
-  afterEach(() => rm(directory, { recursive: true, force: true }));
+  afterEach(async () => {
+    database.sqlite.close();
+    await rm(directory, { recursive: true, force: true });
+  });
 
   const finish = [
     'guard-off',
@@ -278,7 +299,8 @@ describe('HomeGitHandoverService', () => {
   it('reverts the idle Git folder here once while VM items are pending, and passes after they arrive', async () => {
     // Syncthing answers the revert first; the items arrive three polls later.
     let pollsAfterRevert = -1;
-    files.revertLocalChanges.mockImplementation(async () => {
+    files.revertLocalChanges.mockImplementation(async (_id: string, beforeSend: () => void) => {
+      beforeSend();
       pollsAfterRevert = 0;
     });
     host.syncRemoteNeedThrough.mockImplementation(async (_r, folderId: string) => {
@@ -290,9 +312,30 @@ describe('HomeGitHandoverService', () => {
     vm = handover('draining');
     await service.handover(context(structuredClone(vm)));
     expect(files.revertLocalChanges).toHaveBeenCalledTimes(1);
-    expect(files.revertLocalChanges).toHaveBeenCalledWith('git:p');
+    expect(files.revertLocalChanges).toHaveBeenCalledWith('git:p', expect.any(Function));
     expect(pollsAfterRevert).toBe(4);
     expect(calls).toEqual([...flip, ...finish]);
+  });
+
+  it('keeps receiver drift when the supervisor cancels during the Revert sender read', async () => {
+    const supervisor = new AbortController();
+    const reason = new Error('The supervisor stopped');
+    vm = handover('draining');
+    host.syncRemoteNeedThrough.mockImplementation(async (_r, folderId: string) =>
+      folderId === 'git:p' ? ['refs/heads/deleted'] : [],
+    );
+    files.status.mockResolvedValue(synced({ receiveOnlyChangedDeletes: 1 }));
+    host.syncStatus.mockImplementationOnce(async () => {
+      supervisor.abort(reason);
+      return synced();
+    });
+
+    await expect(service.handover(context(structuredClone(vm), supervisor.signal))).rejects.toBe(
+      reason,
+    );
+    expect(files.revertLocalChanges).not.toHaveBeenCalled();
+    expect(host.handoverAbort).toHaveBeenCalledTimes(1);
+    expect(vm.owner).toBe('vm');
   });
 
   it('renews the lease while it waits before the flip', async () => {
@@ -486,6 +529,7 @@ describe('HomeGitHandoverService', () => {
 
     const backups = join(directory, '.devchain', 'backups', 'git', 'p');
     expect(await readdir(backups)).toEqual(['1970-01-01T00-00-01-000Z']);
+    expect(refsDigest).toHaveBeenCalledTimes(1);
     expect(exportIndexSnapshot).toHaveBeenCalledTimes(1);
     expect(host.syncOverride).toHaveBeenCalledTimes(2);
   });
@@ -499,6 +543,6 @@ describe('HomeGitHandoverService', () => {
     expect(files.revertLocalChanges).not.toHaveBeenCalled();
     host.syncStatus.mockResolvedValueOnce(synced());
     await options.receiver();
-    expect(files.revertLocalChanges).toHaveBeenCalledWith('git:p');
+    expect(files.revertLocalChanges).toHaveBeenCalledWith('git:p', expect.any(Function));
   });
 });

@@ -26,7 +26,6 @@ import {
   type TemplateProviderConfig,
 } from './agentPlan';
 import { optionLabel, providerDisplayList, providerDisplayName } from './providerDisplay';
-import { installedProviderNames } from './providerSelection';
 import { agentModelChoices, configPickPatch, modelPickPatch } from './useProviderCatalogs';
 import { useSetupReview } from './SetupReviewContext';
 import { RosterRow, type RosterRole } from './Roster';
@@ -40,15 +39,21 @@ export function AgentSetupRow({ agent, role }: { agent: TemplateAgent; role?: Ro
   const row = state.agentRows[agentKey(agent.name)];
   if (!row) return null;
 
-  const profile = profileForAgent(agent, preview.payload.profiles ?? []);
-  const installed = installedProviderNames(preview);
-  const resolved = resolveAgentRow(row, profile, state.selectedProviderNames, installed);
+  const profiles = preview.payload.profiles ?? [];
+  const profile = profileForAgent(row, profiles);
+  const resolved = resolveAgentRow(row, profile, state.selectedProviderNames);
   const config = findConfig(profile, resolved.resolvedConfigName);
+  const hasVariants =
+    profile?.familySlug &&
+    profiles.some(
+      (variant) => variant.familySlug === profile.familySlug && variant.id !== profile.id,
+    );
 
   return (
     <RosterRow
       name={agent.name}
       role={role}
+      badge={hasVariants && <span className="text-xs text-muted-foreground">{profile.name}</span>}
       description={agent.description}
       testId={`wizard-agent-row-${agent.name}`}
       alert={
@@ -57,7 +62,7 @@ export function AgentSetupRow({ agent, role }: { agent: TemplateAgent; role?: Ro
             className="break-words text-xs text-destructive"
             data-testid={`wizard-agent-blocked-${agent.name}`}
           >
-            {blockedReason(profile)}
+            {resolved.optionNameIssue ?? blockedReason(profile)}
           </p>
         )
       }
@@ -67,7 +72,7 @@ export function AgentSetupRow({ agent, role }: { agent: TemplateAgent; role?: Ro
           agent={agent}
           row={row}
           config={config}
-          options={availableConfigs(profile, installed)}
+          options={availableConfigs(profile, state.selectedProviderNames)}
         />
       )}
     </RosterRow>

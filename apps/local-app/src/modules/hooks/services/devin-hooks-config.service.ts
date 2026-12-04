@@ -22,6 +22,11 @@ const RELAY_MARKER = 'devchain-relay.sh';
 /** Project-relative files that this installer writes. */
 const DEVIN_CONFIG_FILE = '.devin/config.local.json';
 const DEVIN_RELAY_FILE = `.devin/hooks/${RELAY_MARKER}`;
+/**
+ * The only command form that the installer has ever written: the double-quoted absolute path of
+ * a project's relay script. A command that only mentions the script is the user's.
+ */
+const RELAY_COMMAND = /^"(?:\/[^"/]+)*\/\.devin\/hooks\/devchain-relay\.sh"$/;
 
 /**
  * Project-relative files that DevChain writes under `.devin/` and adds to the
@@ -377,9 +382,7 @@ function mergeDevchainHooks(
 
 function isRelayEntry(value: unknown): value is Record<string, unknown> {
   return (
-    isPlainRecord(value) &&
-    typeof value.command === 'string' &&
-    value.command.includes(RELAY_MARKER)
+    isPlainRecord(value) && typeof value.command === 'string' && RELAY_COMMAND.test(value.command)
   );
 }
 

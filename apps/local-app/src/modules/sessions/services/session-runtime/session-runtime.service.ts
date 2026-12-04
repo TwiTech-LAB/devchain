@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { SessionLaunchPipeline } from './session-launch-pipeline.service';
 import { SessionRestorePipeline } from './session-restore-pipeline.service';
+import {
+  SessionProviderReadinessService,
+  type SessionRestartProof,
+} from './session-provider-readiness.service';
 import type {
   LaunchSessionDto,
   RestoreSessionDto,
@@ -11,8 +15,12 @@ import type {
 import { ProjectWriteGate } from '../../../storage/write-gate/project-write-gate';
 import { SessionsService } from '../sessions.service';
 import { SessionCoordinatorService } from '../session-coordinator.service';
+import { ConversationCopyService } from '../conversation-copy/conversation-copy.service';
 import { NotFoundError } from '../../../../common/errors/error-types';
-import { expectedReplacement, sessionOwnerChanged } from '../session-save-points.service';
+import {
+  expectedReplacement,
+  sessionOwnerChanged,
+} from '../conversation-copy/conversation-copy.errors';
 
 export type RestoreOptions = Pick<
   RestoreSessionDto,
@@ -28,19 +36,26 @@ export class SessionRuntime {
     private readonly gate: ProjectWriteGate,
     private readonly sessions: SessionsService,
     private readonly coordinator: SessionCoordinatorService,
+    private readonly conversationCopy: ConversationCopyService,
+    private readonly providerReadiness: SessionProviderReadinessService,
   ) {}
 
-  async launch(data: LaunchSessionDto): Promise<SessionDetailDto> {
-    // Admit before launching tmux and provider processes.
-    this.gate.assertWritable(data.projectId);
-    return this.launchPipeline.launch(data);
+  async launch(
+    data: LaunchSessionDto,
+    restartProof?: SessionRestartProof,
+  ): Promise<SessionDetailDto> {
+    const admit = () => this.gate.assertWritable(data.projectId);
+    return this.launchPipeline.launch(data, admit, restartProof);
   }
 
   /** Refuses with the launch's own provider error; a restart calls it before it terminates. */
-  async verifyAgentProvider(agentId: string, projectId: string): Promise<void> {
-    // Admit before the MCP repair and the trust writes.
+  async verifyAgentProvider(
+    agentId: string,
+    projectId: string,
+  ): Promise<SessionRestartProof | undefined> {
+    // Admit before a possible MCP repair.
     this.gate.assertWritable(projectId);
-    return this.launchPipeline.verifyAgentProvider(agentId, projectId);
+    return this.providerReadiness.verifyAgentProvider(agentId, projectId);
   }
 
   async startFromSavePoint(
@@ -53,35 +68,26 @@ export class SessionRuntime {
     admit();
     const { agentId } = await this.sessions.validateSessionInProject(savePointId, projectId);
     if (expectedAgentId !== undefined && agentId !== expectedAgentId) throw sessionOwnerChanged();
-    const data = { agentId, projectId };
-    const { provider, project, configEnv } = await this.launchPipeline.validateFork(
-      data,
-      savePointId,
-      replaceRunningSessionId,
-    );
+    const forkRequest = { ...request, sourceId: savePointId };
+    const preflight = await this.conversationCopy.preflightFork(forkRequest, agentId);
     this.getReplacement(agentId, replaceRunningSessionId);
-    await this.launchPipeline.verifyProvider(provider, project.rootPath, projectId, configEnv);
+    await this.providerReadiness.verifyCopyProvider(preflight);
 
     // One hold of the lock covers the owner check, the stop and the fork: the source cannot move
     // to another agent in between, and a source that moved before stops nothing.
     return this.coordinator.withAgentLock(agentId, async () => {
       this.assertOwner(savePointId, agentId);
-      // Ends with the busy check of a running source; nothing awaits between it and the stop.
-      const forkProvider = await this.launchPipeline.assertCurrentForkProvider(
-        data,
-        savePointId,
-        replaceRunningSessionId,
-      );
+      await this.conversationCopy.beforeForkStop(forkRequest, agentId);
+      this.conversationCopy.assertForkSourceIdle(forkRequest, agentId);
       await this.stopReplacementUnderLock(agentId, projectId, replaceRunningSessionId, (replaced) =>
-        this.launchPipeline.assertNoRunningForkLineage(savePointId, replaced),
+        this.conversationCopy.assertNoRunningForkLineage(savePointId, replaced),
       );
-      // Recheck after termination, before fork preparation calls the provider.
       admit();
-      return this.launchPipeline.launchUnderLock(data, {
-        savePointId,
-        admit,
-        provider: forkProvider,
-      });
+      const snapshot = await this.conversationCopy.afterForkStop(forkRequest, agentId);
+      await this.providerReadiness.verifyCopyProvider(snapshot);
+      await this.conversationCopy.assertCopySettingsUnchanged(snapshot);
+      const prepared = await this.conversationCopy.prepareFork(snapshot, admit);
+      return this.launchPipeline.launchPreparedFork(prepared);
     });
   }
 
@@ -108,19 +114,20 @@ export class SessionRuntime {
     // Admit before provider and MCP preflight.
     admit();
     const request = { ...input, sessionId, admit };
-    const { agentId, provider, project, configEnv } =
-      await this.restorePipeline.validateRollback(request);
+    const preflight = await this.conversationCopy.preflightRollback(request);
+    const agentId = preflight.target.agent.id;
     this.getReplacement(agentId, input.replaceRunningSessionId);
-    await this.launchPipeline.verifyProvider(provider, project.rootPath, project.id, configEnv);
+    await this.providerReadiness.verifyCopyProvider(preflight);
 
     // As for a fork, one hold of the lock covers the owner check, the stop and the rollback.
     return this.coordinator.withAgentLock(agentId, async () => {
       this.assertOwner(sessionId, agentId);
+      await this.conversationCopy.beforeRollbackStop(request, agentId);
       await this.stopReplacementUnderLock(
         agentId,
         input.projectId,
         input.replaceRunningSessionId,
-        (replaced) => this.restorePipeline.assertNoRunningLineage(sessionId, replaced),
+        (replaced) => this.conversationCopy.assertNoRunningRollbackLineage(sessionId, replaced),
       );
       // Recheck after termination, before the rollback calls the provider.
       admit();

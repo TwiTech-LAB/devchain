@@ -5,7 +5,6 @@ import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SettingsService } from '../../settings/services/settings.service';
 import { WatchersService } from '../../watchers/services/watchers.service';
-import { WatcherRunnerService } from '../../watchers/services/watcher-runner.service';
 import { UnifiedTemplateService } from '../../registry/services/unified-template.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import { ExportSchema } from '@devchain/shared';
@@ -13,6 +12,7 @@ import { ZodError } from 'zod';
 import { ValidationError } from '../../../common/errors/error-types';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { mockReplaceStorage } from '../testing/mock-replace-storage';
 
 jest.mock('../../../common/logging/logger', () => ({
   createLogger: () => ({ info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() }),
@@ -89,7 +89,6 @@ describe('ProjectsService.setupPreview', () => {
         { provide: SessionsService, useValue: {} },
         { provide: SettingsService, useValue: {} },
         { provide: WatchersService, useValue: {} },
-        { provide: WatcherRunnerService, useValue: {} },
         { provide: UnifiedTemplateService, useValue: unifiedTemplateService },
         { provide: TeamsService, useValue: {} },
         {
@@ -199,21 +198,22 @@ describe('ProjectsService — selectedProviderNames validation', () => {
   beforeEach(async () => {
     const storage = {
       // Only 'claude' is installed locally.
-      listProviders: jest.fn().mockResolvedValue({
+      listProviders: jest.fn().mockReturnValue({
         items: [{ id: 'prov-claude', name: 'Claude' }],
         total: 1,
         limit: 100,
         offset: 0,
       }),
-      listPrompts: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+      listPrompts: jest.fn().mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
       listAgentProfiles: jest
         .fn()
-        .mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
-      listAgents: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
-      listStatuses: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
-      listWatchers: jest.fn().mockResolvedValue([]),
-      listSubscribers: jest.fn().mockResolvedValue([]),
-      listScheduledEpics: jest.fn().mockResolvedValue({ items: [], total: 0 }),
+        .mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+      listAgents: jest.fn().mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+      listStatuses: jest.fn().mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 }),
+      listWatchers: jest.fn().mockReturnValue([]),
+      listSubscribers: jest.fn().mockReturnValue([]),
+      listScheduledEpics: jest.fn().mockReturnValue({ items: [], total: 0 }),
+      listEpics: jest.fn().mockReturnValue({ items: [], total: 0 }),
       countEpicsByStatus: jest.fn().mockResolvedValue(0),
     };
 
@@ -221,16 +221,15 @@ describe('ProjectsService — selectedProviderNames validation', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
-        { provide: STORAGE_SERVICE, useValue: storage },
+        { provide: STORAGE_SERVICE, useValue: mockReplaceStorage(storage) },
         {
           provide: SessionsService,
           useValue: { getActiveSessionsForProject: jest.fn().mockReturnValue([]) },
         },
-        { provide: SettingsService, useValue: {} },
+        { provide: SettingsService, useValue: { readTemplatePlanSettings: jest.fn() } },
         { provide: WatchersService, useValue: {} },
-        { provide: WatcherRunnerService, useValue: {} },
         { provide: UnifiedTemplateService, useValue: {} },
-        { provide: TeamsService, useValue: {} },
+        { provide: TeamsService, useValue: { listTeamsSync: () => ({ items: [] }) } },
         {
           provide: ProjectProviderProvisioningService,
           useValue: { provisionProject: jest.fn().mockResolvedValue({ warnings: [] }) },

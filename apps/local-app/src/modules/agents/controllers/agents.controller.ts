@@ -10,7 +10,6 @@ import {
   Query,
   Inject,
   BadRequestException,
-  Optional,
 } from '@nestjs/common';
 import {
   StorageService,
@@ -19,18 +18,16 @@ import {
   type GuestStorage,
   type ProfileProviderConfigStorage,
 } from '../../storage/interfaces/storage.interface';
-import { CreateAgent, UpdateAgent, Agent } from '../../storage/models/domain.models';
+import type { Agent } from '../../storage/models/domain.models';
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SessionCoordinatorService } from '../../sessions/services/session-coordinator.service';
 import { SessionRuntime } from '../../sessions/services/session-runtime';
 import { SessionDto } from '../../sessions/dtos/sessions.dto';
-import { EventsService } from '../../events/services/events.service';
-import { SettingsService } from '../../settings/services/settings.service';
+import { AgentLifecycleService } from '../../teams/services/agent-lifecycle.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import { AgentDisabledError } from '../../../common/errors/error-types';
 import { z } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
-import { publishAgentsUpdated } from '../../events/catalog/agent.updated';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 
 const logger = createLogger('AgentsController');
@@ -93,7 +90,7 @@ const RestartAgentSchema = z.object({
 const CreateAgentSchema = z.object({
   projectId: z.string().min(1, 'projectId is required'),
   profileId: z.string().min(1, 'profileId is required'),
-  name: z.string().min(1, 'name is required'),
+  name: z.string().trim().min(1, 'name is required'),
   description: z.string().nullable().optional(),
   providerConfigId: z.string().min(1, 'providerConfigId is required'),
   modelOverride: z.string().trim().min(1).nullable().optional(),
@@ -101,7 +98,7 @@ const CreateAgentSchema = z.object({
 });
 
 const UpdateAgentSchema = z.object({
-  name: z.string().min(1).optional(),
+  name: z.string().trim().min(1).optional(),
   isProjectOwner: z.boolean().optional(),
   profileId: z.string().min(1).optional(),
   description: z.string().nullable().optional(),
@@ -117,47 +114,17 @@ const UpdateAgentSchema = z.object({
 export class AgentsController {
   constructor(
     @Inject(STORAGE_SERVICE)
-    private readonly storage: AgentStorage &
+    private readonly storage: Pick<AgentStorage, 'getAgent' | 'listAgents'> &
       GuestStorage &
       ProfileProviderConfigStorage &
       Pick<StorageService, 'getProvider' | 'listProvidersByIds'>,
     private readonly sessionsService: SessionsService,
     private readonly sessionCoordinator: SessionCoordinatorService,
     private readonly sessionRuntime: SessionRuntime,
-    private readonly settingsService: SettingsService,
     private readonly gate: ProjectWriteGate,
     private readonly teamsService: TeamsService,
-    @Optional() private readonly eventsService?: EventsService,
+    private readonly agentLifecycle: AgentLifecycleService,
   ) {}
-
-  /**
-   * Validate that a provider config belongs to the specified profile.
-   * @throws BadRequestException if config doesn't exist or belongs to a different profile
-   */
-  private async validateConfigOwnership(configId: string, profileId: string): Promise<void> {
-    try {
-      const config = await this.storage.getProfileProviderConfig(configId);
-      if (config.profileId !== profileId) {
-        throw new BadRequestException({
-          message: 'Provider config does not belong to the selected profile',
-          code: 'CONFIG_PROFILE_MISMATCH',
-          configId,
-          configProfileId: config.profileId,
-          expectedProfileId: profileId,
-        });
-      }
-    } catch (error) {
-      if (error instanceof BadRequestException) {
-        throw error;
-      }
-      // Config not found
-      throw new BadRequestException({
-        message: 'Provider config not found',
-        code: 'CONFIG_NOT_FOUND',
-        configId,
-      });
-    }
-  }
 
   @Get()
   async listAgents(
@@ -289,26 +256,7 @@ export class AgentsController {
     logger.info('POST /api/agents');
     const data = CreateAgentSchema.parse(body);
 
-    // Validate providerConfigId belongs to the selected profile
-    await this.validateConfigOwnership(data.providerConfigId, data.profileId);
-
-    const agent = await this.storage.createAgent(data as CreateAgent);
-    try {
-      await this.eventsService?.publish('agent.created', {
-        agentId: agent.id,
-        agentName: agent.name,
-        projectId: agent.projectId,
-        profileId: agent.profileId,
-        providerConfigId: agent.providerConfigId,
-        actor: null,
-      });
-    } catch (error) {
-      logger.error(
-        { agentId: agent.id, projectId: agent.projectId, error },
-        'Failed to publish agent.created event',
-      );
-    }
-    return agent;
+    return this.agentLifecycle.create(data, { actor: null });
   }
 
   @Put(':id')
@@ -325,51 +273,13 @@ export class AgentsController {
 
   private async applyAgentUpdate(id: string, body: unknown): Promise<Agent> {
     const data = UpdateAgentSchema.parse(body);
-
-    // Validate providerConfigId belongs to the correct profile (if being updated)
-    if (data.providerConfigId !== undefined) {
-      const profileId = data.profileId ?? (await this.storage.getAgent(id)).profileId;
-      await this.validateConfigOwnership(data.providerConfigId, profileId);
-    }
-
-    const { agent, writtenAgentIds } = await this.storage.updateAgentReportingWrites(
-      id,
-      data as UpdateAgent,
-    );
-    // A project owner change also clears the former owner's flag: publish for each written row.
-    await publishAgentsUpdated(this.eventsService, agent.projectId, writtenAgentIds);
-    return agent;
+    return this.agentLifecycle.update(id, data);
   }
 
   @Delete(':id')
   async deleteAgent(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/agents/:id');
-    const agent = await this.storage.getAgent(id);
-    await this.storage.deleteAgent(id);
-    try {
-      await this.settingsService.removeAgentFromProjectPresets(agent.projectId, agent.name);
-    } catch (error) {
-      logger.error(
-        { agentId: id, projectId: agent.projectId, agentName: agent.name, error },
-        'Failed to remove agent from project presets after deletion',
-      );
-      throw error;
-    }
-    try {
-      await this.eventsService?.publish('agent.deleted', {
-        agentId: id,
-        agentName: agent.name,
-        projectId: agent.projectId,
-        actor: null,
-        teamId: null,
-        teamName: null,
-      });
-    } catch (error) {
-      logger.error(
-        { agentId: id, projectId: agent.projectId, error },
-        'Failed to publish agent.deleted event',
-      );
-    }
+    await this.agentLifecycle.delete(id, { actor: null });
   }
 
   /** Disable a team agent and stop its running session. Repeating it is allowed. */
@@ -414,7 +324,7 @@ export class AgentsController {
       throw new AgentDisabledError(agent);
     }
     // Also checks write admission first.
-    await this.sessionRuntime.verifyAgentProvider(agentId, projectId);
+    const restartProof = await this.sessionRuntime.verifyAgentProvider(agentId, projectId);
 
     // Terminate and launch each acquire the per-agent lock internally and in
     // sequence. Never wrap this restart in an outer/composite lock: the
@@ -453,10 +363,7 @@ export class AgentsController {
     // Launch new independent session (no epicId)
     // launchSession() is idempotent and handles its own locking internally
     logger.info({ agentId, projectId }, 'Launching new session');
-    const newSession = await this.sessionRuntime.launch({
-      agentId,
-      projectId,
-    });
+    const newSession = await this.sessionRuntime.launch({ agentId, projectId }, restartProof);
 
     // Convert SessionDetailDto to SessionDto (strip nested objects)
     const sessionDto: SessionDto = {

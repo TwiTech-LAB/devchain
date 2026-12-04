@@ -7,6 +7,13 @@ import { MessageActivityStreamService } from './message-activity-stream.service'
 import { MessageLogService } from './message-log.service';
 import { DeliveryFailureNotifierService } from './delivery-failure-notifier.service';
 import { SettingsService } from '../../settings/services/settings.service';
+import {
+  DEFAULT_MESSAGE_POOL_DELAY_MS,
+  DEFAULT_MESSAGE_POOL_ENABLED,
+  DEFAULT_MESSAGE_POOL_MAX_MESSAGES,
+  DEFAULT_MESSAGE_POOL_MAX_WAIT_MS,
+  DEFAULT_MESSAGE_POOL_SEPARATOR,
+} from '../../settings/services/settings.constants';
 import { STORAGE_SERVICE, type AgentStorage } from '../../storage/interfaces/storage.interface';
 import { createLogger } from '../../../common/logging/logger';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
@@ -165,11 +172,11 @@ function deliveryFailureCode(error: unknown, fallback: DeliveryFailureCode): Del
 }
 
 const DEFAULT_CONFIG: MessagePoolConfig = {
-  enabled: true,
-  delayMs: 10000,
-  maxWaitMs: 30000,
-  maxMessages: 10,
-  separator: '\n---\n',
+  enabled: DEFAULT_MESSAGE_POOL_ENABLED,
+  delayMs: DEFAULT_MESSAGE_POOL_DELAY_MS,
+  maxWaitMs: DEFAULT_MESSAGE_POOL_MAX_WAIT_MS,
+  maxMessages: DEFAULT_MESSAGE_POOL_MAX_MESSAGES,
+  separator: DEFAULT_MESSAGE_POOL_SEPARATOR,
 };
 
 @Injectable()

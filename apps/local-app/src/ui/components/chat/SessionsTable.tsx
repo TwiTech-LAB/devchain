@@ -1,5 +1,13 @@
 import { ChevronRight, Copy, Eye, GitFork, RotateCcw, Trash2 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { Button } from '@/ui/components/ui/button';
 import { Skeleton } from '@/ui/components/ui/skeleton';
 import {
@@ -332,6 +340,44 @@ function restoreDisabledReason(
   return null;
 }
 
+/**
+ * Loads the next page while the end of the list is in view in its scroll box. An observer runs
+ * only while no request runs. A new observer starts each time the loaded roots change, and it
+ * reports the current state at once, so a page that leaves the end in view loads the next one.
+ * Query updates can come in one batch, so the roots, not `isFetching`, mark a loaded page.
+ * A failed request stops the loading until Retry.
+ */
+function useLoadAtListEnd(
+  scrollBox: RefObject<HTMLElement | null>,
+  listEnd: HTMLElement | null,
+  {
+    roots,
+    hasNextPage,
+    isFetching,
+    isError,
+    fetchNextPage,
+  }: Pick<
+    ReturnType<typeof useAgentSessionTree>,
+    'roots' | 'hasNextPage' | 'isFetching' | 'isError' | 'fetchNextPage'
+  >,
+) {
+  useEffect(() => {
+    if (!listEnd || !hasNextPage || isFetching || isError) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void fetchNextPage({ cancelRefetch: false });
+        }
+      },
+      // Start the request about three rows before the end comes into view.
+      { root: scrollBox.current, rootMargin: '0px 0px 120px 0px' },
+    );
+    observer.observe(listEnd);
+    return () => observer.disconnect();
+  }, [scrollBox, listEnd, roots, hasNextPage, isFetching, isError, fetchNextPage]);
+}
+
 /** The save point list of one row; it reports its open state with the session ID. */
 function RowSavePointList({
   onSessionOpenChange,
@@ -373,6 +419,9 @@ export function SessionsTable({
   const [openSavePointLists, setOpenSavePointLists] = useState<Record<string, boolean>>({});
   const dialogOpen = deleteOpen || Object.values(openSavePointLists).some(Boolean);
   const tableRoot = useRef<HTMLDivElement>(null);
+  const scrollBox = useRef<HTMLDivElement>(null);
+  const [listEnd, setListEnd] = useState<HTMLDivElement | null>(null);
+  useLoadAtListEnd(scrollBox, listEnd, tree);
   // The confirmation opens without a Radix trigger, so it returns focus here itself.
   const deleteTrigger = useRef<HTMLElement | null>(null);
 
@@ -431,7 +480,7 @@ export function SessionsTable({
     <div ref={tableRoot} tabIndex={-1} className="text-left">
       {children}
       {tree.roots.length > 0 && (
-        <div className="max-h-[min(400px,60vh)] overflow-y-auto">
+        <div ref={scrollBox} className="max-h-[min(400px,60vh)] overflow-y-auto">
           <TooltipProvider>
             <Table className={inBar ? 'table-fixed' : undefined}>
               <TableHeader>
@@ -609,6 +658,12 @@ export function SessionsTable({
               </TableBody>
             </Table>
           </TooltipProvider>
+          {tree.hasNextPage && !tree.isError && (
+            <div ref={setListEnd} role="status" className="px-2 py-1.5">
+              <span className="sr-only">Loading more sessions…</span>
+              <Skeleton className="h-8 w-full" />
+            </div>
+          )}
         </div>
       )}
       {tree.isError && (
@@ -618,18 +673,6 @@ export function SessionsTable({
             Retry
           </Button>
         </p>
-      )}
-      {tree.hasNextPage && (
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          className="mt-1 w-full"
-          pending={tree.isFetching}
-          onClick={() => void tree.fetchNextPage()}
-        >
-          Load more
-        </Button>
       )}
       <SessionTreeDeleteDialog
         dialog={records.deleteDialog}

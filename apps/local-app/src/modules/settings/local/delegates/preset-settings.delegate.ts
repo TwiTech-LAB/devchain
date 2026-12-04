@@ -2,14 +2,29 @@ import type { ProjectWriteGate } from '../../../storage/write-gate/project-write
 import { TransactionRunner } from '../../../storage/db/transaction-runner';
 import { presetNameKey } from '@devchain/shared';
 import type Database from 'better-sqlite3';
-import { randomUUID } from 'crypto';
 import { createLogger } from '../../../../common/logging/logger';
-import { ValidationError } from '../../../../common/errors/error-types';
+import {
+  PresetNameConflictError,
+  PresetNotFoundError,
+  ValidationError,
+} from '../../../../common/errors/error-types';
 import {
   PresetInputSchema,
   TemplatePresetDto,
   TemplatePresetSchema,
 } from '../../dtos/settings.dto';
+import {
+  parsedPresets,
+  presetsToWrite,
+  readStoredPresets,
+  type StoredPreset,
+} from '../project-preset-references';
+import {
+  decodeProjectMap,
+  mutateProjectSlice,
+  readProjectMap,
+  readSettingValue,
+} from '../project-settings-slices';
 
 const logger = createLogger('PresetSettingsDelegate');
 
@@ -17,23 +32,6 @@ export interface PresetDelegateContext {
   gate?: ProjectWriteGate;
   sqlite: Database.Database;
 }
-
-export interface RenameProviderConfigPresetAgentContext {
-  name: string;
-  profileId: string;
-}
-
-export interface RenameProviderConfigInProjectPresetsInput {
-  profileId: string;
-  profileName?: string;
-  oldName: string;
-  newName: string;
-  agents: readonly RenameProviderConfigPresetAgentContext[];
-}
-
-type PresetProfileSelection = NonNullable<
-  TemplatePresetDto['teamConfigs']
->[number]['profileSelections'][number];
 
 export class PresetSettingsDelegate {
   private readonly sqlite: Database.Database;
@@ -47,35 +45,74 @@ export class PresetSettingsDelegate {
   }
 
   getProjectPresets(projectId: string): TemplatePresetDto[] {
-    const rawPresets = this.readProjectPresetsMap()[projectId] ?? [];
-    return this.validateStoredPresets(projectId, rawPresets);
+    return this.readProjectPresets(projectId)?.presets ?? [];
   }
 
-  private validateStoredPresets(projectId: string, rawPresets: unknown[]): TemplatePresetDto[] {
-    const validatedPresets: TemplatePresetDto[] = [];
-    for (const preset of rawPresets) {
-      const result = TemplatePresetSchema.safeParse(preset);
-      if (result.success) {
-        validatedPresets.push(result.data);
-      } else {
-        logger.warn(
-          { projectId, preset, issues: result.error.issues },
-          'Invalid preset found in storage, filtering out',
-        );
+  /** Undefined for an unreadable list. A null key marks an entry without a readable name. */
+  readProjectPresets(projectId: string):
+    | {
+        presets: TemplatePresetDto[];
+        unparsedNameKeys: ReadonlySet<string | null>;
       }
+    | undefined {
+    const value = readSettingValue(this.sqlite, 'projectPresets');
+    const map = value === undefined ? {} : readProjectMap(this.sqlite, 'projectPresets', value);
+    if (!map) return undefined;
+    const rawPresets = Object.hasOwn(map, projectId) ? map[projectId] : [];
+    if (!Array.isArray(rawPresets)) {
+      logger.warn({ projectId }, 'Stored presets of the project are not a list');
+      return undefined;
     }
 
-    return validatedPresets;
+    const entries = readStoredPresets(rawPresets);
+    const unparsedNameKeys = new Set<string | null>();
+    for (const { stored, preset } of entries) {
+      if (!preset) {
+        unparsedNameKeys.add(storedNameKey(stored) || null);
+        logger.warn({ projectId }, 'Invalid preset found in storage, filtering out');
+      }
+    }
+    return { presets: parsedPresets(entries), unparsedNameKeys };
+  }
+
+  readStoredProjectPresets(projectId: string): unknown[] | undefined {
+    const map = decodeProjectMap(this.sqlite, 'projectPresets');
+    if (!Object.hasOwn(map, projectId)) return undefined;
+    const stored = map[projectId];
+    if (!Array.isArray(stored)) {
+      throw new ValidationError(
+        'Stored presets of the project are unreadable',
+        { projectId, key: 'projectPresets' },
+        'PRESETS_UNREADABLE',
+      );
+    }
+    return stored;
+  }
+
+  async restoreStoredProjectPresets(
+    projectId: string,
+    stored: unknown[] | undefined,
+  ): Promise<void> {
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.restoreStoredProjectPresetsInTransaction(projectId, stored),
+    );
+  }
+
+  restoreStoredProjectPresetsInTransaction(projectId: string, stored: unknown[] | undefined): void {
+    this.mutatePresetsInTransaction(projectId, () => stored);
   }
 
   async setProjectPresets(projectId: string, presets: unknown[]): Promise<void> {
-    const validatedPresets = this.validatePresets(projectId, presets, TemplatePresetSchema);
-    await this.writeInTransaction(() => {
-      const existingPresets = this.readProjectPresetsMap();
-      this.writeProjectPresetsMap({ ...existingPresets, [projectId]: validatedPresets }, projectId);
-    });
+    await this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.setProjectPresetsInTransaction(projectId, presets),
+    );
 
-    logger.info({ projectId, presetCount: validatedPresets.length }, 'Project presets updated');
+    logger.info({ projectId, presetCount: presets.length }, 'Project presets updated');
+  }
+
+  setProjectPresetsInTransaction(projectId: string, presets: unknown[]): void {
+    const validatedPresets = this.validatePresets(projectId, presets, TemplatePresetSchema);
+    this.mutatePresetsInTransaction(projectId, () => validatedPresets);
   }
 
   async mergeProjectTemplatePresets(
@@ -84,19 +121,26 @@ export class PresetSettingsDelegate {
     agentNames: readonly string[],
     teamNames?: readonly string[],
   ): Promise<void> {
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.mergeProjectTemplatePresetsInTransaction(projectId, presets, agentNames, teamNames),
+    );
+  }
+
+  mergeProjectTemplatePresetsInTransaction(
+    projectId: string,
+    presets: readonly unknown[],
+    agentNames: readonly string[],
+    teamNames?: readonly string[],
+  ): void {
     const incoming = this.validatePresets(projectId, presets, PresetInputSchema);
     const incomingNames = new Set(incoming.map(({ name }) => this.normalizeName(name)));
     const agents = new Set(agentNames.map((name) => this.normalizeName(name)));
     const teams = teamNames && new Set(teamNames.map((name) => this.normalizeName(name)));
 
-    await this.writeInTransaction(() => {
-      const existingPresets = this.readProjectPresetsMap();
-      const stored = existingPresets[projectId];
-      const kept: TemplatePresetDto[] = [];
-      const userPresets = this.validateStoredPresets(
-        projectId,
-        (Array.isArray(stored) ? stored : []).filter((preset) => preset?.origin === 'user'),
-      );
+    this.mutatePresetsInTransaction(projectId, (stored) => {
+      const kept: unknown[] = [];
+      const userEntries = readStoredPresets(stored).filter(isUserPreset);
+      const userPresets = parsedPresets(userEntries);
 
       for (const preset of userPresets) {
         if (incomingNames.has(this.normalizeName(preset.name))) continue;
@@ -123,13 +167,15 @@ export class PresetSettingsDelegate {
         });
       }
 
-      const merged = [...incoming, ...kept];
-      if (merged.length > 0) {
-        this.writeProjectPresetsMap({ ...existingPresets, [projectId]: merged }, projectId);
-      } else {
-        delete existingPresets[projectId];
-        this.writeProjectPresetsMap(existingPresets, projectId);
-      }
+      // A user preset that does not parse stays as stored, unless a template preset replaces it.
+      const unparsed = userEntries
+        .filter(({ preset, stored }) => {
+          const key = storedNameKey(stored);
+          return !preset && !(key !== null && incomingNames.has(key));
+        })
+        .map(({ stored }) => stored);
+      const merged = [...incoming, ...kept, ...unparsed];
+      return merged.length > 0 ? merged : undefined;
     });
   }
 
@@ -166,190 +212,15 @@ export class PresetSettingsDelegate {
   }
 
   async clearProjectPresets(projectId: string): Promise<void> {
-    await this.writeInTransaction(() => {
-      const existingPresets = this.readProjectPresetsMap();
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      const { [projectId]: _removed, ...remaining } = existingPresets;
-      this.writeProjectPresetsMap(remaining, projectId);
-    });
+    await this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.clearProjectPresetsInTransaction(projectId),
+    );
 
     logger.info({ projectId }, 'Project presets cleared');
   }
 
-  getAllProjectPresetsMap(): Map<string, TemplatePresetDto[]> {
-    const presets = this.readProjectPresetsMap();
-    return new Map(Object.entries(presets));
-  }
-
-  async renameProviderConfigInProjectPresets(
-    projectId: string,
-    input: RenameProviderConfigInProjectPresetsInput,
-  ): Promise<void> {
-    const targetProfileId = input.profileId.trim();
-    const oldName = input.oldName.trim();
-    const newName = input.newName.trim();
-
-    if (!targetProfileId) {
-      throw new ValidationError('Profile id cannot be empty or whitespace only', { projectId });
-    }
-    if (!oldName) {
-      throw new ValidationError('Old provider config name cannot be empty or whitespace only', {
-        projectId,
-        profileId: targetProfileId,
-      });
-    }
-    if (!newName) {
-      throw new ValidationError('New provider config name cannot be empty or whitespace only', {
-        projectId,
-        profileId: targetProfileId,
-      });
-    }
-
-    const targetAgentNames = new Set(
-      input.agents
-        .filter((agent) => agent.profileId === targetProfileId)
-        .map((agent) => this.normalizeName(agent.name))
-        .filter((name) => name.length > 0),
-    );
-
-    if (targetAgentNames.size === 0 && input.profileName === undefined) {
-      logger.info(
-        { projectId, profileId: targetProfileId, oldName, newName },
-        'No matching agents for provider config preset rename',
-      );
-      return;
-    }
-
-    const normalizedOldName = this.normalizeName(oldName);
-    const normalizedProfileName =
-      input.profileName === undefined ? undefined : this.normalizeName(input.profileName);
-
-    const changed = await this.updateProjectPresetReferences(projectId, (preset) => {
-      const agentConfigs = preset.agentConfigs.map((agentConfig) =>
-        targetAgentNames.has(this.normalizeName(agentConfig.agentName)) &&
-        this.normalizeName(agentConfig.providerConfigName) === normalizedOldName
-          ? { ...agentConfig, providerConfigName: newName }
-          : agentConfig,
-      );
-
-      const updatedPreset = this.mapTeamProfileSelections(preset, (selection) => {
-        if (this.normalizeName(selection.profileName) !== normalizedProfileName) {
-          return selection;
-        }
-        const configNames = selection.configNames.map((name) =>
-          this.normalizeName(name) === normalizedOldName ? newName : name,
-        );
-        return { ...selection, configNames };
-      });
-
-      return { ...updatedPreset, agentConfigs };
-    });
-
-    logger.info(
-      { projectId, profileId: targetProfileId, oldName, newName },
-      changed
-        ? 'Project preset provider config references renamed'
-        : 'No project preset provider config references needed rename',
-    );
-  }
-
-  async renameTeamInProjectPresets(projectId: string, oldName: string, newName: string) {
-    const normalizedOldName = this.normalizeName(oldName);
-    const normalizedNewName = this.normalizeName(newName);
-    await this.updateProjectPresetReferences(projectId, (preset) => {
-      const entries = preset.teamConfigs;
-      if (!entries) return preset;
-
-      const sourceIndex = entries.findIndex(
-        (entry) => this.normalizeName(entry.teamName) === normalizedOldName,
-      );
-      if (sourceIndex === -1) return preset;
-
-      const teamConfigs = entries.flatMap((entry, index) => {
-        if (index === sourceIndex) {
-          return [{ ...entry, teamName: newName }];
-        }
-        const name = this.normalizeName(entry.teamName);
-        return name === normalizedOldName || name === normalizedNewName ? [] : [entry];
-      });
-      return { ...preset, teamConfigs };
-    });
-  }
-
-  async removeTeamFromProjectPresets(projectId: string, teamName: string) {
-    const normalizedTeamName = this.normalizeName(teamName);
-    await this.updateProjectPresetReferences(projectId, (preset) => {
-      if (!preset.teamConfigs) return preset;
-      const teamConfigs = preset.teamConfigs.filter(
-        (entry) => this.normalizeName(entry.teamName) !== normalizedTeamName,
-      );
-      return { ...preset, teamConfigs };
-    });
-  }
-
-  async renameProfileInProjectPresets(projectId: string, oldName: string, newName: string) {
-    const normalizedOldName = this.normalizeName(oldName);
-    await this.updateProjectPresetReferences(projectId, (preset) =>
-      this.mapTeamProfileSelections(preset, (selection) =>
-        this.normalizeName(selection.profileName) === normalizedOldName
-          ? { ...selection, profileName: newName }
-          : selection,
-      ),
-    );
-  }
-
-  async removeAgentFromProjectPresets(projectId: string, agentName: string): Promise<void> {
-    const trimmedAgentName = agentName.trim();
-
-    if (!trimmedAgentName) {
-      throw new ValidationError('Agent name cannot be empty or whitespace only', { projectId });
-    }
-
-    const normalizedAgentName = this.normalizeName(trimmedAgentName);
-
-    await this.writeInTransaction(() => {
-      const existingPresets = this.getProjectPresets(projectId);
-      let changed = false;
-
-      const updatedPresets = existingPresets.map((preset) => {
-        const updatedAgentConfigs = preset.agentConfigs.filter((agentConfig) => {
-          const matches = this.normalizeName(agentConfig.agentName) === normalizedAgentName;
-          if (matches) changed = true;
-          return !matches;
-        });
-
-        if (updatedAgentConfigs.length === preset.agentConfigs.length) {
-          return preset;
-        }
-
-        return {
-          ...preset,
-          agentConfigs: updatedAgentConfigs,
-        };
-      });
-
-      if (!changed) {
-        logger.info(
-          { projectId, agentName: trimmedAgentName },
-          'No project preset agent references needed removal',
-        );
-        return;
-      }
-
-      const existingPresetsMap = this.readProjectPresetsMap();
-      this.writeProjectPresetsMap(
-        {
-          ...existingPresetsMap,
-          [projectId]: updatedPresets,
-        },
-        projectId,
-      );
-
-      logger.info(
-        { projectId, agentName: trimmedAgentName },
-        'Project preset agent references removed',
-      );
-    });
+  clearProjectPresetsInTransaction(projectId: string): void {
+    this.mutatePresetsInTransaction(projectId, () => undefined);
   }
 
   async createProjectPreset(projectId: string, preset: unknown): Promise<TemplatePresetDto> {
@@ -379,30 +250,22 @@ export class PresetSettingsDelegate {
     };
     this.assertUniquePresetTeams(projectId, validatedPreset);
 
-    await this.writeInTransaction(() => {
-      const existingPresets = this.getProjectPresets(projectId);
+    await this.mutatePresets(projectId, (stored) => {
+      const storedPresets = readStoredPresets(stored);
       const normalizedName = trimmedName.toLowerCase();
-      const nameExists = existingPresets.some((p) => p.name.toLowerCase() === normalizedName);
+      const nameExists = storedPresets.some(
+        ({ preset }) => preset?.name.toLowerCase() === normalizedName,
+      );
 
       if (nameExists) {
-        throw new ValidationError(
-          `Preset with name "${trimmedName}" already exists (case-insensitive)`,
-          {
-            projectId,
-            presetName: trimmedName,
-            hint: 'Choose a different name or delete the existing preset first.',
-          },
+        throw new PresetNameConflictError(
+          projectId,
+          trimmedName,
+          'Choose a different name or delete the existing preset first.',
         );
       }
 
-      const existingPresetsMap = this.readProjectPresetsMap();
-      this.writeProjectPresetsMap(
-        {
-          ...existingPresetsMap,
-          [projectId]: [...existingPresets, validatedPreset],
-        },
-        projectId,
-      );
+      return [...presetsToWrite(storedPresets), validatedPreset];
     });
 
     logger.info({ projectId, presetName: trimmedName }, 'Preset created');
@@ -414,20 +277,16 @@ export class PresetSettingsDelegate {
     presetName: string,
     updates: unknown,
   ): Promise<void> {
-    await this.writeInTransaction(() => {
-      const existingPresets = this.getProjectPresets(projectId);
+    await this.mutatePresets(projectId, (stored) => {
+      const storedPresets = readStoredPresets(stored);
 
       const normalizedName = presetName.trim().toLowerCase();
-      const presetIndex = existingPresets.findIndex((p) => p.name.toLowerCase() === normalizedName);
+      const presetIndex = findStoredPreset(storedPresets, normalizedName);
+      const existingPreset = storedPresets[presetIndex]?.preset;
 
-      if (presetIndex === -1) {
-        throw new ValidationError(`Preset "${presetName.trim()}" not found`, {
-          projectId,
-          presetName: presetName.trim(),
-        });
+      if (!existingPreset) {
+        throw new PresetNotFoundError(projectId, presetName.trim());
       }
-
-      const existingPreset = existingPresets[presetIndex];
 
       const mergedPreset = { ...existingPreset };
       if (typeof updates === 'object' && updates !== null) {
@@ -493,219 +352,98 @@ export class PresetSettingsDelegate {
       this.assertUniquePresetTeams(projectId, validatedPreset);
 
       if (nameChanged) {
-        const nameExists = existingPresets.some(
-          (p, idx) => idx !== presetIndex && p.name.toLowerCase() === trimmedName.toLowerCase(),
+        const nameExists = storedPresets.some(
+          ({ preset }, idx) =>
+            idx !== presetIndex && preset?.name.toLowerCase() === trimmedName.toLowerCase(),
         );
 
         if (nameExists) {
-          throw new ValidationError(
-            `Preset with name "${trimmedName}" already exists (case-insensitive)`,
-            {
-              projectId,
-              presetName: trimmedName,
-              hint: 'Choose a different name.',
-            },
-          );
+          throw new PresetNameConflictError(projectId, trimmedName, 'Choose a different name.');
         }
         validatedPreset.origin = 'user';
       }
 
-      const updatedPresets = [...existingPresets];
+      const updatedPresets = presetsToWrite(storedPresets);
       updatedPresets.splice(presetIndex, 1);
       updatedPresets.push(validatedPreset);
 
-      const existingPresetsMap = this.readProjectPresetsMap();
-      const existingActivePresets = this.readActivePresetsMap();
-
-      const updatePayload: {
-        projectPresets: Record<string, TemplatePresetDto[]>;
-        projectActivePresets?: Record<string, string | null>;
-      } = {
-        projectPresets: {
-          ...existingPresetsMap,
-          [projectId]: updatedPresets,
-        },
-      };
-
       if (nameChanged) {
-        const originalName = existingPreset.name;
-        const currentActivePreset = existingActivePresets[projectId];
-
-        if (
-          currentActivePreset &&
-          currentActivePreset.toLowerCase() === originalName.toLowerCase()
-        ) {
-          updatePayload.projectActivePresets = {
-            ...existingActivePresets,
-            [projectId]: trimmedName,
-          };
-          logger.info(
-            { projectId, oldName: currentActivePreset, newName: trimmedName },
-            'Active preset migrated after rename (case-insensitive)',
-          );
-        }
+        this.replaceActivePreset(projectId, existingPreset.name, trimmedName);
       }
-
-      this.writeProjectPresetsMap(updatePayload.projectPresets, projectId);
-      if (updatePayload.projectActivePresets !== undefined) {
-        this.writeActivePresetsMap(updatePayload.projectActivePresets, projectId);
-      }
-
-      logger.info({ projectId, presetName: trimmedName }, 'Preset updated');
+      return updatedPresets;
     });
+
+    logger.info({ projectId, presetName }, 'Preset updated');
   }
 
   async deleteProjectPreset(projectId: string, presetName: string): Promise<void> {
-    await this.writeInTransaction(() => {
-      const existingPresets = this.getProjectPresets(projectId);
+    await this.mutatePresets(projectId, (stored) => {
+      const storedPresets = readStoredPresets(stored);
 
       const normalizedName = presetName.trim().toLowerCase();
-      const presetIndex = existingPresets.findIndex((p) => p.name.toLowerCase() === normalizedName);
+      const presetIndex = findStoredPreset(storedPresets, normalizedName);
+      const deletedPreset = storedPresets[presetIndex]?.preset;
 
-      if (presetIndex === -1) {
-        throw new ValidationError(`Preset "${presetName.trim()}" not found`, {
-          projectId,
-          presetName: presetName.trim(),
-        });
+      if (!deletedPreset) {
+        throw new PresetNotFoundError(projectId, presetName.trim());
       }
 
-      const deletedPreset = existingPresets[presetIndex];
-
-      const updatedPresets = existingPresets.filter((_, idx) => idx !== presetIndex);
-
-      const existingPresetsMap = this.readProjectPresetsMap();
-      const existingActivePresets = this.readActivePresetsMap();
-
-      const updatePayload: {
-        projectPresets: Record<string, TemplatePresetDto[]>;
-        projectActivePresets?: Record<string, string | null>;
-      } = {
-        projectPresets: {
-          ...existingPresetsMap,
-          [projectId]: updatedPresets,
-        },
-      };
-
-      const currentActivePreset = existingActivePresets[projectId];
-      if (
-        currentActivePreset &&
-        currentActivePreset.toLowerCase() === deletedPreset.name.toLowerCase()
-      ) {
-        // eslint-disable-next-line @typescript-eslint/no-unused-vars
-        const { [projectId]: _removed, ...remainingActivePresets } = existingActivePresets;
-        updatePayload.projectActivePresets = remainingActivePresets;
-        logger.info(
-          { projectId, presetName: deletedPreset.name, activePreset: currentActivePreset },
-          'Active preset cleared after preset deletion (case-insensitive)',
-        );
-      }
-
-      this.writeProjectPresetsMap(updatePayload.projectPresets, projectId);
-      if (updatePayload.projectActivePresets !== undefined) {
-        this.writeActivePresetsMap(updatePayload.projectActivePresets, projectId);
-      }
-
-      logger.info({ projectId, presetName: deletedPreset.name }, 'Preset deleted');
+      this.replaceActivePreset(projectId, deletedPreset.name, undefined);
+      return presetsToWrite(storedPresets).filter((_, idx) => idx !== presetIndex);
     });
+
+    logger.info({ projectId, presetName }, 'Preset deleted');
   }
 
   getProjectActivePreset(projectId: string): string | null {
-    const map = this.readActivePresetsMap();
-    return map[projectId] ?? null;
+    return readProjectMap<string | null>(this.sqlite, 'projectActivePresets')?.[projectId] ?? null;
   }
 
   async setProjectActivePreset(projectId: string, presetName: string | null): Promise<void> {
-    await this.writeInTransaction(() => {
-      const existingActivePresets = this.readActivePresetsMap();
+    await this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.setProjectActivePresetInTransaction(projectId, presetName),
+    );
 
-      if (presetName === null) {
-        // eslint-disable-next-line @typescript-eslint/no-unused-vars
-        const { [projectId]: _removed, ...remaining } = existingActivePresets;
-        this.writeActivePresetsMap(remaining, projectId);
-        logger.info({ projectId }, 'Project active preset cleared');
-      } else {
-        this.writeActivePresetsMap(
-          {
-            ...existingActivePresets,
-            [projectId]: presetName,
-          },
-          projectId,
-        );
-        logger.info({ projectId, presetName }, 'Project active preset set');
-      }
-    });
+    logger.info({ projectId, presetName }, 'Project active preset updated');
   }
 
-  private readProjectPresetsMap(): Record<string, TemplatePresetDto[]> {
-    const raw = this.readRawSetting('projectPresets');
-    if (!raw) return {};
-    try {
-      const parsed = JSON.parse(raw);
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        return parsed as Record<string, TemplatePresetDto[]>;
-      }
-      return {};
-    } catch {
-      logger.warn('Failed to parse projectPresets');
-      return {};
-    }
+  setProjectActivePresetInTransaction(projectId: string, presetName: string | null): void {
+    this.txRunner.assertActiveOwnership();
+    this.gate?.assertWritable(projectId);
+    mutateProjectSlice(
+      this.sqlite,
+      'projectActivePresets',
+      projectId,
+      () => presetName ?? undefined,
+    );
   }
 
-  private readActivePresetsMap(): Record<string, string | null> {
-    const raw = this.readRawSetting('projectActivePresets');
-    if (!raw) return {};
-    try {
-      const parsed = JSON.parse(raw);
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        return parsed as Record<string, string | null>;
-      }
-      return {};
-    } catch {
-      logger.warn('Failed to parse projectActivePresets');
-      return {};
-    }
-  }
-
-  private readRawSetting(key: string): string | undefined {
-    const row = this.sqlite.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-      | { value: string }
-      | undefined;
-    return row?.value;
-  }
-
-  private async writeInTransaction(fn: () => void): Promise<void> {
-    await this.txRunner.runImmediateQueuedOrJoin(fn);
-  }
-
-  private async updateProjectPresetReferences(
+  private replaceActivePreset(
     projectId: string,
-    update: (preset: TemplatePresetDto) => TemplatePresetDto,
-  ): Promise<boolean> {
-    return this.txRunner.runImmediateQueuedOrJoin(() => {
-      const presetsMap = this.readProjectPresetsMap();
-      const existingPresets = this.validateStoredPresets(projectId, presetsMap[projectId] ?? []);
-      const updatedPresets = existingPresets.map(update);
-      // Compare content, so an update can return a new object when nothing changed.
-      if (JSON.stringify(updatedPresets) === JSON.stringify(existingPresets)) {
-        return false;
-      }
-
-      this.writeProjectPresetsMap({ ...presetsMap, [projectId]: updatedPresets }, projectId);
-      return true;
-    });
+    oldName: string,
+    newName: string | undefined,
+  ): void {
+    mutateProjectSlice<string | null>(this.sqlite, 'projectActivePresets', projectId, (active) =>
+      active?.toLowerCase() === oldName.toLowerCase() ? newName : active,
+    );
   }
 
-  private mapTeamProfileSelections(
-    preset: TemplatePresetDto,
-    update: (selection: PresetProfileSelection) => PresetProfileSelection,
-  ): TemplatePresetDto {
-    if (!preset.teamConfigs) return preset;
+  private async mutatePresets(
+    projectId: string,
+    transform: (stored: unknown) => unknown[] | undefined,
+  ): Promise<void> {
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.mutatePresetsInTransaction(projectId, transform),
+    );
+  }
 
-    const teamConfigs = preset.teamConfigs.map((entry) => ({
-      ...entry,
-      profileSelections: entry.profileSelections.map(update),
-    }));
-    return { ...preset, teamConfigs };
+  private mutatePresetsInTransaction(
+    projectId: string,
+    transform: (stored: unknown) => unknown[] | undefined,
+  ): void {
+    this.txRunner.assertActiveOwnership();
+    this.gate?.assertWritable(projectId);
+    mutateProjectSlice(this.sqlite, 'projectPresets', projectId, transform);
   }
 
   private normalizeName(name: string): string {
@@ -726,33 +464,22 @@ export class PresetSettingsDelegate {
       names.add(normalizedName);
     }
   }
+}
 
-  private writeProjectPresetsMap(
-    map: Record<string, TemplatePresetDto[]>,
-    projectId: string,
-  ): void {
-    this.gate?.assertWritable(projectId);
-    const now = new Date().toISOString();
-    const stmt = this.sqlite.prepare(`
-      INSERT INTO settings (id, key, value, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET
-        value = excluded.value,
-        updated_at = excluded.updated_at
-    `);
-    stmt.run(randomUUID(), 'projectPresets', JSON.stringify(map), now, now);
-  }
+function isUserPreset({ stored, preset }: StoredPreset): boolean {
+  if (preset) return preset.origin === 'user';
+  return (
+    typeof stored === 'object' && stored !== null && 'origin' in stored && stored.origin === 'user'
+  );
+}
 
-  private writeActivePresetsMap(map: Record<string, string | null>, projectId: string): void {
-    this.gate?.assertWritable(projectId);
-    const now = new Date().toISOString();
-    const stmt = this.sqlite.prepare(`
-      INSERT INTO settings (id, key, value, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET
-        value = excluded.value,
-        updated_at = excluded.updated_at
-    `);
-    stmt.run(randomUUID(), 'projectActivePresets', JSON.stringify(map), now, now);
-  }
+/** The normalized name of a stored preset that does not parse, or null without a text name. */
+function storedNameKey(stored: unknown): string | null {
+  if (typeof stored !== 'object' || stored === null || !('name' in stored)) return null;
+  return typeof stored.name === 'string' ? presetNameKey(stored.name) : null;
+}
+
+/** The index of the parsed preset with this lowercased name, or -1. */
+function findStoredPreset(presets: readonly StoredPreset[], normalizedName: string): number {
+  return presets.findIndex(({ preset }) => preset?.name.toLowerCase() === normalizedName);
 }

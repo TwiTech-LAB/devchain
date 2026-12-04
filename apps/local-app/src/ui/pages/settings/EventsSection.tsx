@@ -4,10 +4,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/ui/
 import { Label } from '@/ui/components/ui/label';
 import { Textarea } from '@/ui/components/ui/textarea';
 import { Loader2 } from 'lucide-react';
+import { DEFAULT_EPIC_ASSIGNED_TEMPLATE } from '@/modules/settings/services/settings.constants';
 import { useSettingsData } from './useSettingsData';
-
-const DEFAULT_EPIC_ASSIGNED_TEMPLATE =
-  '[Epic Assignment]\n{epic_title} is now assigned to {agent_name} in {project_name}. Status: {epic_status}. (Epic ID: {epic_id})';
 
 const EPIC_ASSIGNED_PLACEHOLDERS = [
   { token: '{epic_id}', description: 'Epic UUID' },

@@ -87,6 +87,12 @@ export class UpgradeTemplateDto {
   @IsOptional()
   @IsObject()
   preserveTeamSetup?: PreserveTeamSetup;
+
+  @ApiPropertyOptional({ type: [String], description: 'Schedule IDs reviewed for deletion' })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  expectedDeletedScheduleIds?: string[];
 }
 
 export class RestoreTemplateBackupDto {

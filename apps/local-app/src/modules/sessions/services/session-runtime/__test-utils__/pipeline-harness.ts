@@ -1,5 +1,7 @@
 import { SessionRowStore } from '../../../../storage/sessions/session-row.store';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
+import { SessionProviderReadinessService } from '../session-provider-readiness.service';
+import { SessionRuntimeStarter } from '../session-runtime-starter.service';
 /**
  * Test harness for SessionLaunchPipeline and SessionRestorePipeline.
  *
@@ -77,7 +79,7 @@ export function fakeProvider(overrides: Record<string, unknown> = {}) {
   return {
     id: 'provider-1',
     name: 'test-provider',
-    binPath: '/usr/bin/test-provider',
+    binPath: '/bin/sh',
     mcpConfigured: true,
     mcpEndpoint: null,
     mcpRegisteredAt: null,
@@ -202,6 +204,7 @@ export function createLaunchPipelineHarness() {
   const ptyService = {
     startStreaming: jest.fn().mockResolvedValue(undefined),
     stopStreaming: jest.fn(),
+    isStreaming: jest.fn().mockReturnValue(false),
   };
 
   const terminalSessionRegistry = {
@@ -273,11 +276,6 @@ export function createLaunchPipelineHarness() {
     materialize: jest.fn().mockResolvedValue(preparedProviderRuntime),
   };
   const vaultLaunch = createVaultLaunchMock();
-  const savePoints = {
-    getForkSupport: jest.fn(),
-    isTeamMember: jest.fn().mockResolvedValue(false),
-    readableTranscript: jest.fn(async (transcriptPath: string) => transcriptPath),
-  };
   const sessionRows = new SessionRowStore(sqliteMock.db as unknown as BetterSQLite3Database);
 
   // Build the pipeline via direct instantiation (bypass DI decorators)
@@ -294,26 +292,38 @@ export function createLaunchPipelineHarness() {
     codexPluginProfiles,
     sessionRows,
   );
+  const providerReadiness = new SessionProviderReadinessService(
+    storage as never,
+    preflightService as never,
+    mcpEnsureService as never,
+    providerAdapterFactory as never,
+    terminalIO as never,
+    {} as never,
+  );
+  const runtimeStarter = new SessionRuntimeStarter(
+    providerRuntimePreparation as never,
+    hooksConfigService as never,
+    copilotHooksConfigService as never,
+    devinHooksConfigService as never,
+    terminalIO as never,
+    ptyService as never,
+    terminalSessionRegistry as never,
+    eventsService as never,
+  );
   const pipeline = new SessionLaunchPipeline(
     sqliteMock.db, // @Inject(DB_CONNECTION)
     storage, // @Inject(STORAGE_SERVICE)
     sessionCoordinator, // SessionCoordinatorService
     providerAdapterFactory, // ProviderAdapterFactory
     terminalIO, // TerminalIOService
-    ptyService, // PtyService
-    terminalSessionRegistry, // TerminalSessionRegistry
-    hooksConfigService, // HooksConfigService
-    copilotHooksConfigService, // CopilotHooksConfigService
-    devinHooksConfigService, // DevinHooksConfigService
-    preflightService, // PreflightService
-    mcpEnsureService, // ProviderMcpEnsureService
+    runtimeStarter, // SessionRuntimeStarter
+    providerReadiness, // SessionProviderReadinessService
     eventsService, // EventsService
     teamsService, // TeamsService
     sessionTerminalRuntime, // SessionTerminalRuntimeService
     providerRuntimePreparation, // ProviderRuntimePreparationService
     sessionRows,
     vaultLaunch, // VaultLaunchService
-    savePoints, // SessionSavePointsService
   );
 
   return {
@@ -333,6 +343,8 @@ export function createLaunchPipelineHarness() {
       devinHooksConfigService,
       preflightService,
       mcpEnsureService,
+      providerReadiness,
+      runtimeStarter,
       eventsService,
       teamsService,
       runtimeContextCapture,
@@ -342,7 +354,6 @@ export function createLaunchPipelineHarness() {
       providerRuntimePlan,
       preparedProviderRuntime,
       providerRuntimePreparation,
-      savePoints,
       sessionRows,
     },
   };
@@ -375,7 +386,7 @@ interface StoppedSessionRow {
   ended_at: string | null;
   transcript_path: string | null;
   provider_session_id: string | null;
-  provider_name_at_launch: string;
+  provider_name_at_launch: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -422,6 +433,7 @@ export function createRestorePipelineHarness<
   const ptyService = {
     startStreaming: jest.fn().mockResolvedValue(undefined),
     stopStreaming: jest.fn(),
+    isStreaming: jest.fn().mockReturnValue(false),
   };
 
   const terminalSessionRegistry = {
@@ -489,19 +501,9 @@ export function createRestorePipelineHarness<
     updated_at: '2025-01-01T01:00:00Z',
   };
 
-  // A save point of the stopped session, for rollback.
-  const savePointRow: StoppedSessionRow = {
-    ...stoppedSessionRow,
-    id: 'save-point-1',
-    kind: 'save_point',
-    parent_session_id: stoppedSessionRow.id,
-    transcript_path: '/test/save-point.jsonl',
-    provider_session_id: 'save-point-native',
-  };
-
   const selectStmt = {
     run: jest.fn().mockReturnValue({ changes: 1 }),
-    get: jest.fn((id: string) => (id === savePointRow.id ? savePointRow : stoppedSessionRow)),
+    get: jest.fn(() => stoppedSessionRow),
     all: jest.fn().mockReturnValue([]),
   };
 
@@ -528,50 +530,48 @@ export function createRestorePipelineHarness<
     return updateStmt;
   });
 
-  const forkAdapter = {
-    ...adapter,
-    forkReadsSavePointTranscript: true,
-    createSavePoint: jest.fn().mockResolvedValue({
-      providerSessionId: 'record-native',
-      transcriptPath: '/test/record.jsonl',
-    }),
-    prepareForkLaunch: jest.fn(),
-  };
-  const launchPipeline = {
-    requireForkSupport: jest.fn().mockResolvedValue({
-      adapter: forkAdapter,
-      providerBinPath: '/usr/bin/test-provider',
-      helperEnv: {},
-    }),
-    readableForkSource: jest.fn(async (source: unknown) => source),
-    setupHooksConfig: jest.fn().mockResolvedValue(undefined),
-    verifyProvider: jest.fn().mockResolvedValue(undefined),
-  };
-  const savePoints = {
-    isTeamMember: jest.fn().mockResolvedValue(false),
-    readableTranscript: jest.fn(async (path: string) => path),
+  const conversationCopy = {
+    afterRollbackStop: jest.fn(),
+    assertCopySettingsUnchanged: jest.fn().mockResolvedValue(undefined),
+    prepareRollback: jest.fn(),
   };
   const sessionRows = new SessionRowStore(sqliteMock.db as unknown as BetterSQLite3Database);
   const hooks = { fenceRuntime: jest.fn() };
 
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { SessionRestorePipeline } = require('../session-restore-pipeline.service');
+  const providerReadiness = new SessionProviderReadinessService(
+    storage as never,
+    preflightService as never,
+    mcpEnsureService as never,
+    providerAdapterFactory as never,
+    terminalIO as never,
+    {} as never,
+  );
+  const verifyCopyProvider = jest
+    .spyOn(providerReadiness, 'verifyCopyProvider')
+    .mockResolvedValue(undefined);
+  const runtimeStarter = new SessionRuntimeStarter(
+    providerRuntimePreparation as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    terminalIO as never,
+    ptyService as never,
+    terminalSessionRegistry as never,
+    eventsService as never,
+  );
   const pipeline = new SessionRestorePipeline(
     sqliteMock.db, // @Inject(DB_CONNECTION)
     storage, // @Inject(STORAGE_SERVICE)
     sessionCoordinator, // SessionCoordinatorService
-    providerAdapterFactory, // ProviderAdapterFactory
-    terminalIO, // TerminalIOService
-    ptyService, // PtyService
-    terminalSessionRegistry, // TerminalSessionRegistry
+    runtimeStarter, // SessionRuntimeStarter
     eventsService, // EventsService
     streamService, // TerminalStreamService
     providerRuntimePreparation, // ProviderRuntimePreparationService
-    preflightService, // PreflightService
-    mcpEnsureService, // ProviderMcpEnsureService
+    providerReadiness, // SessionProviderReadinessService
     sessionRows,
-    launchPipeline, // SessionLaunchPipeline
-    savePoints, // SessionSavePointsService
+    conversationCopy, // ConversationCopyService
     hooks, // HooksService
   );
 
@@ -609,7 +609,6 @@ export function createRestorePipelineHarness<
   return {
     pipeline,
     stoppedSessionRow,
-    savePointRow,
     createTrackedPrepare,
     mocks: {
       sqliteMock,
@@ -627,12 +626,12 @@ export function createRestorePipelineHarness<
       streamService,
       preflightService,
       mcpEnsureService,
+      verifyCopyProvider,
       providerRuntimePlan,
       preparedProviderRuntime,
       providerRuntimePreparation,
-      forkAdapter,
-      launchPipeline,
-      savePoints,
+      runtimeStarter,
+      conversationCopy,
       sessionRows,
       hooks,
     },

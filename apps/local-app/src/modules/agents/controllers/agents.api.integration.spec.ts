@@ -1,5 +1,9 @@
 import { createApiTestApp, type ApiTestApp } from '../../../common/test/api-test-app';
+import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { EventsService } from '../../events/services/events.service';
+import { MessageEnqueueService } from '../../sessions/services/message-enqueue.service';
+import { SessionLauncherFacade } from '../../sessions/services/session-launcher-facade.service';
+import { SettingsService } from '../../settings/services/settings.service';
 import { TeamsService } from '../../teams/services/teams.service';
 
 // HTTP injection proves the public contract: route wiring, the serialized agent and the error
@@ -80,6 +84,169 @@ describe('Agent API', () => {
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({ id: loner, ...payload });
       expect(published).toEqual([['agent.updated', { agentId: loner, projectId }]]);
+    },
+  );
+
+  it('renames the agent in the project presets that name it', async () => {
+    const settings = api.app.get(SettingsService);
+    await settings.createProjectPreset(projectId, {
+      name: 'Rename preset',
+      agentConfigs: [{ agentName: 'Loner', providerConfigName: 'Default' }],
+    });
+    try {
+      const { response } = await editAgent('PATCH', loner, { name: '  Solo  ' });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ name: 'Solo' });
+      expect(settings.getProjectPresets(projectId)).toEqual([
+        expect.objectContaining({
+          name: 'Rename preset',
+          agentConfigs: [{ agentName: 'Solo', providerConfigName: 'Default' }],
+        }),
+      ]);
+    } finally {
+      // Later tests use the original name and no preset.
+      await editAgent('PATCH', loner, { name: 'Loner' });
+      await settings.deleteProjectPreset(projectId, 'Rename preset');
+    }
+  });
+
+  it("serializes ownership errors without including the config's foreign profile id", async () => {
+    const foreignProject = await api.storage.createProject({
+      name: 'Other Project',
+      description: null,
+      rootPath: api.rootDir,
+      isTemplate: false,
+    });
+    const foreignProfile = await api.storage.createAgentProfile({
+      projectId: foreignProject.id,
+      name: 'Other Profile',
+    });
+    const agent = await api.storage.getAgent(loner);
+    const { response: forbidden } = await editAgent('PATCH', loner, {
+      profileId: foreignProfile.id,
+      providerConfigId: 'missing-config',
+    });
+    expect(forbidden.statusCode).toBe(403);
+    expect(forbidden.json()).toMatchObject({
+      code: 'forbidden',
+      details: { code: 'PROFILE_PROJECT_MISMATCH', profileId: foreignProfile.id, projectId },
+    });
+
+    const { response: missing } = await editAgent('PATCH', loner, {
+      providerConfigId: 'missing-config',
+    });
+    expect(missing.statusCode).toBe(400);
+    expect(missing.json()).toMatchObject({
+      code: 'validation_error',
+      details: { code: 'CONFIG_NOT_FOUND', configId: 'missing-config' },
+    });
+
+    const foreignConfig = await api.storage.createProfileProviderConfig({
+      profileId: foreignProfile.id,
+      providerId: (await api.storage.getProfileProviderConfig(agent.providerConfigId)).providerId,
+      name: 'Default',
+      options: null,
+      env: null,
+    });
+    const { response: mismatch } = await editAgent('PATCH', loner, {
+      providerConfigId: foreignConfig.id,
+    });
+    expect(mismatch.statusCode).toBe(400);
+    expect(mismatch.json().details).toEqual({
+      code: 'CONFIG_PROFILE_MISMATCH',
+      configId: foreignConfig.id,
+      expectedProfileId: agent.profileId,
+    });
+  });
+
+  it('returns 409 with AGENT_NAME_EXISTS for a duplicate name', async () => {
+    const { profileId, providerConfigId } = await api.storage.getAgent(loner);
+    const response = await api.app.inject({
+      method: 'POST',
+      url: '/api/agents',
+      payload: { projectId, profileId, providerConfigId, name: '  LONER  ' },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({
+      code: 'conflict',
+      details: { code: 'AGENT_NAME_EXISTS', agentName: 'LONER' },
+    });
+  });
+
+  it.each(['running', 'stopped'] as const)(
+    'deletes a member through REST without launching the lead when their session is %s',
+    async (status) => {
+      const { profileId, providerConfigId } = await api.storage.getAgent(lead);
+      const target = await api.storage.createAgent({
+        projectId,
+        profileId,
+        providerConfigId,
+        name: `Departing Member (${status})`,
+      });
+      const team = await api.app.get(TeamsService).createTeam({
+        projectId,
+        name: `Removal Test Team (${status})`,
+        teamLeadAgentId: lead,
+        memberAgentIds: [lead, target.id],
+      });
+      const now = new Date().toISOString();
+      api.sqlite
+        .prepare(
+          `
+        INSERT INTO sessions (id, agent_id, tmux_session_id, status, started_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `,
+        )
+        .run(team.id, lead, `tmux-${team.id}`, status, now, now, now);
+
+      const deliver = jest.spyOn(api.app.get(AgentMessageDeliveryService), 'deliver');
+      const enqueue = jest
+        .spyOn(api.app.get(MessageEnqueueService), 'enqueue')
+        .mockResolvedValue([{ agentId: lead, status: 'queued' }]);
+      const launch = jest.spyOn(api.app.get(SessionLauncherFacade), 'ensureActiveSession');
+      const publish = jest.spyOn(api.app.get(EventsService), 'publish');
+      try {
+        const response = await api.app.inject({
+          method: 'DELETE',
+          url: `/api/agents/${target.id}`,
+        });
+        expect(response.statusCode).toBe(200);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(deliver).toHaveBeenCalledWith(
+          [lead],
+          expect.objectContaining({
+            source: 'team.member.removed',
+            body: `Agent '${target.name}' was removed from team '${team.name}'.`,
+          }),
+          { submitKeys: ['Enter'], requireActiveSession: true },
+        );
+        await Promise.all(deliver.mock.results.map(({ value }) => value));
+
+        if (status === 'running') {
+          expect(enqueue).toHaveBeenCalledWith([
+            expect.objectContaining({
+              agentId: lead,
+              text: expect.stringContaining('was removed from team'),
+              source: 'team.member.removed',
+            }),
+          ]);
+        } else {
+          expect(enqueue).not.toHaveBeenCalled();
+        }
+        expect(launch).not.toHaveBeenCalled();
+        expect(publish).toHaveBeenCalledWith(
+          'agent.deleted',
+          expect.objectContaining({ agentId: target.id, teamId: team.id, teamName: team.name }),
+        );
+      } finally {
+        deliver.mockRestore();
+        enqueue.mockRestore();
+        launch.mockRestore();
+        publish.mockRestore();
+        api.sqlite.prepare('DELETE FROM sessions WHERE id = ?').run(team.id);
+      }
     },
   );
 

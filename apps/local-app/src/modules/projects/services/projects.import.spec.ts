@@ -1,22 +1,23 @@
+import { runInNewContext } from 'node:vm';
 import { Test, TestingModule } from '@nestjs/testing';
+import { mockReplaceStorage } from '../testing/mock-replace-storage';
 import { ProjectsService } from './projects.service';
 import { ProjectProviderProvisioningService } from './project-provider-provisioning.service';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SettingsService } from '../../settings/services/settings.service';
 import { WatchersService } from '../../watchers/services/watchers.service';
-import { WatcherRunnerService } from '../../watchers/services/watcher-runner.service';
 import { UnifiedTemplateService } from '../../registry/services/unified-template.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import { SCHEDULED_EPIC_RUNNER_REFRESH } from '../../scheduled-epics/services/scheduled-epics.service';
-import { StorageError } from '../../../common/errors/error-types';
+import { StorageError, ValidationError } from '../../../common/errors/error-types';
 import * as devchainShared from '@devchain/shared';
 
 jest.mock('../../../common/logging/logger', () => ({
   createLogger: () => ({ info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() }),
 }));
 
-import { createMockProject } from '../../../../test/factories';
+import { createMockProject, createMockSessionPlanCounts } from '../../../../test/factories';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 
@@ -59,7 +60,7 @@ describe('ProjectsService', () => {
     listStatuses: jest.Mock;
     getInitialSessionPrompt: jest.Mock;
     getProvider: jest.Mock;
-    updateProvider: jest.Mock;
+    mergeProviderSettings: jest.Mock;
     createStatus: jest.Mock;
     createPrompt: jest.Mock;
     createAgentProfile: jest.Mock;
@@ -99,9 +100,12 @@ describe('ProjectsService', () => {
   };
   let settings: {
     updateSettings: jest.Mock;
+    setProjectSettings: jest.Mock;
     getSettings: jest.Mock;
     getAutoCleanStatusIds: jest.Mock;
     getRegistryConfig: jest.Mock;
+    assertProjectMapsReadable: jest.Mock;
+    readStoredProjectPresets: jest.Mock;
     setProjectTemplateMetadata: jest.Mock;
     getProjectTemplateMetadata: jest.Mock;
     getProjectPresets: jest.Mock;
@@ -111,41 +115,39 @@ describe('ProjectsService', () => {
     deleteWatcher: jest.Mock;
     createWatcher: jest.Mock;
   };
-  let watcherRunner: {
-    startWatcher: jest.Mock;
-  };
   let unifiedTemplateService: {
     getTemplate: jest.Mock;
     getBundledTemplate: jest.Mock;
     listTemplates: jest.Mock;
     hasTemplate: jest.Mock;
+    hasVersion: jest.Mock;
     getTemplateFromFilePath: jest.Mock;
   };
 
   beforeEach(async () => {
     storage = {
-      getProject: jest.fn().mockResolvedValue(
+      getProject: jest.fn().mockReturnValue(
         createMockProject({
           id: 'project-123',
           description: 'A test project',
           rootPath: '/test/path',
         }),
       ),
-      listProviders: jest.fn(),
-      listProvidersByIds: jest.fn().mockResolvedValue([]),
+      listProviders: jest.fn().mockReturnValue({ items: [] }),
+      listProvidersByIds: jest.fn().mockReturnValue([]),
       listEnvScopesByProviderIds: jest.fn().mockReturnValue(new Map()),
-      listProviderModelsByProviderIds: jest.fn().mockResolvedValue([]),
-      listProviderEffortsByProviderIds: jest.fn().mockResolvedValue([]),
-      bulkCreateProviderModels: jest.fn().mockResolvedValue({ added: [], existing: [] }),
-      bulkCreateProviderEfforts: jest.fn().mockResolvedValue({ added: [], existing: [] }),
-      listPrompts: jest.fn(),
+      listProviderModelsByProviderIds: jest.fn().mockReturnValue([]),
+      listProviderEffortsByProviderIds: jest.fn().mockReturnValue([]),
+      bulkCreateProviderModels: jest.fn().mockReturnValue({ added: [], existing: [] }),
+      bulkCreateProviderEfforts: jest.fn().mockReturnValue({ added: [], existing: [] }),
+      listPrompts: jest.fn().mockReturnValue({ items: [], total: 0 }),
       getPrompt: jest.fn(),
-      listAgentProfiles: jest.fn(),
-      listAgents: jest.fn(),
-      listStatuses: jest.fn(),
+      listAgentProfiles: jest.fn().mockReturnValue({ items: [], total: 0 }),
+      listAgents: jest.fn().mockReturnValue({ items: [], total: 0 }),
+      listStatuses: jest.fn().mockReturnValue({ items: [], total: 0 }),
       getInitialSessionPrompt: jest.fn(),
       getProvider: jest.fn(),
-      updateProvider: jest.fn(),
+      mergeProviderSettings: jest.fn(),
       createStatus: jest.fn(),
       createPrompt: jest.fn(),
       createAgentProfile: jest.fn(),
@@ -156,33 +158,33 @@ describe('ProjectsService', () => {
       deletePrompt: jest.fn(),
       deleteStatus: jest.fn(),
       createProjectWithTemplate: jest.fn(),
-      countEpicsByStatus: jest.fn().mockResolvedValue(0),
-      listEpics: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 1000, offset: 0 }),
+      countEpicsByStatus: jest.fn().mockReturnValue(0),
+      listEpics: jest.fn().mockReturnValue({ items: [], total: 0, limit: 1000, offset: 0 }),
       updateEpic: jest.fn(),
       updateStatus: jest.fn(),
-      updateEpicsStatus: jest.fn().mockResolvedValue(0),
-      listWatchers: jest.fn().mockResolvedValue([]),
-      listSubscribers: jest.fn().mockResolvedValue([]),
-      listVaultFamilyAccess: jest.fn().mockResolvedValue([]),
-      listScheduledEpics: jest.fn().mockResolvedValue({ items: [], total: 0 }),
-      createScheduledEpic: jest.fn().mockResolvedValue({ id: 'sched-1' }),
-      deleteScheduledEpic: jest.fn().mockResolvedValue(undefined),
+      updateEpicsStatus: jest.fn().mockReturnValue(0),
+      listWatchers: jest.fn().mockReturnValue([]),
+      listSubscribers: jest.fn().mockReturnValue([]),
+      listVaultFamilyAccess: jest.fn().mockReturnValue([]),
+      listScheduledEpics: jest.fn().mockReturnValue({ items: [], total: 0 }),
+      createScheduledEpic: jest.fn().mockReturnValue({ id: 'sched-1' }),
+      deleteScheduledEpic: jest.fn().mockReturnValue(undefined),
       createWatcher: jest.fn(),
       createSubscriber: jest.fn(),
       deleteSubscriber: jest.fn(),
-      listProfileProviderConfigsByProfile: jest.fn().mockResolvedValue([]),
-      createProfileProviderConfig: jest.fn().mockImplementation(async (data) => ({
+      listProfileProviderConfigsByProfile: jest.fn().mockReturnValue([]),
+      createProfileProviderConfig: jest.fn().mockImplementation((data) => ({
         id: `config-${Date.now()}`,
         ...data,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       })),
-      deleteProfileProviderConfig: jest.fn().mockResolvedValue(undefined),
+      deleteProfileProviderConfig: jest.fn().mockReturnValue(undefined),
       getAgent: jest.fn(),
       getAgentProfile: jest.fn(),
       getProfileProviderConfig: jest.fn(),
-      parkSessionsFromAgents: jest.fn().mockResolvedValue(new Map()),
-      applySessionPlan: jest.fn().mockResolvedValue(undefined),
+      parkSessionsFromAgents: jest.fn().mockReturnValue(new Map()),
+      applySessionPlan: jest.fn().mockReturnValue(createMockSessionPlanCounts()),
     };
 
     sessions = {
@@ -192,22 +194,23 @@ describe('ProjectsService', () => {
 
     settings = {
       updateSettings: jest.fn(),
+      setProjectSettings: jest.fn().mockReturnValue(undefined),
       getSettings: jest.fn().mockReturnValue({}),
       getAutoCleanStatusIds: jest.fn().mockReturnValue([]),
       getRegistryConfig: jest.fn().mockReturnValue({ url: 'https://registry.example.com' }),
-      setProjectTemplateMetadata: jest.fn().mockResolvedValue(undefined),
+      assertProjectMapsReadable: jest.fn(),
+      readStoredProjectPresets: jest.fn(),
+      setProjectTemplateMetadata: jest.fn().mockReturnValue(undefined),
       getProjectTemplateMetadata: jest.fn().mockReturnValue(null),
       getProjectPresets: jest.fn().mockReturnValue([]),
-      mergeProjectTemplatePresets: jest.fn().mockResolvedValue(undefined),
+      mergeProjectTemplatePresets: jest.fn((_projectId, presets: unknown[]) => {
+        settings.getProjectPresets.mockReturnValue(presets);
+      }),
     };
 
     watchersService = {
       deleteWatcher: jest.fn(),
-      createWatcher: jest.fn().mockResolvedValue({ id: 'mock-watcher-id', enabled: false }),
-    };
-
-    watcherRunner = {
-      startWatcher: jest.fn(),
+      createWatcher: jest.fn().mockReturnValue({ id: 'mock-watcher-id', enabled: false }),
     };
 
     unifiedTemplateService = {
@@ -215,6 +218,7 @@ describe('ProjectsService', () => {
       getBundledTemplate: jest.fn(),
       listTemplates: jest.fn(),
       hasTemplate: jest.fn(),
+      hasVersion: jest.fn().mockReturnValue(false),
       getTemplateFromFilePath: jest.fn(),
     };
 
@@ -224,7 +228,7 @@ describe('ProjectsService', () => {
         ProjectsService,
         {
           provide: STORAGE_SERVICE,
-          useValue: storage,
+          useValue: mockReplaceStorage(storage),
         },
         {
           provide: SessionsService,
@@ -232,15 +236,21 @@ describe('ProjectsService', () => {
         },
         {
           provide: SettingsService,
-          useValue: settings,
+          useValue: {
+            ...settings,
+            readTemplatePlanSettings: jest.fn().mockReturnValue({}),
+            setProjectSettingsInTransaction: settings.setProjectSettings,
+            setProjectTemplateMetadataInTransaction: settings.setProjectTemplateMetadata,
+            mergeProjectTemplatePresetsInTransaction: settings.mergeProjectTemplatePresets,
+            setProjectActivePresetInTransaction: jest.fn(),
+          },
         },
         {
           provide: WatchersService,
-          useValue: watchersService,
-        },
-        {
-          provide: WatcherRunnerService,
-          useValue: watcherRunner,
+          useValue: {
+            createWatcherInTransaction: watchersService.createWatcher,
+            deleteWatcherInTransaction: watchersService.deleteWatcher,
+          },
         },
         {
           provide: UnifiedTemplateService,
@@ -249,18 +259,22 @@ describe('ProjectsService', () => {
         {
           provide: TeamsService,
           useValue: {
-            deleteTeamsByProject: jest.fn().mockResolvedValue(undefined),
-            listTeams: jest.fn().mockResolvedValue({ items: [] }),
-            getTeam: jest.fn().mockResolvedValue(null),
-            createTeam: jest.fn().mockImplementation(async (data: Record<string, unknown>) => ({
-              id: `team-${Date.now()}`,
-              ...data,
-            })),
+            deleteTeamsByProjectInTransaction: jest.fn(),
+            listTeams: jest.fn().mockReturnValue({ items: [] }),
+            listTeamsSync: jest.fn().mockReturnValue({ items: [] }),
+            getTeam: jest.fn().mockReturnValue(null),
+            getTeamSync: jest.fn().mockReturnValue(null),
+            createTeamInTransaction: jest
+              .fn()
+              .mockImplementation((data: Record<string, unknown>) => ({
+                id: `team-${Date.now()}`,
+                ...data,
+              })),
           },
         },
         {
           provide: ProjectProviderProvisioningService,
-          useValue: { provisionProject: jest.fn().mockResolvedValue({ warnings: [] }) },
+          useValue: { provisionProject: jest.fn().mockReturnValue({ warnings: [] }) },
         },
         {
           provide: SCHEDULED_EPIC_RUNNER_REFRESH,
@@ -298,7 +312,7 @@ describe('ProjectsService', () => {
       expect(storage.deleteStatus).not.toHaveBeenCalled();
     });
 
-    it('should return counts and missingProviders in dry run mode without DB mutations', async () => {
+    it('returns counts and missing providers when agent admission blocks a dry run', async () => {
       const projectId = 'project-123';
       const payload = {
         prompts: [{ title: 'Prompt 1', content: 'Content' }],
@@ -313,7 +327,7 @@ describe('ProjectsService', () => {
       };
 
       // Mock provider check - provider not found
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [],
         total: 0,
         limit: 100,
@@ -321,25 +335,25 @@ describe('ProjectsService', () => {
       });
 
       // Mock existing data
-      storage.listPrompts.mockResolvedValue({
+      storage.listPrompts.mockReturnValue({
         items: [{ id: 'p1' } as unknown as never],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listAgentProfiles.mockResolvedValue({
+      storage.listAgentProfiles.mockReturnValue({
         items: [{ id: 'pr1' } as unknown as never],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listAgents.mockResolvedValue({
+      storage.listAgents.mockReturnValue({
         items: [{ id: 'a1' } as unknown as never],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listStatuses.mockResolvedValue({
+      storage.listStatuses.mockReturnValue({
         items: [{ id: 's1', label: 'Status 1', color: '#000' }] as unknown as never[],
         total: 1,
         limit: 100,
@@ -354,9 +368,32 @@ describe('ProjectsService', () => {
 
       expect(result).toEqual({
         dryRun: true,
-        readiness: { ready: true, issues: [] },
+        success: false,
+        mutationStarted: false,
+        error: '"Agent 1" needs a template profile.',
+        readiness: {
+          ready: false,
+          issues: [
+            {
+              code: 'agent_binding_unavailable',
+              message: '"Agent 1" needs a template profile.',
+              details: {
+                agents: [
+                  {
+                    agentName: 'Agent 1',
+                    profileId: null,
+                    profileName: null,
+                    reason: 'profile_not_stored',
+                    providerNames: [],
+                  },
+                ],
+              },
+            },
+          ],
+        },
         missingProviders: ['missing-provider'],
         unmatchedStatuses: [],
+        deletedSchedules: [],
         templateStatuses: [{ label: 'Status 1', color: '#000' }],
         counts: {
           toImport: {
@@ -397,6 +434,7 @@ describe('ProjectsService', () => {
       expect(storage.createAgentProfile).not.toHaveBeenCalled();
       expect(storage.createAgent).not.toHaveBeenCalled();
       expect(settings.updateSettings).not.toHaveBeenCalled();
+      expect(settings.setProjectSettings).not.toHaveBeenCalled();
     });
 
     it('should return unmatchedStatuses in dry run when existing statuses have epics but no template match', async () => {
@@ -408,11 +446,11 @@ describe('ProjectsService', () => {
         statuses: [{ label: 'New', color: '#00f', position: 0 }],
       };
 
-      storage.listProviders.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listStatuses.mockResolvedValue({
+      storage.listProviders.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listStatuses.mockReturnValue({
         items: [
           { id: 's1', label: 'Old Status', color: '#f00' },
           { id: 's2', label: 'New', color: '#0f0' }, // This one matches template
@@ -450,25 +488,27 @@ describe('ProjectsService', () => {
         statuses: [],
       };
 
-      storage.listProviders.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({
+      storage.listProviders.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({
         items: [{ id: 'pr1', name: 'Profile 1' }] as unknown as never[],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listAgents.mockResolvedValue({
+      storage.listAgents.mockReturnValue({
         items: [{ id: 'a1', name: 'Agent 1' }] as unknown as never[],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      sessions.listActiveSessions.mockResolvedValue([]);
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      sessions.listActiveSessions.mockReturnValue([]);
 
       // Simulate FK constraint violation when deleting agent
-      storage.deleteAgent.mockRejectedValue(new Error('FOREIGN KEY constraint failed'));
+      storage.deleteAgent.mockImplementation(() => {
+        throw new Error('FOREIGN KEY constraint failed');
+      });
 
       await expect(
         service.importProject({
@@ -487,7 +527,26 @@ describe('ProjectsService', () => {
       ).rejects.toThrow('Cannot delete items that are still referenced');
     });
 
-    it('should throw StorageError with friendly message on unique constraint violation', async () => {
+    const ForeignError = runInNewContext('Error') as ErrorConstructor;
+    it.each([
+      {
+        label: 'a SQLite UNIQUE error from another realm',
+        error: Object.assign(new ForeignError('UNIQUE constraint failed'), {
+          code: 'SQLITE_CONSTRAINT_UNIQUE',
+        }),
+        message: 'Import failed: Duplicate entry detected.',
+      },
+      {
+        label: 'a UNIQUE error without a SQLite code',
+        error: new Error('UNIQUE constraint failed'),
+        message: 'Import failed: Duplicate entry detected.',
+      },
+      {
+        label: 'a domain validation error during apply',
+        error: new ValidationError('Invalid status'),
+        message: 'Import failed: Invalid status',
+      },
+    ])('maps $label to HTTP 400 with a useful message', async ({ error, message }) => {
       const projectId = 'project-123';
       const payload = {
         prompts: [],
@@ -496,24 +555,17 @@ describe('ProjectsService', () => {
         statuses: [{ label: 'New', color: '#00f', position: 0 }],
       };
 
-      storage.listProviders.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      sessions.listActiveSessions.mockResolvedValue([]);
-      settings.updateSettings.mockResolvedValue(undefined);
+      storage.listProviders.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      sessions.listActiveSessions.mockReturnValue([]);
+      settings.updateSettings.mockReturnValue(undefined);
 
-      // Simulate unique constraint violation when creating status
-      storage.createStatus.mockRejectedValue(new Error('UNIQUE constraint failed'));
-
-      await expect(
-        service.importProject({
-          projectId,
-          payload,
-          dryRun: false,
-        }),
-      ).rejects.toThrow(StorageError);
+      storage.createStatus.mockImplementation(() => {
+        throw error;
+      });
 
       await expect(
         service.importProject({
@@ -521,7 +573,7 @@ describe('ProjectsService', () => {
           payload,
           dryRun: false,
         }),
-      ).rejects.toThrow('Duplicate entry detected');
+      ).rejects.toMatchObject({ name: 'ValidationError', statusCode: 400, message });
     });
 
     it('should pass all agent fields including description to createAgent', async () => {
@@ -556,21 +608,21 @@ describe('ProjectsService', () => {
       };
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: provId, name: 'claude' }],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      sessions.listActiveSessions.mockResolvedValue([]);
-      settings.updateSettings.mockResolvedValue(undefined);
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      sessions.listActiveSessions.mockReturnValue([]);
+      settings.updateSettings.mockReturnValue(undefined);
 
-      storage.createAgentProfile.mockResolvedValue({ id: 'new-prof-1' });
-      storage.createAgent.mockResolvedValue({ id: 'new-agent-1' });
+      storage.createAgentProfile.mockReturnValue({ id: 'new-prof-1' });
+      storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
       await service.importProject({ projectId, payload, dryRun: false });
 
@@ -623,22 +675,22 @@ describe('ProjectsService', () => {
       };
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: provId, name: 'claude' }],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      sessions.listActiveSessions.mockResolvedValue([]);
-      settings.updateSettings.mockResolvedValue(undefined);
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      sessions.listActiveSessions.mockReturnValue([]);
+      settings.updateSettings.mockReturnValue(undefined);
 
-      storage.createAgentProfile.mockResolvedValue({ id: 'new-prof-1' });
-      storage.createProfileProviderConfig.mockResolvedValue({ id: 'new-cfg-1' });
-      storage.createAgent.mockResolvedValue({ id: 'new-agent-1' });
+      storage.createAgentProfile.mockReturnValue({ id: 'new-prof-1' });
+      storage.createProfileProviderConfig.mockReturnValue({ id: 'new-cfg-1' });
+      storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
       await service.importProject({ projectId, payload, dryRun: false });
 
@@ -679,20 +731,20 @@ describe('ProjectsService', () => {
         statuses: [],
       };
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: provId, name: 'claude' }],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      sessions.listActiveSessions.mockResolvedValue([]);
-      settings.updateSettings.mockResolvedValue(undefined);
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      sessions.listActiveSessions.mockReturnValue([]);
+      settings.updateSettings.mockReturnValue(undefined);
 
-      storage.createAgentProfile.mockResolvedValue({ id: 'new-prof-1' });
+      storage.createAgentProfile.mockReturnValue({ id: 'new-prof-1' });
 
       await service.importProject({ projectId, payload, dryRun: false });
 
@@ -716,7 +768,7 @@ describe('ProjectsService', () => {
       const agentId = '33333333-3333-3333-3333-333333333333';
       const providerId = '44444444-4444-4444-4444-444444444444';
 
-      it('dry-run reports NO missing provider when the deselected family default is installed', async () => {
+      it('dry-run is ready without reporting an installed but deselected provider as missing', async () => {
         const payload = {
           prompts: [],
           profiles: [
@@ -740,7 +792,7 @@ describe('ProjectsService', () => {
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
         // BOTH providers installed; the wizard deselects codex — the family default.
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [
             { id: providerId, name: 'claude' },
             { id: '55555555-5555-5555-5555-555555555555', name: 'codex' },
@@ -749,15 +801,15 @@ describe('ProjectsService', () => {
           limit: 100,
           offset: 0,
         });
-        storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
 
         const result = await service.importProject({
           projectId,
@@ -766,24 +818,12 @@ describe('ProjectsService', () => {
           selectedProviderNames: ['claude'],
         });
 
-        // Deselecting the installed default still requires mapping (codex is not an eligible
-        // wizard choice), but neither missing list may report it — it IS installed.
         expect(result).toMatchObject({
           dryRun: true,
           missingProviders: [],
-          providerMappingRequired: {
-            missingProviders: [],
-            canImport: true,
-            familyAlternatives: [
-              {
-                familySlug: 'coder',
-                defaultProvider: 'codex',
-                defaultProviderAvailable: false,
-                availableProviders: ['claude'],
-              },
-            ],
-          },
+          readiness: { ready: true },
         });
+        expect(result).not.toHaveProperty('providerMappingRequired');
 
         jest.restoreAllMocks();
       });
@@ -813,7 +853,7 @@ describe('ProjectsService', () => {
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
         // Only claude is available
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [{ id: providerId, name: 'claude' }],
           total: 1,
           limit: 100,
@@ -821,22 +861,22 @@ describe('ProjectsService', () => {
         });
 
         // Mock existing data (empty project)
-        storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
-        settings.updateSettings.mockResolvedValue(undefined);
+        settings.updateSettings.mockReturnValue(undefined);
 
         // Mock create operations
-        storage.createStatus.mockResolvedValue({ id: 'new-status-1' });
-        storage.createAgentProfile.mockResolvedValue({ id: 'new-profile-1' });
-        storage.createAgent.mockResolvedValue({ id: 'new-agent-1' });
+        storage.createStatus.mockReturnValue({ id: 'new-status-1' });
+        storage.createAgentProfile.mockReturnValue({ id: 'new-profile-1' });
+        storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
         await service.importProject({
           projectId,
@@ -903,7 +943,7 @@ describe('ProjectsService', () => {
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
         // Both claude and agy are available
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [
             { id: claudeProviderId, name: 'claude' },
             { id: agyProviderId, name: 'agy' },
@@ -914,27 +954,27 @@ describe('ProjectsService', () => {
         });
 
         // Mock existing data (empty project)
-        storage.listPrompts.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
-        settings.updateSettings.mockResolvedValue(undefined);
+        settings.updateSettings.mockReturnValue(undefined);
 
         // Mock create operations
-        storage.createStatus.mockResolvedValue({ id: 'new-status-1' });
-        storage.createAgentProfile.mockResolvedValue({ id: 'new-profile-1' });
-        storage.createAgent.mockResolvedValue({ id: 'new-agent-1' });
+        storage.createStatus.mockReturnValue({ id: 'new-status-1' });
+        storage.createAgentProfile.mockReturnValue({ id: 'new-profile-1' });
+        storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
         await service.importProject({
           projectId,
@@ -991,7 +1031,7 @@ describe('ProjectsService', () => {
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
         // BOTH providers are available - this is the key condition
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [
             { id: codexProviderId, name: 'codex' },
             { id: claudeProviderId, name: 'claude' },
@@ -1002,37 +1042,37 @@ describe('ProjectsService', () => {
         });
 
         // Mock existing data (empty project)
-        storage.listPrompts.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
-        settings.updateSettings.mockResolvedValue(undefined);
+        settings.updateSettings.mockReturnValue(undefined);
 
         // Track profile ID mappings
         let newClaudeProfileId: string | undefined;
-        storage.createAgentProfile.mockImplementation(async (input) => {
+        storage.createAgentProfile.mockImplementation((input) => {
           const id = `new-profile-${input.name}`;
           if (input.name === 'CodeOpus') {
             newClaudeProfileId = id;
           }
           return { id };
         });
-        storage.createStatus.mockResolvedValue({ id: 'new-status-1' });
+        storage.createStatus.mockReturnValue({ id: 'new-status-1' });
 
         // Track which profile the agent is assigned to
         let agentAssignedProfileId: string | undefined;
-        storage.createAgent.mockImplementation(async (input) => {
+        storage.createAgent.mockImplementation((input) => {
           agentAssignedProfileId = input.profileId;
           return { id: 'new-agent-1' };
         });
@@ -1086,7 +1126,7 @@ describe('ProjectsService', () => {
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
         // Only Claude is available - Codex (agent's original) is missing
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [{ id: claudeProviderId, name: 'claude' }],
           total: 1,
           limit: 100,
@@ -1094,37 +1134,37 @@ describe('ProjectsService', () => {
         });
 
         // Mock existing data (empty project)
-        storage.listPrompts.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
-        settings.updateSettings.mockResolvedValue(undefined);
+        settings.updateSettings.mockReturnValue(undefined);
 
         // Track profile ID mappings
         let newClaudeProfileId: string | undefined;
-        storage.createAgentProfile.mockImplementation(async (input) => {
+        storage.createAgentProfile.mockImplementation((input) => {
           const id = `new-profile-${input.name}`;
           if (input.name === 'CodeOpus') {
             newClaudeProfileId = id;
           }
           return { id };
         });
-        storage.createStatus.mockResolvedValue({ id: 'new-status-1' });
+        storage.createStatus.mockReturnValue({ id: 'new-status-1' });
 
         // Track which profile the agent is assigned to
         let agentAssignedProfileId: string | undefined;
-        storage.createAgent.mockImplementation(async (input) => {
+        storage.createAgent.mockImplementation((input) => {
           agentAssignedProfileId = input.profileId;
           return { id: 'new-agent-1' };
         });
@@ -1163,7 +1203,7 @@ describe('ProjectsService', () => {
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
         // No providers available at all
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [],
           total: 0,
           limit: 100,
@@ -1171,20 +1211,20 @@ describe('ProjectsService', () => {
         });
 
         // Mock existing data (empty project)
-        storage.listPrompts.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
 
         const result = await service.importProject({
           projectId,
@@ -1206,7 +1246,7 @@ describe('ProjectsService', () => {
         jest.restoreAllMocks();
       });
 
-      it('should return providerMappingRequired when defaults missing and no mappings provided (non-dry-run)', async () => {
+      it('refuses a replacement until the caller chooses between installed substitute variants', async () => {
         const payload = {
           prompts: [],
           profiles: [
@@ -1222,6 +1262,12 @@ describe('ProjectsService', () => {
               provider: { name: 'claude' },
               familySlug: 'coder',
             },
+            {
+              id: '55555555-5555-4555-8555-555555555555',
+              name: 'Coder Copilot',
+              provider: { name: 'copilot' },
+              familySlug: 'coder',
+            },
           ],
           agents: [{ id: agentId, name: 'Coder', profileId: profileId1, isProjectOwner: false }],
           statuses: [{ label: 'To Do', color: '#3b82f6', position: 0, mcpHidden: false }],
@@ -1229,29 +1275,31 @@ describe('ProjectsService', () => {
 
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
-        // Only claude is available (codex is missing)
-        storage.listProviders.mockResolvedValue({
-          items: [{ id: providerId, name: 'claude' }],
-          total: 1,
+        storage.listProviders.mockReturnValue({
+          items: [
+            { id: providerId, name: 'claude' },
+            { id: 'copilot-id', name: 'copilot' },
+          ],
+          total: 2,
           limit: 100,
           offset: 0,
         });
 
         // Mock existing data (empty project)
-        storage.listPrompts.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
 
         // Non-dry-run without mappings should return providerMappingRequired
         const result = await service.importProject({
@@ -1269,83 +1317,6 @@ describe('ProjectsService', () => {
         expect(mappingRequired?.canImport).toBe(true);
         expect(mappingRequired?.familyAlternatives).toHaveLength(1);
         expect(mappingRequired?.familyAlternatives[0].familySlug).toBe('coder');
-
-        jest.restoreAllMocks();
-      });
-    });
-
-    describe('template source detection', () => {
-      const projectId = 'project-123';
-      const providerId = '44444444-4444-4444-4444-444444444444';
-
-      it.each([
-        { source: 'bundled', slug: 'bundled-template', name: 'Bundled Template', version: '1.0.0' },
-        {
-          source: 'registry',
-          slug: 'registry-only-template',
-          name: 'Registry Template',
-          version: '2.0.0',
-        },
-      ])('detects $source import source', async ({ source, slug, name, version }) => {
-        const payload = {
-          prompts: [],
-          profiles: [],
-          agents: [],
-          statuses: [{ label: 'To Do', color: '#3b82f6', position: 0, mcpHidden: false }],
-          _manifest: {
-            slug,
-            name,
-            version,
-          },
-        };
-
-        jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
-
-        storage.listProviders.mockResolvedValue({
-          items: [{ id: providerId, name: 'claude' }],
-          total: 1,
-          limit: 100,
-          offset: 0,
-        });
-        storage.listPrompts.mockResolvedValue({
-          items: [],
-          total: 0,
-          limit: 10000,
-          offset: 0,
-        });
-        storage.listAgentProfiles.mockResolvedValue({
-          items: [],
-          total: 0,
-          limit: 10000,
-          offset: 0,
-        });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        sessions.getActiveSessionsForProject.mockReturnValue([]);
-
-        storage.createStatus.mockResolvedValue({ id: 'new-status-1' });
-
-        if (source === 'bundled') {
-          unifiedTemplateService.getBundledTemplate.mockReturnValue({ content: {}, source });
-        } else {
-          unifiedTemplateService.getBundledTemplate.mockImplementation(() => {
-            throw new Error('Template not found');
-          });
-        }
-        await service.importProject({
-          projectId,
-          payload,
-          dryRun: false,
-        });
-
-        expect(settings.setProjectTemplateMetadata).toHaveBeenCalledWith(
-          projectId,
-          expect.objectContaining({
-            templateSlug: slug,
-            source,
-            installedVersion: version,
-          }),
-        );
 
         jest.restoreAllMocks();
       });
@@ -1388,27 +1359,27 @@ describe('ProjectsService', () => {
 
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [{ id: providerId, name: 'claude' }],
           total: 1,
           limit: 100,
           offset: 0,
         });
-        storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
 
-        storage.createStatus.mockResolvedValue({ id: 'new-status-1' });
-        storage.createAgentProfile.mockResolvedValue({ id: 'new-profile-1' });
-        storage.createProfileProviderConfig.mockResolvedValue({ id: 'new-config-1' });
-        storage.createAgent.mockResolvedValue({ id: 'new-agent-1' });
+        storage.createStatus.mockReturnValue({ id: 'new-status-1' });
+        storage.createAgentProfile.mockReturnValue({ id: 'new-profile-1' });
+        storage.createProfileProviderConfig.mockReturnValue({ id: 'new-config-1' });
+        storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
         await service.importProject({
           projectId,
@@ -1467,27 +1438,27 @@ describe('ProjectsService', () => {
 
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [{ id: providerId, name: 'claude' }],
           total: 1,
           limit: 100,
           offset: 0,
         });
-        storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
 
-        storage.createStatus.mockResolvedValue({ id: 'new-status-1' });
-        storage.createAgentProfile.mockResolvedValue({ id: 'new-profile-1' });
-        storage.createProfileProviderConfig.mockResolvedValue({ id: 'default-config-1' });
-        storage.createAgent.mockResolvedValue({ id: 'new-agent-1' });
+        storage.createStatus.mockReturnValue({ id: 'new-status-1' });
+        storage.createAgentProfile.mockReturnValue({ id: 'new-profile-1' });
+        storage.createProfileProviderConfig.mockReturnValue({ id: 'default-config-1' });
+        storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
         await service.importProject({
           projectId,
@@ -1522,7 +1493,7 @@ describe('ProjectsService', () => {
         const profileId = 'profile-1';
         const providerConfigId = 'config-1';
 
-        storage.getProject.mockResolvedValue({
+        storage.getProject.mockReturnValue({
           id: projectId,
           name: 'Round Trip Project',
           rootPath: '/test/path',
@@ -1530,8 +1501,8 @@ describe('ProjectsService', () => {
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         });
-        storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 1000, offset: 0 });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 1000, offset: 0 });
+        storage.listAgentProfiles.mockReturnValue({
           items: [
             {
               id: profileId,
@@ -1548,7 +1519,7 @@ describe('ProjectsService', () => {
           limit: 1000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({
+        storage.listAgents.mockReturnValue({
           items: [
             {
               id: 'agent-1',
@@ -1571,17 +1542,17 @@ describe('ProjectsService', () => {
           limit: 1000,
           offset: 0,
         });
-        storage.listStatuses.mockResolvedValue({
+        storage.listStatuses.mockReturnValue({
           items: [{ id: 'status-1', label: 'To Do', color: '#3b82f6', position: 0 }],
           total: 1,
           limit: 1000,
           offset: 0,
         });
-        storage.listWatchers.mockResolvedValue([]);
-        storage.listSubscribers.mockResolvedValue([]);
-        storage.getInitialSessionPrompt.mockResolvedValue(null);
-        storage.listProvidersByIds.mockResolvedValue([{ id: providerId, name: 'claude' }]);
-        storage.listProfileProviderConfigsByProfile.mockResolvedValue([
+        storage.listWatchers.mockReturnValue([]);
+        storage.listSubscribers.mockReturnValue([]);
+        storage.getInitialSessionPrompt.mockReturnValue(null);
+        storage.listProvidersByIds.mockReturnValue([{ id: providerId, name: 'claude' }]);
+        storage.listProfileProviderConfigsByProfile.mockReturnValue([
           {
             id: providerConfigId,
             profileId,
@@ -1601,28 +1572,28 @@ describe('ProjectsService', () => {
           ]),
         );
 
-        storage.listProviders.mockResolvedValue({
+        storage.listProviders.mockReturnValue({
           items: [{ id: providerId, name: 'claude' }],
           total: 1,
           limit: 100,
           offset: 0,
         });
-        storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
-        storage.createStatus.mockResolvedValue({ id: 'new-status-1' });
-        storage.createAgentProfile.mockResolvedValue({ id: 'new-profile-1' });
-        storage.createProfileProviderConfig.mockResolvedValue({ id: 'new-config-1' });
+        storage.createStatus.mockReturnValue({ id: 'new-status-1' });
+        storage.createAgentProfile.mockReturnValue({ id: 'new-profile-1' });
+        storage.createProfileProviderConfig.mockReturnValue({ id: 'new-config-1' });
         storage.createAgent
-          .mockResolvedValueOnce({ id: 'new-agent-1' })
-          .mockResolvedValueOnce({ id: 'new-agent-2' });
+          .mockReturnValueOnce({ id: 'new-agent-1' })
+          .mockReturnValueOnce({ id: 'new-agent-2' });
 
         const { _manifest: _omittedManifest, ...importPayload } = exported;
         void _omittedManifest;
@@ -1692,18 +1663,18 @@ describe('ProjectsService', () => {
 
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
-        storage.listProviders.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-        storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listProviders.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+        storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
-        settings.updateSettings.mockResolvedValue(undefined);
+        settings.updateSettings.mockReturnValue(undefined);
 
         await service.importProject({ projectId, payload, dryRun: false });
 
@@ -1732,18 +1703,18 @@ describe('ProjectsService', () => {
 
         jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
-        storage.listProviders.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-        storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listAgentProfiles.mockResolvedValue({
+        storage.listProviders.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+        storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgentProfiles.mockReturnValue({
           items: [],
           total: 0,
           limit: 10000,
           offset: 0,
         });
-        storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-        storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+        storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
         sessions.getActiveSessionsForProject.mockReturnValue([]);
-        settings.updateSettings.mockResolvedValue(undefined);
+        settings.updateSettings.mockReturnValue(undefined);
 
         await service.importProject({ projectId, payload, dryRun: false });
 
@@ -1774,13 +1745,13 @@ describe('ProjectsService', () => {
     }
 
     function setupImportMocks() {
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listWatchers.mockResolvedValue([]);
-      storage.listSubscribers.mockResolvedValue([]);
-      storage.listEpics.mockResolvedValue({ items: [], total: 0, limit: 100000, offset: 0 });
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listWatchers.mockReturnValue([]);
+      storage.listSubscribers.mockReturnValue([]);
+      storage.listEpics.mockReturnValue({ items: [], total: 0, limit: 100000, offset: 0 });
     }
 
     it('should import correctly when template has no providerSettings (backward compat)', async () => {
@@ -1788,7 +1759,7 @@ describe('ProjectsService', () => {
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(payload);
       setupImportMocks();
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: 'prov-1', name: 'claude', autoCompactThreshold: null }],
         total: 1,
         limit: 100,
@@ -1797,12 +1768,7 @@ describe('ProjectsService', () => {
 
       await service.importProject({ projectId, payload, dryRun: false });
 
-      // No provider threshold updates should happen
-      const thresholdCalls = storage.updateProvider.mock.calls.filter((args: unknown[]) => {
-        const updatePayload = args[1] as Record<string, unknown>;
-        return updatePayload.autoCompactThreshold !== undefined;
-      });
-      expect(thresholdCalls).toHaveLength(0);
+      expect(storage.mergeProviderSettings).not.toHaveBeenCalled();
 
       jest.restoreAllMocks();
     });
@@ -1814,13 +1780,13 @@ describe('ProjectsService', () => {
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(payload);
       setupImportMocks();
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: 'prov-1', name: 'claude', autoCompactThreshold: null }],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.bulkCreateProviderModels.mockResolvedValue({
+      storage.bulkCreateProviderModels.mockReturnValue({
         added: ['anthropic/claude-sonnet-4-5', 'openai/gpt-5'],
         existing: [],
       });
@@ -1843,7 +1809,7 @@ describe('ProjectsService', () => {
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(payload);
       setupImportMocks();
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: 'prov-1', name: 'claude', autoCompactThreshold: null }],
         total: 1,
         limit: 100,
@@ -1864,13 +1830,13 @@ describe('ProjectsService', () => {
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(payload);
       setupImportMocks();
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: 'prov-1', name: 'claude', autoCompactThreshold: null }],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.bulkCreateProviderModels.mockResolvedValue({
+      storage.bulkCreateProviderModels.mockReturnValue({
         added: ['openai/gpt-5'],
         existing: ['anthropic/claude-sonnet-4-5'],
       });
@@ -1888,7 +1854,7 @@ describe('ProjectsService', () => {
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(payload);
       setupImportMocks();
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: 'prov-1', name: 'claude', autoCompactThreshold: null }],
         total: 1,
         limit: 100,
@@ -1904,14 +1870,14 @@ describe('ProjectsService', () => {
     });
 
     it('should preserve providerModels names and order on export/import round trip', async () => {
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 1000, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 1000, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({
         items: [{ id: 'prof-1', name: 'Test Profile' }],
         total: 1,
         limit: 1000,
         offset: 0,
       });
-      storage.listProfileProviderConfigsByProfile.mockResolvedValue([
+      storage.listProfileProviderConfigsByProfile.mockReturnValue([
         {
           id: 'config-1',
           profileId: 'prof-1',
@@ -1924,10 +1890,10 @@ describe('ProjectsService', () => {
           updatedAt: '',
         },
       ]);
-      storage.listProvidersByIds.mockResolvedValue([
+      storage.listProvidersByIds.mockReturnValue([
         { id: 'prov-1', name: 'claude', autoCompactThreshold: null },
       ]);
-      storage.listProviderModelsByProviderIds.mockResolvedValue([
+      storage.listProviderModelsByProviderIds.mockReturnValue([
         {
           id: 'model-1',
           providerId: 'prov-1',
@@ -1945,11 +1911,11 @@ describe('ProjectsService', () => {
           updatedAt: '',
         },
       ]);
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 1000, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 1000, offset: 0 });
-      storage.getInitialSessionPrompt.mockResolvedValue(null);
-      storage.listWatchers.mockResolvedValue([]);
-      storage.listSubscribers.mockResolvedValue([]);
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 1000, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 1000, offset: 0 });
+      storage.getInitialSessionPrompt.mockReturnValue(null);
+      storage.listWatchers.mockReturnValue([]);
+      storage.listSubscribers.mockReturnValue([]);
 
       const exported = await service.exportProject(projectId);
       expect(exported.providerModels).toEqual([
@@ -1960,13 +1926,13 @@ describe('ProjectsService', () => {
       ]);
 
       setupImportMocks();
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: 'prov-1', name: 'claude', autoCompactThreshold: null }],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.bulkCreateProviderModels.mockResolvedValue({
+      storage.bulkCreateProviderModels.mockReturnValue({
         added: ['anthropic/claude-opus-4-1', 'anthropic/claude-sonnet-4-5'],
         existing: [],
       });
@@ -2039,18 +2005,18 @@ describe('ProjectsService', () => {
     };
 
     beforeEach(() => {
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: provId, name: 'claude' }],
         total: 1,
         limit: 100,
         offset: 0,
       });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.createAgentProfile.mockResolvedValue({ id: 'new-prof-1' });
-      storage.createAgent.mockResolvedValue({ id: 'new-agent-1' });
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.createAgentProfile.mockReturnValue({ id: 'new-prof-1' });
+      storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
     });
 
     it('should preserve enabled=false state during import', async () => {
@@ -2064,9 +2030,12 @@ describe('ProjectsService', () => {
       jest.restoreAllMocks();
     });
 
-    it('should delete existing scheduled epics before importing new ones', async () => {
-      storage.listScheduledEpics.mockResolvedValue({
-        items: [{ id: 'old-sched-1' }, { id: 'old-sched-2' }],
+    it('deletes unmatched schedules before importing new ones', async () => {
+      storage.listScheduledEpics.mockReturnValue({
+        items: [
+          { ...defaultSchedule, id: 'old-sched-1', name: 'Old first schedule' },
+          { ...defaultSchedule, id: 'old-sched-2', name: 'Old second schedule' },
+        ],
         total: 2,
       });
       const payload = makePayload([defaultSchedule]);
@@ -2097,7 +2066,7 @@ describe('ProjectsService', () => {
       const agentTplId = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
 
       // Two old agents: Coder (will match) and Reviewer (will not match new template)
-      storage.listAgents.mockResolvedValue({
+      storage.listAgents.mockReturnValue({
         items: [
           { id: 'old-a-coder', name: 'Coder', profileId: 'old-profile-1' },
           { id: 'old-a-reviewer', name: 'Reviewer', profileId: 'old-profile-1' },
@@ -2106,16 +2075,16 @@ describe('ProjectsService', () => {
         limit: 10000,
         offset: 0,
       });
-      storage.listAgentProfiles.mockResolvedValue({
+      storage.listAgentProfiles.mockReturnValue({
         items: [{ id: 'old-profile-1', name: 'Default Profile' }],
         total: 1,
         limit: 10000,
         offset: 0,
       });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
 
-      storage.listProviders.mockResolvedValue({
+      storage.listProviders.mockReturnValue({
         items: [{ id: provId, name: 'claude' }],
         total: 1,
         limit: 100,
@@ -2123,12 +2092,14 @@ describe('ProjectsService', () => {
       });
 
       // Coder has sess-1; Reviewer has sess-2
-      storage.parkSessionsFromAgents.mockResolvedValue(
+      storage.parkSessionsFromAgents.mockReturnValue(
         new Map([
           ['old-a-coder', ['sess-1']],
           ['old-a-reviewer', ['sess-2']],
         ]),
       );
+
+      storage.applySessionPlan.mockReturnValue({ byName: 1, byFamily: 0, deleted: 1 });
 
       // New template includes only Coder
       const payload = {
@@ -2138,10 +2109,10 @@ describe('ProjectsService', () => {
         prompts: [],
       };
 
-      storage.createAgentProfile.mockResolvedValue({ id: 'new-profile-1' });
-      storage.createProfileProviderConfig.mockResolvedValue({ id: 'new-config-1' });
-      storage.createAgent.mockResolvedValue({ id: 'new-coder-id', name: 'Coder' });
-      settings.updateSettings.mockResolvedValue(undefined);
+      storage.createAgentProfile.mockReturnValue({ id: 'new-profile-1' });
+      storage.createProfileProviderConfig.mockReturnValue({ id: 'new-config-1' });
+      storage.createAgent.mockReturnValue({ id: 'new-coder-id', name: 'Coder' });
+      settings.updateSettings.mockReturnValue(undefined);
 
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
@@ -2153,7 +2124,8 @@ describe('ProjectsService', () => {
       });
       expect(storage.applySessionPlan).toHaveBeenCalledWith(
         [{ sessionId: 'sess-1', newAgentId: 'new-coder-id' }],
-        ['sess-2'],
+        [],
+        [{ projectId, familySlug: null, sessionIds: ['sess-2'] }],
       );
 
       jest.restoreAllMocks();

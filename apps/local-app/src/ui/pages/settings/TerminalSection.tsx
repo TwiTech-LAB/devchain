@@ -12,16 +12,16 @@ import {
 import { Switch } from '@/ui/components/ui/switch';
 import { Loader2 } from 'lucide-react';
 import {
+  DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS,
   DEFAULT_TERMINAL_SCROLLBACK,
+  DEFAULT_TERMINAL_SEED_MAX_BYTES,
   DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
   MIN_TERMINAL_SCROLLBACK,
+  MIN_TERMINAL_SEED_MAX_BYTES,
   MAX_TERMINAL_SCROLLBACK,
-} from '@/common/constants/terminal';
+  MAX_TERMINAL_SEED_MAX_BYTES,
+} from '@/modules/settings/services/settings.constants';
 import { useSettingsData } from './useSettingsData';
-
-const DEFAULT_TERMINAL_SEED_MAX_BYTES = 1024 * 1024;
-const MIN_TERMINAL_SEED_MAX_BYTES = 64 * 1024;
-const MAX_TERMINAL_SEED_MAX_BYTES = 4 * 1024 * 1024;
 
 export function TerminalSection() {
   const { settings, updateTerminalMutation, updateIdleTimeoutMutation } = useSettingsData();
@@ -48,7 +48,7 @@ export function TerminalSection() {
   }, [settings]);
 
   useEffect(() => {
-    const ms = settings?.activity?.idleTimeoutMs ?? 30000;
+    const ms = settings?.activity?.idleTimeoutMs ?? DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
     setIdleTimeoutSec(Math.floor(ms / 1000));
   }, [settings]);
 

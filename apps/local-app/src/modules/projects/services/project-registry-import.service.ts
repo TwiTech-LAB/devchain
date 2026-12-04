@@ -1,8 +1,6 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { createLogger } from '../../../common/logging/logger';
 import type { PromptTransferCounts } from '../../../common/prompt-transfer';
-import { STORAGE_SERVICE, type ProjectStorage } from '../../storage/interfaces/storage.interface';
-import { SettingsService } from '../../settings/services/settings.service';
 import { RegistryOrchestrationService } from '../../registry/services/registry-orchestration.service';
 import { ProjectsService } from './projects.service';
 
@@ -43,9 +41,7 @@ export interface CreateFromRegistryResult {
 export class ProjectRegistryImportService {
   constructor(
     private readonly registryOrchestration: RegistryOrchestrationService,
-    @Inject(STORAGE_SERVICE) private readonly storage: ProjectStorage,
     private readonly projectsService: ProjectsService,
-    private readonly settingsService: SettingsService,
   ) {}
 
   async createProjectFromRegistry(
@@ -64,128 +60,34 @@ export class ProjectRegistryImportService {
       });
     }
 
-    const templateContent = cached.content as Record<string, unknown>;
-    if (!templateContent || typeof templateContent !== 'object') {
-      throw new BadRequestException({
-        message: 'Invalid template format',
-        hint: 'Template content is not a valid object',
-      });
-    }
-
-    const project = await this.storage.createProject({
-      name: projectName,
-      description: projectDescription ?? null,
-      rootPath,
-      isTemplate: false,
-      ...(workspaceId ? { workspaceId } : {}),
-    });
-
-    logger.info({ projectId: project.id }, 'Created bare project');
-
-    let importResult: {
-      prompts: number;
-      profiles: number;
-      agents: number;
-      statuses: number;
-    } = { prompts: 0, profiles: 0, agents: 0, statuses: 0 };
-    let promptTransfer: PromptTransferCounts = {
-      imported: 0,
-      deleted: 0,
-      preserved: 0,
-      skipped: 0,
-    };
-
-    try {
-      const importResponse = await this.projectsService.importProject({
-        projectId: project.id,
-        payload: templateContent,
-        dryRun: false,
-      });
-
-      if (
-        importResponse &&
-        typeof importResponse === 'object' &&
-        'counts' in importResponse &&
-        importResponse.counts &&
-        typeof importResponse.counts === 'object' &&
-        'imported' in importResponse.counts
-      ) {
-        const imported = importResponse.counts.imported as Record<string, number>;
-        importResult = {
-          prompts: imported.prompts ?? 0,
-          profiles: imported.profiles ?? 0,
-          agents: imported.agents ?? 0,
-          statuses: imported.statuses ?? 0,
-        };
-      } else if (
-        importResponse &&
-        typeof importResponse === 'object' &&
-        'imported' in importResponse
-      ) {
-        const imported = importResponse.imported as Record<string, number>;
-        importResult = {
-          prompts: imported.prompts ?? 0,
-          profiles: imported.profiles ?? 0,
-          agents: imported.agents ?? 0,
-          statuses: imported.statuses ?? 0,
-        };
+    const result = await this.projectsService.createFromTemplate(
+      { name: projectName, description: projectDescription, rootPath, workspaceId },
+      { content: cached.content, slug, version, source: 'registry' },
+    );
+    if (!result.success) {
+      if (!('providerMappingRequired' in result)) {
+        throw new BadRequestException(result.error);
       }
-
-      if (
-        importResponse &&
-        typeof importResponse === 'object' &&
-        'promptTransfer' in importResponse
-      ) {
-        promptTransfer = importResponse.promptTransfer as PromptTransferCounts;
+      const { canImport, familyAlternatives } = result.providerMappingRequired;
+      if (!canImport) {
+        const hints = familyAlternatives
+          .filter((family) => !family.hasAlternatives)
+          .map(({ familySlug, installableProviders }) =>
+            installableProviders?.length
+              ? `Install a provider for ${familySlug}: ${installableProviders.join(', ')}.`
+              : `No installed provider is available for ${familySlug}.`,
+          );
+        throw new BadRequestException(hints.join(' '));
       }
-
-      logger.info({ projectId: project.id, importResult }, 'Template content imported');
-    } catch (error) {
-      logger.error(
-        { projectId: project.id, error: error instanceof Error ? error.message : String(error) },
-        'Failed to import template content, project created but template not applied',
+      const families = familyAlternatives
+        .filter((family) => !family.defaultProviderAvailable && family.hasAlternatives)
+        .map((family) => family.familySlug);
+      throw new BadRequestException(
+        `Choose a provider for ${families.join(', ')} in the create wizard on the Projects page.`,
       );
-
-      if (error instanceof BadRequestException) {
-        const errorResponse = error.getResponse() as Record<string, unknown>;
-        if (errorResponse?.missingProviders) {
-          throw error;
-        }
-      }
     }
 
-    await this.settingsService.setProjectTemplateMetadata(project.id, {
-      templateSlug: slug,
-      installedVersion: version,
-      registryUrl: this.settingsService.getRegistryConfig().url,
-      installedAt: new Date().toISOString(),
-    });
-
-    if (
-      templateContent.presets &&
-      Array.isArray(templateContent.presets) &&
-      templateContent.presets.length > 0
-    ) {
-      try {
-        // Registry content is template input: the merge writer removes `origin`.
-        // A new project has no user presets, so no roster is necessary.
-        await this.settingsService.mergeProjectTemplatePresets(
-          project.id,
-          templateContent.presets,
-          [],
-        );
-        logger.info(
-          { projectId: project.id, presetCount: templateContent.presets.length },
-          'Presets persisted from template',
-        );
-      } catch (error) {
-        logger.warn(
-          { projectId: project.id, error: error instanceof Error ? error.message : String(error) },
-          'Failed to persist presets from template',
-        );
-      }
-    }
-
+    const { project, imported, promptTransfer } = result;
     logger.info({ projectId: project.id, slug, version }, 'Project created from registry template');
 
     return {
@@ -198,7 +100,12 @@ export class ProjectRegistryImportService {
       fromRegistry: true,
       templateSlug: slug,
       templateVersion: version,
-      imported: importResult,
+      imported: {
+        prompts: imported.prompts,
+        profiles: imported.profiles,
+        agents: imported.agents,
+        statuses: imported.statuses,
+      },
       promptTransfer,
     };
   }

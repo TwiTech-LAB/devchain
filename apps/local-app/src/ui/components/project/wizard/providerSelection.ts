@@ -1,13 +1,12 @@
 import type { ExportData } from '@devchain/shared';
-import type {
-  SetupPreviewFamilyAlternative,
-  SetupPreviewResponse,
-} from '@/ui/pages/projects/lib/project-contracts';
+import { resolveFamilyVariants } from '@/common/template-family-variants';
+import type { SetupPreviewResponse } from '@/ui/pages/projects/lib/project-contracts';
 import {
   agentsThatCannotRun,
   availableConfigs,
   configProviderName,
   profileForAgent,
+  resolveWizardFamilyPlan,
   type TemplateAgent,
   type TemplateProfile,
 } from './agentPlan';
@@ -70,15 +69,25 @@ export function setupProviderList(
     if (provider) listed.add(provider);
   }
 
+  for (const family of resolveFamilyVariants(profiles, agents, { selectedProviders: installed })) {
+    if (!family.referenced || family.variants.length < 2) continue;
+    for (const variant of family.availableVariants) {
+      for (const provider of variant.providerNames) listed.add(provider);
+    }
+  }
+
   if (![...listed].some((name) => installed.has(name))) {
     for (const name of installedReferencedProviders(preview)) listed.add(name);
   }
 
   const installedListed = [...listed].filter((name) => installed.has(name));
-  const uncoveredAgents = new Set(agentsThatCannotRun(payload, installedListed));
+  const uncoveredAgents = new Set(agentsThatCannotRun(payload, installedListed, installedNames));
+  const { profilesByFamily } = resolveWizardFamilyPlan(payload, installedNames, installedNames);
   for (const agent of agents) {
     if (!uncoveredAgents.has(agent.name)) continue;
-    for (const config of availableConfigs(profileForAgent(agent, profiles), installedNames)) {
+    const original = profileForAgent(agent, profiles);
+    const profile = (original?.familySlug && profilesByFamily.get(original.familySlug)) || original;
+    for (const config of availableConfigs(profile, installedNames)) {
       listed.add(normalize(config.providerName));
     }
   }
@@ -96,34 +105,4 @@ export function setupProviderList(
 
 export function defaultSelectedProviders(list: ReadonlyArray<SetupProvider>): string[] {
   return list.filter(({ installed }) => installed).map(({ name }) => name);
-}
-
-/**
- * Derive the `familyProviderMappings` from the selected providers — this replaces the legacy
- * ProviderMappingModal (family → available-provider mapping) with no separate UI.
- *
- * For every family whose template DEFAULT provider is not in the selection but which HAS a selected
- * available alternative, we map the family slug to the first such alternative (in
- * `availableProviders` order). Families already covered by their default need no mapping; families
- * with no selected alternative are left unmapped (a pre-existing server-substituted case).
- *
- * Keys/values are lowercased canonical (the backend lowercases both on receipt).
- */
-export function deriveFamilyProviderMappings(
-  familyAlternatives: ReadonlyArray<SetupPreviewFamilyAlternative>,
-  selectedProviderNames: ReadonlyArray<string>,
-): Record<string, string> {
-  const selected = new Set(selectedProviderNames.map((name) => name.trim().toLowerCase()));
-  const mappings: Record<string, string> = {};
-  for (const family of familyAlternatives) {
-    const defaultSelected = selected.has(family.defaultProvider.trim().toLowerCase());
-    if (defaultSelected) continue;
-    const substitute = family.availableProviders.find((provider) =>
-      selected.has(provider.trim().toLowerCase()),
-    );
-    if (substitute) {
-      mappings[family.familySlug.trim().toLowerCase()] = substitute.trim().toLowerCase();
-    }
-  }
-  return mappings;
 }

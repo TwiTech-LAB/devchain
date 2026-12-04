@@ -334,23 +334,148 @@ describe('LocalStorageService managed subtasks', () => {
     });
   });
 
+  it('persists only metadata from a plain update', async () => {
+    const managed = await createProjection();
+    const rawState = { operationPhase: 'confirmed', safeErrorCode: 'provider_timeout' } as const;
+    void (() => {
+      storage.updateExternalManagedSubtaskLink(managed.id, {
+        // @ts-expect-error Raw state must go through a transition.
+        operationPhase: 'confirmed',
+      });
+      storage.updateExternalManagedSubtaskLink(managed.id, {
+        remoteKey: 'example-key',
+        // @ts-expect-error Adding metadata does not make a state field writable.
+        operationPhase: 'confirmed',
+      });
+    });
+
+    // A structurally wider variable can still reach the runtime allowlist.
+    const mixed = { remoteKey: ' example-key ', ...rawState };
+    await expect(
+      storage.updateExternalManagedSubtaskLink(managed.id, mixed),
+    ).resolves.toMatchObject({
+      remoteKey: 'example-key',
+      operationPhase: 'pre_dispatch',
+      safeErrorCode: null,
+    });
+  });
+
   it('accepts only bounded error codes in managed state', async () => {
     const managed = await createProjection();
 
     await expect(
-      storage.updateExternalManagedSubtaskLink(managed.id, {
-        safeErrorCode: 'token=plaintext-secret',
+      storage.transitionExternalManagedSubtaskLink(managed.id, {
+        type: 'pre_dispatch_deferred',
+        reason: 'token=plaintext-secret',
+        retryable: true,
+        retryAt: null,
       }),
     ).rejects.toThrow('bounded error code');
     await expect(
-      storage.updateExternalManagedSubtaskLink(managed.id, {
-        safeErrorCode: 'provider_timeout',
+      storage.transitionExternalManagedSubtaskLink(managed.id, {
+        type: 'pre_dispatch_deferred',
+        reason: 'provider_timeout',
+        retryable: true,
+        retryAt: null,
       }),
     ).resolves.toMatchObject({ safeErrorCode: 'provider_timeout' });
   });
 
+  it('refuses proof on a changed connection fence without writing state or metadata', async () => {
+    const projection = await createProjection();
+    const admitted = await storage.transitionExternalManagedSubtaskLink(
+      projection.id,
+      { type: 'dispatch_admitted', operation: 'create' },
+      { remoteKey: ' pending-key ' },
+    );
+    expect(admitted).toMatchObject({
+      operationPhase: 'dispatch_admitted',
+      remoteKey: 'pending-key',
+    });
+
+    const current = await storage.transitionExternalManagedSubtaskLink(
+      projection.id,
+      { type: 'connection_fence_refreshed' },
+      { connectionGeneration: admitted.connectionGeneration + 1 },
+    );
+    await expect(
+      storage.transitionExternalManagedSubtaskLink(
+        projection.id,
+        { type: 'verification_proved_dispatch_safe', observedFence: admitted },
+        { remoteTaskId: 'unproved-task', remoteKey: null },
+      ),
+    ).rejects.toMatchObject({
+      code: 'conflict',
+      details: { reason: 'connection_generation_changed' },
+    });
+    await expect(storage.getExternalManagedSubtaskLink(projection.id)).resolves.toEqual(current);
+
+    await expect(
+      storage.transitionExternalManagedSubtaskLink(
+        projection.id,
+        { type: 'verification_proved_dispatch_safe', observedFence: current },
+        { connectionGeneration: current.connectionGeneration + 1 },
+      ),
+    ).rejects.toMatchObject({
+      code: 'conflict',
+      details: { reason: 'connection_generation_changed' },
+    });
+    await expect(storage.getExternalManagedSubtaskLink(projection.id)).resolves.toEqual(current);
+  });
+
+  it.each([
+    ['pre-dispatch state', 'pre_dispatch', {}, 'confirmation_not_available'],
+    ['needs-attention state', 'needs_attention', {}, 'confirmation_not_available'],
+    [
+      'stale connection ID',
+      'dispatch_admitted',
+      { connectionIdSnapshot: 'old-id' },
+      'connection_generation_changed',
+    ],
+    [
+      'stale generation',
+      'outcome_unknown',
+      { connectionGeneration: 0 },
+      'connection_generation_changed',
+    ],
+  ] as const)(
+    'refuses confirmation with %s before writing either row',
+    async (_, phase, fenceOverride, reason) => {
+      const managed = await createProjection();
+      sqlite
+        .prepare(
+          'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ? WHERE id = ?',
+        )
+        .run(phase, 'ownership_scan_incomplete', managed.id);
+      const before = await storage.getExternalManagedSubtaskLink(managed.id);
+
+      await expect(
+        storage.confirmExternalManagedSubtaskLink({
+          managedLinkId: managed.id,
+          observedFence: { ...managed, ...fenceOverride },
+          remoteTaskId: 'unproved-task',
+          remoteKey: 'UNPROVED-1',
+          confirmedVersion: child.version,
+          confirmedFingerprint: 'unproved-fingerprint',
+          sourceSnapshot: {
+            ownershipToken: managed.ownershipToken,
+            parentRemoteTaskId: managed.parentRemoteTaskId,
+            workAreaRemoteId: managed.workAreaRemoteId,
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'conflict', details: { event: 'confirmed', reason } });
+      await expect(storage.getExternalManagedSubtaskLink(managed.id)).resolves.toEqual(before);
+      await expect(
+        storage.listExternalTaskLinksByRemoteTask('clickup', 'unproved-task'),
+      ).resolves.toEqual([]);
+    },
+  );
+
   it('recognizes only an exact confirmed managed tuple and leaves imports unmanaged', async () => {
     const managed = await createProjection();
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+      .run('dispatch_admitted', managed.id);
     await storage.createExternalTaskLink({
       epicId: child.id,
       connectionId: connection.id,
@@ -366,6 +491,7 @@ describe('LocalStorageService managed subtasks', () => {
     await expect(
       storage.confirmExternalManagedSubtaskLink({
         managedLinkId: managed.id,
+        observedFence: managed,
         remoteTaskId: 'managed-task',
         remoteKey: 'MANAGED-1',
         confirmedVersion: child.version,
@@ -380,6 +506,7 @@ describe('LocalStorageService managed subtasks', () => {
 
     const confirmed = await storage.confirmExternalManagedSubtaskLink({
       managedLinkId: managed.id,
+      observedFence: managed,
       remoteTaskId: 'managed-task',
       remoteKey: 'MANAGED-1',
       confirmedVersion: child.version,
@@ -402,6 +529,9 @@ describe('LocalStorageService managed subtasks', () => {
 
   it('scopes managed confirmation to its local project when another project links the same child', async () => {
     const managed = await createProjection();
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+      .run('dispatch_admitted', managed.id);
 
     // Project B independently links the same remote child identity; that
     // link must neither block A's managed confirmation nor be reused by it.
@@ -439,6 +569,7 @@ describe('LocalStorageService managed subtasks', () => {
 
     const confirmed = await storage.confirmExternalManagedSubtaskLink({
       managedLinkId: managed.id,
+      observedFence: managed,
       remoteTaskId: 'managed-task',
       remoteKey: 'MANAGED-1',
       confirmedVersion: child.version,
@@ -479,9 +610,13 @@ describe('LocalStorageService managed subtasks', () => {
       ownershipToken: 'ownership-token-2',
       desiredVersion: sibling.version,
     });
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+      .run('outcome_unknown', siblingManaged.id);
     await expect(
       storage.confirmExternalManagedSubtaskLink({
         managedLinkId: siblingManaged.id,
+        observedFence: siblingManaged,
         remoteTaskId: 'managed-task',
         remoteKey: 'MANAGED-1',
         confirmedVersion: sibling.version,
@@ -497,6 +632,9 @@ describe('LocalStorageService managed subtasks', () => {
 
   it('rolls back managed confirmation when ordinary recognition insertion fails', async () => {
     const managed = await createProjection();
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+      .run('dispatch_admitted', managed.id);
     sqlite.exec(`
       CREATE TRIGGER fail_managed_recognition_insert
       BEFORE INSERT ON external_task_links
@@ -507,6 +645,7 @@ describe('LocalStorageService managed subtasks', () => {
     await expect(
       storage.confirmExternalManagedSubtaskLink({
         managedLinkId: managed.id,
+        observedFence: managed,
         remoteTaskId: 'managed-task',
         remoteKey: 'MANAGED-1',
         confirmedVersion: child.version,
@@ -519,7 +658,7 @@ describe('LocalStorageService managed subtasks', () => {
       }),
     ).rejects.toThrow('recognition insert failed');
     expect(await storage.getExternalManagedSubtaskLink(managed.id)).toMatchObject({
-      operationPhase: 'pre_dispatch',
+      operationPhase: 'dispatch_admitted',
       remoteTaskId: null,
       confirmedVersion: null,
     });
@@ -527,8 +666,12 @@ describe('LocalStorageService managed subtasks', () => {
 
   it('atomically preserves an actual confirmed fingerprint distinct from desired state', async () => {
     const managed = await createProjection();
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+      .run('dispatch_admitted', managed.id);
     const confirmed = await storage.confirmExternalManagedSubtaskLink({
       managedLinkId: managed.id,
+      observedFence: managed,
       remoteTaskId: 'adopted-task',
       remoteKey: 'ADOPTED-1',
       confirmedVersion: child.version,
@@ -558,8 +701,12 @@ describe('LocalStorageService managed subtasks', () => {
 
   it('removes exact recognition and managed state atomically, accepting a cascaded link', async () => {
     const managed = await createProjection();
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+      .run('dispatch_admitted', managed.id);
     await storage.confirmExternalManagedSubtaskLink({
       managedLinkId: managed.id,
+      observedFence: managed,
       remoteTaskId: 'managed-task',
       remoteKey: 'MANAGED-1',
       confirmedVersion: child.version,
@@ -577,7 +724,12 @@ describe('LocalStorageService managed subtasks', () => {
   });
 
   it('scopes replacement and disconnect orphan-risk acknowledgement to the exact connection', async () => {
-    const managed = await createProjection({ operationPhase: 'dispatch_admitted' });
+    const managed = await createProjection();
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ? WHERE id = ?',
+      )
+      .run('dispatch_admitted', 'ownership_scan_incomplete', managed.id);
     const projectB = await storage.createProject({
       name: 'Other managed subtasks',
       rootPath: '/tmp/other-managed-subtasks',
@@ -634,8 +786,10 @@ describe('LocalStorageService managed subtasks', () => {
       ownershipToken: 'ownership-token-2',
       desiredVersion: childB.version,
       desiredFingerprint: 'desired-fingerprint-2',
-      operationPhase: 'outcome_unknown',
     });
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+      .run('outcome_unknown', managedB.id);
 
     await expect(
       storage.listExternalManagedSubtaskLinksByConnection(connection.id),
@@ -678,10 +832,29 @@ describe('LocalStorageService managed subtasks', () => {
       },
       async () => undefined,
     );
-    expect(await storage.getExternalManagedSubtaskLink(managed.id)).toMatchObject({
+    const acknowledged = await storage.getExternalManagedSubtaskLink(managed.id);
+    expect(acknowledged).toMatchObject({
       tombstoneState: 'orphan_risk',
-      safeErrorCode: 'connection_changed_with_unresolved_outcome',
+      safeErrorCode: 'ownership_scan_incomplete',
     });
+
+    sqlite.exec(`
+      CREATE TRIGGER fail_duplicate_orphan_acknowledgement
+      BEFORE UPDATE ON external_managed_subtask_links
+      WHEN OLD.tombstone_state = 'orphan_risk'
+      BEGIN SELECT RAISE(ABORT, 'projection was already acknowledged'); END;
+    `);
+    connection = await storage.replaceIntegrationConnection(
+      {
+        projectId: parent.projectId,
+        provider: 'clickup',
+        credentials: { provider: 'clickup', token: 'second-replacement-token' },
+        acknowledgeOrphanRisk: true,
+      },
+      async () => undefined,
+    );
+    await expect(storage.getExternalManagedSubtaskLink(managed.id)).resolves.toEqual(acknowledged);
+    sqlite.exec('DROP TRIGGER fail_duplicate_orphan_acknowledgement');
     expect(await storage.getExternalManagedSubtaskLink(managedB.id)).toMatchObject({
       connectionIdSnapshot: connectionB.id,
       tombstoneState: 'active',
@@ -707,12 +880,13 @@ describe('LocalStorageService managed subtasks', () => {
     sqlite
       .prepare('UPDATE integration_connections SET project_id = NULL WHERE id = ?')
       .run(connection.id);
-    await storage.updateExternalManagedSubtaskLink(managed.id, {
-      operationPhase: 'outcome_unknown',
-      tombstoneState: 'active',
-      tombstonedAt: null,
-      safeErrorCode: 'provider_timeout',
-    });
+    sqlite
+      .prepare(
+        `UPDATE external_managed_subtask_links
+                SET operation_phase = ?, tombstone_state = 'active', tombstoned_at = NULL, safe_error_code = ?
+                WHERE id = ?`,
+      )
+      .run('outcome_unknown', 'parent_mismatch', managed.id);
     await expect(
       storage.disconnectUnassignedIntegrationConnection(connection.id),
     ).rejects.toMatchObject<Partial<ConflictError>>({
@@ -725,7 +899,7 @@ describe('LocalStorageService managed subtasks', () => {
     ).resolves.toBe(true);
     expect(await storage.getExternalManagedSubtaskLink(managed.id)).toMatchObject({
       tombstoneState: 'orphan_risk',
-      safeErrorCode: 'connection_changed_with_unresolved_outcome',
+      safeErrorCode: 'parent_mismatch',
     });
     await expect(storage.getIntegrationConnectionById(connection.id)).resolves.toBeNull();
   });

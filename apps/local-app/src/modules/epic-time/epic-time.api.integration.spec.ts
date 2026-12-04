@@ -79,7 +79,7 @@ describe('Epic time summary API', () => {
         EpicTimeStore,
         EpicTimeService,
         { provide: DB_CONNECTION, useValue: drizzle(sqlite) },
-        { provide: EventsService, useValue: { publish: jest.fn().mockResolvedValue(null) } },
+        { provide: EventsService, useValue: { publishHint: jest.fn() } },
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
       ],
     }).compile();

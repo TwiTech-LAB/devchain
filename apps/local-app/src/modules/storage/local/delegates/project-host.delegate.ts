@@ -1,8 +1,8 @@
 import type { ProjectHostStorage, FrozenProject } from '../../interfaces/storage.interface';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../db/schema';
-import { PROJECT_REPLICA_SETTING_KEYS } from '@devchain/shared';
 import { ConflictError, NotFoundError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
+import { removeProjectSlices } from '../../../settings/local/project-settings-slices';
 import { dropProviderEnvKeysOfProject } from '../helpers/storage-helpers';
 import { forgetSeededLinkProject } from '../helpers/external-link-receipts';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
@@ -15,15 +15,30 @@ export class ProjectHostStorageDelegate extends BaseStorageDelegate implements P
     super(context);
   }
 
-  async setProjectFrozen(projectId: string, frozenAt: string | null): Promise<void> {
-    await this.txRunner.runImmediateQueuedOrJoin(() => {
-      const result = this.rawClient
-        .prepare('UPDATE projects SET frozen_at = ? WHERE id = ?')
-        .run(frozenAt, projectId);
-      if (result.changes === 0) {
-        throw new NotFoundError('Project', projectId);
-      }
-    });
+  async setProjectFrozen(projectId: string, frozenAt: string): Promise<string>;
+  async setProjectFrozen(projectId: string, frozenAt: string | null): Promise<string | null>;
+  async setProjectFrozen(projectId: string, frozenAt: string | null): Promise<string | null> {
+    return this.txRunner.runImmediateQueued(
+      () => {
+        const requestedAt =
+          frozenAt === null ? null : (this.writeGate?.getFrozenAt(projectId) ?? frozenAt);
+        const row = this.rawClient
+          .prepare(
+            `UPDATE projects
+             SET frozen_at = CASE WHEN @requestedAt IS NULL THEN NULL
+                                  ELSE COALESCE(frozen_at, @requestedAt) END
+             WHERE id = @projectId
+             RETURNING frozen_at`,
+          )
+          .get({ projectId, requestedAt }) as { frozen_at: string | null } | undefined;
+        if (!row) throw new NotFoundError('Project', projectId);
+        return row.frozen_at;
+      },
+      (committedAt) => {
+        if (committedAt === null) this.writeGate?.markThawed(projectId);
+        else this.writeGate?.markFrozen(projectId, committedAt);
+      },
+    );
   }
 
   async listFrozenProjects(): Promise<FrozenProject[]> {
@@ -96,7 +111,7 @@ export class ProjectHostStorageDelegate extends BaseStorageDelegate implements P
            AND json_extract(payload_json, '$.projectId') = ?`,
         projectId,
       );
-      this.removeSettingsSlices(projectId);
+      removeProjectSlices(this.rawClient, projectId);
       forgetSeededLinkProject(this.rawClient, projectId);
       dropProviderEnvKeysOfProject(this.rawClient, projectId);
       run('DELETE FROM projects WHERE id = ?', projectId);
@@ -109,25 +124,5 @@ export class ProjectHostStorageDelegate extends BaseStorageDelegate implements P
       }
       logger.info({ projectId, sessions, events }, 'Released project');
     });
-  }
-
-  private removeSettingsSlices(projectId: string): void {
-    for (const key of PROJECT_REPLICA_SETTING_KEYS) {
-      const row = this.rawClient.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-        | { value: string }
-        | undefined;
-      if (!row) continue;
-      let map: unknown;
-      try {
-        map = JSON.parse(row.value);
-      } catch {
-        continue;
-      }
-      if (typeof map !== 'object' || map === null || !(projectId in map)) continue;
-      const { [projectId]: _removed, ...rest } = map as Record<string, unknown>;
-      this.rawClient
-        .prepare('UPDATE settings SET value = ?, updated_at = ? WHERE key = ?')
-        .run(JSON.stringify(rest), new Date().toISOString(), key);
-    }
   }
 }

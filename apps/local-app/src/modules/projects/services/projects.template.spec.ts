@@ -5,7 +5,6 @@ import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SettingsService } from '../../settings/services/settings.service';
 import { WatchersService } from '../../watchers/services/watchers.service';
-import { WatcherRunnerService } from '../../watchers/services/watcher-runner.service';
 import { UnifiedTemplateService } from '../../registry/services/unified-template.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import { StorageError } from '../../../common/errors/error-types';
@@ -77,9 +76,12 @@ describe('ProjectsService', () => {
   };
   let settings: {
     updateSettings: jest.Mock;
+    setProjectSettings: jest.Mock;
     getSettings: jest.Mock;
     getAutoCleanStatusIds: jest.Mock;
     getRegistryConfig: jest.Mock;
+    assertProjectMapsReadable: jest.Mock;
+    readStoredProjectPresets: jest.Mock;
     setProjectTemplateMetadata: jest.Mock;
     getProjectTemplateMetadata: jest.Mock;
     getProjectPresets: jest.Mock;
@@ -88,9 +90,6 @@ describe('ProjectsService', () => {
   let watchersService: {
     deleteWatcher: jest.Mock;
     createWatcher: jest.Mock;
-  };
-  let watcherRunner: {
-    startWatcher: jest.Mock;
   };
   let unifiedTemplateService: {
     getTemplate: jest.Mock;
@@ -161,9 +160,12 @@ describe('ProjectsService', () => {
 
     settings = {
       updateSettings: jest.fn(),
+      setProjectSettings: jest.fn().mockResolvedValue(undefined),
       getSettings: jest.fn().mockReturnValue({}),
       getAutoCleanStatusIds: jest.fn().mockReturnValue([]),
       getRegistryConfig: jest.fn().mockReturnValue({ url: 'https://registry.example.com' }),
+      assertProjectMapsReadable: jest.fn(),
+      readStoredProjectPresets: jest.fn(),
       setProjectTemplateMetadata: jest.fn().mockResolvedValue(undefined),
       getProjectTemplateMetadata: jest.fn().mockReturnValue(null),
       getProjectPresets: jest.fn().mockReturnValue([]),
@@ -173,10 +175,6 @@ describe('ProjectsService', () => {
     watchersService = {
       deleteWatcher: jest.fn(),
       createWatcher: jest.fn().mockResolvedValue({ id: 'mock-watcher-id', enabled: false }),
-    };
-
-    watcherRunner = {
-      startWatcher: jest.fn(),
     };
 
     unifiedTemplateService = {
@@ -206,10 +204,6 @@ describe('ProjectsService', () => {
         {
           provide: WatchersService,
           useValue: watchersService,
-        },
-        {
-          provide: WatcherRunnerService,
-          useValue: watcherRunner,
         },
         {
           provide: UnifiedTemplateService,

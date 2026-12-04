@@ -17,6 +17,7 @@ import { GitOwnerStore } from '../git-owner.store';
 import { FileSyncAutoFixStore } from '../../file-sync/file-sync-auto-fix.store';
 import { FileSyncFailuresService } from './file-sync-failures.service';
 import { FileSyncSuggestionsService } from './file-sync-suggestions.service';
+import { FolderPairs } from './folder-pair';
 import type {
   ProjectExclusionSuggestions,
   SyncPathInspection,
@@ -72,6 +73,7 @@ async function setup() {
   const module = await Test.createTestingModule({
     providers: [
       RemoteFileSyncService,
+      FolderPairs,
       { provide: ManagedExclusionsCheckService, useValue: { evaluate: async () => [] } },
       { provide: ManagedExclusionsRemovalStore, useValue: {} },
       { provide: GitOwnerStore, useValue: { get: () => 'vm' } },

@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -72,14 +73,6 @@ describe('LocalStorageService Epic relations', () => {
       name,
       isProjectOwner,
     });
-  }
-
-  function holdTransaction(): { held: Promise<void>; release: () => void } {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    return { held: service.runInTransaction(async () => gate), release };
   }
 
   it('stores one canonical pair and maps directed values relative to either focal Epic', async () => {
@@ -492,8 +485,8 @@ describe('LocalStorageService Epic relations', () => {
     const second = await createEpic(project.id, 'Second');
 
     await expect(
-      service.runInTransaction(async () => {
-        await service.setEpicRelation({
+      service.runInSyncTransaction(() => {
+        service.setEpicRelationInTransaction({
           epicId: first.id,
           relatedEpicId: second.id,
           type: 'related',
@@ -675,7 +668,7 @@ describe('LocalStorageService Epic relations', () => {
       ),
     ).rejects.toBeInstanceOf(ForbiddenError);
 
-    const held = holdTransaction();
+    const held = holdTransactionAdmission(sqlite);
     const revoke = service.updateAgent(owner.id, { isProjectOwner: false });
     const pendingWrite = service.setEpicRelation(
       { epicId: focal.id, relatedEpicId: peer.id, type: 'blocks' },
@@ -745,7 +738,7 @@ describe('LocalStorageService Epic relations', () => {
     const projectB = await createProject('Race B');
     const epicA = await createEpic(projectA.id, 'Race A');
     const epicB = await createEpic(projectB.id, 'Race B');
-    const firstGate = holdTransaction();
+    const firstGate = holdTransactionAdmission(sqlite);
     const relationFirst = service.setEpicRelation({
       epicId: epicA.id,
       relatedEpicId: epicB.id,
@@ -763,7 +756,7 @@ describe('LocalStorageService Epic relations', () => {
     const projectD = await createProject('Race D');
     const epicC = await createEpic(projectC.id, 'Race C');
     const epicD = await createEpic(projectD.id, 'Race D');
-    const secondGate = holdTransaction();
+    const secondGate = holdTransactionAdmission(sqlite);
     const moveFirst = service.updateProject(projectC.id, { workspaceId: target.id });
     const relationSecond = service.setEpicRelation({
       epicId: epicC.id,
@@ -1068,7 +1061,7 @@ describe('LocalStorageService Epic relations', () => {
       const parent = await createEpic(project.id, 'Race Parent');
       await routeFrom(a, b);
 
-      const firstGate = holdTransaction();
+      const firstGate = holdTransactionAdmission(sqlite);
       const replacement = routeFrom(a, c, { acceptedRouteEffect: confirmationFacts(a, b) });
       const reparentSecond = (async () => {
         const current = await service.getEpic(a.id);
@@ -1079,7 +1072,7 @@ describe('LocalStorageService Epic relations', () => {
       await expect(replacement).resolves.toBeDefined();
       await expect(reparentSecond).rejects.toBeInstanceOf(ValidationError);
 
-      const secondGate = holdTransaction();
+      const secondGate = holdTransactionAdmission(sqlite);
       const deleteFirst = service.deleteEpicRelation(a.id, c.id);
       const reparentAfter = (async () => {
         const current = await service.getEpic(a.id);
@@ -1201,7 +1194,7 @@ describe('LocalStorageService Epic relations', () => {
 
       // Route write first: the link lands as a plain ineligible pair, then
       // the promotion is rejected because the source would hold two targets.
-      const firstGate = holdTransaction();
+      const firstGate = holdTransactionAdmission(sqlite);
       const writeFirst = link(source, child);
       const promoteSecond = promote(child);
       firstGate.release();
@@ -1222,7 +1215,7 @@ describe('LocalStorageService Epic relations', () => {
       await link(secondSource, secondRouted);
       const childVersion = (await service.getEpic(secondChild.id)).version;
 
-      const secondGate = holdTransaction();
+      const secondGate = holdTransactionAdmission(sqlite);
       const promoteFirst = service.updateEpic(secondChild.id, { parentId: null }, childVersion);
       const writeSecond = link(secondSource, secondChild);
       secondGate.release();

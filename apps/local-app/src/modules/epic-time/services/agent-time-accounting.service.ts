@@ -7,10 +7,9 @@ import type { SessionStoppedEventPayload } from '../../events/catalog/session.st
 import { EventsService } from '../../events/services/events.service';
 import type { CommittedEvent } from '../../events/services/durable-event-registry.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
-import { EpicTimeStore, type EpicTimeActivation } from './epic-time.store';
+import { EpicTimeStore, MAX_SWEEP_INTERVAL_MS } from './epic-time.store';
 
 const logger = createLogger('AgentTimeAccountingService');
-const MAX_SWEEP_INTERVAL_MS = 5_000;
 const MIN_SWEEP_INTERVAL_MS = 250;
 export const EPIC_TIME_DELIVERY_KEY = 'epic-time-accounting';
 
@@ -18,11 +17,15 @@ interface FullSweepOptions {
   forceCloseOpenSegments?: boolean;
 }
 
+type SweepTimerUpdate = 'cycle-completed' | 'timeout-changed';
+
 @Injectable()
 export class AgentTimeAccountingService implements OnModuleInit, OnModuleDestroy {
-  private activation: EpicTimeActivation | null = null;
+  private trackingStartedAt: string | null = null;
   private workTail: Promise<void> = Promise.resolve();
   private sweepTimer: NodeJS.Timeout | null = null;
+  /** The next sweep's deadline. The timer is armed for it unless a sweep is running. */
+  private sweepDueAtMs: number | null = null;
   private unregisterDurableSubscriber: (() => void) | null = null;
   private destroyed = false;
 
@@ -34,7 +37,8 @@ export class AgentTimeAccountingService implements OnModuleInit, OnModuleDestroy
 
   async onModuleInit(): Promise<void> {
     this.destroyed = false;
-    this.activation = await this.store.activate();
+    const activation = await this.store.activate();
+    this.trackingStartedAt = activation.trackingStartedAt;
     this.unregisterDurableSubscriber = this.events.registerDurableSubscriber({
       deliveryKey: EPIC_TIME_DELIVERY_KEY,
       eventNames: ['epic.created', 'epic.updated', 'epic.comment.created'],
@@ -42,17 +46,14 @@ export class AgentTimeAccountingService implements OnModuleInit, OnModuleDestroy
       handle: (event) => this.handleCommittedTaskTouch(event),
     });
     await this.requestFullSweep(new Date(), { forceCloseOpenSegments: true });
-    this.scheduleNextSweep();
+    this.armSweep('cycle-completed');
   }
 
   onModuleDestroy(): void {
     this.destroyed = true;
+    this.clearPendingSweep();
     this.unregisterDurableSubscriber?.();
     this.unregisterDurableSubscriber = null;
-    if (this.sweepTimer) {
-      clearTimeout(this.sweepTimer);
-      this.sweepTimer = null;
-    }
   }
 
   @OnCatalogEvent('session.activity.changed', { async: true })
@@ -70,19 +71,25 @@ export class AgentTimeAccountingService implements OnModuleInit, OnModuleDestroy
     return this.requestSessionReconciliation(payload.sessionId);
   }
 
+  @OnCatalogEvent('settings.activity.changed')
+  handleActivitySettingsChanged(): void {
+    this.armSweep('timeout-changed');
+  }
+
+  @OnCatalogEvent('remote.project.synced')
+  handleRemoteProjectSynced(): void {
+    this.armSweep('timeout-changed');
+  }
+
   handleCommittedTaskTouch(event: CommittedEvent): Promise<void> {
     return this.enqueue(async () => {
       // Subscriber registration gates admission; callbacks accepted before
       // unregistration must drain even if module teardown has since begun.
       await this.recordCommittedTaskTouch(event);
-      const activation = this.activation;
-      if (activation) {
-        await this.store.processTeamBatches(
-          EPIC_TIME_DELIVERY_KEY,
-          activation.idleTimeoutMs,
-          new Date(),
-          { excludedProjectIds: this.gate.listRemoteOwnedProjectIds() },
-        );
+      if (this.trackingStartedAt !== null) {
+        await this.store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, new Date(), {
+          excludedProjectIds: this.gate.listRemoteOwnedProjectIds(),
+        });
       }
     });
   }
@@ -143,19 +150,15 @@ export class AgentTimeAccountingService implements OnModuleInit, OnModuleDestroy
 
   requestSessionReconciliation(sessionId: string, now = new Date()): Promise<void> {
     return this.enqueue(async () => {
-      const activation = this.activation;
-      if (!activation || this.destroyed) {
+      const trackingStartedAt = this.trackingStartedAt;
+      if (trackingStartedAt === null || this.destroyed) {
         return;
       }
       const excludedProjectIds = this.gate.listRemoteOwnedProjectIds();
-      await this.store.reconcileSession(
-        sessionId,
-        activation.trackingStartedAt,
-        activation.idleTimeoutMs,
-        now,
-        { excludedProjectIds },
-      );
-      await this.store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, activation.idleTimeoutMs, now, {
+      await this.store.reconcileSession(sessionId, trackingStartedAt, now, {
+        excludedProjectIds,
+      });
+      await this.store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, now, {
         excludedProjectIds,
       });
     });
@@ -163,32 +166,26 @@ export class AgentTimeAccountingService implements OnModuleInit, OnModuleDestroy
 
   requestFullSweep(now = new Date(), options: FullSweepOptions = {}): Promise<void> {
     return this.enqueue(async () => {
-      const activation = this.activation;
-      if (!activation || this.destroyed) {
+      const trackingStartedAt = this.trackingStartedAt;
+      if (trackingStartedAt === null || this.destroyed) {
         return;
       }
       // A remote owns these projects' accounting; home only mirrors its settled rows.
       const excludedProjectIds = this.gate.listRemoteOwnedProjectIds();
       const sessionIds = this.store.listReconciliationSessionIds(
-        activation.trackingStartedAt,
+        trackingStartedAt,
         excludedProjectIds,
       );
       for (const sessionId of sessionIds) {
         if (this.destroyed) {
           return;
         }
-        await this.store.reconcileSession(
-          sessionId,
-          activation.trackingStartedAt,
-          activation.idleTimeoutMs,
-          now,
-          {
-            forceCloseOpenSegment: options.forceCloseOpenSegments ?? false,
-            excludedProjectIds,
-          },
-        );
+        await this.store.reconcileSession(sessionId, trackingStartedAt, now, {
+          forceCloseOpenSegment: options.forceCloseOpenSegments ?? false,
+          excludedProjectIds,
+        });
       }
-      await this.store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, activation.idleTimeoutMs, now, {
+      await this.store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, now, {
         excludedProjectIds,
       });
     });
@@ -205,20 +202,46 @@ export class AgentTimeAccountingService implements OnModuleInit, OnModuleDestroy
     return run;
   }
 
-  private scheduleNextSweep(): void {
-    if (this.destroyed || !this.activation) {
-      return;
-    }
+  private armSweep(update: SweepTimerUpdate): void {
+    if (this.destroyed) return;
+
+    const nowMs = performance.now();
+    const idleTimeoutMs = this.store.readIdleTimeoutMs();
+    if (this.trackingStartedAt === null) return;
+
     const intervalMs = Math.min(
       MAX_SWEEP_INTERVAL_MS,
-      Math.max(MIN_SWEEP_INTERVAL_MS, Math.floor(this.activation.idleTimeoutMs / 2)),
+      Math.max(MIN_SWEEP_INTERVAL_MS, Math.floor(idleTimeoutMs / 2)),
     );
-    this.sweepTimer = setTimeout(() => {
-      this.sweepTimer = null;
-      void this.requestFullSweep()
-        .catch(() => undefined)
-        .finally(() => this.scheduleNextSweep());
-    }, intervalMs);
+    // A change only moves the deadline earlier, never later.
+    const dueAtMs = Math.min(this.sweepDueAtMs ?? Infinity, nowMs + intervalMs);
+    if (update === 'timeout-changed' && (!this.sweepTimer || dueAtMs === this.sweepDueAtMs)) {
+      // Without a timer, the running sweep arms this deadline when it finishes.
+      this.sweepDueAtMs = dueAtMs;
+      return;
+    }
+
+    const delayMs = dueAtMs - performance.now();
+    if (delayMs <= 0) {
+      this.runScheduledSweep();
+      return;
+    }
+    this.clearPendingSweep();
+    this.sweepTimer = setTimeout(() => this.runScheduledSweep(), Math.ceil(delayMs));
     this.sweepTimer.unref?.();
+    this.sweepDueAtMs = dueAtMs;
+  }
+
+  private runScheduledSweep(): void {
+    this.clearPendingSweep();
+    void this.requestFullSweep()
+      .catch(() => undefined)
+      .finally(() => this.armSweep('cycle-completed'));
+  }
+
+  private clearPendingSweep(): void {
+    if (this.sweepTimer) clearTimeout(this.sweepTimer);
+    this.sweepTimer = null;
+    this.sweepDueAtMs = null;
   }
 }

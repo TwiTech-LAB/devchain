@@ -1,7 +1,15 @@
 import { ManagedExclusionsRemovalStore } from './managed-exclusions-removal.store';
 import { ManagedExclusionsCheckService } from './managed-exclusions-check.service';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs';
 import { join } from 'path';
 import { seedRemoteProject } from '../../../common/test/remote-project.fixture';
 import {
@@ -20,6 +28,7 @@ import { FileSyncAutoFixStore } from '../../file-sync/file-sync-auto-fix.store';
 import { FileSyncFailuresService } from './file-sync-failures.service';
 import { GitOwnerStore } from '../git-owner.store';
 import { FileSyncSuggestionsService } from './file-sync-suggestions.service';
+import { FolderPairs } from './folder-pair';
 import { RemoteFileSyncService } from './remote-file-sync.service';
 
 // Two booted apps and real Syncthing are needed to prove live ignore changes preserve pending edits.
@@ -125,6 +134,7 @@ real('connected file layout migration', () => {
       pair.home.app.get(FileSyncSuggestionsService),
       pair.home.app.get(ManagedExclusionsCheckService),
       pair.home.app.get(ManagedExclusionsRemovalStore),
+      pair.home.app.get(FolderPairs),
     );
   });
 
@@ -216,20 +226,61 @@ real('connected file layout migration', () => {
     const hook = join(homeRoot, '.git/hooks/local-only');
     writeFileSync(hook, 'keep hook');
     const index = readFileSync(join(homeRoot, '.git/index'));
-    writeFileSync(join(homeRoot, '.git/refs/heads/local-drift'), head + '\n');
-    await home.rescan(`git:${projectId}`);
+    const gitId = `git:${projectId}`;
+    const edited = '.git/refs/heads/upkeep-edit';
+    const deleted = '.git/refs/heads/upkeep-delete';
+    git(hostRoot, 'branch', 'upkeep-edit');
+    git(hostRoot, 'branch', 'upkeep-delete');
+    await host.rescan(gitId);
     await waitForValue(
-      async () => (await home.status(`git:${projectId}`)).receiveOnlyChangedFiles > 0,
+      async () => read(homeRoot, edited) === head + '\n' && read(homeRoot, deleted) === head + '\n',
       30_000,
     );
+    const object = join(homeRoot, '.git/objects', head.slice(0, 2), head.slice(2));
+    const original = statSync(object);
+    writeFileSync(join(homeRoot, edited), git(hostRoot, 'rev-parse', 'HEAD^') + '\n');
+    utimesSync(object, original.atime, new Date(original.mtimeMs + 60_000));
+    await home.rescan(gitId);
+    await waitForValue(async () => (await home.status(gitId)).receiveOnlyChangedFiles >= 2, 30_000);
     await waitForValue(async () => {
       await tick();
-      return !existsSync(join(homeRoot, '.git/refs/heads/local-drift'));
+      const restored = statSync(object, { throwIfNoEntry: false });
+      return (
+        read(homeRoot, edited) === head + '\n' &&
+        restored !== undefined &&
+        Math.abs(restored.mtimeMs - original.mtimeMs) < 1 &&
+        (await home.status(gitId)).receiveOnlyChangedFiles === 0
+      );
     }, 30_000);
     expect(readFileSync(hook, 'utf8')).toBe('keep hook');
     expect(readFileSync(join(homeRoot, '.git/index'))).toEqual(index);
-    expect(git(homeRoot, 'rev-parse', 'HEAD')).toBe(head);
+
+    git(hostRoot, 'commit', '--allow-empty', '-m', 'later head');
+    const laterHead = git(hostRoot, 'rev-parse', 'HEAD');
+    await host.rescan(gitId);
+    await waitForValue(async () => git(homeRoot, 'rev-parse', 'HEAD') === laterHead, 30_000);
+    unlinkSync(join(homeRoot, deleted));
+    await home.rescan(gitId);
+    await waitForValue(async () => {
+      const status = await home.status(gitId);
+      return status.receiveOnlyChangedFiles === 0 && status.receiveOnlyChangedDeletes === 1;
+    }, 30_000);
+    refresh.mockClear();
     const revert = jest.spyOn(home, 'revertLocalChanges');
+    await waitForValue(async () => {
+      await tick();
+      expect(refresh).not.toHaveBeenCalled();
+      return revert.mock.calls.length > 0;
+    }, 30_000);
+    await waitForValue(async () => read(homeRoot, deleted) === head + '\n', 30_000);
+    await waitForValue(async () => {
+      await tick();
+      return refresh.mock.calls.length > 0;
+    }, 30_000);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(git(homeRoot, 'rev-parse', 'HEAD')).toBe(laterHead);
+
+    revert.mockClear();
     refresh.mockClear();
     for (let i = 0; i < 5; i++) {
       git(homeRoot, 'status', '--porcelain');

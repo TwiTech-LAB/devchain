@@ -1,13 +1,13 @@
 import { mergeSourceSwitches } from '../../../storage/local/helpers/skill-source-switches';
 import type Database from 'better-sqlite3';
-import { randomUUID } from 'crypto';
 import { createLogger } from '../../../../common/logging/logger';
 import { ValidationError } from '../../../../common/errors/error-types';
 import { isAlwaysEnabledSkillSource } from '../../../../common/constants/built-in-skill-sources';
 
-const logger = createLogger('SkillsSettingsDelegate');
+import { readSettingValue, writeRawSettingValue } from '../project-settings-slices';
+import { decodeStoredString, settingsCodecs } from '../settings-codecs';
 
-export const DEFAULT_SKILLS_SYNC_ON_STARTUP = true;
+const logger = createLogger('SkillsSettingsDelegate');
 
 export interface CompletedSkillSync {
   commit: string;
@@ -30,21 +30,18 @@ export class SkillsSettingsDelegate {
   }
 
   getSkillsSyncOnStartup(): boolean {
-    const value = this.readRawSetting('skills.syncOnStartup');
-    const decoded = this.decodeStringSetting(value);
-    if (decoded === undefined || decoded.trim().length === 0) {
-      return DEFAULT_SKILLS_SYNC_ON_STARTUP;
-    }
-    return decoded === 'true';
+    const key = 'skills.syncOnStartup';
+    return settingsCodecs[key].decode(readSettingValue(this.sqlite, key));
   }
 
   setSkillsSyncOnStartup(enabled: boolean): void {
-    this.writeRawSetting('skills.syncOnStartup', String(enabled));
+    const key = 'skills.syncOnStartup';
+    writeRawSettingValue(this.sqlite, key, settingsCodecs[key].encode(enabled));
     logger.info({ enabled }, 'Skills syncOnStartup updated');
   }
 
   getSkillsCompletedSyncs(): Record<string, CompletedSkillSync> {
-    const raw = this.decodeStringSetting(this.readRawSetting('skills.completedSyncs'));
+    const raw = decodeStoredString(readSettingValue(this.sqlite, 'skills.completedSyncs'));
     if (!raw) return {};
     try {
       const parsed: unknown = JSON.parse(raw);
@@ -67,7 +64,8 @@ export class SkillsSettingsDelegate {
 
   setSkillCompletedSync(sourceName: string, entry: CompletedSkillSync): void {
     const current = this.getSkillsCompletedSyncs();
-    this.writeRawSetting(
+    writeRawSettingValue(
+      this.sqlite,
       'skills.completedSyncs',
       JSON.stringify({
         ...current,
@@ -91,26 +89,8 @@ export class SkillsSettingsDelegate {
   }
 
   private readSkillSourcesMap(keepAlwaysEnabled: boolean): Record<string, boolean> {
-    const raw = this.readRawSetting('skills.sources');
-    if (!raw || raw.trim().length === 0) {
-      return {};
-    }
-
-    const decoded = this.decodeStringSetting(raw);
-    if (!decoded || decoded.trim().length === 0) {
-      return {};
-    }
-
-    try {
-      const parsed = JSON.parse(decoded);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return {};
-      }
-      return this.normalizeSkillSourcesMap(parsed as Record<string, unknown>, keepAlwaysEnabled);
-    } catch (error) {
-      logger.warn({ error }, 'Failed to parse skills.sources setting');
-      return {};
-    }
+    const key = 'skills.sources';
+    return settingsCodecs[key].decode(readSettingValue(this.sqlite, key), keepAlwaysEnabled) ?? {};
   }
 
   async setSkillSourceEnabled(sourceName: string, enabled: boolean): Promise<void> {
@@ -124,7 +104,8 @@ export class SkillsSettingsDelegate {
       current[normalizedSourceName] = enabled;
     }
 
-    this.writeRawSetting('skills.sources', JSON.stringify(current));
+    const key = 'skills.sources';
+    writeRawSettingValue(this.sqlite, key, settingsCodecs[key].encode(current));
 
     logger.info({ sourceName: normalizedSourceName, enabled }, 'Skill source enablement updated');
   }
@@ -141,76 +122,19 @@ export class SkillsSettingsDelegate {
       Object.entries(merged).every(([key, value]) => current[key] === value)
     )
       return merged;
-    this.writeRawSetting('skills.sources', JSON.stringify(merged));
+    const key = 'skills.sources';
+    writeRawSettingValue(this.sqlite, key, settingsCodecs[key].encode(merged, true));
     return merged;
   }
 
   getHomePushedSkillSources(): HomePushedSkillSource[] {
-    const raw = this.readRawSetting('host.homeSkillSources');
+    const raw = readSettingValue(this.sqlite, 'host.homeSkillSources');
     return raw ? JSON.parse(raw) : [];
   }
 
   setHomePushedSkillSources(sources: HomePushedSkillSource[]): void {
     const value = JSON.stringify(sources);
-    if (this.readRawSetting('host.homeSkillSources') === value) return;
-    this.writeRawSetting('host.homeSkillSources', value);
-  }
-
-  normalizeSkillSourcesMap(
-    rawMap: Record<string, unknown>,
-    keepAlwaysEnabled = false,
-  ): Record<string, boolean> {
-    const normalized: Record<string, boolean> = {};
-    for (const [rawKey, rawValue] of Object.entries(rawMap)) {
-      if (typeof rawValue !== 'boolean') {
-        continue;
-      }
-      const normalizedKey = rawKey.trim().toLowerCase();
-      if (!normalizedKey) {
-        continue;
-      }
-      if (!keepAlwaysEnabled && isAlwaysEnabledSkillSource(normalizedKey)) {
-        continue;
-      }
-      normalized[normalizedKey] = rawValue;
-    }
-    return normalized;
-  }
-
-  private writeRawSetting(key: string, value: string): void {
-    const now = new Date().toISOString();
-    this.sqlite
-      .prepare(
-        `INSERT INTO settings (id, key, value, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET
-           value = excluded.value,
-           updated_at = excluded.updated_at`,
-      )
-      .run(randomUUID(), key, value, now, now);
-  }
-
-  private readRawSetting(key: string): string | undefined {
-    const row = this.sqlite.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-      | { value: string }
-      | undefined;
-    return row ? row.value : undefined;
-  }
-
-  private decodeStringSetting(value: string | undefined): string | undefined {
-    if (value === undefined) return undefined;
-    const trimmed = value.trim();
-    if (!trimmed) return '';
-
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (typeof parsed === 'string') {
-        return parsed;
-      }
-    } catch {
-      // Not JSON encoded; fall back to raw string
-    }
-
-    return trimmed;
+    if (readSettingValue(this.sqlite, 'host.homeSkillSources') === value) return;
+    writeRawSettingValue(this.sqlite, 'host.homeSkillSources', value);
   }
 }

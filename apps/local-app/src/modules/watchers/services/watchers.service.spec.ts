@@ -1,26 +1,28 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import Database from 'better-sqlite3';
 import { NotFoundException } from '@nestjs/common';
 import { WatchersService } from './watchers.service';
 import { WatcherRunnerService } from './watcher-runner.service';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import type { Watcher, CreateWatcher, UpdateWatcher } from '../../storage/models/domain.models';
-import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
-import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { TransactionRunner } from '../../storage/db/transaction-runner';
+import { NotFoundError } from '../../../common/errors/error-types';
 
 describe('WatchersService', () => {
-  let admission: ReturnType<typeof createProjectWriteGateStub>;
+  let sqlite: Database.Database;
   let service: WatchersService;
   let mockStorage: {
     listWatchers: jest.Mock;
     getWatcher: jest.Mock;
-    createWatcher: jest.Mock;
-    updateWatcher: jest.Mock;
-    deleteWatcher: jest.Mock;
+    getWatcherSync: jest.Mock;
+    createWatcherInTransaction: jest.Mock;
+    updateWatcherInTransaction: jest.Mock;
+    deleteWatcherInTransaction: jest.Mock;
     listEnabledWatchers: jest.Mock;
   };
   let mockWatcherRunner: {
-    startWatcher: jest.Mock;
-    stopWatcher: jest.Mock;
+    startWatcherSync: jest.Mock;
+    stopWatcherSync: jest.Mock;
     isWatcherRunning: jest.Mock;
     testWatcher: jest.Mock;
   };
@@ -46,26 +48,27 @@ describe('WatchersService', () => {
   });
 
   beforeEach(async () => {
-    admission = createProjectWriteGateStub();
+    sqlite = new Database(':memory:');
     mockStorage = {
       listWatchers: jest.fn().mockResolvedValue([]),
       getWatcher: jest.fn().mockResolvedValue(null),
-      createWatcher: jest.fn(),
-      updateWatcher: jest.fn(),
-      deleteWatcher: jest.fn().mockResolvedValue(undefined),
+      getWatcherSync: jest.fn().mockReturnValue(null),
+      createWatcherInTransaction: jest.fn(),
+      updateWatcherInTransaction: jest.fn(),
+      deleteWatcherInTransaction: jest.fn(),
       listEnabledWatchers: jest.fn().mockResolvedValue([]),
     };
 
     mockWatcherRunner = {
-      startWatcher: jest.fn().mockResolvedValue(undefined),
-      stopWatcher: jest.fn().mockResolvedValue(undefined),
+      startWatcherSync: jest.fn(),
+      stopWatcherSync: jest.fn(),
       isWatcherRunning: jest.fn().mockReturnValue(false),
       testWatcher: jest.fn().mockResolvedValue([]),
     };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
-        { provide: ProjectWriteGate, useValue: admission },
+        { provide: TransactionRunner, useValue: new TransactionRunner(sqlite) },
         WatchersService,
         {
           provide: STORAGE_SERVICE,
@@ -80,6 +83,8 @@ describe('WatchersService', () => {
 
     service = module.get<WatchersService>(WatchersService);
   });
+
+  afterEach(() => sqlite.close());
 
   describe('getWatcher', () => {
     it('should throw NotFoundException when not found', async () => {
@@ -110,13 +115,14 @@ describe('WatchersService', () => {
         eventName: 'new.event',
       };
       const createdWatcher = createMockWatcher({ ...createData, id: 'new-watcher' });
-      mockStorage.createWatcher.mockResolvedValue(createdWatcher);
+      mockStorage.createWatcherInTransaction.mockReturnValue(createdWatcher);
+      mockStorage.getWatcherSync.mockReturnValue(createdWatcher);
 
       const result = await service.createWatcher(createData);
 
       expect(result).toEqual(createdWatcher);
-      expect(mockStorage.createWatcher).toHaveBeenCalledWith(createData);
-      expect(mockWatcherRunner.startWatcher).toHaveBeenCalledWith(createdWatcher);
+      expect(mockStorage.createWatcherInTransaction).toHaveBeenCalledWith(createData);
+      expect(mockWatcherRunner.startWatcherSync).toHaveBeenCalledWith(createdWatcher);
     });
 
     it('should create watcher without starting if disabled', async () => {
@@ -136,12 +142,13 @@ describe('WatchersService', () => {
         eventName: 'disabled.event',
       };
       const createdWatcher = createMockWatcher({ ...createData, id: 'disabled-watcher' });
-      mockStorage.createWatcher.mockResolvedValue(createdWatcher);
+      mockStorage.createWatcherInTransaction.mockReturnValue(createdWatcher);
+      mockStorage.getWatcherSync.mockReturnValue(createdWatcher);
 
       const result = await service.createWatcher(createData);
 
       expect(result).toEqual(createdWatcher);
-      expect(mockWatcherRunner.startWatcher).not.toHaveBeenCalled();
+      expect(mockWatcherRunner.startWatcherSync).not.toHaveBeenCalled();
     });
   });
 
@@ -152,14 +159,14 @@ describe('WatchersService', () => {
       const updatedWatcher = createMockWatcher({ ...existingWatcher, name: 'Updated Name' });
 
       mockStorage.getWatcher.mockResolvedValue(existingWatcher);
-      mockStorage.updateWatcher.mockResolvedValue(updatedWatcher);
+      mockStorage.updateWatcherInTransaction.mockReturnValue(updatedWatcher);
+      mockStorage.getWatcherSync.mockReturnValue(updatedWatcher);
       mockWatcherRunner.isWatcherRunning.mockReturnValue(true);
 
       const result = await service.updateWatcher('watcher-1', updateData);
 
       expect(result).toEqual(updatedWatcher);
-      expect(mockWatcherRunner.stopWatcher).toHaveBeenCalledWith('watcher-1');
-      expect(mockWatcherRunner.startWatcher).toHaveBeenCalledWith(updatedWatcher);
+      expect(mockWatcherRunner.startWatcherSync).toHaveBeenCalledWith(updatedWatcher);
     });
 
     it('should stop watcher when disabled', async () => {
@@ -168,14 +175,15 @@ describe('WatchersService', () => {
       const updatedWatcher = createMockWatcher({ ...existingWatcher, enabled: false });
 
       mockStorage.getWatcher.mockResolvedValue(existingWatcher);
-      mockStorage.updateWatcher.mockResolvedValue(updatedWatcher);
+      mockStorage.updateWatcherInTransaction.mockReturnValue(updatedWatcher);
+      mockStorage.getWatcherSync.mockReturnValue(updatedWatcher);
       mockWatcherRunner.isWatcherRunning.mockReturnValue(true);
 
       const result = await service.updateWatcher('watcher-1', updateData);
 
       expect(result).toEqual(updatedWatcher);
-      expect(mockWatcherRunner.stopWatcher).toHaveBeenCalledWith('watcher-1');
-      expect(mockWatcherRunner.startWatcher).not.toHaveBeenCalled();
+      expect(mockWatcherRunner.stopWatcherSync).toHaveBeenCalledWith('watcher-1');
+      expect(mockWatcherRunner.startWatcherSync).not.toHaveBeenCalled();
     });
 
     it('should start watcher when enabled from disabled', async () => {
@@ -184,18 +192,21 @@ describe('WatchersService', () => {
       const updatedWatcher = createMockWatcher({ ...existingWatcher, enabled: true });
 
       mockStorage.getWatcher.mockResolvedValue(existingWatcher);
-      mockStorage.updateWatcher.mockResolvedValue(updatedWatcher);
+      mockStorage.updateWatcherInTransaction.mockReturnValue(updatedWatcher);
+      mockStorage.getWatcherSync.mockReturnValue(updatedWatcher);
       mockWatcherRunner.isWatcherRunning.mockReturnValue(false);
 
       const result = await service.updateWatcher('watcher-1', updateData);
 
       expect(result).toEqual(updatedWatcher);
-      expect(mockWatcherRunner.stopWatcher).not.toHaveBeenCalled();
-      expect(mockWatcherRunner.startWatcher).toHaveBeenCalledWith(updatedWatcher);
+      expect(mockWatcherRunner.stopWatcherSync).not.toHaveBeenCalled();
+      expect(mockWatcherRunner.startWatcherSync).toHaveBeenCalledWith(updatedWatcher);
     });
 
     it('should throw NotFoundException if watcher does not exist', async () => {
-      mockStorage.getWatcher.mockResolvedValue(null);
+      mockStorage.updateWatcherInTransaction.mockImplementation(() => {
+        throw new NotFoundError('Watcher', 'non-existent');
+      });
 
       await expect(service.updateWatcher('non-existent', { name: 'New' })).rejects.toThrow(
         NotFoundException,
@@ -204,13 +215,13 @@ describe('WatchersService', () => {
   });
 
   describe('deleteWatcher', () => {
-    it('should stop running watcher before deletion', async () => {
+    it('should stop a running watcher after deletion', async () => {
       mockWatcherRunner.isWatcherRunning.mockReturnValue(true);
 
       await service.deleteWatcher('watcher-1');
 
-      expect(mockWatcherRunner.stopWatcher).toHaveBeenCalledWith('watcher-1');
-      expect(mockStorage.deleteWatcher).toHaveBeenCalledWith('watcher-1');
+      expect(mockWatcherRunner.stopWatcherSync).toHaveBeenCalledWith('watcher-1');
+      expect(mockStorage.deleteWatcherInTransaction).toHaveBeenCalledWith('watcher-1');
     });
 
     it('should delete watcher without stopping if not running', async () => {
@@ -218,8 +229,8 @@ describe('WatchersService', () => {
 
       await service.deleteWatcher('watcher-1');
 
-      expect(mockWatcherRunner.stopWatcher).not.toHaveBeenCalled();
-      expect(mockStorage.deleteWatcher).toHaveBeenCalledWith('watcher-1');
+      expect(mockWatcherRunner.stopWatcherSync).not.toHaveBeenCalled();
+      expect(mockStorage.deleteWatcherInTransaction).toHaveBeenCalledWith('watcher-1');
     });
   });
 
@@ -229,13 +240,16 @@ describe('WatchersService', () => {
       const updatedWatcher = createMockWatcher({ enabled: true });
 
       mockStorage.getWatcher.mockResolvedValue(existingWatcher);
-      mockStorage.updateWatcher.mockResolvedValue(updatedWatcher);
+      mockStorage.updateWatcherInTransaction.mockReturnValue(updatedWatcher);
+      mockStorage.getWatcherSync.mockReturnValue(updatedWatcher);
       mockWatcherRunner.isWatcherRunning.mockReturnValue(false);
 
       const result = await service.toggleWatcher('watcher-1', true);
 
       expect(result).toEqual(updatedWatcher);
-      expect(mockStorage.updateWatcher).toHaveBeenCalledWith('watcher-1', { enabled: true });
+      expect(mockStorage.updateWatcherInTransaction).toHaveBeenCalledWith('watcher-1', {
+        enabled: true,
+      });
     });
   });
 
@@ -269,15 +283,14 @@ describe('WatchersService', () => {
     'propagates %s admission refusals without runner side effects',
     async (operation) => {
       const refusal = new Error('Project is read-only');
-      if (operation === 'delete') {
-        admission.assertWritable.mockImplementation(() => {
-          throw refusal;
-        });
-      } else if (operation === 'create') {
-        mockStorage.createWatcher.mockRejectedValue(refusal);
-      } else {
-        mockStorage.updateWatcher.mockRejectedValue(refusal);
-      }
+      const mutations = {
+        create: mockStorage.createWatcherInTransaction,
+        update: mockStorage.updateWatcherInTransaction,
+        delete: mockStorage.deleteWatcherInTransaction,
+      };
+      mutations[operation].mockImplementation(() => {
+        throw refusal;
+      });
       const existing = createMockWatcher();
       mockStorage.getWatcher.mockResolvedValue(existing);
       mockWatcherRunner.isWatcherRunning.mockReturnValue(true);
@@ -288,16 +301,8 @@ describe('WatchersService', () => {
             ? service.updateWatcher(existing.id, { enabled: false })
             : service.deleteWatcher(existing.id);
       await expect(write).rejects.toBe(refusal);
-      if (operation === 'delete') {
-        expect(admission.assertWritable).toHaveBeenCalledWith(existing.projectId);
-      } else {
-        expect(admission.assertWritable).not.toHaveBeenCalled();
-      }
-      expect(mockStorage.createWatcher).toHaveBeenCalledTimes(operation === 'create' ? 1 : 0);
-      expect(mockStorage.updateWatcher).toHaveBeenCalledTimes(operation === 'update' ? 1 : 0);
-      expect(mockStorage.deleteWatcher).not.toHaveBeenCalled();
-      expect(mockWatcherRunner.startWatcher).not.toHaveBeenCalled();
-      expect(mockWatcherRunner.stopWatcher).not.toHaveBeenCalled();
+      expect(mockWatcherRunner.startWatcherSync).not.toHaveBeenCalled();
+      expect(mockWatcherRunner.stopWatcherSync).not.toHaveBeenCalled();
     },
   );
 });

@@ -70,10 +70,15 @@ describe('forced detach durable boundary', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  async function unbind(kind: RemoteOperationKind, force: boolean): Promise<void> {
+  async function unbind(
+    kind: RemoteOperationKind,
+    force: boolean,
+    gitAdmissionClosed = false,
+  ): Promise<void> {
     // Unbind follows preflight; retain its loss checkpoint at this isolated boundary.
     const details = {
       force,
+      ...(gitAdmissionClosed && { gitAdmissionClosed: true }),
       ...(force && {
         forcedLoss: {
           hostCursor: null,
@@ -119,5 +124,29 @@ describe('forced detach durable boundary', () => {
     await expect(unbind('detach', true)).rejects.toThrow('settings write failed');
     expect(await storage.getRemoteProjectBinding(projectId)).toMatchObject({ remoteId });
     expect(store.pending()).toEqual([]);
+  });
+
+  it('retries the inherited VM reopen separately from abandonment', async () => {
+    await unbind('detach', true, true);
+    expect(recordedAtRemoval).toEqual([{ remoteId, projectId, gitAdmissionClosed: true }]);
+    const restartedStore = new RemoteForcedDetachStore(db.db);
+    const host = {
+      gitCoordinatorReopen: jest.fn().mockRejectedValueOnce(new Error('VM is offline')),
+      sharedVmAbandon: jest.fn().mockRejectedValueOnce(new Error('VM did not acknowledge abandon')),
+    };
+    const service = new RemoteForcedDetachService(restartedStore, host as never);
+    await expect(service.prepareConnect(remoteId, projectId)).rejects.toMatchObject({
+      code: 'GIT_REOPEN_PENDING',
+    });
+    expect(restartedStore.pending()).toEqual(recordedAtRemoval);
+    expect(host.sharedVmAbandon).not.toHaveBeenCalled();
+
+    await service.prepareConnect(remoteId, projectId);
+    expect(restartedStore.pending()).toEqual([{ remoteId, projectId }]);
+    expect(host.gitCoordinatorReopen).toHaveBeenLastCalledWith(remoteId, projectId);
+
+    await service.flush(remoteId);
+    expect(restartedStore.pending()).toEqual([]);
+    expect(host.gitCoordinatorReopen).toHaveBeenCalledTimes(2);
   });
 });

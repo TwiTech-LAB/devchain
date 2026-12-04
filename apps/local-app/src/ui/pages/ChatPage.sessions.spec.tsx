@@ -9,6 +9,7 @@ import { teamsQueryKeys } from '@/ui/lib/teams';
 import { TEAM_FOLD_OVERRIDES_KEY } from '@/ui/components/chat/team-fold';
 import { createAppQueryClient } from '@/ui/lib/query-client';
 import { agentQueryKeys } from '@/ui/lib/agents';
+import { installIntersectionObserver } from '../../../test/helpers/intersection-observer';
 
 // Polyfill DOMRect for floating-ui positioning used by the context menu
 type GlobalWithDOMRect = typeof globalThis & { DOMRect?: typeof DOMRect };
@@ -2304,6 +2305,61 @@ describe('ChatPage Escape handler emit ordering (RTL)', () => {
     expect(inputCall).toBeUndefined();
   });
 
+  it('keeps Escape from an inline terminal that the Session tab hides', async () => {
+    focusedWindowIdMock.value = null;
+    const agent = { id: 'agent-1', name: 'Alpha', projectId: 'project-1', profileId: 'p1' };
+    const session = {
+      id: 'inline-session',
+      agentId: agent.id,
+      status: 'running',
+      startedAt: '2026-09-01T00:00:00.000Z',
+      lastActivityAt: '2026-09-01T00:05:00.000Z',
+      transcriptPath: null,
+    };
+    const summaryMetrics = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      totalTokens: 0,
+      totalContextConsumption: 0,
+      compactionCount: 0,
+      phaseBreakdowns: [],
+      visibleContextTokens: 0,
+      totalContextTokens: 0,
+      contextWindowTokens: 200_000,
+      costUsd: 0,
+      messageCount: 0,
+    };
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      const data = url.startsWith('/api/agents?')
+        ? { items: [agent] }
+        : url.startsWith('/api/sessions/agents/presence')
+          ? { [agent.id]: { online: true, sessionId: session.id } }
+          : url.includes('/transcript/summary')
+            ? { sessionId: session.id, providerName: 'claude', metrics: summaryMetrics }
+            : url.startsWith('/api/sessions?')
+              ? [session]
+              : { items: [] };
+      return { ok: true, json: async () => data } as Response;
+    });
+    renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
+
+    fireEvent.click(await screen.findByRole('tab', { name: 'Session' }));
+    appSocketEmitMock.mockClear();
+    fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' });
+    expect(appSocketEmitMock).not.toHaveBeenCalledWith('terminal:focus', expect.anything());
+    expect(appSocketEmitMock).not.toHaveBeenCalledWith('terminal:input', expect.anything());
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Terminal' }));
+    fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' });
+    expect(appSocketEmitMock).toHaveBeenCalledWith('terminal:input', {
+      sessionId: 'inline-session',
+      data: '\x1b',
+    });
+  });
+
   it('lets the Sessions modal close on Escape before forwarding later Escape keys', async () => {
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -2658,7 +2714,8 @@ describe('ChatPage Sessions modal', () => {
     );
   });
 
-  it('finds and expands the live path across pages and loads other roots on demand', async () => {
+  it('finds and expands the live path across pages and loads other roots at the list end', async () => {
+    const observer = installIntersectionObserver();
     renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
     const sessions = await openSwitcher();
     // The live session is a fork of a save point of Original session, which is not a row.
@@ -2673,8 +2730,9 @@ describe('ChatPage Sessions modal', () => {
       }),
     ).toBeVisible();
     expect(within(sessions).queryByRole('button', { name: 'Hidden branch' })).toBeNull();
-    fireEvent.click(within(sessions).getByRole('button', { name: 'Load more' }));
+    act(() => observer.putInView(sessions));
     expect(await sessionRow(sessions, 'Older third page')).toBeVisible();
+    observer.restore();
   });
 
   it('lets the wheel scroll a row save point list inside the Sessions dialog', async () => {

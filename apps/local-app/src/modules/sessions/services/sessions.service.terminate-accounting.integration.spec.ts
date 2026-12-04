@@ -256,12 +256,7 @@ describe('session termination unlogged-time reset', () => {
   it('commits the stopped state, final reconciliation, and the ownership-scoped reset in one transaction', async () => {
     const activation = await store.activate(new Date(T0));
     // An earlier sweep already opened the live segment at T1.
-    await store.reconcileSession(
-      SESSION_ID,
-      activation.trackingStartedAt,
-      activation.idleTimeoutMs,
-      new Date(T1),
-    );
+    await store.reconcileSession(SESSION_ID, activation.trackingStartedAt, new Date(T1));
     // Final activity at T2 is only reconciled by termination itself.
     updateSessionActivity(T2, '2026-01-01T00:00:11.000Z');
     insertEpic('task-epic');
@@ -326,12 +321,7 @@ describe('session termination unlogged-time reset', () => {
       closed: false,
     });
     const activation = await store.activate(new Date(T0));
-    await store.reconcileSession(
-      SESSION_ID,
-      activation.trackingStartedAt,
-      activation.idleTimeoutMs,
-      new Date(T1),
-    );
+    await store.reconcileSession(SESSION_ID, activation.trackingStartedAt, new Date(T1));
     updateSessionActivity(T2, '2026-01-01T00:00:11.000Z');
 
     await sessionsService.terminateSession(SESSION_ID, TEST_TERMINATION);
@@ -363,12 +353,7 @@ describe('session termination unlogged-time reset', () => {
     });
     insertPendingDelivery('event-pending');
     const activation = await store.activate(new Date(T0));
-    await store.reconcileSession(
-      SESSION_ID,
-      activation.trackingStartedAt,
-      activation.idleTimeoutMs,
-      new Date(T1),
-    );
+    await store.reconcileSession(SESSION_ID, activation.trackingStartedAt, new Date(T1));
     updateSessionActivity(T2, '2026-01-01T00:00:11.000Z');
 
     await sessionsService.terminateSession(SESSION_ID, TEST_TERMINATION);
@@ -391,12 +376,7 @@ describe('session termination unlogged-time reset', () => {
 
   it('rolls back accounting writes with the stop state and completes on an explicit known-absent retry', async () => {
     const activation = await store.activate(new Date(T0));
-    await store.reconcileSession(
-      SESSION_ID,
-      activation.trackingStartedAt,
-      activation.idleTimeoutMs,
-      new Date(T1),
-    );
+    await store.reconcileSession(SESSION_ID, activation.trackingStartedAt, new Date(T1));
     updateSessionActivity(T2, '2026-01-01T00:00:11.000Z');
     insertSegmentRow({
       id: 'old-whole',
@@ -460,12 +440,7 @@ describe('session termination unlogged-time reset', () => {
 
   it('keeps a duplicate stop a no-op and preserves new time after a same-ID restore', async () => {
     const activation = await store.activate(new Date(T0));
-    await store.reconcileSession(
-      SESSION_ID,
-      activation.trackingStartedAt,
-      activation.idleTimeoutMs,
-      new Date(T1),
-    );
+    await store.reconcileSession(SESSION_ID, activation.trackingStartedAt, new Date(T1));
     updateSessionActivity(T2, '2026-01-01T00:00:11.000Z');
     await sessionsService.terminateSession(SESSION_ID, TEST_TERMINATION);
     const eventsAfterFirstStop = eventsService.publish.mock.calls.length;
@@ -487,23 +462,13 @@ describe('session termination unlogged-time reset', () => {
          WHERE id = ?`,
       )
       .run(T4, T3, T4, SESSION_ID);
-    await store.reconcileSession(
-      SESSION_ID,
-      activation.trackingStartedAt,
-      activation.idleTimeoutMs,
-      new Date(T4),
-    );
+    await store.reconcileSession(SESSION_ID, activation.trackingStartedAt, new Date(T4));
 
     // A full sweep after the reset cannot recreate the cleared rows.
     for (const sessionId of store.listReconciliationSessionIds(activation.trackingStartedAt)) {
-      await store.reconcileSession(
-        sessionId,
-        activation.trackingStartedAt,
-        activation.idleTimeoutMs,
-        new Date(T4),
-      );
+      await store.reconcileSession(sessionId, activation.trackingStartedAt, new Date(T4));
     }
-    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, activation.idleTimeoutMs, new Date(T4));
+    await store.processTeamBatches(EPIC_TIME_DELIVERY_KEY, new Date(T4));
 
     expect(segments().map((row) => row.id)).toEqual([expect.any(String)]);
     expect(segments()[0]).toMatchObject({

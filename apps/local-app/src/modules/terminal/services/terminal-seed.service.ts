@@ -1,11 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { createLogger } from '../../../common/logging/logger';
-import {
-  SettingsService,
-  DEFAULT_TERMINAL_SEED_MAX_BYTES,
-  MIN_TERMINAL_SEED_MAX_BYTES,
-  MAX_TERMINAL_SEED_MAX_BYTES,
-} from '../../settings/services/settings.service';
+import { SettingsService } from '../../settings/services/settings.service';
+import { DEFAULT_TERMINAL_SEED_MAX_BYTES } from '../../settings/services/settings.constants';
 import { TerminalIOService } from './terminal-io/terminal-io.service';
 import { SessionTerminalRuntimeService } from '../../session-terminal-runtime/session-terminal-runtime.service';
 import {
@@ -15,6 +11,7 @@ import {
 } from '../dtos/ws-envelope.dto';
 import type { WsEnvelope } from '../dtos/ws-envelope.dto';
 import { TerminalSessionRegistry } from './terminal-session/terminal-session-registry';
+import { PtyService } from './pty.service';
 import { normalizeLineEndings, stripFinalLineEnding } from '../utils/normalize-line-endings';
 
 const logger = createLogger('TerminalSeedService');
@@ -22,14 +19,33 @@ const logger = createLogger('TerminalSeedService');
 interface CaptureCache {
   snapshot: string;
   timestamp: number;
-  cols: number;
-  rows: number;
 }
 
 export interface TerminalRecoverySeedWatermark {
   sequenceEpoch: string;
   recoveryEpoch: number;
   capturedSequence: number;
+}
+
+type TerminalInitialSeedResult = 'delivered' | 'capture_failed' | 'no_capture_source' | 'skipped';
+
+interface TerminalSeedRecoveryOptions {
+  sequenceEpoch: string;
+  recoveryEpoch: number;
+  getCurrentSequence: () => number;
+  onCapturedSequence?: (capturedSequence: number) => void;
+}
+
+interface TerminalSeedOptions {
+  deliver: TerminalSeedDeliver;
+  sessionId: string;
+  maxBytes: number;
+  cols?: number;
+  rows?: number;
+  allowEmpty?: boolean;
+  /** Samples the sequence after capture for a successful empty ordinary seed. */
+  getCurrentSequence?: () => number;
+  recovery?: TerminalSeedRecoveryOptions;
 }
 
 export const TerminalSeedDelivery = {
@@ -50,7 +66,7 @@ export type TerminalSeedDeliver = (envelope: WsEnvelope) => TerminalSeedDelivery
  * - Seed delivery through the caller-owned socket scheduler
  *
  * Seeding uses tmux ANSI capture exclusively. A successful empty initial capture emits a
- * non-writing `seed_empty` completion; a failed capture is skipped; resync may emit one
+ * non-writing `seed_empty` completion; capture failure is reported to the caller; resync may emit one
  * empty `seed_ansi` to clear stale client output.
  */
 @Injectable()
@@ -65,6 +81,7 @@ export class TerminalSeedService {
     private readonly terminalSessionRegistry: TerminalSessionRegistry,
     private readonly terminalIO: TerminalIOService,
     private readonly sessionTerminalRuntime: SessionTerminalRuntimeService,
+    private readonly ptyService: PtyService,
   ) {}
 
   /**
@@ -82,25 +99,12 @@ export class TerminalSeedService {
    * @returns Configuration object with maxBytes limit
    */
   resolveSeedingConfig(): { maxBytes: number } {
-    let maxBytes = DEFAULT_TERMINAL_SEED_MAX_BYTES;
     try {
-      const stored = this.settingsService.getSetting('terminal.seeding.maxBytes');
-      if (stored) {
-        const parsed = Number(stored);
-        if (Number.isFinite(parsed)) {
-          maxBytes = Math.max(
-            MIN_TERMINAL_SEED_MAX_BYTES,
-            Math.min(parsed, MAX_TERMINAL_SEED_MAX_BYTES),
-          );
-        } else {
-          logger.warn({ stored }, 'Invalid terminal seed max bytes value; using default');
-        }
-      }
+      return { maxBytes: this.settingsService.getTerminalSeedingMaxBytes() };
     } catch (error) {
       logger.warn({ error }, 'Failed to read terminal seed max bytes; using default');
+      return { maxBytes: DEFAULT_TERMINAL_SEED_MAX_BYTES };
     }
-
-    return { maxBytes };
   }
 
   /**
@@ -138,8 +142,6 @@ export class TerminalSeedService {
         this.captureCache.set(sessionId, {
           snapshot,
           timestamp: now,
-          cols: 80, // Default, could extract from PTY
-          rows: 24,
         });
 
         logger.debug({ sessionId, bytes: snapshot.length }, 'Cached fresh tmux capture');
@@ -263,26 +265,15 @@ export class TerminalSeedService {
   /**
    * Emit seed to client with snapshot generation
    */
-  async emitSeedToClient(options: {
-    deliver: TerminalSeedDeliver;
-    sessionId: string;
-    maxBytes: number;
-    cols?: number;
-    rows?: number;
-    allowEmpty?: boolean;
-    /**
-     * Samples the live sequence AFTER capture for the non-writing empty-completion path
-     * (successful empty initial capture, no recovery). Required for that path to carry a
-     * baseline sequence; ignored when a non-empty snapshot or a recovery context is present.
-     */
-    getCurrentSequence?: () => number;
-    recovery?: {
-      sequenceEpoch: string;
-      recoveryEpoch: number;
-      getCurrentSequence: () => number;
-      onCapturedSequence?: (capturedSequence: number) => void;
-    };
-  }): Promise<TerminalRecoverySeedWatermark | undefined> {
+  async emitSeedToClient(
+    options: TerminalSeedOptions & { recovery: TerminalSeedRecoveryOptions },
+  ): Promise<TerminalRecoverySeedWatermark | undefined>;
+  async emitSeedToClient(
+    options: TerminalSeedOptions,
+  ): Promise<TerminalInitialSeedResult | TerminalRecoverySeedWatermark | undefined>;
+  async emitSeedToClient(
+    options: TerminalSeedOptions,
+  ): Promise<TerminalInitialSeedResult | TerminalRecoverySeedWatermark | undefined> {
     const { deliver, sessionId, maxBytes, allowEmpty = false } = options;
     return this.emitSeed(
       deliver,
@@ -302,23 +293,39 @@ export class TerminalSeedService {
   }
 
   /**
-   * Capture tmux snapshot and emit seed to client. A failed capture is skipped. A
-   * successful empty capture emits a non-writing `seed_empty` completion (initial attach)
-   * or an empty `seed_ansi` replacement (recovery, to clear stale client output).
+   * True when the terminal has a tmux session to capture. A retired terminal (for example an
+   * ended standalone login) has none, so each capture for it fails.
+   */
+  hasCaptureSource(sessionId: string): boolean {
+    return this.resolveTmuxSessionName(sessionId) !== null;
+  }
+
+  // A standalone terminal (an isolated provider login) has no session row; the registry
+  // that streams it knows its tmux session.
+  private resolveTmuxSessionName(
+    sessionId: string,
+    runtimeDescriptor = this.sessionTerminalRuntime.getDescriptor(sessionId),
+  ): string | null {
+    return (
+      runtimeDescriptor.tmuxSessionName ??
+      this.terminalSessionRegistry.get(sessionId)?.tmuxSessionName ??
+      null
+    );
+  }
+
+  /**
+   * Capture tmux snapshot and emit seed to client. A successful empty capture emits a
+   * non-writing `seed_empty` completion (initial attach) or an empty `seed_ansi` replacement
+   * (recovery, to clear stale client output).
    */
   private async emitSeed(
     deliver: TerminalSeedDeliver,
     sessionId: string,
     maxBytes: number,
     allowEmpty: boolean,
-    recovery?: {
-      sequenceEpoch: string;
-      recoveryEpoch: number;
-      getCurrentSequence: () => number;
-      onCapturedSequence?: (capturedSequence: number) => void;
-    },
+    recovery?: TerminalSeedRecoveryOptions,
     getCurrentSequence?: () => number,
-  ): Promise<TerminalRecoverySeedWatermark | undefined> {
+  ): Promise<TerminalInitialSeedResult | TerminalRecoverySeedWatermark | undefined> {
     let snapshot: string | null = null;
     let captureSucceeded = false;
     let tmuxCursorX: number | undefined;
@@ -327,68 +334,62 @@ export class TerminalSeedService {
     let recoveryWatermark: TerminalRecoverySeedWatermark | undefined;
     let emptyCompletionSequence: number | undefined;
     const runtimeDescriptor = this.sessionTerminalRuntime.getDescriptor(sessionId);
-    // A standalone terminal (an isolated provider login) has no session row; the registry
-    // that streams it knows its tmux session.
-    const tmuxSessionName =
-      runtimeDescriptor.tmuxSessionName ??
-      this.terminalSessionRegistry.get(sessionId)?.tmuxSessionName ??
-      null;
+    const tmuxSessionName = this.resolveTmuxSessionName(sessionId, runtimeDescriptor);
+    if (!tmuxSessionName) return recovery ? undefined : 'no_capture_source';
 
     try {
-      if (tmuxSessionName) {
-        const scrollbackLines = this.settingsService.getScrollbackLines();
-        logger.info(
-          {
-            sessionId,
-            tmuxSessionId: tmuxSessionName,
-            scrollbackLines,
-            source: 'tmux-ansi',
-          },
-          'Capturing tmux ANSI scrollback for seed',
-        );
+      const scrollbackLines = this.settingsService.getScrollbackLines();
+      logger.info(
+        {
+          sessionId,
+          tmuxSessionId: tmuxSessionName,
+          scrollbackLines,
+          source: 'tmux-ansi',
+        },
+        'Capturing tmux ANSI scrollback for seed',
+      );
 
-        // Use cached capture if available (2s TTL)
-        snapshot = await this.getCachedCapture(sessionId, tmuxSessionName, scrollbackLines);
-        captureSucceeded = snapshot !== null;
-        // Sample the sequence AFTER capture completes: frames stamped while capture-pane
-        // ran are already inside the snapshot, so the baseline must sit at or below them.
-        if (captureSucceeded && recovery) {
-          recoveryWatermark = {
-            sequenceEpoch: recovery.sequenceEpoch,
-            recoveryEpoch: recovery.recoveryEpoch,
-            capturedSequence: recovery.getCurrentSequence(),
-          };
-          recovery.onCapturedSequence?.(recoveryWatermark.capturedSequence);
-        } else if (captureSucceeded && getCurrentSequence) {
-          emptyCompletionSequence = getCurrentSequence();
-        }
+      // Use cached capture if available (2s TTL)
+      snapshot = await this.getCachedCapture(sessionId, tmuxSessionName, scrollbackLines);
+      captureSucceeded = snapshot !== null;
+      // Sample the sequence AFTER capture completes: frames stamped while capture-pane
+      // ran are already inside the snapshot, so the baseline must sit at or below them.
+      if (captureSucceeded && recovery) {
+        recoveryWatermark = {
+          sequenceEpoch: recovery.sequenceEpoch,
+          recoveryEpoch: recovery.recoveryEpoch,
+          capturedSequence: recovery.getCurrentSequence(),
+        };
+        recovery.onCapturedSequence?.(recoveryWatermark.capturedSequence);
+      } else if (captureSucceeded && getCurrentSequence) {
+        emptyCompletionSequence = getCurrentSequence();
+      }
 
-        // Strip tmux capture-pane's final separator and capture cursor position for metadata.
-        if (snapshot && snapshot.length > 0) {
-          snapshot = normalizeLineEndings(stripFinalLineEnding(snapshot));
+      // Strip tmux capture-pane's final separator and capture cursor position for metadata.
+      if (snapshot && snapshot.length > 0) {
+        snapshot = normalizeLineEndings(stripFinalLineEnding(snapshot));
 
-          const truncateResult = this.truncateToMaxBytes(snapshot, maxBytes);
-          snapshot = truncateResult.truncated;
-          wasTruncated = truncateResult.wasTruncated;
+        const truncateResult = this.truncateToMaxBytes(snapshot, maxBytes);
+        snapshot = truncateResult.truncated;
+        wasTruncated = truncateResult.wasTruncated;
 
-          const cursorPos = await this.terminalIO.getCursorPosition({
-            name: tmuxSessionName,
-          });
-          if (cursorPos) {
-            tmuxCursorX = cursorPos.x;
-            tmuxCursorY = cursorPos.y;
-
-            logger.info(
-              { sessionId, cursorX: tmuxCursorX, cursorY: tmuxCursorY },
-              'Captured cursor position (stripped trailing newlines)',
-            );
-          }
+        const cursorPos = await this.terminalIO.getCursorPosition({
+          name: tmuxSessionName,
+        });
+        if (cursorPos) {
+          tmuxCursorX = cursorPos.x;
+          tmuxCursorY = cursorPos.y;
 
           logger.info(
-            { sessionId, snapshotBytes: snapshot.length, source: 'tmux-ansi', wasTruncated },
-            'Got tmux ANSI scrollback (cached or fresh)',
+            { sessionId, cursorX: tmuxCursorX, cursorY: tmuxCursorY },
+            'Captured cursor position (stripped trailing newlines)',
           );
         }
+
+        logger.info(
+          { sessionId, snapshotBytes: snapshot.length, source: 'tmux-ansi', wasTruncated },
+          'Got tmux ANSI scrollback (cached or fresh)',
+        );
       }
     } catch (error) {
       logger.warn({ sessionId, error }, 'Failed to capture tmux scrollback');
@@ -396,42 +397,32 @@ export class TerminalSeedService {
 
     if ((!snapshot || snapshot.length === 0) && !(allowEmpty && captureSucceeded)) {
       logger.info({ sessionId }, 'No tmux content yet, skipping seed');
-      return undefined;
+      if (recovery) return undefined;
+      return captureSucceeded ? 'skipped' : 'capture_failed';
     }
 
-    // Get actual terminal dimensions to include in seed
-    let actualCols: number | undefined;
-    let actualRows: number | undefined;
+    const dimensions = this.ptyService.getDimensions(sessionId);
     const usesAlternateScreen = runtimeDescriptor.usesAlternateScreen;
-    try {
-      const dims = this.terminalSessionRegistry.get(sessionId)?.getDimensions() ?? null;
-      if (dims) {
-        actualCols = dims.cols;
-        actualRows = dims.rows;
-      }
-    } catch (error) {
-      logger.warn({ sessionId, error }, 'Failed to get terminal dimensions for seed');
-    }
     // Successful empty capture, no recovery: complete the client's seed attempt without
     // writing. Recovery instead emits an empty `seed_ansi` (below) to clear stale output.
     if ((!snapshot || snapshot.length === 0) && !recovery) {
-      this.emitEmptyCompletion(
+      const delivery = this.emitEmptyCompletion(
         deliver,
         sessionId,
         emptyCompletionSequence ?? 0,
-        actualCols,
-        actualRows,
+        dimensions?.cols,
+        dimensions?.rows,
       );
-      return undefined;
+      return delivery === TerminalSeedDelivery.Continue ? 'delivered' : 'skipped';
     }
 
-    this.emitSeedSnapshot(
+    const delivery = this.emitSeedSnapshot(
       deliver,
       sessionId,
       snapshot ?? '',
       maxBytes,
-      actualCols,
-      actualRows,
+      dimensions?.cols,
+      dimensions?.rows,
       tmuxCursorX,
       tmuxCursorY,
       wasTruncated,
@@ -439,7 +430,8 @@ export class TerminalSeedService {
       allowEmpty,
       recoveryWatermark,
     );
-    return recoveryWatermark;
+    if (recovery) return recoveryWatermark;
+    return delivery === TerminalSeedDelivery.Continue ? 'delivered' : 'skipped';
   }
 
   /**
@@ -453,14 +445,14 @@ export class TerminalSeedService {
     capturedSequence: number,
     cols?: number,
     rows?: number,
-  ): void {
+  ): TerminalSeedDeliveryDecision {
     const payload: TerminalSeedEmptyPayload = {
       capturedSequence,
       ...(cols !== undefined && { cols }),
       ...(rows !== undefined && { rows }),
     };
     logger.info({ sessionId, capturedSequence }, 'Emitting empty seed completion');
-    deliver(createEnvelope(`terminal/${sessionId}`, 'seed_empty', payload));
+    return deliver(createEnvelope(`terminal/${sessionId}`, 'seed_empty', payload));
   }
 
   /**
@@ -481,11 +473,11 @@ export class TerminalSeedService {
     usesAlternateScreen: boolean = false,
     allowEmpty: boolean = false,
     recoveryWatermark?: TerminalRecoverySeedWatermark,
-  ): void {
+  ): TerminalSeedDeliveryDecision {
     const buffer = Buffer.from(snapshot, 'utf8');
     if (buffer.length === 0 && !allowEmpty) {
       logger.debug({ sessionId }, 'Seed snapshot empty; skipping emit');
-      return;
+      return TerminalSeedDelivery.Abort;
     }
 
     const totalChunks = Math.max(1, Math.ceil(buffer.length / this.SEED_CHUNK_SIZE));
@@ -533,7 +525,8 @@ export class TerminalSeedService {
         }),
       };
       const envelope = createEnvelope(`terminal/${sessionId}`, 'seed_ansi', payload);
-      if (deliver(envelope) === TerminalSeedDelivery.Abort) return;
+      if (deliver(envelope) === TerminalSeedDelivery.Abort) return TerminalSeedDelivery.Abort;
     }
+    return TerminalSeedDelivery.Continue;
   }
 }

@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 // Backend integration: real in-memory SQLite is the cheapest layer that proves
@@ -9,10 +10,11 @@ import { SessionsService } from './sessions.service';
 import { SessionTerminalRuntimeService } from '../../session-terminal-runtime/session-terminal-runtime.service';
 import { SessionLaunchPipeline } from './session-runtime/session-launch-pipeline.service';
 import { SessionRestorePipeline } from './session-runtime/session-restore-pipeline.service';
+import { SessionRuntimeStarter } from './session-runtime/session-runtime-starter.service';
+import { SessionProviderReadinessService } from './session-runtime/session-provider-readiness.service';
 import { SessionRuntime } from './session-runtime';
 import { SessionLifecycleFacade } from './session-lifecycle-facade.service';
 import { EpicTimeStore } from '../../epic-time/services/epic-time.store';
-import { TransactionRunner } from '../../storage/db/transaction-runner';
 import {
   createVaultLaunchMock,
   fakeAgent,
@@ -21,7 +23,7 @@ import {
   fakeProject,
   fakeProvider,
 } from './session-runtime/__test-utils__/pipeline-harness';
-import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 
 jest.mock('../../../common/logging/logger', () => ({
   createLogger: () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }),
@@ -41,9 +43,10 @@ function deferred(): Deferred {
 }
 
 async function waitFor(check: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  const deadline = performance.now() + 2_000;
+  while (performance.now() < deadline) {
     if (check()) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
   }
   throw new Error('Timed out waiting for lifecycle checkpoint');
 }
@@ -58,6 +61,8 @@ describe('session lifecycle race serialization', () => {
   let sqlite: Database.Database;
   let db: BetterSQLite3Database;
   let coordinator: SessionCoordinatorService;
+  let writeGate: ProjectWriteGate;
+  let preflightChecks: jest.Mock;
   let store: EpicTimeStore;
   let sessionsService: SessionsService;
   let sessionRuntime: SessionRuntime;
@@ -79,7 +84,7 @@ describe('session lifecycle race serialization', () => {
     sessionExists: jest.Mock;
     startHealthCheck: jest.Mock;
   };
-  let ptyService: { startStreaming: jest.Mock; stopStreaming: jest.Mock };
+  let ptyService: { startStreaming: jest.Mock; stopStreaming: jest.Mock; isStreaming: jest.Mock };
   let terminalSessionRegistry: {
     create: jest.Mock;
     bind: jest.Mock;
@@ -109,6 +114,7 @@ describe('session lifecycle race serialization', () => {
     ({ sqlite } = createTestDatabase());
     db = drizzle(sqlite);
     coordinator = new SessionCoordinatorService();
+    writeGate = new ProjectWriteGate();
     store = new EpicTimeStore(db);
     createGate = null;
     nowMs = Date.parse(NOW);
@@ -146,6 +152,7 @@ describe('session lifecycle race serialization', () => {
     ptyService = {
       startStreaming: jest.fn().mockResolvedValue(undefined),
       stopStreaming: jest.fn(),
+      isStreaming: jest.fn().mockReturnValue(false),
     };
     terminalSessionRegistry = {
       create: jest.fn(),
@@ -213,9 +220,8 @@ describe('session lifecycle race serialization', () => {
       providerName: 'devin',
       ensureHooksConfig: jest.fn().mockResolvedValue(undefined),
     };
-    const preflightService = {
-      runChecks: jest.fn().mockResolvedValue({ overall: 'pass', checks: [], providers: [] }),
-    };
+    preflightChecks = jest.fn().mockResolvedValue({ overall: 'pass', checks: [], providers: [] });
+    const preflightService = { runChecks: preflightChecks };
     const mcpEnsureService = { ensureMcp: jest.fn().mockResolvedValue(undefined) };
     const teamsStore = { listTeamsByAgent: jest.fn().mockResolvedValue([]) };
     const streamService = {
@@ -248,43 +254,50 @@ describe('session lifecycle race serialization', () => {
       { cleanupSession: jest.fn().mockResolvedValue(undefined) } as never,
       new SessionRowStore(db),
     );
+    const providerReadiness = new SessionProviderReadinessService(
+      storage as never,
+      preflightService as never,
+      mcpEnsureService as never,
+      providerAdapterFactory as never,
+      terminalIO as never,
+      {} as never,
+    );
+    const runtimeStarter = new SessionRuntimeStarter(
+      providerRuntimePreparation as never,
+      hooksConfigService as never,
+      copilotHooksConfigService as never,
+      devinHooksConfigService as never,
+      terminalIO as never,
+      ptyService as never,
+      terminalSessionRegistry as never,
+      eventsService as never,
+    );
     const launchPipeline = new SessionLaunchPipeline(
       db,
       storage as never,
       coordinator,
       providerAdapterFactory as never,
       terminalIO as never,
-      ptyService as never,
-      terminalSessionRegistry as never,
-      hooksConfigService as never,
-      copilotHooksConfigService as never,
-      devinHooksConfigService as never,
-      preflightService as never,
-      mcpEnsureService as never,
+      runtimeStarter,
+      providerReadiness,
       eventsService as never,
       teamsStore as never,
       sessionTerminalRuntime,
       providerRuntimePreparation as never,
       new SessionRowStore(db),
       createVaultLaunchMock() as never,
-      { isTeamMember: jest.fn().mockResolvedValue(false) } as never,
     );
     const restorePipeline = new SessionRestorePipeline(
       db,
       storage as never,
       coordinator,
-      providerAdapterFactory as never,
-      terminalIO as never,
-      ptyService as never,
-      terminalSessionRegistry as never,
+      runtimeStarter,
       eventsService as never,
       streamService as never,
       providerRuntimePreparation as never,
-      preflightService as never,
-      mcpEnsureService as never,
+      providerReadiness,
       new SessionRowStore(db),
       // Plain restore does not use the rollback collaborators.
-      {} as never,
       {} as never,
       {} as never,
     );
@@ -308,20 +321,16 @@ describe('session lifecycle race serialization', () => {
     sessionRuntime = new SessionRuntime(
       launchPipeline,
       restorePipeline,
-      createProjectWriteGateStub() as never,
+      writeGate,
       sessionsService,
       coordinator,
+      {} as never,
+      providerReadiness,
     );
-    facade = new SessionLifecycleFacade(
-      sessionRuntime,
-      sessionsService,
-      createProjectWriteGateStub() as never,
-      coordinator,
-      {
-        advanceDisableFence: jest.fn(),
-        discardPooledMessages: jest.fn().mockResolvedValue(0),
-      } as never,
-    );
+    facade = new SessionLifecycleFacade(sessionRuntime, sessionsService, writeGate, coordinator, {
+      advanceDisableFence: jest.fn(),
+      discardPooledMessages: jest.fn().mockResolvedValue(0),
+    } as never);
     seedAgentFixtures();
   });
 
@@ -357,13 +366,17 @@ describe('session lifecycle race serialization', () => {
          VALUES ('config-race', 'profile-race', 'provider-race', 'Race config', 0, ?, ?)`,
       )
       .run(createdAt, createdAt);
+    seedAgent(AGENT_ID, 'Coder');
+  }
+
+  function seedAgent(agentId: string, name: string): void {
     sqlite
       .prepare(
         `INSERT INTO agents
            (id, project_id, profile_id, provider_config_id, name, created_at, updated_at)
-         VALUES (?, ?, 'profile-race', 'config-race', 'Coder', ?, ?)`,
+         VALUES (?, ?, 'profile-race', 'config-race', ?, ?, ?)`,
       )
-      .run(AGENT_ID, PROJECT_ID, createdAt, createdAt);
+      .run(agentId, PROJECT_ID, name, NOW, NOW);
   }
 
   afterEach(() => {
@@ -382,14 +395,150 @@ describe('session lifecycle race serialization', () => {
       .run(RESTORE_SESSION_ID, AGENT_ID, 'provider-session-1', NOW, NOW, NOW, NOW);
   }
 
-  function readRows(): Array<{ id: string; tmux_session_id: string; status: string }> {
+  function readRows(
+    agentId = AGENT_ID,
+  ): Array<{ id: string; tmux_session_id: string; status: string }> {
     return sqlite
       .prepare(
         `SELECT id, tmux_session_id, status FROM sessions
          WHERE agent_id = ? ORDER BY started_at DESC, id DESC`,
       )
-      .all(AGENT_ID) as Array<{ id: string; tmux_session_id: string; status: string }>;
+      .all(agentId) as Array<{ id: string; tmux_session_id: string; status: string }>;
   }
+
+  describe('launch admission', () => {
+    const launch = () => sessionRuntime.launch({ agentId: AGENT_ID, projectId: PROJECT_ID });
+    const frozen = { statusCode: 423, code: 'PROJECT_FROZEN', details: { projectId: PROJECT_ID } };
+    const orphan = { id: RESTORE_SESSION_ID, tmux_session_id: 'tmux-orphan', status: 'running' };
+
+    function seedOrphan(): void {
+      seedRestorableSession();
+      sqlite
+        .prepare(
+          "UPDATE sessions SET status = 'running', tmux_session_id = ?, ended_at = NULL WHERE id = ?",
+        )
+        .run(orphan.tmux_session_id, orphan.id);
+    }
+
+    it('refuses before probing an orphan when the project freezes while the launch waits for the agent lock', async () => {
+      seedOrphan();
+      const held = deferred();
+      const holder = coordinator.withAgentLock(AGENT_ID, () => held.promise);
+      const refused = expect(launch()).rejects.toMatchObject(frozen);
+
+      writeGate.markFrozen(PROJECT_ID, NOW);
+      held.resolve();
+      await holder;
+      await refused;
+
+      expect(readRows()).toEqual([orphan]);
+      expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    });
+
+    it('leaves the orphan running if the project freezes during the tmux probe', async () => {
+      seedOrphan();
+      terminalIO.sessionExists.mockImplementationOnce(async () => {
+        writeGate.markFrozen(PROJECT_ID, NOW);
+        return false;
+      });
+
+      await expect(launch()).rejects.toMatchObject(frozen);
+
+      expect(readRows()).toEqual([orphan]);
+      expect(preflightChecks).not.toHaveBeenCalled();
+    });
+
+    it('limits orphan cleanup to the project admitted for launch', async () => {
+      seedOrphan();
+      writeGate.markFrozen(PROJECT_ID, NOW);
+      const otherProjectId = '44444444-4444-4444-8444-444444444444';
+
+      await expect(
+        sessionRuntime.launch({ agentId: AGENT_ID, projectId: otherProjectId }),
+      ).rejects.toMatchObject({ statusCode: 400, code: 'validation_error' });
+
+      expect(readRows()).toEqual([orphan]);
+      expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    });
+
+    // Real SQLite evaluates the agent and project predicates against the same live session.
+    it('launches a new session when another agent in the same project is running', async () => {
+      const otherAgentId = '55555555-5555-4555-8555-555555555555';
+      const otherSession = {
+        id: RESTORE_SESSION_ID,
+        tmux_session_id: 'tmux-other',
+        status: 'running',
+      };
+      seedAgent(otherAgentId, 'Reviewer');
+      sqlite
+        .prepare(
+          `INSERT INTO sessions
+             (id, agent_id, tmux_session_id, status, started_at, created_at, updated_at)
+           VALUES (?, ?, ?, 'running', ?, ?, ?)`,
+        )
+        .run(otherSession.id, otherAgentId, otherSession.tmux_session_id, NOW, NOW, NOW);
+      liveTmux.add(otherSession.tmux_session_id);
+
+      const launched = await launch();
+
+      expect(launched.agentId).toBe(AGENT_ID);
+      expect(launched.id).not.toBe(otherSession.id);
+      expect(readRows()).toEqual([
+        { id: launched.id, tmux_session_id: launched.tmuxSessionId, status: 'running' },
+      ]);
+      expect(readRows(otherAgentId)).toEqual([otherSession]);
+    });
+
+    it('refuses the insert if the project freezes during readiness', async () => {
+      preflightChecks.mockImplementationOnce(async () => {
+        writeGate.markFrozen(PROJECT_ID, NOW);
+        return { overall: 'pass', checks: [], providers: [] };
+      });
+
+      await expect(launch()).rejects.toMatchObject(frozen);
+
+      expect(readRows()).toEqual([]);
+      expect(terminalIO.createEmptySession).not.toHaveBeenCalled();
+    });
+
+    it('checks admission inside the queued insert transaction', async () => {
+      const { held: queue, release } = holdTransactionAdmission(sqlite);
+      const insert = jest.spyOn(SessionRowStore.prototype, 'insertSession');
+      const refused = expect(launch()).rejects.toMatchObject(frozen);
+
+      try {
+        await waitFor(() => insert.mock.calls.length === 1);
+        expect(readRows()).toEqual([]);
+        writeGate.markFrozen(PROJECT_ID, NOW);
+      } finally {
+        release();
+        await queue;
+      }
+      await refused;
+
+      expect(readRows()).toEqual([]);
+      expect(terminalIO.createEmptySession).not.toHaveBeenCalled();
+    });
+
+    it('refuses a duplicate launch queued behind the first launch when the project freezes', async () => {
+      const creating = deferred();
+      createGate = creating;
+      const first = launch();
+      await waitFor(() => terminalIO.createEmptySession.mock.calls.length === 1);
+      const refused = expect(launch()).rejects.toMatchObject(frozen);
+
+      writeGate.markFrozen(PROJECT_ID, NOW);
+      creating.resolve();
+      const started = await first;
+      await refused;
+
+      expect(readRows()).toEqual([
+        { id: started.id, tmux_session_id: started.tmuxSessionId, status: 'running' },
+      ]);
+      expect(terminalIO.createEmptySession).toHaveBeenCalledTimes(1);
+      expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    });
+  });
 
   it('keeps parallel active-session reads pure during a fresh launch publication window', async () => {
     const gate = deferred();
@@ -657,7 +806,6 @@ describe('session lifecycle race serialization', () => {
     await store.reconcileSession(
       'session-race',
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:12.000Z'),
     );
     // Final activity at T2 is only reconciled by termination itself, and one
@@ -680,11 +828,7 @@ describe('session lifecycle race serialization', () => {
 
     // Hold the shared per-client transaction queue so termination parks with
     // the agent lock held, its stop/reset transaction not yet committed.
-    const queueGate = deferred();
-    const hold = new TransactionRunner(sqlite).runImmediateAsync(async () => {
-      await queueGate.promise;
-      return true;
-    });
+    const { held, release } = holdTransactionAdmission(sqlite);
 
     const terminate = sessionsService.terminateSession('session-race', TEST_TERMINATION);
     await waitFor(() => terminalIO.destroyExpectedSession.mock.calls.length === 1);
@@ -708,8 +852,8 @@ describe('session lifecycle race serialization', () => {
     ]);
     expect(eventsService.publish).not.toHaveBeenCalled();
 
-    queueGate.resolve();
-    await hold;
+    release();
+    await held;
     await terminate;
     const replacement = await restart;
 
@@ -746,21 +890,11 @@ describe('session lifecycle race serialization', () => {
          WHERE id = ?`,
       )
       .run('2026-01-01T00:00:10.000Z', T4, T3, T4, replacement.id);
-    await store.reconcileSession(
-      replacement.id,
-      activation.trackingStartedAt,
-      activation.idleTimeoutMs,
-      new Date(T4),
-    );
+    await store.reconcileSession(replacement.id, activation.trackingStartedAt, new Date(T4));
     for (const sessionId of store.listReconciliationSessionIds(activation.trackingStartedAt)) {
-      await store.reconcileSession(
-        sessionId,
-        activation.trackingStartedAt,
-        activation.idleTimeoutMs,
-        new Date(T4),
-      );
+      await store.reconcileSession(sessionId, activation.trackingStartedAt, new Date(T4));
     }
-    await store.processTeamBatches('epic-time-accounting', activation.idleTimeoutMs, new Date(T4));
+    await store.processTeamBatches('epic-time-accounting', new Date(T4));
 
     expect(
       sqlite

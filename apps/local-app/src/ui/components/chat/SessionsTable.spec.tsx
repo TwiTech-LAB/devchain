@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ProfileProviderConfig } from '@/ui/lib/provider-configs';
 import type { SavePointAvailability, SessionTreeNode } from '@/ui/lib/sessions';
+import { installIntersectionObserver } from '../../../../test/helpers/intersection-observer';
 import { SessionsTable, type SessionsTableProps } from './SessionsTable';
 
 const projectId = 'project-1';
@@ -40,6 +41,7 @@ const nextSave = record('older-saved', 'Older checkpoint', {
   kind: 'save_point',
   parentSessionId: nextRoot.id,
 });
+const lastRoot = record('oldest', 'Oldest session');
 // The session of this save point was deleted.
 const orphan = { ...savePoint, parentSessionId: null };
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
@@ -60,6 +62,8 @@ describe('SessionsTable', () => {
   const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
   let firstPage: SessionTreeNode[];
   let secondPage: SessionTreeNode[];
+  let thirdPage: SessionTreeNode[];
+  let nextPagesFail: boolean;
   let availability: SavePointAvailability;
   let requests: Array<{ url: string; options: RequestInit | undefined }>;
   const onRead = jest.fn();
@@ -93,6 +97,8 @@ describe('SessionsTable', () => {
     jest.clearAllMocks();
     firstPage = [root, savePoint, fork];
     secondPage = [];
+    thirdPage = [];
+    nextPagesFail = false;
     availability = { available: true };
     requests = [];
     global.fetch = jest.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
@@ -100,13 +106,18 @@ describe('SessionsTable', () => {
       requests.push({ url: url.pathname + url.search, options });
       if (url.pathname === treePath) {
         const cursor = url.searchParams.get('cursor');
-        const hasMore = !cursor && secondPage.length > 0;
+        if (cursor && nextPagesFail) {
+          return { ok: false, status: 500, json: async () => ({}) } as Response;
+        }
+        const cursors = [null, 'older-roots', 'oldest-roots'];
+        const index = cursors.indexOf(cursor);
+        const lastIndex = thirdPage.length ? 2 : secondPage.length ? 1 : 0;
         return response({
-          items: cursor ? secondPage : firstPage,
+          items: [firstPage, secondPage, thirdPage][index],
           savePoints: availability,
-          hasMore,
-          nextCursor: hasMore ? 'older-roots' : null,
-          total: secondPage.length ? 2 : 1,
+          hasMore: index < lastIndex,
+          nextCursor: index < lastIndex ? cursors[index + 1] : null,
+          total: lastIndex + 1,
         });
       }
       if (options?.method === 'PATCH') {
@@ -383,19 +394,57 @@ describe('SessionsTable', () => {
     expect(within(sessionName).getByText('Original session')).not.toHaveClass('text-status-info');
   });
 
-  it('loads the next roots with their descendants and keeps the first tree expanded', async () => {
-    secondPage = [nextRoot, nextSave];
-    showTable();
-    await expand('Original session');
-    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  // jsdom has no layout, so the test observer sets when the end of the list is in view.
+  describe('at the end of the list', () => {
+    let observer: ReturnType<typeof installIntersectionObserver>;
+    const treeCursors = () =>
+      requests
+        .filter(({ url }) => url.startsWith(treePath))
+        .map(({ url }) => new URL(url, 'http://localhost').searchParams.get('cursor'));
 
-    const older = within(await screen.findByRole('row', { name: /Older session/ }));
-    expect(older.getByRole('button', { name: '1 save point' })).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Forked session' })).toBeVisible();
-    expect(requests.map(({ url }) => url)).toEqual([
-      `${treePath}?projectId=${projectId}&limit=20&scope=family`,
-      `${treePath}?projectId=${projectId}&limit=20&scope=family&cursor=older-roots`,
-    ]);
+    beforeEach(() => {
+      observer = installIntersectionObserver();
+    });
+
+    afterEach(() => observer.restore());
+
+    it('loads pages while the end is in view, with their descendants, and keeps the first tree expanded', async () => {
+      secondPage = [nextRoot, nextSave];
+      thirdPage = [lastRoot];
+      const { container } = showTable();
+      await expand('Original session');
+      expect(treeCursors()).toEqual([null]);
+
+      act(() => observer.putInView(container));
+
+      expect(await screen.findByRole('button', { name: 'Oldest session' })).toBeVisible();
+      const older = within(screen.getByRole('row', { name: /Older session/ }));
+      expect(older.getByRole('button', { name: '1 save point' })).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Forked session' })).toBeVisible();
+      expect(requests.map(({ url }) => url)).toEqual([
+        `${treePath}?projectId=${projectId}&limit=20&scope=family`,
+        `${treePath}?projectId=${projectId}&limit=20&scope=family&cursor=older-roots`,
+        `${treePath}?projectId=${projectId}&limit=20&scope=family&cursor=oldest-roots`,
+      ]);
+    });
+
+    it('stops at a failed page and loads it after Retry', async () => {
+      secondPage = [nextRoot];
+      nextPagesFail = true;
+      const { container } = showTable();
+      await screen.findByRole('button', { name: 'Original session' });
+
+      act(() => observer.putInView(container));
+      expect(await screen.findByRole('alert')).toBeVisible();
+      // Let a new observer report, if one starts, before the count.
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      expect(treeCursors()).toEqual([null, 'older-roots']);
+
+      nextPagesFail = false;
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByRole('button', { name: 'Older session' })).toBeVisible();
+      expect(treeCursors()).toEqual([null, 'older-roots', null, 'older-roots']);
+    });
   });
 
   it('renames inline, preserving the original when Escape cancels the draft', async () => {

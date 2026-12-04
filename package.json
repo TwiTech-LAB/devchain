@@ -1,6 +1,6 @@
 {
   "name": "devchain-cli",
-  "version": "0.29.0",
+  "version": "0.29.1",
   "description": "AI driven development platform",
   "homepage": "https://devchain.cc/",
   "repository": {
@@ -8,6 +8,15 @@
     "url": "https://github.com/twitech-lab/devchain.git"
   },
   "changelog": {
+    "0.29.1": [
+      "Terminal: the terminal keeps the right size across windows and screens",
+      "Chat: the session list loads more sessions as you scroll",
+      "Projects: safer imports and template upgrades that keep your schedules and session history",
+      "Remote VMs: more reliable Git recovery and Force sync",
+      "Notifications: more reliable phone notifications",
+      "Stability: fixes for settings, presets and changes made at the same time",
+      "Mobile app 1.15.1: smoother scrolling on Android, select text with a press and hold, and launch a new session from the session list"
+    ],
     "0.29.0": [
       "https://devchain.cc/releases/0.29.0/",
       "",
@@ -62,15 +71,6 @@
     ],
     "0.26.1": [
       "Terminal: agent sessions start again on macOS"
-    ],
-    "0.26.0": [
-      "Usage: plan usage rings in the bottom bar and in mobile chat",
-      "Remote VMs: several people can share one VM, each with their own DevChain",
-      "Teams: leads can restart, compact or stop a team member",
-      "Providers: OpenCode 2 support, and Codex plugins on the Plugins page",
-      "Dev Template: shorter plan reviews, and the lead replies to every review",
-      "Mobile app 1.12.0: provider usage in chat, and smoother loading and keyboard on Android",
-      "Host image 1.5.0: support for VMs that several users share, and OpenCode 2"
     ]
   },
   "publishConfig": {

@@ -1,14 +1,9 @@
 import { ExportSchema } from '@devchain/shared';
-import type {
-  SetupPreviewFamilyAlternative,
-  SetupPreviewResponse,
-} from '@/ui/pages/projects/lib/project-contracts';
+import type { SetupPreviewResponse } from '@/ui/pages/projects/lib/project-contracts';
+import { familyVariantTemplate } from '../../../../../test/helpers/family-variant-template';
+import { resolveWizardFamilyPlan } from './agentPlan';
 import { teamsDevSetupPreview } from '../../../../../test/helpers/teams-dev-setup-preview';
-import {
-  defaultSelectedProviders,
-  deriveFamilyProviderMappings,
-  setupProviderList,
-} from './providerSelection';
+import { defaultSelectedProviders, setupProviderList } from './providerSelection';
 
 const coderProfileId = '43e53727-a38b-4390-9910-a15631e46113';
 const specialistProfileId = '69436e85-9d13-4041-952c-dce578bcde4c';
@@ -170,68 +165,32 @@ describe('setupProviderList', () => {
   );
 });
 
-function family(
-  over: Partial<SetupPreviewFamilyAlternative> & { familySlug: string },
-): SetupPreviewFamilyAlternative {
-  return {
-    defaultProvider: 'claude',
-    defaultProviderAvailable: true,
-    availableProviders: ['claude'],
-    hasAlternatives: false,
-    ...over,
-  };
-}
+it('lists providers of alternative variants for a family the template agents use', () => {
+  const preview = partialSetupPreview();
+  preview.payload = ExportSchema.parse(familyVariantTemplate(true));
+  preview.presetProviderCoverage = [];
+  preview.localAvailability.installedProviders = ['claude', 'codex', 'copilot'].map((name) => ({
+    id: name,
+    name,
+  }));
 
-describe('deriveFamilyProviderMappings', () => {
-  it('maps a family to the first selected alternative when its default is not selected', () => {
-    const alts = [
-      family({
-        familySlug: 'coder',
-        defaultProvider: 'claude',
-        defaultProviderAvailable: false,
-        availableProviders: ['codex', 'openai'],
-        hasAlternatives: true,
-      }),
-    ];
-    expect(deriveFamilyProviderMappings(alts, ['openai'])).toEqual({ coder: 'openai' });
-    // First in availableProviders order that is selected wins.
-    expect(deriveFamilyProviderMappings(alts, ['codex', 'openai'])).toEqual({ coder: 'codex' });
-  });
+  expect(defaultSelectedProviders(setupProviderList(preview))).toEqual([
+    'claude',
+    'codex',
+    'copilot',
+  ]);
+});
 
-  it('emits nothing when the default provider is selected', () => {
-    const alts = [
-      family({
-        familySlug: 'coder',
-        defaultProvider: 'claude',
-        availableProviders: ['claude', 'codex'],
-      }),
-    ];
-    expect(deriveFamilyProviderMappings(alts, ['claude', 'codex'])).toEqual({});
+it('maps a choice to the first variant even when a later variant shares its provider', () => {
+  const template = familyVariantTemplate();
+  template.profiles[1].providerConfigs.push({
+    name: 'Another Copilot option',
+    providerName: 'copilot',
   });
+  const payload = ExportSchema.parse(template);
 
-  it('emits nothing when no alternative is selected', () => {
-    const alts = [
-      family({
-        familySlug: 'coder',
-        defaultProvider: 'claude',
-        defaultProviderAvailable: false,
-        availableProviders: ['codex'],
-        hasAlternatives: true,
-      }),
-    ];
-    expect(deriveFamilyProviderMappings(alts, ['openai'])).toEqual({});
-  });
+  const plan = resolveWizardFamilyPlan(payload, ['CODEX', 'Copilot'], ['codex', 'copilot']);
 
-  it('lowercases slugs and provider names', () => {
-    const alts = [
-      family({
-        familySlug: 'Coder',
-        defaultProvider: 'Claude',
-        defaultProviderAvailable: false,
-        availableProviders: ['Codex'],
-        hasAlternatives: true,
-      }),
-    ];
-    expect(deriveFamilyProviderMappings(alts, ['CODEX'])).toEqual({ coder: 'codex' });
-  });
+  expect(plan.mappings).toEqual({ builders: 'copilot' });
+  expect(plan.profilesByFamily.get('Builders')?.name).toBe('Worker A Copilot');
 });

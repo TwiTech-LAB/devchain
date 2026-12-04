@@ -1,6 +1,5 @@
 import { createLogger } from '../../../common/logging/logger';
-import type { FolderSyncStatus } from '../../file-sync/file-sync.dto';
-import { receiverIdle } from '../../file-sync/file-sync.service';
+import type { FolderPair, FolderSide } from '../sync/folder-pair';
 
 const logger = createLogger('ChangeBarrier');
 
@@ -15,59 +14,79 @@ export async function waitForChangeBarrier(options: {
   sequences: Record<string, number>;
   /** Names the destination still needs from the source, of changes up to `sequence`. */
   needed: (folderId: string, sequence: number) => Promise<string[]>;
-  /** The destination's folder status with its complete failed items. */
-  receiver: (
-    folderId: string,
-  ) => Promise<
-    Pick<FolderSyncStatus, 'state' | 'needTotalItems' | 'receiveOnlyChangedFiles' | 'fileErrors'>
-  >;
-  /**
-   * Reverts the destination's receive-only changes in this folder. Those changes keep the
-   * source's items needed, and upkeep does not revert them while a barrier holds it.
-   */
-  revert?: { folderId: string; send: () => Promise<void> };
+  pair: FolderPair;
+  receiver: FolderSide;
+  revertFolderId?: string;
+  signal: AbortSignal;
   timeoutMs: number;
   pollMs: number;
   sleep: (ms: number) => Promise<void>;
 }): Promise<void> {
   const deadline = Date.now() + options.timeoutMs;
-  // One revert per attempt: Syncthing reverts after it answers, so later polls only wait.
-  let reverted = false;
+  // Syncthing reverts after it answers, so later polls only wait once a request was sent.
+  let attempted = false;
   for (;;) {
-    const counts = await Promise.all(
+    options.signal.throwIfAborted();
+    const sibling = new AbortController();
+    const stop = AbortSignal.any([options.signal, sibling.signal]);
+    let firstError: unknown;
+    // Stop new work on a folder failure and wait for any Revert already sent.
+    const counts = await Promise.allSettled(
       Object.entries(options.sequences).map(async ([folderId, sequence]) => {
-        const needed = await options.needed(folderId, sequence);
-        if (needed.length === 0) return 0;
-        const status = await options.receiver(folderId);
-        const failed = new Set((status.fileErrors ?? []).map((error) => error.path));
-        const pending = needed.filter((name) => !failed.has(name)).length;
-        const revert = options.revert;
-        if (
-          pending > 0 &&
-          !reverted &&
-          revert?.folderId === folderId &&
-          receiverIdle(status) &&
-          status.receiveOnlyChangedFiles > 0
-        ) {
-          reverted = true;
-          logger.warn(
-            { folderId, receiveOnlyChangedFiles: status.receiveOnlyChangedFiles },
-            'Reverting receive-only changes the change barrier waits on',
-          );
-          try {
-            await revert.send();
-          } catch (error) {
-            logger.warn({ error, folderId }, 'Change barrier revert failed; still waiting');
+        try {
+          stop.throwIfAborted();
+          const needed = await options.needed(folderId, sequence);
+          if (needed.length === 0) return 0;
+          stop.throwIfAborted();
+          const receiverStatus = await options.pair.status(options.receiver, folderId, {
+            allErrors: true,
+          });
+          const failed = new Set((receiverStatus.fileErrors ?? []).map((error) => error.path));
+          const pending = needed.filter((name) => !failed.has(name)).length;
+          if (pending > 0 && !attempted && options.revertFolderId === folderId) {
+            stop.throwIfAborted();
+            try {
+              await options.pair.revertReceiver(options.receiver, folderId, {
+                receiverStatus,
+                stop,
+                onDispatch: () => {
+                  attempted = true;
+                  logger.warn(
+                    { folderId },
+                    'Reverting receive-only changes the change barrier waits on',
+                  );
+                },
+              });
+            } catch (error) {
+              stop.throwIfAborted();
+              logger.warn({ error, folderId }, 'Change barrier could not revert; still waiting');
+            }
           }
+          return pending;
+        } catch (error) {
+          if (!sibling.signal.aborted) {
+            firstError = error;
+            sibling.abort(error);
+          }
+          throw error;
         }
-        return pending;
       }),
     );
-    const pending = counts.reduce((sum, count) => sum + count, 0);
+    options.signal.throwIfAborted();
+    if (sibling.signal.aborted) throw firstError;
+    const pending = counts.reduce(
+      (sum, count) => (count.status === 'fulfilled' ? sum + count.value : sum),
+      0,
+    );
     if (pending === 0) return;
     if (Date.now() >= deadline)
       throw new ChangeBarrierTimeoutError(`${pending} changed items have not arrived yet`);
-    await options.sleep(options.pollMs);
+    try {
+      await options.sleep(options.pollMs);
+    } catch (error) {
+      options.signal.throwIfAborted();
+      throw error;
+    }
   }
 }
 

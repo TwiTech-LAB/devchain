@@ -15,7 +15,6 @@ import { NotFoundError, ValidationError } from '../../../common/errors/error-typ
 import { ProviderProjectSyncService, type SyncResult } from './provider-project-sync.service';
 import { ProviderEffortSeedingService } from './provider-effort-seeding.service';
 import { disableClaudeAutoCompact, enableClaudeAutoCompact } from '../utils/claude-config';
-import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
 import { createLogger } from '../../../common/logging/logger';
 import { validateClaudeLaunchSettingsJson } from '@devchain/shared';
 
@@ -57,7 +56,6 @@ export class ProviderStateManager {
         'createProvider' | 'deleteProvider' | 'getProvider' | 'updateProviderWithScopes'
       >,
     private readonly providerProjectSync: ProviderProjectSyncService,
-    private readonly executor: ProcessExecutor,
     private readonly effortSeeding: ProviderEffortSeedingService,
     private readonly cliInstaller: ProviderCliInstallerService,
   ) {}
@@ -285,15 +283,6 @@ export class ProviderStateManager {
     }
 
     if (!isAbsolute(trimmed)) {
-      const whichCmd = process.platform === 'win32' ? 'where' : 'which';
-      const result = await this.executor.run({ argv: [whichCmd, trimmed], mode: 'pipe' });
-      const discovered = result.stdout.trim();
-      if (!result.success || !discovered) {
-        throw new ValidationError(
-          `Command '${trimmed}' not found on PATH. Provide an absolute path or install the binary.`,
-          { field: 'binPath' },
-        );
-      }
       return trimmed;
     }
 

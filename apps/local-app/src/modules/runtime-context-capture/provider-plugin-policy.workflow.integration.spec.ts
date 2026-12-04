@@ -241,6 +241,7 @@ describe('provider plugin policy preparation workflow integration', () => {
       configModel: null,
       configEffort: null,
       configEnv: null,
+      providerEnv: storage.getProviderEnvForProject(provider.id, PROJECT_ID),
       sessionId,
       tmuxSessionName: `tmux-${provider.name}-${mode}`,
       ...overrides,

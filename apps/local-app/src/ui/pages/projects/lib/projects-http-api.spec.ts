@@ -266,6 +266,75 @@ describe('ProjectsHttpApi', () => {
     );
   });
 
+  it('keeps structured family choices from HTTP 400 available to the wizards', async () => {
+    const providerMappingRequired = {
+      canImport: true,
+      missingProviders: ['claude'],
+      familyAlternatives: [
+        {
+          familySlug: 'coder',
+          defaultProvider: 'claude',
+          defaultProviderAvailable: false,
+          availableProviders: ['codex', 'copilot'],
+          hasAlternatives: true,
+        },
+      ],
+    };
+    const createFailure = { success: false, providerMappingRequired };
+    const previewFailure = {
+      ...createFailure,
+      dryRun: true,
+      mutationStarted: false,
+      error: 'Provider selection requires a complete family mapping',
+      readiness: { ready: false, issues: [] },
+    };
+    const badRequest = { ok: false, status: 400 };
+    window.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(response(createFailure, badRequest))
+      .mockResolvedValueOnce(response(previewFailure, badRequest))
+      .mockResolvedValueOnce(response({ message: 'Invalid template format' }, badRequest));
+
+    await expect(
+      api.createFromTemplate({ name: 'Demo', rootPath: '/demo', templateId: 'tpl' }),
+    ).resolves.toEqual(createFailure);
+    await expect(api.runImportDryRun('project', { version: 1 })).resolves.toEqual(previewFailure);
+    await expect(api.runImportDryRun('project', {})).rejects.toThrow('Invalid template format');
+  });
+
+  it('passes confirmation readiness issues from HTTP 400 to the wizard', async () => {
+    const message = 'Initial team exceeds maxMembers';
+    const failure: ImportProjectResponse = {
+      success: false,
+      mutationStarted: false,
+      error: message,
+      readiness: {
+        ready: false,
+        issues: [{ code: 'template_plan_failed', message, details: { teamName: 'Building' } }],
+      },
+    };
+    window.fetch = jest.fn().mockResolvedValue(response(failure, { ok: false, status: 400 }));
+
+    await expect(api.commitImport('project', { version: 1 })).resolves.toEqual(failure);
+  });
+
+  it('passes a schedule deletion conflict from HTTP 409 to both replace wizards', async () => {
+    const failure = {
+      success: false,
+      mutationStarted: false,
+      code: 'schedule_deletions_changed',
+      error: 'The schedules to delete changed. Review the updated list before confirming.',
+    };
+    window.fetch = jest.fn().mockResolvedValue(response(failure, { ok: false, status: 409 }));
+
+    await expect(api.commitImport('project', { expectedDeletedScheduleIds: [] })).resolves.toEqual(
+      failure,
+    );
+    await expect(
+      api.commitUpgrade('project', { targetVersion: '2.0.0', expectedDeletedScheduleIds: [] }),
+    ).resolves.toEqual(failure);
+  });
+
   it('uses the workspace management HTTP contract with encoded identifiers', async () => {
     const workspace = {
       id: 'team/a',

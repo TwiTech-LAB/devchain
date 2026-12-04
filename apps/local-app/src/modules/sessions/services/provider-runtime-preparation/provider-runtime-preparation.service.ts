@@ -1,7 +1,8 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, sep } from 'node:path';
 import { HostResolver } from '@devchain/shared';
 import { getEnvConfig } from '../../../../common/config/env.config';
 import {
@@ -46,11 +47,45 @@ import { RuntimeDirectoryService } from '../../../runtime-directory/runtime-dire
 import { LAUNCH_SCRIPT_SHELL, launchScriptPath, writeLaunchScript } from './launch-script';
 import type {
   PreparedProviderRuntime,
+  ProviderLaunchPaths,
   ProviderRuntimePlanInput,
+  VerifiedSessionCliVersion,
 } from './provider-runtime-preparation.types';
 import { ProviderRuntimePlan } from './provider-runtime-preparation.types';
+import { sessionLaunchEnv } from '../../../providers/utils/launch-env-rules';
 
 const logger = createLogger('ProviderRuntimePreparation');
+
+type SessionVersionInput = Pick<
+  ProviderRuntimePlanInput,
+  'adapter' | 'provider' | 'providerBinPath' | 'projectId' | 'projectRootPath' | 'panePath'
+> & { env: Readonly<Record<string, string>> };
+
+type SessionVersionContext = Pick<
+  SessionVersionInput,
+  'providerBinPath' | 'projectId' | 'projectRootPath' | 'env' | 'panePath'
+> & { providerId: string; providerName: string; entry: string };
+
+function versionContextKey(context: SessionVersionContext): string {
+  const { providerId, providerName, providerBinPath, entry, projectId, projectRootPath, env } =
+    context;
+  const envEntries = Object.keys(env)
+    .sort()
+    .map((key) => [key, env[key]]);
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        providerId,
+        providerName,
+        providerBinPath,
+        entry,
+        projectId,
+        projectRootPath,
+        envEntries,
+      ]),
+    )
+    .digest('hex');
+}
 
 interface ProviderRuntimePlanState {
   readonly mode: ProviderRuntimePlanInput['mode'];
@@ -112,10 +147,7 @@ export class ProviderRuntimePreparationService {
 
   constructor(
     @Inject(STORAGE_SERVICE)
-    private readonly storage: Pick<
-      StorageService,
-      'getProviderEnvForProject' | 'getRemoteProjectBinding'
-    >,
+    private readonly storage: Pick<StorageService, 'getRemoteProjectBinding'>,
     private readonly providerPluginPolicy: ProviderPluginPolicyService,
     private readonly runtimeContextCapture: RuntimeContextCaptureService,
     claudeLaunchSettings: ClaudeLaunchSettingsMaterializerService,
@@ -131,12 +163,33 @@ export class ProviderRuntimePreparationService {
     this.artifactOwners = [claudeLaunchSettings, codexPluginProfiles];
   }
 
+  async resolveLaunchPaths(projectId: string): Promise<ProviderLaunchPaths> {
+    const gitShimBin = await this.connectedShimBin(projectId);
+    const runtimeRoot = (await this.runtimeDirectory.resolve()).path;
+    return {
+      runtimeRoot,
+      ...(gitShimBin && { gitShimBin }),
+      ...(this.cliPath && { cliBin: devchainCliBin(runtimeRoot) }),
+    };
+  }
+
+  async verifyCliVersion(input: SessionVersionInput): Promise<VerifiedSessionCliVersion> {
+    const context = this.sessionVersionContext(input);
+    if (!context) {
+      throw new ValidationError(
+        'A resolved provider binary is required for the restart version check.',
+      );
+    }
+    const version = await this.probeSessionVersion(context, true);
+    input.adapter.assertSupportedCliVersion?.(version, input.providerBinPath);
+    return { version, contextKey: versionContextKey(context) };
+  }
+
   async createPlan(input: ProviderRuntimePlanInput): Promise<ProviderRuntimePlan> {
     const profileOptionArgs = Object.freeze(parseProfileOptions(input.profileOptions));
     const effectiveModel =
       input.agentModelOverride ?? input.configModel ?? extractModelFromArgs([...profileOptionArgs]);
     const effectiveEffort = input.agentEffortOverride ?? input.configEffort ?? null;
-    const providerEnv = this.storage.getProviderEnvForProject(input.provider.id, input.projectId);
     const pluginPolicy = await this.providerPluginPolicy.resolveAll(
       input.projectId,
       input.provider.id,
@@ -153,8 +206,8 @@ export class ProviderRuntimePreparationService {
     const cliVersion = await this.resolveCliVersion(input, providerName);
 
     const environment = getEnvConfig();
-    const shimBin = await this.connectedShimBin(input.projectId);
-    const runtimeRoot = (await this.runtimeDirectory.resolve()).path;
+    const { runtimeRoot, gitShimBin, cliBin } =
+      input.launchPaths ?? (await this.resolveLaunchPaths(input.projectId));
     const sessionIdentity = Object.freeze({
       apiUrl: HostResolver.buildInternalBaseUrl({ host: environment.HOST, port: environment.PORT }),
       projectId: input.projectId,
@@ -173,11 +226,11 @@ export class ProviderRuntimePreparationService {
       effortOverride: effectiveEffort,
       providerBinPath: input.providerBinPath,
       ...(cliVersion !== undefined && { cliVersion }),
-      providerEnv: providerEnv ? Object.freeze({ ...providerEnv }) : null,
+      providerEnv: input.providerEnv ? Object.freeze({ ...input.providerEnv }) : null,
       configEnv: input.configEnv ? Object.freeze({ ...input.configEnv }) : null,
       provider: frozenProvider,
-      ...(shimBin && { gitShimBin: shimBin }),
-      ...(this.cliPath && { cliBin: devchainCliBin(runtimeRoot) }),
+      gitShimBin,
+      cliBin,
       sessionIdentity,
       hookContext: isHookCapable(input.adapter)
         ? Object.freeze({
@@ -194,6 +247,7 @@ export class ProviderRuntimePreparationService {
     let config: LaunchConfig;
     if (input.mode === 'fork') {
       const options = resolveLaunchOptions(baseInput);
+      if (input.admitCopy) await input.admitCopy();
       const result = await input.adapter.prepareForkLaunch({
         ...input.savePoint,
         projectId: input.projectId,
@@ -368,11 +422,11 @@ export class ProviderRuntimePreparationService {
   ): Promise<string | undefined> {
     if (input.mode === 'fork' && input.cliVersion !== undefined) return input.cliVersion;
     if (input.mode !== 'fork' && input.adapter.requiresCliVersion) {
-      return this.probeCliVersion(providerName, input.providerBinPath);
+      return this.probeCliVersion(providerName, input);
     }
     if (!input.adapter.optionalCliVersion) return undefined;
     try {
-      return await this.probeCliVersion(providerName, input.providerBinPath);
+      return await this.probeCliVersion(providerName, input);
     } catch (error: unknown) {
       logger.warn(
         { providerName, providerBinPath: input.providerBinPath, mode: input.mode, error },
@@ -382,13 +436,78 @@ export class ProviderRuntimePreparationService {
     }
   }
 
-  private probeCliVersion(providerName: string, providerBinPath: string): Promise<string> {
+  private requireCliVersionProbe(providerName: string): ProviderCliVersionProbe {
     if (!this.cliVersionProbe) {
       throw new ValidationError(
         `Cannot launch ${providerName}: the CLI version probe is unavailable.`,
       );
     }
-    return this.cliVersionProbe.probe(providerName, providerBinPath);
+    return this.cliVersionProbe;
+  }
+
+  private probeCliVersion(providerName: string, input: ProviderRuntimePlanInput): Promise<string> {
+    // A copy probes the entry that its helper runs, in the project, as the fork support check
+    // does (`probeForFork`).
+    if (input.mode === 'fork') {
+      return this.requireCliVersionProbe(providerName).probeInContext(
+        providerName,
+        input.providerBinPath,
+        input.helperEnv,
+        input.projectRootPath,
+      );
+    }
+    const context = this.sessionVersionContext({
+      ...input,
+      env: { ...input.providerEnv, ...input.configEnv },
+    });
+    if (!context) {
+      return this.requireCliVersionProbe(providerName).probe(providerName, input.providerBinPath);
+    }
+    const restartVersion =
+      input.mode === 'new' && input.adapter.requiresCliVersion ? input.restartVersion : undefined;
+    if (restartVersion && restartVersion.contextKey === versionContextKey(context)) {
+      return Promise.resolve(restartVersion.version);
+    }
+    return this.probeSessionVersion(context);
+  }
+
+  private sessionVersionContext(input: SessionVersionInput): SessionVersionContext | undefined {
+    const { provider, providerBinPath, adapter, projectId, projectRootPath, env, panePath } = input;
+    const provenEntry = provider.binPath;
+    const paneEntry =
+      !providerBinPath.includes(sep) && provenEntry && isAbsolute(provenEntry)
+        ? provenEntry
+        : undefined;
+    // A proven entry (readiness resolved it, or it was configured absolute) is probed as the
+    // session runs it: its invocation name, in the project, with the session environment. A
+    // version manager can select the version by the project directory or the entry's name.
+    const entry = isAbsolute(providerBinPath) ? providerBinPath : paneEntry;
+    if (!entry) return undefined;
+    const sessionEnv = panePath === undefined ? env : { ...env, PATH: panePath };
+    return {
+      providerId: provider.id,
+      providerName: provider.name.toLowerCase(),
+      providerBinPath,
+      entry,
+      projectId,
+      projectRootPath,
+      env: sessionLaunchEnv(adapter, sessionEnv),
+      panePath,
+    };
+  }
+
+  private async probeSessionVersion(
+    context: SessionVersionContext,
+    fresh = false,
+  ): Promise<string> {
+    const { providerName, entry, env, projectRootPath, panePath, providerBinPath } = context;
+    const probe = this.requireCliVersionProbe(providerName);
+    const version = await probe.probeInContext(providerName, entry, env, projectRootPath, {
+      fresh,
+      ...(panePath !== undefined && { displayPath: providerBinPath }),
+    });
+    // A version wrapper can echo its environment in otherwise successful stdout.
+    return panePath === undefined ? version : version.replaceAll(panePath, '[redacted]');
   }
 
   private ownersFor(providerName: string): ProviderLaunchArtifacts[] {

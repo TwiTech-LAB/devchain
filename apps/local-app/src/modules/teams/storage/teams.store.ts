@@ -20,11 +20,24 @@ import {
   profileProviderConfigs,
 } from '../../storage/db/schema';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
-import { TransactionRunner } from '../../storage/db/transaction-runner';
+import {
+  TransactionRunner,
+  type SynchronousTransactionCallback,
+} from '../../storage/db/transaction-runner';
 import { isSqliteUniqueConstraint } from '../../storage/local/helpers/storage-helpers';
 import type { ListOptions, ListResult } from '../../storage/interfaces/storage.interface';
-import type { Team, TeamMember, CreateTeam, UpdateTeam } from '../../storage/models/domain.models';
+import type {
+  Agent,
+  Team,
+  TeamMember,
+  CreateTeam,
+  UpdateTeam,
+} from '../../storage/models/domain.models';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import {
+  removeTeamFromProjectPresets,
+  renameTeamInProjectPresets,
+} from '../../settings/local/project-preset-references';
 
 /** Member reads include disabled agents unless `excludeDisabledMembers` is set. */
 export interface TeamMemberReadOptions {
@@ -33,6 +46,12 @@ export interface TeamMemberReadOptions {
 
 export interface TeamsListOptions extends ListOptions, TeamMemberReadOptions {
   q?: string;
+}
+
+export interface TeamWithDetails extends Team {
+  members: TeamMember[];
+  profileIds: string[];
+  profileConfigSelections: Array<{ profileId: string; configIds: string[] }>;
 }
 
 /** The filter for a member read joined to `agents`; `and()` ignores `undefined`. */
@@ -63,15 +82,29 @@ export class TeamsStore {
     this.txRunner = new TransactionRunner(sqlite);
   }
 
+  runTeamWrite<T>(write: SynchronousTransactionCallback<T>): Promise<T> {
+    return this.txRunner.runImmediateQueuedOrJoin(write);
+  }
+
+  runTeamSavepoint<T>(write: SynchronousTransactionCallback<T>): T {
+    return this.txRunner.runInSavepoint(write);
+  }
+
   async createTeam(data: CreateTeam): Promise<Team> {
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.createTeamInTransaction(data));
+  }
+
+  createTeamInTransaction(data: CreateTeam): Team {
+    this.txRunner.assertActiveOwnership();
     this.gate?.assertWritable(data.projectId);
     const id = randomUUID();
 
     try {
-      return await this.txRunner.runImmediateAsync(async () => {
-        this.assertLeadEnabled(data.teamLeadAgentId);
-        const now = await this.nextTeamCreatedAt(data.projectId);
-        await this.db.insert(teams).values({
+      this.assertLeadEnabled(data.teamLeadAgentId);
+      const now = this.nextTeamCreatedAt(data.projectId);
+      this.db
+        .insert(teams)
+        .values({
           id,
           projectId: data.projectId,
           name: data.name,
@@ -82,95 +115,98 @@ export class TeamsStore {
           allowTeamLeadCreateAgents: data.allowTeamLeadCreateAgents ?? false,
           createdAt: now,
           updatedAt: now,
-        });
+        })
+        .run();
 
-        if (data.memberAgentIds.length > 0) {
-          await this.db.insert(teamMembers).values(
+      if (data.memberAgentIds.length > 0) {
+        this.db
+          .insert(teamMembers)
+          .values(
             data.memberAgentIds.map((agentId) => ({
               teamId: id,
               agentId,
               createdAt: now,
             })),
-          );
-        }
+          )
+          .run();
+      }
 
-        if (data.profileIds && data.profileIds.length > 0) {
-          await this.db.insert(teamProfiles).values(
+      if (data.profileIds && data.profileIds.length > 0) {
+        this.db
+          .insert(teamProfiles)
+          .values(
             data.profileIds.map((profileId) => ({
               teamId: id,
               profileId,
               createdAt: now,
             })),
-          );
-        }
+          )
+          .run();
+      }
 
-        if (data.profileConfigSelections && data.profileConfigSelections.length > 0) {
-          await this.writeTeamProfileConfigs(id, data.profileConfigSelections);
-        }
+      if (data.profileConfigSelections && data.profileConfigSelections.length > 0) {
+        this.writeTeamProfileConfigs(id, data.profileConfigSelections);
+      }
 
-        return {
-          id,
-          projectId: data.projectId,
-          name: data.name,
-          description: data.description ?? null,
-          teamLeadAgentId: data.teamLeadAgentId ?? null,
-          maxMembers: data.maxMembers ?? 5,
-          maxConcurrentTasks: data.maxConcurrentTasks ?? data.maxMembers ?? 5,
-          allowTeamLeadCreateAgents: data.allowTeamLeadCreateAgents ?? false,
-          createdAt: now,
-          updatedAt: now,
-        };
-      });
+      return {
+        id,
+        projectId: data.projectId,
+        name: data.name,
+        description: data.description ?? null,
+        teamLeadAgentId: data.teamLeadAgentId ?? null,
+        maxMembers: data.maxMembers ?? 5,
+        maxConcurrentTasks: data.maxConcurrentTasks ?? data.maxMembers ?? 5,
+        allowTeamLeadCreateAgents: data.allowTeamLeadCreateAgents ?? false,
+        createdAt: now,
+        updatedAt: now,
+      };
     } catch (error) {
       if (isSqliteUniqueConstraint(error)) {
         const msg =
           'message' in (error as object) ? String((error as { message?: unknown }).message) : '';
         if (msg.includes('team_members')) {
-          throw new StorageError('Duplicate agent in team members', {
-            field: 'memberAgentIds',
-          });
+          throw new StorageError(
+            'Duplicate agent in team members',
+            { field: 'memberAgentIds' },
+            { cause: error },
+          );
         }
-        throw new ConflictError(`Team name "${data.name}" already exists in this project`, {
-          field: 'name',
-          projectId: data.projectId,
-        });
+        throw new ConflictError(
+          `Team name "${data.name}" already exists in this project`,
+          { field: 'name', projectId: data.projectId },
+          { cause: error },
+        );
       }
 
       throw error;
     }
   }
 
-  async getTeam(
-    id: string,
-    options: TeamMemberReadOptions = {},
-  ): Promise<
-    | (Team & {
-        members: TeamMember[];
-        profileIds: string[];
-        profileConfigSelections: Array<{ profileId: string; configIds: string[] }>;
-      })
-    | null
-  > {
-    const [row] = await this.db.select().from(teams).where(eq(teams.id, id));
+  async getTeam(id: string, options?: TeamMemberReadOptions): Promise<TeamWithDetails | null> {
+    return this.getTeamSync(id, options);
+  }
+
+  getTeamSync(id: string, options: TeamMemberReadOptions = {}): TeamWithDetails | null {
+    const row = this.db.select().from(teams).where(eq(teams.id, id)).get();
     if (!row) return null;
 
-    const members = await this.db
+    const members = this.db
       .select({ teamMembers })
       .from(teamMembers)
       .innerJoin(agents, eq(agents.id, teamMembers.agentId))
       .where(and(eq(teamMembers.teamId, id), enabledMembersOnly(options)))
-      .then((rows) => rows.map((row) => row.teamMembers));
-    const profileRows = await this.db
+      .all();
+    const profileRows = this.db
       .select()
       .from(teamProfiles)
-      .where(eq(teamProfiles.teamId, id));
-    const profileConfigSelections = await this.listProfileConfigSelections(id);
+      .where(eq(teamProfiles.teamId, id))
+      .all();
 
     return {
       ...this.toTeam(row),
-      members: members.map(this.toTeamMember),
+      members: members.map((row) => this.toTeamMember(row.teamMembers)),
       profileIds: profileRows.map((r) => r.profileId),
-      profileConfigSelections,
+      profileConfigSelections: this.listProfileConfigSelectionsSync(id),
     };
   }
 
@@ -178,6 +214,13 @@ export class TeamsStore {
     projectId: string,
     options: TeamsListOptions = {},
   ): Promise<ListResult<Team & { memberCount: number }>> {
+    return this.listTeamsSync(projectId, options);
+  }
+
+  listTeamsSync(
+    projectId: string,
+    options: TeamsListOptions = {},
+  ): ListResult<Team & { memberCount: number }> {
     const limit = options.limit || 100;
     const offset = options.offset || 0;
 
@@ -188,26 +231,28 @@ export class TeamsStore {
         )
       : eq(teams.projectId, projectId);
 
-    const rows = await this.db
+    const rows = this.db
       .select()
       .from(teams)
       .where(whereClause)
       .orderBy(...TEAM_LIST_ORDER)
       .limit(limit)
-      .offset(offset);
+      .offset(offset)
+      .all();
 
-    const countResult = await this.db
+    const countResult = this.db
       .select({ count: sql<number>`count(*)` })
       .from(teams)
-      .where(whereClause);
-    const total = Number(countResult[0]?.count ?? 0);
+      .where(whereClause)
+      .get();
+    const total = Number(countResult?.count ?? 0);
 
     // Get member counts for all returned teams
     const teamIds = rows.map((r) => r.id);
     const memberCounts: Record<string, number> = {};
 
     if (teamIds.length > 0) {
-      const counts = await this.db
+      const counts = this.db
         .select({
           teamId: teamMembers.teamId,
           count: sql<number>`count(*)`,
@@ -215,7 +260,8 @@ export class TeamsStore {
         .from(teamMembers)
         .innerJoin(agents, eq(agents.id, teamMembers.agentId))
         .where(and(inArray(teamMembers.teamId, teamIds), enabledMembersOnly(options)))
-        .groupBy(teamMembers.teamId);
+        .groupBy(teamMembers.teamId)
+        .all();
 
       for (const c of counts) {
         memberCounts[c.teamId] = Number(c.count);
@@ -301,79 +347,96 @@ export class TeamsStore {
   }
 
   async updateTeam(id: string, data: UpdateTeam): Promise<Team> {
-    this.assertTeamWritable(id);
-    const now = new Date().toISOString();
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.updateTeamInTransaction(id, data));
+  }
 
+  updateTeamInTransaction(id: string, data: UpdateTeam): Team {
+    this.txRunner.assertActiveOwnership();
     try {
-      return await this.txRunner.runImmediateAsync(async () => {
-        this.assertLeadEnabled(data.teamLeadAgentId);
-        const updateSet: Record<string, unknown> = { updatedAt: now };
-        if (data.name !== undefined) updateSet.name = data.name;
-        if (data.description !== undefined) updateSet.description = data.description;
-        if (data.teamLeadAgentId !== undefined) updateSet.teamLeadAgentId = data.teamLeadAgentId;
-        if (data.maxMembers !== undefined) updateSet.maxMembers = data.maxMembers;
-        if (data.maxConcurrentTasks !== undefined)
-          updateSet.maxConcurrentTasks = data.maxConcurrentTasks;
-        if (data.allowTeamLeadCreateAgents !== undefined)
-          updateSet.allowTeamLeadCreateAgents = data.allowTeamLeadCreateAgents;
+      const current = this.db.select().from(teams).where(eq(teams.id, id)).get();
+      if (!current) throw new NotFoundError('Team', id);
+      this.gate?.assertWritable(current.projectId);
 
-        const [updated] = await this.db
-          .update(teams)
-          .set(updateSet)
-          .where(eq(teams.id, id))
-          .returning();
+      const now = new Date().toISOString();
+      this.assertLeadEnabled(data.teamLeadAgentId);
+      const updateSet: Record<string, unknown> = { updatedAt: now };
+      if (data.name !== undefined) updateSet.name = data.name;
+      if (data.description !== undefined) updateSet.description = data.description;
+      if (data.teamLeadAgentId !== undefined) updateSet.teamLeadAgentId = data.teamLeadAgentId;
+      if (data.maxMembers !== undefined) updateSet.maxMembers = data.maxMembers;
+      if (data.maxConcurrentTasks !== undefined)
+        updateSet.maxConcurrentTasks = data.maxConcurrentTasks;
+      if (data.allowTeamLeadCreateAgents !== undefined)
+        updateSet.allowTeamLeadCreateAgents = data.allowTeamLeadCreateAgents;
 
-        if (!updated) {
-          throw new NotFoundError('Team', id);
-        }
+      const updated = this.db
+        .update(teams)
+        .set(updateSet)
+        .where(eq(teams.id, id))
+        .returning()
+        .get();
 
-        if (data.memberAgentIds !== undefined) {
-          await this.db.delete(teamMembers).where(eq(teamMembers.teamId, id));
+      if (!updated) {
+        throw new NotFoundError('Team', id);
+      }
 
-          if (data.memberAgentIds.length > 0) {
-            await this.db.insert(teamMembers).values(
+      if (data.memberAgentIds !== undefined) {
+        this.db.delete(teamMembers).where(eq(teamMembers.teamId, id)).run();
+
+        if (data.memberAgentIds.length > 0) {
+          this.db
+            .insert(teamMembers)
+            .values(
               data.memberAgentIds.map((agentId) => ({
                 teamId: id,
                 agentId,
                 createdAt: now,
               })),
-            );
-          }
+            )
+            .run();
         }
+      }
 
-        if (data.profileIds !== undefined) {
-          const existingRows = await this.db
-            .select({ profileId: teamProfiles.profileId })
-            .from(teamProfiles)
-            .where(eq(teamProfiles.teamId, id));
-          const existingSet = new Set(existingRows.map((r) => r.profileId));
-          const nextSet = new Set(data.profileIds);
+      if (data.profileIds !== undefined) {
+        const existingRows = this.db
+          .select({ profileId: teamProfiles.profileId })
+          .from(teamProfiles)
+          .where(eq(teamProfiles.teamId, id))
+          .all();
+        const existingSet = new Set(existingRows.map((r) => r.profileId));
+        const nextSet = new Set(data.profileIds);
 
-          const toRemove = [...existingSet].filter((pid) => !nextSet.has(pid));
-          const toAdd = [...nextSet].filter((pid) => !existingSet.has(pid));
+        const toRemove = [...existingSet].filter((pid) => !nextSet.has(pid));
+        const toAdd = [...nextSet].filter((pid) => !existingSet.has(pid));
 
-          if (toRemove.length > 0) {
-            await this.db
-              .delete(teamProfiles)
-              .where(and(eq(teamProfiles.teamId, id), inArray(teamProfiles.profileId, toRemove)));
-          }
-          if (toAdd.length > 0) {
-            await this.db.insert(teamProfiles).values(
+        if (toRemove.length > 0) {
+          this.db
+            .delete(teamProfiles)
+            .where(and(eq(teamProfiles.teamId, id), inArray(teamProfiles.profileId, toRemove)))
+            .run();
+        }
+        if (toAdd.length > 0) {
+          this.db
+            .insert(teamProfiles)
+            .values(
               toAdd.map((profileId) => ({
                 teamId: id,
                 profileId,
                 createdAt: now,
               })),
-            );
-          }
+            )
+            .run();
         }
+      }
 
-        if (data.profileConfigSelections !== undefined) {
-          await this.writeTeamProfileConfigs(id, data.profileConfigSelections);
-        }
+      if (data.profileConfigSelections !== undefined) {
+        this.writeTeamProfileConfigs(id, data.profileConfigSelections);
+      }
 
-        return this.toTeam(updated);
-      });
+      if (current.name !== updated.name) {
+        renameTeamInProjectPresets(this.sqlite, current.projectId, current.name, updated.name);
+      }
+      return this.toTeam(updated);
     } catch (error) {
       if (error instanceof NotFoundError) throw error;
 
@@ -381,13 +444,16 @@ export class TeamsStore {
         const msg =
           'message' in (error as object) ? String((error as { message?: unknown }).message) : '';
         if (msg.includes('team_members')) {
-          throw new StorageError('Duplicate agent in team members', {
-            field: 'memberAgentIds',
-          });
+          throw new StorageError(
+            'Duplicate agent in team members',
+            { field: 'memberAgentIds' },
+            { cause: error },
+          );
         }
         throw new ConflictError(
           `Team name "${data.name ?? '(unchanged)'}" already exists in this project`,
           { field: 'name' },
+          { cause: error },
         );
       }
 
@@ -396,9 +462,16 @@ export class TeamsStore {
   }
 
   async deleteTeam(id: string): Promise<void> {
-    this.assertTeamWritable(id);
-    // Members cascade via FK on delete
-    await this.db.delete(teams).where(eq(teams.id, id));
+    await this.txRunner.runImmediateQueuedOrJoin(() => {
+      const current = this.db.select().from(teams).where(eq(teams.id, id)).get();
+      if (!current) return;
+      this.gate?.assertWritable(current.projectId);
+
+      const result = this.db.delete(teams).where(eq(teams.id, id)).run();
+      if (result.changes > 0) {
+        removeTeamFromProjectPresets(this.sqlite, current.projectId, current.name);
+      }
+    });
   }
 
   async listTeamsByAgent(agentId: string): Promise<Team[]> {
@@ -416,32 +489,40 @@ export class TeamsStore {
   }
 
   async deleteTeamsByProject(projectId: string): Promise<void> {
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.deleteTeamsByProjectInTransaction(projectId),
+    );
+  }
+
+  deleteTeamsByProjectInTransaction(projectId: string): void {
+    this.txRunner.assertActiveOwnership();
     this.gate?.assertWritable(projectId);
-    const projectTeams = await this.db
+    const projectTeams = this.db
       .select({ id: teams.id })
       .from(teams)
-      .where(eq(teams.projectId, projectId));
+      .where(eq(teams.projectId, projectId))
+      .all();
 
-    const teamIds = projectTeams.map((t) => t.id);
-
-    if (teamIds.length > 0) {
-      await this.db.delete(teamProfileConfigs).where(inArray(teamProfileConfigs.teamId, teamIds));
-      await this.db.delete(teamProfiles).where(inArray(teamProfiles.teamId, teamIds));
-      await this.db.delete(teamMembers).where(inArray(teamMembers.teamId, teamIds));
-      await this.db.delete(teams).where(inArray(teams.id, teamIds));
-    }
+    this.deleteTeamRows(projectTeams.map((team) => team.id));
   }
 
   async deleteTeamsByIds(ids: string[]): Promise<void> {
     if (ids.length === 0) return;
-    for (const id of ids) this.assertTeamWritable(id);
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.deleteTeamsByIdsInTransaction(ids));
+  }
 
-    await this.txRunner.runImmediateAsync(async () => {
-      await this.db.delete(teamProfileConfigs).where(inArray(teamProfileConfigs.teamId, ids));
-      await this.db.delete(teamProfiles).where(inArray(teamProfiles.teamId, ids));
-      await this.db.delete(teamMembers).where(inArray(teamMembers.teamId, ids));
-      await this.db.delete(teams).where(inArray(teams.id, ids));
-    });
+  deleteTeamsByIdsInTransaction(ids: string[]): void {
+    this.txRunner.assertActiveOwnership();
+    for (const id of ids) this.assertTeamWritable(id);
+    this.deleteTeamRows(ids);
+  }
+
+  private deleteTeamRows(ids: string[]): void {
+    if (ids.length === 0) return;
+    this.db.delete(teamProfileConfigs).where(inArray(teamProfileConfigs.teamId, ids)).run();
+    this.db.delete(teamProfiles).where(inArray(teamProfiles.teamId, ids)).run();
+    this.db.delete(teamMembers).where(inArray(teamMembers.teamId, ids)).run();
+    this.db.delete(teams).where(inArray(teams.id, ids)).run();
   }
 
   async getTeamLeadTeams(agentId: string): Promise<Team[]> {
@@ -536,10 +617,12 @@ export class TeamsStore {
     teamId: string;
     maxMembers: number;
     teamLeadAgentId: string | null;
-    createAgentFn: () => Promise<import('../../storage/models/domain.models').Agent>;
-  }): Promise<import('../../storage/models/domain.models').Agent> {
-    this.assertTeamWritable(opts.teamId);
-    return await this.txRunner.runImmediateAsync(async () => {
+    createAgentFn: () => Agent;
+  }): Promise<Agent> {
+    return this.txRunner.runImmediateQueued(() => {
+      this.assertTeamWritable(opts.teamId);
+      // Name conflicts take precedence over the cap. The outer transaction rolls back either failure.
+      const agent = opts.createAgentFn();
       const countResult = this.sqlite
         .prepare(
           `SELECT COUNT(*) as cnt FROM team_members
@@ -552,13 +635,15 @@ export class TeamsStore {
         throw new TeamMemberCapReachedError(opts.maxMembers, countResult.cnt);
       }
 
-      const agent = await opts.createAgentFn();
       const now = new Date().toISOString();
-      await this.db.insert(teamMembers).values({
-        teamId: opts.teamId,
-        agentId: agent.id,
-        createdAt: now,
-      });
+      this.db
+        .insert(teamMembers)
+        .values({
+          teamId: opts.teamId,
+          agentId: agent.id,
+          createdAt: now,
+        })
+        .run();
 
       return agent;
     });
@@ -587,22 +672,29 @@ export class TeamsStore {
     teamId: string,
     selections: Array<{ profileId: string; configIds: string[] }>,
   ): Promise<void> {
-    this.assertTeamWritable(teamId);
-    await this.txRunner.runImmediateAsync(async () => {
-      await this.writeTeamProfileConfigs(teamId, selections);
+    await this.txRunner.runImmediateQueuedOrJoin(() => {
+      this.assertTeamWritable(teamId);
+      this.writeTeamProfileConfigs(teamId, selections);
     });
   }
 
   async listProfileConfigSelections(
     teamId: string,
   ): Promise<Array<{ profileId: string; configIds: string[] }>> {
-    const rows = await this.db
+    return this.listProfileConfigSelectionsSync(teamId);
+  }
+
+  private listProfileConfigSelectionsSync(
+    teamId: string,
+  ): Array<{ profileId: string; configIds: string[] }> {
+    const rows = this.db
       .select({
         profileId: teamProfileConfigs.profileId,
         providerConfigId: teamProfileConfigs.providerConfigId,
       })
       .from(teamProfileConfigs)
-      .where(eq(teamProfileConfigs.teamId, teamId));
+      .where(eq(teamProfileConfigs.teamId, teamId))
+      .all();
 
     const map = new Map<string, string[]>();
     for (const row of rows) {
@@ -619,22 +711,23 @@ export class TeamsStore {
    * template import creates its teams one after another, and on a fast PC they can get the
    * same millisecond; TEAM_LIST_ORDER then could not show them in template order on a host.
    */
-  private async nextTeamCreatedAt(projectId: string): Promise<string> {
+  private nextTeamCreatedAt(projectId: string): string {
     const now = new Date();
-    const [row] = await this.db
+    const row = this.db
       .select({ newest: sql<string | null>`max(${teams.createdAt})` })
       .from(teams)
-      .where(eq(teams.projectId, projectId));
+      .where(eq(teams.projectId, projectId))
+      .get();
     const newest = row?.newest ? Date.parse(row.newest) : Number.NaN;
     if (Number.isNaN(newest) || newest < now.getTime()) return now.toISOString();
     return new Date(newest + 1).toISOString();
   }
 
-  private async writeTeamProfileConfigs(
+  private writeTeamProfileConfigs(
     teamId: string,
     selections: Array<{ profileId: string; configIds: string[] }>,
-  ): Promise<void> {
-    await this.db.delete(teamProfileConfigs).where(eq(teamProfileConfigs.teamId, teamId));
+  ): void {
+    this.db.delete(teamProfileConfigs).where(eq(teamProfileConfigs.teamId, teamId)).run();
 
     const rows: Array<{
       teamId: string;
@@ -651,7 +744,7 @@ export class TeamsStore {
     }
 
     if (rows.length > 0) {
-      await this.db.insert(teamProfileConfigs).values(rows);
+      this.db.insert(teamProfileConfigs).values(rows).run();
     }
   }
 

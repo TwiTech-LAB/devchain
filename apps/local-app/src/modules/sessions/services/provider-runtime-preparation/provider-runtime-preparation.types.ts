@@ -6,6 +6,17 @@ import type {
 import type { Provider } from '../../../storage/models/domain.models';
 import type { LaunchConfig } from '../provider-launch-config';
 
+export interface ProviderLaunchPaths {
+  readonly runtimeRoot: string;
+  readonly gitShimBin?: string;
+  readonly cliBin?: string;
+}
+
+export interface VerifiedSessionCliVersion {
+  readonly version: string;
+  readonly contextKey: string;
+}
+
 interface SharedProviderRuntimePlanInput {
   readonly adapter: ProviderAdapter;
   readonly provider: Provider;
@@ -20,12 +31,17 @@ interface SharedProviderRuntimePlanInput {
   readonly configEffort: string | null | undefined;
   readonly profileOptions: string | null | undefined;
   readonly configEnv: Record<string, string> | null;
+  readonly providerEnv: Readonly<Record<string, string>> | null;
+  /** Inherited by server-side version checks for an entry found in the pane. */
+  readonly panePath?: string;
+  readonly launchPaths?: ProviderLaunchPaths;
   readonly sessionId: string;
   readonly tmuxSessionName: string;
 }
 
 export interface NewProviderRuntimePlanInput extends SharedProviderRuntimePlanInput {
   readonly mode: 'new';
+  readonly restartVersion?: VerifiedSessionCliVersion;
   readonly initialPrompt?: string;
   readonly providerSessionId?: never;
 }
@@ -42,6 +58,8 @@ export interface ForkProviderRuntimePlanInput extends SharedProviderRuntimePlanI
   readonly savePoint: ProviderSessionTranscript;
   readonly cliVersion?: string;
   readonly helperEnv: Readonly<Record<string, string>>;
+  /** Rechecks copy admission after planning's asynchronous reads. */
+  readonly admitCopy?: () => Promise<void>;
   readonly providerSessionId?: never;
   readonly initialPrompt?: never;
 }

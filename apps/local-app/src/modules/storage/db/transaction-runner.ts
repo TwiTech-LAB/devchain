@@ -1,38 +1,35 @@
 import type Database from 'better-sqlite3';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { types } from 'node:util';
 import { createLogger } from '../../../common/logging/logger';
+import { reserveTransactionAdmission } from './transaction-admission';
 
 const logger = createLogger('TransactionRunner');
 
-interface TransactionAdmission {
-  tail: Promise<void>;
+interface TransactionOwnerToken {
+  afterCommit: Array<() => undefined>;
 }
+export type SynchronousTransactionResult<T> = T &
+  ([Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never);
+export type SynchronousTransactionCallback<T> = () => SynchronousTransactionResult<T>;
+type SynchronousEntryPoint =
+  | 'runImmediate'
+  | 'runImmediateQueued'
+  | 'runImmediateQueuedOrJoin'
+  | 'runInSavepoint';
 
-type TransactionOwnerToken = object;
-type SynchronousEntryPoint = 'runImmediateQueued' | 'runImmediateQueuedOrJoin';
-
-const admissions = new WeakMap<Database.Database, TransactionAdmission>();
 const activeOwnerTokens = new WeakMap<Database.Database, TransactionOwnerToken>();
 const transactionOwners = new AsyncLocalStorage<
   ReadonlyMap<Database.Database, TransactionOwnerToken>
 >();
 let savepointCounter = 0;
 
-function getAdmission(rawClient: Database.Database): TransactionAdmission {
-  let admission = admissions.get(rawClient);
-  if (!admission) {
-    admission = { tail: Promise.resolve() };
-    admissions.set(rawClient, admission);
-  }
-  return admission;
-}
-
 /**
  * WAL-safe transaction runner using BEGIN IMMEDIATE.
  *
  * Queued entry points share FIFO admission for the same raw client.
- * The synchronous runImmediate entry point remains outside that queue.
- * All entry points roll back on failure without masking the original error.
+ * runImmediate does not use that queue.
+ * All entry points roll back a failed transaction without masking the original error.
  *
  * Usage:
  *   const runner = new TransactionRunner(rawClient);
@@ -44,55 +41,25 @@ function getAdmission(rawClient: Database.Database): TransactionAdmission {
 export class TransactionRunner {
   constructor(private readonly rawClient: Database.Database) {}
 
-  runImmediate<T>(fn: () => T): T {
-    this.rawClient.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.rawClient.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.rollbackOrLog(error);
-      throw error;
-    }
+  runImmediate<T>(fn: SynchronousTransactionCallback<T>): T {
+    return this.runInImmediateTransaction(fn, 'runImmediate');
   }
 
-  async runImmediateQueued<T>(fn: () => T): Promise<T> {
-    return this.runQueuedSynchronous(fn, 'runImmediateQueued');
+  /** Publish committed state synchronously before the next queued transaction can start. */
+  async runImmediateQueued<T>(
+    fn: SynchronousTransactionCallback<T>,
+    afterCommit?: (result: T) => undefined,
+  ): Promise<T> {
+    return this.runQueuedSynchronous(fn, 'runImmediateQueued', afterCommit);
   }
 
-  async runImmediateQueuedOrJoin<T>(fn: () => T): Promise<T> {
-    if (this.hasActiveOwnership()) {
-      return this.runJoinedSynchronous(fn);
+  async runImmediateQueuedOrJoin<T>(fn: SynchronousTransactionCallback<T>): Promise<T> {
+    const owner = this.getActiveOwner();
+    if (owner) {
+      return this.runJoinedSynchronous(owner, fn, 'runImmediateQueuedOrJoin');
     }
 
     return this.runQueuedSynchronous(fn, 'runImmediateQueuedOrJoin');
-  }
-
-  async runImmediateAsync<T>(fn: () => Promise<T>): Promise<T> {
-    const reservation = this.reserveAdmission();
-    try {
-      await reservation.previous;
-      return await transactionOwners.run(reservation.owners, async () => {
-        activeOwnerTokens.set(this.rawClient, reservation.ownerToken);
-        try {
-          this.rawClient.exec('BEGIN IMMEDIATE');
-          try {
-            const result = await fn();
-            this.rawClient.exec('COMMIT');
-            return result;
-          } catch (error) {
-            this.rollbackOrLog(error);
-            throw error;
-          }
-        } finally {
-          if (activeOwnerTokens.get(this.rawClient) === reservation.ownerToken) {
-            activeOwnerTokens.delete(this.rawClient);
-          }
-        }
-      });
-    } finally {
-      reservation.release();
-    }
   }
 
   private reserveAdmission(): {
@@ -108,14 +75,8 @@ export class TransactionRunner {
       );
     }
 
-    const admission = getAdmission(this.rawClient);
-    const previous = admission.tail;
-    let release!: () => void;
-    admission.tail = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-
-    const ownerToken: TransactionOwnerToken = {};
+    const admission = reserveTransactionAdmission(this.rawClient);
+    const ownerToken: TransactionOwnerToken = { afterCommit: [] };
     const owners = new Map<Database.Database, TransactionOwnerToken>();
     for (const [client, token] of activeOwners ?? []) {
       if (activeOwnerTokens.get(client) === token && client.inTransaction) {
@@ -125,33 +86,77 @@ export class TransactionRunner {
     owners.set(this.rawClient, ownerToken);
 
     return {
-      previous,
-      release,
+      ...admission,
       owners,
       ownerToken,
     };
   }
 
-  private hasActiveOwnership(): boolean {
+  hasActiveOwnership(): boolean {
+    return this.getActiveOwner() !== undefined;
+  }
+
+  private getActiveOwner(): TransactionOwnerToken | undefined {
     const contextToken = transactionOwners.getStore()?.get(this.rawClient);
-    return (
-      contextToken !== undefined &&
+    if (
+      contextToken &&
       activeOwnerTokens.get(this.rawClient) === contextToken &&
       this.rawClient.inTransaction
-    );
+    ) {
+      return contextToken;
+    }
+    return undefined;
+  }
+
+  assertActiveOwnership(): void {
+    if (!this.hasActiveOwnership()) {
+      throw new Error('This operation requires ownership of the current SQLite transaction.');
+    }
+  }
+
+  runInSavepoint<T>(fn: SynchronousTransactionCallback<T>): T {
+    const owner = this.getActiveOwner();
+    if (!owner) {
+      throw new Error('A savepoint requires ownership of the current SQLite transaction.');
+    }
+    return this.runJoinedSynchronous(owner, fn, 'runInSavepoint');
+  }
+
+  /** Runs after the owning commit and before the next queued writer starts. */
+  afterCommit(effect: () => undefined): void {
+    const owner = this.getActiveOwner();
+    if (!owner) {
+      throw new Error('Registering a commit effect requires ownership of the current transaction.');
+    }
+    owner.afterCommit.push(effect);
+  }
+
+  private publishCommittedEffects(owner: TransactionOwnerToken): void {
+    for (const effect of owner.afterCommit) {
+      try {
+        effect();
+      } catch (error) {
+        logger.warn({ error }, 'After-commit effect failed');
+      }
+    }
   }
 
   private async runQueuedSynchronous<T>(
     fn: () => T,
     entryPoint: SynchronousEntryPoint,
+    afterCommit?: (result: T) => undefined,
   ): Promise<T> {
     const reservation = this.reserveAdmission();
     try {
       await reservation.previous;
-      return transactionOwners.run(reservation.owners, () =>
+      const result = transactionOwners.run(reservation.owners, () =>
         this.runOwnedSynchronous(reservation.ownerToken, fn, entryPoint),
       );
+      this.publishCommittedEffects(reservation.ownerToken);
+      afterCommit?.(result);
+      return result;
     } finally {
+      reservation.ownerToken.afterCommit.length = 0;
       reservation.release();
     }
   }
@@ -163,16 +168,7 @@ export class TransactionRunner {
   ): T {
     activeOwnerTokens.set(this.rawClient, ownerToken);
     try {
-      this.rawClient.exec('BEGIN IMMEDIATE');
-      try {
-        const result = fn();
-        this.assertSynchronous(result, entryPoint);
-        this.rawClient.exec('COMMIT');
-        return result;
-      } catch (error) {
-        this.rollbackOrLog(error);
-        throw error;
-      }
+      return this.runInImmediateTransaction(fn, entryPoint);
     } finally {
       if (activeOwnerTokens.get(this.rawClient) === ownerToken) {
         activeOwnerTokens.delete(this.rawClient);
@@ -180,29 +176,53 @@ export class TransactionRunner {
     }
   }
 
-  private runJoinedSynchronous<T>(fn: () => T): T {
+  private runInImmediateTransaction<T>(fn: () => T, entryPoint: SynchronousEntryPoint): T {
+    this.rawClient.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.assertSynchronous(result, entryPoint);
+      this.rawClient.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.rollbackOrLog(error);
+      throw error;
+    }
+  }
+
+  private runJoinedSynchronous<T>(
+    owner: TransactionOwnerToken,
+    fn: () => T,
+    entryPoint: SynchronousEntryPoint,
+  ): T {
+    const previousEffects = owner.afterCommit.length;
     const savepoint = `devchain_vm_${++savepointCounter}`;
     this.rawClient.exec(`SAVEPOINT ${savepoint}`);
     try {
       const result = fn();
-      this.assertSynchronous(result, 'runImmediateQueuedOrJoin');
+      this.assertSynchronous(result, entryPoint);
       this.rawClient.exec(`RELEASE SAVEPOINT ${savepoint}`);
       return result;
     } catch (error) {
+      owner.afterCommit.length = previousEffects;
       this.rollbackSavepointOrLog(savepoint, error);
       throw error;
     }
   }
 
   private assertSynchronous(result: unknown, entryPoint: SynchronousEntryPoint): void {
-    if (
-      result !== null &&
-      (typeof result === 'object' || typeof result === 'function') &&
-      'then' in result &&
-      typeof result.then === 'function'
+    if (types.isPromise(result)) {
+      void Promise.prototype.then.call(result, undefined, (err: unknown) => {
+        logger.error({ err, entryPoint }, 'Rejected promise from transaction callback');
+      });
+    } else if (
+      result === null ||
+      (typeof result !== 'object' && typeof result !== 'function') ||
+      !('then' in result) ||
+      typeof result.then !== 'function'
     ) {
-      throw new TypeError(`${entryPoint} callback must be synchronous.`);
+      return;
     }
+    throw new TypeError(`${entryPoint} callback must be synchronous.`);
   }
 
   private rollbackSavepointOrLog(savepoint: string, originalError: unknown): void {

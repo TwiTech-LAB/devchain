@@ -6,9 +6,8 @@ import { Agent, Provider, ProfileProviderConfig } from '../../storage/models/dom
 
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SessionCoordinatorService } from '../../sessions/services/session-coordinator.service';
-import { EventsService } from '../../events/services/events.service';
+import { AgentLifecycleService } from '../../teams/services/agent-lifecycle.service';
 import { SessionRuntime } from '../../sessions/services/session-runtime';
-import { SettingsService } from '../../settings/services/settings.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
@@ -28,29 +27,18 @@ describe('AgentsController', () => {
     getProfileProviderConfig: jest.Mock;
     listProfileProviderConfigsByIds: jest.Mock;
     listProvidersByIds: jest.Mock;
-    createAgent: jest.Mock;
-    updateAgentReportingWrites: jest.Mock;
-    deleteAgent: jest.Mock;
   };
   let sessionsService: {
     listActiveSessions: jest.Mock;
     terminateSession: jest.Mock;
     launchSession: jest.Mock;
   };
-  let sessionCoordinator: {
-    withAgentLock: jest.Mock;
-  };
   let mockSessionRuntime: {
     launch: jest.Mock;
     restore: jest.Mock;
     verifyAgentProvider: jest.Mock;
   };
-  let eventsService: {
-    publish: jest.Mock;
-  };
-  let settingsService: {
-    removeAgentFromProjectPresets: jest.Mock;
-  };
+  let agentLifecycle: { create: jest.Mock };
 
   const mockAgent: Agent = {
     id: 'agent-1',
@@ -122,9 +110,6 @@ describe('AgentsController', () => {
       getProfileProviderConfig: jest.fn(),
       listProfileProviderConfigsByIds: jest.fn().mockResolvedValue([]),
       listProvidersByIds: jest.fn().mockResolvedValue([]),
-      createAgent: jest.fn(),
-      updateAgentReportingWrites: jest.fn(),
-      deleteAgent: jest.fn(),
     };
 
     sessionsService = {
@@ -138,17 +123,7 @@ describe('AgentsController', () => {
       verifyAgentProvider: jest.fn().mockResolvedValue(undefined),
     };
 
-    sessionCoordinator = {
-      withAgentLock: jest.fn().mockImplementation((_agentId, fn) => fn()),
-    };
-
-    eventsService = {
-      publish: jest.fn().mockResolvedValue('event-id-1'),
-    };
-
-    settingsService = {
-      removeAgentFromProjectPresets: jest.fn().mockResolvedValue(undefined),
-    };
+    agentLifecycle = { create: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [AgentsController],
@@ -164,19 +139,15 @@ describe('AgentsController', () => {
         },
         {
           provide: SessionCoordinatorService,
-          useValue: sessionCoordinator,
+          useValue: {},
         },
         {
-          provide: EventsService,
-          useValue: eventsService,
+          provide: AgentLifecycleService,
+          useValue: agentLifecycle,
         },
         {
           provide: SessionRuntime,
           useValue: mockSessionRuntime,
-        },
-        {
-          provide: SettingsService,
-          useValue: settingsService,
         },
         { provide: TeamsService, useValue: {} },
       ],
@@ -311,72 +282,6 @@ describe('AgentsController', () => {
   });
 
   describe('POST /api/agents', () => {
-    it('throws BadRequestException when providerConfigId belongs to wrong profile', async () => {
-      const wrongConfig = { ...mockConfig, profileId: 'other-profile' };
-      storage.getProfileProviderConfig.mockResolvedValue(wrongConfig);
-
-      await expect(
-        controller.createAgent({
-          projectId: 'project-1',
-          profileId: 'profile-1',
-          name: 'New Agent',
-          providerConfigId: 'config-1',
-        }),
-      ).rejects.toThrow(BadRequestException);
-    });
-
-    it('throws BadRequestException when providerConfigId not found', async () => {
-      storage.getProfileProviderConfig.mockRejectedValue(new Error('Not found'));
-
-      await expect(
-        controller.createAgent({
-          projectId: 'project-1',
-          profileId: 'profile-1',
-          name: 'New Agent',
-          providerConfigId: 'nonexistent',
-        }),
-      ).rejects.toThrow(BadRequestException);
-    });
-
-    it('publishes agent.created event after successful create', async () => {
-      const createData = {
-        projectId: 'project-1',
-        profileId: 'profile-1',
-        name: 'New Agent',
-        providerConfigId: 'config-1',
-      };
-      storage.getProfileProviderConfig.mockResolvedValue(mockConfig);
-      storage.createAgent.mockResolvedValue({ ...mockAgent, ...createData });
-
-      await controller.createAgent(createData);
-
-      expect(eventsService.publish).toHaveBeenCalledWith('agent.created', {
-        agentId: mockAgent.id,
-        agentName: 'New Agent',
-        projectId: 'project-1',
-        profileId: 'profile-1',
-        providerConfigId: 'config-1',
-        actor: null,
-      });
-    });
-
-    it('swallows publish failure — agent still created', async () => {
-      const createData = {
-        projectId: 'project-1',
-        profileId: 'profile-1',
-        name: 'New Agent',
-        providerConfigId: 'config-1',
-      };
-      storage.getProfileProviderConfig.mockResolvedValue(mockConfig);
-      storage.createAgent.mockResolvedValue({ ...mockAgent, ...createData });
-      eventsService.publish.mockRejectedValueOnce(new Error('publish failed'));
-
-      const result = await controller.createAgent(createData);
-
-      expect(result.name).toBe('New Agent');
-      expect(eventsService.publish).toHaveBeenCalled();
-    });
-
     it('does not expose project-owner assignment through public creation', async () => {
       const createData = {
         projectId: 'project-1',
@@ -385,143 +290,19 @@ describe('AgentsController', () => {
         providerConfigId: 'config-1',
         isProjectOwner: true,
       };
-      storage.getProfileProviderConfig.mockResolvedValue(mockConfig);
-      storage.createAgent.mockResolvedValue({ ...mockAgent, name: createData.name });
+      agentLifecycle.create.mockResolvedValue({ ...mockAgent, name: createData.name });
 
       await controller.createAgent(createData);
 
-      expect(storage.createAgent).toHaveBeenCalledWith({
-        projectId: 'project-1',
-        profileId: 'profile-1',
-        name: 'New Agent',
-        providerConfigId: 'config-1',
-      });
-    });
-  });
-
-  describe('PUT /api/agents/:id', () => {
-    it.each([
-      { name: 'current profile', profileId: 'profile-1', patch: { providerConfigId: 'config-1' } },
-      {
-        name: 'new profile',
-        profileId: 'profile-2',
-        patch: { profileId: 'profile-2', providerConfigId: 'config-1' },
-      },
-    ])('validates provider config ownership against the $name', async ({ profileId, patch }) => {
-      storage.getAgent.mockResolvedValue(mockAgent);
-      storage.getProfileProviderConfig.mockResolvedValue({ ...mockConfig, profileId });
-      storage.updateAgentReportingWrites.mockResolvedValue({
-        agent: { ...mockAgent, ...patch },
-        writtenAgentIds: ['agent-1'],
-      });
-      const result = await controller.updateAgent('agent-1', patch);
-      expect(storage.getProfileProviderConfig).toHaveBeenCalledWith('config-1');
-      expect(storage.updateAgentReportingWrites).toHaveBeenCalledWith('agent-1', patch);
-      expect(result.providerConfigId).toBe('config-1');
-    });
-
-    it('throws BadRequestException when providerConfigId belongs to wrong profile', async () => {
-      const wrongConfig = { ...mockConfig, profileId: 'other-profile' };
-      storage.getAgent.mockResolvedValue(mockAgent);
-      storage.getProfileProviderConfig.mockResolvedValue(wrongConfig);
-
-      await expect(
-        controller.updateAgent('agent-1', { providerConfigId: 'config-1' }),
-      ).rejects.toThrow(BadRequestException);
-    });
-
-    it('returns the updated agent when the agent.updated publish fails', async () => {
-      storage.updateAgentReportingWrites.mockResolvedValue({
-        agent: { ...mockAgent, name: 'Renamed' },
-        writtenAgentIds: ['agent-1'],
-      });
-      eventsService.publish.mockRejectedValueOnce(new Error('publish failed'));
-
-      const result = await controller.patchAgent('agent-1', { name: 'Renamed' });
-
-      expect(result.name).toBe('Renamed');
-    });
-
-    it('publishes nothing when the write fails', async () => {
-      storage.updateAgentReportingWrites.mockRejectedValue(new Error('write failed'));
-
-      await expect(controller.updateAgent('agent-1', { name: 'Renamed' })).rejects.toThrow(
-        'write failed',
+      expect(agentLifecycle.create).toHaveBeenCalledWith(
+        {
+          projectId: 'project-1',
+          profileId: 'profile-1',
+          name: 'New Agent',
+          providerConfigId: 'config-1',
+        },
+        { actor: null },
       );
-      expect(eventsService.publish).not.toHaveBeenCalled();
-    });
-
-    // effortOverride mirrors modelOverride: set, clear via null, omit preserves,
-    // reject empty. Identical restart-requirement semantics for online agents
-    // (backend is pure persistence; restart is conveyed to the client elsewhere).
-  });
-
-  describe('DELETE /api/agents/:id', () => {
-    it('deletes an agent, cleans up presets, and publishes agent.deleted event', async () => {
-      storage.getAgent.mockResolvedValue(mockAgent);
-      storage.deleteAgent.mockResolvedValue(undefined);
-
-      await controller.deleteAgent('agent-1');
-
-      expect(storage.getAgent).toHaveBeenCalledWith('agent-1');
-      expect(storage.deleteAgent).toHaveBeenCalledWith('agent-1');
-      expect(settingsService.removeAgentFromProjectPresets).toHaveBeenCalledWith(
-        'project-1',
-        'Test Agent',
-      );
-      expect(eventsService.publish).toHaveBeenCalledWith('agent.deleted', {
-        agentId: 'agent-1',
-        agentName: 'Test Agent',
-        projectId: 'project-1',
-        actor: null,
-        teamId: null,
-        teamName: null,
-      });
-    });
-
-    it('preset cleanup is called after storage.deleteAgent, not before', async () => {
-      storage.getAgent.mockResolvedValue(mockAgent);
-      const callOrder: string[] = [];
-      storage.deleteAgent.mockImplementation(async () => {
-        callOrder.push('deleteAgent');
-      });
-      settingsService.removeAgentFromProjectPresets.mockImplementation(async () => {
-        callOrder.push('removeAgentFromProjectPresets');
-      });
-
-      await controller.deleteAgent('agent-1');
-
-      expect(callOrder).toEqual(['deleteAgent', 'removeAgentFromProjectPresets']);
-    });
-
-    it('does not call preset cleanup when storage.deleteAgent rejects', async () => {
-      storage.getAgent.mockResolvedValue(mockAgent);
-      storage.deleteAgent.mockRejectedValue(new Error('active session conflict'));
-
-      await expect(controller.deleteAgent('agent-1')).rejects.toThrow('active session conflict');
-      expect(settingsService.removeAgentFromProjectPresets).not.toHaveBeenCalled();
-      expect(eventsService.publish).not.toHaveBeenCalled();
-    });
-
-    it('rethrows cleanup failure and does not publish agent.deleted', async () => {
-      storage.getAgent.mockResolvedValue(mockAgent);
-      storage.deleteAgent.mockResolvedValue(undefined);
-      settingsService.removeAgentFromProjectPresets.mockRejectedValue(new Error('cleanup failed'));
-
-      await expect(controller.deleteAgent('agent-1')).rejects.toThrow('cleanup failed');
-      expect(eventsService.publish).not.toHaveBeenCalled();
-    });
-
-    it('still completes when event publish fails (best-effort)', async () => {
-      storage.getAgent.mockResolvedValue(mockAgent);
-      storage.deleteAgent.mockResolvedValue(undefined);
-      eventsService.publish.mockRejectedValueOnce(new Error('publish failed'));
-
-      await controller.deleteAgent('agent-1');
-
-      expect(storage.deleteAgent).toHaveBeenCalledWith('agent-1');
-      expect(settingsService.removeAgentFromProjectPresets).toHaveBeenCalled();
-      expect(eventsService.publish).toHaveBeenCalled();
     });
   });
 
@@ -567,10 +348,10 @@ describe('AgentsController', () => {
             { expectedAgentId: 'agent-1', admit: expect.any(Function) },
           );
         else expect(sessionsService.terminateSession).not.toHaveBeenCalled();
-        expect(mockSessionRuntime.launch).toHaveBeenCalledWith({
-          agentId: 'agent-1',
-          projectId: 'project-1',
-        });
+        expect(mockSessionRuntime.launch).toHaveBeenCalledWith(
+          { agentId: 'agent-1', projectId: 'project-1' },
+          undefined,
+        );
         expect(result.terminateStatus).toBe(status);
         if (error) {
           expect(result.terminateWarning).toContain('Previous session may still be running');
@@ -602,18 +383,6 @@ describe('AgentsController', () => {
       await expect(controller.restartAgent('agent-1', { projectId: 'project-1' })).rejects.toThrow(
         BadRequestException,
       );
-    });
-
-    it('does not use outer withAgentLock (launchSession handles locking internally)', async () => {
-      storage.getAgent.mockResolvedValue(mockAgent);
-      sessionsService.listActiveSessions.mockResolvedValue([]);
-      mockSessionRuntime.launch.mockResolvedValue(mockNewSession);
-
-      await controller.restartAgent('agent-1', { projectId: 'project-1' });
-
-      // Controller no longer wraps with withAgentLock - launchSession() has internal locking
-      // This prevents deadlock from nested non-reentrant locks
-      expect(sessionCoordinator.withAgentLock).not.toHaveBeenCalled();
     });
   });
 });

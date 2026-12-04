@@ -174,9 +174,10 @@ describe('CloudTunnelModule', () => {
     const socket = mockSockets[0];
     const onMessage = socket.on.mock.calls.find(([event]) => event === 'message')![1] as (
       data: Buffer,
-    ) => Promise<void>;
+    ) => void;
 
-    await onMessage(Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'nonce', ts: 'ts' })));
+    onMessage(Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'nonce', ts: 'ts' })));
+    await jest.advanceTimersByTimeAsync(0);
 
     const attest = JSON.parse(socket.send.mock.calls[0][0]);
     expect(attest).toMatchObject({

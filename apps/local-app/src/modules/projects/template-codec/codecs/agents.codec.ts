@@ -13,17 +13,23 @@
  * (the profiles codec writes the latter two) and writes `agentIdMap` + `agentNameToId`.
  */
 import { ValidationError } from '../../../../common/errors/error-types';
-import { buildProviderConfigLookupKey } from '../../helpers/profile-mapping.helpers';
+import { resolveTemplateAgentBinding } from '../../helpers/template-agent-binding.helpers';
+import { agentNameKey } from '../../../storage/models/agent-name-key';
+import {
+  PlannedTemplateCodec,
+  sectionResult,
+  type CodecProgramRuntime,
+  type SectionProgram,
+} from '../section-program';
 import type { ImportContext } from '../import-context';
 import type {
   CodecApplyResult,
-  CodecApplyRuntime,
   ParsedTemplatePayload,
   PipelineMode,
-  TemplateSectionCodec,
 } from '../template-section-codec';
 
 type AgentsSection = ParsedTemplatePayload['agents'];
+type AgentPlan = Array<{ agent: AgentsSection[number]; nameKey: string }>;
 
 // --- Export build (moved from project-export.ts `buildExportAgents`). ---------------
 interface ExportAgentRow {
@@ -60,7 +66,7 @@ export function buildExportAgents(
   });
 }
 
-class AgentsCodec implements TemplateSectionCodec<AgentsSection> {
+class AgentsCodec extends PlannedTemplateCodec<AgentsSection, AgentPlan> {
   readonly declaration = {
     section: 'agents',
     reads: ['selectedProfilesByFamily', 'profileIdMap', 'selectionEligibleConfigLookupMap'],
@@ -78,12 +84,16 @@ class AgentsCodec implements TemplateSectionCodec<AgentsSection> {
     return [];
   }
 
-  async apply(
-    agents: AgentsSection,
+  protected prepare(agents: AgentsSection): AgentPlan {
+    return agents.map((agent) => ({ agent, nameKey: agentNameKey(agent.name) }));
+  }
+
+  protected *write(
+    agents: AgentPlan,
     ctx: ImportContext,
     _mode: PipelineMode,
-    rt: CodecApplyRuntime,
-  ): Promise<CodecApplyResult> {
+    rt: CodecProgramRuntime,
+  ): SectionProgram<CodecApplyResult> {
     const { projectId, storage } = rt;
     const agentProfileMap = ctx.get('selectedProfilesByFamily').agentProfileMap;
     const profileIdMap = ctx.get('profileIdMap');
@@ -93,65 +103,48 @@ class AgentsCodec implements TemplateSectionCodec<AgentsSection> {
     const eligibleConfigLookupMap = ctx.get('selectionEligibleConfigLookupMap');
 
     const agentIdMap: Record<string, string> = {};
-    const agentNameToId: Record<string, string> = {};
+    const agentNameToId = new Map<string, string>();
 
-    for (const agent of agents) {
-      const remappedProfileId = agentProfileMap.get(agent.id ?? '');
-      const oldProfileId = remappedProfileId ?? agent.profileId ?? '';
-      const newProfileId = oldProfileId ? profileIdMap[oldProfileId] : undefined;
-
-      if (!newProfileId) {
+    for (const { agent, nameKey } of agents) {
+      const binding = resolveTemplateAgentBinding(
+        agent,
+        agentProfileMap,
+        profileIdMap,
+        eligibleConfigLookupMap,
+        rt.applyPreservedRoster,
+      );
+      if (binding.status === 'profile_not_stored') {
         throw new ValidationError(`Profile mapping missing for agent ${agent.name}`, {
-          profileId: oldProfileId || null,
+          profileId: binding.sourceProfileId,
         });
       }
-
-      const agentWithConfig = agent as { providerConfigName?: string | null };
-      let providerConfigId: string | undefined;
-
-      if (agentWithConfig.providerConfigName) {
-        const lookupKey = buildProviderConfigLookupKey(
-          newProfileId,
-          agentWithConfig.providerConfigName,
-        );
-        providerConfigId = eligibleConfigLookupMap.get(lookupKey);
-      }
-
-      if (!providerConfigId && !rt.applyPreservedRoster) {
-        const profilePrefix = `${newProfileId}:`;
-        for (const [lookupKey, configId] of eligibleConfigLookupMap.entries()) {
-          if (lookupKey.startsWith(profilePrefix)) {
-            providerConfigId = configId;
-            break;
-          }
-        }
-      }
-
-      if (!providerConfigId) {
+      if (binding.status === 'no_selectable_config') {
         throw new ValidationError(`No provider config available for agent ${agent.name}`, {
-          profileId: newProfileId,
-          providerConfigName: agentWithConfig.providerConfigName || null,
+          profileId: binding.profileId,
+          providerConfigName: agent.providerConfigName || null,
         });
       }
 
-      const created = await storage.createAgent({
-        projectId,
-        name: agent.name,
-        profileId: newProfileId,
-        description: agent.description ?? null,
-        providerConfigId,
-        modelOverride: agent.modelOverride ?? null,
-        effortOverride: (agent as { effortOverride?: string | null }).effortOverride ?? null,
-        isProjectOwner: agent.isProjectOwner,
-      });
+      const created = yield* sectionResult(
+        storage.createAgent({
+          projectId,
+          name: agent.name,
+          profileId: binding.profileId,
+          description: agent.description ?? null,
+          providerConfigId: binding.config,
+          modelOverride: agent.modelOverride ?? null,
+          effortOverride: (agent as { effortOverride?: string | null }).effortOverride ?? null,
+          isProjectOwner: agent.isProjectOwner,
+        }),
+      );
 
-      const agentKey = agent.id || `name:${agent.name.trim().toLowerCase()}`;
+      const agentKey = agent.id || `name:${nameKey}`;
       agentIdMap[agentKey] = created.id;
-      agentNameToId[agent.name.trim().toLowerCase()] = created.id;
+      agentNameToId.set(nameKey, created.id);
     }
 
     ctx.set('agentIdMap', agentIdMap);
-    ctx.set('agentNameToId', agentNameToId);
+    ctx.set('agentNameToId', Object.fromEntries(agentNameToId));
 
     return { section: 'agents', log: { agents: agents.length } };
   }

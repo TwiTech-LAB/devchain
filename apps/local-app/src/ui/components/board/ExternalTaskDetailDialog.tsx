@@ -113,6 +113,7 @@ export function ExternalTaskDetailDialog({
     expectedLinkedEpicId,
   });
   const detail = enabled ? controller.detail.data : undefined;
+  const linkedEpicId = detail?.linkState.linked ? (detail.linkState.epicId ?? null) : null;
   const timeWriteScope = `${projectId ?? ''}:${provider}:${connectionEpoch ?? ''}:${taskId ?? ''}`;
   const [historyDisclosure, setHistoryDisclosure] = useState({
     scope: timeWriteScope,
@@ -407,11 +408,7 @@ export function ExternalTaskDetailDialog({
                   taskId={taskId}
                   projectId={projectId}
                   remoteScopeKey={detail.location.scopeKey}
-                  linkedEpicId={
-                    controller.identityAccepted && detail.linkState.linked
-                      ? (detail.linkState.epicId ?? null)
-                      : null
-                  }
+                  linkedEpicId={linkedEpicId}
                   connectionEpoch={connectionEpoch}
                   enabled={enabled && open}
                   identityAccepted={controller.identityAccepted}

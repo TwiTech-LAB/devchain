@@ -205,7 +205,7 @@ export class ExternalEstimateLogStorageDelegate
   /**
    * Exact-identity read of unassigned legacy history. It deliberately
    * targets only the reserved legacy owner; callers authorize the requesting
-   * project, current connection, and local link before acting on it.
+   * project, current connection, and link or pending operation before reading it.
    */
   async findUnassignedExternalEstimateLogCheckpoint(
     provider: ExternalEstimateLogIdentity['provider'],
@@ -517,7 +517,6 @@ export class ExternalEstimateLogStorageDelegate
     this.requireExpectedRevision(data.expectedRevision);
 
     return this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.assertCurrentLink(normalized);
       const state = this.requirePending(normalized, operationId);
       this.assertExpectedRevision(state, data.expectedRevision, normalized);
       if (state.pendingPhase === 'outcome_unknown') {
@@ -555,7 +554,6 @@ export class ExternalEstimateLogStorageDelegate
     }
 
     return this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.assertCurrentLink(normalized);
       const state = this.requirePending(normalized, operationId);
       this.assertExpectedRevision(state, data.expectedRevision, normalized);
       if (state.pendingResolution === data.resolution) {
@@ -583,7 +581,6 @@ export class ExternalEstimateLogStorageDelegate
     this.requireExpectedRevision(data.expectedRevision);
 
     return this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.assertCurrentLink(normalized);
       const state = this.requireState(normalized);
       if (state.pendingOperationId === null) {
         return state;
@@ -610,7 +607,6 @@ export class ExternalEstimateLogStorageDelegate
     this.requireExpectedRevision(data.expectedRevision);
 
     return this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.assertCurrentLink(normalized);
       const state = this.requireState(normalized);
       if (state.pendingOperationId === null) {
         return state;

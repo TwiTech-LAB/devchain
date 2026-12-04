@@ -20,13 +20,16 @@
 import { createWatchersFromPayloadWithHelper } from '../../helpers/project-runtime.helpers';
 import type { ScopeLookupMaps, WatcherTemplateInput } from '../../helpers/project-runtime.helpers';
 import type { StorageService } from '../../../storage/interfaces/storage.interface';
+import {
+  PlannedTemplateCodec,
+  type CodecProgramRuntime,
+  type SectionProgram,
+} from '../section-program';
 import type { ImportContext } from '../import-context';
 import type {
   CodecApplyResult,
-  CodecApplyRuntime,
   ParsedTemplatePayload,
   PipelineMode,
-  TemplateSectionCodec,
 } from '../template-section-codec';
 
 type WatchersSection = ParsedTemplatePayload['watchers'];
@@ -103,7 +106,7 @@ export async function buildExportWatchers(
   );
 }
 
-class WatchersCodec implements TemplateSectionCodec<WatchersSection> {
+class WatchersCodec extends PlannedTemplateCodec<WatchersSection, WatcherTemplateInput[]> {
   readonly declaration = {
     section: 'watchers',
     reads: ['agentNameToId', 'profileNameToId', 'selectedProfilesByFamily'],
@@ -121,12 +124,20 @@ class WatchersCodec implements TemplateSectionCodec<WatchersSection> {
     return [];
   }
 
-  async apply(
-    watchers: WatchersSection,
+  protected prepare(watchers: WatchersSection): WatcherTemplateInput[] {
+    return watchers.map((watcher) => ({
+      ...watcher,
+      scopeFilterKey: watcher.scopeFilterName?.trim().toLowerCase(),
+      idleAfterSeconds: watcher.idleAfterSeconds ?? 0,
+    }));
+  }
+
+  protected *write(
+    watchers: WatcherTemplateInput[],
     ctx: ImportContext,
     _mode: PipelineMode,
-    rt: CodecApplyRuntime,
-  ): Promise<CodecApplyResult> {
+    rt: CodecProgramRuntime,
+  ): SectionProgram<CodecApplyResult> {
     if (!rt.watchersService) {
       return { section: 'watchers', log: { watchers: 0, skipped: 'no watchersService' } };
     }
@@ -138,9 +149,9 @@ class WatchersCodec implements TemplateSectionCodec<WatchersSection> {
       profileNameRemapMap: ctx.get('selectedProfilesByFamily').profileNameRemapMap,
     };
 
-    const { created, watcherIdMap } = await createWatchersFromPayloadWithHelper(
+    const { created, watcherIdMap } = yield* createWatchersFromPayloadWithHelper(
       rt.projectId,
-      watchers as WatcherTemplateInput[],
+      watchers,
       maps,
       rt.watchersService,
     );

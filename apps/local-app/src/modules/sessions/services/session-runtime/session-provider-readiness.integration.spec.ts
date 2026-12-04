@@ -18,7 +18,7 @@ import { ChildProcessExecutor } from '../../../terminal/services/process-executo
 import { FakeProcessExecutor } from '../../../terminal/services/process-executor/fake-process-executor';
 import { createProjectWriteGateStub } from '../../../storage/write-gate/testing/project-write-gate.stub';
 import { createMockProvider } from '../../../../../test/factories/provider';
-import { ensureMcpReadiness } from './ensure-mcp-readiness';
+import { SessionProviderReadinessService } from './session-provider-readiness.service';
 
 const logCalls: unknown[][] = [];
 jest.mock('../../../../common/logging/logger', () => ({
@@ -41,6 +41,10 @@ mkdir -p "$home"
 file="$home/mcp.txt"
 touch "$file"
 if [ "$FAKE_CODEX_MODE" = "fail" ]; then echo "denied: $SENTINEL" >&2; echo "$SENTINEL"; exit 1; fi
+if [ "$FAKE_CODEX_MODE" = "fail-once" ] && [ ! -f "$home/failed-once" ]; then
+  touch "$home/failed-once"
+  exit 1
+fi
 held=
 if [ -n "$FAKE_CODEX_SLOW" ]; then
   if mkdir "$home.lock" 2>/dev/null; then held=1; else echo overlap >> "$FAKE_CODEX_SLOW"; fi
@@ -98,23 +102,66 @@ function createMcpStack(name: string, adapter: ProviderAdapter, binPath: string,
     factory as never,
     createProjectWriteGateStub() as never,
   );
-  return { provider, factory, registration, preflight, ensure };
+  const readiness = new SessionProviderReadinessService(
+    storage as never,
+    preflight,
+    ensure,
+    factory as never,
+    {} as never,
+    {} as never,
+  );
+  return { provider, registration, preflight, ensure, readiness };
 }
 type McpStack = ReturnType<typeof createMcpStack>;
 
-/** `ensureMcpReadiness` for the stack's provider, as a restore to it runs it. */
-const readiness = (stack: McpStack, project: string, configEnv: Record<string, string> | null) =>
-  ensureMcpReadiness({
-    storage: { getProviderEnvForProject: () => null },
-    preflightService: stack.preflight,
-    mcpEnsureService: stack.ensure,
-    launchRules: stack.factory.getAdapter(),
-    provider: stack.provider,
-    projectId: 'project-1',
-    projectRootPath: project,
-    configEnv,
-    requireProviderCheck: true,
+// UID 0 can write and search directories even when the mode bits deny it.
+const testDirectoryPermissions = process.getuid?.() === 0 ? it.skip.each : it.each;
+testDirectoryPermissions([
+  { access: 'write', mode: 0o555 },
+  { access: 'search', mode: 0o600 },
+])('rejects an existing .devchain directory without $access access', async ({ mode }) => {
+  const project = await mkdtemp(join(tmpdir(), 'preflight-devchain-access-'));
+  const devchainDir = join(project, '.devchain');
+  const previousEnv = jest.replaceProperty(process, 'env', {
+    ...process.env,
+    SKIP_PREFLIGHT: '0',
   });
+  try {
+    await mkdir(devchainDir, { mode });
+    const stack = createMcpStack('codex', new CodexAdapter(), '/bin/sh', project);
+    const { checks } = await stack.preflight.runChecks(project, {
+      session: {
+        providerOverride: stack.provider,
+        config: { id: 'config', options: null, env: null },
+        env: {},
+      },
+    });
+    expect(checks).toContainEqual(
+      expect.objectContaining({
+        name: '.devchain access',
+        status: 'fail',
+        message: expect.stringContaining('Cannot create/write'),
+      }),
+    );
+  } finally {
+    previousEnv.restore();
+    await chmod(devchainDir, 0o755).catch(() => undefined);
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+const readiness = (stack: McpStack, project: string, configEnv: Record<string, string> | null) =>
+  stack.readiness.check(
+    {
+      provider: stack.provider,
+      project: { id: 'project-1', rootPath: project },
+      configId: 'config',
+      options: null,
+      configEnv,
+      providerEnv: null,
+    },
+    { mode: 'restore', switching: true },
+  );
 
 /** The stack provider's MCP status in each preflight run, in order. */
 const mcpStatuses = async (stack: McpStack, runChecks: jest.SpyInstance) =>
@@ -125,7 +172,7 @@ const mcpStatuses = async (stack: McpStack, runChecks: jest.SpyInstance) =>
     }),
   );
 
-describe('ensureMcpReadiness in the destination config environment (Codex homes)', () => {
+describe('session provider readiness in the destination config environment (Codex homes)', () => {
   const saved = { ...process.env };
   const secret = 'sk-test-not-a-real-key';
   let root: string;
@@ -187,6 +234,50 @@ describe('ensureMcpReadiness in the destination config environment (Codex homes)
     expect(logged).not.toContain(secret);
   });
 
+  it('allows startup when the first CLI list fails and the repair makes the recheck pass', async () => {
+    await readiness(stack, project, { CODEX_HOME: configHome, FAKE_CODEX_MODE: 'fail-once' });
+
+    expect(await mcpStatuses(stack, runChecks)).toEqual(['fail', 'pass']);
+    expect(ensureMcp).toHaveBeenCalledTimes(1);
+    expect(await readFile(join(configHome, 'mcp.txt'), 'utf8')).toContain('devchain ' + endpoint());
+  });
+
+  it('checks only the provider env keys that this project gets', async () => {
+    const value = 'invalid\u0000value';
+    const check = (providerEnv: Record<string, string>) =>
+      stack.readiness.check(
+        {
+          provider: { ...stack.provider, env: { OTHER_PROJECT_KEY: value } },
+          project: { id: 'project-1', rootPath: project },
+          configId: 'config',
+          options: null,
+          configEnv: { CODEX_HOME: configHome },
+          providerEnv,
+        },
+        { mode: 'restore', switching: true },
+      );
+
+    await expect(check({})).resolves.toMatchObject({ provider: { id: stack.provider.id } });
+    await expect(check({ OTHER_PROJECT_KEY: value })).rejects.toMatchObject({
+      statusCode: 400,
+      details: { failedChecks: expect.stringContaining('Invalid provider env vars') },
+    });
+  });
+
+  it('reports invalid config env without starting the CLI or repairing MCP', async () => {
+    const list = jest.spyOn(stack.registration, 'listRegistrations');
+
+    await expect(
+      readiness(stack, project, { CODEX_HOME: 'invalid\u0000home' }),
+    ).rejects.toMatchObject({
+      statusCode: 400,
+      message: 'Preflight checks failed',
+      details: { failedChecks: expect.stringContaining('Invalid env vars') },
+    });
+    expect(list).not.toHaveBeenCalled();
+    expect(ensureMcp).not.toHaveBeenCalled();
+  });
+
   it.each(['fail', 'mismatch'])(
     'keeps child output of a session environment out of logs and errors (%s)',
     async (mode) => {
@@ -202,7 +293,7 @@ describe('ensureMcpReadiness in the destination config environment (Codex homes)
       );
 
       if (mode === 'fail') {
-        expect(error).toMatchObject({ message: 'MCP configuration failed after auto-ensure' });
+        expect(error).toMatchObject({ message: 'Preflight checks failed' });
       } else {
         expect(error).toBeNull();
       }
@@ -260,7 +351,7 @@ case "$1 $2" in
 esac
 `;
 
-describe('ensureMcpReadiness in the session launch environment (Copilot homes)', () => {
+describe('session provider readiness in the session launch environment (Copilot homes)', () => {
   const saved = { ...process.env };
   let root: string;
   let ambientHome: string;
@@ -318,18 +409,23 @@ describe('ensureMcpReadiness in the session launch environment (Copilot homes)',
     ]);
   });
 
-  it('refuses a config COPILOT_HOME before any check or write, and names no value', async () => {
-    const secretHome = join(root, 'secret-copilot-home');
+  it.each(['COPILOT_HOME', 'HOME'])(
+    'refuses a config %s before any check or write, and names no value',
+    async (key) => {
+      const secretHome = join(root, 'secret-copilot-home');
 
-    const refused = readiness(stack, project, { COPILOT_HOME: secretHome });
+      const refused = readiness(stack, project, { [key]: secretHome });
 
-    await expect(refused).rejects.toMatchObject({
-      message: expect.stringContaining('COPILOT_HOME is not supported for the copilot provider'),
-    });
-    const error = await refused.catch((failure: unknown) => failure);
-    expect(JSON.stringify([error, (error as Error).message, logCalls])).not.toContain(secretHome);
-    expect(runChecks).not.toHaveBeenCalled();
-    expect(ensureMcp).not.toHaveBeenCalled();
-    expect(await readdir(launchHome)).toEqual([]);
-  });
+      await expect(refused).rejects.toMatchObject({
+        message: expect.stringMatching(
+          new RegExp(`^${key} is not supported for the copilot provider`),
+        ),
+      });
+      const error = await refused.catch((failure: unknown) => failure);
+      expect(JSON.stringify([error, (error as Error).message, logCalls])).not.toContain(secretHome);
+      expect(runChecks).not.toHaveBeenCalled();
+      expect(ensureMcp).not.toHaveBeenCalled();
+      expect(await readdir(launchHome)).toEqual([]);
+    },
+  );
 });

@@ -12,6 +12,52 @@ describe('LocalStorageService provider catalog', () => {
     service = new LocalStorageService(database.db);
   });
   afterEach(() => sqlite.close());
+
+  describe.each([
+    {
+      kind: 'models',
+      create: (storage: LocalStorageService, providerId: string) =>
+        storage.createProviderModel({ providerId, name: 'shared' }),
+      bulk: (storage: LocalStorageService, providerId: string) =>
+        storage.bulkCreateProviderModels(providerId, ['shared']),
+      list: (storage: LocalStorageService, providerId: string) =>
+        storage.listProviderModelsByProvider(providerId),
+    },
+    {
+      kind: 'efforts',
+      create: (storage: LocalStorageService, providerId: string) =>
+        storage.createProviderEffort({ providerId, name: 'shared' }),
+      bulk: (storage: LocalStorageService, providerId: string) =>
+        storage.bulkCreateProviderEfforts(providerId, ['shared']),
+      list: (storage: LocalStorageService, providerId: string) =>
+        storage.listProviderEffortsByProvider(providerId),
+    },
+  ])('concurrent $kind writes', ({ create, bulk, list }) => {
+    // Neither a mocked client nor sequential calls can observe a SQLite transaction absorbing
+    // the independent request's write.
+    it('preserves the independent create when it is admitted first', async () => {
+      const { id } = await service.createProvider({ name: 'catalog' });
+
+      const [created, imported] = await Promise.all([create(service, id), bulk(service, id)]);
+
+      expect(imported).toEqual({ added: [], existing: ['shared'] });
+      await expect(list(service, id)).resolves.toEqual([created]);
+    });
+
+    it('leaves the imported row when the later independent create conflicts', async () => {
+      const { id } = await service.createProvider({ name: 'catalog' });
+
+      const imported = bulk(service, id);
+      const duplicate = create(service, id);
+      await expect(duplicate).rejects.toThrow(ConflictError);
+
+      await expect(imported).resolves.toEqual({ added: ['shared'], existing: [] });
+      await expect(list(service, id)).resolves.toEqual([
+        expect.objectContaining({ name: 'shared', position: 0 }),
+      ]);
+    });
+  });
+
   describe('LocalStorageService - provider models integration', () => {
     const createProvider = async (name: string) =>
       service.createProvider({

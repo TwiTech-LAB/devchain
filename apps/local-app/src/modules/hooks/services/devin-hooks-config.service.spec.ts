@@ -135,6 +135,11 @@ describe('DevinHooksConfigService', () => {
     const config = JSON.parse(await readFile(configPath(), 'utf-8'));
     config.hooks.Stop[0].description = 'user note';
     config.hooks.Stop[0].hooks.push({ type: 'command', command: '/u/stop.sh' });
+    // A user command that only mentions the relay script stays the user's.
+    config.hooks.Stop[0].hooks.push({
+      type: 'command',
+      command: '/usr/bin/logger "devchain-relay.sh finished"',
+    });
     config.hooks.Stop[0].hooks[0].timeout = 99;
     await writeFile(configPath(), JSON.stringify(config, null, 2));
 
@@ -147,6 +152,7 @@ describe('DevinHooksConfigService', () => {
         hooks: [
           { type: 'command', command: `"${relayPath()}"`, timeout: 2 },
           { type: 'command', command: '/u/stop.sh' },
+          { type: 'command', command: '/usr/bin/logger "devchain-relay.sh finished"' },
         ],
       },
     ]);

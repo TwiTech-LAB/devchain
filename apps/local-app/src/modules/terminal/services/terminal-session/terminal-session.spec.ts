@@ -16,260 +16,101 @@ function collectFrames(session: TerminalSession): FrameEvent[] {
 }
 
 describe('TerminalSession', () => {
-  describe('subscribe', () => {
-    it('adds client to subscribers and emits subscribed event', () => {
-      const session = createSession();
-      const frames = collectFrames(session);
+  it('adds a subscriber and emits subscribed', () => {
+    const session = createSession();
+    const frames = collectFrames(session);
 
-      session.subscribe('client-1');
+    session.subscribe('viewer');
 
-      expect(session.hasSubscriber('client-1')).toBe(true);
-      expect(frames.some((f) => f.type === 'subscribed')).toBe(true);
-    });
-
-    it('grants authority to first subscriber automatically', () => {
-      const session = createSession();
-      const frames = collectFrames(session);
-
-      session.subscribe('client-1');
-
-      expect(session.getAuthority()).toBe('client-1');
-      expect(frames.some((f) => f.type === 'focus_changed')).toBe(true);
-    });
-
-    it('does not override authority when second client subscribes', () => {
-      const session = createSession();
-
-      session.subscribe('client-1');
-      session.subscribe('client-2');
-
-      expect(session.getAuthority()).toBe('client-1');
-    });
+    expect(session.hasSubscriber('viewer')).toBe(true);
+    expect(frames).toEqual([
+      { type: 'subscribed', sessionId: session.sessionId, payload: { clientId: 'viewer' } },
+    ]);
   });
 
-  describe('claimAuthority (subscribe-before-focus)', () => {
-    it('rejects focus claim from non-subscriber', () => {
+  // The session unit tests exercise the owner election and report bookkeeping directly.
+  describe('geometry ownership', () => {
+    const size = { cols: 120, rows: 40 };
+    const ownerSize = { cols: 141, rows: 48 };
+
+    it.each([
+      { action: 'first subscriber', next: 'owner', dimensions: ownerSize },
+      { action: 'hand-over', next: 'sized', dimensions: size },
+      { action: 'hand-over without a sized viewer', next: null, dimensions: undefined },
+      { action: 'focus claim', next: 'sized', dimensions: size },
+      { action: 'focus claim without a size', next: 'dimensionless', dimensions: undefined },
+      { action: 'focus from an unknown viewer', next: 'owner', dimensions: undefined },
+      { action: 'latch', next: 'sized', dimensions: size },
+    ] as const)('$action returns the new owner size', ({ action, next, dimensions }) => {
       const session = createSession();
-
-      const result = session.claimAuthority('unknown-client');
-
-      expect(result.granted).toBe(false);
-    });
-
-    it('grants focus to subscribed client', () => {
-      const session = createSession();
-      session.subscribe('client-1');
-      session.subscribe('client-2');
-
-      const result = session.claimAuthority('client-2');
-
-      expect(result.granted).toBe(true);
-      expect(result.previousHolder).toBe('client-1');
-      expect(session.getAuthority()).toBe('client-2');
-    });
-
-    it('emits focus_changed on authority transfer', () => {
-      const session = createSession();
-      const frames = collectFrames(session);
-      session.subscribe('client-1');
-      session.subscribe('client-2');
-
-      session.claimAuthority('client-2');
-
-      const focusEvents = frames.filter((f) => f.type === 'focus_changed');
-      const lastFocus = focusEvents[focusEvents.length - 1];
-      expect((lastFocus.payload as { clientId: string }).clientId).toBe('client-2');
-    });
-  });
-
-  describe('claimInitialAuthority (subscribe-time latch)', () => {
-    it('grants when authority is unheld and does NOT emit focus_changed', () => {
-      const session = createSession();
-      const frames = collectFrames(session);
-
-      const granted = session.claimInitialAuthority('client-1');
-
-      expect(granted).toBe(true);
-      expect(session.getAuthority()).toBe('client-1');
-      expect(frames.filter((f) => f.type === 'focus_changed')).toHaveLength(0);
-    });
-
-    it('refuses and leaves authority untouched when already held', () => {
-      const session = createSession();
-      session.claimInitialAuthority('client-1');
-
-      const granted = session.claimInitialAuthority('client-2');
-
-      expect(granted).toBe(false);
-      expect(session.getAuthority()).toBe('client-1');
-    });
-
-    it('grants to a non-subscriber (deliberate exception vs claimAuthority)', () => {
-      const session = createSession();
-
-      // Not subscribed yet — the latch fires just before subscribe().
-      expect(session.hasSubscriber('client-1')).toBe(false);
-      expect(session.claimInitialAuthority('client-1')).toBe(true);
-      expect(session.getAuthority()).toBe('client-1');
-    });
-
-    it('resolves concurrent latch attempts to a single winner (interleaved subscribes)', () => {
-      const session = createSession();
-
-      const first = session.claimInitialAuthority('client-1');
-      const second = session.claimInitialAuthority('client-2');
-
-      expect(first).toBe(true);
-      expect(second).toBe(false);
-      expect(session.getAuthority()).toBe('client-1');
-    });
-
-    it('subscribe() no-ops its own grant for the latch winner (no duplicate focus_changed)', () => {
-      const session = createSession();
-      session.claimInitialAuthority('client-1');
-      const frames = collectFrames(session);
-
-      session.subscribe('client-1');
-
-      expect(session.getAuthority()).toBe('client-1');
-      expect(frames.filter((f) => f.type === 'focus_changed')).toHaveLength(0);
-    });
-
-    it('unsubscribe releases latched authority even without membership (disconnect safety)', () => {
-      const session = createSession();
-      session.claimInitialAuthority('client-1');
-
-      // Client latched then died before subscribe() ran — no membership, but authority clears.
-      session.unsubscribe('client-1');
-
-      expect(session.getAuthority()).toBeNull();
-    });
-  });
-
-  describe('notifyInitialAuthority (deferred grant forwarding)', () => {
-    it('emits exactly one focus_changed for the current authority holder', () => {
-      const session = createSession();
-      session.claimInitialAuthority('client-1');
-      const frames = collectFrames(session);
-
-      session.notifyInitialAuthority('client-1');
-
-      const focus = frames.filter((f) => f.type === 'focus_changed');
-      expect(focus).toHaveLength(1);
-      expect(focus[0].payload).toEqual(
-        expect.objectContaining({ clientId: 'client-1', granted: true }),
-      );
-    });
-
-    it('no-ops when the client no longer holds authority (voided by a steal/disconnect)', () => {
-      const session = createSession();
-      session.claimInitialAuthority('client-1');
-      const frames = collectFrames(session);
-
-      session.notifyInitialAuthority('client-2');
-
-      expect(frames.filter((f) => f.type === 'focus_changed')).toHaveLength(0);
-    });
-  });
-
-  describe('unsubscribe', () => {
-    it('removes client from subscribers', () => {
-      const session = createSession();
-      session.subscribe('client-1');
-
-      session.unsubscribe('client-1');
-
-      expect(session.hasSubscriber('client-1')).toBe(false);
-    });
-
-    it('transfers authority to next subscriber when authority holder leaves', () => {
-      const session = createSession();
-      session.subscribe('client-1');
-      session.subscribe('client-2');
-
-      session.unsubscribe('client-1');
-
-      expect(session.getAuthority()).toBe('client-2');
-    });
-
-    it('clears authority when last subscriber leaves', () => {
-      const session = createSession();
-      session.subscribe('client-1');
-
-      session.unsubscribe('client-1');
-
-      expect(session.getAuthority()).toBeNull();
-    });
-  });
-
-  describe('resize', () => {
-    it('rejects resize from non-authority client', () => {
-      const session = createSession();
-      session.subscribe('client-1');
-      session.subscribe('client-2');
-
-      const result = session.resize('client-2', { cols: 120, rows: 40 });
-
-      expect(result.applied).toBe(false);
-      expect(result.reason).toBe('not_authority');
-    });
-
-    it('rejects resize when dimensions unchanged', () => {
-      const session = createSession();
-      session.subscribe('client-1');
-
-      const result = session.resize('client-1', { cols: 80, rows: 24 });
-
-      expect(result.applied).toBe(false);
-      expect(result.reason).toBe('unchanged');
-    });
-
-    it('applies resize from authority client with dimension change', () => {
-      const session = createSession();
-      session.subscribe('client-1');
-
-      const result = session.resize('client-1', { cols: 120, rows: 40 });
-
-      expect(result.applied).toBe(true);
-      expect(result.ptyDimensions).toEqual({ cols: 120, rows: 40 });
-    });
-
-    it('debounces rapid resize calls', () => {
-      jest.useFakeTimers();
-      const session = createSession();
-      session.subscribe('client-1');
-
-      session.resize('client-1', { cols: 100, rows: 30 });
-      const second = session.resize('client-1', { cols: 120, rows: 40 });
-
-      expect(second.applied).toBe(false);
-      expect(second.reason).toBe('debounced');
-      expect(second.ptyDimensions).toEqual({ cols: 120, rows: 40 });
-
-      jest.runAllTimers();
-      expect(session.getDimensions()).toEqual({ cols: 120, rows: 40 });
-      jest.useRealTimers();
-    });
-
-    it('keeps restore resize when a shrink is pending', () => {
-      jest.useFakeTimers();
-      try {
-        const session = createSession();
-        session.subscribe('client-1');
-
-        const shrink = session.resize('client-1', { cols: 80, rows: 23 });
-        const restore = session.resize('client-1', { cols: 80, rows: 24 });
-
-        expect(shrink.ptyDimensions).toEqual({ cols: 80, rows: 23 });
-        expect(restore.applied).toBe(false);
-        expect(restore.reason).toBe('debounced');
-        expect(restore.ptyDimensions).toEqual({ cols: 80, rows: 24 });
-
-        jest.runAllTimers();
-        expect(session.getDimensions()).toEqual({ cols: 80, rows: 24 });
-      } finally {
-        jest.useRealTimers();
+      if (action !== 'latch') session.recordSubscribeDimensions('owner', ownerSize);
+      const initialSize = session.subscribe('owner');
+      session.subscribe('dimensionless');
+      if (action !== 'hand-over without a sized viewer') {
+        session.recordSubscribeDimensions('sized', size);
+        if (action !== 'latch') session.subscribe('sized');
       }
+      const frames = collectFrames(session);
+
+      const applied = {
+        'first subscriber': () => initialSize,
+        'hand-over': () => session.unsubscribe('owner'),
+        'hand-over without a sized viewer': () => session.unsubscribe('owner'),
+        'focus claim': () => session.claimAuthority('sized'),
+        'focus claim without a size': () => session.claimAuthority('dimensionless'),
+        'focus from an unknown viewer': () => session.claimAuthority('unknown'),
+        latch: () => session.claimInitialAuthority('sized'),
+      }[action]();
+
+      expect(applied).toEqual(dimensions);
+      expect(session.getAuthority()).toBe(next);
+      if (next !== null) expect(session.hasSubscriber(next)).toBe(true);
+      if (action === 'latch') expect(frames).toEqual([]);
+    });
+
+    it('records a passive viewer resize for hand-over', () => {
+      const session = createSession();
+      session.recordSubscribeDimensions('owner', size);
+      session.subscribe('owner');
+      session.subscribe('passive');
+      const passiveSize = { cols: 89, rows: 28 };
+
+      expect(session.resize('passive', passiveSize)).toBeUndefined();
+      expect(session.getAuthorityDimensions()).toEqual(size);
+      expect(session.unsubscribe('owner')).toEqual(passiveSize);
+    });
+
+    it.each([
+      { cols: 0, rows: 20 },
+      { cols: 100, rows: -1 },
+      { cols: 100.5, rows: 20 },
+      { cols: 100, rows: NaN },
+      { cols: Infinity, rows: 20 },
+    ])('ignores a report of $cols x $rows', (invalid) => {
+      const session = createSession();
+      session.recordSubscribeDimensions('owner', size);
+      session.subscribe('owner');
+
+      expect(session.resize('owner', invalid)).toBeUndefined();
+      expect(session.getReportedDimensions('owner')).toEqual(size);
+      session.recordSubscribeDimensions('pending', invalid);
+      expect(session.getReportedDimensions('pending')).toBeUndefined();
+    });
+
+    it('drops reports for departed viewers and ignores resizes before joining', () => {
+      const session = createSession();
+      session.recordSubscribeDimensions('pending', size);
+      session.unsubscribe('pending');
+      expect(session.getReportedDimensions('pending')).toBeUndefined();
+      expect(session.resize('pending', size)).toBeUndefined();
+      expect(session.getReportedDimensions('pending')).toBeUndefined();
+
+      session.recordSubscribeDimensions('owner', size);
+      session.subscribe('owner');
+      session.unsubscribe('owner');
+      expect(session.getReportedDimensions('owner')).toBeUndefined();
+      expect(session.getAuthority()).toBeNull();
+      expect(session.hasSubscriber('owner')).toBe(false);
     });
   });
 
@@ -392,22 +233,6 @@ describe('TerminalSession', () => {
       });
     });
 
-    it('does not record output activity during resize suppression', () => {
-      jest.useFakeTimers();
-      try {
-        const session = createSession();
-        session.subscribe('client-1');
-        session.resize('client-1', { cols: 100, rows: 30 });
-        jest.runOnlyPendingTimers();
-
-        session.pushFrame('provider response');
-
-        expect(session.getActivityState().lastDataAt).toBeNull();
-      } finally {
-        jest.useRealTimers();
-      }
-    });
-
     it('does not advance lastDataAt or busy for particle-only frames', () => {
       jest.useFakeTimers();
       try {
@@ -458,6 +283,7 @@ describe('TerminalSession', () => {
       expect(before.subscriberCount).toBe(0);
       expect(before.hasAuthority).toBe(false);
 
+      session.recordSubscribeDimensions('c1', { cols: 80, rows: 24 });
       session.subscribe('c1');
       session.subscribe('c2');
 
@@ -470,12 +296,14 @@ describe('TerminalSession', () => {
   describe('dispose', () => {
     it('clears all state', () => {
       const session = createSession();
+      session.recordSubscribeDimensions('c1', { cols: 80, rows: 24 });
       session.subscribe('c1');
       session.subscribe('c2');
 
       session.dispose();
 
       expect(session.hasSubscriber('c1')).toBe(false);
+      expect(session.getReportedDimensions('c1')).toBeUndefined();
       expect(session.getAuthority()).toBeNull();
       expect(session.getActivityState().subscriberCount).toBe(0);
     });

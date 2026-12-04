@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { asc, eq, inArray, sql } from 'drizzle-orm';
 import type {
   CreateIfMissingInput,
   CreateIfMissingResult,
@@ -11,41 +13,43 @@ import {
 import { NotFoundError, ValidationError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import { isSqliteUniqueConstraint, parseProviderConfigEnv } from '../helpers/storage-helpers';
+import { planProviderConfigPresetRename } from '../../../settings/local/project-preset-references';
+import { agentProfiles, agents, profileProviderConfigs, providers } from '../../db/schema';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 
 const logger = createLogger('ProfileProviderConfigStorageDelegate');
-
-export interface ProfileProviderConfigStorageDelegateDependencies {
-  getProfileProviderConfig: (id: string) => Promise<ProfileProviderConfig>;
-}
 
 export class ProfileProviderConfigStorageDelegate
   extends BaseStorageDelegate
   implements ProfileProviderConfigStorage
 {
-  constructor(
-    context: StorageDelegateContext,
-    private readonly dependencies: ProfileProviderConfigStorageDelegateDependencies,
-  ) {
+  constructor(context: StorageDelegateContext) {
     super(context);
   }
 
   async createProfileProviderConfig(
     data: CreateProfileProviderConfig,
   ): Promise<ProfileProviderConfig> {
-    const { randomUUID } = await import('crypto');
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.createProfileProviderConfigInTransaction(data),
+    );
+  }
+
+  createProfileProviderConfigInTransaction(
+    data: CreateProfileProviderConfig,
+  ): ProfileProviderConfig {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
-    const { profileProviderConfigs } = await import('../../db/schema');
-    const { eq, sql } = await import('drizzle-orm');
 
     // Calculate next position if not provided
     let position = data.position;
     if (position === undefined) {
-      const maxResult = await this.db
+      const maxResult = this.db
         .select({ maxPos: sql<number>`COALESCE(MAX(${profileProviderConfigs.position}), -1)` })
         .from(profileProviderConfigs)
-        .where(eq(profileProviderConfigs.profileId, data.profileId));
-      position = (maxResult[0]?.maxPos ?? -1) + 1;
+        .where(eq(profileProviderConfigs.profileId, data.profileId))
+        .get();
+      position = (maxResult?.maxPos ?? -1) + 1;
     }
 
     const config: ProfileProviderConfig = {
@@ -63,20 +67,23 @@ export class ProfileProviderConfigStorageDelegate
       updatedAt: now,
     };
 
-    await this.db.insert(profileProviderConfigs).values({
-      id: config.id,
-      profileId: config.profileId,
-      providerId: config.providerId,
-      name: config.name,
-      description: config.description,
-      options: config.options,
-      env: config.env ? JSON.stringify(config.env) : null,
-      model: config.model,
-      effort: config.effort,
-      position: config.position,
-      createdAt: config.createdAt,
-      updatedAt: config.updatedAt,
-    });
+    this.db
+      .insert(profileProviderConfigs)
+      .values({
+        id: config.id,
+        profileId: config.profileId,
+        providerId: config.providerId,
+        name: config.name,
+        description: config.description,
+        options: config.options,
+        env: config.env ? JSON.stringify(config.env) : null,
+        model: config.model,
+        effort: config.effort,
+        position: config.position,
+        createdAt: config.createdAt,
+        updatedAt: config.updatedAt,
+      })
+      .run();
 
     logger.info(
       { configId: config.id, profileId: config.profileId, position },
@@ -90,8 +97,8 @@ export class ProfileProviderConfigStorageDelegate
     const { profileProviderConfigs } = await import('../../db/schema');
     const { eq, and, sql } = await import('drizzle-orm');
 
-    return this.txRunner.runImmediateAsync(async () => {
-      const existing = await this.db
+    return this.txRunner.runImmediateQueued(() => {
+      const existing = this.db
         .select()
         .from(profileProviderConfigs)
         .where(
@@ -100,58 +107,51 @@ export class ProfileProviderConfigStorageDelegate
             eq(profileProviderConfigs.name, input.name),
           ),
         )
-        .limit(1);
+        .limit(1)
+        .get();
 
-      if (existing[0]) {
-        const row = existing[0];
-        const existingRow: ProfileProviderConfig = {
-          id: row.id,
-          profileId: row.profileId,
-          providerId: row.providerId,
-          name: row.name,
-          description: row.description,
-          options: row.options,
-          env: parseProviderConfigEnv(row.env, row.id, row.profileId),
-          model: row.model ?? null,
-          effort: row.effort ?? null,
-          position: row.position,
-          createdAt: row.createdAt,
-          updatedAt: row.updatedAt,
-        };
+      if (existing) {
         return {
           inserted: false,
           reason:
-            row.providerId === input.providerId
+            existing.providerId === input.providerId
               ? 'name_exists_same_provider'
               : 'name_exists_other_provider',
-          existingRow,
+          existingRow: this.mapConfigRow(existing),
         };
       }
 
-      const maxResult = await this.db
+      const maxResult = this.db
         .select({ maxPos: sql<number>`COALESCE(MAX(${profileProviderConfigs.position}), -1)` })
         .from(profileProviderConfigs)
-        .where(eq(profileProviderConfigs.profileId, input.profileId));
-      const nextPosition = (maxResult[0]?.maxPos ?? -1) + 1;
+        .where(eq(profileProviderConfigs.profileId, input.profileId))
+        .get();
+      const nextPosition = (maxResult?.maxPos ?? -1) + 1;
 
       const now = new Date().toISOString();
       const id = randomUUID();
 
       try {
-        await this.db.insert(profileProviderConfigs).values({
-          id,
-          profileId: input.profileId,
-          providerId: input.providerId,
-          name: input.name,
-          description: input.description ?? null,
-          options: input.options ?? null,
-          env: input.env ? JSON.stringify(input.env) : null,
-          model: input.model ?? null,
-          effort: input.effort ?? null,
-          position: nextPosition,
-          createdAt: now,
-          updatedAt: now,
-        });
+        // A caught constraint error can leave partial statement effects under SQLite's FAIL policy.
+        this.txRunner.runInSavepoint(() =>
+          this.db
+            .insert(profileProviderConfigs)
+            .values({
+              id,
+              profileId: input.profileId,
+              providerId: input.providerId,
+              name: input.name,
+              description: input.description ?? null,
+              options: input.options ?? null,
+              env: input.env ? JSON.stringify(input.env) : null,
+              model: input.model ?? null,
+              effort: input.effort ?? null,
+              position: nextPosition,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .run(),
+        );
 
         logger.info(
           { configId: id, profileId: input.profileId, position: nextPosition },
@@ -163,7 +163,7 @@ export class ProfileProviderConfigStorageDelegate
           throw insertError;
         }
 
-        const nameConflict = await this.db
+        const nameConflict = this.db
           .select()
           .from(profileProviderConfigs)
           .where(
@@ -172,35 +172,21 @@ export class ProfileProviderConfigStorageDelegate
               eq(profileProviderConfigs.name, input.name),
             ),
           )
-          .limit(1);
+          .limit(1)
+          .get();
 
-        if (nameConflict[0]) {
-          const row = nameConflict[0];
-          const existingRow: ProfileProviderConfig = {
-            id: row.id,
-            profileId: row.profileId,
-            providerId: row.providerId,
-            name: row.name,
-            description: row.description,
-            options: row.options,
-            env: parseProviderConfigEnv(row.env, row.id, row.profileId),
-            model: row.model ?? null,
-            effort: row.effort ?? null,
-            position: row.position,
-            createdAt: row.createdAt,
-            updatedAt: row.updatedAt,
-          };
+        if (nameConflict) {
           return {
             inserted: false,
             reason:
-              row.providerId === input.providerId
+              nameConflict.providerId === input.providerId
                 ? 'name_exists_same_provider'
                 : 'name_exists_other_provider',
-            existingRow,
+            existingRow: this.mapConfigRow(nameConflict),
           };
         }
 
-        const posConflict = await this.db
+        const posConflict = this.db
           .select()
           .from(profileProviderConfigs)
           .where(
@@ -209,9 +195,10 @@ export class ProfileProviderConfigStorageDelegate
               eq(profileProviderConfigs.position, nextPosition),
             ),
           )
-          .limit(1);
+          .limit(1)
+          .get();
 
-        if (posConflict[0]) {
+        if (posConflict) {
           return { inserted: false, reason: 'position_conflict' };
         }
 
@@ -221,19 +208,25 @@ export class ProfileProviderConfigStorageDelegate
   }
 
   async getProfileProviderConfig(id: string): Promise<ProfileProviderConfig> {
-    const { profileProviderConfigs } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const result = await this.db
+    return this.getProfileProviderConfigSync(id);
+  }
+
+  getProfileProviderConfigSync(id: string): ProfileProviderConfig {
+    const row = this.db
       .select()
       .from(profileProviderConfigs)
       .where(eq(profileProviderConfigs.id, id))
-      .limit(1);
+      .limit(1)
+      .get();
 
-    if (!result[0]) {
+    if (!row) {
       throw new NotFoundError('ProfileProviderConfig', id);
     }
 
-    const row = result[0];
+    return this.mapConfigRow(row);
+  }
+
+  private mapConfigRow(row: typeof profileProviderConfigs.$inferSelect): ProfileProviderConfig {
     return {
       id: row.id,
       profileId: row.profileId,
@@ -251,10 +244,11 @@ export class ProfileProviderConfigStorageDelegate
   }
 
   async listProfileProviderConfigsByProfile(profileId: string): Promise<ProfileProviderConfig[]> {
-    const { profileProviderConfigs, providers } = await import('../../db/schema');
-    const { eq, asc } = await import('drizzle-orm');
+    return this.listProfileProviderConfigsByProfileSync(profileId);
+  }
 
-    const results = await this.db
+  listProfileProviderConfigsByProfileSync(profileId: string): ProfileProviderConfig[] {
+    const results = this.db
       .select({
         config: profileProviderConfigs,
         providerName: providers.name,
@@ -262,52 +256,31 @@ export class ProfileProviderConfigStorageDelegate
       .from(profileProviderConfigs)
       .leftJoin(providers, eq(profileProviderConfigs.providerId, providers.id))
       .where(eq(profileProviderConfigs.profileId, profileId))
-      .orderBy(asc(profileProviderConfigs.position), asc(profileProviderConfigs.id));
+      .orderBy(asc(profileProviderConfigs.position), asc(profileProviderConfigs.id))
+      .all();
 
     return results.map((row) => ({
-      id: row.config.id,
-      profileId: row.config.profileId,
-      providerId: row.config.providerId,
+      ...this.mapConfigRow(row.config),
       providerName: row.providerName ?? row.config.providerId,
-      name: row.config.name,
-      description: row.config.description,
-      options: row.config.options,
-      env: parseProviderConfigEnv(row.config.env, row.config.id, row.config.profileId),
-      model: row.config.model ?? null,
-      effort: row.config.effort ?? null,
-      position: row.config.position,
-      createdAt: row.config.createdAt,
-      updatedAt: row.config.updatedAt,
     }));
   }
 
   async listProfileProviderConfigsByIds(ids: string[]): Promise<ProfileProviderConfig[]> {
+    return this.listProfileProviderConfigsByIdsSync(ids);
+  }
+
+  listProfileProviderConfigsByIdsSync(ids: string[]): ProfileProviderConfig[] {
     if (ids.length === 0) {
       return [];
     }
 
-    const { profileProviderConfigs } = await import('../../db/schema');
-    const { inArray } = await import('drizzle-orm');
-
-    const results = await this.db
+    const results = this.db
       .select()
       .from(profileProviderConfigs)
-      .where(inArray(profileProviderConfigs.id, ids));
+      .where(inArray(profileProviderConfigs.id, ids))
+      .all();
 
-    return results.map((row) => ({
-      id: row.id,
-      profileId: row.profileId,
-      providerId: row.providerId,
-      name: row.name,
-      description: row.description,
-      options: row.options,
-      env: parseProviderConfigEnv(row.env, row.id, row.profileId),
-      model: row.model ?? null,
-      effort: row.effort ?? null,
-      position: row.position,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    }));
+    return results.map((row) => this.mapConfigRow(row));
   }
 
   async listAllProfileProviderConfigs(): Promise<ProfileProviderConfig[]> {
@@ -335,44 +308,95 @@ export class ProfileProviderConfigStorageDelegate
     id: string,
     data: UpdateProfileProviderConfig,
   ): Promise<ProfileProviderConfig> {
-    const { profileProviderConfigs } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const now = new Date().toISOString();
+    const updated = await this.txRunner.runImmediateQueuedOrJoin(() => {
+      const current = this.db
+        .select({
+          config: profileProviderConfigs,
+          projectId: agentProfiles.projectId,
+          profileName: agentProfiles.name,
+        })
+        .from(profileProviderConfigs)
+        .leftJoin(agentProfiles, eq(agentProfiles.id, profileProviderConfigs.profileId))
+        .where(eq(profileProviderConfigs.id, id))
+        .get();
+      if (!current) throw new NotFoundError('ProfileProviderConfig', id);
+      this.writeGate?.assertWritable(current.projectId);
 
-    // Prepare update data with JSON serialization for env
-    const updateData: Record<string, unknown> = { updatedAt: now };
-    if (data.providerId !== undefined) {
-      updateData.providerId = data.providerId;
-    }
-    if (data.name !== undefined) {
-      updateData.name = data.name;
-    }
-    if (data.description !== undefined) {
-      updateData.description = data.description;
-    }
-    if (data.options !== undefined) {
-      updateData.options = data.options;
-    }
-    if (data.env !== undefined) {
-      updateData.env = data.env ? JSON.stringify(data.env) : null;
-    }
-    if (data.model !== undefined) {
-      updateData.model = data.model;
-    }
-    if (data.effort !== undefined) {
-      updateData.effort = data.effort;
-    }
-    if (data.position !== undefined) {
-      updateData.position = data.position;
-    }
+      const newName = data.name?.trim();
+      if (newName === '') {
+        throw new ValidationError('New provider config name cannot be empty or whitespace only', {
+          configId: id,
+          profileId: current.config.profileId,
+        });
+      }
 
-    await this.db
-      .update(profileProviderConfigs)
-      .set(updateData)
-      .where(eq(profileProviderConfigs.id, id));
+      const plan =
+        newName !== undefined && newName !== current.config.name.trim()
+          ? this.planPresetConfigRename(current, newName)
+          : undefined;
+      for (const projectId of plan?.projectIds ?? []) {
+        if (projectId !== current.projectId) this.writeGate?.assertWritable(projectId);
+      }
+
+      const { env, ...fields } = data;
+      const updated = this.db
+        .update(profileProviderConfigs)
+        .set({
+          ...fields,
+          ...(env !== undefined && { env: env ? JSON.stringify(env) : null }),
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(profileProviderConfigs.id, id))
+        .returning()
+        .get();
+      if (!updated) throw new NotFoundError('ProfileProviderConfig', id);
+
+      plan?.apply();
+      return this.mapConfigRow(updated);
+    });
 
     logger.info({ configId: id }, 'Updated profile provider config');
-    return this.dependencies.getProfileProviderConfig(id);
+    return updated;
+  }
+
+  private planPresetConfigRename(
+    current: {
+      config: typeof profileProviderConfigs.$inferSelect;
+      projectId: string | null;
+      profileName: string | null;
+    },
+    newName: string,
+  ): ReturnType<typeof planProviderConfigPresetRename> {
+    const { profileName } = current;
+    if (profileName === null) {
+      throw new NotFoundError('Agent profile', current.config.profileId);
+    }
+
+    const agentsByProject = new Map<string, string[]>();
+    if (current.projectId !== null) agentsByProject.set(current.projectId, []);
+    const profileAgents = this.db
+      .select({ projectId: agents.projectId, name: agents.name })
+      .from(agents)
+      .where(eq(agents.profileId, current.config.profileId))
+      .all();
+    for (const agent of profileAgents) {
+      const names = agentsByProject.get(agent.projectId);
+      if (names) names.push(agent.name);
+      else agentsByProject.set(agent.projectId, [agent.name]);
+    }
+
+    return planProviderConfigPresetRename(
+      this.rawClient,
+      { oldName: current.config.name, newName },
+      Array.from(agentsByProject, ([projectId, agentNames]) => ({
+        projectId,
+        agentNames,
+        profile:
+          projectId === current.projectId
+            ? { id: current.config.profileId, name: profileName }
+            : undefined,
+      })),
+    );
   }
 
   async deleteProfileProviderConfig(id: string): Promise<void> {
@@ -402,27 +426,30 @@ export class ProfileProviderConfigStorageDelegate
     const { profileProviderConfigs } = await import('../../db/schema');
     const { eq } = await import('drizzle-orm');
 
-    await this.txRunner.runImmediateAsync(async () => {
-      const configs = await this.db
+    await this.txRunner.runImmediateQueued(() => {
+      const configs = this.db
         .select({ position: profileProviderConfigs.position })
         .from(profileProviderConfigs)
-        .where(eq(profileProviderConfigs.profileId, profileId));
+        .where(eq(profileProviderConfigs.profileId, profileId))
+        .all();
 
       const maxPosition = Math.max(0, ...configs.map((c) => c.position ?? 0));
       const tempBase = maxPosition + 1000;
 
       for (let i = 0; i < configIds.length; i++) {
-        await this.db
+        this.db
           .update(profileProviderConfigs)
           .set({ position: tempBase + i })
-          .where(eq(profileProviderConfigs.id, configIds[i]));
+          .where(eq(profileProviderConfigs.id, configIds[i]))
+          .run();
       }
 
       for (let i = 0; i < configIds.length; i++) {
-        await this.db
+        this.db
           .update(profileProviderConfigs)
           .set({ position: i })
-          .where(eq(profileProviderConfigs.id, configIds[i]));
+          .where(eq(profileProviderConfigs.id, configIds[i]))
+          .run();
       }
     });
 

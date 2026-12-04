@@ -80,18 +80,7 @@ export class SettingsController {
 
     const parsed = AutoCleanStatusIdsSchema.parse(body);
 
-    // Get existing settings and merge
-    const currentSettings = this.settingsService.getSettings();
-    const existingMap = currentSettings.autoClean?.statusIds ?? {};
-
-    await this.settingsService.updateSettings({
-      autoClean: {
-        statusIds: {
-          ...existingMap,
-          [projectId]: parsed.statusIds,
-        },
-      },
-    });
+    await this.settingsService.setAutoCleanStatusIds(projectId, parsed.statusIds);
 
     return { statusIds: parsed.statusIds };
   }

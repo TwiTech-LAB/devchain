@@ -7,18 +7,26 @@
  * project-export until the export path is migrated. `build()` is therefore a placeholder.
  */
 import { extractTemplatePresets } from '../../helpers/profile-mapping.helpers';
+import { ALL_PROJECT_ROWS } from '../../helpers/project-list-options';
+import {
+  PlannedTemplateCodec,
+  sectionResult,
+  type CodecProgramRuntime,
+  type SectionProgram,
+} from '../section-program';
 import type { ImportContext } from '../import-context';
 import type {
   CodecApplyResult,
-  CodecApplyRuntime,
   ParsedTemplatePayload,
   PipelineMode,
-  TemplateSectionCodec,
 } from '../template-section-codec';
 
 type PresetsSection = ParsedTemplatePayload['presets'];
 
-class PresetsCodec implements TemplateSectionCodec<PresetsSection> {
+class PresetsCodec extends PlannedTemplateCodec<
+  PresetsSection,
+  ReturnType<typeof extractTemplatePresets>
+> {
   readonly declaration = {
     section: 'presets',
     reads: [],
@@ -36,28 +44,30 @@ class PresetsCodec implements TemplateSectionCodec<PresetsSection> {
     return [];
   }
 
-  async apply(
-    presets: PresetsSection,
+  protected prepare(presets: PresetsSection): ReturnType<typeof extractTemplatePresets> {
+    return extractTemplatePresets({ presets });
+  }
+
+  protected *write(
+    templatePresets: ReturnType<typeof extractTemplatePresets>,
     _ctx: ImportContext,
     _mode: PipelineMode,
-    rt: CodecApplyRuntime,
-  ): Promise<CodecApplyResult> {
+    rt: CodecProgramRuntime,
+  ): SectionProgram<CodecApplyResult> {
     if (!rt.settings) {
       return { section: 'presets', log: { skipped: 'no settings service' } };
     }
 
     const { projectId } = rt;
-    const options = { limit: Number.MAX_SAFE_INTEGER };
-    const [agents, teams] = await Promise.all([
-      rt.storage.listAgents(projectId, options),
-      rt.teamsService?.listTeams(projectId, options),
-    ]);
-    const templatePresets = extractTemplatePresets({ presets });
-    await rt.settings.mergeProjectTemplatePresets(
-      projectId,
-      templatePresets,
-      agents.items.map(({ name }) => name),
-      teams?.items.map(({ name }) => name),
+    const agents = yield* sectionResult(rt.storage.listAgents(projectId, ALL_PROJECT_ROWS));
+    const teams = yield* sectionResult(rt.teamsService?.listTeams(projectId, ALL_PROJECT_ROWS));
+    yield* sectionResult(
+      rt.settings.mergeProjectTemplatePresets(
+        projectId,
+        templatePresets,
+        agents.items.map(({ name }) => name),
+        teams?.items.map(({ name }) => name),
+      ),
     );
     return { section: 'presets', log: { presets: templatePresets.length, action: 'merged' } };
   }

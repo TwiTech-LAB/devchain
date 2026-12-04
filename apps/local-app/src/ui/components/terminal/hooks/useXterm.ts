@@ -101,6 +101,7 @@ export function useXterm(
   isAuthorityRef?: React.MutableRefObject<boolean>,
   suppressCtrlCWithSelectionRef?: React.MutableRefObject<boolean>,
   onClipboardFiles?: (paste: ClipboardFilePaste) => void,
+  onInputAuthorityClaim?: () => void,
 ) {
   useEffect(() => {
     // C1: Clamp scrollbackLines to valid range before using
@@ -214,7 +215,8 @@ export function useXterm(
     const claimAuthorityForInputIntent = () => {
       if (inputMode !== 'tty' || !activeSocket.connected) return;
       if (isSubscribedRef?.current !== true || isAuthorityRef?.current !== false) return;
-      activeSocket.emit('terminal:focus', { sessionId });
+      if (onInputAuthorityClaim) onInputAuthorityClaim();
+      else activeSocket.emit('terminal:focus', { sessionId });
     };
     const clipboardPaste =
       onClipboardFiles &&
@@ -559,6 +561,7 @@ export function useXterm(
     isAuthorityRef,
     suppressCtrlCWithSelectionRef,
     onClipboardFiles,
+    onInputAuthorityClaim,
   ]);
 
   // Live theme update — runs independently of the initialization effect so

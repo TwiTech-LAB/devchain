@@ -6,6 +6,7 @@ import { createTestDatabase } from '../../../../common/test/test-database.helper
 import type { SettingsDto } from '../../dtos/settings.dto';
 import { SettingsService } from '../../services/settings.service';
 import { LocalStorageService } from '../../../storage/local/local-storage.service';
+import { TransactionRunner } from '../../../storage/db/transaction-runner';
 import { ProjectWriteGate } from '../../../storage/write-gate/project-write-gate';
 import { TeamsStore } from '../../../teams/storage/teams.store';
 
@@ -175,6 +176,16 @@ describe('Direct project writer admission', () => {
       () =>
         settings.updateSettings({ projectId: blockedId, initialSessionPromptId: 'changed-prompt' }),
     ],
+    ['auto-clean statuses', () => settings.setAutoCleanStatusIds(blockedId, [])],
+    ['project message pool', () => settings.setProjectPoolSettings(blockedId, null)],
+    [
+      'composite settings',
+      () =>
+        settings.setProjectSettings(blockedId, {
+          autoCleanStatusIds: [],
+          epicAssignedTemplate: 'Blocked',
+        }),
+    ],
     ['replace presets', () => settings.setProjectPresets(blockedId, [])],
     ['clear presets', () => settings.clearProjectPresets(blockedId)],
     [
@@ -188,17 +199,6 @@ describe('Direct project writer admission', () => {
     ['delete preset', () => settings.deleteProjectPreset(blockedId, 'Base')],
     ['set active preset', () => settings.setProjectActivePreset(blockedId, 'Changed')],
     ['clear active preset', () => settings.setProjectActivePreset(blockedId, null)],
-    ['remove preset agent', () => settings.removeAgentFromProjectPresets(blockedId, 'Bot')],
-    [
-      'rename preset provider config',
-      () =>
-        settings.renameProviderConfigInProjectPresets(blockedId, {
-          profileId: 'profile',
-          oldName: 'default',
-          newName: 'Changed',
-          agents: [{ name: 'Bot', profileId: 'profile' }],
-        }),
-    ],
     [
       'set registry metadata',
       () =>
@@ -237,6 +237,26 @@ describe('Direct project writer admission', () => {
     ).rejects.toThrow(ProjectFrozenError);
 
     expect(createAgentFn).not.toHaveBeenCalled();
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('checks admission after queued settings writes acquire their transaction', async () => {
+    const runner = new TransactionRunner(database.sqlite);
+    const before = snapshot();
+    const blocker = runner.runImmediateQueued(() => gate.markFrozen(writableId, stamp));
+
+    const writes = [
+      settings.setAutoCleanStatusIds(writableId, [blockedId]),
+      settings.setProjectPoolSettings(writableId, { enabled: false }),
+      settings.setProjectTemplateMetadata(writableId, { ...metadata, installedVersion: '2.0.0' }),
+      settings.updateSettings({ projectId: writableId, initialSessionPromptId: null }),
+      settings.setProjectSettings(writableId, { autoCleanStatusIds: [blockedId] }),
+      settings.setProjectPresets(writableId, []),
+      settings.setProjectActivePreset(writableId, 'Changed'),
+    ];
+
+    await Promise.all(writes.map((write) => expect(write).rejects.toThrow(ProjectFrozenError)));
+    await blocker;
     expect(snapshot()).toEqual(before);
   });
 

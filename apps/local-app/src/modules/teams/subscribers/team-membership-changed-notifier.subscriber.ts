@@ -64,9 +64,7 @@ export class TeamMembershipChangedNotifierSubscriber {
           projectId: payload.projectId,
           senderName: 'System',
         },
-        source === 'team.member.added'
-          ? { submitKeys: ['Enter'], requireActiveSession: true }
-          : { submitKeys: ['Enter'] },
+        { submitKeys: ['Enter'], requireActiveSession: true },
       );
 
       this.logger.log(

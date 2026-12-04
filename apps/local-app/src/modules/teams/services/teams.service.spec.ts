@@ -8,6 +8,7 @@ import {
   ProjectRemoteError,
 } from '../../../common/errors/error-types';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
+import { AgentHasRunningSessionsError } from '../../storage/models/agent-errors';
 import type {
   Agent,
   AgentProfile,
@@ -17,6 +18,7 @@ import type {
 } from '../../storage/models/domain.models';
 import { TeamsStore } from '../storage/teams.store';
 import { TeamsService } from './teams.service';
+import { AgentLifecycleService } from './agent-lifecycle.service';
 import { EventsService } from '../../events/services/events.service';
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SessionLifecycleFacade } from '../../sessions/services/session-lifecycle-facade.service';
@@ -24,7 +26,6 @@ import { ActiveSessionLookup } from '../../sessions/services/active-session-look
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { MessageEnqueueService } from '../../sessions/services/message-enqueue.service';
 import { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
-import { SettingsService } from '../../settings/services/settings.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 import type { ActiveSessionInfo } from '../../session-terminal-runtime/dtos/active-session-info.dto';
@@ -113,19 +114,23 @@ describe('TeamsService', () => {
   let teamsStore: jest.Mocked<TeamsStore>;
   let storageService: {
     getAgent: jest.Mock;
+    getAgentSync: jest.Mock;
     getProject: jest.Mock;
     listAgents: jest.Mock;
     getAgentProfile: jest.Mock;
+    getAgentProfileSync: jest.Mock;
     createAgent: jest.Mock;
+    createAgentInTransaction: jest.Mock;
     deleteAgent: jest.Mock;
     disableAgent: jest.Mock;
     enableAgent: jest.Mock;
     isAgentDisabled: jest.Mock;
     getProfileProviderConfig: jest.Mock;
+    getProfileProviderConfigSync: jest.Mock;
     listProfileProviderConfigsByProfile: jest.Mock;
     listProviderModelsByProviderIds: jest.Mock;
     listProviderEffortsByProviderIds: jest.Mock;
-    updateAgent: jest.Mock;
+    updateAgentReportingWrites: jest.Mock;
   };
   let eventsService: {
     publish: jest.Mock;
@@ -133,11 +138,6 @@ describe('TeamsService', () => {
   let sessionsService: {
     listActiveSessions: jest.Mock;
     terminateSession: jest.Mock;
-  };
-  let settingsService: {
-    removeAgentFromProjectPresets: jest.Mock;
-    renameTeamInProjectPresets: jest.Mock;
-    removeTeamFromProjectPresets: jest.Mock;
   };
   let sessionLifecycle: jest.Mocked<
     Pick<SessionLifecycleFacade, 'restart' | 'terminate' | 'stopDisabledAgent'>
@@ -151,11 +151,13 @@ describe('TeamsService', () => {
 
   beforeEach(async () => {
     teamsStore = {
-      createTeam: jest.fn(),
+      createTeamInTransaction: jest.fn(),
+      runTeamWrite: jest.fn(async (write: () => unknown) => write()),
       getTeam: jest.fn(),
+      getTeamSync: jest.fn(),
       listTeams: jest.fn(),
       findTeamByExactName: jest.fn(),
-      updateTeam: jest.fn(),
+      updateTeamInTransaction: jest.fn(),
       deleteTeam: jest.fn(),
       listTeamsByAgent: jest.fn(),
       getTeamLeadTeams: jest.fn(),
@@ -167,14 +169,25 @@ describe('TeamsService', () => {
 
     storageService = {
       getAgent: jest.fn(),
+      getAgentSync: jest.fn((id: string) =>
+        makeAgent(id, id === AGENT_OTHER_PROJECT ? 'other-project' : PROJECT_ID),
+      ),
       getProject: jest.fn().mockResolvedValue({ id: PROJECT_ID, name: 'Test Project' }),
       listAgents: jest.fn(),
       getAgentProfile: jest.fn(),
+      getAgentProfileSync: jest.fn((id: string) =>
+        makeProfile(id, id === PROFILE_OTHER_PROJECT ? 'other-project' : PROJECT_ID),
+      ),
       createAgent: jest.fn(),
-      deleteAgent: jest.fn().mockResolvedValue(undefined),
+      createAgentInTransaction: jest.fn(),
+      deleteAgent: jest.fn().mockImplementation(async (id: string) => ({
+        agent: makeAgent(id),
+        memberTeams: [],
+      })),
       disableAgent: jest.fn(),
       enableAgent: jest.fn(),
       isAgentDisabled: jest.fn(),
+      getProfileProviderConfigSync: jest.fn((id: string) => ({ id, profileId: PROFILE_A })),
       getProfileProviderConfig: jest.fn().mockImplementation((id: string) => {
         // Default: config belongs to PROFILE_A
         return Promise.resolve({ id, profileId: PROFILE_A, name: `config-${id}` });
@@ -182,7 +195,7 @@ describe('TeamsService', () => {
       listProfileProviderConfigsByProfile: jest.fn().mockResolvedValue([]),
       listProviderModelsByProviderIds: jest.fn().mockResolvedValue([]),
       listProviderEffortsByProviderIds: jest.fn().mockResolvedValue([]),
-      updateAgent: jest.fn(),
+      updateAgentReportingWrites: jest.fn(),
     };
 
     // Default: all agents belong to PROJECT_ID
@@ -241,21 +254,15 @@ describe('TeamsService', () => {
     };
     gate = createProjectWriteGateStub();
 
-    settingsService = {
-      removeAgentFromProjectPresets: jest.fn().mockResolvedValue(undefined),
-      renameTeamInProjectPresets: jest.fn().mockResolvedValue(undefined),
-      removeTeamFromProjectPresets: jest.fn().mockResolvedValue(undefined),
-    };
-
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         { provide: ProjectWriteGate, useValue: gate },
         TeamsService,
+        AgentLifecycleService,
         { provide: TeamsStore, useValue: teamsStore },
         { provide: STORAGE_SERVICE, useValue: storageService },
         { provide: EventsService, useValue: eventsService },
         { provide: SessionsService, useValue: sessionsService },
-        { provide: SettingsService, useValue: settingsService },
         { provide: SessionLifecycleFacade, useValue: sessionLifecycle },
         { provide: ActiveSessionLookup, useValue: activeSessionLookup },
         { provide: MessageEnqueueService, useValue: messageEnqueue },
@@ -283,7 +290,7 @@ describe('TeamsService', () => {
   describe('createTeam', () => {
     it('creates a team when all validations pass', async () => {
       const expected = makeTeam();
-      teamsStore.createTeam.mockResolvedValue(expected);
+      teamsStore.createTeamInTransaction.mockReturnValue(expected);
 
       const result = await service.createTeam({
         projectId: PROJECT_ID,
@@ -293,13 +300,13 @@ describe('TeamsService', () => {
       });
 
       expect(result).toEqual(expected);
-      expect(teamsStore.createTeam).toHaveBeenCalledTimes(1);
-      expect(storageService.getAgent).toHaveBeenCalledTimes(2);
+      expect(teamsStore.createTeamInTransaction).toHaveBeenCalledTimes(1);
+      expect(storageService.getAgentSync).toHaveBeenCalledTimes(2);
     });
 
     it('allows creating a team without a lead', async () => {
       const expected = makeTeam({ teamLeadAgentId: null });
-      teamsStore.createTeam.mockResolvedValue(expected);
+      teamsStore.createTeamInTransaction.mockReturnValue(expected);
 
       const result = await service.createTeam({
         projectId: PROJECT_ID,
@@ -308,7 +315,7 @@ describe('TeamsService', () => {
       });
 
       expect(result).toEqual(expected);
-      expect(teamsStore.createTeam).toHaveBeenCalledWith(
+      expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({
           projectId: PROJECT_ID,
           name: 'Leadless Team',
@@ -316,12 +323,12 @@ describe('TeamsService', () => {
           memberAgentIds: [AGENT_A, AGENT_B],
         }),
       );
-      expect(storageService.getAgent).toHaveBeenCalledTimes(2);
+      expect(storageService.getAgentSync).toHaveBeenCalledTimes(2);
     });
 
     it('silently de-duplicates memberAgentIds before passing to store', async () => {
       const expected = makeTeam();
-      teamsStore.createTeam.mockResolvedValue(expected);
+      teamsStore.createTeamInTransaction.mockReturnValue(expected);
 
       await service.createTeam({
         projectId: PROJECT_ID,
@@ -330,18 +337,18 @@ describe('TeamsService', () => {
         memberAgentIds: [AGENT_A, AGENT_B, AGENT_A, AGENT_B],
       });
 
-      expect(teamsStore.createTeam).toHaveBeenCalledWith(
+      expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({
           memberAgentIds: [AGENT_A, AGENT_B],
         }),
       );
       // Only 2 unique agents validated
-      expect(storageService.getAgent).toHaveBeenCalledTimes(2);
+      expect(storageService.getAgentSync).toHaveBeenCalledTimes(2);
     });
 
     it('silently de-duplicates profileIds before passing to store', async () => {
       const expected = makeTeam();
-      teamsStore.createTeam.mockResolvedValue(expected);
+      teamsStore.createTeamInTransaction.mockReturnValue(expected);
 
       await service.createTeam({
         projectId: PROJECT_ID,
@@ -351,7 +358,7 @@ describe('TeamsService', () => {
         profileIds: [PROFILE_A, PROFILE_A, PROFILE_B],
       });
 
-      expect(teamsStore.createTeam).toHaveBeenCalledWith(
+      expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({
           profileIds: [PROFILE_A, PROFILE_B],
         }),
@@ -360,7 +367,7 @@ describe('TeamsService', () => {
 
     it('passes empty profileIds through without error', async () => {
       const expected = makeTeam();
-      teamsStore.createTeam.mockResolvedValue(expected);
+      teamsStore.createTeamInTransaction.mockReturnValue(expected);
 
       await service.createTeam({
         projectId: PROJECT_ID,
@@ -370,13 +377,15 @@ describe('TeamsService', () => {
         profileIds: [],
       });
 
-      expect(teamsStore.createTeam).toHaveBeenCalledWith(
+      expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({ profileIds: [] }),
       );
     });
 
     it('rejects when agent does not exist', async () => {
-      storageService.getAgent.mockRejectedValueOnce(new NotFoundError('Agent', 'missing'));
+      storageService.getAgentSync.mockImplementationOnce(() => {
+        throw new NotFoundError('Agent', 'missing');
+      });
 
       await expect(
         service.createTeam({
@@ -390,7 +399,7 @@ describe('TeamsService', () => {
 
     it('creates team with profileIds when they belong to same project', async () => {
       const expected = makeTeam();
-      teamsStore.createTeam.mockResolvedValue(expected);
+      teamsStore.createTeamInTransaction.mockReturnValue(expected);
 
       await service.createTeam({
         projectId: PROJECT_ID,
@@ -400,22 +409,22 @@ describe('TeamsService', () => {
         profileIds: [PROFILE_A, PROFILE_B],
       });
 
-      expect(teamsStore.createTeam).toHaveBeenCalledWith(
+      expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({
           profileIds: [PROFILE_A, PROFILE_B],
         }),
       );
-      expect(storageService.getAgentProfile).toHaveBeenCalledTimes(2);
+      expect(storageService.getAgentProfileSync).toHaveBeenCalledTimes(2);
     });
   });
 
   describe('createTeam capacity validation', () => {
     beforeEach(() => {
-      storageService.getAgent.mockImplementation(async (id: string) => ({
+      storageService.getAgentSync.mockImplementation((id: string) => ({
         ...makeAgent(id),
         projectId: PROJECT_ID,
       }));
-      teamsStore.createTeam.mockImplementation(async (data) => ({
+      teamsStore.createTeamInTransaction.mockImplementation((data) => ({
         ...makeTeam(),
         ...data,
         id: 'team-new',
@@ -436,14 +445,14 @@ describe('TeamsService', () => {
         teamLeadAgentId: AGENT_A,
       });
 
-      expect(teamsStore.createTeam).toHaveBeenCalledWith(
+      expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({ maxMembers: expected, maxConcurrentTasks: expected }),
       );
     });
 
     it('rejects when initial non-lead members exceed maxMembers', async () => {
       const agents = Array.from({ length: 7 }, (_, i) => `agent-${i}`);
-      storageService.getAgent.mockImplementation(async (id: string) => ({
+      storageService.getAgentSync.mockImplementation((id: string) => ({
         ...makeAgent(id),
         projectId: PROJECT_ID,
       }));
@@ -462,13 +471,13 @@ describe('TeamsService', () => {
 
   describe('updateTeam capacity validation', () => {
     beforeEach(() => {
-      teamsStore.getTeam.mockResolvedValue(
+      teamsStore.getTeamSync.mockReturnValue(
         makeTeamWithMembers({ maxMembers: 5, maxConcurrentTasks: 5 }, [
           makeMember('team-1', AGENT_A),
           makeMember('team-1', AGENT_B),
         ]),
       );
-      teamsStore.updateTeam.mockImplementation(async (_id, data) => ({
+      teamsStore.updateTeamInTransaction.mockImplementation((_id, data) => ({
         ...makeTeam(),
         ...data,
         maxMembers: data.maxMembers ?? 5,
@@ -477,7 +486,7 @@ describe('TeamsService', () => {
     });
 
     it('rejects lowering maxMembers below existing maxConcurrentTasks', async () => {
-      teamsStore.getTeam.mockResolvedValue(
+      teamsStore.getTeamSync.mockReturnValue(
         makeTeamWithMembers({ maxMembers: 5, maxConcurrentTasks: 4 }, [
           makeMember('team-1', AGENT_A),
           makeMember('team-1', AGENT_B),
@@ -490,12 +499,12 @@ describe('TeamsService', () => {
     });
 
     it('rejects expanding members past cap', async () => {
-      teamsStore.getTeam.mockResolvedValue(
+      teamsStore.getTeamSync.mockReturnValue(
         makeTeamWithMembers({ maxMembers: 2, maxConcurrentTasks: 2 }, [
           makeMember('team-1', AGENT_A),
         ]),
       );
-      storageService.getAgent.mockImplementation(async (id: string) => ({
+      storageService.getAgentSync.mockImplementation((id: string) => ({
         ...makeAgent(id),
         projectId: PROJECT_ID,
       }));
@@ -508,7 +517,7 @@ describe('TeamsService', () => {
     });
 
     it('publishes team.config.updated when capacity changes', async () => {
-      teamsStore.updateTeam.mockResolvedValue({
+      teamsStore.updateTeamInTransaction.mockReturnValue({
         ...makeTeam(),
         maxMembers: 8,
         maxConcurrentTasks: 5,
@@ -530,7 +539,7 @@ describe('TeamsService', () => {
     });
 
     it('publishes team.config.updated when only allowTeamLeadCreateAgents changes', async () => {
-      teamsStore.updateTeam.mockResolvedValue({
+      teamsStore.updateTeamInTransaction.mockReturnValue({
         ...makeTeam(),
         allowTeamLeadCreateAgents: false,
       });
@@ -548,7 +557,7 @@ describe('TeamsService', () => {
     });
 
     it('publishes single team.config.updated event when capacity and flag both change', async () => {
-      teamsStore.updateTeam.mockResolvedValue({
+      teamsStore.updateTeamInTransaction.mockReturnValue({
         ...makeTeam(),
         maxMembers: 8,
         allowTeamLeadCreateAgents: false,
@@ -568,7 +577,7 @@ describe('TeamsService', () => {
     });
 
     it('does not publish event when capacity unchanged', async () => {
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
 
       await service.updateTeam('team-1', { name: 'Renamed' });
 
@@ -579,7 +588,7 @@ describe('TeamsService', () => {
     });
 
     it('publishes team.member.added when new member is added', async () => {
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
 
       await service.updateTeam('team-1', {
         memberAgentIds: [AGENT_A, AGENT_B, AGENT_C],
@@ -600,7 +609,7 @@ describe('TeamsService', () => {
     });
 
     it('publishes team.member.removed when member is removed', async () => {
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
 
       await service.updateTeam('team-1', {
         memberAgentIds: [AGENT_A],
@@ -620,7 +629,7 @@ describe('TeamsService', () => {
     });
 
     it('does not publish member events when memberAgentIds is undefined', async () => {
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
 
       await service.updateTeam('team-1', { name: 'Renamed' });
 
@@ -635,7 +644,7 @@ describe('TeamsService', () => {
     });
 
     it('does not publish member events when members unchanged', async () => {
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
 
       await service.updateTeam('team-1', {
         memberAgentIds: [AGENT_A, AGENT_B],
@@ -725,10 +734,10 @@ describe('TeamsService', () => {
   describe('updateTeam', () => {
     beforeEach(() => {
       // Default: team exists with AGENT_A as lead and [AGENT_A, AGENT_B] as members
-      teamsStore.getTeam.mockResolvedValue(
+      teamsStore.getTeamSync.mockReturnValue(
         makeTeamWithMembers({}, [makeMember('team-1', AGENT_A), makeMember('team-1', AGENT_B)]),
       );
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
     });
 
     it('updates when all validations pass', async () => {
@@ -739,7 +748,7 @@ describe('TeamsService', () => {
       });
 
       expect(result).toBeDefined();
-      expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
         'team-1',
         expect.objectContaining({
           name: 'Updated',
@@ -766,22 +775,22 @@ describe('TeamsService', () => {
     });
 
     it('allows clearing the lead with explicit null', async () => {
-      teamsStore.updateTeam.mockResolvedValue(makeTeam({ teamLeadAgentId: null }));
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam({ teamLeadAgentId: null }));
 
       const result = await service.updateTeam('team-1', {
         teamLeadAgentId: null,
       });
 
       expect(result.teamLeadAgentId).toBeNull();
-      expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
         'team-1',
         expect.objectContaining({ teamLeadAgentId: null }),
       );
-      expect(storageService.getAgent).not.toHaveBeenCalled();
+      expect(storageService.getAgentSync).not.toHaveBeenCalled();
     });
 
     it('allows clearing the lead while replacing members', async () => {
-      teamsStore.updateTeam.mockResolvedValue(makeTeam({ teamLeadAgentId: null }));
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam({ teamLeadAgentId: null }));
 
       const result = await service.updateTeam('team-1', {
         teamLeadAgentId: null,
@@ -789,18 +798,18 @@ describe('TeamsService', () => {
       });
 
       expect(result.teamLeadAgentId).toBeNull();
-      expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
         'team-1',
         expect.objectContaining({
           teamLeadAgentId: null,
           memberAgentIds: [AGENT_B],
         }),
       );
-      expect(storageService.getAgent).toHaveBeenCalledWith(AGENT_B);
+      expect(storageService.getAgentSync).toHaveBeenCalledWith(AGENT_B);
     });
 
     it('throws NotFoundError for non-existent team', async () => {
-      teamsStore.getTeam.mockResolvedValue(null);
+      teamsStore.getTeamSync.mockReturnValue(null);
 
       await expect(service.updateTeam('missing', { name: 'X' })).rejects.toThrow(NotFoundError);
     });
@@ -810,7 +819,7 @@ describe('TeamsService', () => {
         memberAgentIds: [AGENT_A, AGENT_B, AGENT_A],
       });
 
-      expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
         'team-1',
         expect.objectContaining({
           memberAgentIds: [AGENT_A, AGENT_B],
@@ -823,7 +832,7 @@ describe('TeamsService', () => {
         profileIds: [PROFILE_A, PROFILE_A],
       });
 
-      expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
         'team-1',
         expect.objectContaining({
           profileIds: [PROFILE_A],
@@ -834,7 +843,7 @@ describe('TeamsService', () => {
     it('leaves existing profiles untouched when profileIds is not provided on update', async () => {
       await service.updateTeam('team-1', { name: 'Renamed' });
 
-      expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
         'team-1',
         expect.objectContaining({ profileIds: undefined }),
       );
@@ -845,13 +854,13 @@ describe('TeamsService', () => {
         profileIds: [PROFILE_A, PROFILE_B],
       });
 
-      expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
         'team-1',
         expect.objectContaining({
           profileIds: [PROFILE_A, PROFILE_B],
         }),
       );
-      expect(storageService.getAgentProfile).toHaveBeenCalledTimes(2);
+      expect(storageService.getAgentProfileSync).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -982,9 +991,10 @@ describe('TeamsService', () => {
         name: 'New Agent',
         description: 'Does stuff',
       };
-      teamsStore.createTeamAgentAtomicCapped.mockImplementation(async () => {
-        return createdAgent;
-      });
+      storageService.createAgentInTransaction.mockReturnValue(createdAgent);
+      teamsStore.createTeamAgentAtomicCapped.mockImplementation(async (opts) =>
+        opts.createAgentFn(),
+      );
     });
 
     it('creates agent successfully with single team', async () => {
@@ -1132,45 +1142,6 @@ describe('TeamsService', () => {
       });
 
       expect('agent' in result).toBe(true);
-    });
-
-    it('returns AGENT_NAME_EXISTS for duplicate name', async () => {
-      storageService.listAgents.mockResolvedValue({
-        items: [{ ...makeAgent(AGENT_A), name: 'New Agent' }],
-        total: 1,
-        limit: 10000,
-        offset: 0,
-      });
-
-      const result = await service.createTeamAgent(baseInput);
-
-      expect('error' in result).toBe(true);
-      expect((result as { error: { code: string } }).error.code).toBe('AGENT_NAME_EXISTS');
-    });
-
-    it('publishes agent.created with actor after createTeamAgent succeeds', async () => {
-      const result = await service.createTeamAgent(baseInput);
-
-      expect('agent' in result).toBe(true);
-      expect(eventsService.publish).toHaveBeenCalledWith('agent.created', {
-        agentId: expect.any(String),
-        agentName: 'New Agent',
-        projectId: PROJECT_ID,
-        profileId: PROFILE_A,
-        providerConfigId: 'config-1',
-        actor: { type: 'agent', id: AGENT_A },
-      });
-    });
-
-    it('swallows publish failure in createTeamAgent', async () => {
-      eventsService.publish.mockRejectedValueOnce(new Error('publish failed'));
-
-      const result = await service.createTeamAgent(baseInput);
-
-      expect('agent' in result).toBe(true);
-      const success = result as { agent: { id: string; name: string }; teamName: string };
-      expect(success.agent.name).toBe('New Agent');
-      expect(eventsService.publish).toHaveBeenCalled();
     });
 
     it('returns TEAM_LEAD_CREATION_DISABLED before cap-reached when both apply', async () => {
@@ -1357,17 +1328,17 @@ describe('TeamsService', () => {
 
     beforeEach(() => {
       // Setup: config-a1 and config-a2 belong to PROFILE_A, config-b1 belongs to PROFILE_B
-      storageService.getProfileProviderConfig.mockImplementation((id: string) => {
+      storageService.getProfileProviderConfigSync.mockImplementation((id: string) => {
         if (id === CONFIG_B1) {
-          return Promise.resolve({ id, profileId: PROFILE_B, name: `config-${id}` });
+          return { id, profileId: PROFILE_B, name: `config-${id}` };
         }
-        return Promise.resolve({ id, profileId: PROFILE_A, name: `config-${id}` });
+        return { id, profileId: PROFILE_A, name: `config-${id}` };
       });
     });
 
     describe('createTeam', () => {
       beforeEach(() => {
-        teamsStore.createTeam.mockResolvedValue(makeTeam());
+        teamsStore.createTeamInTransaction.mockReturnValue(makeTeam());
       });
 
       it('drops empty configIds entries (auto-revert)', async () => {
@@ -1379,7 +1350,7 @@ describe('TeamsService', () => {
           profileConfigSelections: [{ profileId: PROFILE_A, configIds: [] }],
         });
 
-        expect(teamsStore.createTeam).toHaveBeenCalledWith(
+        expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
           expect.objectContaining({
             profileConfigSelections: [],
           }),
@@ -1422,7 +1393,7 @@ describe('TeamsService', () => {
           ],
         });
 
-        expect(teamsStore.createTeam).toHaveBeenCalledWith(
+        expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
           expect.objectContaining({
             profileConfigSelections: [{ profileId: PROFILE_A, configIds: [CONFIG_A1] }],
           }),
@@ -1440,7 +1411,7 @@ describe('TeamsService', () => {
           ],
         });
 
-        expect(teamsStore.createTeam).toHaveBeenCalledWith(
+        expect(teamsStore.createTeamInTransaction).toHaveBeenCalledWith(
           expect.objectContaining({
             profileConfigSelections: [{ profileId: PROFILE_A, configIds: [CONFIG_A1, CONFIG_A2] }],
           }),
@@ -1450,14 +1421,14 @@ describe('TeamsService', () => {
 
     describe('updateTeam', () => {
       beforeEach(() => {
-        teamsStore.getTeam.mockResolvedValue(
+        teamsStore.getTeamSync.mockReturnValue(
           makeTeamWithMembers(
             {},
             [makeMember('team-1', AGENT_A), makeMember('team-1', AGENT_B)],
             [PROFILE_A, PROFILE_B],
           ),
         );
-        teamsStore.updateTeam.mockResolvedValue(makeTeam());
+        teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
       });
 
       it('uses effectiveProfileIds from current team when profileIds not provided', async () => {
@@ -1466,7 +1437,7 @@ describe('TeamsService', () => {
           profileConfigSelections: [{ profileId: PROFILE_B, configIds: [CONFIG_B1] }],
         });
 
-        expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+        expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
           'team-1',
           expect.objectContaining({
             profileConfigSelections: [{ profileId: PROFILE_B, configIds: [CONFIG_B1] }],
@@ -1482,7 +1453,7 @@ describe('TeamsService', () => {
           ],
         });
 
-        expect(teamsStore.updateTeam).toHaveBeenCalledWith(
+        expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledWith(
           'team-1',
           expect.objectContaining({
             profileConfigSelections: [{ profileId: PROFILE_A, configIds: [CONFIG_A1] }],
@@ -1495,7 +1466,7 @@ describe('TeamsService', () => {
           profileIds: [PROFILE_A, PROFILE_B],
         });
 
-        const storeCall = teamsStore.updateTeam.mock.calls[0];
+        const storeCall = teamsStore.updateTeamInTransaction.mock.calls[0];
         expect(storeCall[1].profileConfigSelections).toBeUndefined();
       });
 
@@ -1541,11 +1512,10 @@ describe('TeamsService', () => {
       storageService.getAgentProfile.mockResolvedValue(makeProfile(PROFILE_A));
       teamsStore.listProfilesForTeam.mockResolvedValue([PROFILE_A]);
       storageService.listAgents.mockResolvedValue({ items: [] });
-      teamsStore.createTeamAgentAtomicCapped.mockImplementation(async (opts) => {
-        const agent = await opts.createAgentFn();
-        return agent;
-      });
-      storageService.createAgent.mockImplementation(async (data) => ({
+      teamsStore.createTeamAgentAtomicCapped.mockImplementation(async (opts) =>
+        opts.createAgentFn(),
+      );
+      storageService.createAgentInTransaction.mockImplementation((data) => ({
         id: 'created-1',
         ...data,
         createdAt: '2026-01-01',
@@ -1594,13 +1564,6 @@ describe('TeamsService', () => {
       await expect(service.createTeamAgentForRest(baseInput)).rejects.toThrow(NotFoundError);
     });
 
-    it('throws ConflictError on duplicate agent name', async () => {
-      storageService.listAgents.mockResolvedValue({
-        items: [{ name: 'New Agent' }],
-      });
-      await expect(service.createTeamAgentForRest(baseInput)).rejects.toThrow(ConflictError);
-    });
-
     it('propagates NotFoundError when config does not exist', async () => {
       storageService.getProfileProviderConfig.mockRejectedValue(
         new NotFoundError('ProfileProviderConfig'),
@@ -1610,17 +1573,17 @@ describe('TeamsService', () => {
 
     it('description fallback: input > config > empty', async () => {
       await service.createTeamAgentForRest({ ...baseInput, description: 'Explicit' });
-      expect(storageService.createAgent).toHaveBeenCalledWith(
+      expect(storageService.createAgentInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({ description: 'Explicit' }),
       );
 
-      storageService.createAgent.mockClear();
+      storageService.createAgentInTransaction.mockClear();
       await service.createTeamAgentForRest({ ...baseInput });
-      expect(storageService.createAgent).toHaveBeenCalledWith(
+      expect(storageService.createAgentInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({ description: 'Config desc' }),
       );
 
-      storageService.createAgent.mockClear();
+      storageService.createAgentInTransaction.mockClear();
       storageService.getProfileProviderConfig.mockResolvedValue({
         id: CONFIG_ID,
         profileId: PROFILE_A,
@@ -1628,7 +1591,7 @@ describe('TeamsService', () => {
         description: null,
       });
       await service.createTeamAgentForRest({ ...baseInput });
-      expect(storageService.createAgent).toHaveBeenCalledWith(
+      expect(storageService.createAgentInTransaction).toHaveBeenCalledWith(
         expect.objectContaining({ description: '' }),
       );
     });
@@ -1982,44 +1945,10 @@ describe('TeamsService', () => {
           teamName: 'Test Team',
         },
       });
-      expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, { protectDisabled: true });
-      expect(settingsService.removeAgentFromProjectPresets).toHaveBeenCalledWith(
-        PROJECT_ID,
-        `Agent-${AGENT_B}`,
-      );
-    });
-
-    it('publishes both team.member.removed and agent.deleted events', async () => {
-      setupHappyPath();
-
-      await service.deleteTeamAgent({
-        leadAgentId: AGENT_A,
-        projectId: PROJECT_ID,
-        name: 'Agent-agent-b',
+      expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, {
+        presets: 'remove',
+        protectDisabled: true,
       });
-
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'team.member.removed',
-        expect.objectContaining({
-          teamId: 'team-1',
-          projectId: PROJECT_ID,
-          removedAgentId: AGENT_B,
-          projectName: 'Test Project',
-          recipientIds: [AGENT_A],
-          agentName: `Agent-${AGENT_B}`,
-          teamLeadAgentName: `Agent-${AGENT_A}`,
-        }),
-      );
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'agent.deleted',
-        expect.objectContaining({
-          agentId: AGENT_B,
-          projectId: PROJECT_ID,
-          actor: { type: 'agent', id: AGENT_A },
-          teamId: 'team-1',
-          teamName: 'Test Team',
-        }),
-      );
     });
 
     it('returns FORBIDDEN_NOT_TEAM_LEAD when caller leads no teams', async () => {
@@ -2204,7 +2133,10 @@ describe('TeamsService', () => {
         { source: 'team-management', reason: 'agent-deletion' },
         { expectedAgentId: AGENT_B },
       );
-      expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, { protectDisabled: true });
+      expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, {
+        presets: 'remove',
+        protectDisabled: true,
+      });
     });
 
     it('proceeds to delete even when session termination fails', async () => {
@@ -2218,15 +2150,16 @@ describe('TeamsService', () => {
         name: `Agent-${AGENT_B}`,
       });
 
-      expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, { protectDisabled: true });
+      expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, {
+        presets: 'remove',
+        protectDisabled: true,
+      });
       expect(result).toHaveProperty('result');
     });
 
-    it('returns AGENT_HAS_RUNNING_SESSIONS on ConflictError from storage', async () => {
+    it('returns AGENT_HAS_RUNNING_SESSIONS when storage rejects a running-session delete', async () => {
       setupHappyPath();
-      storageService.deleteAgent.mockRejectedValue(
-        new ConflictError('Cannot delete agent: 1 active session(s)'),
-      );
+      storageService.deleteAgent.mockRejectedValue(new AgentHasRunningSessionsError(AGENT_B, 1));
 
       const result = await service.deleteTeamAgent({
         leadAgentId: AGENT_A,
@@ -2261,72 +2194,6 @@ describe('TeamsService', () => {
       });
 
       expect(result).toHaveProperty('result');
-    });
-
-    it('does not call preset cleanup when storage.deleteAgent rejects (ConflictError)', async () => {
-      setupHappyPath();
-      storageService.deleteAgent.mockRejectedValue(
-        new ConflictError('Cannot delete agent: 1 active session(s)'),
-      );
-
-      await service.deleteTeamAgent({
-        leadAgentId: AGENT_A,
-        projectId: PROJECT_ID,
-        name: `Agent-${AGENT_B}`,
-      });
-
-      expect(settingsService.removeAgentFromProjectPresets).not.toHaveBeenCalled();
-    });
-
-    it('does not call preset cleanup when storage.deleteAgent throws unexpected error', async () => {
-      setupHappyPath();
-      storageService.deleteAgent.mockRejectedValue(new Error('Unexpected DB failure'));
-
-      await expect(
-        service.deleteTeamAgent({
-          leadAgentId: AGENT_A,
-          projectId: PROJECT_ID,
-          name: `Agent-${AGENT_B}`,
-        }),
-      ).rejects.toThrow('Unexpected DB failure');
-
-      expect(settingsService.removeAgentFromProjectPresets).not.toHaveBeenCalled();
-    });
-
-    it('rethrows cleanup failure and does not publish events', async () => {
-      setupHappyPath();
-      settingsService.removeAgentFromProjectPresets.mockRejectedValue(
-        new Error('settings cleanup failed'),
-      );
-
-      await expect(
-        service.deleteTeamAgent({
-          leadAgentId: AGENT_A,
-          projectId: PROJECT_ID,
-          name: `Agent-${AGENT_B}`,
-        }),
-      ).rejects.toThrow('settings cleanup failed');
-
-      expect(eventsService.publish).not.toHaveBeenCalled();
-    });
-
-    it('preset cleanup is called after storage.deleteAgent, not before', async () => {
-      setupHappyPath();
-      const callOrder: string[] = [];
-      storageService.deleteAgent.mockImplementation(async () => {
-        callOrder.push('deleteAgent');
-      });
-      settingsService.removeAgentFromProjectPresets.mockImplementation(async () => {
-        callOrder.push('removeAgentFromProjectPresets');
-      });
-
-      await service.deleteTeamAgent({
-        leadAgentId: AGENT_A,
-        projectId: PROJECT_ID,
-        name: `Agent-${AGENT_B}`,
-      });
-
-      expect(callOrder).toEqual(['deleteAgent', 'removeAgentFromProjectPresets']);
     });
   });
 
@@ -2428,24 +2295,6 @@ describe('TeamsService', () => {
       storageService.createAgent.mockResolvedValue(makeAgent('new-id'));
     });
 
-    it('creates a standalone agent (teamId-less) and publishes agent.created with actor:null', async () => {
-      const result = await service.createIndependentAgentForChat(baseInput);
-
-      expect(storageService.createAgent).toHaveBeenCalledWith(
-        expect.objectContaining({
-          projectId: PROJECT_ID,
-          profileId: PROFILE_A,
-          providerConfigId: 'config-1',
-          name: 'Solo Agent',
-        }),
-      );
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'agent.created',
-        expect.objectContaining({ agentId: 'new-id', actor: null }),
-      );
-      expect(result.id).toBe('new-id');
-    });
-
     it('rejects CONFIG_NOT_FOUND when the provider config does not exist', async () => {
       storageService.getProfileProviderConfig.mockRejectedValue(
         new NotFoundError('ProviderConfig', 'config-1'),
@@ -2512,14 +2361,6 @@ describe('TeamsService', () => {
       await expect(
         service.createIndependentAgentForChat({ ...baseInput, profileId: PROFILE_OTHER_PROJECT }),
       ).rejects.toMatchObject({ details: { code: 'PROFILE_PROJECT_MISMATCH' } });
-      expect(storageService.createAgent).not.toHaveBeenCalled();
-    });
-
-    it('rejects a duplicate name (case-insensitive, per-project) — NEW guard vs REST POST /api/agents', async () => {
-      // Default listAgents includes makeAgent(AGENT_A) named "Agent-agent-a".
-      await expect(
-        service.createIndependentAgentForChat({ ...baseInput, name: '  AGENT-Agent-A  ' }),
-      ).rejects.toBeInstanceOf(ConflictError);
       expect(storageService.createAgent).not.toHaveBeenCalled();
     });
   });
@@ -2687,15 +2528,16 @@ describe('TeamsService', () => {
         profileId: 'profile-1',
         name: 'cfg',
       });
-      storageService.updateAgent.mockImplementation((id: string, data: Partial<Agent>) =>
-        Promise.resolve({ ...makeAgent(id), ...data }),
+      storageService.updateAgentReportingWrites.mockImplementation(
+        (id: string, data: Partial<Agent>) =>
+          Promise.resolve({ agent: { ...makeAgent(id), ...data }, writtenAgentIds: [id] }),
       );
     });
 
     it('stores the config and both overrides, with null clearing an override', async () => {
       const result = await service.setAgentOverridesForChat(input);
 
-      expect(storageService.updateAgent).toHaveBeenCalledWith(AGENT_A, {
+      expect(storageService.updateAgentReportingWrites).toHaveBeenCalledWith(AGENT_A, {
         providerConfigId: 'config-2',
         modelOverride: 'opus',
         effortOverride: null,
@@ -2737,7 +2579,7 @@ describe('TeamsService', () => {
 
       expect(error).toMatchObject({ details: { code } });
       expect(JSON.stringify(error)).not.toContain('foreign-profile');
-      expect(storageService.updateAgent).not.toHaveBeenCalled();
+      expect(storageService.updateAgentReportingWrites).not.toHaveBeenCalled();
     });
 
     it('refuses a remote-owned project before any read or write', async () => {
@@ -2749,190 +2591,37 @@ describe('TeamsService', () => {
       await expect(service.setAgentOverridesForChat(input)).rejects.toBe(error);
       expect(gate.assertWritable).toHaveBeenCalledWith(PROJECT_ID);
       expect(storageService.getAgent).not.toHaveBeenCalled();
-      expect(storageService.updateAgent).not.toHaveBeenCalled();
+      expect(storageService.updateAgentReportingWrites).not.toHaveBeenCalled();
     });
   });
 
-  describe('deleteAgentForChat', () => {
-    beforeEach(() => {
-      teamsStore.getTeamLeadTeams.mockResolvedValue([]);
-      teamsStore.listTeamsByAgent.mockResolvedValue([]);
-    });
+  describe('agent deletion guards', () => {
+    it('admits the project before requesting team lead protection for chat deletion', async () => {
+      const error = new ProjectRemoteError(PROJECT_ID, 'remote-1', 'Laptop');
+      gate.assertWritable.mockImplementationOnce(() => {
+        throw error;
+      });
+      const input = { projectId: PROJECT_ID, agentId: AGENT_B };
 
-    it('rejects AGENT_IS_TEAM_LEAD if the agent leads ANY team in the project; no deletion', async () => {
-      teamsStore.getTeamLeadTeams.mockResolvedValue([
-        makeTeam({ id: 'team-9', name: 'Led Team', teamLeadAgentId: AGENT_B }),
-      ]);
-
-      await expect(
-        service.deleteAgentForChat({ projectId: PROJECT_ID, agentId: AGENT_B }),
-      ).rejects.toMatchObject({ details: { code: 'AGENT_IS_TEAM_LEAD' } });
+      await expect(service.deleteAgentForChat(input)).rejects.toBe(error);
       expect(storageService.deleteAgent).not.toHaveBeenCalled();
-    });
 
-    it('deletes a standalone agent: best-effort preset cleanup + agent.deleted (no team.member.removed)', async () => {
-      await service.deleteAgentForChat({ projectId: PROJECT_ID, agentId: AGENT_B });
-
+      await service.deleteAgentForChat(input);
       expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, {
+        presets: 'remove',
         protectTeamLead: true,
       });
-      expect(settingsService.removeAgentFromProjectPresets).toHaveBeenCalledWith(
-        PROJECT_ID,
-        'Agent-agent-b',
-      );
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'agent.deleted',
-        expect.objectContaining({ agentId: AGENT_B, teamId: null, teamName: null, actor: null }),
-      );
-      expect(eventsService.publish).not.toHaveBeenCalledWith(
-        'team.member.removed',
-        expect.anything(),
-      );
     });
 
-    it('publishes team.member.removed with pre-delete metadata for each member team', async () => {
-      teamsStore.listTeamsByAgent.mockResolvedValue([
-        makeTeam({ id: 'team-3', name: 'Squad', teamLeadAgentId: AGENT_A }),
-      ]);
-
-      await service.deleteAgentForChat({ projectId: PROJECT_ID, agentId: AGENT_B });
-
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'team.member.removed',
-        expect.objectContaining({
-          teamId: 'team-3',
-          teamName: 'Squad',
-          teamLeadAgentId: AGENT_A,
-          removedAgentId: AGENT_B,
-          removedAgentName: 'Agent-agent-b',
-        }),
-      );
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'agent.deleted',
-        expect.objectContaining({ teamId: 'team-3', teamName: 'Squad' }),
-      );
-    });
-
-    it('surfaces AGENT_HAS_RUNNING_SESSIONS (with count) and does NOT delete or publish (DEC-3: no auto-terminate)', async () => {
-      storageService.deleteAgent.mockRejectedValue(
-        new ConflictError(
-          'Cannot delete agent: 3 active session(s) are still running. Please terminate the active sessions first.',
-        ),
-      );
-
-      await expect(
-        service.deleteAgentForChat({ projectId: PROJECT_ID, agentId: AGENT_B }),
-      ).rejects.toMatchObject({
-        details: { code: 'AGENT_HAS_RUNNING_SESSIONS', runningSessions: 3 },
-      });
-      expect(settingsService.removeAgentFromProjectPresets).not.toHaveBeenCalled();
-      expect(eventsService.publish).not.toHaveBeenCalled();
-    });
-
-    it('preserves the structured Team Lead error from the transactional recheck', async () => {
-      storageService.deleteAgent.mockRejectedValue(
-        new ConflictError('Agent became a Team Lead', {
-          code: 'AGENT_IS_TEAM_LEAD',
-          agentId: AGENT_B,
-          teamId: 'team-9',
-        }),
-      );
-
-      await expect(
-        service.deleteAgentForChat({ projectId: PROJECT_ID, agentId: AGENT_B }),
-      ).rejects.toMatchObject({
-        details: { code: 'AGENT_IS_TEAM_LEAD', agentId: AGENT_B, teamId: 'team-9' },
-      });
-      expect(settingsService.removeAgentFromProjectPresets).not.toHaveBeenCalled();
-      expect(eventsService.publish).not.toHaveBeenCalled();
-    });
-
-    it('treats preset cleanup as best-effort: a failure does not block the delete or events', async () => {
-      settingsService.removeAgentFromProjectPresets.mockRejectedValue(new Error('preset boom'));
-
-      await expect(
-        service.deleteAgentForChat({ projectId: PROJECT_ID, agentId: AGENT_B }),
-      ).resolves.toBeUndefined();
-      expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, {
-        protectTeamLead: true,
-      });
-      expect(eventsService.publish).toHaveBeenCalledWith('agent.deleted', expect.anything());
-    });
-  });
-
-  describe('deleteAgentForAutomation', () => {
-    beforeEach(() => {
-      teamsStore.listTeamsByAgent.mockResolvedValue([]);
-    });
-
-    it('enables Project Owner, Team Lead and disabled-agent protection while retaining deletion side effects', async () => {
-      teamsStore.listTeamsByAgent.mockResolvedValue([
-        makeTeam({ id: 'team-3', name: 'Squad', teamLeadAgentId: AGENT_A }),
-      ]);
-
+    it('protects owners, team leads and disabled agents for automation deletion', async () => {
       await service.deleteAgentForAutomation({ projectId: PROJECT_ID, agentId: AGENT_B });
 
       expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, {
+        presets: 'remove',
         protectProjectOwner: true,
         protectTeamLead: true,
         protectDisabled: true,
       });
-      expect(settingsService.removeAgentFromProjectPresets).toHaveBeenCalledWith(
-        PROJECT_ID,
-        'Agent-agent-b',
-      );
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'team.member.removed',
-        expect.objectContaining({
-          teamId: 'team-3',
-          removedAgentId: AGENT_B,
-          removedAgentName: 'Agent-agent-b',
-        }),
-      );
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'agent.deleted',
-        expect.objectContaining({ agentId: AGENT_B, projectId: PROJECT_ID, teamId: 'team-3' }),
-      );
-    });
-
-    it('does not run post-delete side effects when an atomic protection check rejects', async () => {
-      storageService.deleteAgent.mockRejectedValue(
-        new ConflictError('Agent became the Project Owner', {
-          code: 'AGENT_IS_PROJECT_OWNER',
-          agentId: AGENT_B,
-          projectId: PROJECT_ID,
-        }),
-      );
-
-      await expect(
-        service.deleteAgentForAutomation({ projectId: PROJECT_ID, agentId: AGENT_B }),
-      ).rejects.toMatchObject({
-        details: {
-          code: 'AGENT_IS_PROJECT_OWNER',
-          agentId: AGENT_B,
-          projectId: PROJECT_ID,
-        },
-      });
-      expect(settingsService.removeAgentFromProjectPresets).not.toHaveBeenCalled();
-      expect(eventsService.publish).not.toHaveBeenCalled();
-    });
-
-    it('returns a preset cleanup failure after deletion and still publishes deletion events', async () => {
-      settingsService.removeAgentFromProjectPresets.mockRejectedValue(new Error('preset boom'));
-
-      await expect(
-        service.deleteAgentForAutomation({ projectId: PROJECT_ID, agentId: AGENT_B }),
-      ).resolves.toEqual({ presetCleanupError: 'preset boom' });
-
-      expect(storageService.deleteAgent).toHaveBeenCalledWith(AGENT_B, {
-        protectProjectOwner: true,
-        protectTeamLead: true,
-        protectDisabled: true,
-      });
-      expect(eventsService.publish).toHaveBeenCalledWith(
-        'agent.deleted',
-        expect.objectContaining({ agentId: AGENT_B, projectId: PROJECT_ID }),
-      );
     });
   });
 
@@ -2944,15 +2633,15 @@ describe('TeamsService', () => {
   // (non-equivalence).
   describe('create≡update validation equivalence (shared rules)', () => {
     beforeEach(() => {
-      teamsStore.getTeam.mockResolvedValue(
+      teamsStore.getTeamSync.mockReturnValue(
         makeTeamWithMembers(
           { maxMembers: 5, maxConcurrentTasks: 5 },
           [makeMember('team-1', AGENT_A), makeMember('team-1', AGENT_B)],
           [PROFILE_A],
         ),
       );
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
-      teamsStore.createTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
+      teamsStore.createTeamInTransaction.mockReturnValue(makeTeam());
     });
 
     const baseCreate = {
@@ -3033,8 +2722,8 @@ describe('TeamsService', () => {
       // Both paths must surface the identical message for the shared rules.
       expect((updateErr as Error).message).toBe((createErr as Error).message);
 
-      expect(teamsStore.createTeam).not.toHaveBeenCalled();
-      expect(teamsStore.updateTeam).not.toHaveBeenCalled();
+      expect(teamsStore.createTeamInTransaction).not.toHaveBeenCalled();
+      expect(teamsStore.updateTeamInTransaction).not.toHaveBeenCalled();
     });
 
     it('positive: a fully-valid create and an all-fields update both succeed', async () => {
@@ -3051,8 +2740,8 @@ describe('TeamsService', () => {
         profileIds: [PROFILE_A, PROFILE_B],
       });
 
-      expect(teamsStore.createTeam).toHaveBeenCalledTimes(1);
-      expect(teamsStore.updateTeam).toHaveBeenCalledTimes(1);
+      expect(teamsStore.createTeamInTransaction).toHaveBeenCalledTimes(1);
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -3060,18 +2749,16 @@ describe('TeamsService', () => {
     it('name-only update does not revalidate stale members', async () => {
       // Lead stays valid; a non-lead member has drifted to another project. A
       // fresh create rejects, but a name-only update skips member validation.
-      storageService.getAgent.mockImplementation((id: string) =>
-        id === AGENT_B
-          ? Promise.resolve(makeAgent(id, 'other-project'))
-          : Promise.resolve(makeAgent(id, PROJECT_ID)),
+      storageService.getAgentSync.mockImplementation((id: string) =>
+        id === AGENT_B ? makeAgent(id, 'other-project') : makeAgent(id, PROJECT_ID),
       );
-      teamsStore.getTeam.mockResolvedValue(
+      teamsStore.getTeamSync.mockReturnValue(
         makeTeamWithMembers({ teamLeadAgentId: AGENT_A }, [
           makeMember('team-1', AGENT_A),
           makeMember('team-1', AGENT_B),
         ]),
       );
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
 
       await expect(
         service.createTeam({
@@ -3084,26 +2771,26 @@ describe('TeamsService', () => {
 
       // Only the create threw on AGENT_B; the name-only update must not iterate
       // members at all (event enrichment queries the lead only).
-      storageService.getAgent.mockClear();
+      storageService.getAgentSync.mockClear();
       await expect(service.updateTeam('team-1', { name: 'Renamed' })).resolves.toBeDefined();
-      expect(storageService.getAgent).not.toHaveBeenCalledWith(AGENT_B);
-      expect(teamsStore.updateTeam).toHaveBeenCalledTimes(1);
+      expect(storageService.getAgentSync).not.toHaveBeenCalledWith(AGENT_B);
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledTimes(1);
     });
 
     it('capacity-only update does not revalidate profiles', async () => {
       // Stored profileIds have drifted to another project; a fresh create with
       // them rejects, but a maxMembers-only update skips profile validation.
-      storageService.getAgentProfile.mockImplementation((id: string) =>
-        Promise.resolve(makeProfile(id, 'other-project')),
+      storageService.getAgentProfileSync.mockImplementation((id: string) =>
+        makeProfile(id, 'other-project'),
       );
-      teamsStore.getTeam.mockResolvedValue(
+      teamsStore.getTeamSync.mockReturnValue(
         makeTeamWithMembers(
           { maxMembers: 5, maxConcurrentTasks: 5 },
           [makeMember('team-1', AGENT_A), makeMember('team-1', AGENT_B)],
           [PROFILE_A],
         ),
       );
-      teamsStore.updateTeam.mockResolvedValue({ ...makeTeam(), maxMembers: 8 });
+      teamsStore.updateTeamInTransaction.mockReturnValue({ ...makeTeam(), maxMembers: 8 });
 
       await expect(
         service.createTeam({
@@ -3115,28 +2802,26 @@ describe('TeamsService', () => {
         }),
       ).rejects.toThrow('different project');
 
-      storageService.getAgentProfile.mockClear();
+      storageService.getAgentProfileSync.mockClear();
       await expect(service.updateTeam('team-1', { maxMembers: 8 })).resolves.toBeDefined();
-      expect(storageService.getAgentProfile).not.toHaveBeenCalled();
-      expect(teamsStore.updateTeam).toHaveBeenCalledTimes(1);
+      expect(storageService.getAgentProfileSync).not.toHaveBeenCalled();
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledTimes(1);
     });
 
     it('profile-only update does not revalidate members', async () => {
       // Lead stays valid; a non-lead member has drifted to another project. A
       // fresh create rejects, but a profileIds-only update skips member
       // validation.
-      storageService.getAgent.mockImplementation((id: string) =>
-        id === AGENT_B
-          ? Promise.resolve(makeAgent(id, 'other-project'))
-          : Promise.resolve(makeAgent(id, PROJECT_ID)),
+      storageService.getAgentSync.mockImplementation((id: string) =>
+        id === AGENT_B ? makeAgent(id, 'other-project') : makeAgent(id, PROJECT_ID),
       );
-      teamsStore.getTeam.mockResolvedValue(
+      teamsStore.getTeamSync.mockReturnValue(
         makeTeamWithMembers({ teamLeadAgentId: AGENT_A }, [
           makeMember('team-1', AGENT_A),
           makeMember('team-1', AGENT_B),
         ]),
       );
-      teamsStore.updateTeam.mockResolvedValue(makeTeam());
+      teamsStore.updateTeamInTransaction.mockReturnValue(makeTeam());
 
       await expect(
         service.createTeam({
@@ -3147,12 +2832,12 @@ describe('TeamsService', () => {
         }),
       ).rejects.toThrow('different project');
 
-      storageService.getAgent.mockClear();
+      storageService.getAgentSync.mockClear();
       await expect(
         service.updateTeam('team-1', { profileIds: [PROFILE_A, PROFILE_B] }),
       ).resolves.toBeDefined();
-      expect(storageService.getAgent).not.toHaveBeenCalledWith(AGENT_B);
-      expect(teamsStore.updateTeam).toHaveBeenCalledTimes(1);
+      expect(storageService.getAgentSync).not.toHaveBeenCalledWith(AGENT_B);
+      expect(teamsStore.updateTeamInTransaction).toHaveBeenCalledTimes(1);
     });
   });
 

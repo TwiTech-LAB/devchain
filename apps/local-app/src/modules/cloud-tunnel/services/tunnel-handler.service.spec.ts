@@ -7,6 +7,7 @@ import { ActiveSessionLookup } from '../../sessions/services/active-session-look
 import { TerminalKeyInputFacade } from '../../terminal/services/terminal-key-input/terminal-key-input.facade';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { NotFoundError } from '../../../common/errors/error-types';
+import { AgentHasRunningSessionsError } from '../../storage/models/agent-errors';
 import { CloudSessionManagerService } from '../../cloud/services/cloud-session-manager.service';
 import { E2eeDeviceStoreService } from '../../e2ee/services/e2ee-device-store.service';
 import { E2eePairingService } from '../../e2ee/services/e2ee-pairing.service';
@@ -85,6 +86,34 @@ describe('TunnelHandlerService', () => {
   const OPERATION_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const COMMENT_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const ISO = '2026-05-10T18:00:00.000Z';
+
+  it('includes the running-session code and count in a mobile delete error', async () => {
+    const service = buildHandler(
+      {},
+      {
+        chat: {
+          deleteAgent: jest.fn().mockRejectedValue(new AgentHasRunningSessionsError(AGENT_ID, 2)),
+        } as unknown as MobileChatRpcService,
+      },
+    );
+
+    await expect(
+      service.handle({
+        jsonrpc: '2.0',
+        id: 'delete-running',
+        method: 'chat.deleteAgent',
+        params: { projectId: PROJECT_ID, agentId: AGENT_ID },
+      }),
+    ).resolves.toMatchObject({
+      error: {
+        code: -32603,
+        data: {
+          code: 'conflict',
+          details: { code: 'AGENT_HAS_RUNNING_SESSIONS', agentId: AGENT_ID, runningSessions: 2 },
+        },
+      },
+    });
+  });
 
   const makeEpic = (overrides: Record<string, unknown> = {}) => ({
     id: EPIC_ID,

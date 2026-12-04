@@ -16,8 +16,6 @@ import {
 } from '@nestjs/common';
 import { NotFoundError, ProjectRemoteError } from '../../../common/errors/error-types';
 import { disableClaudeAutoCompact, enableClaudeAutoCompact } from '../utils/claude-config';
-import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
-import { FakeProcessExecutor } from '../../terminal/services/process-executor/fake-process-executor';
 
 jest.mock('../utils/claude-config', () => ({
   disableClaudeAutoCompact: jest.fn(),
@@ -181,14 +179,6 @@ describe('ProvidersController', () => {
           useValue: { editBinaryPath: jest.fn((_name, _path, edit) => edit()) },
         },
         { provide: ProviderEffortSeedingService, useValue: mockEffortSeeding },
-        {
-          provide: ProcessExecutor,
-          useFactory: () => {
-            const fake = new FakeProcessExecutor();
-            fake.setDefaultResponse({ type: 'success', stdout: '' });
-            return fake;
-          },
-        },
       ],
     }).compile();
 

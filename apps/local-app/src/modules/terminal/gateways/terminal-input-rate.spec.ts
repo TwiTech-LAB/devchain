@@ -70,6 +70,8 @@ function createGateway() {
   const ptyService: Partial<PtyService> = {
     setOutputHandler: jest.fn(),
     resize: jest.fn(),
+    getDimensions: jest.fn().mockReturnValue({ cols: 80, rows: 24 }),
+    cancelRedraw: jest.fn(),
     startStreaming: jest.fn(),
     isStreaming: jest.fn().mockReturnValue(true),
     stopStreaming: jest.fn(),
@@ -147,10 +149,6 @@ function createGateway() {
     {} as never,
     0,
   );
-
-  (gateway as unknown as { ensurePtyStreaming: jest.Mock }).ensurePtyStreaming = jest
-    .fn()
-    .mockResolvedValue(undefined);
 
   gateway.server = {
     to: jest.fn().mockReturnValue({ emit: jest.fn() }),

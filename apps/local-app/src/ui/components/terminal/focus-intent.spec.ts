@@ -1,41 +1,29 @@
 import { createFocusIntentTracker, FOCUS_INTENT_STALE_MS } from './focus-intent';
 
-describe('createFocusIntentTracker', () => {
-  it('reports no intent before any gesture is stamped', () => {
-    const tracker = createFocusIntentTracker();
-    expect(tracker.hasRecentIntent(0)).toBe(false);
-    expect(tracker.hasRecentIntent(1_000_000)).toBe(false);
-  });
+it('keeps the document gesture available after it occurs and expires it after five seconds', () => {
+  jest.useFakeTimers();
+  try {
+    const target = { addEventListener: jest.fn() };
+    const tracker = createFocusIntentTracker(target);
+    expect(tracker.recent()).toBeNull();
 
-  it('treats intent as recent right up to the stale boundary and stale at/after it', () => {
-    const tracker = createFocusIntentTracker();
-    tracker.stamp(1000);
-    expect(tracker.hasRecentIntent(1000)).toBe(true);
+    const [pointerdown, keydown] = target.addEventListener.mock.calls;
+    expect(pointerdown).toEqual(['pointerdown', expect.any(Function), true]);
+    expect(keydown).toEqual(['keydown', expect.any(Function), true]);
+    pointerdown[1](new Event('pointerdown'));
+    expect(tracker.recent()).toBeNull();
 
-    expect(tracker.hasRecentIntent(1000 + FOCUS_INTENT_STALE_MS - 1)).toBe(true);
-    expect(tracker.hasRecentIntent(1000 + FOCUS_INTENT_STALE_MS)).toBe(false);
-    expect(tracker.hasRecentIntent(1000 + FOCUS_INTENT_STALE_MS + 500)).toBe(false);
-  });
+    pointerdown[1]({ isTrusted: true });
+    const first = tracker.recent();
+    expect(first).not.toBeNull();
+    keydown[1]({ isTrusted: true });
+    expect(tracker.recent()).not.toBe(first);
 
-  it('a later stamp refreshes the window', () => {
-    const tracker = createFocusIntentTracker();
-    tracker.stamp(1000);
-    // Would be stale relative to the first stamp...
-    tracker.stamp(1000 + FOCUS_INTENT_STALE_MS + 100);
-    // ...but the fresh stamp re-authorizes.
-    expect(tracker.hasRecentIntent(1000 + FOCUS_INTENT_STALE_MS + 100)).toBe(true);
-  });
-
-  it('honors a custom staleMs window', () => {
-    const tracker = createFocusIntentTracker({ staleMs: 50 });
-    tracker.stamp(1000);
-    expect(tracker.hasRecentIntent(1049)).toBe(true);
-    expect(tracker.hasRecentIntent(1050)).toBe(false);
-  });
-
-  it('treats a stamp at t=0 as "never stamped" (sentinel), which real Date.now() never hits', () => {
-    const tracker = createFocusIntentTracker();
-    tracker.stamp(0);
-    expect(tracker.hasRecentIntent(0)).toBe(false);
-  });
+    jest.advanceTimersByTime(FOCUS_INTENT_STALE_MS - 1);
+    expect(tracker.recent()).not.toBeNull();
+    jest.advanceTimersByTime(1);
+    expect(tracker.recent()).toBeNull();
+  } finally {
+    jest.useRealTimers();
+  }
 });

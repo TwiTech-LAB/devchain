@@ -21,11 +21,6 @@ describe('E2eePairingController', () => {
     controller = module.get(E2eePairingController);
   });
 
-  it('begin rejects a missing channelId', async () => {
-    await expect(controller.begin({})).rejects.toBeInstanceOf(ValidationError);
-    expect(service.beginQrPairing).not.toHaveBeenCalled();
-  });
-
   it('complete forwards the device key + MAC to the service', async () => {
     const res = await controller.complete({
       channelId: 'chan-1',
@@ -73,12 +68,5 @@ describe('E2eePairingController', () => {
     await controller.complete(input);
     expect(service.completeQrPairing).toHaveBeenCalledWith(input);
     expect('installId' in service.completeQrPairing.mock.calls[0][0]).toBe('installId' in extra);
-  });
-
-  it('complete rejects when the device key/MAC fields are missing', async () => {
-    await expect(controller.complete({ channelId: 'chan-1' })).rejects.toBeInstanceOf(
-      ValidationError,
-    );
-    expect(service.completeQrPairing).not.toHaveBeenCalled();
   });
 });

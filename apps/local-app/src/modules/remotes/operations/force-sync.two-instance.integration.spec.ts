@@ -29,12 +29,22 @@ import { SyncthingManager } from '../../file-sync/syncthing-manager.service';
 import { SyncthingRestError } from '../../file-sync/syncthing-rest.client';
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import { ensureProvider } from '../replica/__fixtures__/replica-seed';
+import { FileSyncFailuresService } from '../sync/file-sync-failures.service';
+import { FileSyncSuggestionsService } from '../sync/file-sync-suggestions.service';
+import type { ProjectFileSyncFailures } from '../sync/remote-file-sync.dto';
 import { RemoteFileSyncService } from '../sync/remote-file-sync.service';
 import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
 import { RemoteHostClient, RemoteHostRequestError } from './remote-host.client';
 import type { ForceSyncOperationDetails } from './force-sync.operation';
 import { GitOwnerStore, type GitOwner } from '../git-owner.store';
 import { GitCoordinatorStore } from '../git-coordinator/git-coordinator.store';
+import { GitCoordinatorService } from '../git-coordinator/git-coordinator.service';
+import { GitCoordinatorIndexService } from '../git-coordinator/git-coordinator-index.service';
+import {
+  DEFAULT_HOME_GIT_WRITE_TIMINGS,
+  HOME_GIT_WRITE_TIMINGS,
+} from '../git-writes/home-git-write.service';
+import { HomeGitWriteStore } from '../git-writes/home-git-write.store';
 import { FileSyncHandoff } from './file-sync-handoff';
 import { HomeGitGuardService } from '../../file-sync/home-git-guard.service';
 
@@ -127,6 +137,17 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
   const gitId = () => `git:${projectId}`;
   const tick = () =>
     live.runExclusive(projectId, (active) => maintenance.tick(projectId, remoteId, active));
+  const vmGit = () => pair.host.app.get(GitCoordinatorStore).read(projectId);
+  const vmPermit = () =>
+    pair.host.app
+      .get(GitCoordinatorService)
+      .withVmPermit(projectId, async () => git(vmRoot, 'rev-parse', 'HEAD'));
+
+  async function expectVmAdmissionOpen() {
+    expect(vmGit()).toMatchObject({ owner: 'vm', transition: null });
+    expect(vmGit().closed).toBeUndefined();
+    await expect(vmPermit()).resolves.toBe(git(vmRoot, 'rev-parse', 'HEAD'));
+  }
 
   async function configuration(instance: TestInstance, id: string) {
     return instance.app
@@ -194,6 +215,42 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     expect(response.statusCode).toBe(202);
     return operation(response.json<RemoteOperation>().id, state);
   }
+  /** Starts a Force sync from this PC; the VM creates its paused Git folder, but the reply is lost. */
+  async function startWithLostGitCreateReply() {
+    const client = pair.home.app.get(RemoteHostClient);
+    const create = client.syncFolders.bind(client);
+    let injected = false;
+    const failure = jest.spyOn(client, 'syncFolders').mockImplementation(async (...args) => {
+      const result = await create(...args);
+      if (args[1].kind === 'git' && args[1].forceCopy && !injected) {
+        injected = true;
+        throw new RemoteHostRequestError('VM create response lost after rebuilding records', {
+          remoteId,
+          path: '/api/host/sync/folders',
+          status: null,
+          hostCode: null,
+        });
+      }
+      return result;
+    });
+    try {
+      const failed = await start('home', 'failed');
+      expect(injected).toBe(true);
+      expect(failed.steps.find((step) => step.id === 'force_copy')?.state).toBe('failed');
+      return failed;
+    } finally {
+      failure.mockRestore();
+    }
+  }
+  async function retry(id: string, state: RemoteOperation['state'] = 'done') {
+    const response = await pair.home.app.inject({
+      method: 'POST',
+      url: `/api/remotes/operations/${id}/retry`,
+      payload: {},
+    });
+    expect(response.statusCode).toBe(202);
+    return operation(id, state);
+  }
   async function connectedConfiguration(owner: GitOwner = 'vm') {
     // Upkeep briefly pauses Git while recreating connected records; drain its queue before sampling.
     await live.runExclusive(projectId, async () => {
@@ -250,6 +307,13 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     resetEnvConfig();
     pair = await startTwoInstances({
       syncIntervalMs: 200,
+      configureModule: (builder, side) =>
+        side === 'home'
+          ? builder.overrideProvider(HOME_GIT_WRITE_TIMINGS).useValue({
+              ...DEFAULT_HOME_GIT_WRITE_TIMINGS,
+              stepDownPollMs: 60 * 60_000,
+            })
+          : builder,
       fileSyncPaths: (side, dir) => ({
         syncthingHome: () => join(dir, 'syncthing'),
         codeFolder: (project) => join(dirname(dir), 'shared-home', side, project.id),
@@ -401,6 +465,247 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     expect(maintenance.warning(projectId)).toBeNull();
   });
 
+  it('rebuilds a VM folder that lost its .git from this PC', async () => {
+    const expectedHead = git(homeRoot, 'rev-parse', 'HEAD');
+    rmSync(join(vmRoot, '.git'), { recursive: true });
+    await pausedHomeProblem();
+
+    const done = await start('home');
+    expect((done.details as unknown as ForceSyncOperationDetails).forceSync.verified).toBe(true);
+    expect(await projectRepository(vmRoot)).toBe('repository');
+    expect(git(vmRoot, 'rev-parse', 'HEAD')).toBe(expectedHead);
+  });
+
+  it('finishes the rebuild of a VM folder that lost its .git on Retry after the VM create reply is lost', async () => {
+    const expectedHead = git(homeRoot, 'rev-parse', 'HEAD');
+    const sourceGit = gitContents(homeRoot);
+    rmSync(join(vmRoot, '.git'), { recursive: true });
+    await pausedHomeProblem();
+
+    const failed = await startWithLostGitCreateReply();
+    // The VM Git folder that this operation created holds no repository yet.
+    expect(existsSync(join(vmRoot, '.git'))).toBe(true);
+    expect(await projectRepository(vmRoot)).toBe('missing');
+
+    const done = await retry(failed.id);
+    expect((done.details as unknown as ForceSyncOperationDetails).forceSync.verified).toBe(true);
+    expect(await projectRepository(vmRoot)).toBe('repository');
+    expect(git(vmRoot, 'rev-parse', 'HEAD')).toBe(expectedHead);
+    expect(gitContents(vmRoot)).toEqual(sourceGit);
+    await connectedConfiguration();
+  });
+
+  it('refuses a VM source that lost its .git with the repository refusal', async () => {
+    rmSync(join(vmRoot, '.git'), { recursive: true });
+    await pausedHomeProblem();
+
+    const failed = await start('vm', 'failed');
+    expect(failed.steps[0]).toMatchObject({
+      id: 'preflight',
+      state: 'failed',
+      error: {
+        code: 'FORCE_SYNC_REPOSITORY_MISSING',
+        message: expect.stringContaining("Use this PC's files"),
+      },
+    });
+  });
+
+  it('initializes Git on this PC before copying when neither side has .git', async () => {
+    for (const root of [homeRoot, vmRoot]) rmSync(join(root, '.git'), { recursive: true });
+    await pausedHomeProblem();
+
+    const done = await start('home');
+    expect(done.details).toMatchObject({
+      gitInit: 'created',
+      forceSync: { gitInit: 'created', verified: true },
+    });
+    expect(await projectRepository(homeRoot)).toBe('repository');
+    expect(await projectRepository(vmRoot)).toBe('repository');
+  });
+
+  it('refuses to create a Force sync operation when the VM lost its .git and recovery is pending', async () => {
+    rmSync(join(vmRoot, '.git'), { recursive: true });
+    await pausedHomeProblem();
+    const record = pair.host.app.get(GitCoordinatorStore).read(projectId);
+    pair.home.app
+      .get(HomeGitWriteStore)
+      .rememberStepDown(projectId, remoteId, record.generation, Date.now());
+
+    const response = await pair.home.app.inject({
+      method: 'POST',
+      url: `/api/remotes/${remoteId}/force-sync`,
+      payload: { projectId, source: 'home' },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ code: 'GIT_RECOVERY_PENDING' });
+    const operations = await pair.home.app.inject({
+      method: 'GET',
+      url: `/api/remotes/operations?projectId=${projectId}`,
+    });
+    expect(operations.statusCode).toBe(200);
+    expect(operations.json<{ items: RemoteOperation[] }>().items.map(({ kind }) => kind)).toEqual([
+      'attach',
+    ]);
+  });
+
+  // Two real peers exercise configured folder discovery, paused status reads and the public routes.
+  it.each([
+    ['paused code', 'error', 'folder is paused'],
+    ['missing home Git', 'setup', 'Git history'],
+    ['missing home Git and checkout', 'setup', 'Git history'],
+  ] as const)(
+    'reports %s after cold upkeep observes a pending PC write',
+    async (issue, problem, detail) => {
+      const vmGit = pair.host.app.get(GitCoordinatorStore);
+      const owner = { ...vmGit.read(projectId), owner: 'home' as const };
+      const pending = { ...owner, homeWrites: { interrupted: Date.now() } };
+      const homeOwners = pair.home.app.get(GitOwnerStore);
+      await live.stop(projectId);
+      vmGit.write(projectId, pending);
+      homeOwners.commitSettled(projectId, owner);
+      if (issue === 'paused code') {
+        await home.updateFolder(codeId(), { paused: true });
+        await home.updateFolder(gitId(), { ignores: ['/held-drift'] });
+      } else {
+        await home.removeFolder(gitId());
+        if (issue === 'missing home Git and checkout') {
+          rmSync(join(homeRoot, '.git'), { recursive: true });
+          expect(await projectRepository(homeRoot)).toBe('missing');
+          expect(await vm.projectFolders(projectId)).toContainEqual({ id: gitId(), kind: 'git' });
+        }
+        expect(await home.status(codeId())).toMatchObject({ state: 'idle', needTotalItems: 0 });
+      }
+
+      const folders = () =>
+        Promise.all([home.projectFolders(projectId), vm.projectFolders(projectId)]);
+      const before = await folders();
+      const ignores = maintenance.getIgnores(projectId);
+      const autoFix = maintenance.getAutoFix(projectId);
+      expect(autoFix.enabled).toBe(true);
+      expect(maintenance.upkeepState(projectId)).toBeNull();
+      const failures = jest.spyOn(pair.home.app.get(FileSyncFailuresService), 'failed');
+      const homeShareWrites = jest.spyOn(home, 'updateFolder');
+      const vmShareWrites = jest.spyOn(vm, 'updateFolder');
+      const suggestions = jest.spyOn(
+        pair.home.app.get(FileSyncSuggestionsService),
+        'vmSuggestions',
+      );
+      const startRequest = () =>
+        pair.home.app.inject({
+          method: 'POST',
+          url: `/api/remotes/${remoteId}/force-sync`,
+          payload: { projectId, source: 'home' },
+        });
+      const binding = async () => {
+        const response = await pair.home.app.inject({
+          method: 'GET',
+          url: '/api/remotes/bindings',
+        });
+        expect(response.statusCode).toBe(200);
+        return response
+          .json<{
+            items: { projectId: string; fileSyncProblem?: string; fileSyncWarning?: string }[];
+          }>()
+          .items.find((row) => row.projectId === projectId);
+      };
+
+      const now = Date.now.bind(Date);
+      let elapsed = 0;
+      const clock = jest.spyOn(Date, 'now').mockImplementation(() => now() + elapsed);
+      try {
+        live.start(projectId, remoteId);
+        await tick();
+        const earlyBinding = await binding();
+        expect(earlyBinding).toMatchObject({ projectId });
+        expect(earlyBinding).not.toHaveProperty('fileSyncProblem');
+        const early = await startRequest();
+        expect(early.statusCode).toBe(409);
+        expect(early.body).toContain('File sync has no stuck problem to repair.');
+
+        elapsed = 110_000;
+        await tick();
+        expect(await binding()).not.toHaveProperty('fileSyncProblem');
+
+        elapsed = 150_000;
+        await tick();
+        expect(await binding()).toMatchObject({
+          fileSyncProblem: problem,
+          fileSyncWarning: expect.stringContaining(detail),
+        });
+        expect(failures).not.toHaveBeenCalled();
+        expect(suggestions).not.toHaveBeenCalled();
+        expect(homeShareWrites).not.toHaveBeenCalled();
+        expect(vmShareWrites).not.toHaveBeenCalled();
+        expect(await folders()).toEqual(before);
+        expect(await configuration(pair.home, codeId())).toMatchObject({
+          paused: issue === 'paused code',
+        });
+        if (issue === 'paused code')
+          expect(await home.installedIgnores(gitId())).toMatchObject({ ignore: ['/held-drift'] });
+        expect(maintenance.getIgnores(projectId)).toEqual(ignores);
+        expect(maintenance.getAutoFix(projectId)).toEqual(autoFix);
+        expect(vmGit.read(projectId)).toEqual(pending);
+
+        const result = await pair.home.app.inject({
+          method: 'GET',
+          url: `/api/projects/${projectId}/file-sync/failed`,
+        });
+        expect(result.statusCode).toBe(200);
+        expect(result.json<ProjectFileSyncFailures>().forceSync).toMatchObject({ offered: true });
+        pair.home.app
+          .get(HomeGitWriteStore)
+          .rememberStepDown(projectId, remoteId, owner.generation, Date.now());
+        const start = await startRequest();
+        expect(start.statusCode).toBe(409);
+        expect(start.json()).toMatchObject({ code: 'GIT_RECOVERY_PENDING' });
+      } finally {
+        clock.mockRestore();
+        failures.mockRestore();
+        homeShareWrites.mockRestore();
+        vmShareWrites.mockRestore();
+        suggestions.mockRestore();
+      }
+    },
+  );
+
+  it('finishes with a receiver-only directory that holds a non-deletable ignored file', async () => {
+    await pausedHomeProblem();
+    home.setIgnores(projectId, [...home.getIgnores(projectId), '/receiver-only/keep.txt']);
+    write(vmRoot, 'receiver-only/keep.txt', 'ignored receiver file\n');
+    write(vmRoot, 'receiver-only/remove.txt', 'receiver drift\n');
+
+    const done = await start('home');
+
+    expect(done.details.forceSync).toMatchObject({ verified: true });
+    expect(readSynced(join(vmRoot, 'receiver-only/keep.txt'))).toBe('ignored receiver file\n');
+    expect(readSynced(join(vmRoot, 'receiver-only/remove.txt'))).toBeNull();
+    expect(existsSync(join(homeRoot, 'receiver-only'))).toBe(false);
+  });
+
+  it('finishes when a receiver-only directory blocks the source file at the same path', async () => {
+    await pausedHomeProblem();
+    unlinkSync(join(vmRoot, 'file.txt'));
+    write(vmRoot, 'file.txt/receiver-only.txt', 'blocking receiver file\n');
+    const status = jest.mocked(vm.status).getMockImplementation()!;
+    let sawBlockedPull = false;
+    jest.mocked(vm.status).mockImplementation(async (...args) => {
+      const result = await status(...args);
+      if (
+        args[0] === codeId() &&
+        result.needTotalItems > 0 &&
+        result.needTotalItems === result.pullErrors
+      )
+        sawBlockedPull = true;
+      return result;
+    });
+
+    const done = await start('home');
+
+    expect(sawBlockedPull).toBe(true);
+    expect(done.details.forceSync).toMatchObject({ verified: true });
+    expect(readSynced(join(vmRoot, 'file.txt'))).toBe('original file\n');
+  });
+
   it('makes this PC win, backs up replaced code/Git and restores normal ownership with the ignored-file exception', async () => {
     await pausedHomeProblem();
     const sourceCode = codeContents(homeRoot);
@@ -498,14 +803,28 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
             write(root, `.git/hooks/${name}`, hook(side));
             chmodSync(join(root, '.git/hooks', name), 0o755);
           }
-        pair.home.app.get(GitOwnerStore).set(projectId, 'home');
         const vmRecord = pair.host.app.get(GitCoordinatorStore);
-        vmRecord.write(projectId, { ...vmRecord.read(projectId), owner: 'home' });
+        const record = { ...vmRecord.read(projectId), owner: 'home' as const };
+        vmRecord.write(projectId, record);
         await pair.home.app.get(FileSyncHandoff).flipBackToHost(remoteId, projectId, false);
       });
       await pausedHomeProblem();
       const expectedHead = git(source === 'home' ? homeRoot : vmRoot, 'rev-parse', 'HEAD');
-      const done = await start(source);
+      const ownerBefore = vmGit();
+      const client = pair.home.app.get(RemoteHostClient);
+      const remove = client.syncRemoveFolder.bind(client);
+      let checkedPermit = false;
+      const probe = jest.spyOn(client, 'syncRemoveFolder').mockImplementation(async (...args) => {
+        await remove(...args);
+        if (args[1] !== gitId()) return;
+        await expect(client.syncFolderExists(remoteId, gitId())).resolves.toBe(false);
+        await expect(vmPermit()).rejects.toMatchObject({ code: 'GIT_PROJECT_DISCONNECTING' });
+        expect(vmGit()).toMatchObject({ closed: true, owner: 'home', transition: null });
+        checkedPermit = true;
+      });
+      const done = await start(source).finally(() => probe.mockRestore());
+      expect(checkedPermit).toBe(true);
+      expect(vmGit()).toEqual(ownerBefore);
       expect((done.details as unknown as ForceSyncOperationDetails).forceSync.verified).toBe(true);
       expect(git(homeRoot, 'rev-parse', 'HEAD')).toBe(expectedHead);
       await connectedConfiguration('home');
@@ -532,29 +851,8 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     write(vmRoot, 'loser-only.txt', 'remove on retry\n');
     const sourceCode = codeContents(homeRoot);
     const sourceGit = gitContents(homeRoot);
-    const client = pair.home.app.get(RemoteHostClient);
-    const create = client.syncFolders.bind(client);
-    let injected = false;
-    const failure = jest.spyOn(client, 'syncFolders').mockImplementation(async (...args) => {
-      const result = await create(...args);
-      if (args[1].kind === 'git' && args[1].forceCopy && !injected) {
-        injected = true;
-        throw new RemoteHostRequestError('VM create response lost after rebuilding records', {
-          remoteId,
-          path: '/api/host/sync/folders',
-          status: null,
-          hostCode: null,
-        });
-      }
-      return result;
-    });
-    let failed: RemoteOperation;
-    try {
-      failed = await start('home', 'failed');
-    } finally {
-      failure.mockRestore();
-    }
-    expect(failed.steps.find((step) => step.id === 'force_copy')?.state).toBe('failed');
+    const failed = await startWithLostGitCreateReply();
+    await expect(vmPermit()).rejects.toMatchObject({ code: 'GIT_PROJECT_DISCONNECTING' });
     expect((failed.details as unknown as ForceSyncOperationDetails).forceSync).toMatchObject({
       verified: false,
       backups: expect.any(Array),
@@ -600,20 +898,320 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     } finally {
       upkeep.mockRestore();
     }
-    const retry = await pair.home.app.inject({
-      method: 'POST',
-      url: `/api/remotes/operations/${failed.id}/retry`,
-      payload: {},
-    });
-    expect(retry.statusCode).toBe(202);
-    const done = await operation(failed.id);
+    const done = await retry(failed.id);
     expect((done.details as unknown as ForceSyncOperationDetails).forceSync.verified).toBe(true);
     expect(codeContents(vmRoot)).toEqual(sourceCode);
     expect(gitContents(vmRoot)).toEqual(sourceGit);
     expect(codeContents(homeRoot)).toEqual(sourceCode);
     expect(gitContents(homeRoot)).toEqual(sourceGit);
     await connectedConfiguration();
-    await live.syncNow(projectId);
-    expect(maintenance.warning(projectId)).toBeNull();
+    await expectVmAdmissionOpen();
+    await waitForValue(async () => {
+      await live.syncNow(projectId);
+      return maintenance.warning(projectId) === null;
+    }, 30_000);
+  });
+
+  it('lets a journaled reclaim drain while closed and reopens before refusing the copy', async () => {
+    const store = pair.host.app.get(GitCoordinatorStore);
+    await live.runExclusive(projectId, async () => {
+      store.write(projectId, { ...vmGit(), owner: 'home' });
+      await pair.home.app.get(FileSyncHandoff).flipBackToHost(remoteId, projectId, false);
+    });
+    await pausedHomeProblem();
+    await pair.host.app
+      .get(GitCoordinatorIndexService)
+      .save(projectId, readFileSync(join(vmRoot, '.git', 'index')));
+    const client = pair.home.app.get(RemoteHostClient);
+    const stop = client.stopSessions.bind(client);
+    const stopWithJournal = jest
+      .spyOn(client, 'stopSessions')
+      .mockImplementationOnce(async (...args) => {
+        await stop(...args);
+        store.write(projectId, {
+          ...vmGit(),
+          transition: {
+            kind: 'reclaim',
+            id: 'reclaim-before-close',
+            phase: 'sending',
+            lease: null,
+          },
+        });
+      });
+    const update = vm.updateFolder.bind(vm);
+    let replayedWhileClosed = false;
+    const pauseReplay = jest.spyOn(vm, 'updateFolder').mockImplementation(async (...args) => {
+      if (
+        args[0] === gitId() &&
+        args[1].type === 'sendonly' &&
+        vmGit().transition?.kind === 'reclaim'
+      ) {
+        if (!vmGit().closed) throw new Error('Wait for the admission close before replay');
+        replayedWhileClosed = true;
+      }
+      return update(...args);
+    });
+    try {
+      const failed = await start('home', 'failed');
+      expect(replayedWhileClosed).toBe(true);
+      expect(failed.steps.find((step) => step.id === 'close_git_admission')?.error).toMatchObject({
+        code: 'GIT_RECOVERY_PENDING',
+      });
+      expect(failed.steps.find((step) => step.id === 'force_copy')?.state).toBe('pending');
+      expect(failed.details.gitAdmissionClosed).toBe(false);
+      await expectVmAdmissionOpen();
+    } finally {
+      stopWithJournal.mockRestore();
+      pauseReplay.mockRestore();
+    }
+  });
+
+  it.each([
+    { priorStep: 'stop_host_sessions', copyStarted: false },
+    { priorStep: 'force_copy', copyStarted: true },
+  ])(
+    'handles a legacy Force sync that stopped in $priorStep',
+    async ({ priorStep, copyStarted }) => {
+      await pausedHomeProblem();
+      const client = pair.home.app.get(RemoteHostClient);
+      let failed: RemoteOperation;
+      if (copyStarted) {
+        failed = await startWithLostGitCreateReply();
+        await client.gitCoordinatorReopen(remoteId, projectId);
+      } else {
+        const stop = jest
+          .spyOn(client, 'stopSessions')
+          .mockRejectedValueOnce(new Error('The previous attempt stopped before copy'));
+        failed = await start('home', 'failed').finally(() => stop.mockRestore());
+      }
+      expect(failed.steps.find((step) => step.id === priorStep)?.state).toBe('failed');
+
+      const details = { ...failed.details };
+      delete details.gitAdmissionClosed;
+      delete details.forceSyncSharesMayBeRemoved;
+      await pair.home.storage.updateRemoteOperation(failed.id, {
+        steps: failed.steps.filter((step) => step.id !== 'close_git_admission'),
+        details,
+      });
+      const configurations = () =>
+        Promise.all(
+          [pair.home, pair.host].flatMap((instance) =>
+            [codeId(), gitId()].map((id) => configuration(instance, id)),
+          ),
+        );
+      const before = await configurations();
+      const recovery = pair.home.app.get(HomeGitWriteStore);
+      recovery.rememberStepDown(projectId, remoteId, vmGit().generation, Date.now());
+      const removeHome = jest.spyOn(home, 'removeFolder');
+      const removeVm = jest.spyOn(client, 'syncRemoveFolder');
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const refused = await retry(failed.id, 'failed');
+          expect(refused.steps.find((step) => step.id === 'force_copy')?.error).toMatchObject({
+            code: 'GIT_RECOVERY_PENDING',
+          });
+          expect(refused.details.gitAdmissionClosed).toBe(copyStarted);
+          expect(await configurations()).toEqual(before);
+          if (copyStarted) {
+            await expect(vmPermit()).rejects.toMatchObject({ code: 'GIT_PROJECT_DISCONNECTING' });
+          } else {
+            await expectVmAdmissionOpen();
+          }
+        }
+        expect(removeHome).not.toHaveBeenCalled();
+        expect(removeVm).not.toHaveBeenCalled();
+      } finally {
+        recovery.clearStepDown(projectId, remoteId);
+        removeHome.mockRestore();
+        removeVm.mockRestore();
+      }
+      await retry(failed.id);
+      await expectVmAdmissionOpen();
+    },
+  );
+
+  it.each(['force_sync', 'detach'] as const)(
+    'reopens VM Git when a Force disconnect takes over a failed %s',
+    async (priorKind) => {
+      const client = pair.home.app.get(RemoteHostClient);
+      const disconnect = async (force: boolean) => {
+        const response = await pair.home.app.inject({
+          method: 'POST',
+          url: `/api/remotes/${remoteId}/detach`,
+          payload: { projectId, force },
+        });
+        expect(response.statusCode).toBe(202);
+        return response.json<RemoteOperation>();
+      };
+      let failed: RemoteOperation;
+      if (priorKind === 'force_sync') {
+        await pausedHomeProblem();
+        failed = await startWithLostGitCreateReply();
+      } else {
+        const close = client.gitCoordinatorClose.bind(client);
+        const lostClose = jest
+          .spyOn(client, 'gitCoordinatorClose')
+          .mockImplementationOnce(async (...args) => {
+            await close(...args);
+            throw new Error('The VM closed Git admission before the response was lost');
+          });
+        try {
+          const started = await disconnect(false);
+          failed = await operation(started.id, 'failed');
+          expect(failed.steps.find((step) => step.id === 'file_sync_final')?.state).toBe('failed');
+        } finally {
+          lostClose.mockRestore();
+        }
+      }
+      expect(failed.details.gitAdmissionClosed).toBe(true);
+      await expect(vmPermit()).rejects.toMatchObject({ code: 'GIT_PROJECT_DISCONNECTING' });
+      // Inject a tracked lane into a project that is already frozen.
+      pair.host.sqlite
+        .prepare(
+          `INSERT INTO worktrees
+             (id, project_id, name, path, branch, base_branch, base_sha, created_by_type, created_at, updated_at)
+           VALUES (?, ?, 'active-lane', ?, 'devchain/active-lane', 'main', ?, 'user', datetime('now'), datetime('now'))`,
+        )
+        .run(
+          projectId,
+          projectId,
+          join(pair.rootDir, 'active-lane'),
+          git(vmRoot, 'rev-parse', 'HEAD'),
+        );
+      const reopen = jest.spyOn(client, 'gitCoordinatorReopen');
+      if (priorKind === 'detach')
+        reopen.mockRejectedValueOnce(new Error('The VM could not receive the reopen request'));
+      try {
+        const replacement = await disconnect(true);
+        expect(replacement.details.gitAdmissionClosed).toBe(true);
+        const refused = await operation(replacement.id, 'failed');
+        expect(refused.steps[0].error).toMatchObject({ code: 'LANES_EXIST' });
+        const old = await operation(failed.id, 'cancelled');
+        expect(old.details).toMatchObject({
+          supersededBy: replacement.id,
+          gitAdmissionClosed: false,
+        });
+        if (priorKind === 'force_sync') {
+          await expectVmAdmissionOpen();
+        } else {
+          expect(refused.details.gitAdmissionClosed).toBe(true);
+          expect(vmGit().closed).toBe(true);
+        }
+        const cancel = await pair.home.app.inject({
+          method: 'POST',
+          url: `/api/remotes/operations/${replacement.id}/cancel`,
+        });
+        expect(cancel.statusCode).toBe(200);
+        expect(cancel.json<RemoteOperation>().details.gitAdmissionClosed).toBe(false);
+        expect(reopen).toHaveBeenCalledTimes(priorKind === 'force_sync' ? 1 : 2);
+        await expectVmAdmissionOpen();
+      } finally {
+        reopen.mockRestore();
+        pair.host.sqlite.prepare('DELETE FROM worktrees WHERE id = ?').run(projectId);
+      }
+    },
+  );
+
+  it('retries a lost reopen response without replaying the completed restore', async () => {
+    await pausedHomeProblem();
+    const client = pair.home.app.get(RemoteHostClient);
+    const reopen = client.gitCoordinatorReopen.bind(client);
+    const restore = jest.spyOn(pair.home.app.get(FileSyncHandoff), 'restoreConnected');
+    const lostReply = jest
+      .spyOn(client, 'gitCoordinatorReopen')
+      .mockImplementationOnce(async (...args) => {
+        expect(vmGit().closed).toBe(true);
+        await reopen(...args);
+        throw new Error('The VM reopened Git admission before the response was lost');
+      });
+    try {
+      const failed = await start('home', 'failed');
+      expect(failed.steps.find((step) => step.id === 'restore')?.state).toBe('done');
+      expect(failed.steps.find((step) => step.id === 'thaw_host')?.state).toBe('failed');
+      expect(failed.details.gitAdmissionClosed).toBe(true);
+      await expectVmAdmissionOpen();
+      const done = await retry(failed.id);
+      expect(done.details.gitAdmissionClosed).toBe(false);
+      expect(restore).toHaveBeenCalledTimes(1);
+      await expectVmAdmissionOpen();
+    } finally {
+      lostReply.mockRestore();
+      restore.mockRestore();
+    }
+  });
+
+  it('closes VM Git before retrying a legacy restore after the close request is lost', async () => {
+    await pausedHomeProblem();
+    const client = pair.home.app.get(RemoteHostClient);
+    const restore = jest
+      .spyOn(pair.home.app.get(FileSyncHandoff), 'restoreConnected')
+      .mockRejectedValueOnce(new Error('The PC stopped before restore'));
+    const failed = await start('home', 'failed').finally(() => restore.mockRestore());
+    expect(failed.steps.find((step) => step.id === 'force_copy')?.state).toBe('done');
+    expect(failed.steps.find((step) => step.id === 'restore')?.state).toBe('failed');
+
+    const details = { ...failed.details };
+    delete details.gitAdmissionClosed;
+    delete details.forceSyncSharesMayBeRemoved;
+    await pair.home.storage.updateRemoteOperation(failed.id, {
+      steps: failed.steps.filter((step) => step.id !== 'close_git_admission'),
+      details,
+    });
+    await client.gitCoordinatorReopen(remoteId, projectId);
+
+    const lostClose = jest.spyOn(client, 'gitCoordinatorClose').mockRejectedValueOnce(
+      new RemoteHostRequestError('The VM did not receive the close request', {
+        remoteId,
+        path: `/api/host/projects/${projectId}/git-coordinator/close`,
+        status: null,
+        hostCode: null,
+      }),
+    );
+    const interrupted = await retry(failed.id, 'failed').finally(() => lostClose.mockRestore());
+    expect(interrupted.steps.find((step) => step.id === 'restore')).toMatchObject({
+      state: 'failed',
+      error: { code: 'REMOTE_HOST_REQUEST_FAILED' },
+    });
+    expect(interrupted.details.gitAdmissionClosed).toBe(true);
+    await expectVmAdmissionOpen();
+
+    // Sample the VM permit after it accepts the first restored share and before thaw can run.
+    const syncFolders = client.syncFolders.bind(client);
+    let permitDuringRestore: PromiseSettledResult<string> | undefined;
+    const restoring = jest.spyOn(client, 'syncFolders').mockImplementationOnce(async (...args) => {
+      const result = await syncFolders(...args);
+      [permitDuringRestore] = await Promise.allSettled([vmPermit()]);
+      return result;
+    });
+    const done = await retry(failed.id).finally(() => restoring.mockRestore());
+    expect(permitDuringRestore).toMatchObject({
+      status: 'rejected',
+      reason: { code: 'GIT_PROJECT_DISCONNECTING' },
+    });
+    expect(done.details.gitAdmissionClosed).toBe(false);
+    await connectedConfiguration();
+    await expectVmAdmissionOpen();
+  });
+
+  it('restores sync and reopens VM Git on Retry after the PC restarts between copy and restore', async () => {
+    await pausedHomeProblem();
+    const restore = jest
+      .spyOn(pair.home.app.get(FileSyncHandoff), 'restoreConnected')
+      .mockRejectedValueOnce(new Error('The PC stopped before restore'));
+    const failed = await start('home', 'failed').finally(() => restore.mockRestore());
+    expect(failed.steps.find((step) => step.id === 'force_copy')?.state).toBe('done');
+    expect(failed.steps.find((step) => step.id === 'restore')?.state).toBe('failed');
+    await expect(vmPermit()).rejects.toMatchObject({ code: 'GIT_PROJECT_DISCONNECTING' });
+
+    await pair.restartHome();
+    home = pair.home.app.get(FileSyncService);
+    live = pair.home.app.get(RemoteLiveSyncService);
+    maintenance = pair.home.app.get(RemoteFileSyncService);
+    await waitForValue(async () => pair.home.app.get(SyncthingManager).getConnection(), 30_000);
+    expect((await operation(failed.id, 'failed')).details.gitAdmissionClosed).toBe(true);
+    const done = await retry(failed.id);
+    expect(done.details.gitAdmissionClosed).toBe(false);
+    await connectedConfiguration();
+    await expectVmAdmissionOpen();
   });
 });

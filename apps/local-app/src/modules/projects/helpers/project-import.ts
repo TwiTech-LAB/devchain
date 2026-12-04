@@ -1,11 +1,30 @@
 import { ExportSchema } from '@devchain/shared';
-import { StorageError, ValidationError } from '../../../common/errors/error-types';
+import { ZodError } from 'zod';
+import { ALL_PROJECT_ROWS } from './project-list-options';
+import { hasSqliteUniquenessCause } from './project-runtime.helpers';
+import {
+  AppError,
+  ProjectFrozenError,
+  ProjectRemoteError,
+  StorageError,
+  ValidationError,
+} from '../../../common/errors/error-types';
 import type {
   PreservationIssue,
   PreservationReview,
   PreserveTeamSetup,
+  TemplateAgentBindingFailure,
 } from '../../../common/project-preservation.contract';
+import {
+  SCHEDULE_DELETIONS_CHANGED,
+  type ReviewedScheduleDeletions,
+} from '../../../common/project-replace.contract';
 import type { TeamsService } from '../../teams/services/teams.service';
+import { publishAgentsUpdated } from '../../events/catalog/agent.updated';
+import type { EventsService } from '../../events/services/events.service';
+import type { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import type { ProvisioningWarning } from '../services/project-provider-provisioning.service';
+import type { WatchersService } from '../../watchers/services/watchers.service';
 import {
   mixesPreserveTeamSetup,
   PRESERVE_SETUP_EXCLUSIVE_MESSAGE,
@@ -31,16 +50,18 @@ import {
   type PromptReplacementPlan,
 } from '../../../common/prompt-transfer';
 import type { SettingsService } from '../../settings/services/settings.service';
+import type { RegistryTemplateMetadataDto } from '../../settings/dtos/settings.dto';
+import { isUnreadableProjectMapError } from '../../settings/local/project-settings-slices';
 import type {
   StorageService,
   AgentProfileStorage,
   AgentStorage,
   PromptStorage,
   ScheduledEpicStorage,
-  SessionStorage,
+  ProjectStorage,
   StatusStorage,
   SubscriberStorage,
-  WatcherStorage,
+  TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
 import type { SnapshotPromptWriter } from '../../storage/interfaces/snapshot-prompt-writer.interface';
 import type { UnifiedTemplateService } from '../../registry/services/unified-template.service';
@@ -48,26 +69,50 @@ import {
   collectReferencedProviderNames,
   computeFamilyAlternatives,
   derivePresetProviderCoverage,
-  profileOptionProviderNames,
+  inspectProfileAdmission,
   resolveProvidersFromStorage,
+  resolveTemplateProviders,
   selectProfilesForFamilies,
   type FamilyAlternative,
   type FamilyAlternativesResult,
-  type ProjectSettingsTemplateInput,
 } from './profile-mapping.helpers';
 import {
-  findDuplicateAgentNames,
-  planAndApplySessionPreservation,
-} from './project-import-sessions';
-import type { ApplyPresetFn, PresetAgentConfig } from './project-presets.helpers';
-import { getPresetSkippedTeamNames } from './team-overrides.helpers';
+  familyMapping,
+  profileOptionProviderNames,
+} from '../../../common/template-family-variants';
 import {
-  restoreSnapshotEpicAssignments,
+  findDuplicateAgentNames,
+  applySessionPreservationInTransaction,
+} from './project-import-sessions';
+import {
+  applyAgentConfigsInTransaction,
+  applyPresetInTransaction,
+  type PresetAgentConfig,
+} from './project-presets.helpers';
+import { getPresetSkippedTeamNames } from './team-overrides.helpers';
+import { agentNameKey } from '../../storage/models/agent-name-key';
+import {
+  restoreSnapshotEpicAssignmentsInTransaction,
   type SnapshotEpicAssignments,
 } from './snapshot-epic-assignments';
 import { ImportContext } from '../template-codec/import-context';
-import { TemplatePipeline } from '../template-codec/template-pipeline';
-import type { CodecApplyRuntime } from '../template-codec/template-section-codec';
+import { TemplatePipeline, type PlannedSection } from '../template-codec/template-pipeline';
+import type { SyncCodecRuntime } from '../template-codec/section-program';
+import {
+  readProjectTemplatePlanInputs,
+  referencedConfigIds,
+  type ProjectTemplatePlanReaderDeps,
+} from './project-template-plan-reader';
+import {
+  validateTemplateProviderCatalogNames,
+  type CodecApplyRuntime,
+} from '../template-codec/template-section-codec';
+import { getTemplateProjectSettingsMapKeys } from '../template-codec/codecs/project-settings.codec';
+import { bindStatuses, createStatusReferenceResolver } from '../template-codec/status-matching';
+import {
+  matchScheduledEpics,
+  readScheduleParentTitles,
+} from '../template-codec/scheduled-epic-matching';
 
 /**
  * Module-init-validated fallback pipeline. Constructed once when this module loads (so
@@ -87,6 +132,8 @@ type SelectedProfilesByFamily = ReturnType<
 
 type ExistingProjectData = Awaited<ReturnType<typeof loadExistingProjectData>>;
 type ProjectEpics = Awaited<ReturnType<StorageService['listEpics']>>;
+type ScheduleMatches = ReturnType<typeof matchScheduledEpics>;
+type ExistingSchedules = ExistingProjectData['scheduledEpics']['items'];
 type UnmatchedStatus = {
   id: string;
   label: string;
@@ -121,7 +168,25 @@ export type ImportReadinessIssue =
   | {
       code: 'selected_profiles_unavailable';
       message: string;
-      details: { providerNames: string[] };
+      details: {
+        providerNames: string[];
+        profiles: ReturnType<typeof inspectProfileAdmission>['unavailableProfiles'];
+      };
+    }
+  | {
+      code: 'duplicate_profile_families';
+      message: string;
+      details: { familySlugs: string[] };
+    }
+  | {
+      code: 'ambiguous_profile_options';
+      message: string;
+      details: { profiles: Array<{ profileName: string; configNames: string[] }> };
+    }
+  | {
+      code: 'agent_binding_unavailable';
+      message: string;
+      details: { agents: TemplateAgentBindingFailure[] };
     }
   | {
       code: 'active_sessions';
@@ -132,6 +197,11 @@ export type ImportReadinessIssue =
       code: 'duplicate_agent_names';
       message: string;
       details: { agentNames: string[] };
+    }
+  | {
+      code: 'template_plan_failed';
+      message: string;
+      details?: Record<string, unknown>;
     };
 
 export interface ImportReadiness {
@@ -140,10 +210,8 @@ export interface ImportReadiness {
 }
 
 type ImportPreparation = {
-  isDryRun: boolean;
   promptTransferPolicy: PromptTransferPolicy;
   promptTransfer: PromptTransferCounts;
-  promptReplacementPlan: PromptReplacementPlan;
   promptReferenceIssues: PromptReferenceIssue[];
   payload: ParsedTemplatePayload;
   familyResult: FamilyAlternativesResult;
@@ -155,29 +223,81 @@ type ImportPreparation = {
   missingProviders: string[];
   selectedProfilesByFamily: SelectedProfilesByFamily;
   existing: ExistingProjectData;
+  scheduleMatches: ScheduleMatches;
   unmatchedStatuses: UnmatchedStatus[];
   readiness: ImportReadiness;
   preservationPlan?: PreservationReview;
   existingTeamCount?: number;
 };
 
-export interface ImportProjectInputLike {
+type PreMutationImportFailure = {
+  success: false;
+  mutationStarted: false;
+  error: string;
+  code: string | undefined;
+  preservationPlan?: never;
+};
+
+type TemplateIdentity = Pick<
+  RegistryTemplateMetadataDto,
+  'templateSlug' | 'source' | 'installedVersion' | 'registryUrl'
+>;
+
+export function matchesTemplateIdentity(
+  current: TemplateIdentity | null,
+  expected: TemplateIdentity,
+): boolean {
+  return (
+    current !== null &&
+    current.templateSlug === expected.templateSlug &&
+    current.source === expected.source &&
+    current.installedVersion === expected.installedVersion &&
+    current.registryUrl === expected.registryUrl
+  );
+}
+
+export function importTargetChanged(): PreMutationImportFailure {
+  return {
+    success: false,
+    mutationStarted: false,
+    code: 'target_changed',
+    error: 'The target project changed during import preparation. Retry the import.',
+  };
+}
+
+export interface ImportProjectInputLike extends ReviewedScheduleDeletions {
   projectId: string;
   payload: unknown;
   dryRun?: boolean;
+  /** Internal upgrade imports use this to discard the backup after a read-only failure. */
+  reportPreMutationFailure?: boolean;
   /** Internal-only. Public import requests always use the default template policy. */
   promptTransferPolicy?: PromptTransferPolicy;
   /** Assignments from the internal upgrade backup, keyed by surviving epic ID. */
   snapshotEpicAssignments?: SnapshotEpicAssignments;
+  /** Internal sidecars that replace the template-derived settings. */
+  sidecars?:
+    | {
+        kind: 'upgrade';
+        expectedMetadata: TemplateIdentity;
+        installedVersion: string;
+        installedAt: string;
+        onCommitted: () => void;
+      }
+    | {
+        kind: 'snapshot';
+        metadata: RegistryTemplateMetadataDto;
+        presets: unknown[] | undefined;
+        activePreset: string | null;
+      };
   preserveTeamSetup?: PreserveTeamSetup;
   statusMappings?: Record<string, string>;
   familyProviderMappings?: Record<string, string>;
   /** Template preset to apply after the imported presets have been persisted. */
   presetName?: string;
   /**
-   * Wizard/API per-agent config overrides. NEW import capability: import previously applied no
-   * per-agent configuration. Applied after the profiles+agents batch via `applyAgentConfigs`;
-   * NEVER marks an active preset. Mutually exclusive with a preset selection (controller 400).
+   * Wizard/API per-agent config overrides, applied after the agents section in the replace
+   * transaction. They never set an active preset. A request with a preset too is refused (400).
    */
   agentOverrides?: PresetAgentConfig[];
   /**
@@ -199,408 +319,618 @@ export interface ImportProjectInputLike {
   }>;
 }
 
+type ReplaceSnapshot = ReturnType<typeof readProjectTemplatePlanInputs>;
+type ReplaceData = ReplaceSnapshot['data'];
+
+export type ReplaceImportStorage = CodecApplyRuntime['storage'] &
+  ProjectTemplatePlanReaderDeps['storage'] &
+  SyncCodecRuntime['storage'] &
+  Pick<ProjectStorage, 'runInSyncTransaction' | 'runInTransactionSavepoint'> &
+  Pick<TransactionalStorage, 'listWatchersSync'> &
+  Pick<
+    StorageService,
+    | 'countEpicsByStatus'
+    | 'deleteAgentInTransaction'
+    | 'deleteAgentProfileInTransaction'
+    | 'deletePromptInTransaction'
+    | 'deleteSubscriberInTransaction'
+    | 'deleteScheduledEpicInTransaction'
+    | 'parkSessionsFromAgentsInTransaction'
+    | 'applySessionPlanInTransaction'
+    | 'updateEpicInTransaction'
+    | 'updateAgentInTransaction'
+  >;
+
+type ReplaceTeamsService = NonNullable<CodecApplyRuntime['teamsService']> &
+  Pick<
+    TeamsService,
+    | 'getTeam'
+    | 'getTeamSync'
+    | 'listTeamsSync'
+    | 'createTeamInTransaction'
+    | 'deleteTeamsByProjectInTransaction'
+    | 'applyPresetTeamSelectionsInTransaction'
+  >;
+
 interface ImportProjectDeps {
-  storage: CodecApplyRuntime['storage'] &
-    SessionStorage &
-    WatcherStorage &
-    Pick<StorageService, 'countEpicsByStatus' | 'updateEpic'>;
+  storage: ReplaceImportStorage;
   snapshotPromptWriter?: SnapshotPromptWriter;
   settings: SettingsService;
-  /** Template section pipeline; falls back to the module singleton when omitted. */
+  gate: Pick<ProjectWriteGate, 'assertWritable'>;
   templatePipeline?: TemplatePipeline;
-  watchersService: {
-    deleteWatcher: (watcherId: string) => Promise<void>;
-  };
+  watchersService: Pick<
+    WatchersService,
+    'createWatcherInTransaction' | 'deleteWatcherInTransaction'
+  >;
   sessions: {
-    getActiveSessionsForProject: (
-      projectId: string,
-    ) => Array<{ id: string; agentId: string | null }>;
+    getActiveSessionsForProject: (projectId: string) => ActiveSessionSummary[];
   };
-  cleanupTeamsForProject?: (projectId: string) => Promise<void>;
-  unifiedTemplateService: Pick<UnifiedTemplateService, 'getBundledTemplate'>;
+  unifiedTemplateService: Pick<UnifiedTemplateService, 'getBundledTemplate' | 'hasVersion'>;
   computeFamilyAlternatives: (
     templateProfiles: ParsedTemplatePayload['profiles'],
     templateAgents: ParsedTemplatePayload['agents'],
     selectedProviderNames?: string[],
   ) => Promise<FamilyAlternativesResult>;
-  createWatchersFromPayload: (
-    projectId: string,
-    watchers: ParsedTemplatePayload['watchers'],
-    maps: {
-      agentNameToId: Map<string, string>;
-      profileNameToId: Map<string, string>;
-      providerNameToId: Map<string, string>;
-      profileNameRemapMap?: Map<string, string>;
-    },
-  ) => Promise<{
-    created: number;
-    watcherIdMap: Record<string, string>;
-  }>;
-  createSubscribersFromPayload: (
-    projectId: string,
-    subscribers: ParsedTemplatePayload['subscribers'],
-  ) => Promise<{
-    created: number;
-    subscriberIdMap: Record<string, string>;
-  }>;
-  applyProjectSettings: (
-    projectId: string,
-    projectSettings: ProjectSettingsTemplateInput | undefined,
-    maps: {
-      promptTitleToId: Map<string, string>;
-      statusLabelToId: Map<string, string>;
-    },
-    archiveStatusId: string | null,
-  ) => Promise<{ initialPromptSet: boolean }>;
   getImportErrorMessage: (error: unknown) => string;
-  /**
-   * Applies wizard/API `agentOverrides` after the profiles+agents batch. NEVER marks an active
-   * preset. Falls back to building name maps from storage when they are omitted.
-   */
-  applyAgentConfigs: (
-    projectId: string,
-    agentConfigs: PresetAgentConfig[],
-    nameMaps?: {
-      agentNameToId: Map<string, string>;
-      configLookupMap: Map<string, string>;
-    },
-  ) => Promise<{ applied: number; warnings: string[] }>;
-  applyPreset: ApplyPresetFn;
-  teamsService?: NonNullable<CodecApplyRuntime['teamsService']> &
-    Pick<TeamsService, 'deleteTeamsByProject'> &
-    Partial<Pick<TeamsService, 'getTeam'>>;
-  scheduledEpicsRefresh?: {
-    refreshScheduleWindow: () => void;
-  };
+  teamsService: ReplaceTeamsService;
+  scheduledEpicsRefresh?: { refreshScheduleWindow: () => void };
   computeNextRunAt?: (cronExpression: string, timezone: string) => Date | null;
+  eventsService?: Pick<EventsService, 'publish'>;
+  provisionProject?: (projectId: string) => Promise<{ warnings: ProvisioningWarning[] }>;
+}
+
+const TARGET_SECTIONS = [
+  'statuses',
+  'prompts',
+  'profiles',
+  'agents',
+  'watchers',
+  'subscribers',
+  'teams',
+  'scheduledEpics',
+  'projectSettings',
+  'presets',
+  'vaultAccess',
+] as const;
+const PROVIDER_SECTIONS = ['providerSettings', 'providerModels', 'providerEfforts'] as const;
+
+type ReplaceEffect =
+  | 'watcherRunner'
+  | 'refreshScheduleWindow'
+  | 'agent.updated'
+  | 'provisioning'
+  | (typeof PROVIDER_SECTIONS)[number];
+
+export interface ImportEffectWarning {
+  effect: ReplaceEffect;
+  message: string;
+}
+
+export function preMutationFailure(error: unknown): PreMutationImportFailure {
+  return {
+    success: false,
+    mutationStarted: false,
+    error: error instanceof Error ? error.message : String(error),
+    code:
+      error instanceof AppError
+        ? error.code
+        : error instanceof ZodError
+          ? 'validation_error'
+          : undefined,
+  };
+}
+
+function mapImportApplyError(
+  error: unknown,
+  getImportErrorMessage: ImportProjectDeps['getImportErrorMessage'],
+): AppError {
+  if (
+    error instanceof ProjectFrozenError ||
+    error instanceof ProjectRemoteError ||
+    isUnreadableProjectMapError(error)
+  ) {
+    return error;
+  }
+  const message = getImportErrorMessage(error);
+  if (error instanceof ValidationError || hasSqliteUniquenessCause(error)) {
+    return new ValidationError(
+      message,
+      error instanceof ValidationError ? error.details : undefined,
+    );
+  }
+  return new StorageError(message);
 }
 
 export async function importProjectWithHelper(
   input: ImportProjectInputLike,
   deps: ImportProjectDeps,
 ) {
+  const { projectId } = input;
   logger.info(
-    {
-      projectId: input.projectId,
-      dryRun: input.dryRun,
-      promptTransferPolicy: input.promptTransferPolicy ?? PROMPT_TRANSFER_POLICY.Template,
-    },
+    { projectId, dryRun: input.dryRun, promptTransferPolicy: input.promptTransferPolicy },
     'importProject',
   );
 
-  const context = await prepareImportContext(input, deps);
-
-  if (context.isDryRun) {
-    return buildDryRunResponse(context);
+  const pipeline = deps.templatePipeline ?? DEFAULT_TEMPLATE_PIPELINE;
+  const warnings: ImportEffectWarning[] = [];
+  function warn(effect: ReplaceEffect, error: unknown): void {
+    logger.warn({ projectId, effect, error }, 'Import after-commit effect failed');
+    if (!warnings.some((warning) => warning.effect === effect)) {
+      warnings.push({ effect, message: `Project imported, but ${effect} failed.` });
+    }
   }
-
-  if (!context.readiness.ready) {
-    return buildReadinessFailure(
-      context.readiness,
-      context.providerMappingRequired,
-      context.preservationPlan,
+  const statusMappings = { ...input.statusMappings };
+  const mappedStatusIds = new Set(Object.keys(statusMappings));
+  const readTarget = (
+    incomingSchedules: ParsedTemplatePayload['scheduledEpics'],
+    plannedEpicIds?: ReadonlySet<string>,
+  ) =>
+    readProjectTemplatePlanInputs(
+      projectId,
+      { storage: deps.storage, teams: deps.teamsService, settings: deps.settings },
+      { incomingSchedules, mappedStatusIds, plannedEpicIds },
     );
-  }
 
-  // SQLite clears epic assignments when their old agents are deleted.
-  const previousEpicAssignments = context.preservationPlan
-    ? captureEpicAgentAssignments(await listProjectEpics(input.projectId, deps.storage))
-    : undefined;
-
-  // Recheck the mutable session condition immediately before the first write. The preparation
-  // result powers dry-run and normal preflight; this second guard closes the preflight-to-mutation
-  // race and remains a structured, explicitly non-mutating outcome.
-  const lateActiveSessions = getActiveSessions(input.projectId, deps);
-  if (lateActiveSessions.length > 0) {
-    return buildReadinessFailure(
-      buildActiveSessionReadiness(lateActiveSessions),
-      null,
-      context.preservationPlan,
-    );
-  }
-
+  let preparation: ImportPreparation;
+  let snapshot: ReplaceSnapshot;
+  let plans: ReadonlyMap<string, PlannedSection>;
+  let plannedTemplateMetadata: RegistryTemplateMetadataDto | undefined;
   try {
-    const oldAgentIdToName = buildOldAgentIdToNameMap(context.existing.agents.items);
-
-    const oldAgentIds = context.existing.agents.items.map((a) => a.id);
-    const parkedByOldAgentId = await deps.storage.parkSessionsFromAgents(oldAgentIds);
-
-    const clearedPrompts = await clearExistingProjectData(
-      input.projectId,
-      context.existing,
-      context.promptReplacementPlan,
-      deps,
-    );
-
-    // Template pipeline (replace mode). The statuses + prompts codecs own their sections;
-    // their ordering invariants are declared reads/writes validated when the pipeline was
-    // constructed. `existingDataCleared` is seeded because clearExistingProjectData just ran.
-    const pipeline = deps.templatePipeline ?? DEFAULT_TEMPLATE_PIPELINE;
-    const pipelineCtx = new ImportContext(
-      { selectedProfilesByFamily: context.selectedProfilesByFamily },
-      // `existingDataCleared`: clearExistingProjectData just ran. `epicsLoaded`: epics are
-      // PRESERVED across replace (never cleared), so scheduledEpics may resolve parent titles.
-      ['existingDataCleared', 'epicsLoaded'],
-    );
-    // Watcher-creation seam for the watchers codec. In production `deps.watchersService` is
-    // the real service whose `createWatcher` also starts runners; some callers (and the
-    // contract harness) provide a reduced `watchersService` and route creation through storage
-    // instead. Mirror the legacy `createWatchersFromPayload` seam exactly by preferring the
-    // service's `createWatcher` when present and falling back to `storage.createWatcher`, so the
-    // codec path is byte-identical to the legacy inline path in every environment.
-    const watcherServiceForCodec = {
-      createWatcher: (
-        data: Parameters<StorageService['createWatcher']>[0],
-      ): ReturnType<StorageService['createWatcher']> => {
-        const svc = deps.watchersService as { createWatcher?: StorageService['createWatcher'] };
-        return svc.createWatcher ? svc.createWatcher(data) : deps.storage.createWatcher(data);
-      },
-    };
-    const codecRuntime = {
-      projectId: input.projectId,
-      storage: deps.storage,
-      ...(context.promptTransferPolicy === PROMPT_TRANSFER_POLICY.Snapshot &&
-      deps.snapshotPromptWriter
-        ? { snapshotPromptWriter: deps.snapshotPromptWriter }
-        : {}),
-      settings: deps.settings,
-      watchersService: watcherServiceForCodec,
-      statusMappings: input.statusMappings,
-      existingStatuses: context.existing.statuses.items,
-      installedProviders: context.installedProviders,
-      selectedProviders: context.selectedProviders,
-      applyPreservedRoster: context.preservationPlan !== undefined,
-      teamsService: deps.teamsService,
-      teamOverrides: input.teamOverrides,
-      scheduledEpicsRefresh: deps.scheduledEpicsRefresh,
-      computeNextRunAt: deps.computeNextRunAt,
-      promptTransferPolicy: context.promptTransferPolicy,
-    };
-    const promptSectionResults = await pipeline.applySections(
-      ['statuses', 'prompts'],
-      context.payload,
-      pipelineCtx,
-      'replace',
-      codecRuntime,
-    );
-    const statusIdMap = pipelineCtx.get('statusIdMap');
-    const promptIdMap = pipelineCtx.get('promptIdMap');
-    const statusesDeleted =
-      (promptSectionResults.find((result) => result.section === 'statuses')?.log
-        ?.statusesDeleted as number | undefined) ?? 0;
-    const appliedPrompts = getPromptApplyCounts(promptSectionResults);
-
-    // profiles (with embedded provider configs) + agents codecs.
-    await pipeline.applySections(
-      ['profiles', 'agents'],
-      context.payload,
-      pipelineCtx,
-      'replace',
-      codecRuntime,
-    );
-    const profileIdMap = pipelineCtx.get('profileIdMap');
-    const agentIdMap = pipelineCtx.get('agentIdMap');
-    const agentNameToId = pipelineCtx.get('agentNameToId');
-
-    // An explicit per-agent override can use a config from any installed provider.
-    if (input.agentOverrides && input.agentOverrides.length > 0) {
-      const { applied, warnings } = await deps.applyAgentConfigs(
-        input.projectId,
-        input.agentOverrides,
-        {
-          agentNameToId: new Map(Object.entries(agentNameToId)),
-          configLookupMap: pipelineCtx.get('configLookupMap'),
-        },
+    const template = parseImportTemplate(input);
+    const target = input.dryRun ? undefined : readTarget(template.scheduledEpics);
+    if (target) {
+      const mappingRefusal = getStatusMappingRefusal(
+        projectId,
+        statusMappings,
+        template.statuses,
+        target.data.statuses.items,
       );
-      logger.info(
-        { projectId: input.projectId, applied, warnings: warnings.length },
-        'Applied agentOverrides during import',
-      );
+      if (mappingRefusal) return mappingRefusal;
     }
+    preparation = await prepareImportContext(input, deps, template, target?.data);
 
-    const sessionPreservation = await planAndApplySessionPreservation(
-      parkedByOldAgentId,
-      context.existing.agents.items,
-      agentNameToId,
-      deps.storage,
-    );
-    logger.info(sessionPreservation, 'Session preservation applied');
-
-    // watchers + subscribers codecs. They resolve name refs through the ImportContext maps
-    // written by the profiles/agents codecs and publish watcherIdMap/subscriberIdMap for the
-    // response `mappings` (byte-compatible with the legacy inline importWatchersAndSubscribers).
-    await pipeline.applySections(
-      ['watchers', 'subscribers'],
-      context.payload,
-      pipelineCtx,
-      'replace',
-      codecRuntime,
-    );
-    const watcherIdMap = pipelineCtx.get('watcherIdMap');
-    const subscriberIdMap = pipelineCtx.get('subscriberIdMap');
-
-    // Teams + scheduled-epics codecs (matrix rows 13–14), after agents/profiles. The teams
-    // codec owns override-merge + pruning + creation (with scoped partial-failure cleanup);
-    // the scheduled-epics codec owns schedule creation. Both resolve refs through the
-    // ImportContext maps the profiles/agents codecs wrote. `agentsPersisted` is marked by the
-    // agents codec; `epicsLoaded` was seeded above.
-    const teamSectionResults = await pipeline.applySections(
-      ['teams', 'scheduledEpics'],
-      context.payload,
-      pipelineCtx,
-      'replace',
-      codecRuntime,
-    );
-    const teamsImported =
-      (teamSectionResults.find((r) => r.section === 'teams')?.log?.teams as number | undefined) ??
-      0;
-    const scheduledEpicsImported =
-      (teamSectionResults.find((r) => r.section === 'scheduledEpics')?.log?.scheduledEpics as
-        | number
-        | undefined) ?? 0;
-
-    // Epic agent remap keys on agent name(lowercased) -> new id. The agents codec's
-    // `agentNameToId` (Record) is content-identical to the legacy buildNameToIdMaps result
-    // (both map name(lowercased) -> created id, last-occurrence wins); adapt it to a Map.
-    const recreatedAgents = new Map(Object.entries(agentNameToId));
-    const epicResult = input.snapshotEpicAssignments
-      ? await restoreSnapshotEpicAssignments(
-          input.projectId,
-          input.snapshotEpicAssignments,
-          recreatedAgents,
-          deps.storage,
-        )
-      : await remapEpicAgentAssignments(
-          input.projectId,
-          oldAgentIdToName,
-          recreatedAgents,
-          deps.storage,
-          previousEpicAssignments,
+    let planned: PlannedSection[] = [];
+    if (preparation.readiness.ready) {
+      try {
+        validateTemplateProviderCatalogNames(template);
+        const planContext = new ImportContext({
+          selectedProfilesByFamily: preparation.selectedProfilesByFamily,
+        });
+        planned = pipeline.planSections(
+          TARGET_SECTIONS,
+          preparation.payload,
+          planContext,
+          'replace',
+          {
+            promptTransferPolicy: preparation.promptTransferPolicy,
+            statusMappings,
+            installedProviders: preparation.installedProviders,
+            selectedProviders: preparation.selectedProviders,
+            applyPreservedRoster: preparation.preservationPlan !== undefined,
+            plannedAgentNames: new Set(
+              preparation.payload.agents.map(({ name }) => agentNameKey(name)),
+            ),
+            teamOverrides: input.teamOverrides,
+            computeNextRunAt: deps.computeNextRunAt,
+          },
         );
-
-    // projectSettings codec — owns the projectSettings + initialPrompt resolution. It reads
-    // createdPrompts/promptIdMap (prompts) + templateLabelToStatusId (statuses) from the context.
-    const settingsResults = await pipeline.applySections(
-      ['projectSettings'],
-      context.payload,
-      pipelineCtx,
-      'replace',
-      codecRuntime,
-    );
-    const initialPromptSet =
-      (settingsResults.find((r) => r.section === 'projectSettings')?.log?.initialPromptSet as
-        | boolean
-        | undefined) ?? false;
-
-    // Template metadata recording is a post-sections lifecycle step (needs unifiedTemplateService
-    // + an install timestamp); intentionally NOT a codec (see project-settings.codec header).
-    await updateTemplateMetadata(input.projectId, context.payload, deps);
-
-    await pipeline.applySections(
-      ['presets'],
-      context.payload,
-      pipelineCtx,
-      'replace',
-      codecRuntime,
-    );
-
-    // Apply only after the presets codec has stored the target presets. The fresh maps constrain
-    // lookup to the agents/configs created by this run; applyPresetWithHelper alone decides whether
-    // the full-match rule is satisfied and activePreset may be set.
-    if (context.preservationPlan) {
-      await deps.settings.setProjectActivePreset(input.projectId, null);
-    } else if (input.presetName) {
-      await deps.applyPreset(
-        input.projectId,
-        input.presetName,
-        {
-          agentNameToId: new Map(Object.entries(agentNameToId)),
-          configLookupMap: pipelineCtx.get('selectionEligibleConfigLookupMap'),
-        },
-        getPresetSkippedTeamNames(input.teamOverrides),
+      } catch (error) {
+        if (!(error instanceof ValidationError)) throw error;
+        preparation.readiness = {
+          ready: false,
+          issues: [
+            {
+              code: 'template_plan_failed',
+              message: deps.getImportErrorMessage(error),
+              ...(error.details ? { details: error.details } : {}),
+            },
+          ],
+        };
+      }
+    }
+    if (!target) return buildDryRunResponse(preparation);
+    snapshot = target;
+    if (!preparation.readiness.ready) {
+      return buildReadinessFailure(
+        preparation.readiness,
+        preparation.providerMappingRequired,
+        preparation.preservationPlan,
       );
     }
 
-    // providerSettings + providerModels + providerEfforts + vaultAccess codecs (matrix
-    // rows 19–22): no ImportContext products. providerSettings resolves against live
-    // provider storage (threshold/env merge); the next two add model/effort catalogs;
-    // vaultAccess runs last and is non-fatal — an absent section leaves access untouched.
-    // Applied in registry order.
-    await pipeline.applySections(
-      ['providerSettings', 'providerModels', 'providerEfforts', 'vaultAccess'],
-      context.payload,
-      pipelineCtx,
-      'replace',
-      codecRuntime,
+    plans = new Map(planned.map((plan) => [plan.codec.declaration.section, plan]));
+    if (input.sidecars?.kind !== 'upgrade') {
+      plannedTemplateMetadata =
+        input.sidecars?.metadata ??
+        planTemplateMetadata(preparation.payload, deps.unifiedTemplateService);
+    }
+  } catch (error) {
+    if (input.reportPreMutationFailure) return preMutationFailure(error);
+    throw error;
+  }
+
+  const plannedEpicIds = new Set(snapshot.data.epics.items.map(({ id }) => id));
+  let outcome: ReplaceApplyOutcome;
+  try {
+    outcome = await deps.storage.runInSyncTransaction(() => {
+      deps.gate.assertWritable(projectId);
+      const live = readTarget(preparation.payload.scheduledEpics, plannedEpicIds);
+      const matchedSchedules = matchScheduledEpics(preparation.payload.scheduledEpics, live.data);
+      const deletedSchedules = schedulesToDelete(live.data.scheduledEpics.items, matchedSchedules);
+      if (input.expectedDeletedScheduleIds !== undefined) {
+        const reviewedIds = new Set(input.expectedDeletedScheduleIds);
+        if (deletedSchedules.some(({ id }) => !reviewedIds.has(id))) {
+          return {
+            committed: false as const,
+            failure: {
+              success: false as const,
+              mutationStarted: false as const,
+              code: SCHEDULE_DELETIONS_CHANGED,
+              error: 'The schedules to delete changed. Review the updated list before confirming.',
+            },
+          };
+        }
+      }
+      const deletedIds = new Set(deletedSchedules.map(({ id }) => id));
+      const plannedRunIds = new Set(snapshot.openScheduledEpicRuns.map(({ id }) => id));
+      if (
+        live.fingerprint !== snapshot.fingerprint ||
+        matchedSchedules.size !== preparation.scheduleMatches.size ||
+        [...matchedSchedules].some(
+          ([index, { id }]) => preparation.scheduleMatches.get(index)?.id !== id,
+        ) ||
+        // An acknowledged run added during preparation must survive or make replace retry.
+        live.openScheduledEpicRuns.some(
+          ({ id, scheduleId }) => deletedIds.has(scheduleId) && !plannedRunIds.has(id),
+        )
+      ) {
+        return { committed: false as const, failure: importTargetChanged() };
+      }
+      const { sidecars } = input;
+      let upgradeMetadata: RegistryTemplateMetadataDto | undefined;
+      if (sidecars?.kind === 'upgrade') {
+        const current = deps.settings.getProjectTemplateMetadata(projectId);
+        if (current === null || !matchesTemplateIdentity(current, sidecars.expectedMetadata)) {
+          return { committed: false as const, failure: importTargetChanged() };
+        }
+        upgradeMetadata = {
+          ...current,
+          installedVersion: sidecars.installedVersion,
+          installedAt: sidecars.installedAt,
+        };
+      }
+      const activeSessions = getActiveSessions(projectId, deps);
+      if (activeSessions.length > 0) {
+        return {
+          committed: false as const,
+          failure: buildReadinessFailure(
+            buildActiveSessionReadiness(activeSessions),
+            null,
+            preparation.preservationPlan,
+          ),
+        };
+      }
+      return {
+        committed: true as const,
+        ...applyReplace(
+          input,
+          deps,
+          live.data,
+          preparation,
+          pipeline,
+          plans,
+          matchedSchedules,
+          deletedSchedules,
+          plannedTemplateMetadata ?? upgradeMetadata,
+          (error) => warn('watcherRunner', error),
+        ),
+      };
+    });
+  } catch (error) {
+    logger.error({ error, projectId }, 'Import transaction rolled back');
+    const mapped = mapImportApplyError(error, deps.getImportErrorMessage);
+    if (input.reportPreMutationFailure) return preMutationFailure(mapped);
+    throw mapped;
+  }
+  if (!outcome.committed) return outcome.failure;
+  if (input.sidecars?.kind === 'upgrade') input.sidecars.onCommitted();
+
+  async function effect<T>(name: ReplaceEffect, run: () => T): Promise<Awaited<T> | undefined> {
+    try {
+      return await run();
+    } catch (error) {
+      warn(name, error);
+      return undefined;
+    }
+  }
+
+  if (outcome.schedulesChanged) {
+    await effect('refreshScheduleWindow', () =>
+      deps.scheduledEpicsRefresh?.refreshScheduleWindow(),
+    );
+  }
+  if (outcome.updatedAgentIds.size) {
+    await effect('agent.updated', () =>
+      publishAgentsUpdated(deps.eventsService, projectId, outcome.updatedAgentIds, (error) =>
+        warn('agent.updated', error),
+      ),
+    );
+  }
+
+  const provision = deps.provisionProject;
+  const provisioned = provision
+    ? await effect('provisioning', () => provision(projectId))
+    : undefined;
+  const provisioningWarnings = provisioned?.warnings;
+  // A 'warn' entry is a partial failure too (for example, an unreadable provider config), so the
+  // upgrade and restore results report it. The write gate refuses a remote-owned project before
+  // the commit, so the remote-owned 'info' skip does not get here.
+  if (provisioningWarnings?.length) {
+    warn('provisioning', provisioningWarnings);
+  }
+
+  const providerRuntime = { projectId, storage: deps.storage };
+  for (const section of PROVIDER_SECTIONS) {
+    await effect(section, () =>
+      pipeline.applySections(
+        [section],
+        preparation.payload,
+        new ImportContext(),
+        'replace',
+        providerRuntime,
+      ),
+    );
+  }
+
+  return {
+    ...outcome.result,
+    ...(warnings.length ? { warnings } : {}),
+    ...(provisioningWarnings?.length ? { provisioningWarnings } : {}),
+  };
+}
+
+type ReplaceApplyOutcome =
+  | ({ committed: true } & ReturnType<typeof applyReplace>)
+  | {
+      committed: false;
+      failure: PreMutationImportFailure | ReturnType<typeof buildReadinessFailure>;
+    };
+
+function applyReplace(
+  input: ImportProjectInputLike,
+  deps: ImportProjectDeps,
+  live: ReplaceData,
+  preparation: ImportPreparation,
+  pipeline: TemplatePipeline,
+  plans: ReadonlyMap<string, PlannedSection>,
+  matchedSchedules: ScheduleMatches,
+  deletedSchedules: ExistingSchedules,
+  templateMetadata: RegistryTemplateMetadataDto | undefined,
+  onWatcherFailure: (error: unknown) => void,
+) {
+  const { projectId } = input;
+  const { storage, settings, teamsService, watchersService } = deps;
+  const { payload, promptTransferPolicy, preservationPlan, selectedProfilesByFamily } = preparation;
+  const previousAssignments = preservationPlan
+    ? captureEpicAgentAssignments(live.epics)
+    : undefined;
+  const profileFamilies = new Map(
+    live.profiles.items.map(({ id, familySlug }) => [id, familySlug]),
+  );
+  const oldAgents = live.agents.items.map(({ id, name, profileId }) => ({
+    id,
+    name,
+    familySlug: profileFamilies.get(profileId) ?? null,
+  }));
+  const oldAgentIdToName = buildOldAgentIdToNameMap(live.agents.items);
+  const parked = storage.parkSessionsFromAgentsInTransaction(oldAgents.map(({ id }) => id));
+  const clearedPrompts = clearExistingProjectData(
+    projectId,
+    live,
+    planPromptReplacement(payload.prompts, live.prompts.items, promptTransferPolicy),
+    deletedSchedules,
+    deps,
+    onWatcherFailure,
+  );
+
+  const context = new ImportContext({ selectedProfilesByFamily }, [
+    'existingDataCleared',
+    'epicsLoaded',
+  ]);
+  const runtime: SyncCodecRuntime = {
+    projectId,
+    storage,
+    ...(promptTransferPolicy === PROMPT_TRANSFER_POLICY.Snapshot
+      ? { snapshotPromptWriter: deps.snapshotPromptWriter }
+      : {}),
+    settings,
+    watchersService: {
+      createWatcherInTransaction: (watcher) =>
+        watchersService.createWatcherInTransaction(watcher, onWatcherFailure),
+    },
+    existingStatuses: live.statuses.items,
+    existingEpics: live.epics.items,
+    matchedSchedules,
+    installedProviders: preparation.installedProviders,
+    applyPreservedRoster: preservationPlan !== undefined,
+    teamsService,
+  };
+  const apply = (...sections: (typeof TARGET_SECTIONS)[number][]) =>
+    pipeline.applyPlannedSections(
+      sections.flatMap((id) => {
+        const plan = plans.get(id);
+        return plan ? [plan] : [];
+      }),
+      context,
+      runtime,
     );
 
-    const result = buildImportSuccessResponse({
-      payload: context.payload,
-      existing: context.existing,
-      statusIdMap,
-      promptIdMap,
-      profileIdMap,
-      agentIdMap,
-      watcherIdMap,
-      subscriberIdMap,
-      initialPromptSet,
-      epicsTotal: epicResult.epicsTotal,
-      epicsRemapped: epicResult.epicsRemapped,
-      epicsCleared: epicResult.epicsCleared,
-      profilesImported: context.preservationPlan
-        ? context.selectedProfilesByFamily.profilesToCreate.length
-        : context.payload.profiles.length,
-      teamsImported,
-      teamsDeleted: context.existingTeamCount,
-      scheduledEpicsImported,
-      sessionPreservation,
-      statusesDeleted,
-      promptTransfer: {
-        ...appliedPrompts,
-        ...clearedPrompts,
-      },
+  const promptResults = apply('statuses', 'prompts');
+  const statusesDeleted = Number(
+    promptResults.find(({ section }) => section === 'statuses')?.log?.statusesDeleted ?? 0,
+  );
+  apply('profiles', 'agents');
+
+  const agentNameToId = context.get('agentNameToId');
+  const recreatedAgents = new Map(Object.entries(agentNameToId));
+  const updatedAgentIds = new Set<string>();
+  if (input.agentOverrides?.length) {
+    const result = applyAgentConfigsInTransaction(projectId, input.agentOverrides, storage, {
+      agentNameToId: recreatedAgents,
+      configLookupMap: context.get('configLookupMap'),
     });
-    return {
-      ...result,
-      ...(context.preservationPlan ? { preservationPlan: context.preservationPlan } : {}),
-    };
-  } catch (error) {
-    logger.error({ error, projectId: input.projectId }, 'Import failed');
-    const message = deps.getImportErrorMessage(error);
-    throw new StorageError(message);
+    for (const id of result.updatedAgentIds) updatedAgentIds.add(id);
   }
+
+  const sessionPlan = applySessionPreservationInTransaction(
+    projectId,
+    parked,
+    oldAgents,
+    agentNameToId,
+    storage,
+  );
+  apply('watchers', 'subscribers');
+  const teamResults = apply('teams', 'scheduledEpics');
+  const teamsImported = Number(
+    teamResults.find(({ section }) => section === 'teams')?.log?.teams ?? 0,
+  );
+  const schedulesImported = Number(
+    teamResults.find(({ section }) => section === 'scheduledEpics')?.log?.scheduledEpics ?? 0,
+  );
+
+  const epicResult = input.snapshotEpicAssignments
+    ? restoreSnapshotEpicAssignmentsInTransaction(
+        projectId,
+        input.snapshotEpicAssignments,
+        recreatedAgents,
+        storage,
+      )
+    : remapEpicAgentAssignmentsInTransaction(
+        projectId,
+        oldAgentIdToName,
+        recreatedAgents,
+        storage,
+        previousAssignments,
+      );
+  const [settingsResult] = apply('projectSettings');
+  if (templateMetadata)
+    settings.setProjectTemplateMetadataInTransaction(projectId, templateMetadata);
+  if (input.sidecars?.kind !== 'snapshot') apply('presets');
+
+  if (input.sidecars?.kind === 'snapshot') {
+    settings.restoreStoredProjectPresetsInTransaction(projectId, input.sidecars.presets);
+    settings.setProjectActivePresetInTransaction(projectId, input.sidecars.activePreset);
+  } else if (preservationPlan) {
+    settings.setProjectActivePresetInTransaction(projectId, null);
+  } else if (input.presetName) {
+    const result = applyPresetInTransaction(
+      projectId,
+      input.presetName,
+      { storage, settings, teamsService },
+      {
+        agentNameToId: recreatedAgents,
+        configLookupMap: context.get('selectionEligibleConfigLookupMap'),
+      },
+      getPresetSkippedTeamNames(input.teamOverrides),
+      hasSqliteUniquenessCause,
+    );
+    for (const id of result.updatedAgentIds) updatedAgentIds.add(id);
+  }
+
+  if (plans.has('vaultAccess') && payload.vaultAccess) {
+    try {
+      storage.runInTransactionSavepoint(() => apply('vaultAccess'));
+    } catch (error) {
+      logger.warn({ projectId, error }, 'Vault access import failed; keeping previous access');
+    }
+  }
+
+  const result = buildImportSuccessResponse({
+    payload,
+    existing: live,
+    statusIdMap: context.get('statusIdMap'),
+    promptIdMap: context.get('promptIdMap'),
+    profileIdMap: context.get('profileIdMap'),
+    agentIdMap: context.get('agentIdMap'),
+    watcherIdMap: context.get('watcherIdMap'),
+    subscriberIdMap: context.get('subscriberIdMap'),
+    initialPromptSet: settingsResult?.log?.initialPromptSet === true,
+    ...epicResult,
+    profilesImported: preservationPlan
+      ? selectedProfilesByFamily.profilesToCreate.length
+      : payload.profiles.length,
+    teamsImported,
+    teamsDeleted: preservationPlan ? live.teams.length : undefined,
+    scheduledEpicsImported: schedulesImported,
+    scheduledEpicsDeleted: deletedSchedules.length,
+    sessionPreservation: {
+      preservedCount: sessionPlan.byName + sessionPlan.byFamily,
+      removedCount: sessionPlan.deleted,
+    },
+    statusesDeleted,
+    promptTransfer: { ...getPromptApplyCounts(promptResults), ...clearedPrompts },
+  });
+  return {
+    result: { ...result, ...(preservationPlan ? { preservationPlan } : {}) },
+    schedulesChanged: live.scheduledEpics.items.length > 0 || schedulesImported > 0,
+    updatedAgentIds,
+  };
+}
+
+function parseImportTemplate(input: ImportProjectInputLike): ParsedTemplatePayload {
+  const template = ExportSchema.parse(input.payload ?? {});
+  if (mixesPreserveTeamSetup(input)) {
+    throw new ValidationError(PRESERVE_SETUP_EXCLUSIVE_MESSAGE);
+  }
+  if (input.preserveTeamSetup && input.promptTransferPolicy === PROMPT_TRANSFER_POLICY.Snapshot) {
+    throw new ValidationError('Snapshot restore cannot use preserveTeamSetup');
+  }
+  if (
+    input.snapshotEpicAssignments &&
+    input.promptTransferPolicy !== PROMPT_TRANSFER_POLICY.Snapshot
+  ) {
+    throw new ValidationError('Epic assignment recovery requires Snapshot restore');
+  }
+  if (
+    input.sidecars?.kind === 'snapshot' &&
+    input.promptTransferPolicy !== PROMPT_TRANSFER_POLICY.Snapshot
+  ) {
+    throw new ValidationError('Snapshot sidecars require Snapshot restore');
+  }
+
+  return template;
 }
 
 async function prepareImportContext(
   input: ImportProjectInputLike,
   deps: ImportProjectDeps,
+  template: ParsedTemplatePayload,
+  snapshot?: ReplaceData,
 ): Promise<ImportPreparation> {
   const isDryRun = input.dryRun ?? false;
   const promptTransferPolicy = input.promptTransferPolicy ?? PROMPT_TRANSFER_POLICY.Template;
-  const template = ExportSchema.parse(input.payload ?? {});
-  if (mixesPreserveTeamSetup(input)) {
-    throw new ValidationError(PRESERVE_SETUP_EXCLUSIVE_MESSAGE);
-  }
-  if (input.preserveTeamSetup && promptTransferPolicy === PROMPT_TRANSFER_POLICY.Snapshot) {
-    throw new ValidationError('Snapshot restore cannot use preserveTeamSetup');
-  }
-  if (input.snapshotEpicAssignments && promptTransferPolicy !== PROMPT_TRANSFER_POLICY.Snapshot) {
-    throw new ValidationError('Epic assignment recovery requires Snapshot restore');
-  }
 
   const preserved = input.preserveTeamSetup
-    ? await preparePreservedRoster(input.projectId, template, input.preserveTeamSetup, deps)
+    ? snapshot
+      ? preparePreservedRosterFromSnapshot(template, input.preserveTeamSetup, snapshot)
+      : await preparePreservedRoster(input.projectId, template, input.preserveTeamSetup, deps)
     : undefined;
   let payload = preserved
     ? { ...template, profiles: preserved.roster.profiles, agents: preserved.roster.agents }
     : template;
 
   const referencedProviderNames = collectReferencedProviderNames(payload.profiles);
-  const { installed, selected, missing } = await resolveProvidersFromStorage(
-    deps.storage,
-    referencedProviderNames,
-    input.selectedProviderNames,
-  );
+  const { installed, selected, missing } = snapshot
+    ? resolveTemplateProviders(
+        snapshot.providers,
+        referencedProviderNames,
+        input.selectedProviderNames,
+      )
+    : await resolveProvidersFromStorage(
+        deps.storage,
+        referencedProviderNames,
+        input.selectedProviderNames,
+      );
   const familyResult = preserved
     ? computeFamilyAlternatives(
         payload.profiles,
@@ -616,11 +946,19 @@ async function prepareImportContext(
           selected,
         ),
       )
-    : await deps.computeFamilyAlternatives(
-        payload.profiles,
-        payload.agents,
-        input.selectedProviderNames,
-      );
+    : snapshot
+      ? computeFamilyAlternatives(
+          payload.profiles,
+          payload.agents,
+          new Set(selected.keys()),
+          logger,
+          new Set(installed.keys()),
+        )
+      : await deps.computeFamilyAlternatives(
+          payload.profiles,
+          payload.agents,
+          input.selectedProviderNames,
+        );
 
   const selectedPreset = input.presetName
     ? payload.presets.find((preset) => preset.name === input.presetName)
@@ -655,10 +993,11 @@ async function prepareImportContext(
       ? { familySelectionProviders: selected, requireInstalledOptions: true }
       : presetCoverage
         ? {
+            familySelectionProviders: selected,
             presetCoveredAgentNames: presetCoverage.coveredAgentNames,
             presetAgentResolvedProviders: presetCoverage.agentResolvedProviders,
           }
-        : undefined,
+        : { familySelectionProviders: selected },
   );
 
   const preservation =
@@ -682,7 +1021,19 @@ async function prepareImportContext(
   }
 
   const existing =
-    preserved?.existing ?? (await loadExistingProjectData(input.projectId, deps.storage));
+    snapshot ??
+    preserved?.existing ??
+    (await loadExistingProjectData(input.projectId, deps.storage));
+  const scheduleParentTitles =
+    snapshot?.scheduleParentTitles ??
+    readScheduleParentTitles(
+      payload.scheduledEpics.length ? existing.scheduledEpics.items : [],
+      deps.storage.getEpicSync,
+    );
+  const scheduleMatches = matchScheduledEpics(payload.scheduledEpics, {
+    ...existing,
+    scheduleParentTitles,
+  });
   const incomingPromptPartition = partitionPromptsForTransfer(
     payload.prompts,
     promptTransferPolicy,
@@ -699,19 +1050,41 @@ async function prepareImportContext(
     existing.prompts.items,
     promptTransferPolicy,
   );
-  const unmatchedStatuses = await collectUnmatchedStatuses(
-    payload.statuses,
-    existing.statuses.items,
-    deps.storage,
-  );
+  const unmatchedStatuses = snapshot
+    ? []
+    : await collectUnmatchedStatuses(payload.statuses, existing.statuses.items, deps.storage);
 
   const activeSessions = getActiveSessions(input.projectId, deps);
   const unavailableSelectedProviderNames = (input.selectedProviderNames ?? []).filter(
     (name) => !installed.has(name.trim().toLowerCase()),
   );
-  const unavailableSelectedProfiles = preserved
-    ? []
-    : getUnavailableSelectedProfileProviders(selectedProfilesByFamily, installed);
+  // Until required family mappings are resolved, the selected profiles are provisional.
+  const profileAdmission = providerMappingRequired
+    ? null
+    : inspectProfileAdmission(selectedProfilesByFamily.profilesToCreate, installed, {
+        agents: payload.agents,
+        agentProfileMap: selectedProfilesByFamily.agentProfileMap,
+        selectedProviders: selected,
+        applyPreservedRoster: preservation !== undefined,
+        diagnosedAgentNames: new Set(
+          preservation?.issues.flatMap((issue) => {
+            if (
+              issue.code === 'preserve_profile_missing' ||
+              issue.code === 'preserve_no_eligible_options' ||
+              issue.code === 'preserve_option_unavailable' ||
+              issue.code === 'preserve_option_required'
+            ) {
+              return [agentNameKey(issue.details.agentName)];
+            }
+            return [];
+          }),
+        ),
+        diagnosedProfileNames: new Set(
+          preservation?.issues.flatMap((issue) =>
+            issue.code === 'preserve_ambiguous_options' ? [issue.details.profileName] : [],
+          ),
+        ),
+      });
   const duplicateAgentNames = findDuplicateAgentNames(template.agents);
   const readiness = buildImportReadiness({
     promptReferenceIssues,
@@ -719,7 +1092,7 @@ async function prepareImportContext(
     presetName: input.presetName,
     presetFound: !input.presetName || Boolean(selectedPreset),
     providerMappingRequired,
-    unavailableSelectedProfiles,
+    profileAdmission,
     activeSessions,
     duplicateAgentNames,
     preservationIssues: preservation
@@ -730,11 +1103,22 @@ async function prepareImportContext(
       : [],
   });
 
+  if (!isDryRun && readiness.ready) {
+    deps.settings.assertProjectMapsReadable(
+      getTemplateProjectSettingsMapKeys(payload, {
+        mode: 'replace',
+        existingStatuses: existing.statuses.items,
+        changesActivePreset: Boolean(preservation || selectedPreset),
+        deletesStatuses: Object.keys(input.statusMappings ?? {}).length > 0,
+      }),
+    );
+    // The presets codec merges into the project's entry, which must be a list.
+    deps.settings.readStoredProjectPresets(input.projectId);
+  }
+
   return {
-    isDryRun,
     promptTransferPolicy,
     promptReferenceIssues,
-    promptReplacementPlan,
     promptTransfer: {
       imported: incomingPromptPartition.transfer.length,
       deleted: promptReplacementPlan.deleteIds.length,
@@ -753,10 +1137,30 @@ async function prepareImportContext(
       : missing,
     selectedProfilesByFamily,
     existing,
+    scheduleMatches,
     unmatchedStatuses,
     readiness,
     preservationPlan: preservation?.review,
     existingTeamCount: preserved?.current.teams.length,
+  };
+}
+
+function preparePreservedRosterFromSnapshot(
+  template: ParsedTemplatePayload,
+  choices: PreserveTeamSetup,
+  data: ReplaceData,
+) {
+  const current = {
+    teams: data.teams,
+    agents: data.agents.items,
+    profiles: data.profiles.items,
+    configs: data.referencedConfigs,
+  };
+  return {
+    existing: data,
+    current,
+    choices,
+    roster: composePreservedRoster(template, current, choices),
   };
 }
 
@@ -775,19 +1179,14 @@ async function preparePreservedRoster(
     teamsService.listTeams(projectId, { limit: 10000 }),
   ]);
   const getTeam = teamsService.getTeam.bind(teamsService);
-  const teams = await Promise.all(teamSummaries.map(({ id }) => getTeam(id)));
+  const teams = (await Promise.all(teamSummaries.map(({ id }) => getTeam(id)))).filter(
+    (team) => team !== null,
+  );
   const agents = existing.agents.items;
-  const configIds = new Set([
-    ...agents.map(({ providerConfigId }) => providerConfigId),
-    ...teams.flatMap(
-      (team) => team?.profileConfigSelections.flatMap(({ configIds }) => configIds) ?? [],
-    ),
-  ]);
-  const configs = configIds.size
-    ? await storage.listProfileProviderConfigsByIds([...configIds])
-    : [];
+  const configIds = referencedConfigIds(agents, teams);
+  const configs = configIds.length ? await storage.listProfileProviderConfigsByIds(configIds) : [];
   const current = {
-    teams: teams.filter((team) => team !== null),
+    teams,
     agents,
     profiles: existing.profiles.items,
     configs,
@@ -799,7 +1198,7 @@ function checkPreservedReferences(
   payload: ParsedTemplatePayload,
   profileNameRemapMap: ReadonlyMap<string, string>,
 ): PreservationIssue[] {
-  const agentNames = new Set(payload.agents.map(({ name }) => name.trim().toLowerCase()));
+  const agentNames = new Set(payload.agents.map(({ name }) => agentNameKey(name)));
   const profileNames = new Set(payload.profiles.map(({ name }) => name.trim().toLowerCase()));
   const issues: PreservationIssue[] = [];
   const check = (
@@ -807,7 +1206,7 @@ function checkPreservedReferences(
     name: string,
     agentName: string | null | undefined,
   ) => {
-    if (!agentName || agentNames.has(agentName.trim().toLowerCase())) return;
+    if (!agentName || agentNames.has(agentNameKey(agentName))) return;
     issues.push({
       code: 'preserve_agent_reference',
       message: `"${name}" references "${agentName}", an agent outside the roster. Select the addition or update the template reference.`,
@@ -841,20 +1240,53 @@ async function loadExistingProjectData(
     ScheduledEpicStorage &
     StatusStorage &
     SubscriberStorage &
-    WatcherStorage,
+    Pick<TransactionalStorage, 'listWatchersSync'>,
 ) {
   const [prompts, profiles, agents, statuses, watchers, subscribers, scheduledEpics] =
     await Promise.all([
       storage.listPrompts({ projectId, limit: 10000, offset: 0 }),
       storage.listAgentProfiles({ projectId, limit: 10000, offset: 0 }),
-      storage.listAgents(projectId, { limit: 10000, offset: 0 }),
-      storage.listStatuses(projectId, { limit: 10000, offset: 0 }),
-      storage.listWatchers(projectId),
+      storage.listAgents(projectId, ALL_PROJECT_ROWS),
+      storage.listStatuses(projectId, ALL_PROJECT_ROWS),
+      // The sync read does not rewrite a legacy idle condition: a dry-run changes no row.
+      storage.listWatchersSync(projectId),
       storage.listSubscribers(projectId),
-      storage.listScheduledEpics(projectId, { limit: 10000 }),
+      storage.listScheduledEpics(projectId, ALL_PROJECT_ROWS),
     ]);
 
   return { prompts, profiles, agents, statuses, watchers, subscribers, scheduledEpics };
+}
+
+function getStatusMappingRefusal(
+  projectId: string,
+  mappings: Record<string, string>,
+  templateStatuses: ParsedTemplatePayload['statuses'],
+  existingStatuses: ExistingProjectData['statuses']['items'],
+): PreMutationImportFailure | undefined {
+  const entries = Object.entries(mappings);
+  if (entries.length === 0) return;
+
+  const { unmatched } = bindStatuses(templateStatuses, existingStatuses);
+  const unmatchedIds = new Set(unmatched.map(({ id }) => id));
+  const { resolveIncoming } = createStatusReferenceResolver(templateStatuses);
+
+  for (const [sourceId, destination] of entries) {
+    let reason: string | undefined;
+    if (!unmatchedIds.has(sourceId)) {
+      reason = `The source must be an unmatched status of this project. Run the import dry-run again (POST /api/projects/${projectId}/import?dryRun=true).`;
+    } else if (typeof destination !== 'string' || !resolveIncoming(destination)) {
+      reason = 'The destination must match an incoming template status.';
+    }
+    if (reason) {
+      return {
+        success: false,
+        mutationStarted: false,
+        code: 'status_mapping_stale',
+        error: `Status mapping from ${JSON.stringify(sourceId)} to ${JSON.stringify(destination)} is invalid. ${reason}`,
+      };
+    }
+  }
+  return undefined;
 }
 
 async function collectUnmatchedStatuses(
@@ -862,17 +1294,10 @@ async function collectUnmatchedStatuses(
   existingStatuses: ExistingProjectData['statuses']['items'],
   storage: Pick<StorageService, 'countEpicsByStatus'>,
 ): Promise<UnmatchedStatus[]> {
-  const templateStatusLabels = new Set(
-    templateStatuses.map((status) => status.label.trim().toLowerCase()),
-  );
+  const { unmatched } = bindStatuses(templateStatuses, existingStatuses);
   const unmatchedStatuses: UnmatchedStatus[] = [];
 
-  for (const status of existingStatuses) {
-    const labelKey = status.label.trim().toLowerCase();
-    if (templateStatusLabels.has(labelKey)) {
-      continue;
-    }
-
+  for (const status of unmatched) {
     const epicCount = await storage.countEpicsByStatus(status.id);
     if (epicCount > 0) {
       unmatchedStatuses.push({
@@ -888,6 +1313,10 @@ async function collectUnmatchedStatuses(
 }
 
 function buildDryRunResponse(context: ImportPreparation) {
+  const deletedSchedules = schedulesToDelete(
+    context.existing.scheduledEpics.items,
+    context.scheduleMatches,
+  ).map(({ id, name, titleTemplate }) => ({ id, name, titleTemplate }));
   const response: {
     dryRun: true;
     preservationPlan?: PreservationReview;
@@ -898,6 +1327,7 @@ function buildDryRunResponse(context: ImportPreparation) {
     promptReferenceValidation?: PromptReferenceValidationFailure['promptReferenceValidation'];
     missingProviders: string[];
     unmatchedStatuses: UnmatchedStatus[];
+    deletedSchedules: Array<{ id: string; name: string; titleTemplate: string }>;
     templateStatuses: { label: string; color: string }[];
     providerMappingRequired?: {
       missingProviders: string[];
@@ -933,6 +1363,7 @@ function buildDryRunResponse(context: ImportPreparation) {
     readiness: context.readiness,
     missingProviders: context.missingProviders,
     unmatchedStatuses: context.unmatchedStatuses,
+    deletedSchedules,
     templateStatuses: context.payload.statuses.map((status) => ({
       label: status.label,
       color: status.color,
@@ -955,7 +1386,7 @@ function buildDryRunResponse(context: ImportPreparation) {
         statuses: context.unmatchedStatuses.length,
         watchers: context.existing.watchers.length,
         subscribers: context.existing.subscribers.length,
-        scheduledEpics: context.existing.scheduledEpics?.total ?? 0,
+        scheduledEpics: deletedSchedules.length,
         ...(context.existingTeamCount !== undefined ? { teams: context.existingTeamCount } : {}),
       },
     },
@@ -983,51 +1414,38 @@ function buildProviderMappingRequired(familyResult: FamilyAlternativesResult) {
   };
 }
 
-function getUnavailableSelectedProfileProviders(
-  selectedProfilesByFamily: SelectedProfilesByFamily,
-  available: Map<string, string>,
-): string[] {
-  const selectedProviderNames = new Set(
-    selectedProfilesByFamily.profilesToCreate.map((profile) =>
-      profile.provider.name.trim().toLowerCase(),
-    ),
-  );
-
-  return Array.from(selectedProviderNames).filter((name) => !available.has(name));
-}
-
 function hasUnresolvedFamilySelection(
   familyResult: FamilyAlternativesResult,
   mappings: Record<string, string> | undefined,
   presetCoversAllAgents: boolean,
-  requireMappingForUnavailableDefault: boolean,
+  requireMappingForUnresolvedVariant: boolean,
 ): boolean {
   if (presetCoversAllAgents) return false;
   if (!familyResult.canImport) return true;
 
   const alternativesByFamily = new Map(
-    familyResult.alternatives.map((alternative) => [alternative.familySlug, alternative]),
+    familyResult.alternatives.map((alternative) => [
+      alternative.familySlug.trim().toLowerCase(),
+      alternative,
+    ]),
   );
 
   for (const [familySlug, providerName] of Object.entries(mappings ?? {})) {
-    const alternative = alternativesByFamily.get(familySlug);
+    const alternative = alternativesByFamily.get(familySlug.trim().toLowerCase());
     const normalizedProvider = providerName.trim().toLowerCase();
     if (!alternative || !alternative.availableProviders.includes(normalizedProvider)) {
       return true;
     }
   }
 
-  if (!requireMappingForUnavailableDefault) return false;
-
-  for (const alternative of familyResult.alternatives) {
-    if (alternative.defaultProviderAvailable) continue;
-    const mappedProvider = mappings?.[alternative.familySlug]?.trim().toLowerCase();
-    if (!mappedProvider || !alternative.availableProviders.includes(mappedProvider)) {
-      return true;
-    }
-  }
-
-  return false;
+  return (
+    requireMappingForUnresolvedVariant &&
+    familyResult.alternatives.some(
+      (family) =>
+        !family.defaultProviderAvailable &&
+        familyMapping(mappings, family.familySlug) === undefined,
+    )
+  );
 }
 
 function getActiveSessions(projectId: string, deps: ImportProjectDeps): ActiveSessionSummary[] {
@@ -1043,7 +1461,7 @@ function buildImportReadiness(input: {
   presetName?: string;
   presetFound: boolean;
   providerMappingRequired: ReturnType<typeof buildProviderMappingRequired> | null;
-  unavailableSelectedProfiles: string[];
+  profileAdmission: ReturnType<typeof inspectProfileAdmission> | null;
   activeSessions: ActiveSessionSummary[];
   duplicateAgentNames: string[];
   preservationIssues: PreservationIssue[];
@@ -1080,11 +1498,38 @@ function buildImportReadiness(input: {
       details: input.providerMappingRequired,
     });
   }
-  if (input.unavailableSelectedProfiles.length > 0) {
+  if (input.profileAdmission?.duplicateFamilies) {
+    issues.push({
+      code: 'duplicate_profile_families',
+      ...input.profileAdmission.duplicateFamilies,
+    });
+  }
+  const profiles = input.profileAdmission?.unavailableProfiles;
+  if (profiles?.length) {
+    const profileDescriptions = profiles
+      .map(({ profileName, missingProviders }) => `${profileName} (${missingProviders.join(', ')})`)
+      .join(', ');
     issues.push({
       code: 'selected_profiles_unavailable',
-      message: `Import requires unavailable providers: ${input.unavailableSelectedProfiles.join(', ')}`,
-      details: { providerNames: input.unavailableSelectedProfiles },
+      message: `Template profiles need an installed provider. ${profileDescriptions}.`,
+      details: {
+        providerNames: [
+          ...new Set(profiles.flatMap(({ missingProviders }) => missingProviders)),
+        ].sort(),
+        profiles,
+      },
+    });
+  }
+  if (input.profileAdmission?.agentBindingIssue) {
+    issues.push({
+      code: 'agent_binding_unavailable',
+      ...input.profileAdmission.agentBindingIssue,
+    });
+  }
+  if (input.profileAdmission?.ambiguousOptionNames) {
+    issues.push({
+      code: 'ambiguous_profile_options',
+      ...input.profileAdmission.ambiguousOptionNames,
     });
   }
   if (input.activeSessions.length > 0) {
@@ -1148,48 +1593,45 @@ function buildReadinessFailureProperties(
 function buildOldAgentIdToNameMap(existingAgents: ExistingProjectData['agents']['items']) {
   const oldAgentIdToName = new Map<string, string>();
   for (const agent of existingAgents) {
-    oldAgentIdToName.set(agent.id, agent.name.trim().toLowerCase());
+    oldAgentIdToName.set(agent.id, agentNameKey(agent.name));
   }
   return oldAgentIdToName;
 }
 
-async function clearExistingProjectData(
+function clearExistingProjectData(
   projectId: string,
   existing: ExistingProjectData,
   promptReplacementPlan: PromptReplacementPlan,
+  deletedSchedules: ExistingSchedules,
   deps: ImportProjectDeps,
-): Promise<Pick<PromptTransferCounts, 'deleted' | 'preserved'>> {
+  onWatcherFailure: (error: unknown) => void,
+): Pick<PromptTransferCounts, 'deleted' | 'preserved'> {
   // Clean up teams before deleting agents to avoid FK RESTRICT errors on team leads
-  if (deps.cleanupTeamsForProject) {
-    await deps.cleanupTeamsForProject(projectId);
-  }
+  deps.teamsService.deleteTeamsByProjectInTransaction(projectId);
 
   // Bulk template-import cleanup intentionally does NOT emit agent.deleted — this is internal
   // data replacement, not a user action. Per-agent broadcasts here would spam the UI during
   // import. If a user-visible reset event is ever needed, emit a single project-level event instead.
   for (const agent of existing.agents.items) {
-    await deps.storage.deleteAgent(agent.id);
+    deps.storage.deleteAgentInTransaction(agent.id, { presets: 'keep' });
   }
   for (const profile of existing.profiles.items) {
-    await deps.storage.deleteAgentProfile(profile.id);
+    deps.storage.deleteAgentProfileInTransaction(profile.id);
   }
   for (const promptId of promptReplacementPlan.deleteIds) {
-    await deps.storage.deletePrompt(promptId);
+    deps.storage.deletePromptInTransaction(promptId);
   }
   for (const watcher of existing.watchers) {
-    await deps.watchersService.deleteWatcher(watcher.id);
+    deps.watchersService.deleteWatcherInTransaction(watcher.id, onWatcherFailure);
   }
   for (const subscriber of existing.subscribers) {
-    await deps.storage.deleteSubscriber(subscriber.id);
+    deps.storage.deleteSubscriberInTransaction(subscriber.id);
   }
-  for (const schedule of existing.scheduledEpics.items) {
-    await deps.storage.deleteScheduledEpic(schedule.id);
+  for (const schedule of deletedSchedules) {
+    deps.storage.deleteScheduledEpicInTransaction(schedule.id);
   }
 
-  await deps.settings.updateSettings({
-    projectId,
-    initialSessionPromptId: null,
-  });
+  deps.settings.setProjectSettingsInTransaction(projectId, { initialSessionPromptId: null });
 
   return {
     deleted: promptReplacementPlan.deleteIds.length,
@@ -1197,26 +1639,45 @@ async function clearExistingProjectData(
   };
 }
 
-function listProjectEpics(
-  projectId: string,
-  storage: Pick<StorageService, 'listEpics'>,
-): Promise<ProjectEpics> {
-  return storage.listEpics(projectId, { limit: 100000, offset: 0 });
+function schedulesToDelete(
+  existing: ExistingSchedules,
+  matches: ScheduleMatches,
+): ExistingSchedules {
+  const matchedIds = new Set([...matches.values()].map(({ id }) => id));
+  return existing.filter(({ id }) => !matchedIds.has(id));
 }
 
 function captureEpicAgentAssignments(epics: ProjectEpics): Map<string, string> {
   return new Map(epics.items.flatMap(({ id, agentId }) => (agentId ? [[id, agentId]] : [])));
 }
 
-async function remapEpicAgentAssignments(
+export function remapEpicAgentAssignmentsInTransaction(
   projectId: string,
   oldAgentIdToName: Map<string, string>,
   agentNameToNewId: Map<string, string>,
-  storage: Pick<StorageService, 'listEpics' | 'updateEpic'>,
+  storage: Pick<StorageService, 'listEpicsSync' | 'updateEpicInTransaction'>,
   previousAssignments?: Map<string, string>,
 ) {
-  const existingEpics = await listProjectEpics(projectId, storage);
+  const existingEpics = storage.listEpicsSync(projectId, ALL_PROJECT_ROWS);
+  const { updates, epicsRemapped, epicsCleared } = planEpicAssignmentRemap(
+    existingEpics,
+    oldAgentIdToName,
+    agentNameToNewId,
+    previousAssignments,
+  );
+  for (const { id, agentId, version } of updates) {
+    storage.updateEpicInTransaction(id, { agentId }, version);
+  }
+  return { epicsTotal: existingEpics.total, epicsRemapped, epicsCleared };
+}
 
+function planEpicAssignmentRemap(
+  existingEpics: ProjectEpics,
+  oldAgentIdToName: Map<string, string>,
+  agentNameToNewId: Map<string, string>,
+  previousAssignments?: Map<string, string>,
+) {
+  const updates: Array<{ id: string; agentId: string | null; version: number }> = [];
   let epicsRemapped = 0;
   let epicsCleared = 0;
 
@@ -1225,54 +1686,56 @@ async function remapEpicAgentAssignments(
     if (!previousAgentId) continue;
 
     const oldAgentName = oldAgentIdToName.get(previousAgentId);
-    const newAgentId = oldAgentName ? agentNameToNewId.get(oldAgentName) : undefined;
+    const newAgentId = oldAgentName !== undefined ? agentNameToNewId.get(oldAgentName) : undefined;
     if (newAgentId) {
-      await storage.updateEpic(epic.id, { agentId: newAgentId }, epic.version);
+      updates.push({ id: epic.id, agentId: newAgentId, version: epic.version });
       epicsRemapped++;
     } else {
-      if (epic.agentId) await storage.updateEpic(epic.id, { agentId: null }, epic.version);
+      if (epic.agentId) updates.push({ id: epic.id, agentId: null, version: epic.version });
       epicsCleared++;
     }
   }
 
-  logger.info({ epicsRemapped, epicsCleared }, 'Epic agent references updated after import');
+  return { updates, epicsRemapped, epicsCleared };
+}
 
+function planTemplateMetadata(
+  payload: ParsedTemplatePayload,
+  templates: ImportProjectDeps['unifiedTemplateService'],
+) {
+  const manifest = payload._manifest;
+  if (!manifest?.slug) return undefined;
+  const { slug, version } = manifest;
   return {
-    epicsTotal: existingEpics.total,
-    epicsRemapped,
-    epicsCleared,
+    templateSlug: slug,
+    source: resolveImportedTemplateSource(templates, slug, version),
+    installedVersion: version ?? null,
+    registryUrl: null,
+    installedAt: new Date().toISOString(),
   };
 }
 
-async function updateTemplateMetadata(
-  projectId: string,
-  payload: ParsedTemplatePayload,
-  deps: ImportProjectDeps,
-) {
-  if (!payload._manifest?.slug) {
-    return;
+function resolveImportedTemplateSource(
+  templates: ImportProjectDeps['unifiedTemplateService'],
+  slug: string,
+  version: string | undefined,
+): 'bundled' | 'registry' {
+  if (version !== undefined) {
+    try {
+      if (templates.hasVersion(slug, version)) {
+        return 'registry';
+      }
+    } catch {
+      // A cache failure does not rule out a bundled template.
+    }
   }
 
-  let templateSource: 'bundled' | 'registry' = 'registry';
   try {
-    deps.unifiedTemplateService.getBundledTemplate(payload._manifest.slug);
-    templateSource = 'bundled';
+    templates.getBundledTemplate(slug);
+    return 'bundled';
   } catch {
-    templateSource = 'registry';
+    return 'registry';
   }
-
-  await deps.settings.setProjectTemplateMetadata(projectId, {
-    templateSlug: payload._manifest.slug,
-    source: templateSource,
-    installedVersion: payload._manifest.version ?? null,
-    registryUrl: null,
-    installedAt: new Date().toISOString(),
-  });
-
-  logger.info(
-    { projectId, slug: payload._manifest.slug, source: templateSource },
-    'Updated template metadata after import',
-  );
 }
 
 function buildImportSuccessResponse(args: {
@@ -1292,6 +1755,7 @@ function buildImportSuccessResponse(args: {
   teamsImported?: number;
   teamsDeleted?: number;
   scheduledEpicsImported?: number;
+  scheduledEpicsDeleted: number;
   sessionPreservation: { preservedCount: number; removedCount: number };
   statusesDeleted: number;
   promptTransfer: PromptTransferCounts;
@@ -1320,7 +1784,7 @@ function buildImportSuccessResponse(args: {
         ...(args.teamsDeleted !== undefined ? { teams: args.teamsDeleted } : {}),
         watchers: args.existing.watchers.length,
         subscribers: args.existing.subscribers.length,
-        scheduledEpics: args.existing.scheduledEpics?.total ?? 0,
+        scheduledEpics: args.scheduledEpicsDeleted,
       },
       epics: {
         preserved: args.epicsTotal,

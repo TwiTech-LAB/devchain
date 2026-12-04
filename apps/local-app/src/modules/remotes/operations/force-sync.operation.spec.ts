@@ -21,6 +21,8 @@ function setup(source: 'home' | 'vm' = 'home', homeRepository = true, vmReposito
   const health = { refresh: jest.fn(async () => healthState) };
   const bindings = { get: jest.fn(async () => binding) };
   const host = {
+    gitCoordinatorRecord: jest.fn(),
+    gitCoordinatorReopen: jest.fn(),
     syncDevice: jest.fn(async () => ({ deviceId: 'VM' })),
     syncInspect: jest.fn(async () => vm),
     freeze: jest.fn(),
@@ -34,6 +36,7 @@ function setup(source: 'home' | 'vm' = 'home', homeRepository = true, vmReposito
   const inspector = { inspect: jest.fn(async () => home) };
   const handoff = {
     ensureAvailable: jest.fn(),
+    assertForceSyncRecoveryComplete: jest.fn().mockResolvedValue(undefined),
     ensureRepository: jest.fn(async () => {
       home.repository = true;
       return true;
@@ -237,21 +240,36 @@ describe('ForceSyncOperation cancellation', () => {
     },
   );
 
-  it('allows cancellation before copy and thaws a possibly frozen host', async () => {
+  it('allows cancellation before copy and reopens Git admission before thaw', async () => {
     const s = setup();
     s.operation.steps = [
       {
-        id: 'freeze_host',
-        label: 'Lock',
+        id: 'close_git_admission',
+        label: 'Wait for Git on the VM',
         state: 'failed',
         startedAt: 'earlier',
         endedAt: null,
         error: null,
       },
+      {
+        id: 'freeze_host',
+        label: 'Lock',
+        state: 'done',
+        startedAt: 'earlier',
+        endedAt: 'now',
+        error: null,
+      },
     ];
+    s.operation.details.gitAdmissionClosed = true;
     expect(() => s.definition.assertCancellable(s.operation)).not.toThrow();
-    await s.definition.rollback(s.operation);
+    await expect(s.definition.rollback(s.operation)).resolves.toEqual({
+      gitAdmissionClosed: false,
+    });
+    expect(s.host.gitCoordinatorReopen).toHaveBeenCalledWith('r', 'p');
     expect(s.host.thaw).toHaveBeenCalledWith('r', 'p');
+    expect(s.host.gitCoordinatorReopen.mock.invocationCallOrder[0]).toBeLessThan(
+      s.host.thaw.mock.invocationCallOrder[0],
+    );
     expect(s.handoff.restoreConnected).not.toHaveBeenCalled();
   });
 });

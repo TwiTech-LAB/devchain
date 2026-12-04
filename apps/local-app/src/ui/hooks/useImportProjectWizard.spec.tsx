@@ -16,6 +16,7 @@ import type {
   SetupPreviewResponse,
 } from '@/ui/pages/projects/lib/project-contracts';
 import { InMemoryProjectsPageApi } from '../../../test/helpers/in-memory-projects-page-api';
+import { familyVariantPreview } from '../../../test/helpers/family-variant-template';
 import type { ExportData } from '@devchain/shared';
 import type { PreservationReview, PreserveTeamSetup } from '@/common/project-preservation.contract';
 import type { PromptReferenceValidationFailure } from '@/common/prompt-references';
@@ -151,6 +152,7 @@ describe('useImportProjectWizard', () => {
       result.current.controller.submit();
     });
     await waitFor(() => expect(api.calls.commitImport).toHaveLength(1));
+    expect(api.calls.commitImport[0][1]).toMatchObject({ expectedDeletedScheduleIds: [] });
     expect(onImported).toHaveBeenCalledWith(expect.objectContaining({ success: true }), TARGET);
     await waitFor(() => expect(result.current.isOpen).toBe(false));
 
@@ -297,6 +299,12 @@ describe('useImportProjectWizard', () => {
       env: {},
     });
     const [defaultOption, codexOption] = options;
+    target.payload.agents.push({
+      name: 'Coder',
+      profileId: 'profile-1',
+      providerConfigName: codexOption.name,
+      isProjectOwner: false,
+    });
     target.localAvailability.installedProviders.push({ id: 'provider-2', name: 'codex' });
     target.payload.presets = [];
     target.presetProviderCoverage = [];
@@ -321,7 +329,7 @@ describe('useImportProjectWizard', () => {
     ).toBeVisible();
     await waitFor(() => expect(api.calls.runImportDryRun).toHaveLength(2));
     expect(api.calls.runImportDryRun.at(-1)?.[1]).toMatchObject({
-      selectedProviderNames: ['claude'],
+      selectedProviderNames: ['claude', 'codex'],
       agentOverrides: [
         expect.objectContaining({ agentName: 'Captain', providerConfigName: codexOption.name }),
       ],
@@ -335,6 +343,37 @@ describe('useImportProjectWizard', () => {
     ).toBeVisible();
     await waitFor(() => expect(api.calls.runImportDryRun).toHaveLength(3));
     expect(api.calls.runImportDryRun.at(-1)?.[1]).not.toHaveProperty('agentOverrides');
+  });
+
+  it('prechecks and submits the mapping for the family variant shown at first open', async () => {
+    const target = familyVariantPreview(['codex', 'copilot']);
+    const api = mockApi({ previewResponse: target });
+    let wizard: ReturnType<typeof useImportProjectWizard> | null = null;
+    function Harness() {
+      const hook = useImportProjectWizard({ onImported: jest.fn(), toast: jest.fn(), api });
+      wizard = hook;
+      useEffect(() => hook.openImportWizard(TARGET, { slug: 'demo' }), []);
+      return <>{hook.controller.currentStep?.render()}</>;
+    }
+    render(<Harness />, { wrapper });
+    await waitFor(() => expect(wizard?.controller.canProceed).toBe(true));
+
+    expect(screen.getByText('Worker A Copilot')).toBeVisible();
+    const expected = {
+      selectedProviderNames: ['codex', 'copilot'],
+      familyProviderMappings: { builders: 'copilot' },
+      agentOverrides: [
+        {
+          agentName: 'Worker',
+          providerConfigName: 'Copilot option',
+          modelOverride: null,
+          effortOverride: null,
+        },
+      ],
+    };
+    expect(api.calls.runImportDryRun.at(-1)?.[1]).toMatchObject(expected);
+    await act(async () => wizard?.controller.submit());
+    expect(api.calls.commitImport.at(-1)?.[1]).toMatchObject(expected);
   });
 
   it('allows Import with an unmatched status and omits status mappings', async () => {
@@ -452,6 +491,105 @@ describe('useImportProjectWizard', () => {
   });
 });
 
+describe.each(['Import', 'Upgrade'] as const)('%s schedule deletions', (flow) => {
+  it('confirms the reviewed deletion IDs and refreshes the list on a stale review', async () => {
+    const retained: NonNullable<SetupPreviewResponse['payload']['scheduledEpics']>[number] = {
+      name: 'Daily',
+      titleTemplate: 'Second',
+      enabled: true,
+      timezone: 'UTC',
+      cronExpression: '0 9 * * *',
+      templateTags: [],
+      allowOverlap: false,
+      missedRunPolicy: 'skip',
+    };
+    const target = preview({ scheduledEpics: [retained] });
+    const firstReview: ImportDryRunResponse = {
+      dryRun: true,
+      missingProviders: [],
+      counts: { toImport: { scheduledEpics: 1 }, toDelete: { scheduledEpics: 1 } },
+      deletedSchedules: [{ id: 'daily-first', name: 'Daily', titleTemplate: 'First' }],
+    };
+    const stale = {
+      success: false,
+      mutationStarted: false,
+      code: 'schedule_deletions_changed',
+      error: 'The schedules to delete changed. Review the updated list before confirming.',
+    } as const;
+    const api = new InMemoryProjectsPageApi({
+      setupPreview: target,
+      upgradePreview: target,
+      projectExport: {
+        ...target.payload,
+        scheduledEpics: [{ ...retained, titleTemplate: 'First' }, retained],
+      } as ExportData,
+      overrides: {
+        runImportDryRun: jest
+          .fn()
+          .mockResolvedValueOnce(firstReview)
+          .mockResolvedValue({
+            ...firstReview,
+            deletedSchedules: [{ id: 'daily-second', name: 'Daily', titleTemplate: 'Second' }],
+          }),
+        commitImport: stale,
+        commitUpgrade: stale,
+      },
+    });
+    function Harness() {
+      const importWizard = useImportProjectWizard({ onImported: jest.fn(), toast: jest.fn(), api });
+      const upgradeWizard = useUpgradeProjectWizard({
+        actionName: 'Upgrade',
+        onFinished: jest.fn(),
+        onClosed: jest.fn(),
+        toast: jest.fn(),
+        api,
+      });
+      const wizard = flow === 'Import' ? importWizard : upgradeWizard;
+      useEffect(() => {
+        if (flow === 'Import') importWizard.openImportWizard(TARGET, { slug: 'demo' });
+        else upgradeWizard.openUpgradeWizard({ ...TARGET, targetVersion: '2.0.0' });
+      }, []);
+      if (!wizard.isOpen) return null;
+      return (
+        <>
+          {wizard.controller.currentStep?.render()}
+          <button
+            type="button"
+            onClick={wizard.controller.submit}
+            disabled={!wizard.controller.canProceed || wizard.isSubmitting}
+          >
+            Confirm replace
+          </button>
+        </>
+      );
+    }
+    render(<Harness />, { wrapper });
+
+    const deletions = await screen.findByRole('region', {
+      name: 'Schedules and run history to delete',
+    });
+    expect(within(deletions).getByRole('listitem')).toHaveTextContent('Daily — First');
+    const commits = flow === 'Import' ? api.calls.commitImport : api.calls.commitUpgrade;
+    expect(commits).toHaveLength(0);
+    const confirm = screen.getByRole('button', { name: 'Confirm replace' });
+    fireEvent.click(confirm);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Schedule review is stale');
+    expect(commits[0][1]).toMatchObject({ expectedDeletedScheduleIds: ['daily-first'] });
+    await waitFor(() => expect(api.calls.runImportDryRun).toHaveLength(2));
+    const refreshed = await screen.findByRole('region', {
+      name: 'Schedules and run history to delete',
+    });
+    expect(within(refreshed).getByRole('listitem')).toHaveTextContent('Daily — Second');
+    expect(commits).toHaveLength(1);
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(commits).toHaveLength(2));
+    expect(commits[1][1]).toMatchObject({ expectedDeletedScheduleIds: ['daily-second'] });
+  });
+});
+
 describe('setup review provider catalogs', () => {
   const originalFetch = global.fetch;
   afterEach(() => {
@@ -566,6 +704,7 @@ describe('useUpgradeProjectWizard', () => {
       expect(commitBody).toEqual(
         expect.objectContaining({
           targetVersion: '2.0.0',
+          expectedDeletedScheduleIds: [],
           selectedProviderNames: ['claude'],
           presetName: 'Target Default',
           teamOverrides: [
@@ -885,6 +1024,7 @@ describe('useUpgradeProjectWizard — keep my current setup', () => {
         'proj-1',
         {
           targetVersion: '2.0.0',
+          expectedDeletedScheduleIds: [],
           selectedProviderNames: ['claude'],
           preserveTeamSetup: {
             addTeams: ['Research'],

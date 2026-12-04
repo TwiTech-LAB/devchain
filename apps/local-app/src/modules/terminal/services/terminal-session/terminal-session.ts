@@ -2,17 +2,7 @@ import { TerminalFrameStream } from './terminal-frame-stream';
 import { normalizeLineEndings, stripFinalLineEnding } from '../../utils/normalize-line-endings';
 import { createMeaningfulOutputPredicate } from '../../utils/terminal-activity';
 import type { HumanPromptStateService } from '../human-prompt-state.service';
-
-export interface AuthorityResult {
-  readonly granted: boolean;
-  readonly previousHolder?: string;
-}
-
-export interface ResizeResult {
-  readonly applied: boolean;
-  readonly reason?: 'not_authority' | 'unchanged' | 'debounced';
-  readonly ptyDimensions?: Dimensions;
-}
+import { DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS } from '../../../settings/services/settings.constants';
 
 export interface Dimensions {
   readonly cols: number;
@@ -45,8 +35,6 @@ export interface TerminalSessionOptions {
 }
 
 const ACTIVITY_SUPPRESSION_MS = 750;
-const RESIZE_DEBOUNCE_MS = 100;
-const DEFAULT_IDLE_AFTER_MS = 30_000;
 export const MAX_HISTORY_IN_FLIGHT_BYTES = 1024 * 1024;
 
 export class TerminalSession {
@@ -55,13 +43,13 @@ export class TerminalSession {
   readonly stream: TerminalFrameStream;
 
   private readonly subscribers = new Set<string>();
+  private readonly reportedDimensions = new Map<string, Dimensions>();
   private authority: string | null = null;
   private writer = new AbortController();
 
   get writerToken(): AbortSignal {
     return this.writer.signal;
   }
-  private dimensions: Dimensions = { cols: 80, rows: 24 };
   private lastDataAt: number | null = null;
   private lastInputAt: number | null = null;
   private busySince: number | null = null;
@@ -71,12 +59,10 @@ export class TerminalSession {
   private bufferedFrames: string[] = [];
   private bufferedFrameBytes = 0;
   private historyRequestGeneration = 0;
-  private resizeTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingResize: { clientId: string; dims: Dimensions } | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly lifetime = new AbortController();
   readonly disposedSignal = this.lifetime.signal;
-  private readonly idleAfterMs: number;
+  private idleAfterMs: number;
   private readonly normalizeCapturedLineEndings: boolean;
   private io?: TerminalIORef;
   private readonly humanPromptState?: HumanPromptStateService;
@@ -85,79 +71,67 @@ export class TerminalSession {
   constructor(options: TerminalSessionOptions) {
     this.sessionId = options.sessionId;
     this.tmuxSessionName = options.tmuxSessionName;
-    this.idleAfterMs =
-      options.idleAfterMs && options.idleAfterMs > 0 ? options.idleAfterMs : DEFAULT_IDLE_AFTER_MS;
+    this.idleAfterMs = this.resolveIdleTimeout(options.idleAfterMs);
     this.normalizeCapturedLineEndings = options.normalizeCapturedLineEndings === true;
     this.humanPromptState = options.humanPromptState;
     this.stream = new TerminalFrameStream();
   }
 
-  subscribe(clientId: string): void {
+  subscribe(clientId: string): Dimensions | undefined {
     if (this.disposedSignal.aborted) return;
 
     this.subscribers.add(clientId);
 
-    if (this.subscribers.size === 1 && !this.authority) {
-      this.authority = clientId;
-      this.stream.emit('frame', {
-        type: 'focus_changed',
-        sessionId: this.sessionId,
-        payload: { clientId, granted: true },
-      });
-    }
+    const dimensions =
+      this.subscribers.size === 1 ? this.claimInitialAuthority(clientId) : undefined;
+    if (dimensions) this.notifyInitialAuthority(clientId);
 
     this.stream.emit('frame', {
       type: 'subscribed',
       sessionId: this.sessionId,
       payload: { clientId },
     });
+    return dimensions;
   }
 
-  unsubscribe(clientId: string): void {
+  unsubscribe(clientId: string): Dimensions | undefined {
     this.subscribers.delete(clientId);
+    this.reportedDimensions.delete(clientId);
 
-    if (this.authority === clientId) {
-      this.writer.abort();
-      this.writer = new AbortController();
-      this.authority = null;
-      const next = this.subscribers.values().next().value;
-      if (next) {
-        this.authority = next;
-        this.stream.emit('frame', {
-          type: 'focus_changed',
-          sessionId: this.sessionId,
-          payload: { clientId: next, granted: true },
-        });
-      }
+    if (this.authority !== clientId) return;
+
+    this.writer.abort();
+    this.writer = new AbortController();
+    this.authority = null;
+    for (const next of this.subscribers) {
+      const dimensions = this.reportedDimensions.get(next);
+      if (!dimensions) continue;
+      this.authority = next;
+      this.notifyInitialAuthority(next);
+      return dimensions;
     }
   }
 
   /**
-   * Latch initial geometry authority to the imminent subscriber. Grants iff authority is
-   * currently unheld; there is deliberately NO await between the check and the write, so
-   * concurrent handleSubscribe invocations resolve to exactly one winner (single-threaded
-   * atomicity is the whole point — it collapses reconnect/mount bursts to one geometry apply).
-   *
-   * Unlike {@link claimAuthority} this does NOT require subscriber membership — it grants to a
-   * client that is about to subscribe. Safe because {@link unsubscribe} releases authority keyed
-   * on `authority === clientId` with no membership requirement, so a client that latches then
-   * dies before subscribing still has its authority swept on disconnect.
-   *
-   * Emits NO focus_changed: at the gateway call site the frame listener isn't wired and the
-   * socket hasn't joined the room, so the frame would be lost. The gateway forwards the grant
-   * via {@link notifyInitialAuthority} after wiring + room join.
+   * Admit the latch winner before the seed settle so authority always belongs to a subscriber.
+   * The gateway forwards the grant after wiring the listener and joining the terminal room.
    */
-  claimInitialAuthority(clientId: string): boolean {
-    if (this.authority !== null) return false;
+  claimInitialAuthority(clientId: string): Dimensions | undefined {
+    if (this.disposedSignal.aborted || this.authority !== null) return;
+    const dimensions = this.reportedDimensions.get(clientId);
+    if (!dimensions) return;
+    this.subscribers.add(clientId);
     this.authority = clientId;
-    return true;
+    return dimensions;
   }
 
   /**
-   * Forward a previously-latched initial-authority grant as a focus_changed frame. The gateway
-   * calls this AFTER wiring the frame listener and joining the room ({@link claimInitialAuthority}
-   * granted silently because the frame would otherwise be lost pre-wiring). No-ops unless
-   * `clientId` still holds authority — a mid-subscribe steal or disconnect voids the grant.
+   * Announce an authority grant that was made without a steal, as a focus_changed frame. It has
+   * three callers: the gateway forwards a latched grant AFTER wiring the frame listener and
+   * joining the room ({@link claimInitialAuthority} grants silently because the frame would
+   * otherwise be lost pre-wiring), {@link subscribe} announces a first-subscriber grant, and
+   * {@link unsubscribe} announces a handover. No-ops unless `clientId` still holds authority — a
+   * mid-subscribe steal or disconnect voids a latched grant.
    */
   notifyInitialAuthority(clientId: string): void {
     if (this.authority !== clientId) return;
@@ -168,10 +142,8 @@ export class TerminalSession {
     });
   }
 
-  claimAuthority(clientId: string): AuthorityResult {
-    if (!this.subscribers.has(clientId)) {
-      return { granted: false };
-    }
+  claimAuthority(clientId: string): Dimensions | undefined {
+    if (!this.subscribers.has(clientId)) return;
 
     const previous = this.authority;
     this.authority = clientId;
@@ -186,35 +158,35 @@ export class TerminalSession {
       });
     }
 
-    return { granted: true, previousHolder: previous ?? undefined };
+    return this.getAuthorityDimensions();
   }
 
-  resize(clientId: string, dims: Dimensions): ResizeResult {
-    if (this.authority !== clientId) {
-      return { applied: false, reason: 'not_authority' };
-    }
+  recordSubscribeDimensions(
+    clientId: string,
+    { cols, rows }: Partial<Dimensions>,
+  ): Dimensions | undefined {
+    if (this.disposedSignal.aborted) return;
+    if (
+      cols === undefined ||
+      rows === undefined ||
+      !Number.isInteger(cols) ||
+      !Number.isInteger(rows) ||
+      cols <= 0 ||
+      rows <= 0
+    )
+      return;
+    const dimensions = { cols, rows };
+    this.reportedDimensions.set(clientId, dimensions);
+    return this.authority === clientId ? dimensions : undefined;
+  }
 
-    if (this.resizeTimer) {
-      this.pendingResize = { clientId, dims };
-      return { applied: false, reason: 'debounced', ptyDimensions: dims };
-    }
+  resize(clientId: string, dimensions: Dimensions): Dimensions | undefined {
+    if (!this.subscribers.has(clientId)) return;
+    return this.recordSubscribeDimensions(clientId, dimensions);
+  }
 
-    if (this.dimensions.cols === dims.cols && this.dimensions.rows === dims.rows) {
-      return { applied: false, reason: 'unchanged' };
-    }
-
-    this.pendingResize = { clientId, dims };
-
-    this.resizeTimer = setTimeout(() => {
-      this.resizeTimer = null;
-      if (this.pendingResize) {
-        this.dimensions = this.pendingResize.dims;
-        this.suppressActivityUntil = Date.now() + ACTIVITY_SUPPRESSION_MS;
-        this.pendingResize = null;
-      }
-    }, RESIZE_DEBOUNCE_MS);
-
-    return { applied: true, ptyDimensions: dims };
+  suppressResizeActivity(): void {
+    this.suppressActivityUntil = Date.now() + ACTIVITY_SUPPRESSION_MS;
   }
 
   bindIO(io: TerminalIORef): void {
@@ -308,18 +280,36 @@ export class TerminalSession {
     }
   }
 
+  updateIdleTimeout(idleAfterMs?: number): void {
+    const resolved = this.resolveIdleTimeout(idleAfterMs);
+    if (resolved === this.idleAfterMs) return;
+    this.idleAfterMs = resolved;
+    if (this.idleTimer) {
+      const lastActivityAt = Math.max(this.lastInputAt ?? -Infinity, this.lastDataAt ?? -Infinity);
+      this.scheduleIdle(Math.max(0, lastActivityAt + this.idleAfterMs - Date.now()));
+    }
+  }
+
+  private resolveIdleTimeout(idleAfterMs?: number): number {
+    return idleAfterMs && idleAfterMs > 0 ? idleAfterMs : DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
+  }
+
   private markBusy(): void {
     if (this.busySince === null) {
       this.busySince = Date.now();
       this.idleSince = null;
     }
+    this.scheduleIdle(this.idleAfterMs);
+  }
+
+  private scheduleIdle(delayMs: number): void {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
     }
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (!this.disposedSignal.aborted) this.markIdle();
-    }, this.idleAfterMs);
+    }, delayMs);
   }
 
   getActivityState(): ActivityState {
@@ -333,8 +323,12 @@ export class TerminalSession {
     };
   }
 
-  getDimensions(): Dimensions {
-    return { ...this.dimensions };
+  getReportedDimensions(clientId: string): Dimensions | undefined {
+    return this.reportedDimensions.get(clientId);
+  }
+
+  getAuthorityDimensions(): Dimensions | undefined {
+    return this.authority === null ? undefined : this.getReportedDimensions(this.authority);
   }
 
   getAuthority(): string | null {
@@ -352,15 +346,12 @@ export class TerminalSession {
   dispose(): void {
     this.lifetime.abort();
     this.writer.abort();
-    if (this.resizeTimer) {
-      clearTimeout(this.resizeTimer);
-      this.resizeTimer = null;
-    }
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
     this.subscribers.clear();
+    this.reportedDimensions.clear();
     this.authority = null;
     this.bufferedFrames = [];
     this.bufferedFrameBytes = 0;

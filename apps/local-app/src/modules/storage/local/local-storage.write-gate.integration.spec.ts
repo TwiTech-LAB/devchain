@@ -444,6 +444,36 @@ describe('LocalStorageService project write admission', () => {
     expect(snapshot()).toEqual(before);
   });
 
+  // The facade must resolve both project scopes for a SQLite row with no agent owner. A null
+  // slug deletes the parked row, so the group's project is its only admission scope.
+  it.each([
+    ['family project', 'family'],
+    ['session epic', 'family'],
+    ['family project', null],
+  ] as const)(
+    'refuses a family group before mutation when the %s is blocked (slug %j)',
+    async (blockedScope, familySlug) => {
+      const familyProjectBlocked = blockedScope === 'family project';
+      const projectId = familyProjectBlocked ? blocked.project.id : writable.project.id;
+      database.sqlite
+        .prepare('UPDATE sessions SET agent_id = NULL, epic_id = ? WHERE id = ?')
+        .run(familyProjectBlocked ? null : blocked.epic.id, writable.sessionId);
+      const before = snapshot();
+
+      await expect(
+        storage.applySessionPlan(
+          [],
+          [],
+          [{ projectId, familySlug, sessionIds: [writable.sessionId] }],
+        ),
+      ).rejects.toMatchObject({
+        code: 'PROJECT_FROZEN',
+        details: { projectId: blocked.project.id },
+      });
+      expect(snapshot()).toEqual(before);
+    },
+  );
+
   it('passes missing rows through to the delegate NotFound error', async () => {
     await expect(storage.updatePrompt(randomUUID(), { title: 'Missing' }, 1)).rejects.toThrow(
       NotFoundError,
@@ -469,8 +499,8 @@ describe('LocalStorageService project write admission', () => {
     const before = snapshot();
 
     await expect(
-      storage.runInTransaction(async () => {
-        await storage.createEpicWithinTransaction({
+      storage.runInSyncTransaction(() => {
+        storage.createEpicInTransaction({
           projectId: writable.project.id,
           title: 'Rolled back',
           description: null,

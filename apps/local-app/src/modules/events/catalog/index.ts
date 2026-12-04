@@ -16,6 +16,7 @@ import { sessionRestoredEvent } from './session.restored';
 import { sessionStoppedEvent } from './session.stopped';
 import { sessionCrashedEvent } from './session.crashed';
 import { terminalWatcherTriggeredEvent } from './terminal.watcher.triggered';
+import { settingsActivityChangedEvent } from './settings.activity.changed';
 import { settingsTerminalChangedEvent } from './settings.terminal.changed';
 import { guestRegisteredEvent } from './guest.registered';
 import { guestUnregisteredEvent } from './guest.unregistered';
@@ -46,6 +47,7 @@ import { sessionHumanPromptStateChangedEvent } from './session.human-prompt-stat
 import { integrationConnectionCreatedEvent } from './integration.connection.created';
 import { integrationConnectionUpdatedEvent } from './integration.connection.updated';
 import { integrationConnectionDeletedEvent } from './integration.connection.deleted';
+import { integrationManagedSubtaskRemovedEvent } from './integration.managed_subtask.removed';
 import { remoteProjectSyncedEvent } from './remote.project.synced';
 import { remoteBindingChangedEvent } from './remote.binding.changed';
 import { providerUsageUpdatedEvent } from './provider-usage.updated';
@@ -95,6 +97,7 @@ export const eventCatalog = {
   [sessionStoppedEvent.name]: sessionStoppedEvent.schema,
   [sessionCrashedEvent.name]: sessionCrashedEvent.schema,
   [terminalWatcherTriggeredEvent.name]: terminalWatcherTriggeredEvent.schema,
+  [settingsActivityChangedEvent.name]: settingsActivityChangedEvent.schema,
   [settingsTerminalChangedEvent.name]: settingsTerminalChangedEvent.schema,
   [guestRegisteredEvent.name]: guestRegisteredEvent.schema,
   [guestUnregisteredEvent.name]: guestUnregisteredEvent.schema,
@@ -125,6 +128,7 @@ export const eventCatalog = {
   [integrationConnectionCreatedEvent.name]: integrationConnectionCreatedEvent.schema,
   [integrationConnectionUpdatedEvent.name]: integrationConnectionUpdatedEvent.schema,
   [integrationConnectionDeletedEvent.name]: integrationConnectionDeletedEvent.schema,
+  [integrationManagedSubtaskRemovedEvent.name]: integrationManagedSubtaskRemovedEvent.schema,
   [remoteProjectSyncedEvent.name]: remoteProjectSyncedEvent.schema,
   [remoteBindingChangedEvent.name]: remoteBindingChangedEvent.schema,
   [providerUsageUpdatedEvent.name]: providerUsageUpdatedEvent.schema,
@@ -144,6 +148,7 @@ export const transientEventNames = [
   'epic.relations.invalidated',
   'epic.time.scope.invalidated',
   'provider-usage.updated',
+  'settings.activity.changed',
   'session.transcript.updated',
 ] as const satisfies readonly EventName[];
 

@@ -8,7 +8,15 @@ import { RemoteApiKeyService } from '../auth/remote-api-key.service';
 import { ConflictError } from '../../../common/errors/error-types';
 import { fixtureTls } from '../../../common/test/tls-fixture';
 import type { Remote } from '../../storage/models/domain.models';
-import { RemoteHostClient, RemoteHostRequestError, dialAddress } from './remote-host.client';
+import type { SyncFolderRequest } from '../../file-sync/file-sync.dto';
+import { FakeFileSyncService } from '../../file-sync/testing/fake-file-sync.service';
+import { FolderPairs } from '../sync/folder-pair';
+import {
+  INITIAL_GIT_FENCE,
+  RemoteHostClient,
+  RemoteHostRequestError,
+  dialAddress,
+} from './remote-host.client';
 
 const mockPinnedTo: string[] = [];
 jest.mock('../transport/remote-tls', () => ({
@@ -55,6 +63,204 @@ function stubHost(status: number, body: unknown): void {
 afterEach(() => {
   global.fetch = originalFetch;
   mockPinnedTo.length = 0;
+});
+
+// The test type check verifies these calls without sending any requests.
+void ((client: RemoteHostClient, request: SyncFolderRequest & { kind: 'git' }) => {
+  // @ts-expect-error Git folder creation requires a fence.
+  void client.syncFolders('remote-1', request);
+  // @ts-expect-error Git guard installation requires a fence.
+  void client.installGitGuard('remote-1', 'p1', { homeName: 'home-pc', reason: 'disconnect' });
+  // @ts-expect-error Git guard removal requires a fence.
+  void client.removeGitGuard('remote-1', 'p1', {});
+});
+
+// The client enforces the contract before transport, so a fetch stub is sufficient.
+describe('RemoteHostClient Git-folder fences', () => {
+  function mutate(client: RemoteHostClient, method: Mutation, folderId: string) {
+    return method === 'syncFolderType'
+      ? client.syncFolderType(REMOTE.id, folderId, { paused: true })
+      : client[method](REMOTE.id, folderId);
+  }
+
+  const mutations = [
+    ['syncFolderType', 'PATCH', ''],
+    ['syncRemoveFolder', 'DELETE', ''],
+    ['syncScan', 'POST', '/scan'],
+    ['syncRevert', 'POST', '/revert'],
+    ['syncOverride', 'POST', '/override'],
+  ] as const;
+  type Mutation = (typeof mutations)[number][0];
+
+  it.each(mutations)('%s refuses a Git folder without a fence', async (method) => {
+    global.fetch = jest.fn();
+    await expect(mutate(makeClient(), method, 'git:p1')).rejects.toThrow(
+      'Git fence required for VM folder git:p1.',
+    );
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(mutations)(
+    '%s sends code and share mutations without a fence',
+    async (method, httpMethod, suffix) => {
+      global.fetch = jest.fn(async () => new Response(null, { status: 204 }));
+      const client = makeClient();
+      const shareId = 'share:84d0ea9a81365a72';
+      await mutate(client, method, 'code:p1');
+      await mutate(client, method, shareId);
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        1,
+        `${REMOTE.baseUrl}/api/host/sync/folders/code%3Ap1${suffix}`,
+        expect.objectContaining({ method: httpMethod }),
+      );
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        2,
+        `${REMOTE.baseUrl}/api/host/sync/folders/${encodeURIComponent(shareId)}${suffix}`,
+        expect.objectContaining({ method: httpMethod }),
+      );
+    },
+  );
+
+  it('sends an explicit Git fence with its generation and transition', async () => {
+    global.fetch = jest.fn(async () => new Response(null, { status: 204 }));
+    await makeClient().syncScan(REMOTE.id, 'git:p1', {
+      expectedGeneration: 7,
+      transitionId: 'transition/1',
+    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      `${REMOTE.baseUrl}/api/host/sync/folders/git%3Ap1/scan?expectedGeneration=7&transitionId=transition%2F1`,
+      expect.objectContaining({ method: 'POST' }),
+    );
+  });
+
+  it('reads Git status without fence query parameters', async () => {
+    const status = {
+      folderId: 'git:p1',
+      state: 'idle',
+      localFiles: 0,
+      localDirectories: 0,
+      globalFiles: 0,
+      globalDirectories: 0,
+      needTotalItems: 0,
+      needBytes: 0,
+      receiveOnlyChangedFiles: 0,
+      peer: null,
+    };
+    stubHost(200, status);
+    await expect(makeClient().syncStatus(REMOTE.id, 'git:p1')).resolves.toEqual(status);
+    expect(global.fetch).toHaveBeenCalledWith(
+      `${REMOTE.baseUrl}/api/host/sync/status?folder=git%3Ap1`,
+      expect.objectContaining({ method: 'GET' }),
+    );
+  });
+});
+
+// The production pair and host transport run through a fetch stub so lookup and dispatch can be timed separately.
+describe('FolderPair VM Revert dispatch', () => {
+  const folderId = 'git:p1';
+  async function setup() {
+    const home = new FakeFileSyncService();
+    const vm = new FakeFileSyncService();
+    await home.ensureFolder({
+      projectId: 'p1',
+      kind: 'git',
+      type: 'sendonly',
+      peerDeviceId: vm.deviceId,
+      ignores: [],
+    });
+    const getRemote = jest.fn(async () => REMOTE);
+    const host = new RemoteHostClient(
+      { getRemote } as never,
+      { get: async () => 'vm-key' } as never,
+    );
+    const pair = new FolderPairs(home as never, host, {
+      fence: () => INITIAL_GIT_FENCE,
+    } as never).for(REMOTE.id);
+    stubHost(200, vm.device());
+    await pair.status('home', folderId, { peer: true });
+    return {
+      pair,
+      getRemote,
+      receiverStatus: { ...(await home.status(folderId)), receiveOnlyChangedFiles: 1 },
+    };
+  }
+
+  it.each(['predicate', 'signal'] as const)(
+    'stops a Revert when the %s changes during target lookup',
+    async (stopType) => {
+      const { pair, getRemote, receiverStatus } = await setup();
+      const fetch = jest.fn(async () => new Response(null, { status: 204 }));
+      global.fetch = fetch;
+      let releaseLookup!: () => void;
+      const lookup = new Promise<void>((resolve) => (releaseLookup = resolve));
+      let startedLookup!: () => void;
+      const started = new Promise<void>((resolve) => (startedLookup = resolve));
+      getRemote.mockImplementationOnce(async () => {
+        startedLookup();
+        await lookup;
+        return REMOTE;
+      });
+      const controller = new AbortController();
+      const reason = new Error('The caller stopped during lookup');
+      let running = true;
+      const onDispatch = jest.fn();
+      const result = pair.revertReceiver('vm', folderId, {
+        receiverStatus,
+        stop: stopType === 'signal' ? controller.signal : () => running,
+        onDispatch,
+      });
+      const outcome =
+        stopType === 'signal'
+          ? expect(result).rejects.toBe(reason)
+          : expect(result).resolves.toBe('deferred');
+      await started;
+      running = false;
+      controller.abort(reason);
+      releaseLookup();
+
+      await outcome;
+      expect(fetch).not.toHaveBeenCalled();
+      expect(onDispatch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('counts a refused Revert at dispatch and waits for the response after the caller stops', async () => {
+    const { pair, receiverStatus } = await setup();
+    const controller = new AbortController();
+    const onDispatch = jest.fn();
+    let respond!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => (respond = resolve));
+    let fetching!: () => void;
+    const fetchingRevert = new Promise<void>((resolve) => (fetching = resolve));
+    const fetch = jest.fn(() => {
+      fetching();
+      return response;
+    });
+    global.fetch = fetch;
+    let finished = false;
+    const result = pair
+      .revertReceiver('vm', folderId, {
+        receiverStatus,
+        stop: controller.signal,
+        onDispatch,
+      })
+      .finally(() => {
+        finished = true;
+      });
+    const outcome = expect(result).rejects.toMatchObject({
+      status: 409,
+      hostCode: 'GIT_GENERATION_MISMATCH',
+    });
+
+    await fetchingRevert;
+    expect(onDispatch).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(finished).toBe(false);
+    respond(new Response(JSON.stringify({ code: 'GIT_GENERATION_MISMATCH' }), { status: 409 }));
+    await outcome;
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
 });
 
 it.each([{}, { ignore: 'data' }, { ignore: [null] }])(
@@ -202,8 +408,8 @@ describe('RemoteHostClient git guard', () => {
 
       await expect(
         action === 'install'
-          ? client.installGitGuard('remote-1', 'A/B', request)
-          : client.removeGitGuard('remote-1', 'A/B'),
+          ? client.installGitGuard('remote-1', 'A/B', request, INITIAL_GIT_FENCE)
+          : client.removeGitGuard('remote-1', 'A/B', {}, INITIAL_GIT_FENCE),
       ).resolves.toEqual(result);
       expect(fetchMock).toHaveBeenCalledWith(
         `${REMOTE.baseUrl}/api/host/projects/A%2FB/git-guard`,
@@ -231,8 +437,13 @@ describe('RemoteHostClient git guard', () => {
       const client = makeClient();
       await expect(
         action === 'install'
-          ? client.installGitGuard('remote-1', 'A', { homeName: 'home-pc', reason: 'disconnect' })
-          : client.removeGitGuard('remote-1', 'A'),
+          ? client.installGitGuard(
+              'remote-1',
+              'A',
+              { homeName: 'home-pc', reason: 'disconnect' },
+              INITIAL_GIT_FENCE,
+            )
+          : client.removeGitGuard('remote-1', 'A', {}, INITIAL_GIT_FENCE),
       ).rejects.toMatchObject({
         code: 'REMOTE_HOST_REQUEST_FAILED',
         status: 200,

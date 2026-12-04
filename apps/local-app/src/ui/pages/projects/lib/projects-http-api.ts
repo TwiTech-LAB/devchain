@@ -1,4 +1,5 @@
 import type {
+  ConfiguredReplaceCommitInput,
   CreateFromTemplateInput,
   CreateFromTemplateResponse,
   ImportDryRunResponse,
@@ -18,6 +19,7 @@ import type {
   UpdateProjectResponse,
   UpgradeProjectResponse,
 } from '@/ui/pages/projects/lib/project-contracts';
+import { SCHEDULE_DELETIONS_CHANGED } from '@/common/project-replace.contract';
 import { isProjectPreMutationFailure } from '@/ui/pages/projects/lib/project-failures';
 import type { ProjectsPageApi } from '@/ui/pages/projects/lib/projects-page-api';
 import type { WorkspaceTransitionDevice } from '@/ui/pages/projects/lib/projects-page-api';
@@ -49,7 +51,19 @@ async function postConfiguredReplace<T>(
     },
     { backend },
   );
-  if (!response.ok) throw new Error(await serverFailureMessage(response));
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+    if (
+      ((response.status === 409 && result?.code === SCHEDULE_DELETIONS_CHANGED) ||
+        (response.status === 400 &&
+          (result?.readiness?.ready === false ||
+            (result?.dryRun === true && result.providerMappingRequired?.canImport === true)))) &&
+      isProjectPreMutationFailure(result)
+    ) {
+      return result as T;
+    }
+    throw new Error(failureText(result, `Request failed with status ${response.status}`));
+  }
   return response.json() as Promise<T>;
 }
 
@@ -186,10 +200,11 @@ export class ProjectsHttpApi implements ProjectsPageApi {
       { backend: HOME_BACKEND },
     );
     if (!response.ok) {
-      const error = await response
-        .json()
-        .catch(() => ({ message: 'Failed to create project from template' }));
-      throw new Error(error.message || 'Failed to create project from template');
+      const result = await response.json().catch(() => ({}));
+      if (response.status === 400 && result?.success === false && result.providerMappingRequired) {
+        return result as CreateFromTemplateResponse;
+      }
+      throw new Error(failureText(result, 'Failed to create project from template'));
     }
     return response.json() as Promise<CreateFromTemplateResponse>;
   }
@@ -313,7 +328,7 @@ export class ProjectsHttpApi implements ProjectsPageApi {
 
   commitImport(
     projectId: string,
-    input: Record<string, unknown>,
+    input: ConfiguredReplaceCommitInput,
     backend?: BackendId,
   ): Promise<ImportProjectResponse> {
     return postConfiguredReplace(
@@ -325,7 +340,7 @@ export class ProjectsHttpApi implements ProjectsPageApi {
 
   commitUpgrade(
     projectId: string,
-    input: Record<string, unknown>,
+    input: ConfiguredReplaceCommitInput,
     backend?: BackendId,
   ): Promise<UpgradeProjectResponse> {
     return postConfiguredReplace(

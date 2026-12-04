@@ -1,4 +1,5 @@
 import type {
+  ConfiguredReplaceCommitInput,
   CreateFromTemplateInput,
   CreateFromTemplateResponse,
   ImportDryRunResponse,
@@ -57,12 +58,12 @@ export interface ProjectsPageApi {
   loadProjectExport(projectId: string, backend?: BackendId): Promise<ExportData>;
   commitImport(
     projectId: string,
-    input: Record<string, unknown>,
+    input: ConfiguredReplaceCommitInput,
     backend?: BackendId,
   ): Promise<ImportProjectResponse>;
   commitUpgrade(
     projectId: string,
-    input: Record<string, unknown>,
+    input: ConfiguredReplaceCommitInput,
     backend?: BackendId,
   ): Promise<UpgradeProjectResponse>;
   /** Asks home to pull a connected project's host changes into its mirror now. */

@@ -10,6 +10,11 @@ const SETTINGS_FILE_MODE = 0o600;
 const SCRIPT_FILE_MODE = 0o755;
 /** Claude's wait cap for the UserPromptSubmit and Stop relay entries, in seconds. */
 const TURN_HOOK_TIMEOUT_SEC = 2;
+/**
+ * The only command form that the installer has ever written: the double-quoted absolute path of
+ * a project's relay script. A command that only mentions the script is the user's.
+ */
+const RELAY_COMMAND = /^"(?:\/[^"/]+)*\/\.claude\/hooks\/devchain-relay\.sh"$/;
 
 /**
  * Relay script embedded as a string constant.
@@ -245,6 +250,8 @@ export class HooksConfigService {
   /**
    * Deep-merge DevChain hook entries into .claude/settings.local.json.
    * Preserves existing permissions, user hooks, and all non-DevChain keys.
+   * A file that cannot be merged without losing user content stays untouched
+   * (warning logged); the launch continues without hooks.
    * Uses atomic write (temp + rename) pattern.
    */
   private async mergeHooksSettings(projectRootPath: string): Promise<void> {
@@ -255,27 +262,11 @@ export class HooksConfigService {
 
     await mkdir(settingsDir, { recursive: true });
 
-    // Read existing settings or start fresh
-    let settings: ClaudeSettingsLocal;
+    let content: string | null = null;
     try {
-      const content = await readFile(settingsPath, 'utf-8');
-      settings = JSON.parse(content);
-      if (typeof settings !== 'object' || settings === null || Array.isArray(settings)) {
-        logger.warn(
-          { settingsPath },
-          'Invalid settings.local.json (not an object) — creating fresh',
-        );
-        settings = {};
-      }
+      content = await readFile(settingsPath, 'utf-8');
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        settings = {};
-      } else if (error instanceof SyntaxError) {
-        logger.warn({ settingsPath }, 'Invalid JSON in settings.local.json — creating fresh');
-        settings = {};
-      } else {
-        throw error;
-      }
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
 
     // Build the DevChain hook entries. Turn hooks run on every prompt and turn end, so their
@@ -286,21 +277,34 @@ export class HooksConfigService {
       timeout: 10,
     };
     const turnHook = { ...devchainHook, timeout: TURN_HOOK_TIMEOUT_SEC };
-
-    // Ensure hooks object exists
-    if (!settings.hooks || typeof settings.hooks !== 'object') {
-      settings.hooks = {};
-    }
-
-    // Merge each DevChain hook group — preserve user hooks, add/update our entry.
     // SessionStart and the turn hooks have no matcher; the AskUserQuestion groups are
     // matcher-scoped so the picker is captured BEFORE it blocks (Pre) and reconciled after (Post).
-    const hooks = settings.hooks as Record<string, unknown>;
-    this.mergeHookGroup(hooks, 'SessionStart', undefined, devchainHook);
-    this.mergeHookGroup(hooks, 'UserPromptSubmit', undefined, turnHook);
-    this.mergeHookGroup(hooks, 'Stop', undefined, turnHook);
-    this.mergeHookGroup(hooks, 'PreToolUse', 'AskUserQuestion', devchainHook);
-    this.mergeHookGroup(hooks, 'PostToolUse', 'AskUserQuestion', devchainHook);
+    const groups: Array<[string, string | undefined, typeof devchainHook]> = [
+      ['SessionStart', undefined, devchainHook],
+      ['UserPromptSubmit', undefined, turnHook],
+      ['Stop', undefined, turnHook],
+      ['PreToolUse', 'AskUserQuestion', devchainHook],
+      ['PostToolUse', 'AskUserQuestion', devchainHook],
+    ];
+
+    const parsed = parseMergeableSettings(
+      content,
+      groups.map(([eventName]) => eventName),
+    );
+    if (!parsed.ok) {
+      logger.warn(
+        { settingsPath, reason: parsed.reason },
+        `Left ${settingsPath} unchanged (${parsed.reason}); DevChain hooks are not installed`,
+      );
+      return;
+    }
+    const settings = parsed.settings;
+    settings.hooks = settings.hooks ?? {};
+
+    // Merge each DevChain hook group — preserve user hooks, add/update our entry.
+    for (const [eventName, matcher, hook] of groups) {
+      this.mergeHookGroup(settings.hooks, eventName, matcher, hook);
+    }
 
     // Atomic write
     const output = JSON.stringify(settings, null, 2) + '\n';
@@ -324,7 +328,8 @@ export class HooksConfigService {
    *
    * A group is "ours" when it contains the relay marker AND its matcher matches
    * `matcher` (so PreToolUse/PostToolUse — same script, different matcher — are
-   * kept as distinct groups, and re-running never duplicates an entry).
+   * kept as distinct groups, and re-running never duplicates an entry). In our
+   * group only the relay entry changes; the user's other commands stay.
    */
   private mergeHookGroup(
     hooks: Record<string, unknown>,
@@ -333,23 +338,18 @@ export class HooksConfigService {
     devchainHook: { type: 'command'; command: string; timeout: number },
   ): void {
     const existing = Array.isArray(hooks[eventName]) ? (hooks[eventName] as unknown[]) : [];
-    const devchainMarker = 'devchain-relay.sh';
     let devchainGroupFound = false;
 
     const updated = existing.map((entry: unknown) => {
-      if (!isMatcherGroup(entry)) return entry;
-      const hasDevchain = entry.hooks?.some(
-        (h: unknown) =>
-          isHookEntry(h) && typeof h.command === 'string' && h.command.includes(devchainMarker),
-      );
-      if (hasDevchain && entry.matcher === matcher) {
-        devchainGroupFound = true;
-        return {
-          ...(matcher !== undefined ? { matcher } : {}),
-          hooks: [devchainHook],
-        };
-      }
-      return entry;
+      if (!isPlainRecord(entry) || !Array.isArray(entry.hooks)) return entry;
+      if (!entry.hooks.some(isRelayEntry) || entry.matcher !== matcher) return entry;
+      devchainGroupFound = true;
+      return {
+        ...entry,
+        hooks: entry.hooks.map((hook) =>
+          isRelayEntry(hook) ? { ...hook, ...devchainHook } : hook,
+        ),
+      };
     });
 
     if (!devchainGroupFound) {
@@ -362,10 +362,40 @@ export class HooksConfigService {
   }
 }
 
-function isMatcherGroup(value: unknown): value is { hooks?: unknown[]; matcher?: string } {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * The settings file as an object to merge into, or why a merge would lose user content: the
+ * file is not JSON, its root is not an object, or `hooks` or one of `eventNames` under it has
+ * an unexpected shape. A missing or blank file starts empty.
+ */
+function parseMergeableSettings(
+  content: string | null,
+  eventNames: readonly string[],
+): { ok: true; settings: ClaudeSettingsLocal } | { ok: false; reason: string } {
+  if (content === null || content.trim() === '') return { ok: true, settings: {} };
+  let settings: unknown;
+  try {
+    settings = JSON.parse(content);
+  } catch {
+    return { ok: false, reason: 'not valid JSON' };
+  }
+  if (!isPlainRecord(settings)) return { ok: false, reason: 'root is not an object' };
+  // Only an absent key starts empty: `"hooks": null` cannot hold the edits.
+  if (settings.hooks === undefined) return { ok: true, settings };
+  const hooks = settings.hooks;
+  if (!isPlainRecord(hooks)) return { ok: false, reason: '"hooks" is not an object' };
+  const invalid = eventNames.find(
+    (eventName) => hooks[eventName] !== undefined && !Array.isArray(hooks[eventName]),
+  );
+  if (invalid !== undefined) return { ok: false, reason: `"hooks.${invalid}" is not an array` };
+  return { ok: true, settings: settings as ClaudeSettingsLocal };
 }
 
-function isHookEntry(value: unknown): value is { type?: string; command?: string } {
+function isRelayEntry(value: unknown): value is Record<string, unknown> {
+  return (
+    isPlainRecord(value) && typeof value.command === 'string' && RELAY_COMMAND.test(value.command)
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

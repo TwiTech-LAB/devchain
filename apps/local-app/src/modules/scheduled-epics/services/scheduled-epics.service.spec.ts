@@ -41,6 +41,7 @@ function createMockStorage(): jest.Mocked<ScheduledEpicStorage> {
     updateScheduledEpic: jest.fn(),
     deleteScheduledEpic: jest.fn(),
     updateScheduledEpicRuntimeState: jest.fn(),
+    advanceScheduledEpicCursor: jest.fn(),
     listDueScheduledEpics: jest.fn(),
     createScheduledEpicRun: jest.fn(),
     getScheduledEpicRun: jest.fn(),

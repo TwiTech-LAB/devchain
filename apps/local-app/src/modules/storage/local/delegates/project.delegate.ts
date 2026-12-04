@@ -1,4 +1,5 @@
 import { DEFAULT_FEATURE_FLAGS } from '../../../../common/config/feature-flags';
+import { DEFAULT_PROJECT_STATUSES } from '../../../../common/constants/project-statuses';
 import type { FeatureFlagConfig } from '../../../../common/config/feature-flags';
 import type {
   ProjectStorage,
@@ -6,6 +7,7 @@ import type {
   ListResult,
   ProjectListOptions,
 } from '../../interfaces/storage.interface';
+import type { SynchronousTransactionCallback } from '../../db/transaction-runner';
 import type { CreateProject, Project, UpdateProject } from '../../models/domain.models';
 import { randomUUID } from 'node:crypto';
 import { asc, eq, sql } from 'drizzle-orm';
@@ -16,6 +18,7 @@ import {
   ValidationError,
 } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
+import { removeProjectSlices } from '../../../settings/local/project-settings-slices';
 import { dropProviderEnvKeysOfProject } from '../helpers/storage-helpers';
 import {
   communitySkillSources,
@@ -86,15 +89,7 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
       this.insertProjectSync(project);
 
       // Create default statuses atomically with project
-      const defaultStatuses = [
-        { label: 'Proposed', color: '#6c757d', position: 0 },
-        { label: 'In Progress', color: '#007bff', position: 1 },
-        { label: 'Review', color: '#ffc107', position: 2 },
-        { label: 'Done', color: '#28a745', position: 3 },
-        { label: 'Blocked', color: '#dc3545', position: 4 },
-      ];
-
-      for (const status of defaultStatuses) {
+      for (const status of DEFAULT_PROJECT_STATUSES) {
         this.db
           .insert(statuses)
           .values({
@@ -131,68 +126,79 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
     return project;
   }
 
-  /** Run `fn` inside a single WAL-safe IMMEDIATE transaction (create-core atomicity). */
-  runInTransaction<T>(fn: () => Promise<T>): Promise<T> {
-    return this.txRunner.runImmediateAsync(fn);
+  runInSyncTransaction<T>(fn: SynchronousTransactionCallback<T>): Promise<T> {
+    return this.txRunner.runImmediateQueuedOrJoin(fn);
+  }
+
+  runInTransactionSavepoint<T>(fn: SynchronousTransactionCallback<T>): T {
+    return this.txRunner.runInSavepoint(fn);
   }
 
   /**
    * Insert a project row + seed enabled skill sources without default statuses. The template
-   * create core calls this inside `runInTransaction`, where it joins through a savepoint.
+   * create core uses `createProjectShellInTransaction` inside `runInSyncTransaction`.
    */
   async createProjectShell(
     data: CreateProject,
     options?: CreateProjectWithTemplateOptions,
   ): Promise<Project> {
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.createProjectShellInTransaction(data, options),
+    );
+  }
+
+  createProjectShellInTransaction(
+    data: CreateProject,
+    options?: CreateProjectWithTemplateOptions,
+  ): Project {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
     const providedProjectId = options?.projectId?.trim();
 
-    return this.txRunner.runImmediateQueuedOrJoin(() => {
-      const project = this.buildProject(data, providedProjectId || randomUUID(), now);
-      const seedableSourceNames = this.listSeedableSourceNamesForNewProject();
+    const project = this.buildProject(data, providedProjectId || randomUUID(), now);
+    const seedableSourceNames = this.listSeedableSourceNamesForNewProject();
 
-      try {
-        this.insertProjectSync(project);
-      } catch (error) {
-        // Preserve the create-core behavior: a client-supplied projectId colliding with an
-        // existing row surfaces as a domain ConflictError (409), not a raw SQLite constraint
-        // error. This insert only targets the projects table and `id` is the sole
-        // caller-controlled unique/primary-key column, so any PK/UNIQUE violation here IS the
-        // duplicate id — gate strictly on an explicitly-provided id. Match on the stable error
-        // `code` (better-sqlite3's `message` getter is unreliable under load, and `projects.id`
-        // is a PRIMARY KEY, whose violation code the message-based helper alone does not cover).
-        const code = (error as { code?: unknown }).code;
-        const isDuplicateId =
-          code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
-          code === 'SQLITE_CONSTRAINT_UNIQUE' ||
-          code === 'SQLITE_CONSTRAINT' ||
-          isSqliteUniqueConstraint(error);
-        if (providedProjectId && isDuplicateId) {
-          throw new ConflictError(`Project ID "${providedProjectId}" already exists.`, {
-            field: 'projectId',
-            projectId: providedProjectId,
-          });
-        }
-        throw error;
+    try {
+      this.insertProjectSync(project);
+    } catch (error) {
+      // Preserve the create-core behavior: a client-supplied projectId colliding with an
+      // existing row surfaces as a domain ConflictError (409), not a raw SQLite constraint
+      // error. This insert only targets the projects table and `id` is the sole
+      // caller-controlled unique/primary-key column, so any PK/UNIQUE violation here IS the
+      // duplicate id — gate strictly on an explicitly-provided id. Match on the stable error
+      // `code` (better-sqlite3's `message` getter is unreliable under load, and `projects.id`
+      // is a PRIMARY KEY, whose violation code the message-based helper alone does not cover).
+      const code = (error as { code?: unknown }).code;
+      const isDuplicateId =
+        code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
+        code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+        code === 'SQLITE_CONSTRAINT' ||
+        isSqliteUniqueConstraint(error);
+      if (providedProjectId && isDuplicateId) {
+        throw new ConflictError(`Project ID "${providedProjectId}" already exists.`, {
+          field: 'projectId',
+          projectId: providedProjectId,
+        });
       }
+      throw error;
+    }
 
-      if (seedableSourceNames.length > 0) {
-        this.db
-          .insert(sourceProjectEnabled)
-          .values(
-            seedableSourceNames.map((sourceName) => ({
-              id: randomUUID(),
-              projectId: project.id,
-              sourceName,
-              enabled: true,
-              createdAt: now,
-            })),
-          )
-          .run();
-      }
+    if (seedableSourceNames.length > 0) {
+      this.db
+        .insert(sourceProjectEnabled)
+        .values(
+          seedableSourceNames.map((sourceName) => ({
+            id: randomUUID(),
+            projectId: project.id,
+            sourceName,
+            enabled: true,
+            createdAt: now,
+          })),
+        )
+        .run();
+    }
 
-      return project;
-    });
+    return project;
   }
 
   async getProject(id: string): Promise<Project> {
@@ -493,7 +499,7 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
     } = await import('../../db/schema');
     const { eq, inArray } = await import('drizzle-orm');
 
-    await this.txRunner.runImmediateAsync(async () => {
+    await this.txRunner.runImmediateQueued(() => {
       const projectConnection = this.db
         .select({ id: integrationConnections.id })
         .from(integrationConnections)
@@ -524,57 +530,65 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
       // Order matters: delete children before parents
 
       // Get all IDs we'll need for cascade deletion
-      const projectEpics = await this.db
+      const projectEpics = this.db
         .select({ id: epics.id })
         .from(epics)
-        .where(eq(epics.projectId, id));
+        .where(eq(epics.projectId, id))
+        .all();
       const epicIds = projectEpics.map((e) => e.id);
 
-      const projectChatThreads = await this.db
+      const projectChatThreads = this.db
         .select({ id: chatThreads.id })
         .from(chatThreads)
-        .where(eq(chatThreads.projectId, id));
+        .where(eq(chatThreads.projectId, id))
+        .all();
       const threadIds = projectChatThreads.map((t) => t.id);
 
       const projectMessages =
         threadIds.length > 0
-          ? await this.db
+          ? this.db
               .select({ id: chatMessages.id })
               .from(chatMessages)
               .where(inArray(chatMessages.threadId, threadIds))
+              .all()
           : [];
       const messageIds = projectMessages.map((m) => m.id);
 
-      const projectAgents = await this.db
+      const projectAgents = this.db
         .select({ id: agents.id })
         .from(agents)
-        .where(eq(agents.projectId, id));
+        .where(eq(agents.projectId, id))
+        .all();
       const agentIds = projectAgents.map((a) => a.id);
 
-      const projectPrompts = await this.db
+      const projectPrompts = this.db
         .select({ id: prompts.id })
         .from(prompts)
-        .where(eq(prompts.projectId, id));
+        .where(eq(prompts.projectId, id))
+        .all();
       const promptIds = projectPrompts.map((p) => p.id);
 
-      const projectProfiles = await this.db
+      const projectProfiles = this.db
         .select({ id: agentProfiles.id })
         .from(agentProfiles)
-        .where(eq(agentProfiles.projectId, id));
+        .where(eq(agentProfiles.projectId, id))
+        .all();
       const profileIds = projectProfiles.map((p) => p.id);
 
-      const projectTags = await this.db
+      const projectTags = this.db
         .select({ id: tags.id })
         .from(tags)
-        .where(eq(tags.projectId, id));
+        .where(eq(tags.projectId, id))
+        .all();
       const tagIds = projectTags.map((t) => t.id);
 
       const projectSessions =
         agentIds.length > 0
-          ? await this.db
+          ? this.db
               .select({ id: sessions.id })
               .from(sessions)
               .where(inArray(sessions.agentId, agentIds))
+              .all()
           : [];
       const sessionIds = projectSessions.map((s) => s.id);
 
@@ -582,117 +596,127 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
 
       // 1. Chat message-related records
       if (messageIds.length > 0) {
-        await this.db
+        this.db
           .delete(chatMessageReads)
-          .where(inArray(chatMessageReads.messageId, messageIds));
-        await this.db
+          .where(inArray(chatMessageReads.messageId, messageIds))
+          .run();
+        this.db
           .delete(chatMessageTargets)
-          .where(inArray(chatMessageTargets.messageId, messageIds));
-        await this.db
+          .where(inArray(chatMessageTargets.messageId, messageIds))
+          .run();
+        this.db
           .delete(chatThreadSessionInvites)
-          .where(inArray(chatThreadSessionInvites.inviteMessageId, messageIds));
+          .where(inArray(chatThreadSessionInvites.inviteMessageId, messageIds))
+          .run();
       }
 
       // 2. Chat activities, members, and other agent-related chat records
       if (agentIds.length > 0) {
-        await this.db.delete(chatMessageReads).where(inArray(chatMessageReads.agentId, agentIds));
-        await this.db
+        this.db.delete(chatMessageReads).where(inArray(chatMessageReads.agentId, agentIds)).run();
+        this.db
           .delete(chatMessageTargets)
-          .where(inArray(chatMessageTargets.agentId, agentIds));
-        await this.db
+          .where(inArray(chatMessageTargets.agentId, agentIds))
+          .run();
+        this.db
           .delete(chatThreadSessionInvites)
-          .where(inArray(chatThreadSessionInvites.agentId, agentIds));
-        await this.db.delete(chatActivities).where(inArray(chatActivities.agentId, agentIds));
-        await this.db.delete(chatMembers).where(inArray(chatMembers.agentId, agentIds));
+          .where(inArray(chatThreadSessionInvites.agentId, agentIds))
+          .run();
+        this.db.delete(chatActivities).where(inArray(chatActivities.agentId, agentIds)).run();
+        this.db.delete(chatMembers).where(inArray(chatMembers.agentId, agentIds)).run();
       }
 
       // 3. Chat messages
       if (messageIds.length > 0) {
-        await this.db.delete(chatMessages).where(inArray(chatMessages.threadId, threadIds));
+        this.db.delete(chatMessages).where(inArray(chatMessages.threadId, threadIds)).run();
       }
 
       // 4. Chat threads
       if (threadIds.length > 0) {
-        await this.db.delete(chatThreads).where(inArray(chatThreads.id, threadIds));
+        this.db.delete(chatThreads).where(inArray(chatThreads.id, threadIds)).run();
       }
 
       // 5. Session transcripts and sessions (sessions.agentId has onDelete: 'restrict')
       if (sessionIds.length > 0) {
-        await this.db.delete(transcripts).where(inArray(transcripts.sessionId, sessionIds));
-        await this.db.delete(sessions).where(inArray(sessions.id, sessionIds));
+        this.db.delete(transcripts).where(inArray(transcripts.sessionId, sessionIds)).run();
+        this.db.delete(sessions).where(inArray(sessions.id, sessionIds)).run();
       }
 
       // 6. Epic-related records
       if (epicIds.length > 0) {
-        await this.db.delete(epicComments).where(inArray(epicComments.epicId, epicIds));
-        const projectRecords = await this.db
+        this.db.delete(epicComments).where(inArray(epicComments.epicId, epicIds)).run();
+        const projectRecords = this.db
           .select({ id: records.id })
           .from(records)
-          .where(inArray(records.epicId, epicIds));
+          .where(inArray(records.epicId, epicIds))
+          .all();
         const recordIds = projectRecords.map((r) => r.id);
         if (recordIds.length > 0) {
-          await this.db.delete(recordTags).where(inArray(recordTags.recordId, recordIds));
-          await this.db.delete(records).where(inArray(records.id, recordIds));
+          this.db.delete(recordTags).where(inArray(recordTags.recordId, recordIds)).run();
+          this.db.delete(records).where(inArray(records.id, recordIds)).run();
         }
-        await this.db.delete(epicTags).where(inArray(epicTags.epicId, epicIds));
+        this.db.delete(epicTags).where(inArray(epicTags.epicId, epicIds)).run();
       }
 
       // 7. Delete epics (must be before statuses)
       if (epicIds.length > 0) {
-        await this.db.delete(epics).where(inArray(epics.id, epicIds));
+        this.db.delete(epics).where(inArray(epics.id, epicIds)).run();
       }
 
       // 8. Prompt-related records
       if (promptIds.length > 0) {
-        await this.db.delete(promptTags).where(inArray(promptTags.promptId, promptIds));
-        await this.db
+        this.db.delete(promptTags).where(inArray(promptTags.promptId, promptIds)).run();
+        this.db
           .delete(agentProfilePrompts)
-          .where(inArray(agentProfilePrompts.promptId, promptIds));
-        await this.db.delete(prompts).where(inArray(prompts.id, promptIds));
+          .where(inArray(agentProfilePrompts.promptId, promptIds))
+          .run();
+        this.db.delete(prompts).where(inArray(prompts.id, promptIds)).run();
       }
 
       // 9b. Teams — team_members then teams (must be BEFORE agents due to FK constraints)
-      const projectTeams = await this.db
+      const projectTeams = this.db
         .select({ id: teams.id })
         .from(teams)
-        .where(eq(teams.projectId, id));
+        .where(eq(teams.projectId, id))
+        .all();
       const teamIds = projectTeams.map((t) => t.id);
 
       if (teamIds.length > 0) {
-        await this.db.delete(teamMembers).where(inArray(teamMembers.teamId, teamIds));
-        await this.db.delete(teams).where(inArray(teams.id, teamIds));
+        this.db.delete(teamMembers).where(inArray(teamMembers.teamId, teamIds)).run();
+        this.db.delete(teams).where(inArray(teams.id, teamIds)).run();
       }
 
       // 10. Agents (must be BEFORE agent profiles since agents.profileId references agentProfiles.id)
       if (agentIds.length > 0) {
-        await this.db.delete(agents).where(inArray(agents.id, agentIds));
+        this.db.delete(agents).where(inArray(agents.id, agentIds)).run();
       }
 
       // 11. Agent profiles (also handles agentProfilePrompts if any remain)
       if (profileIds.length > 0) {
-        await this.db
+        this.db
           .delete(agentProfilePrompts)
-          .where(inArray(agentProfilePrompts.profileId, profileIds));
-        await this.db.delete(agentProfiles).where(inArray(agentProfiles.id, profileIds));
+          .where(inArray(agentProfilePrompts.profileId, profileIds))
+          .run();
+        this.db.delete(agentProfiles).where(inArray(agentProfiles.id, profileIds)).run();
       }
 
       // 12. Tags
       if (tagIds.length > 0) {
-        await this.db.delete(tags).where(inArray(tags.id, tagIds));
+        this.db.delete(tags).where(inArray(tags.id, tagIds)).run();
       }
 
       // 13. Statuses (must be after epics)
-      await this.db.delete(statuses).where(eq(statuses.projectId, id));
+      this.db.delete(statuses).where(eq(statuses.projectId, id)).run();
 
       // 14. Guests
-      await this.db.delete(guests).where(eq(guests.projectId, id));
+      this.db.delete(guests).where(eq(guests.projectId, id)).run();
 
       // The project delete below cascades the provider_env_scopes rows; keys
       // losing their last row must lose their value too, or they go global.
       dropProviderEnvKeysOfProject(this.rawClient, id);
 
-      // 15. Finally, delete the project itself
-      await this.db.delete(projects).where(eq(projects.id, id));
+      // 15. Delete the project and its settings slices
+      this.db.delete(projects).where(eq(projects.id, id)).run();
+      removeProjectSlices(this.rawClient, id);
     });
 
     logger.info({ projectId: id }, 'Deleted project and all related records');

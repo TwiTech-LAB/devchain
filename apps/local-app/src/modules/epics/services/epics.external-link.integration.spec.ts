@@ -1,4 +1,7 @@
-import { createTestDatabase } from '../../../common/test/test-database.helper';
+import {
+  createTestDatabase,
+  observeIndependentWriteOnEpicInsert,
+} from '../../../common/test/test-database.helper';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import { resetEnvConfig } from '../../../common/config/env.config';
@@ -6,11 +9,12 @@ import { AllExceptionsFilter } from '../../../common/filters/http-exception.filt
 import { EpicsController } from '../controllers/epics.controller';
 import { EpicRelationsService } from './epic-relations.service';
 import type Database from 'better-sqlite3';
+import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { AppError, OptimisticLockError } from '../../../common/errors/error-types';
 import { externalImportIdempotencyKey } from '../../storage/local/helpers/external-import-key';
@@ -36,6 +40,7 @@ import type { SettingsService } from '../../settings/services/settings.service';
 import { IntegrationCredentialCipher } from '../../storage/local/integration-credential-cipher';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import type {
+  Epic,
   ExternalTaskLinkInput,
   IntegrationConnection,
 } from '../../storage/models/domain.models';
@@ -47,6 +52,15 @@ import { EpicEstimateLoggingService } from '../../epic-time/services/epic-estima
 import { EXTERNAL_ESTIMATE_TIME_ENTRY_NOTE } from '../../epic-time/models/epic-time.models';
 import { timeEntryNoteFingerprint } from '../../external-integrations/sessions/external-time-mutation.store';
 import { RemoteHostRequestError } from '../../remotes/transport/host-transport';
+import { SessionsController } from '../../sessions/controllers/sessions.controller';
+import { ConversationCopyService } from '../../sessions/services/conversation-copy/conversation-copy.service';
+import { SessionRuntime } from '../../sessions/services/session-runtime';
+import { SessionTreeService } from '../../sessions/services/session-tree.service';
+import { SessionsMessagePoolService } from '../../sessions/services/sessions-message-pool.service';
+import { SessionsService } from '../../sessions/services/sessions.service';
+import { sessions } from '../../storage/db/schema';
+import { SessionRowStore } from '../../storage/sessions/session-row.store';
+import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 
 // Layer: backend integration. Link safety depends on real SQLite transactions,
 // durable delivery rows, and managed-subtask rows; only the vendor is faked.
@@ -62,6 +76,9 @@ describe('EpicsService external task links', () => {
   let dispatcher: DurableEventDispatcherService;
   let service: EpicsService;
   let announced: PreparedEvent[];
+  let broadcast: jest.Mock;
+  let publishHint: jest.Mock;
+  let getAutoCleanStatusIds: jest.Mock<string[], [string]>;
   let connection: IntegrationConnection;
   let projectId: string;
   let parentId: string;
@@ -79,6 +96,11 @@ describe('EpicsService external task links', () => {
       new IntegrationCredentialCipher({ secretDirectory, machineIdentity: 'link-test:user' }),
       store,
     );
+    publishHint = jest.fn();
+    broadcast = jest.fn();
+    getAutoCleanStatusIds = jest.fn<string[], [string]>(() => []);
+    const emitter = new EventEmitter2();
+    emitter.on('epic.broadcast', broadcast);
     const events = {
       prepareCommitted: (name: EventName, payload: unknown) => ({
         id: randomUUID(),
@@ -89,6 +111,7 @@ describe('EpicsService external task links', () => {
       }),
       emitCommitted: (event: PreparedEvent) => announced.push(event),
       publish: jest.fn().mockResolvedValue(null),
+      publishHint,
       registerDurableSubscriber: (subscriber: DurableEventSubscriber) =>
         registry.register(subscriber),
     } as unknown as EventsService;
@@ -106,8 +129,8 @@ describe('EpicsService external task links', () => {
     service = new EpicsService(
       storage,
       events,
-      { getAutoCleanStatusIds: jest.fn().mockReturnValue([]) } as unknown as SettingsService,
-      { emit: jest.fn() } as unknown as EventEmitter2,
+      { getAutoCleanStatusIds } as unknown as SettingsService,
+      emitter,
       createProjectWriteGateStub() as never,
       {} as never,
       { pullNow: jest.fn() } as never,
@@ -282,6 +305,8 @@ describe('EpicsService external task links', () => {
   it('refuses a task already linked in the project, names its epic and creates nothing', async () => {
     await setLink(parentId, 'clickup-parent');
     const epics = count('epics');
+    const events = count('events');
+    const independent = observeIndependentWriteOnEpicInsert(sqlite);
 
     await expect(
       service.createEpicForProject(
@@ -298,6 +323,8 @@ describe('EpicsService external task links', () => {
       details: { epicId: parentId },
     });
     expect(count('epics')).toBe(epics);
+    expect(count('events')).toBe(events);
+    expect(independent.count()).toBe(1);
     expect((await storage.listEpicRelations(childId)).items).toHaveLength(0);
   });
 
@@ -329,6 +356,355 @@ describe('EpicsService external task links', () => {
     );
     expect(unlinked).toMatchObject({ description: 'Unlinked', version: before.version + 2 });
     expect(await storage.listExternalTaskLinksForEpic(parentId)).toEqual([]);
+  });
+
+  // The write queue, rollback, and stored event rows require real SQLite.
+  describe('auto-clean cascade', () => {
+    let parent: Epic;
+    let child: Epic;
+    let doneId: string;
+
+    beforeEach(async () => {
+      const agentId = agentContext.actor!.id;
+      const currentParent = await storage.getEpic(parentId);
+      const currentChild = await storage.getEpic(childId);
+      parent = await storage.updateEpic(parentId, { agentId }, currentParent.version);
+      child = await storage.updateEpic(childId, { agentId }, currentChild.version);
+      const { items: statuses } = await storage.listStatuses(projectId);
+      doneId = statuses.find(({ label }) => label === 'Done')!.id;
+      getAutoCleanStatusIds.mockClear().mockReturnValue([doneId]);
+      announced.length = 0;
+    });
+
+    function startDuringDescendantRead<T>(operation: () => Promise<T>): Promise<T> {
+      const prepare = sqlite.prepare.bind(sqlite);
+      // The competing request has its own async context and cannot join as the parent owner.
+      const start = AsyncResource.bind(operation);
+      return new Promise<T>((resolve) => {
+        const spy = jest.spyOn(sqlite, 'prepare').mockImplementation((sql) => {
+          const statement = prepare(sql);
+          if (/where\s+(?:"epics"\.)?"?parent_id"?\s*=\s*\?/i.test(sql)) {
+            spy.mockRestore();
+            resolve(start());
+          }
+          return statement;
+        });
+      });
+    }
+
+    function refuseChildClear(): void {
+      sqlite.exec(`
+        CREATE TRIGGER abort_child_agent_clear BEFORE UPDATE OF agent_id ON epics
+        WHEN OLD.parent_id IS NOT NULL AND NEW.agent_id IS NULL
+        BEGIN
+          SELECT RAISE(ABORT, 'child agent clear failed');
+        END
+      `);
+    }
+
+    it('keeps another project’s session rename when the linked cascade fails', async () => {
+      const peer = await storage.createProject({
+        name: 'Rename project',
+        rootPath: '/home/project-owner/rename-project',
+        description: null,
+        isTemplate: false,
+      });
+      const provider = await storage.createProvider({ name: 'rename-provider' });
+      const profile = await storage.createAgentProfile({ projectId: peer.id, name: 'Rename' });
+      const config = await storage.createProfileProviderConfig({
+        profileId: profile.id,
+        providerId: provider.id,
+        name: 'default',
+        options: null,
+        env: null,
+      });
+      const agent = await storage.createAgent({
+        projectId: peer.id,
+        profileId: profile.id,
+        providerConfigId: config.id,
+        name: 'Rename agent',
+      });
+      const sessionId = randomUUID();
+      const now = new Date().toISOString();
+      db.insert(sessions)
+        .values({
+          id: sessionId,
+          agentId: agent.id,
+          name: 'Original name',
+          status: 'stopped',
+          startedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      const gate = createProjectWriteGateStub();
+      const sessionService = new SessionsService(
+        db,
+        storage,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        {} as never,
+        gate as never,
+        new SessionRowStore(db),
+      );
+      const moduleRef = await Test.createTestingModule({
+        controllers: [SessionsController],
+        providers: [
+          { provide: SessionsService, useValue: sessionService },
+          { provide: SessionsMessagePoolService, useValue: {} },
+          { provide: SessionRuntime, useValue: {} },
+          { provide: ProjectWriteGate, useValue: gate },
+          { provide: ConversationCopyService, useValue: {} },
+          { provide: SessionTreeService, useValue: {} },
+        ],
+      }).compile();
+      const app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+      app.useGlobalFilters(new AllExceptionsFilter());
+
+      let signalReady!: () => void;
+      const ready = new Promise<void>((resolve) => (signalReady = resolve));
+      let releaseRename!: () => void;
+      const resume = new Promise<void>((resolve) => (releaseRename = resolve));
+      const validate = sessionService.validateSessionInProject.bind(sessionService);
+      jest
+        .spyOn(sessionService, 'validateSessionInProject')
+        .mockImplementationOnce(async (...args) => {
+          const session = await validate(...args);
+          signalReady();
+          await resume;
+          return session;
+        });
+
+      try {
+        await app.init();
+        await app.getHttpAdapter().getInstance().ready();
+        const rename = app
+          .inject({
+            method: 'PATCH',
+            url: `/api/sessions/${sessionId}`,
+            payload: { projectId: peer.id, name: 'Renamed' },
+          })
+          .then((response) => response);
+        await Promise.race([ready, rename]);
+        refuseChildClear();
+        const renaming = startDuringDescendantRead(() => {
+          releaseRename();
+          return rename;
+        });
+        const updating = service.updateEpic(
+          parentId,
+          { statusId: doneId, externalTask: { set: link('clickup-parent') } },
+          parent.version,
+        );
+        const [, response] = await Promise.all([
+          expect(updating).rejects.toThrow('child agent clear failed'),
+          renaming,
+        ]);
+
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({ name: 'Renamed' });
+        expect(await storage.getEpic(parentId)).toEqual(parent);
+        expect(await storage.getEpic(childId)).toEqual(child);
+        expect(await storage.listExternalTaskLinksForEpic(parentId)).toEqual([]);
+        expect(sessionService.getSession(sessionId)).toMatchObject({ name: 'Renamed' });
+      } finally {
+        releaseRename();
+        await app.close();
+      }
+    });
+
+    it.each([false, true])(
+      'keeps a status created by another request when the cascade rolls back (change link: %s)',
+      async (changeLink) => {
+        const otherProject = await storage.createProject({
+          name: 'Other project',
+          rootPath: '/home/project-owner/other-project',
+          description: null,
+          isTemplate: false,
+        });
+        refuseChildClear();
+
+        const creatingStatus = startDuringDescendantRead(() =>
+          storage.createStatus({
+            projectId: otherProject.id,
+            label: 'Created during cascade',
+            color: '#000000',
+            position: 10,
+          }),
+        );
+        const updating = service.updateEpic(
+          parentId,
+          {
+            statusId: doneId,
+            ...(changeLink ? { externalTask: { set: link('clickup-parent') } } : {}),
+          },
+          parent.version,
+        );
+        const [, created] = await Promise.all([
+          expect(updating).rejects.toThrow('child agent clear failed'),
+          creatingStatus,
+        ]);
+
+        expect(await storage.getEpic(parentId)).toEqual(parent);
+        expect(await storage.getEpic(childId)).toEqual(child);
+        expect(await storage.listExternalTaskLinksForEpic(parentId)).toEqual([]);
+        expect(await storage.getStatus(created.id)).toEqual(created);
+      },
+    );
+
+    it('clears and broadcasts an assigned child beyond the first 1,000 children', async () => {
+      const children = [child];
+      for (let index = 1; index <= 1_000; index++) {
+        children.push(
+          await storage.createEpicForProject(projectId, { title: `Child ${index}`, parentId }),
+        );
+      }
+      const { items: firstPage } = await storage.listSubEpics(parentId, { limit: 1_000 });
+      const firstPageIds = new Set(firstPage.map(({ id }) => id));
+      const beyondFirstPage = children.find(({ id }) => !firstPageIds.has(id))!;
+      const assigned = await storage.updateEpic(
+        beyondFirstPage.id,
+        { agentId: child.agentId },
+        beyondFirstPage.version,
+      );
+
+      await service.updateEpic(parentId, { statusId: doneId }, parent.version);
+
+      const cleared = await storage.getEpic(assigned.id);
+      expect(cleared).toMatchObject({ agentId: null, version: assigned.version + 1 });
+      expect(broadcast).toHaveBeenCalledWith({
+        projectId,
+        type: 'updated',
+        data: {
+          epic: expect.objectContaining({
+            id: cleared.id,
+            agentId: null,
+            version: cleared.version,
+          }),
+          changes: { agentId: { previous: assigned.agentId, current: null } },
+        },
+      });
+    });
+
+    it('queues another writer after the cascade reads the child and lets it see the committed versions', async () => {
+      const concurrentUpdate = startDuringDescendantRead(() =>
+        storage.runInSyncTransaction(() => {
+          const storedParent = storage.getEpicSync(parentId);
+          const storedChild = storage.getEpicSync(childId);
+          const edited = storage.updateEpicInTransaction(
+            childId,
+            { title: 'Concurrent edit' },
+            storedChild.version,
+          );
+          return { storedParent, storedChild, edited };
+        }),
+      );
+      const parentUpdate = service.updateEpic(parentId, { statusId: doneId }, parent.version);
+
+      const [, { storedParent, storedChild, edited }] = await Promise.all([
+        parentUpdate,
+        concurrentUpdate,
+      ]);
+      expect(storedParent).toMatchObject({ statusId: doneId, version: parent.version + 1 });
+      expect(storedChild).toMatchObject({ agentId: null, version: child.version + 1 });
+      expect(edited).toMatchObject({ title: 'Concurrent edit', version: child.version + 2 });
+    });
+
+    it.each([false, true])(
+      'rolls back the parent and all cleared children on a cascade failure (change link: %s)',
+      async (changeLink) => {
+        const secondChild = await service.createEpicForProject(projectId, {
+          title: 'Second child',
+          parentId,
+          agentId: child.agentId,
+        });
+        announced.length = 0;
+        const eventsBefore = count('events');
+        sqlite.exec(`
+        CREATE TRIGGER abort_second_agent_clear BEFORE UPDATE OF agent_id ON epics
+        WHEN OLD.parent_id IS NOT NULL AND NEW.agent_id IS NULL AND EXISTS (
+          SELECT 1 FROM epics WHERE parent_id = OLD.parent_id AND agent_id IS NULL
+        )
+        BEGIN
+          SELECT RAISE(ABORT, 'second agent clear failed');
+        END
+      `);
+
+        await expect(
+          service.updateEpic(
+            parentId,
+            {
+              statusId: doneId,
+              ...(changeLink ? { externalTask: { set: link('clickup-parent') } } : {}),
+            },
+            parent.version,
+          ),
+        ).rejects.toThrow('second agent clear failed');
+
+        expect(await storage.getEpic(parentId)).toEqual(parent);
+        expect(await storage.getEpic(childId)).toEqual(child);
+        expect(await storage.getEpic(secondChild.id)).toEqual(secondChild);
+        expect(await storage.listExternalTaskLinksForEpic(parentId)).toEqual([]);
+        expect(count('events')).toBe(eventsBefore);
+        expect(announced).toEqual([]);
+        expect(broadcast).not.toHaveBeenCalled();
+        expect(publishHint).not.toHaveBeenCalled();
+      },
+    );
+
+    it('broadcasts the stored child snapshot after the linked update commits and before its hint', async () => {
+      broadcast.mockImplementation(() => {
+        expect(sqlite.inTransaction).toBe(false);
+        expect(announced.map(({ name }) => name)).toEqual([
+          'epic.updated',
+          'epic.external_link.changed',
+        ]);
+        expect(publishHint).not.toHaveBeenCalled();
+      });
+
+      const updated = await service.updateEpic(
+        parentId,
+        { statusId: doneId, externalTask: { set: link('clickup-parent') } },
+        parent.version,
+      );
+
+      expect(getAutoCleanStatusIds).toHaveBeenCalledTimes(1);
+      expect(getAutoCleanStatusIds).toHaveBeenCalledWith(projectId);
+      expect(updated).toMatchObject({
+        statusId: doneId,
+        agentId: null,
+        version: parent.version + 1,
+      });
+      const storedChild = await storage.getEpic(childId);
+      expect(storedChild).toMatchObject({ agentId: null, version: child.version + 1 });
+      expect(broadcast).toHaveBeenCalledTimes(1);
+      expect(broadcast).toHaveBeenCalledWith({
+        projectId,
+        type: 'updated',
+        data: {
+          epic: expect.objectContaining({
+            id: childId,
+            agentId: storedChild.agentId,
+            version: storedChild.version,
+            updatedAt: storedChild.updatedAt,
+          }),
+          changes: { agentId: { previous: child.agentId, current: null } },
+        },
+      });
+      expect(publishHint).toHaveBeenCalledWith('epic.time.scope.invalidated', {
+        workspaceId: (await storage.getProject(projectId)).workspaceId,
+        externalLinks: true,
+      });
+    });
   });
 
   it.each([
@@ -489,10 +865,11 @@ describe('EpicsService external task links', () => {
       const row = await projectChildUnderLinkedParent();
       const remoteTaskId = row.remoteTaskId!;
       if (state === 'blocked') {
-        await storage.updateExternalManagedSubtaskLink(row.id, {
-          operationPhase: 'needs_attention',
-          safeErrorCode: 'ownership_marker_missing',
-        });
+        sqlite
+          .prepare(
+            'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ? WHERE id = ?',
+          )
+          .run('needs_attention', 'ownership_marker_missing', row.id);
       }
       await reconnect();
       if (state === 'moved') {
@@ -543,7 +920,11 @@ describe('EpicsService external task links', () => {
     async (_name, readFailure, operationPhase, safeErrorCode) => {
       const row = await projectChildUnderLinkedParent();
       await reconnect();
-      await storage.updateExternalManagedSubtaskLink(row.id, { operationPhase, safeErrorCode });
+      sqlite
+        .prepare(
+          'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ? WHERE id = ?',
+        )
+        .run(operationPhase, safeErrorCode, row.id);
       const readExact = vendor.adapter.subtaskSync!.readExact as jest.Mock;
       readExact.mockRejectedValueOnce(new ExternalProviderError('clickup', readFailure));
       await setLink(parentId, 'clickup-parent');
@@ -581,6 +962,13 @@ describe('EpicsService external task links', () => {
     const row = await projectChildUnderLinkedParent();
     await reconnect();
     await setLink(parentId, 'clickup-parent');
+    const readExact = vendor.adapter.subtaskSync!.readExact as jest.Mock;
+    readExact.mockRejectedValueOnce(new ExternalProviderError('clickup', 'permission_denied'));
+    await subscriber.reconcileEpic(childId);
+    expect(await storage.getExternalManagedSubtaskLink(row.id)).toMatchObject({
+      operationPhase: 'needs_attention',
+      connectionIdSnapshot: row.connectionIdSnapshot,
+    });
 
     await subscriber.verifyManagedLink(row.id);
 
@@ -701,41 +1089,21 @@ describe('EpicsService external task links', () => {
       return operationId;
     }
 
-    function rows(table: string): unknown[] {
-      return sqlite.prepare(`SELECT * FROM ${table} ORDER BY id`).all();
-    }
+    it('maps an unlink refusal without bumping the epic version or announcing an event', async () => {
+      await setLink(parentId, 'clickup-parent');
+      const operationId = await pendingEstimate('clickup-parent');
+      const before = await storage.getEpic(parentId);
+      announced = [];
 
-    // `home check` is the check home runs before it asks a VM to unlink the parent.
-    it.each([
-      ['the parent task', 'unlink', () => parentId, () => 'clickup-parent'],
-      ['a managed child task', 'unlink', () => childId, (task: string) => task],
-      ['the parent task', 'home check', () => parentId, () => 'clickup-parent'],
-      ['a managed child task', 'home check', () => childId, (task: string) => task],
-    ] as const)(
-      'refuses to unlink the parent while %s has one (%s), changing nothing',
-      async (_name, refusal, epicIdOf, taskOf: (childTask: string) => string) => {
-        const row = await projectChildUnderLinkedParent();
-        const operationId = await pendingEstimate(taskOf(row.remoteTaskId!));
-        const parent = await storage.getEpic(parentId);
-        const [parentLink] = await storage.listExternalTaskLinksForEpic(parentId);
-        const before = [rows('external_task_links'), rows('external_managed_subtask_links')];
+      await expect(clearLink(parentId)).rejects.toMatchObject({
+        code: 'EXTERNAL_TASK_ESTIMATE_PENDING',
+        statusCode: 409,
+        details: { epicId: parentId, operationId },
+      });
 
-        await expect(
-          refusal === 'unlink'
-            ? clearLink(parentId)
-            : storage.assertExternalLinkReleaseAllowed(parentId, parentLink!.id),
-        ).rejects.toMatchObject({
-          code: 'EXTERNAL_TASK_ESTIMATE_PENDING',
-          statusCode: 409,
-          details: { epicId: epicIdOf(), operationId },
-        });
-
-        expect([rows('external_task_links'), rows('external_managed_subtask_links')]).toEqual(
-          before,
-        );
-        expect(await storage.getEpic(parentId)).toMatchObject({ version: parent.version });
-      },
-    );
+      expect((await storage.getEpic(parentId)).version).toBe(before.version);
+      expect(announced).toEqual([]);
+    });
 
     it.each([
       'applies',
@@ -775,7 +1143,7 @@ describe('EpicsService external task links', () => {
         };
         const atHome = new EpicsService(
           storage,
-          { publish: jest.fn().mockResolvedValue(null) } as never,
+          { publishHint: jest.fn() } as never,
           { getAutoCleanStatusIds: jest.fn().mockReturnValue([]) } as unknown as SettingsService,
           { emit: jest.fn() } as unknown as EventEmitter2,
           gate as never,
@@ -853,7 +1221,11 @@ describe('EpicsService external task links', () => {
                 currentByDate: [{ activityDate: '2026-11-23', minutes: 30 }],
               }),
             } as never,
-            { inspectOperation: () => null, createEstimateTimeEntry: vendorWrite } as never,
+            {
+              inspectOperation: () => null,
+              createEstimateTimeEntry: vendorWrite,
+              beginEstimateDispatch: () => jest.fn(),
+            } as never,
             { pullNow: jest.fn() },
           );
         let estimates = estimatesOn(storage);
@@ -956,19 +1328,6 @@ describe('EpicsService external task links', () => {
       },
     );
 
-    it('refuses to link a sub-epic whose released managed task has one', async () => {
-      const row = await projectChildUnderLinkedParent();
-      const operationId = await pendingEstimate(row.remoteTaskId!);
-      const before = [rows('external_task_links'), rows('external_managed_subtask_links')];
-
-      await expect(setLink(childId, 'clickup-explicit')).rejects.toMatchObject({
-        code: 'EXTERNAL_TASK_ESTIMATE_PENDING',
-        details: { epicId: childId, remoteKey: row.remoteKey, operationId },
-      });
-
-      expect([rows('external_task_links'), rows('external_managed_subtask_links')]).toEqual(before);
-    });
-
     it('rebinds a detached link to the reconnected workspace, then settles and unlinks', async () => {
       const original = (await setLink(parentId, 'clickup-parent')).outcome.externalTask!.link;
       const operationId = await pendingEstimate('clickup-parent');
@@ -982,6 +1341,7 @@ describe('EpicsService external task links', () => {
         storage,
         {} as never,
         {
+          isEstimateDispatchRunning: () => false,
           // The time journal still holds the unknown write of the old connection.
           inspectOperation: jest.fn(() => ({
             operationId,
@@ -1065,34 +1425,6 @@ describe('EpicsService external task links', () => {
         pendingOperationId: null,
       });
     });
-
-    it('unlinks once the operation is resolved and keeps the settled history', async () => {
-      await setLink(parentId, 'clickup-parent');
-      const operationId = await pendingEstimate('clickup-parent');
-      await expect(clearLink(parentId)).rejects.toMatchObject({
-        code: 'EXTERNAL_TASK_ESTIMATE_PENDING',
-      });
-
-      const identity = estimateIdentity('clickup-parent');
-      await storage.storeExternalEstimateLogResolution({
-        ...identity,
-        operationId,
-        resolution: 'logged',
-        expectedRevision: 2,
-      });
-      await storage.applyExternalEstimateLogResolution({
-        ...identity,
-        operationId,
-        expectedRevision: 3,
-      });
-      await clearLink(parentId);
-
-      expect(await storage.listExternalTaskLinksForEpic(parentId)).toEqual([]);
-      expect(await storage.getExternalEstimateLogState(identity)).toMatchObject({
-        loggedMinutes: 30,
-        pendingOperationId: null,
-      });
-    });
   });
 
   describe('with a projection dispatch in flight', () => {
@@ -1144,21 +1476,22 @@ describe('EpicsService external task links', () => {
     });
 
     it('locks a projection created after the unlink listed the rows to release', async () => {
-      const runInTransaction = storage.runInTransaction.bind(storage);
       let delivering!: Promise<number>;
-      jest.spyOn(storage, 'runInTransaction').mockImplementationOnce(async (fn) => {
-        // The unlink found no projection to lock; the child is projected only now.
-        delivering = dispatcher.dispatchAvailable();
-        await vendorCalled;
-        return runInTransaction(fn);
-      });
       const runAll = lock.runAll.bind(lock);
       let markRelocking!: () => void;
       const relocking = new Promise<void>((resolve) => (markRelocking = resolve));
-      jest.spyOn(lock, 'runAll').mockImplementation((ids, operation) => {
-        if (ids.length > 0) markRelocking();
-        return runAll(ids, operation);
-      });
+      jest
+        .spyOn(lock, 'runAll')
+        .mockImplementationOnce(async (ids, operation) => {
+          // The pre-read found no projection. Create one before storage checks coverage.
+          delivering = dispatcher.dispatchAvailable();
+          await vendorCalled;
+          return runAll(ids, operation);
+        })
+        .mockImplementation((ids, operation) => {
+          if (ids.length > 0) markRelocking();
+          return runAll(ids, operation);
+        });
       const parent = await storage.getEpic(parentId);
       let unlinked = false;
       const unlinking = service
@@ -1180,6 +1513,18 @@ describe('EpicsService external task links', () => {
       await dispatcher.dispatchAvailable();
 
       expect(result.outcome.externalTask?.releasedManagedLinkIds).toEqual([row!.id]);
+      const updatedEvent = sqlite
+        .prepare(
+          `SELECT payload_json FROM events WHERE name = 'epic.updated'
+         AND json_extract(payload_json, '$.epicId') = ?
+         AND json_extract(payload_json, '$.version') = ?`,
+        )
+        .get(parentId, result.epic.version) as { payload_json: string } | undefined;
+      expect(JSON.parse(updatedEvent?.payload_json ?? 'null')).toMatchObject({
+        changes: {
+          externalTask: { previous: result.outcome.externalTask!.link.id, current: null },
+        },
+      });
       expect(vendor.calls).toEqual(['clickup:create']);
       expect(count('external_managed_subtask_links')).toBe(0);
       expect(count('external_task_links')).toBe(0);

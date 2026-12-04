@@ -64,7 +64,7 @@ export class LocalStorageService {
     @Optional() gate?: ProjectWriteGate,
     @Optional() vaultStoreKey?: VaultStoreKey,
   ) {
-    const context = createStorageDelegateContext(db);
+    const context = createStorageDelegateContext(db, gate);
     const eventStore =
       committedEventStore ?? new CommittedEventStore(db, new DurableEventRegistryService());
     const credentialCipher = integrationCredentialCipher ?? new IntegrationCredentialCipher();
@@ -104,20 +104,14 @@ export class LocalStorageService {
       providerModel: new ProviderModelStorageDelegate(context),
       providerEffort: new ProviderEffortStorageDelegate(context),
       providerPluginPolicy: new ProviderPluginPolicyStorageDelegate(context),
-      skillSource: new SkillSourceStorageDelegate(context, gate),
+      skillSource: new SkillSourceStorageDelegate(context),
       agentProfile: new AgentProfileStorageDelegate(context, {
         getAgentProfile: (id) => delegates.agentProfile.getAgentProfile(id),
         listAgentProfiles: (options) => delegates.agentProfile.listAgentProfiles(options),
       }),
-      profileProviderConfig: new ProfileProviderConfigStorageDelegate(context, {
-        getProfileProviderConfig: (id) =>
-          delegates.profileProviderConfig.getProfileProviderConfig(id),
-      }),
+      profileProviderConfig: new ProfileProviderConfigStorageDelegate(context),
       agent: new AgentStorageDelegate(context, {
-        getAgent: (id) => delegates.agent.getAgent(id),
         getAgentProfile: (id) => delegates.agentProfile.getAgentProfile(id),
-        getProfileProviderConfig: (id) =>
-          delegates.profileProviderConfig.getProfileProviderConfig(id),
       }),
       record: new RecordStorageDelegate(context, {
         createTag,
@@ -129,11 +123,15 @@ export class LocalStorageService {
       review: new ReviewStorageDelegate(context),
       scheduledEpic: new ScheduledEpicStorageDelegate(context),
       session: new SessionStorageDelegate(context),
-      externalManagedSubtask: new ExternalManagedSubtaskStorageDelegate(context),
+      externalManagedSubtask: new ExternalManagedSubtaskStorageDelegate(context, (event) =>
+        eventStore.appendInCurrentTransaction(event),
+      ),
       externalEstimateLog: new ExternalEstimateLogStorageDelegate(context),
       integration: new IntegrationStorageDelegate(context, storedSecrets, {
-        createEpicWithinTransaction: (data) => delegates.epic.createEpicWithinTransaction(data),
-        getEpic: (id) => delegates.epic.getEpic(id),
+        createEpicInTransaction: (data) => this.createEpicInTransaction(data),
+        getEpicSync: (id) => delegates.epic.getEpicSync(id),
+        updateEpicInTransaction: (...args) =>
+          delegates.epic.updateEpicWithOptionalCascadeInTransaction(...args),
         appendEvent: (event) => eventStore.appendInCurrentTransaction(event),
         handleConnectionMutation: (connectionId, provider, acknowledgeOrphanRisk) =>
           delegates.externalManagedSubtask.handleConnectionMutationSync(
@@ -166,6 +164,7 @@ export class LocalStorageService {
                   if (projectId !== null) gate.assertWritable(projectId);
                 }
               } catch (error) {
+                if ('synchronous' in route) throw error;
                 return Promise.reject(error);
               }
               // An await here would lose the outer transaction's synchronous join window.

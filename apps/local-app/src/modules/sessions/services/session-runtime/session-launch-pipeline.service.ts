@@ -22,89 +22,38 @@ import type {
   AgentProfile,
   Provider,
 } from '../../../storage/models/domain.models';
-import {
-  AgentDisabledError,
-  ConflictError,
-  NotFoundError,
-  ValidationError,
-} from '../../../../common/errors/error-types';
+import { AgentDisabledError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import { SessionCoordinatorService } from '../session-coordinator.service';
 import { ProviderAdapterFactory } from '../../../providers/adapters/provider-adapter.factory';
-import type { ProviderAdapter } from '../../../providers/adapters/provider-adapter.interface';
-import {
-  isAutoCompactCapable,
-  isHookCapable,
-  isProjectProvisioningCapable,
-} from '../../../providers/adapters/capabilities';
-import type {
-  ProviderSessionTranscript,
-  SessionForkCapability,
-} from '../../../providers/adapters/capabilities/session-fork.capability';
-import {
-  SessionSavePointsService,
-  runningSessionChanged,
-  sessionLineageRunning,
-  savePointsTeamMember,
-  sessionBusy,
-  savePointsUnsupportedProvider,
-  type ForkProviderSupport,
-} from '../session-save-points.service';
+import { isAutoCompactCapable } from '../../../providers/adapters/capabilities';
+import type { PreparedForkLaunch } from './prepared-fork-launch';
 import { TerminalIOService } from '../../../terminal/services/terminal-io/terminal-io.service';
 import { ShellForegroundError } from '../../../terminal/services/terminal-io/delivery';
 
-import { PtyService } from '../../../terminal/services/pty.service';
-import { TerminalSessionRegistry } from '../../../terminal/services/terminal-session/terminal-session-registry';
-import { HooksConfigService } from '../../../hooks/services/hooks-config.service';
-import {
-  CopilotHooksConfigService,
-  type HookConfigInstaller,
-} from '../../../hooks/services/copilot-hooks-config.service';
-import { DevinHooksConfigService } from '../../../hooks/services/devin-hooks-config.service';
-import { PreflightService } from '../../../core/services/preflight.service';
-import { ProviderMcpEnsureService } from '../../../providers/services/provider-mcp-ensure.service';
 import { EventsService } from '../../../events/services/events.service';
 import { TeamsStore } from '../../../teams/storage/teams.store';
 import { buildTmuxSessionName } from '../../utils/tmux-naming.util';
 import { renderTemplate } from '../../../../common/template/handlebars-renderer';
 import { buildPromptRenderContext } from '../../../../common/template/prompt-render-context';
 import { CleanupStack } from './cleanup-stack';
-import { ensureMcpReadiness, type McpReadiness } from './ensure-mcp-readiness';
+import { getLaunchAgentInProject, resolveSessionLaunchTarget } from './launch-target';
+import {
+  SessionProviderReadinessService,
+  type SessionRestartProof,
+} from './session-provider-readiness.service';
+import { SessionRuntimeStarter } from './session-runtime-starter.service';
 import type { LaunchSessionDto, SessionDetailDto } from '../../dtos/sessions.dto';
 import { vaultInstructionBlock } from '../../../vault/vault-instructions';
 import { VaultLaunchService } from '../../../vault/vault-launch.service';
 import { SessionTerminalRuntimeService } from '../../../session-terminal-runtime/session-terminal-runtime.service';
-import { buildForkHelperEnv } from '../provider-launch-config/provider-launch-config.service';
 import {
   ProviderRuntimePreparationService,
   type PreparedProviderRuntime,
+  type ProviderRuntimePlan,
 } from '../provider-runtime-preparation';
 
 const logger = createLogger('SessionLaunchPipeline');
-
-export interface ForkLaunchProvider {
-  adapter: ForkProviderSupport['adapter'];
-  providerBinPath: string;
-  cliVersion?: string;
-  helperEnv: Readonly<Record<string, string>>;
-}
-
-/** A launch that forks a session or a save point of the launching agent. */
-export interface ForkLaunch {
-  savePointId: string;
-  admit: () => void;
-  provider: ForkLaunchProvider;
-}
-
-/** Refuses a launch when a preflight check failed: the message names each failed check. */
-function assertPreflightPassed(preflightResult: McpReadiness['preflightResult']): void {
-  if (preflightResult.overall !== 'fail') return;
-  const failedChecks = preflightResult.checks
-    .filter((c) => c.status === 'fail')
-    .map((c) => `${c.name}: ${c.message}`)
-    .join('; ');
-  throw new ValidationError('Preflight checks failed', { failedChecks });
-}
 
 @Injectable()
 export class SessionLaunchPipeline {
@@ -122,20 +71,14 @@ export class SessionLaunchPipeline {
     private readonly sessionCoordinator: SessionCoordinatorService,
     private readonly providerAdapterFactory: ProviderAdapterFactory,
     private readonly terminalIO: TerminalIOService,
-    private readonly ptyService: PtyService,
-    private readonly terminalSessionRegistry: TerminalSessionRegistry,
-    private readonly hooksConfigService: HooksConfigService,
-    private readonly copilotHooksConfigService: CopilotHooksConfigService,
-    private readonly devinHooksConfigService: DevinHooksConfigService,
-    private readonly preflightService: PreflightService,
-    private readonly mcpEnsureService: ProviderMcpEnsureService,
+    private readonly runtimeStarter: SessionRuntimeStarter,
+    private readonly providerReadiness: SessionProviderReadinessService,
     private readonly eventsService: EventsService,
     private readonly teamsStore: TeamsStore,
     private readonly sessionTerminalRuntime: SessionTerminalRuntimeService,
     private readonly providerRuntimePreparation: ProviderRuntimePreparationService,
     private readonly sessionRows: SessionRowStore,
     private readonly vaultLaunch: VaultLaunchService,
-    private readonly savePoints: SessionSavePointsService,
   ) {
     this.sqlite = getRawSqliteClient(db);
   }
@@ -144,62 +87,31 @@ export class SessionLaunchPipeline {
   // Public API
   // ─────────────────────────────────────────────────────────────────────────
 
-  /** `replaceRunningSessionId` lets the running session that the fork replaces be its source. */
-  async validateFork(
+  async launch(
     data: LaunchSessionDto,
-    savePointId: string,
-    replaceRunningSessionId?: string,
-  ) {
-    const source = this.requireForkSource(savePointId, data.agentId, replaceRunningSessionId);
-    const target = await this.resolveLaunchTarget(data);
-    this.assertForkProvider(source.providerNameAtLaunch, target.provider.name);
-    const { adapter, providerBinPath } = await this.requireForkSupport(target);
-    await this.assertForkTeamEligibility(data.agentId, data.projectId);
-    await this.readableForkSource(source, adapter, target.provider.name);
-    return { ...target, provider: { ...target.provider, binPath: providerBinPath } };
-  }
-
-  /** Refuses a fork of `sourceId` while a row other than `replacementId` shares its identity. */
-  assertNoRunningForkLineage(sourceId: string, replacementId: string | null): void {
-    const running = this.sessionRows.findRunningForkLineage(sourceId, replacementId);
-    if (running) throw sessionLineageRunning(running);
-  }
-
-  async assertCurrentForkProvider(
-    data: LaunchSessionDto,
-    savePointId: string,
-    replaceRunningSessionId?: string,
-  ): Promise<ForkLaunchProvider> {
-    const source = this.requireForkSource(savePointId, data.agentId, replaceRunningSessionId);
-    const target = await this.resolveLaunchTarget(data);
-    this.assertForkProvider(source.providerNameAtLaunch, target.provider.name);
-    const support = await this.requireForkSupport(target);
-    // The caller stops a running source next, so read its state again after the awaited checks.
-    this.requireForkSource(savePointId, data.agentId, replaceRunningSessionId);
-    return support;
-  }
-
-  async launch(data: LaunchSessionDto, fork?: ForkLaunch): Promise<SessionDetailDto> {
-    // Phase 1: acquireAgentLock
+    admit: () => void,
+    restartProof?: SessionRestartProof,
+  ): Promise<SessionDetailDto> {
     return this.sessionCoordinator.withAgentLock(data.agentId, () =>
-      this.launchUnderLock(data, fork),
+      this.launchUnderLock(data, admit, restartProof),
     );
   }
 
   /** A launch while the caller holds the lock of `data.agentId`. */
-  async launchUnderLock(data: LaunchSessionDto, fork?: ForkLaunch): Promise<SessionDetailDto> {
+  async launchUnderLock(
+    data: LaunchSessionDto,
+    admit: () => void,
+    restartProof?: SessionRestartProof,
+  ): Promise<SessionDetailDto> {
     const { epicId, agentId, projectId, options: launchOptions } = data;
     const silent = launchOptions?.silent === true;
-
     const cleanup = new CleanupStack();
     let sessionId: string | undefined;
-    let tmuxSessionName: string | undefined;
 
     try {
-      // Fast idempotency check
-      const existing = await this.checkExistingSession(agentId, projectId);
+      admit();
+      const existing = await this.checkExistingSession(agentId, projectId, admit);
       if (existing) {
-        if (fork) throw runningSessionChanged();
         // Disable sets the flag before it stops the session, so a disabled agent can
         // still have a live one. That session is never a successful launch result.
         const existingAgent = await this.storage.getAgent(agentId);
@@ -207,60 +119,38 @@ export class SessionLaunchPipeline {
         return existing;
       }
 
-      // Phase 2: resolveLaunchTarget (pure)
-      const target = await this.resolveLaunchTarget(data);
-      const { agent, project, epic, profile, provider, options, configEnv } = target;
-      const source = fork ? this.requireForkSource(fork.savePointId, agentId) : null;
-      if (source) {
-        this.assertForkProvider(source.providerNameAtLaunch, provider.name);
-        await this.assertForkTeamEligibility(agentId, projectId);
-      }
-
-      // Auto-compact recommendation (non-blocking)
-      this.emitAutoCompactRecommendation(provider, agent, agentId, silent);
-
-      // Phase 3: verifyProvider (preflight + MCP ensure)
-      if (!fork) await this.verifyProvider(provider, project.rootPath, project.id, configEnv);
-
-      // Phase 4: resolve the provider command and any fork binding
-      const forkSupport = fork?.provider;
-      const adapter = forkSupport?.adapter ?? this.providerAdapterFactory.getAdapter(provider.name);
-
-      // Generate session ID and tmux name
+      const launchAgent = await getLaunchAgentInProject(this.storage, agentId, projectId);
+      const target = await resolveSessionLaunchTarget(this.storage, launchAgent, {
+        readEpic: epicId ? () => this.storage.getEpic(epicId) : undefined,
+      });
+      const { agent, project, epic, profile, options, configEnv, providerEnv } = target;
+      // Grants come from the agent's project and profile family. Null means no Vault access.
+      const familySlug = profile.familySlug ?? null;
+      const vaultEntryCount = (await this.vaultLaunch.hasAccess(project.id, familySlug))
+        ? await this.vaultLaunch.grantedEntryCount(project.id, familySlug)
+        : null;
+      this.emitAutoCompactRecommendation(target.provider, agent, agentId, silent);
+      const {
+        provider,
+        adapter,
+        providerBinPath,
+        paneProof: verifiedPane,
+        restartVersion,
+      } = await this.providerReadiness.check(target, {
+        mode: 'launch',
+        restartProof,
+      });
       sessionId = randomUUID();
       const now = new Date().toISOString();
-      const projectSlug = project.name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/(^-|-$)/g, '');
-      const epicSegment = epicId ?? 'independent';
-      tmuxSessionName = buildTmuxSessionName(projectSlug, epicSegment, agentId, sessionId);
+      const tmuxSessionName = buildTmuxSessionName(
+        project.name,
+        epicId ?? null,
+        agentId,
+        sessionId,
+      );
 
-      const markLaunchFailed = async () => {
-        this.sessionRows.markLaunchFailed(sessionId!, new Date().toISOString());
-      };
-      if (fork) {
-        // Before the provider copies the source: a refused fork writes nothing.
-        const inserted = await this.sessionRows.insertForkedSession({
-          parentSessionId: fork.savePointId,
-          sessionId,
-          epicId: epicId ?? null,
-          agentId,
-          tmuxSessionName,
-          providerName: provider.name,
-          now,
-          admit: fork.admit,
-        });
-        if (inserted.outcome === 'lineageRunning') throw sessionLineageRunning(inserted.running);
-        cleanup.push('createSession', markLaunchFailed);
-      }
-
-      // Opt-in initial-prompt seeding (e.g. agy's bubbletea TUI): render the
-      // prompt BEFORE runtime planning so `argv`-mode adapters can embed it
-      // in the launch args and the fragile post-launch paste can be skipped.
-      // Default providers leave `initialPromptSeedMode` undefined and keep the
-      // existing post-launch paste path untouched (seededPrompt stays null).
-      const seedMode = fork ? undefined : adapter.initialPromptSeedMode;
+      // Opt-in adapters render before planning so the prompt can be embedded in the launch args.
+      const seedMode = adapter.initialPromptSeedMode;
       const seededPrompt = seedMode
         ? await this.renderInitialPromptText({
             sessionId,
@@ -269,14 +159,17 @@ export class SessionLaunchPipeline {
             epic,
             profile,
             provider,
-            vaultEntryCount: target.vaultEntryCount,
+            vaultEntryCount,
           })
         : null;
-
-      const runtimeInput = {
+      const plan = await this.providerRuntimePreparation.createPlan({
+        mode: 'new',
         adapter,
         provider,
-        providerBinPath: forkSupport?.providerBinPath ?? provider.binPath!,
+        providerBinPath,
+        launchPaths: verifiedPane?.launchPaths,
+        panePath: verifiedPane?.path,
+        restartVersion,
         projectId: project.id,
         projectName: project.name,
         projectRootPath: project.rootPath,
@@ -287,125 +180,29 @@ export class SessionLaunchPipeline {
         configEffort: target.configEffort,
         profileOptions: options,
         configEnv,
+        providerEnv,
         sessionId,
         tmuxSessionName,
-      };
-      // The source file may have changed since preflight.
-      const forkSource =
-        source && forkSupport
-          ? await this.readableForkSource(source, forkSupport.adapter, provider.name)
-          : null;
-      const providerRuntimePlan = await this.providerRuntimePreparation.createPlan(
-        forkSupport && forkSource
-          ? {
-              ...runtimeInput,
-              mode: 'fork',
-              adapter: forkSupport.adapter,
-              savePoint: forkSource,
-              cliVersion: forkSupport.cliVersion,
-              helperEnv: forkSupport.helperEnv,
-            }
-          : { ...runtimeInput, mode: 'new', initialPrompt: seededPrompt ?? undefined },
+        initialPrompt: seededPrompt ?? undefined,
+      });
+
+      await this.sessionRows.insertSession({
+        sessionId,
+        epicId: epicId ?? null,
+        agentId,
+        tmuxSessionName,
+        providerName: provider.name,
+        now,
+        admit,
+      });
+      cleanup.push('markLaunchFailed', async () => {
+        this.sessionRows.markLaunchFailed(sessionId!, new Date().toISOString());
+      });
+      const providerRuntime = await this.runtimeStarter.startLaunch(
+        { sessionId, tmuxSessionName, agent, project, adapter, plan },
+        cleanup,
       );
-
-      if (fork) {
-        try {
-          if (!providerRuntimePlan.fork) {
-            throw new ValidationError('Provider runtime plan is missing the fork binding');
-          }
-          const bound = await this.sessionRows.bindForkTranscript({
-            ...providerRuntimePlan.fork,
-            sessionId,
-            updatedAt: now,
-            admit: fork.admit,
-          });
-          if (!bound) throw new NotFoundError('Session', sessionId);
-        } catch (error) {
-          await providerRuntimePlan.discardUnboundTranscript?.();
-          throw error;
-        }
-        await providerRuntimePlan.commitBoundTranscript?.();
-      }
-
-      // Phase 6: setupHooksConfig (filesystem write, non-fatal)
-      await this.setupHooksConfig(provider, project.rootPath);
-
-      // Phase 7: createSession (SQLite write)
-      if (!fork) {
-        this.sessionRows.insertSession(
-          sessionId,
-          epicId ?? null,
-          agentId,
-          tmuxSessionName,
-          provider.name,
-          now,
-        );
-        cleanup.push('createSession', markLaunchFailed);
-      }
-      const providerRuntime =
-        await this.providerRuntimePreparation.materialize(providerRuntimePlan);
-      cleanup.push('providerRuntime', providerRuntime.rollback);
-
-      // ── Runtime plan finalized checkpoint ──────────────────────────
-      // From here: argv, env, sessionId, and generated artifact paths are immutable.
-
-      // Phase 8: createTmuxSession
-      await this.terminalIO.createEmptySession(tmuxSessionName, { cwd: project.rootPath });
-      cleanup.push('createTmuxSession', async () => {
-        const result = await this.terminalIO.destroyExpectedSession(
-          { name: tmuxSessionName! },
-          { onUnknownError: 'retire' },
-        );
-        if (result.outcome === 'unknown-error') {
-          logger.warn(
-            { tmuxSessionName, error: result.error },
-            'Failed to destroy tmux session during rollback',
-          );
-        }
-      });
-
-      await this.terminalIO.setAlternateScreen(
-        { name: tmuxSessionName },
-        adapter.terminalOutputBehavior?.usesAlternateScreen ?? false,
-      );
-      this.terminalIO.startHealthCheck(tmuxSessionName, sessionId);
-
-      // Phase 9: flipToRunning (already running from createSession insert)
-      // In the current model, we insert as 'running' directly.
-      // The compensator from createSession handles rollback.
-
-      // Phase 10: bindStreaming
-      this.terminalSessionRegistry.create(sessionId, tmuxSessionName, {
-        normalizeCapturedLineEndings: true,
-      });
-      cleanup.push('bindStreaming', async () => {
-        this.terminalSessionRegistry.dispose(sessionId!);
-      });
-
-      await this.ptyService.startStreaming(sessionId, tmuxSessionName);
-      this.terminalSessionRegistry.bind(sessionId, this.terminalIO);
-
-      // Phase 11: pasteInitialPrompt + launch CLI + emit session.started
-      //
-      // `session.starting` announces the launch BEFORE the command is typed, because
-      // `launchCliAndPastePrompt` below waits for provider output and then holds for a
-      // minimum launch delay — so `session.started` lands several seconds after the
-      // agent is visibly running. Consumers that need to react as the session begins
-      // use this one. Failure here is non-fatal: it must not block a real launch.
-      try {
-        await this.eventsService.publish('session.starting', {
-          sessionId,
-          projectId: project.id,
-          agentId,
-        });
-      } catch (error) {
-        logger.warn(
-          { sessionId, agentId, error: error instanceof Error ? error.message : String(error) },
-          'Failed to publish session.starting',
-        );
-      }
-
-      await this.launchCliAndPastePrompt(sessionId, tmuxSessionName, providerRuntime, {
+      await this.pasteInitialPrompt(sessionId, tmuxSessionName, providerRuntime, {
         agent,
         project,
         epic,
@@ -413,38 +210,10 @@ export class SessionLaunchPipeline {
         provider,
         seedMode,
         seededPrompt,
-        vaultEntryCount: target.vaultEntryCount,
-        isFork: Boolean(fork),
+        vaultEntryCount,
       });
-
-      await this.eventsService.publish('session.started', {
-        sessionId,
-        projectId: project.id,
-        epicId: epicId ?? null,
-        agentId,
-        tmuxSessionName,
-      });
-
-      if (providerRuntimePlan.fork) {
-        await this.eventsService.publish('session.transcript.discovered', {
-          ...providerRuntimePlan.fork,
-          sessionId,
-          agentId,
-          projectId: project.id,
-          providerName: provider.name.toLowerCase(),
-        });
-      }
-
-      try {
-        await this.eventsService.publish('session.presence.changed', {
-          agentId,
-          online: true,
-          sessionId,
-        });
-      } catch {
-        // Non-fatal
-      }
-
+      await this.publishStarted(sessionId, project.id, epicId ?? null, agentId, tmuxSessionName);
+      await this.publishPresence(sessionId, agentId);
       return this.buildSessionDetail(
         sessionId,
         epicId ?? null,
@@ -454,7 +223,7 @@ export class SessionLaunchPipeline {
         agent,
         project,
         epic,
-        providerRuntimePlan.fork,
+        null,
       );
     } catch (error) {
       await cleanup.rollback({ sessionId });
@@ -462,109 +231,82 @@ export class SessionLaunchPipeline {
     }
   }
 
-  // ─────────────────────────────────────────────────────────────────────────
-  // Phase implementations (private)
-  // ─────────────────────────────────────────────────────────────────────────
-
-  private requireForkSource(sourceId: string, agentId: string, replaceRunningSessionId?: string) {
-    const source = this.sessionRows.getSessionTreeRow(sourceId);
-    if (!source || source.agentId !== agentId) throw new NotFoundError('Session', sourceId);
-    const replacedSource = source.status === 'running' && sourceId === replaceRunningSessionId;
-    // Best effort: activity writes take no lock, so a turn can still start before the stop.
-    if (replacedSource && this.sessionRows.getSession(sourceId)?.activityState === 'busy') {
-      throw sessionBusy();
-    }
-    if (!replacedSource && source.status !== 'stopped' && source.status !== 'failed') {
-      throw new ConflictError('The source session must be stopped or failed', {
-        code: 'INVALID_SESSION_STATE',
+  async launchPreparedFork(prepared: PreparedForkLaunch): Promise<SessionDetailDto> {
+    const { sessionId, tmuxSessionName, startedAt, agent, project, provider, plan } = prepared;
+    const cleanup = new CleanupStack();
+    cleanup.push('markLaunchFailed', async () => {
+      this.sessionRows.markLaunchFailed(sessionId, new Date().toISOString());
+    });
+    try {
+      this.emitAutoCompactRecommendation(provider, agent, agent.id, false);
+      await this.runtimeStarter.startLaunch(prepared, cleanup);
+      await this.publishStarted(sessionId, project.id, null, agent.id, tmuxSessionName);
+      await this.eventsService.publish('session.transcript.discovered', {
+        ...plan.fork,
+        sessionId,
+        agentId: agent.id,
+        projectId: project.id,
+        providerName: provider.name.toLowerCase(),
       });
-    }
-    if (!source.providerSessionId || !source.transcriptPath) {
-      throw new ConflictError('The source session has no provider session ID or transcript', {
-        code: 'NO_PROVIDER_SESSION_ID',
-      });
-    }
-    return {
-      providerSessionId: source.providerSessionId,
-      transcriptPath: source.transcriptPath,
-      providerNameAtLaunch: source.providerNameAtLaunch,
-    };
-  }
-
-  private assertForkProvider(launchProvider: string | null, currentProvider: string): void {
-    if (launchProvider?.toLowerCase() !== currentProvider.toLowerCase()) {
-      throw new ConflictError('Current provider differs from the source session provider', {
-        code: 'PROVIDER_MISMATCH',
-      });
-    }
-  }
-
-  /**
-   * A fork that copies the source transcript needs a readable file at a validated path.
-   * An ID-based fork (Codex) reads no file, so a moved store still works.
-   */
-  async readableForkSource<T extends { transcriptPath: string }>(
-    source: T,
-    adapter: Pick<SessionForkCapability, 'forkReadsSavePointTranscript'>,
-    providerName: string,
-  ): Promise<T> {
-    if (!adapter.forkReadsSavePointTranscript) return source;
-    const transcriptPath = await this.savePoints.readableTranscript(
-      source.transcriptPath,
-      providerName,
-    );
-    return { ...source, transcriptPath };
-  }
-
-  async requireForkSupport({
-    provider,
-    project,
-    configEnv,
-  }: {
-    provider: Provider;
-    project: Project;
-    configEnv: Record<string, string> | null;
-  }): Promise<ForkLaunchProvider> {
-    const providerEnv = this.storage.getProviderEnvForProject(provider.id, project.id);
-    const env = { ...providerEnv, ...configEnv };
-    const support = await this.savePoints.getForkSupport(
-      provider.name,
-      provider.binPath,
-      env,
-      project.rootPath,
-    );
-    if (!support) throw savePointsUnsupportedProvider();
-    const { adapter, executable } = support;
-    const providerBinPath = executable?.providerBinPath ?? provider.binPath;
-    if (!providerBinPath) {
-      throw new ValidationError(
-        `Provider ${provider.name} is missing a binary path. Set the path before launching sessions.`,
-        { providerId: provider.id, providerName: provider.name },
+      await this.publishPresence(sessionId, agent.id);
+      return this.buildSessionDetail(
+        sessionId,
+        null,
+        agent.id,
+        tmuxSessionName,
+        startedAt,
+        agent,
+        project,
+        null,
+        plan.fork,
       );
+    } catch (error) {
+      await cleanup.rollback({ sessionId });
+      throw error;
     }
-    return {
-      adapter,
-      providerBinPath,
-      cliVersion: executable?.cliVersion,
-      helperEnv: executable?.helperEnv ?? buildForkHelperEnv(adapter, env),
-    };
   }
 
-  private async assertForkTeamEligibility(agentId: string, projectId: string): Promise<void> {
-    if (await this.savePoints.isTeamMember(agentId, projectId)) throw savePointsTeamMember();
+  private async publishStarted(
+    sessionId: string,
+    projectId: string,
+    epicId: string | null,
+    agentId: string,
+    tmuxSessionName: string,
+  ): Promise<void> {
+    await this.eventsService.publish('session.started', {
+      sessionId,
+      projectId,
+      epicId,
+      agentId,
+      tmuxSessionName,
+    });
+  }
+
+  private async publishPresence(sessionId: string, agentId: string): Promise<void> {
+    try {
+      await this.eventsService.publish('session.presence.changed', {
+        agentId,
+        online: true,
+        sessionId,
+      });
+    } catch {
+      // Non-fatal
+    }
   }
 
   private async checkExistingSession(
     agentId: string,
-    _projectId: string,
+    projectId: string,
+    admit: () => void,
   ): Promise<SessionDetailDto | null> {
     const rows = this.sqlite
       .prepare(
         `SELECT id, epic_id, agent_id, tmux_session_id, status, started_at, ended_at,
                 transcript_path, created_at, updated_at
-         FROM sessions WHERE agent_id = ? AND status = 'running'`,
+         FROM sessions WHERE agent_id = ? AND status = 'running'
+           AND EXISTS (SELECT 1 FROM agents WHERE id = sessions.agent_id AND project_id = ?)`,
       )
-      .all(agentId) as Array<Record<string, unknown>>;
+      .all(agentId, projectId) as Array<Record<string, unknown>>;
 
     if (rows.length === 0) return null;
 
@@ -597,160 +339,11 @@ export class SessionLaunchPipeline {
       };
     }
 
-    // Orphaned session — mark as stopped
+    admit();
     this.sessionRows.stopOrphan(row.id as string, new Date().toISOString());
     await this.sessionTerminalRuntime.releaseProviderArtifacts(row.id as string);
 
     return null;
-  }
-
-  private async resolveLaunchTarget(params: {
-    agentId: string;
-    projectId: string;
-    epicId?: string | null;
-  }) {
-    const agent = await this.storage.getAgent(params.agentId);
-    if (agent.projectId !== params.projectId) {
-      throw new ValidationError('Agent does not belong to the specified project', {
-        agentId: params.agentId,
-        projectId: params.projectId,
-      });
-    }
-    if (agent.disabled) {
-      throw new AgentDisabledError(agent);
-    }
-
-    const project = await this.storage.getProject(params.projectId);
-    const epic = params.epicId ? await this.storage.getEpic(params.epicId) : null;
-    const profile = await this.storage.getAgentProfile(agent.profileId);
-
-    const configs = await this.storage.listProfileProviderConfigsByProfile(profile.id);
-    const config = agent.providerConfigId
-      ? (configs.find((c) => c.id === agent.providerConfigId) ?? configs[0])
-      : configs[0];
-
-    if (!config) {
-      throw new ValidationError('Profile has no provider configurations', {
-        profileId: profile.id,
-      });
-    }
-
-    const provider = await this.storage.getProvider(config.providerId);
-    // Grants come from backend facts only: the agent's project and its profile family.
-    // null = no Vault access; the count exists only when access does. The grants
-    // query is skipped without access, and better-sqlite3 is synchronous anyway.
-    const vaultEntryCount = (await this.vaultLaunch.hasAccess(
-      project.id,
-      profile.familySlug ?? null,
-    ))
-      ? await this.vaultLaunch.grantedEntryCount(project.id, profile.familySlug ?? null)
-      : null;
-
-    return {
-      agent,
-      project,
-      epic,
-      profile,
-      provider,
-      vaultEntryCount,
-      options: config.options,
-      configEnv: config.env,
-      // Structured model/effort defaults remain separate so runtime planning
-      // can apply the shared precedence contract.
-      configModel: config.model,
-      configEffort: config.effort,
-    };
-  }
-
-  /**
-   * The checks of `verifyProvider` that can refuse, for the provider the agent would launch on
-   * now. A caller that stops a running session to launch another calls it first, so a provider
-   * that fails does not leave the agent stopped. It provisions no project trust: the launch does,
-   * so a refused restart writes none.
-   */
-  async verifyAgentProvider(agentId: string, projectId: string): Promise<void> {
-    const { provider, project, configEnv } = await this.resolveLaunchTarget({ agentId, projectId });
-    const adapter = this.providerAdapterFactory.getAdapter(provider.name);
-    const { preflightResult } = await this.checkProviderReadiness(
-      provider,
-      adapter,
-      project.rootPath,
-      project.id,
-      configEnv,
-    );
-    assertPreflightPassed(preflightResult);
-  }
-
-  async verifyProvider(
-    provider: Provider,
-    projectRootPath: string,
-    projectId: string,
-    configEnv: Record<string, string> | null,
-  ): Promise<void> {
-    const adapter = this.providerAdapterFactory.getAdapter(provider.name);
-    const { preflightResult, provisioningContext } = await this.checkProviderReadiness(
-      provider,
-      adapter,
-      projectRootPath,
-      projectId,
-      configEnv,
-    );
-
-    // Providers with pre-launch project provisioning needs (workspace/folder
-    // trust) run the trust-only provisioning path here — before runtime
-    // planning and before any provider command is typed. MCP drift repair is
-    // handled above through the full ensureMcp branch.
-    try {
-      if (isProjectProvisioningCapable(adapter) && projectRootPath) {
-        const provisioning = await this.mcpEnsureService.ensureProjectProvisioning(
-          provider,
-          projectRootPath,
-          provisioningContext,
-        );
-        for (const warning of provisioning.warnings) {
-          logger.warn(
-            {
-              providerId: provider.id,
-              providerName: provider.name,
-              projectRootPath,
-              code: warning.code,
-              source: warning.source,
-            },
-            'Project provisioning warning (non-fatal)',
-          );
-        }
-      }
-    } catch {
-      logger.warn({ providerName: provider.name }, 'Project provisioning failed (non-fatal)');
-    }
-
-    assertPreflightPassed(preflightResult);
-  }
-
-  /** The binary path, then MCP readiness: the check, a repair of drift and the recheck. */
-  private async checkProviderReadiness(
-    provider: Provider,
-    adapter: ProviderAdapter,
-    projectRootPath: string,
-    projectId: string,
-    configEnv: Record<string, string> | null,
-  ): Promise<McpReadiness> {
-    if (!provider.binPath) {
-      throw new ValidationError(
-        `Provider ${provider.name} is missing a binary path. Set the path before launching sessions.`,
-        { providerId: provider.id, providerName: provider.name },
-      );
-    }
-    return ensureMcpReadiness({
-      storage: this.storage,
-      preflightService: this.preflightService,
-      mcpEnsureService: this.mcpEnsureService,
-      launchRules: adapter,
-      provider,
-      projectId,
-      projectRootPath,
-      configEnv,
-    });
   }
 
   private emitAutoCompactRecommendation(
@@ -781,41 +374,7 @@ export class SessionLaunchPipeline {
     }
   }
 
-  async setupHooksConfig(provider: Pick<Provider, 'name'>, projectRootPath: string): Promise<void> {
-    try {
-      const adapter = this.providerAdapterFactory.getAdapter(provider.name);
-      if (!isHookCapable(adapter)) return;
-      await this.resolveHookInstaller(adapter).ensureHooksConfig(projectRootPath);
-    } catch (error) {
-      logger.warn({ error }, 'Failed to ensure hooks config (non-fatal)');
-    }
-  }
-
-  /**
-   * Pick the per-provider hook-config installer for a hook-capable adapter. Each
-   * non-default installer is selected by comparing the adapter's own
-   * `providerName` (its stable identity) against the installer's own constant —
-   * never a provider literal sprinkled through the pipeline. The Claude path
-   * (and any future adopter) falls through to the default `HooksConfigService`,
-   * so that path stays byte-identical.
-   */
-  private resolveHookInstaller(adapter: ProviderAdapter): HookConfigInstaller {
-    for (const installer of this.namedHookInstallers) {
-      if (adapter.providerName === installer.providerName) {
-        return installer;
-      }
-    }
-    return this.hooksConfigService;
-  }
-
-  /** Installers with a stable provider identity, checked in order. */
-  private get namedHookInstallers(): ReadonlyArray<
-    HookConfigInstaller & { readonly providerName: string }
-  > {
-    return [this.copilotHooksConfigService, this.devinHooksConfigService];
-  }
-
-  private async launchCliAndPastePrompt(
+  private async pasteInitialPrompt(
     sessionId: string,
     tmuxSessionName: string,
     providerRuntime: PreparedProviderRuntime,
@@ -828,13 +387,8 @@ export class SessionLaunchPipeline {
       seedMode?: 'argv' | 'stdin';
       seededPrompt: string | null;
       vaultEntryCount: number | null;
-      isFork: boolean;
     },
   ): Promise<void> {
-    await this.terminalIO.typeCommand({ name: tmuxSessionName }, providerRuntime.typedArgs);
-    await providerRuntime.afterCommand();
-    if (context.isFork) return;
-
     const launchTimestamp = Date.now();
     await this.terminalIO.waitForOutput(
       { name: tmuxSessionName },
@@ -1004,7 +558,7 @@ export class SessionLaunchPipeline {
     agent: Agent,
     project: Project,
     epic: Epic | null,
-    fork: Readonly<ProviderSessionTranscript> | null,
+    binding: ProviderRuntimePlan['fork'],
   ): SessionDetailDto {
     return {
       id: sessionId,
@@ -1014,8 +568,8 @@ export class SessionLaunchPipeline {
       status: 'running',
       startedAt: now,
       endedAt: null,
-      transcriptPath: fork?.transcriptPath ?? null,
-      ...(fork && { providerSessionId: fork.providerSessionId }),
+      transcriptPath: binding?.transcriptPath ?? null,
+      ...(binding && { providerSessionId: binding.providerSessionId }),
       createdAt: now,
       updatedAt: now,
       epic: epic ? { id: epic.id, title: epic.title, projectId: epic.projectId } : null,

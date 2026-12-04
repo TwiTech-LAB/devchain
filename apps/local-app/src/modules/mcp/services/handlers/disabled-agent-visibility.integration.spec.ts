@@ -5,6 +5,7 @@ import { createTestDatabase } from '../../../../common/test/test-database.helper
 import { LocalStorageService } from '../../../storage/local/local-storage.service';
 import { createProjectWriteGateStub } from '../../../storage/write-gate/testing/project-write-gate.stub';
 import { TeamsStore } from '../../../teams/storage/teams.store';
+import { AgentLifecycleService } from '../../../teams/services/agent-lifecycle.service';
 import { TeamsService } from '../../../teams/services/teams.service';
 import { resolveFamilyAgentTargets } from '../../../subscribers/actions/family-agent-targets';
 import { EpicsService } from '../../../epics/services/epics.service';
@@ -77,10 +78,10 @@ describe('Disabled agents in agent-facing MCP tools', () => {
       status: 'queued',
       results: descriptors.map((d) => ({ agentId: d.agentId, status: 'queued' })),
     }));
+    const teamsStore = new TeamsStore(db);
     teamsService = new TeamsService(
-      new TeamsStore(db),
+      teamsStore,
       storage,
-      {} as never,
       {} as never,
       createProjectWriteGateStub() as never,
       {} as never,
@@ -88,6 +89,7 @@ describe('Disabled agents in agent-facing MCP tools', () => {
       {} as never,
       {} as never,
       {} as never,
+      new AgentLifecycleService(storage, teamsStore, { publish: jest.fn() } as never),
     );
 
     projectId = randomUUID();
@@ -237,6 +239,7 @@ describe('Disabled agents in agent-facing MCP tools', () => {
         configName: 'default',
       });
 
+      expect(result.success).toBe(false);
       expect(result.error?.code).toBe('AGENT_NAME_EXISTS');
       expect(agentRows()).toBe(before);
     });

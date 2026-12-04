@@ -39,7 +39,7 @@ describe('TerminalActivityService', () => {
   let service: TerminalActivityService;
   let db: Database.Database;
   let mockEventEmitter: { emit: jest.Mock };
-  let mockSettings: { getSetting: jest.Mock };
+  let mockSettings: { getActivityIdleTimeoutMs: jest.Mock };
   let mockRegistry: { get: jest.Mock };
   let mockPending: { hasPendingQuestion: jest.Mock; clearBySession: jest.Mock };
 
@@ -70,7 +70,7 @@ describe('TerminalActivityService', () => {
       provider_name_at_launch TEXT
     )`);
     mockEventEmitter = { emit: jest.fn() };
-    mockSettings = { getSetting: jest.fn().mockReturnValue(undefined) };
+    mockSettings = { getActivityIdleTimeoutMs: jest.fn().mockReturnValue(30000) };
     mockRegistry = { get: jest.fn() };
     mockPending = {
       hasPendingQuestion: jest.fn().mockReturnValue(false),
@@ -585,25 +585,16 @@ describe('TerminalActivityService', () => {
 
   describe('idle timeout refresh', () => {
     it('picks up a replica-written setting on the remote sync wake-up', () => {
-      mockSettings.getSetting.mockReturnValue('45000');
+      mockSettings.getActivityIdleTimeoutMs.mockReturnValue(45000);
 
       service.handleRemoteProjectSynced();
 
       expect(service.idleTimeoutMs).toBe(45000);
-      expect(mockSettings.getSetting).toHaveBeenCalledWith('activity.idleTimeoutMs');
-    });
-
-    it('keeps the default when the stored value is not a positive number', () => {
-      mockSettings.getSetting.mockReturnValue('not-a-number');
-
-      service.handleRemoteProjectSynced();
-
-      expect(service.idleTimeoutMs).toBe(30000);
     });
 
     it('applies a refreshed timeout to newly scheduled idle transitions', () => {
       jest.useFakeTimers();
-      mockSettings.getSetting.mockReturnValue('45000');
+      mockSettings.getActivityIdleTimeoutMs.mockReturnValue(45000);
       service.handleRemoteProjectSynced();
       addSession('s1');
 
@@ -633,7 +624,7 @@ describe('TerminalActivityService', () => {
         return setIntervalBefore(handler, intervalMs);
       }) as unknown as typeof setInterval);
 
-      mockSettings.getSetting.mockReturnValue('60000');
+      mockSettings.getActivityIdleTimeoutMs.mockReturnValue(60000);
       service.handleRemoteProjectSynced();
 
       expect(armed).toBe(2);
@@ -654,10 +645,10 @@ describe('TerminalActivityService', () => {
       });
 
       it.each([
-        { timeout: '45000', before: 29000, remaining: 15000 },
-        { timeout: '10000', before: 8999, remaining: 1 },
+        { timeout: 45000, before: 29000, remaining: 15000 },
+        { timeout: 10000, before: 8999, remaining: 1 },
       ])('reschedules pending idle deadline to $timeout', ({ timeout, before, remaining }) => {
-        mockSettings.getSetting.mockReturnValue(timeout);
+        mockSettings.getActivityIdleTimeoutMs.mockReturnValue(timeout);
         service.handleRemoteProjectSynced();
         jest.advanceTimersByTime(before);
         expect(idleCount()).toBe(0);
@@ -669,7 +660,7 @@ describe('TerminalActivityService', () => {
         jest.advanceTimersByTime(29000);
         expect(idleCount()).toBe(1);
 
-        mockSettings.getSetting.mockReturnValue('45000');
+        mockSettings.getActivityIdleTimeoutMs.mockReturnValue(45000);
         service.handleRemoteProjectSynced();
         jest.advanceTimersByTime(60000);
         expect(idleCount()).toBe(1);

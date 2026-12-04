@@ -16,12 +16,12 @@ import { createLogger } from '../../../common/logging/logger';
 import { SettingsService } from '../../settings/services/settings.service';
 import {
   STORAGE_SERVICE,
-  type EpicStorage,
   type FrozenProject,
   type IntegrationStorage,
   type ProjectHostStorage,
   type StatusStorage,
   type ProjectStorage,
+  type TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
 import { EventsService } from '../../events/services/events.service';
 import type { PreparedEvent } from '../../events/services/durable-event-registry.service';
@@ -51,9 +51,12 @@ const logger = createLogger('HostService');
 export const CHANGES_OVERLAP_MS = 5_000;
 
 type HostStorage = ProjectHostStorage &
-  Pick<IntegrationStorage, 'importHostedExternalTask' | 'deleteExternalTaskLink'> &
-  Pick<EpicStorage, 'getEpic' | 'updateEpic'> &
-  Pick<ProjectStorage, 'runInTransaction'> &
+  Pick<IntegrationStorage, 'importHostedExternalTask'> &
+  Pick<
+    TransactionalStorage,
+    'getEpicSync' | 'updateEpicInTransaction' | 'deleteExternalTaskLinkInTransaction'
+  > &
+  Pick<ProjectStorage, 'runInSyncTransaction'> &
   Pick<StatusStorage, 'getStatus'>;
 
 /** The routes a home instance calls on the instance hosting its project. */
@@ -240,14 +243,14 @@ export class HostService {
   async unlinkExternalTask(projectId: string, epicId: string, linkId: string): Promise<void> {
     this.assertClaimedHost();
     let prepared: PreparedEvent | null = null;
-    await this.storage.runInTransaction(async () => {
-      const epic = await this.storage.getEpic(epicId);
+    await this.storage.runInSyncTransaction(() => {
+      const epic = this.storage.getEpicSync(epicId);
       if (epic.projectId !== projectId) throw new NotFoundError('Epic', epicId);
-      const { link } = await this.storage.deleteExternalTaskLink(epicId, linkId, undefined, {
+      const { link } = this.storage.deleteExternalTaskLinkInTransaction(epicId, linkId, undefined, {
         vmHosted: true,
       });
       const remoteKey = link.sourceSnapshot.remoteKey;
-      await this.storage.updateEpic(epicId, {}, epic.version, (current) => {
+      this.storage.updateEpicInTransaction(epicId, {}, epic.version, (current) => {
         prepared = this.events.prepareCommitted('epic.updated', {
           epicId: current.id,
           projectId: current.projectId,

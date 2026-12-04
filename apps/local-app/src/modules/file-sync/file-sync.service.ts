@@ -34,6 +34,7 @@ import {
   type ShareFolderRequest,
   folderRescanIntervalS,
   isShareFolderId,
+  revertibleReceiveOnlyCount,
 } from './file-sync.dto';
 import { assertSharePath, shareFolderId, shareId } from './share-paths';
 import { projectRepository } from './project-repository';
@@ -248,25 +249,6 @@ export function senderIndexReached(sender: FolderSyncStatus, receiver: FolderSyn
   );
 }
 
-/**
- * The receiver holds the sender's whole index and the sender sees the receiver's copy complete
- * and valid. Only then may a receive-only Revert run: before it, Revert deletes files the sender
- * has not sent yet. Receiver-only additions do not count against the sender's transfer.
- */
-export function senderTransferred(sender: FolderSyncStatus, receiver: FolderSyncStatus): boolean {
-  return (
-    senderIndexReached(sender, receiver) &&
-    sender.peer?.completion === 100 &&
-    sender.peer.needItems === 0 &&
-    sender.peer.remoteState === 'valid' &&
-    receiver.needTotalItems === 0
-  );
-}
-
-/**
- * The receiver is idle and pulls nothing, so a receive-only Revert cannot race a pull. Upkeep
- * and the change barrier revert receive-only Git changes only then.
- */
 export function receiverIdle(
   receiver: Pick<FolderSyncStatus, 'state' | 'needTotalItems'>,
 ): boolean {
@@ -891,8 +873,11 @@ export class FileSyncService {
   }
 
   /** On a receive-only side, discards local changes and restores the global version. */
-  async revertLocalChanges(folderId: string): Promise<void> {
-    await this.client().request('POST', `/rest/db/revert?folder=${enc(folderId)}`);
+  async revertLocalChanges(folderId: string, beforeSend?: () => void): Promise<void> {
+    const client = this.client();
+    const path = `/rest/db/revert?folder=${enc(folderId)}`;
+    beforeSend?.();
+    await client.request('POST', path);
   }
 
   async override(folderId: string): Promise<void> {
@@ -911,7 +896,7 @@ export class FileSyncService {
         ),
       );
     return {
-      count: status.receiveOnlyChangedFiles,
+      count: revertibleReceiveOnlyCount(status),
       sample: files.slice(0, RECEIVE_ONLY_SAMPLE_MAX).map((file) => file.name),
     };
   }
@@ -959,7 +944,7 @@ export class FileSyncService {
         options.onProgress?.(progress);
         done =
           result.done &&
-          (!options.requireNoReceiveOnlyChanges || receiver.receiveOnlyChangedFiles === 0);
+          (!options.requireNoReceiveOnlyChanges || revertibleReceiveOnlyCount(receiver) === 0);
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
       }

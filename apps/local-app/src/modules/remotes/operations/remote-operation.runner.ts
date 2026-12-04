@@ -13,6 +13,7 @@ import {
 } from '../../realtime/ports/realtime-broadcaster.port';
 import { STORAGE_SERVICE, type RemoteStorage } from '../../storage/interfaces/storage.interface';
 import type {
+  CreateRemoteOperation,
   RemoteOperation,
   RemoteOperationKind,
   RemoteOperationStep,
@@ -141,13 +142,8 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
   }
 
   /** Persists the operation, then runs it in the background. */
-  async start(input: {
-    id?: string;
-    kind: RemoteOperationKind;
-    remoteId: string;
-    projectId: string | null;
-    details: Record<string, unknown>;
-  }): Promise<RemoteOperation> {
+  async start(input: Omit<CreateRemoteOperation, 'steps'>): Promise<RemoteOperation> {
+    if (input.supersedes) this.assertCanSupersede(input.supersedes.id);
     const definition = this.definition(input.kind);
     const steps = definition.stepsFor?.(input.details) ?? definition.steps;
     const operation = await this.storage.createRemoteOperation({
@@ -161,6 +157,11 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
         error: null,
       })),
     });
+    if (input.supersedes) {
+      const prior = await this.storage.getRemoteOperation(input.supersedes.id);
+      this.definition(prior.kind).forget?.(prior.id);
+      this.publish(prior);
+    }
     logger.info(
       { operationId: operation.id, kind: operation.kind, projectId: operation.projectId },
       'Started remote operation',
@@ -243,12 +244,7 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
     operation: RemoteOperation,
     details: Record<string, unknown>,
   ): Promise<RemoteOperation> {
-    if (this.active.has(operation.id)) {
-      throw new ConflictError('The operation is running.', {
-        code: 'REMOTE_OPERATION_IN_PROGRESS',
-        operationId: operation.id,
-      });
-    }
+    this.assertCanSupersede(operation.id);
     const cancelled = await this.persist(operation, {
       state: 'cancelled',
       expectedState: 'failed',
@@ -256,6 +252,15 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
     });
     this.definition(operation.kind).forget?.(operation.id);
     return cancelled;
+  }
+
+  private assertCanSupersede(id: string): void {
+    if (this.active.has(id)) {
+      throw new ConflictError('The operation is running.', {
+        code: 'REMOTE_OPERATION_IN_PROGRESS',
+        operationId: id,
+      });
+    }
   }
 
   /** Takes over only a failed VM create/reset; a running or failed destroy remains exclusive. */
@@ -395,7 +400,9 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
       const step = operation.steps[index];
       if (!step || step.state === 'done' || step.state === 'skipped') continue;
 
+      const detailsBeforeStart = stepDefinition.detailsBeforeStart?.(operation);
       operation = await this.persist(operation, {
+        ...(detailsBeforeStart && { details: { ...operation.details, ...detailsBeforeStart } }),
         steps: withStep(operation.steps, index, {
           state: 'running',
           startedAt: new Date().toISOString(),

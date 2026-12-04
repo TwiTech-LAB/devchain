@@ -17,6 +17,8 @@ import {
 import { IntegrationVmCacheService } from '../../external-integrations/vm-cache/integration-vm-cache.service';
 import { HostApiKeyService } from '../../remotes/host/host-api-key.service';
 import { HostHelperService } from '../../remotes/host/host-helper.service';
+import { HostService } from '../../remotes/host/host.service';
+import { observeIndependentSqliteWrite } from '../../../common/test/test-database.helper';
 import { RemoteHostClient } from '../../remotes/operations/remote-host.client';
 import { T, replicaSeeder } from '../../remotes/replica/__fixtures__/replica-seed';
 import { RemoteHealthService } from '../../remotes/services/remote-health.service';
@@ -367,6 +369,31 @@ describe('home UI link writes on a claimed VM of this version', () => {
       expect(version(host, first.body.epic.id)).toBe(before);
     },
   );
+
+  it.each([
+    ['EXTERNAL_TASK_LINK_STALE', 'ENG-STALE-CHAIN'],
+    ['EXTERNAL_TASK_ESTIMATE_PENDING', 'ENG-PENDING-CHAIN'],
+  ] as const)('keeps an independent host write when unlink returns %s', async (code, taskId) => {
+    const first = await importTask(taskId);
+    const epicId = first.body.epic.id;
+    const [vmLink] = links(host, taskId);
+    const before = version(host, epicId);
+    const linkId = code === 'EXTERNAL_TASK_LINK_STALE' ? 'missing-link' : vmLink.id;
+    if (code === 'EXTERNAL_TASK_ESTIMATE_PENDING') pendingEstimate(host, taskId);
+    const independent = observeIndependentSqliteWrite(host.sqlite);
+
+    // Let the queued unlink enter admission before the independent write runs.
+    const predecessor = host.storage.runInSyncTransaction(() => {
+      queueMicrotask(independent.schedule);
+    });
+    const refused = host.app.get(HostService).unlinkExternalTask(PROJECT, epicId, linkId);
+
+    await expect(refused).rejects.toMatchObject({ code });
+    await predecessor;
+    expect(independent.count()).toBe(1);
+    expect(links(host, taskId)).toEqual([vmLink]);
+    expect(version(host, epicId)).toBe(before);
+  });
 
   it('refuses imports of the seeded VM during version skew, whatever it reports later and after a home restart, still revokes its connections, and forgets the owner with the binding', async () => {
     await home.app.get(RemoteIntegrationPushService).seedConfirmed(remote.id, PROJECT);

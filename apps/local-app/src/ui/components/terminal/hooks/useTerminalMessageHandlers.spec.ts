@@ -1,8 +1,9 @@
 import { renderHook, act } from '@testing-library/react';
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import type { Terminal } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
 import { useTerminalMessageHandlers } from './useTerminalMessageHandlers';
+import { useTerminalWritePump } from './useTerminalWritePump';
 import { useTerminalAttachRevision } from '@/ui/lib/terminal-attach-revision';
 import { createTerminalHistorySync, type TerminalHistorySync } from '../terminal-history-sync';
 import type { ScrollIntentController, ScrollDragEndReason } from '../scroll-intent-binding';
@@ -83,8 +84,10 @@ function renderHarness(options?: HarnessOptions) {
       const mockTerminal = makeMockTerminal(options);
 
       const xtermRef = useRef<Terminal | null>(mockTerminal);
+      const writePump = useTerminalWritePump(xtermRef, () => undefined);
+      useEffect(() => writePump.setTerminal(xtermRef.current), [writePump]);
       const fitAddonRef = useRef<FitAddon | null>(null);
-      const lastSequenceRef = useRef(0);
+      const lastSequenceRef = useRef<number | null>(null);
       const isAuthorityRef = useRef(false);
       const isSubscribedRef = useRef(true);
       const isLoadingHistoryRef = useRef(false);
@@ -132,6 +135,7 @@ function renderHarness(options?: HarnessOptions) {
         pendingResyncSequenceRef,
         seedStateRef,
         prepareForResync,
+        () => true,
         queueOrWrite,
         jest.fn(),
         handleSeedEmpty,
@@ -141,7 +145,7 @@ function renderHarness(options?: HarnessOptions) {
         1000,
         undefined, // socket
         undefined, // onSubscribed
-        undefined, // providedWritePump
+        writePump,
         resetRecoveryDomain,
         scrollIntentControllerRef,
         deferredHistoryInvalidateRef,
@@ -221,21 +225,24 @@ describe('useTerminalMessageHandlers', () => {
     ).toBe(false);
   });
 
-  it('does not adopt the server sequence on a replay gap', () => {
-    const { sessionId, result } = renderHarness();
-    result.current.lastSequenceRef.current = 42;
+  it.each(['gap', 'seed', 'covered'])(
+    'does not adopt the advertised sequence on a %s acknowledgement',
+    (replayStatus) => {
+      const { sessionId, result } = renderHarness();
+      result.current.lastSequenceRef.current = 42;
 
-    act(() => {
-      result.current.handler({
-        topic: `terminal/${sessionId}`,
-        type: 'subscribed',
-        payload: { currentSequence: 150, replayStatus: 'gap' },
-        ts: new Date().toISOString(),
+      act(() => {
+        result.current.handler({
+          topic: `terminal/${sessionId}`,
+          type: 'subscribed',
+          payload: { currentSequence: 150, replayStatus },
+          ts: new Date().toISOString(),
+        });
       });
-    });
 
-    expect(result.current.lastSequenceRef.current).toBe(42);
-  });
+      expect(result.current.lastSequenceRef.current).toBe(42);
+    },
+  );
 
   it('recovery invalidation preserves the pre-attempt applied watermark for reconnect replay', () => {
     const { sessionId, result } = renderHarness({ inFlight: true, withActiveAttempt: true });
@@ -309,9 +316,27 @@ describe('useTerminalMessageHandlers', () => {
     expect(result.current.queueOrWrite).not.toHaveBeenCalled();
     expect(result.current.pendingHistoryFramesRef.current).toEqual([{ sequence: 5, data: 'live' }]);
     // Buffered (unapplied) frame must NOT advance the reconnect watermark…
-    expect(result.current.lastSequenceRef.current).toBe(0);
+    expect(result.current.lastSequenceRef.current).toBeNull();
     // …but it MUST advance latest-observed so a dirty check can see newer output.
     expect(result.current.historySync.getLatestObservedSequence()).toBe(5);
+  });
+
+  it('keeps the cursor at the last accepted ready frame when a newer write is rejected', () => {
+    const { sessionId, result } = renderHarness();
+    result.current.queueOrWrite.mockReturnValueOnce(true).mockReturnValueOnce(false);
+
+    act(() => {
+      for (const sequence of [5, 6]) {
+        result.current.handler({
+          topic: `terminal/${sessionId}`,
+          type: 'data',
+          payload: { data: String(sequence), sequence },
+          ts: new Date().toISOString(),
+        });
+      }
+    });
+
+    expect(result.current.lastSequenceRef.current).toBe(5);
   });
 
   it('advances latest-observed even while expecting a seed (watermark stays suppressed)', () => {
@@ -327,7 +352,7 @@ describe('useTerminalMessageHandlers', () => {
     });
 
     expect(result.current.historySync.getLatestObservedSequence()).toBe(8);
-    expect(result.current.lastSequenceRef.current).toBe(0);
+    expect(result.current.lastSequenceRef.current).toBeNull();
   });
 
   it('drops a stale/unmatched full_history before any side effect', () => {
@@ -548,7 +573,7 @@ describe('useTerminalMessageHandlers', () => {
       // A new domain: the old numeric baseline/watermark and recovery guards are retired, so the
       // lower epoch-B sequence is a fresh domain (dirty) rather than stale output.
       expect(result.current.resetRecoveryDomain).toHaveBeenCalledTimes(1);
-      expect(result.current.lastSequenceRef.current).toBe(0);
+      expect(result.current.lastSequenceRef.current).toBeNull();
       expect(result.current.historySync.getSequenceEpoch()).toBe('epoch-B');
       expect(result.current.historySync.getAcceptedSnapshotSequence()).toBeNull();
       expect(result.current.historySync.isDirty()).toBe(true);

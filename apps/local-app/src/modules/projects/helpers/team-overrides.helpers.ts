@@ -76,7 +76,7 @@ export interface RemappableTeam {
  */
 export function applyTeamOverrides(
   teams: RemappableTeam[],
-  overrides: TeamOverrideEntry[] | undefined,
+  overrides: readonly TeamOverrideEntry[] | undefined,
   profileNameRemapMap: Map<string, string> | undefined,
   resolvedProfiles: ReadonlyArray<{ name: string }> | undefined,
 ): RemappableTeam[] {

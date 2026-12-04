@@ -18,6 +18,8 @@ import {
   type TwoInstances,
 } from '../../common/test/two-instance.fixture';
 import { IntegrationVmCacheService } from '../external-integrations/vm-cache/integration-vm-cache.service';
+import { ExternalTaskProviderRegistry } from '../external-integrations/external-task-provider.registry';
+import { ExternalTimeMutationService } from '../external-integrations/my-work/external-time-mutation.service';
 import {
   JIRA_SITE,
   recordingVendor,
@@ -390,10 +392,113 @@ describe('VM link flows and managed subtasks', () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     // Only home ever talks to the vendor about managed subtasks; the VM only reads tasks.
     expect(calls({ instance: 'host', opPrefix: 'subtask:' })).toEqual([]);
     expect(calls({ instance: 'host' }).filter((call) => !call.op.startsWith('GET '))).toEqual([]);
   });
+
+  it('recovers a home pending estimate after a VM unlink and then permits manual time', async () => {
+    const project = await attachedProject();
+    const remoteTaskId = 'ENG-17';
+    const epic = await createOnVm(project, 'Pending estimate', {
+      externalTask: task(remoteTaskId),
+    });
+    await pullAndSettle(project.id);
+    const connection = (await home().storage.getIntegrationConnection({
+      projectId: project.id,
+      provider: 'jira',
+    }))!;
+    const activityDate = '2026-09-01';
+    const startedAt = `${activityDate}T00:00:00.000Z`;
+    const scopeKey = new URL(JIRA_SITE).host;
+    const operationId = randomUUID();
+    const pending = await home().storage.prepareExternalEstimateLogOperation({
+      projectId: project.id,
+      provider: 'jira',
+      remoteScopeKey: scopeKey,
+      remoteTaskId,
+      connectionId: connection.id,
+      connectionGeneration: connection.generation,
+      operationId,
+      expectedRevision: 0,
+      deltaMinutes: 30,
+      estimateTotalMinutes: 30,
+      startedAt,
+      activityDate,
+      aggregationTimeZone: 'UTC',
+      capturedDailyTotals: [{ activityDate, minutes: 30 }],
+    });
+
+    await vmOk('devchain_update_epic', {
+      sessionId: project.session,
+      id: epic.id,
+      version: await versionOnVm(epic.id),
+      externalTask: { clear: true },
+    });
+    await pullAndSettle(project.id);
+    expect(homeLinks(project.id)).toEqual([]);
+
+    const manualTimes = home().app.get(ExternalTimeMutationService);
+    const worklogs = home().app.get(ExternalTaskProviderRegistry).get('jira').timeEntryMutations!;
+    const readVendor = jest
+      .spyOn(worklogs, 'listOwnTimeEntryIdsInRange')
+      .mockResolvedValue({ ids: [], complete: true });
+    const writeVendor = jest.spyOn(worklogs, 'createTimeEntry').mockResolvedValue({
+      remoteEntryId: 'manual-worklog',
+    });
+    const manualWrite = () =>
+      manualTimes.createTimeEntry(
+        project.id,
+        'jira',
+        remoteTaskId,
+        { durationMs: 60_000, startedAt, note: null },
+        randomUUID(),
+        connection.generation,
+        scopeKey,
+      );
+    await expect(manualWrite()).rejects.toMatchObject({
+      details: { reason: 'estimate_operation_pending', operationId },
+    });
+    expect(readVendor).not.toHaveBeenCalled();
+    expect(writeVendor).not.toHaveBeenCalled();
+
+    const base = `${home().url}/api/integrations/my-work/jira/tasks/${remoteTaskId}`;
+    const headers = { 'x-devchain-connection-epoch': String(connection.generation) };
+    const readState = (scope: string) =>
+      fetch(
+        `${base}/estimate-log-state?${new URLSearchParams({ projectId: project.id, scopeKey: scope })}`,
+        { headers },
+      );
+    expect((await readState('another.atlassian.net')).status).toBe(404);
+    const state = await readState(scopeKey);
+    expect(state.status).toBe(200);
+    await expect(state.json()).resolves.toMatchObject({
+      pendingDisposition: 'manual_review',
+      pending: { operationId },
+      revision: pending.revision,
+    });
+
+    const resolve = () =>
+      fetch(`${base}/estimate-time-operations/${operationId}/resolve?projectId=${project.id}`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json', 'idempotency-key': operationId },
+        body: JSON.stringify({ scopeKey, expectedRevision: pending.revision, action: 'logged' }),
+      });
+    const resolved = await resolve();
+    expect(resolved.status).toBe(201);
+    await expect(resolved.json()).resolves.toMatchObject({
+      outcome: 'logged',
+      state: { loggedMinutes: 30, pending: null, days: [{ activityDate, loggedMinutes: 30 }] },
+    });
+    expect(readVendor).not.toHaveBeenCalled();
+    expect(writeVendor).not.toHaveBeenCalled();
+    expect((await readState(scopeKey)).status).toBe(404);
+    expect((await resolve()).status).toBe(404);
+
+    await expect(manualWrite()).resolves.toMatchObject({ outcome: 'created' });
+    expect(writeVendor).toHaveBeenCalledTimes(1);
+  }, 60_000);
 
   it('1: VM unlinks the parent, deletes its tree and links its task to another epic; home pulls and deletes no subtask', async () => {
     const project = await attachedProject();

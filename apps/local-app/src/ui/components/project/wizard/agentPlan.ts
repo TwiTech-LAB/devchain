@@ -2,6 +2,11 @@ import type {
   AgentOverridePayload,
   SetupPreviewResponse,
 } from '@/ui/pages/projects/lib/project-contracts';
+import { resolveFamilyVariants } from '@/common/template-family-variants';
+import {
+  describeTemplateOptionNameCollision,
+  findTemplateOptionNameCollisions,
+} from '@/common/template-option-names';
 
 /**
  * Pure state + emission logic for the wizard's agent plan. No React, no I/O — every
@@ -16,16 +21,15 @@ import type {
  *
  * ## Resolution
  * {@link resolveAgentRow} resolves a stored row against the provider lists:
- *  - a config chosen in the popover resolves when its provider is installed,
- *  - other named configs resolve when their provider is selected,
+ *  - a named config resolves when its provider is selected,
  *  - a pinned config that fails its provider check blocks the step,
  *  - an unpinned row can auto-pick the first config on a selected provider.
  *
  * ## Provider fallback
  * {@link applyProviderFallback} runs once when the rows are created, before any preset: a
- * template-named config on a provider outside the selection moves to the first config of the same
- * profile on a selected provider (the config the server binds in the same case) and drops the
- * template's model/effort overrides, which belong to the other provider. A config the user picks
+ * template-named config outside the selection moves to an eligible config of the selected
+ * profile and drops the template's model/effort overrides, which belong to the other provider.
+ * A config the user picks
  * later never falls back.
  *
  * ## Emission (delta 6)
@@ -64,8 +68,6 @@ export interface AgentRow {
   profileId?: string;
   configName: string | null;
   pinned: boolean;
-  /** Allows a popover choice to use any installed provider. */
-  userSelectedOption?: boolean;
   modelOverride: string | null;
   effortOverride: string | null;
   /** Set when the provider fallback replaced the template-named config: that config's name. */
@@ -79,6 +81,7 @@ export interface ResolvedAgentRow {
   resolvedConfigName: string | null;
   /** True when no config could be resolved (blocks the step). */
   unresolved: boolean;
+  optionNameIssue?: string;
 }
 
 export type AgentGroupKind = 'team' | 'independent';
@@ -156,18 +159,52 @@ export function buildAgentGroups(agents: TemplateAgent[], teams: TemplateTeam[])
   return groups;
 }
 
-/** The profile an agent belongs to (matched by `profileId`). */
+/** The profile an agent or resolved row belongs to. */
 export function profileForAgent(
-  agent: TemplateAgent,
+  agent: Pick<TemplateAgent, 'profileId'>,
   profiles: TemplateProfile[],
 ): TemplateProfile | undefined {
   if (!agent.profileId) return undefined;
   return profiles.find((p) => p.id === agent.profileId);
 }
 
-/** All provider configs declared on a profile (empty when none). */
+/** Legacy profiles get a default config from the profile provider on the server. */
 export function configsForProfile(profile: TemplateProfile | undefined): TemplateProviderConfig[] {
-  return profile?.providerConfigs ?? [];
+  if (profile?.providerConfigs?.length) return profile.providerConfigs;
+  return profile?.provider?.name ? [{ name: 'default', providerName: profile.provider.name }] : [];
+}
+
+export function resolveWizardFamilyPlan(
+  payload: ExportData,
+  selectedProviderNames: string[],
+  installedProviderNames: string[],
+) {
+  const installedProviders = new Set(installedProviderNames.map(agentKey));
+  const selectedProviders = new Set(
+    selectedProviderNames.map(agentKey).filter((name) => installedProviders.has(name)),
+  );
+  const profiles = payload.profiles ?? [];
+  const agents = payload.agents ?? [];
+  const options = { selectedProviders, installedProviders };
+  const families = resolveFamilyVariants(profiles, agents, options);
+
+  // The wizard has no variant picker. The mapping for a choice is the first variant's first
+  // selected provider. Resolve it again because a provider can belong to several variants.
+  const mappings = Object.fromEntries(
+    families.flatMap(({ familySlug, referenced, selection, availableVariants }) => {
+      if (!referenced || selection.status !== 'needs-choice') return [];
+      return [[agentKey(familySlug), availableVariants[0].providerNames[0]] as const];
+    }),
+  );
+  const resolved = Object.keys(mappings).length
+    ? resolveFamilyVariants(profiles, agents, { ...options, mappings })
+    : families;
+  const profilesByFamily = new Map(
+    resolved.flatMap(({ familySlug, selection }) =>
+      selection.status === 'selected' ? [[familySlug, selection.variant.profile] as const] : [],
+    ),
+  );
+  return { profilesByFamily, mappings };
 }
 
 /** Configs whose provider is in the given list. */
@@ -209,34 +246,41 @@ function firstConfigOnProviders(
 }
 
 /**
- * Move each row whose template-named config is on a provider outside `providerNames` to the first
- * config of its profile on one of those providers (see the module doc). Rows with no such config
- * stay as they are and resolve as unresolved. Returns a NEW map.
+ * Retarget each row to the resolved profile. A template pin that cannot be used there falls
+ * back to an eligible config, with model and effort cleared.
  */
 export function applyProviderFallback(
   rows: Record<string, AgentRow>,
   agents: TemplateAgent[],
   profiles: TemplateProfile[],
   providerNames: string[],
+  profilesByFamily: ReadonlyMap<string, TemplateProfile> = new Map(),
 ): Record<string, AgentRow> {
   const providers = new Set(providerNames.map((n) => n.trim().toLowerCase()));
   const next: Record<string, AgentRow> = { ...rows };
   for (const agent of agents) {
     const key = agentKey(agent.name);
+    const original = profileForAgent(agent, profiles);
+    const profile = familyProfile(original, profilesByFamily);
     const row = next[key];
-    if (!row?.configName) continue;
-    const profile = profileForAgent(agent, profiles);
+    if (!row) continue;
+    next[key] = { ...row, profileId: profile?.id ?? row.profileId };
+    if (!row.configName) continue;
     const named = findConfig(profile, row.configName);
-    if (!named || providers.has(named.providerName.trim().toLowerCase())) continue;
-    const fallback = firstConfigOnProviders(profile, providers);
+    const namedEligible = named && providers.has(agentKey(named.providerName));
+    const providerChanged =
+      profile?.id !== original?.id &&
+      !eqName(named?.providerName, findConfig(original, row.configName)?.providerName);
+    if (namedEligible && !providerChanged) continue;
+    const fallback = namedEligible ? named : firstConfigOnProviders(profile, providers);
     if (!fallback) continue;
     next[key] = {
-      ...row,
+      ...next[key],
       configName: fallback.name,
       pinned: true,
       modelOverride: null,
       effortOverride: null,
-      fallbackFromConfigName: named.name,
+      fallbackFromConfigName: row.configName,
     };
   }
   return next;
@@ -252,13 +296,20 @@ export function withoutProviderFallback(row: AgentRow): AgentRow {
 export function templateAgentRows(
   payload: ExportData,
   providerNames: string[],
+  installedProviderNames: string[],
 ): Record<string, AgentRow> {
   const agents = payload.agents ?? [];
+  const { profilesByFamily } = resolveWizardFamilyPlan(
+    payload,
+    providerNames,
+    installedProviderNames,
+  );
   return applyProviderFallback(
     initialAgentRows(agents),
     agents,
     payload.profiles ?? [],
     providerNames,
+    profilesByFamily,
   );
 }
 
@@ -270,34 +321,60 @@ export function hasProviderFallback(rows: Record<string, AgentRow>): boolean {
   return Object.values(rows).some((row) => row.fallbackFromConfigName !== undefined);
 }
 
-/** Names of the template agents whose profile has no config on any of `installedProviderNames`. */
+/** The profile that the family decision selected for an agent's original profile. */
+function familyProfile(
+  original: TemplateProfile | undefined,
+  profilesByFamily: ReadonlyMap<string, TemplateProfile>,
+): TemplateProfile | undefined {
+  return (original?.familySlug && profilesByFamily.get(original.familySlug)) || original;
+}
+
+/** Names of the template agents whose resolved family profile has no config on any of `providerNames`. */
 export function agentsThatCannotRun(
   payload: ExportData,
-  installedProviderNames: string[],
+  providerNames: string[],
+  installedProviderNames = providerNames,
 ): string[] {
-  const installed = new Set(installedProviderNames.map((n) => n.trim().toLowerCase()));
+  const selected = new Set(providerNames.map(agentKey));
+  const { profilesByFamily } = resolveWizardFamilyPlan(
+    payload,
+    providerNames,
+    installedProviderNames,
+  );
   const profiles = payload.profiles ?? [];
   return (payload.agents ?? [])
-    .filter((agent) => !firstConfigOnProviders(profileForAgent(agent, profiles), installed))
+    .filter((agent) => {
+      const original = profileForAgent(agent, profiles);
+      const profile = familyProfile(original, profilesByFamily);
+      return !firstConfigOnProviders(profile, selected);
+    })
     .map((agent) => agent.name);
 }
 
 /**
- * Resolve a stored row (see the module doc). `installedProviderNames` applies only to a row with
- * `userSelectedOption`. Never mutates the row.
+ * Resolve a stored row against the currently selected providers.
  */
 export function resolveAgentRow(
   row: AgentRow,
   profile: TemplateProfile | undefined,
   selectedProviderNames: string[],
-  installedProviderNames: string[],
 ): ResolvedAgentRow {
+  if (profile) {
+    const names = findTemplateOptionNameCollisions(
+      configsForProfile(profile).map(({ name }) => name),
+    ).flat();
+    if (names.length) {
+      return {
+        agentName: row.agentName,
+        resolvedConfigName: null,
+        unresolved: true,
+        optionNameIssue: describeTemplateOptionNameCollision(profile.name, names),
+      };
+    }
+  }
   if (row.configName) {
     const named = findConfig(profile, row.configName);
-    const allowedProviders = row.userSelectedOption
-      ? installedProviderNames
-      : selectedProviderNames;
-    if (named && allowedProviders.some((provider) => eqName(provider, named.providerName))) {
+    if (named && selectedProviderNames.some((provider) => eqName(provider, named.providerName))) {
       return { agentName: row.agentName, resolvedConfigName: named.name, unresolved: false };
     }
     if (row.pinned) {
@@ -406,7 +483,6 @@ export function buildAgentOverrides(
   agents: TemplateAgent[],
   profiles: TemplateProfile[],
   selectedProviderNames: string[],
-  installedProviderNames: string[],
 ): AgentOverridesResult {
   const overrides: AgentOverridePayload[] = [];
   const unresolvedAgents: string[] = [];
@@ -415,19 +491,18 @@ export function buildAgentOverrides(
     const key = agentKey(agent.name);
     const row = rows[key];
     if (!row) continue;
-    const profile = profileForAgent(agent, profiles);
+    const profile = profileForAgent(row, profiles) ?? profileForAgent(agent, profiles);
 
-    const current = resolveAgentRow(row, profile, selectedProviderNames, installedProviderNames);
+    const current = resolveAgentRow(row, profile, selectedProviderNames);
     if (current.unresolved || current.resolvedConfigName === null) {
       unresolvedAgents.push(agent.name);
       continue;
     }
 
     const baseline = resolveAgentRow(
-      initialRowForAgent(agent),
+      { ...initialRowForAgent(agent), pinned: false },
       profile,
       selectedProviderNames,
-      installedProviderNames,
     );
     const config = findConfig(profile, current.resolvedConfigName);
     const modelPayload = computeOverridePayload(
@@ -489,7 +564,6 @@ export function buildAgentPlanEmission(params: {
   agents: TemplateAgent[];
   profiles: TemplateProfile[];
   selectedProviderNames: string[];
-  installedProviderNames: string[];
   presetName: string | null;
   presetModified: boolean;
   selectablePresets: Set<string>;
@@ -510,7 +584,6 @@ export function buildAgentPlanEmission(params: {
     params.agents,
     params.profiles,
     params.selectedProviderNames,
-    params.installedProviderNames,
   );
   if (overrides.length === 0) return {};
   return { agentOverrides: overrides };

@@ -1,3 +1,7 @@
+import type Database from 'better-sqlite3';
+import { TransactionRunner } from '../../../storage/db/transaction-runner';
+import type { ProjectWriteGate } from '../../../storage/write-gate/project-write-gate';
+import { mutateProjectSlice } from '../project-settings-slices';
 import { createLogger } from '../../../../common/logging/logger';
 import type { SettingsDto, MessagePoolSettingsDto } from '../../dtos/settings.dto';
 import {
@@ -12,12 +16,17 @@ import {
 const logger = createLogger('MessagePoolSettingsDelegate');
 
 export interface MessagePoolDelegateContext {
+  sqlite: Database.Database;
+  gate?: ProjectWriteGate;
   getSettings: () => SettingsDto;
-  updateSettings: (settings: SettingsDto) => Promise<SettingsDto>;
 }
 
 export class MessagePoolSettingsDelegate {
-  constructor(private readonly context: MessagePoolDelegateContext) {}
+  private readonly txRunner: TransactionRunner;
+
+  constructor(private readonly context: MessagePoolDelegateContext) {
+    this.txRunner = new TransactionRunner(context.sqlite);
+  }
 
   getMessagePoolConfig(): Required<Omit<MessagePoolSettingsDto, 'projects'>> {
     const settings = this.context.getSettings();
@@ -61,27 +70,16 @@ export class MessagePoolSettingsDelegate {
     projectId: string,
     poolSettings: ProjectPoolSettings | null,
   ): Promise<void> {
-    const currentSettings = this.context.getSettings();
-    const existingProjects = currentSettings.messagePool?.projects ?? {};
-
-    if (poolSettings === null) {
-      const remaining = { ...existingProjects };
-      delete remaining[projectId];
-      await this.context.updateSettings({
-        messagePool: {
-          projects: remaining,
-        },
-      });
-    } else {
-      await this.context.updateSettings({
-        messagePool: {
-          projects: {
-            ...existingProjects,
-            [projectId]: poolSettings,
-          },
-        },
-      });
-    }
+    const { sqlite, gate } = this.context;
+    await this.txRunner.runImmediateQueuedOrJoin(() => {
+      gate?.assertWritable(projectId);
+      mutateProjectSlice(
+        sqlite,
+        'messagePool.projects',
+        projectId,
+        () => poolSettings ?? undefined,
+      );
+    });
 
     logger.info({ projectId, poolSettings }, 'Project pool settings updated');
   }

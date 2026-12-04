@@ -92,6 +92,14 @@ export function ProviderMappingModal({
 
   // Families with no alternatives (used for "Cannot Import" messaging)
   const familiesWithNoAlternatives = familiesNeedingMapping.filter((f) => !f.hasAlternatives);
+  const blockedFamilyNames = familiesWithNoAlternatives
+    .map((family) => family.familySlug)
+    .join(', ');
+  const blockedInstallOptions = familiesWithNoAlternatives
+    .flatMap(({ familySlug, installableProviders }) =>
+      installableProviders?.length ? [`${familySlug}: ${installableProviders.join(', ')}`] : [],
+    )
+    .join(' · ');
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -114,7 +122,11 @@ export function ProviderMappingModal({
           <Alert variant="warn" className="bg-status-warn/10">
             <AlertTriangle className="h-4 w-4" />
             <AlertTitle>Missing Providers</AlertTitle>
-            <AlertDescription>{missingProviders.join(', ')}</AlertDescription>
+            <AlertDescription>
+              {canImport
+                ? missingProviders.join(', ')
+                : blockedInstallOptions || blockedFamilyNames}
+            </AlertDescription>
           </Alert>
 
           {/* Family mapping table */}
@@ -177,9 +189,9 @@ export function ProviderMappingModal({
               <XCircle className="h-4 w-4" />
               <AlertTitle>Cannot Import</AlertTitle>
               <AlertDescription>
-                One or more required families have no available providers:{' '}
-                {familiesWithNoAlternatives.map((f) => f.familySlug).join(', ')}. Install the
-                missing providers ({missingProviders.join(', ')}) first.
+                One or more required families have no available providers: {blockedFamilyNames}.
+                {blockedInstallOptions &&
+                  ` Install a provider from each list (${blockedInstallOptions}) first.`}
               </AlertDescription>
             </Alert>
           )}

@@ -65,8 +65,8 @@ describe('ProjectEgressConfigService', () => {
     enableNewProjectDefault();
 
     const regularProject = await createProject('regular');
-    const shellProject = await storage.runInTransaction(() =>
-      storage.createProjectShell({
+    const shellProject = await storage.runInSyncTransaction(() =>
+      storage.createProjectShellInTransaction({
         name: 'template-shell',
         rootPath: '/tmp/template-shell',
         description: null,

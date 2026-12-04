@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
-import { SkillsSettingsDelegate, DEFAULT_SKILLS_SYNC_ON_STARTUP } from './skills-settings.delegate';
+import { SkillsSettingsDelegate } from './skills-settings.delegate';
+import { DEFAULT_SKILLS_SYNC_ON_STARTUP } from '../../services/settings.constants';
 import { ValidationError } from '../../../../common/errors/error-types';
 
 function createTestDb(): Database.Database {
@@ -129,38 +130,6 @@ describe('SkillsSettingsDelegate', () => {
     });
   });
 
-  describe('Invariant: normalizeSkillSourcesMap', () => {
-    it('normalizes keys to lowercase and trims whitespace', () => {
-      const result = delegate.normalizeSkillSourcesMap({
-        '  GitHub  ': true,
-        NPM: false,
-      });
-      expect(result).toEqual({ github: true, npm: false });
-    });
-
-    it('filters out non-boolean values', () => {
-      const result = delegate.normalizeSkillSourcesMap({
-        valid: true,
-        invalid: 'yes' as unknown as boolean,
-        alsoInvalid: 1 as unknown as boolean,
-      });
-      expect(result).toEqual({ valid: true });
-    });
-
-    it('filters out empty/whitespace-only keys', () => {
-      const result = delegate.normalizeSkillSourcesMap({
-        '': true,
-        '   ': true,
-        valid: false,
-      });
-      expect(result).toEqual({ valid: false });
-    });
-
-    it('returns empty object for empty input', () => {
-      expect(delegate.normalizeSkillSourcesMap({})).toEqual({});
-    });
-  });
-
   describe('Invariant: getSkillSourcesEnabled handles edge cases', () => {
     it('returns empty object when no sources stored', () => {
       expect(delegate.getSkillSourcesEnabled()).toEqual({});
@@ -218,12 +187,6 @@ describe('SkillsSettingsDelegate', () => {
           }
         ).value,
       );
-
-    it('normalization drops the devchain key and keeps devchain-local', () => {
-      expect(
-        delegate.normalizeSkillSourcesMap({ DevChain: false, 'devchain-local': false, a: true }),
-      ).toEqual({ 'devchain-local': false, a: true });
-    });
 
     it('reads a legacy stored devchain=false as absent; the stored read keeps it', () => {
       upsert(db, 'skills.sources', JSON.stringify({ devchain: false, other: false }));

@@ -268,7 +268,6 @@ export class SessionsService {
         sessionId,
         agentId: session.agentId,
         trackingStartedAt: settings.trackingStartedAt,
-        idleTimeoutMs: settings.idleTimeoutMs,
         deliveryKey: EPIC_TIME_DELIVERY_KEY,
         now: stoppedAt,
         excludedProjectIds: this.gate.listRemoteOwnedProjectIds(),
@@ -553,6 +552,20 @@ export class SessionsService {
     return presenceMap;
   }
 
+  requireSessionWithAgent(sessionId: string): SessionDto & { agentId: string } {
+    const session = this.getSession(sessionId);
+    if (!session) {
+      throw new NotFoundError('Session', sessionId);
+    }
+    if (!session.agentId) {
+      throw new ForbiddenError('PROJECT_MISMATCH', {
+        code: 'SESSION_PROJECT_MISMATCH',
+        sessionId,
+      });
+    }
+    return { ...session, agentId: session.agentId };
+  }
+
   /**
    * Shared ownership guard for session-id-centric mutations (rename / delete
    * record) over BOTH the REST controllers and the mobile cloud-tunnel RPCs.
@@ -573,16 +586,7 @@ export class SessionsService {
     sessionId: string,
     projectId: string,
   ): Promise<SessionDto & { agentId: string }> {
-    const session = this.getSession(sessionId);
-    if (!session) {
-      throw new NotFoundError('Session', sessionId);
-    }
-    if (!session.agentId) {
-      throw new ForbiddenError('PROJECT_MISMATCH', {
-        code: 'SESSION_PROJECT_MISMATCH',
-        sessionId,
-      });
-    }
+    const session = this.requireSessionWithAgent(sessionId);
     const agent = await this.storage.getAgent(session.agentId);
     if (agent.projectId !== projectId) {
       throw new ForbiddenError('PROJECT_MISMATCH', {
@@ -591,7 +595,7 @@ export class SessionsService {
         projectId,
       });
     }
-    return { ...session, agentId: session.agentId };
+    return session;
   }
 
   updateName(sessionId: string, name: string | null): SessionDto {

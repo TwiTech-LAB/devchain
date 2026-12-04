@@ -1,7 +1,10 @@
+import { randomUUID } from 'crypto';
+import { eq, sql } from 'drizzle-orm';
 import type { ProviderStorage } from '../../interfaces/storage.interface';
 import type { CreateProviderEffort, ProviderEffort } from '../../models/domain.models';
 import { ConflictError, ValidationError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
+import { providerEfforts } from '../../db/schema';
 import { isSqliteUniqueConstraint } from '../helpers/storage-helpers';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 
@@ -24,56 +27,58 @@ export class ProviderEffortStorageDelegate
   }
 
   async createProviderEffort(data: CreateProviderEffort): Promise<ProviderEffort> {
-    const { randomUUID } = await import('crypto');
-    const { providerEfforts } = await import('../../db/schema');
-    const { eq, sql } = await import('drizzle-orm');
-
     const name = this.normalizeAndValidateName(data.name);
-    const now = new Date().toISOString();
+    return this.txRunner.runImmediateQueued(() => {
+      const now = new Date().toISOString();
 
-    let position = data.position;
-    if (position === undefined) {
-      const maxResult = await this.db
-        .select({ maxPos: sql<number>`COALESCE(MAX(${providerEfforts.position}), -1)` })
-        .from(providerEfforts)
-        .where(eq(providerEfforts.providerId, data.providerId));
-      position = (maxResult[0]?.maxPos ?? -1) + 1;
-    }
-
-    const providerEffort: ProviderEffort = {
-      id: randomUUID(),
-      providerId: data.providerId,
-      name,
-      position,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    try {
-      await this.db.insert(providerEfforts).values({
-        id: providerEffort.id,
-        providerId: providerEffort.providerId,
-        name: providerEffort.name,
-        position: providerEffort.position,
-        createdAt: providerEffort.createdAt,
-        updatedAt: providerEffort.updatedAt,
-      });
-    } catch (error) {
-      if (isSqliteUniqueConstraint(error)) {
-        throw new ConflictError(`Effort "${name}" already exists for this provider.`, {
-          providerId: data.providerId,
-          name,
-        });
+      let position = data.position;
+      if (position === undefined) {
+        const maxResult = this.db
+          .select({ maxPos: sql<number>`COALESCE(MAX(${providerEfforts.position}), -1)` })
+          .from(providerEfforts)
+          .where(eq(providerEfforts.providerId, data.providerId))
+          .get();
+        position = (maxResult?.maxPos ?? -1) + 1;
       }
-      throw error;
-    }
 
-    logger.info(
-      { providerEffortId: providerEffort.id, providerId: providerEffort.providerId },
-      'Created provider effort',
-    );
+      const providerEffort: ProviderEffort = {
+        id: randomUUID(),
+        providerId: data.providerId,
+        name,
+        position,
+        createdAt: now,
+        updatedAt: now,
+      };
 
-    return providerEffort;
+      try {
+        this.db
+          .insert(providerEfforts)
+          .values({
+            id: providerEffort.id,
+            providerId: providerEffort.providerId,
+            name: providerEffort.name,
+            position: providerEffort.position,
+            createdAt: providerEffort.createdAt,
+            updatedAt: providerEffort.updatedAt,
+          })
+          .run();
+      } catch (error) {
+        if (isSqliteUniqueConstraint(error)) {
+          throw new ConflictError(`Effort "${name}" already exists for this provider.`, {
+            providerId: data.providerId,
+            name,
+          });
+        }
+        throw error;
+      }
+
+      logger.info(
+        { providerEffortId: providerEffort.id, providerId: providerEffort.providerId },
+        'Created provider effort',
+      );
+
+      return providerEffort;
+    });
   }
 
   async listProviderEffortsByProvider(providerId: string): Promise<ProviderEffort[]> {
@@ -122,10 +127,6 @@ export class ProviderEffortStorageDelegate
     providerId: string,
     names: string[],
   ): Promise<{ added: string[]; existing: string[] }> {
-    const { randomUUID } = await import('crypto');
-    const { providerEfforts } = await import('../../db/schema');
-    const { eq, sql } = await import('drizzle-orm');
-
     if (!Array.isArray(names)) {
       throw new ValidationError('names must be an array.', { providerId });
     }
@@ -151,11 +152,12 @@ export class ProviderEffortStorageDelegate
       return { added: [], existing: [] };
     }
 
-    return this.txRunner.runImmediateAsync(async () => {
-      const existingRows = await this.db
+    return this.txRunner.runImmediateQueued(() => {
+      const existingRows = this.db
         .select({ name: providerEfforts.name })
         .from(providerEfforts)
-        .where(eq(providerEfforts.providerId, providerId));
+        .where(eq(providerEfforts.providerId, providerId))
+        .all();
 
       const existingNormalized = new Set(existingRows.map((row) => this.normalizeName(row.name)));
       const added: string[] = [];
@@ -181,12 +183,13 @@ export class ProviderEffortStorageDelegate
       }
 
       if (added.length > 0) {
-        const maxResult = await this.db
+        const maxResult = this.db
           .select({ maxPos: sql<number>`COALESCE(MAX(${providerEfforts.position}), -1)` })
           .from(providerEfforts)
-          .where(eq(providerEfforts.providerId, providerId));
+          .where(eq(providerEfforts.providerId, providerId))
+          .get();
 
-        let nextPosition = (maxResult[0]?.maxPos ?? -1) + 1;
+        let nextPosition = (maxResult?.maxPos ?? -1) + 1;
         const now = new Date().toISOString();
         const rowsToInsert = added.map((name) => ({
           id: randomUUID(),
@@ -197,7 +200,7 @@ export class ProviderEffortStorageDelegate
           updatedAt: now,
         }));
 
-        await this.db.insert(providerEfforts).values(rowsToInsert);
+        this.db.insert(providerEfforts).values(rowsToInsert).run();
       }
 
       logger.info(

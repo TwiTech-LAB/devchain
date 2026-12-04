@@ -17,7 +17,6 @@
  * Fatal in both modes (matrix row 19). Reads/writes nothing in the ImportContext —
  * provider settings are resolved against live storage, not context maps.
  */
-import { createLogger } from '../../../../common/logging/logger';
 import { preserveImportedEnv } from '../../helpers/profile-mapping.helpers';
 import type { ImportContext } from '../import-context';
 import type {
@@ -27,8 +26,6 @@ import type {
   PipelineMode,
   TemplateSectionCodec,
 } from '../template-section-codec';
-
-const logger = createLogger('ProviderSettingsCodec');
 
 type ProviderSettingsSection = ParsedTemplatePayload['providerSettings'];
 
@@ -89,69 +86,25 @@ class ProviderSettingsCodec implements TemplateSectionCodec<ProviderSettingsSect
     }
 
     const allProviders = await storage.listProviders();
-    const providersByName = new Map(
-      allProviders.items.map((provider) => [provider.name.trim().toLowerCase(), provider]),
+    const providerIdsByName = new Map(
+      allProviders.items.map((provider) => [provider.name.trim().toLowerCase(), provider.id]),
     );
 
     let updated = 0;
 
     for (const setting of importedProviderSettings) {
-      const localProvider = providersByName.get(setting.name.trim().toLowerCase());
-      if (!localProvider) {
-        continue;
-      }
+      const providerId = providerIdsByName.get(setting.name.trim().toLowerCase());
+      if (!providerId) continue;
 
-      const updates: Record<string, unknown> = {};
+      const env = preserveImportedEnv(sanitizeLegacyClaudeProviderEnv(setting.name, setting.env));
+      if (env === null && setting.autoCompactThreshold == null) continue;
 
-      if (localProvider.autoCompactThreshold == null && setting.autoCompactThreshold != null) {
-        updates.autoCompactThreshold = setting.autoCompactThreshold;
-        logger.info(
-          { providerName: setting.name, threshold: setting.autoCompactThreshold },
-          'Applied autoCompactThreshold from template import',
-        );
-      } else if (localProvider.autoCompactThreshold != null) {
-        logger.debug(
-          { providerName: setting.name, existing: localProvider.autoCompactThreshold },
-          'Skipping providerSettings import: local threshold already set',
-        );
-      }
-
-      const importedEnv = preserveImportedEnv(
-        sanitizeLegacyClaudeProviderEnv(setting.name, setting.env),
-      );
-      if (importedEnv) {
-        if (localProvider.env == null) {
-          updates.env = importedEnv;
-          logger.info(
-            { providerName: setting.name, keyCount: Object.keys(importedEnv).length },
-            'Applied provider env from template import (no local env existed)',
-          );
-        } else {
-          const merged = { ...localProvider.env };
-          let addedCount = 0;
-          for (const [key, value] of Object.entries(importedEnv)) {
-            if (!(key in merged)) {
-              merged[key] = value;
-              addedCount++;
-            }
-          }
-          if (addedCount > 0) {
-            updates.env = merged;
-            logger.info(
-              { providerName: setting.name, addedCount },
-              'Merged provider env from template import (local wins on conflicts)',
-            );
-          } else {
-            logger.debug(
-              { providerName: setting.name },
-              'Skipping provider env import: all template keys already exist locally',
-            );
-          }
-        }
-      }
-
-      if (Object.keys(updates).length > 0) {
-        await storage.updateProvider(localProvider.id, updates);
+      if (
+        await storage.mergeProviderSettings(providerId, {
+          env,
+          autoCompactThreshold: setting.autoCompactThreshold,
+        })
+      ) {
         updated++;
       }
     }

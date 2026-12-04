@@ -1,7 +1,8 @@
 import { SessionRowsModule } from '../storage/sessions/session-rows.module';
 import { Module } from '@nestjs/common';
 import { SessionsService } from './services/sessions.service';
-import { SessionSavePointsService } from './services/session-save-points.service';
+import { ConversationCopyService } from './services/conversation-copy/conversation-copy.service';
+import { SessionTreeService } from './services/session-tree.service';
 import { SessionCoordinatorService } from './services/session-coordinator.service';
 import { SessionsMessagePoolService } from './services/sessions-message-pool.service';
 import { MessageActivityStreamService } from './services/message-activity-stream.service';
@@ -12,6 +13,8 @@ import {
   SessionLaunchPipeline,
   SessionRestorePipeline,
 } from './services/session-runtime';
+import { SessionProviderReadinessService } from './services/session-runtime/session-provider-readiness.service';
+import { SessionRuntimeStarter } from './services/session-runtime/session-runtime-starter.service';
 import { SessionsController } from './controllers/sessions.controller';
 import { SessionImagesController } from './controllers/session-images.controller';
 import { SessionImageUploadService } from './services/session-image-upload.service';
@@ -60,7 +63,8 @@ import { TranscriptPathValidator } from '../session-reader/services/transcript-p
   ],
   providers: [
     SessionsService,
-    SessionSavePointsService,
+    ConversationCopyService,
+    SessionTreeService,
     TranscriptPathValidator,
     SessionImageUploadService,
     SessionCoordinatorService,
@@ -70,6 +74,8 @@ import { TranscriptPathValidator } from '../session-reader/services/transcript-p
     DeliveryFailureNotifierService,
     SessionLaunchPipeline,
     SessionRestorePipeline,
+    SessionProviderReadinessService,
+    SessionRuntimeStarter,
     ProviderRuntimePreparationService,
     {
       provide: GIT_SHIM_BIN,
@@ -90,7 +96,6 @@ import { TranscriptPathValidator } from '../session-reader/services/transcript-p
   controllers: [SessionsController, SessionImagesController],
   exports: [
     SessionsService,
-    SessionSavePointsService,
     SessionCoordinatorService,
     SessionsMessagePoolService,
     MessageActivityStreamService,

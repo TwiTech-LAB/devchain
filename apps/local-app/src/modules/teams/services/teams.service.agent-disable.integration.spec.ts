@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { randomUUID } from 'crypto';
 import type Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -6,6 +7,7 @@ import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 import { TeamsStore } from '../storage/teams.store';
 import { TeamsService } from './teams.service';
+import { AgentLifecycleService } from './agent-lifecycle.service';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 
 /**
@@ -36,13 +38,13 @@ describe('TeamsService – disabled agent races', () => {
       teamsStore,
       storage,
       {} as never,
-      {} as never,
       createProjectWriteGateStub() as never,
       { stopDisabledAgent } as never,
       {} as never,
       {} as never,
       {} as never,
       { deliver } as never,
+      {} as never,
     );
 
     projectId = randomUUID();
@@ -116,27 +118,30 @@ describe('TeamsService – disabled agent races', () => {
   const flushMicrotasks = () => new Promise<void>((resolve) => setImmediate(resolve));
 
   describe('team lead', () => {
-    it('fails a promotion with AGENT_DISABLED when Disable commits between validation and the team write', async () => {
+    it('fails a promotion with AGENT_DISABLED while Disable is stopping the agent session', async () => {
       const leadA = seedAgent('Lead A');
       const leadB = seedAgent('Lead B');
       const target = seedAgent('Target');
       seedTeam('Team A', leadA, [leadA, target]);
       const teamB = seedTeam('Team B', leadB, [leadB, target]);
-      const paused = deferred();
-      const write = teamsStore.updateTeam.bind(teamsStore);
-      jest.spyOn(teamsStore, 'updateTeam').mockImplementationOnce(async (...args) => {
-        await paused.promise;
-        return write(...args);
+      const stopping = deferred();
+      const stopped = deferred();
+      stopDisabledAgent.mockImplementationOnce(() => {
+        stopping.resolve();
+        return stopped.promise;
       });
 
-      const promotion = service.updateTeam(teamB, { teamLeadAgentId: target });
-      await flushMicrotasks();
-      await expect(service.disableAgent(target, 'web-api')).resolves.toMatchObject({
-        disabled: true,
-      });
-      paused.resolve();
+      const disable = service.disableAgent(target, 'web-api');
+      await Promise.race([stopping.promise, disable]);
+      try {
+        await expect(service.updateTeam(teamB, { teamLeadAgentId: target })).rejects.toMatchObject({
+          code: 'AGENT_DISABLED',
+        });
+      } finally {
+        stopped.resolve();
+      }
 
-      await expect(promotion).rejects.toMatchObject({ code: 'AGENT_DISABLED' });
+      await expect(disable).resolves.toMatchObject({ disabled: true });
       expect(
         sqlite.prepare('SELECT team_lead_agent_id FROM teams WHERE id = ?').get(teamB),
       ).toEqual({ team_lead_agent_id: leadB });
@@ -203,65 +208,57 @@ describe('TeamsService – disabled agent races', () => {
     });
   });
 
-  describe('with a team write transaction open on the same connection', () => {
-    /** Starts createTeam and holds it inside its write transaction until `release`. */
-    async function holdTeamTransaction(leadAgentId: string, memberAgentIds: string[]) {
-      const entered = deferred();
-      const held = deferred();
-      const store = teamsStore as unknown as { nextTeamCreatedAt(id: string): Promise<string> };
-      const original = store.nextTeamCreatedAt.bind(teamsStore);
-      jest.spyOn(store, 'nextTeamCreatedAt').mockImplementationOnce(async (id: string) => {
-        entered.resolve();
-        await held.promise;
-        return original(id);
-      });
+  describe('with a team write first in the queue', () => {
+    function queueTeamWrite(leadAgentId: string, memberAgentIds: string[]) {
+      const { held, release } = holdTransactionAdmission(sqlite);
       const created = service.createTeam({
         projectId,
-        name: 'Held team',
+        name: 'Queued team',
         teamLeadAgentId: leadAgentId,
         memberAgentIds,
       });
-      await entered.promise;
-      return { created, release: () => held.resolve() };
+      return { created, held, release };
     }
 
-    it('returns the eligibility error once a promotion that held the transaction commits', async () => {
+    it('returns the eligibility error once a queued promotion commits', async () => {
       const lead = seedAgent('Lead');
       const target = seedAgent('Target');
       seedTeam('Team', lead, [lead, target]);
-      const team = await holdTeamTransaction(target, [target]);
+      const team = queueTeamWrite(target, [target]);
 
       const disable = service.disableAgent(target, 'web-api');
       await flushMicrotasks();
       team.release();
+      await team.held;
 
       await expect(team.created).resolves.toMatchObject({ teamLeadAgentId: target });
       await expect(disable).rejects.toMatchObject({ details: { code: 'AGENT_IS_TEAM_LEAD' } });
       expect(storedFlag(target)).toBe(0);
     });
 
-    it('disables an eligible agent after an unrelated team transaction commits', async () => {
+    it('disables an eligible agent after an unrelated queued team write commits', async () => {
       const lead = seedAgent('Lead');
       const member = seedAgent('Member');
       seedTeam('Team', lead, [lead, member]);
-      const team = await holdTeamTransaction(lead, [lead]);
+      const team = queueTeamWrite(lead, [lead]);
 
       const disable = service.disableAgent(member, 'web-api');
       await flushMicrotasks();
       team.release();
+      await team.held;
 
       await expect(team.created).resolves.toMatchObject({ teamLeadAgentId: lead });
       await expect(disable).resolves.toMatchObject({ disabled: true });
       expect(storedFlag(member)).toBe(1);
     });
 
-    it('clears the flag after a failed stop while a team transaction holds the connection', async () => {
+    it('clears the flag after a failed stop while a team write is first in the queue', async () => {
       const lead = seedAgent('Lead');
       const member = seedAgent('Member');
       seedTeam('Team', lead, [lead, member]);
-      const held = deferred<Awaited<ReturnType<typeof holdTeamTransaction>>>();
+      const held = deferred<ReturnType<typeof queueTeamWrite>>();
       stopDisabledAgent.mockImplementationOnce(async () => {
-        held.resolve(await holdTeamTransaction(lead, [lead]));
+        held.resolve(queueTeamWrite(lead, [lead]));
         throw new Error('tmux down');
       });
 
@@ -269,6 +266,7 @@ describe('TeamsService – disabled agent races', () => {
       const team = await held.promise;
       await flushMicrotasks();
       team.release();
+      await team.held;
 
       await expect(disable).rejects.toThrow('tmux down');
       await expect(team.created).resolves.toBeDefined();
@@ -309,13 +307,13 @@ describe('TeamsService – disabled agent races', () => {
         teamsStore,
         storage,
         {} as never,
-        {} as never,
         createProjectWriteGateStub() as never,
         { stopDisabledAgent } as never,
         {} as never,
         {} as never,
         {} as never,
         delivery,
+        {} as never,
       );
     });
 
@@ -374,11 +372,10 @@ describe('TeamsService – disabled agent races', () => {
     });
   });
   describe('delete overlapping Disable', () => {
-    // Real storage decides; only the session service, preset cleanup and events are fakes,
+    // Real storage decides; the session service and event publisher are controlled,
     // so each test controls when the delete reaches its storage transaction.
     let listActiveSessions: jest.Mock;
     let terminateSession: jest.Mock;
-    let removeAgentFromProjectPresets: jest.Mock;
     let publish: jest.Mock;
     let lead: string;
     let member: string;
@@ -396,19 +393,18 @@ describe('TeamsService – disabled agent races', () => {
     beforeEach(() => {
       listActiveSessions = jest.fn().mockResolvedValue([]);
       terminateSession = jest.fn().mockResolvedValue(undefined);
-      removeAgentFromProjectPresets = jest.fn().mockResolvedValue(undefined);
       publish = jest.fn().mockResolvedValue('event-id');
       service = new TeamsService(
         teamsStore,
         storage,
         { get: () => ({ listActiveSessions, terminateSession }) } as never,
-        { removeAgentFromProjectPresets } as never,
         createProjectWriteGateStub() as never,
         { stopDisabledAgent } as never,
         {} as never,
         {} as never,
         {} as never,
         { deliver } as never,
+        new AgentLifecycleService(storage, teamsStore, { publish } as never),
         { publish } as never,
       );
       lead = seedAgent('Lead');
@@ -442,7 +438,6 @@ describe('TeamsService – disabled agent races', () => {
       });
       expect(memberRow()).toEqual({ disabled: 1, memberships: 1 });
       expect(removedEvents()).toHaveLength(0);
-      expect(removeAgentFromProjectPresets).not.toHaveBeenCalled();
     });
 
     it('answers a repeated lead delete at name resolution, without a session lookup', async () => {
@@ -454,12 +449,12 @@ describe('TeamsService – disabled agent races', () => {
       expect(listActiveSessions).not.toHaveBeenCalled();
     });
 
-    it('refuses an automation delete when Disable commits after the agent read', async () => {
+    it('refuses an automation delete when Disable commits before the delete transaction', async () => {
       const held = deferred();
-      const readTeams = teamsStore.listTeamsByAgent.bind(teamsStore);
-      jest.spyOn(teamsStore, 'listTeamsByAgent').mockImplementationOnce(async (...args) => {
+      const deleteAgent = storage.deleteAgent.bind(storage);
+      jest.spyOn(storage, 'deleteAgent').mockImplementationOnce(async (...args) => {
         await held.promise;
-        return readTeams(...args);
+        return deleteAgent(...args);
       });
 
       const deletion = service.deleteAgentForAutomation({ projectId, agentId: member });

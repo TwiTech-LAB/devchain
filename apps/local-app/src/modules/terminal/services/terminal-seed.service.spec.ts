@@ -10,20 +10,26 @@ import {
 import { TerminalSessionRegistry } from './terminal-session/terminal-session-registry';
 import { TerminalIOService } from './terminal-io/terminal-io.service';
 import { SessionTerminalRuntimeService } from '../../session-terminal-runtime/session-terminal-runtime.service';
+import type { PtyService } from './pty.service';
 import type { Socket } from 'socket.io';
 
 describe('TerminalSeedService', () => {
   let seedService: TerminalSeedService;
-  let settingsService: jest.Mocked<Partial<SettingsService>>;
+  let settingsService: jest.Mocked<
+    Pick<SettingsService, 'getTerminalSeedingMaxBytes' | 'getScrollbackLines'>
+  >;
+  let ptyService: jest.Mocked<Pick<PtyService, 'getDimensions'>>;
   let terminalSessionRegistry: jest.Mocked<Partial<TerminalSessionRegistry>>;
   let terminalIO: jest.Mocked<Partial<TerminalIOService>>;
   let sessionTerminalRuntime: jest.Mocked<Partial<SessionTerminalRuntimeService>>;
 
   beforeEach(() => {
     settingsService = {
-      getSetting: jest.fn(),
+      getTerminalSeedingMaxBytes: jest.fn().mockReturnValue(DEFAULT_TERMINAL_SEED_MAX_BYTES),
       getScrollbackLines: jest.fn().mockReturnValue(10000),
     };
+
+    ptyService = { getDimensions: jest.fn().mockReturnValue({ cols: 80, rows: 24 }) };
 
     terminalSessionRegistry = {
       get: jest.fn().mockReturnValue(undefined),
@@ -44,25 +50,27 @@ describe('TerminalSeedService', () => {
     };
 
     seedService = new TerminalSeedService(
-      settingsService as SettingsService,
+      settingsService as unknown as SettingsService,
       terminalSessionRegistry as unknown as TerminalSessionRegistry,
       terminalIO as TerminalIOService,
       sessionTerminalRuntime as SessionTerminalRuntimeService,
+      ptyService as unknown as PtyService,
     );
   });
 
   describe('resolveSeedingConfig', () => {
-    it.each([
-      { setting: undefined, expected: DEFAULT_TERMINAL_SEED_MAX_BYTES },
-      { setting: String(512 * 1024), expected: 512 * 1024 },
-      { setting: '1000', expected: 64 * 1024 },
-      { setting: '10000000000', expected: 4 * 1024 * 1024 },
-      { setting: 'not-a-number', expected: DEFAULT_TERMINAL_SEED_MAX_BYTES },
-    ])('resolves seed maxBytes from $setting', ({ setting, expected }) => {
-      settingsService.getSetting = jest.fn((key: string) =>
-        key === 'terminal.seeding.maxBytes' ? setting : undefined,
-      );
-      expect(seedService.resolveSeedingConfig()).toEqual({ maxBytes: expected });
+    it('uses the resolved seed size from settings', () => {
+      settingsService.getTerminalSeedingMaxBytes.mockReturnValue(512 * 1024);
+      expect(seedService.resolveSeedingConfig()).toEqual({ maxBytes: 512 * 1024 });
+    });
+
+    it('uses the default when settings cannot be read', () => {
+      settingsService.getTerminalSeedingMaxBytes.mockImplementation(() => {
+        throw new Error('settings unavailable');
+      });
+      expect(seedService.resolveSeedingConfig()).toEqual({
+        maxBytes: DEFAULT_TERMINAL_SEED_MAX_BYTES,
+      });
     });
   });
 
@@ -175,10 +183,6 @@ describe('TerminalSeedService', () => {
         output: 'captured-output\n',
       });
       terminalIO.getCursorPosition = jest.fn().mockResolvedValue({ x: 10, y: 5 });
-
-      terminalSessionRegistry.get = jest
-        .fn()
-        .mockReturnValue({ getDimensions: () => ({ cols: 80, rows: 24 }) });
     });
 
     it('pure service unit: stops a multi-chunk seed immediately when delivery aborts', async () => {
@@ -346,7 +350,6 @@ describe('TerminalSeedService', () => {
       }) as jest.Mock;
       terminalSessionRegistry.get = jest.fn().mockReturnValue({
         tmuxSessionName: 'devchain-aux_1_login-1',
-        getDimensions: () => ({ cols: 80, rows: 24 }),
       });
 
       await seedService.emitSeedToClient({
@@ -373,10 +376,23 @@ describe('TerminalSeedService', () => {
       );
     });
 
-    it('emits a non-writing seed_empty completion for a successful empty initial capture', async () => {
-      terminalIO.captureHistory = jest.fn().mockResolvedValue({ ok: true, output: '' });
+    // Exercise the service with a controlled tmux capture and observe its result and envelope.
+    it.each([
+      { scenario: 'failed capture', hasSource: true, ok: false, expected: 'capture_failed' },
+      { scenario: 'empty capture', hasSource: true, ok: true, expected: 'delivered' },
+      { scenario: 'no capture source', hasSource: false, ok: false, expected: 'no_capture_source' },
+    ])('reports $expected for a $scenario', async ({ hasSource, ok, expected }) => {
+      if (!hasSource) {
+        jest.mocked(sessionTerminalRuntime.getDescriptor!).mockReturnValue({
+          sessionId: 'session-123',
+          tmuxSessionName: null,
+          normalizeLf: true,
+          usesAlternateScreen: false,
+        });
+      }
+      terminalIO.captureHistory = jest.fn().mockResolvedValue({ ok, output: '' });
 
-      await seedService.emitSeedToClient({
+      const result = await seedService.emitSeedToClient({
         deliver,
         sessionId: 'session-123',
         maxBytes: 1024 * 1024,
@@ -386,14 +402,19 @@ describe('TerminalSeedService', () => {
         getCurrentSequence: () => 0,
       });
 
-      const envelopes = (mockClient.emit as jest.Mock).mock.calls.map(([, envelope]) => envelope);
-      expect(envelopes).toHaveLength(1);
-      expect(envelopes[0]).toMatchObject({
-        type: 'seed_empty',
-        payload: { capturedSequence: 0, cols: 80, rows: 24 },
-      });
-      // A completion is distinct from a seed chunk: it must never write data.
-      expect(envelopes[0].payload).not.toHaveProperty('data');
+      expect(result).toBe(expected);
+      expect(terminalIO.captureHistory).toHaveBeenCalledTimes(hasSource ? 1 : 0);
+      if (ok) {
+        const envelopes = (mockClient.emit as jest.Mock).mock.calls.map(([, envelope]) => envelope);
+        expect(envelopes).toHaveLength(1);
+        expect(envelopes[0]).toMatchObject({
+          type: 'seed_empty',
+          payload: { capturedSequence: 0, cols: 80, rows: 24 },
+        });
+        expect(envelopes[0].payload).not.toHaveProperty('data');
+      } else {
+        expect(mockClient.emit).not.toHaveBeenCalled();
+      }
     });
 
     it('samples the empty-completion sequence after capture', async () => {

@@ -1,6 +1,17 @@
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import type { EventLogService } from '../../events/services/event-log.service';
+import { EventsService } from '../../events/services/events.service';
+import { ManagedProjectionLock } from '../../external-integrations/subscribers/managed-projection-lock';
+import { replicaSeeder } from '../../remotes/replica/__fixtures__/replica-seed';
+import { ProjectReplicaApplier } from '../../remotes/replica/project-replica.applier';
+import { ProjectReplicaBuilder } from '../../remotes/replica/project-replica.builder';
+import { SettingsService } from '../../settings/services/settings.service';
+import { LocalStorageService } from '../../storage/local/local-storage.service';
+import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { AgentTimeAccountingService } from './agent-time-accounting.service';
 import { EpicTimeStore } from './epic-time.store';
 
 const PROJECT_ID = 'project-time';
@@ -364,6 +375,73 @@ describe('EpicTimeStore', () => {
     expect(store.listReconciliationSessionIds(first.trackingStartedAt)).toEqual([]);
   });
 
+  it('settles active time with the timeout from a settings save and then a replica apply', async () => {
+    const db = drizzle(sqlite);
+    const storage = new LocalStorageService(db);
+    const emitter = new EventEmitter2();
+    const events = new EventsService(emitter, {
+      announceCommitted: jest.fn(),
+    } as unknown as EventLogService);
+    const settings = new SettingsService(db, emitter, undefined, events);
+    const accounting = new AgentTimeAccountingService(store, events, new ProjectWriteGate());
+    const source = createTestDatabase();
+    jest.useFakeTimers({ now: new Date('2026-01-01T00:00:10.000Z') });
+    try {
+      await accounting.onModuleInit();
+      insertEpic('epic-time', '2026-01-01T00:00:10.000Z');
+      updateSession({
+        lastActivityAt: '2026-01-01T00:00:12.000Z',
+        busySince: '2026-01-01T00:00:11.000Z',
+      });
+      await accounting.requestSessionReconciliation(
+        SESSION_ID,
+        new Date('2026-01-01T00:00:12.000Z'),
+      );
+      expect(segments()).toEqual([expect.objectContaining({ closed_at: null })]);
+
+      await settings.updateSettings({ activity: { idleTimeoutMs: 1_000 } });
+      await accounting.requestSessionReconciliation(
+        SESSION_ID,
+        new Date('2026-01-01T00:00:13.000Z'),
+      );
+      expect(segments()).toEqual([
+        expect.objectContaining({ closed_at: '2026-01-01T00:00:12.000Z' }),
+      ]);
+
+      // The replica carries an instance setting into the target while leaving its live session local.
+      replicaSeeder(source.sqlite).seedProject('replicated-project');
+      await new SettingsService(source.db, emitter, undefined, events).updateSettings({
+        activity: { idleTimeoutMs: 2_000 },
+      });
+      const replica = await new ProjectReplicaBuilder(new LocalStorageService(source.db)).build({
+        projectIds: ['replicated-project'],
+        scope: 'attach',
+      });
+      if (!replica.ok) throw new Error(JSON.stringify(replica.errors));
+      await new ProjectReplicaApplier(storage, events, new ManagedProjectionLock()).apply(
+        replica.replica,
+        { mode: 'full', remoteId: null, cursor: null },
+      );
+      updateSession({
+        lastActivityAt: '2026-01-01T00:00:15.000Z',
+        busySince: '2026-01-01T00:00:14.000Z',
+      });
+      await accounting.requestFullSweep(new Date('2026-01-01T00:00:16.000Z'));
+      expect(segments().filter(({ closed_at }) => closed_at === null)).toEqual([
+        expect.objectContaining({ last_activity_at: '2026-01-01T00:00:15.000Z' }),
+      ]);
+      await accounting.requestFullSweep(new Date('2026-01-01T00:00:17.000Z'));
+      expect(segments().map(({ closed_at }) => closed_at)).toEqual([
+        '2026-01-01T00:00:12.000Z',
+        '2026-01-01T00:00:15.000Z',
+      ]);
+    } finally {
+      accounting.onModuleDestroy();
+      jest.useRealTimers();
+      source.sqlite.close();
+    }
+  });
+
   it('prefers the bound Epic, then the latest exact-agent assignment', async () => {
     insertEpic('a-older', '2026-01-01T00:00:09.000Z');
     insertEpic('z-latest', '2026-01-01T00:00:09.000Z');
@@ -377,7 +455,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:12.000Z'),
     );
     expect(segments()).toEqual([
@@ -397,7 +474,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:13.000Z'),
     );
     expect(segments()).toEqual([
@@ -419,13 +495,11 @@ describe('EpicTimeStore', () => {
       store.reconcileSession(
         SESSION_ID,
         activation.trackingStartedAt,
-        activation.idleTimeoutMs,
         new Date('2026-01-01T00:00:20.000Z'),
       ),
       store.reconcileSession(
         SESSION_ID,
         activation.trackingStartedAt,
-        activation.idleTimeoutMs,
         new Date('2026-01-01T00:00:20.000Z'),
       ),
     ]);
@@ -457,7 +531,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:12.000Z'),
     );
     expect(segments()).toEqual([
@@ -478,14 +551,12 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:20.000Z'),
       { forceCloseOpenSegment: true },
     );
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:20.000Z'),
       { forceCloseOpenSegment: true },
     );
@@ -519,7 +590,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:12.000Z'),
     );
     sqlite.prepare(`DELETE FROM epics WHERE id = 'epic-1'`).run();
@@ -543,7 +613,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:12.000Z'),
     );
     const countAfterFirst = segments().length;
@@ -551,7 +620,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:20.000Z'),
     );
     expect(segments()).toHaveLength(countAfterFirst);
@@ -564,7 +632,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:21.000Z'),
     );
     expect(segments()).toHaveLength(countAfterFirst + 1);
@@ -579,7 +646,6 @@ describe('EpicTimeStore', () => {
       store.reconcileSession(
         SESSION_ID,
         activation.trackingStartedAt,
-        activation.idleTimeoutMs,
         new Date(promptAt + offsetMs),
       );
 
@@ -727,7 +793,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:21.000Z'),
     );
 
@@ -755,7 +820,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:15.000Z'),
     );
     expect(segments()).toEqual([expect.objectContaining({ epic_id: null })]);
@@ -795,7 +859,6 @@ describe('EpicTimeStore', () => {
       store.reconcileSession(
         SESSION_ID,
         activation.trackingStartedAt,
-        activation.idleTimeoutMs,
         new Date('2026-01-01T00:00:21.000Z'),
       ),
     ).resolves.toMatchObject({ action: 'discarded', segmentId: null });
@@ -878,7 +941,6 @@ describe('EpicTimeStore', () => {
       store.reconcileSession(
         SESSION_ID,
         activation.trackingStartedAt,
-        activation.idleTimeoutMs,
         new Date('2026-01-01T00:00:12.000Z'),
       ),
     ).resolves.toMatchObject({ action: 'discarded', watermark: '2026-01-01T00:00:12.000Z' });
@@ -899,7 +961,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:12.000Z'),
     );
 
@@ -937,7 +998,6 @@ describe('EpicTimeStore', () => {
       await store.reconcileSession(
         SESSION_ID,
         activation.trackingStartedAt,
-        activation.idleTimeoutMs,
         new Date('2026-01-01T00:00:12.000Z'),
       );
 
@@ -970,7 +1030,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:12.000Z'),
     );
     const firstBatchId = batches()[0]?.id as string;
@@ -1003,15 +1062,10 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       activation.trackingStartedAt,
-      activation.idleTimeoutMs,
       new Date('2026-01-01T00:00:13.000Z'),
     );
     await expect(
-      store.processTeamBatches(
-        DELIVERY_KEY,
-        activation.idleTimeoutMs,
-        new Date('2026-01-01T00:00:13.000Z'),
-      ),
+      store.processTeamBatches(DELIVERY_KEY, new Date('2026-01-01T00:00:13.000Z')),
     ).resolves.toEqual({ sealedBatches: 1, finalizedBatches: 0, cancelledBatches: 0 });
 
     expect(batches()).toEqual([
@@ -1047,7 +1101,6 @@ describe('EpicTimeStore', () => {
     await store.reconcileSession(
       SESSION_ID,
       restarted.trackingStartedAt,
-      restarted.idleTimeoutMs,
       new Date('2026-01-01T00:00:14.000Z'),
     );
 
@@ -1055,6 +1108,84 @@ describe('EpicTimeStore', () => {
       expect.objectContaining({ id: firstBatchId, sealed_at: '2026-01-01T00:00:13.000Z' }),
       expect.objectContaining({ id: expect.not.stringMatching(firstBatchId), sealed_at: null }),
     ]);
+  });
+
+  it('judges each team member by the timeout in force since its own last activity', async () => {
+    const at = (offsetMs: number) => new Date(Date.parse('2026-01-01T00:00:00.000Z') + offsetMs);
+    const step = (offsetMs: number) => {
+      jest.setSystemTime(at(offsetMs));
+      return at(offsetMs);
+    };
+    const writeSession = sqlite.prepare(
+      `INSERT INTO sessions
+         (id, agent_id, status, started_at, last_activity_at, activity_state,
+          busy_since, created_at, updated_at)
+       VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         last_activity_at = excluded.last_activity_at,
+         activity_state = excluded.activity_state,
+         busy_since = excluded.busy_since`,
+    );
+    const activity = (
+      sessionId: string,
+      agentId: string,
+      lastMs: number,
+      state: 'busy' | 'idle' | null,
+      busySinceMs: number | null,
+    ) => {
+      const created = at(0).toISOString();
+      writeSession.run(
+        sessionId,
+        agentId,
+        created,
+        at(lastMs).toISOString(),
+        state,
+        busySinceMs === null ? null : at(busySinceMs).toISOString(),
+        created,
+        created,
+      );
+    };
+    insertAgent('agent-b', 'Agent B');
+    insertAgent('agent-c', 'Agent C');
+    seedValidTeam([AGENT_ID, 'agent-b', 'agent-c']);
+    jest.useFakeTimers({ now: at(0) });
+    try {
+      const { trackingStartedAt } = await store.activate(step(0));
+      await new SettingsService(drizzle(sqlite), new EventEmitter2()).updateSettings({
+        activity: { idleTimeoutMs: 3_000 },
+      });
+      step(6_600);
+      store.readIdleTimeoutMs();
+      // C is a quiet restored member: its last activity is after the shrink, and it does no work.
+      activity('session-c', 'agent-c', 10_100, null, null);
+      for (const offset of [10_200, 12_200, 14_200]) {
+        activity(SESSION_ID, AGENT_ID, offset, 'busy', 10_200);
+        await store.reconcileSession(SESSION_ID, trackingStartedAt, step(offset));
+      }
+      activity(SESSION_ID, AGENT_ID, 14_200, 'idle', 10_200);
+      await store.reconcileSession(SESSION_ID, trackingStartedAt, step(14_300));
+      await expect(store.processTeamBatches(DELIVERY_KEY, step(14_300))).resolves.toEqual(
+        expect.objectContaining({ sealedBatches: 1 }),
+      );
+
+      for (const offset of [16_200, 18_200, 20_200, 22_200]) {
+        activity('session-b', 'agent-b', offset, 'busy', 16_200);
+        await store.reconcileSession('session-b', trackingStartedAt, step(offset));
+      }
+      activity('session-b', 'agent-b', 22_200, 'idle', 16_200);
+      await store.reconcileSession('session-b', trackingStartedAt, step(22_300));
+      await store.processTeamBatches(DELIVERY_KEY, step(22_300));
+      await store.processTeamBatches(DELIVERY_KEY, step(22_400));
+
+      expect(batches()).toEqual([]);
+      expect(
+        segments()
+          .filter(({ agent_id_snapshot }) => agent_id_snapshot === LEAD_ID)
+          .map(({ duration_ms }) => duration_ms),
+      ).toEqual([4_000, 6_000]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('claims sealed team time only through exact barrier membership', async () => {
@@ -1196,13 +1327,13 @@ describe('EpicTimeStore', () => {
       .run();
 
     await expect(
-      store.processTeamBatches(DELIVERY_KEY, 30_000, new Date('2026-01-01T00:21:00.000Z')),
+      store.processTeamBatches(DELIVERY_KEY, new Date('2026-01-01T00:21:00.000Z')),
     ).resolves.toEqual({ sealedBatches: 0, finalizedBatches: 0, cancelledBatches: 0 });
     sqlite
       .prepare(`UPDATE event_handlers SET status = 'delivered' WHERE event_id = 'event-wait'`)
       .run();
     await expect(
-      store.processTeamBatches(DELIVERY_KEY, 30_000, new Date('2026-01-01T00:22:00.000Z')),
+      store.processTeamBatches(DELIVERY_KEY, new Date('2026-01-01T00:22:00.000Z')),
     ).resolves.toEqual({ sealedBatches: 0, finalizedBatches: 1, cancelledBatches: 0 });
 
     expect(batches()).toEqual([]);
@@ -1255,7 +1386,7 @@ describe('EpicTimeStore', () => {
         closed: true,
       });
     }
-    await store.processTeamBatches(DELIVERY_KEY, 30_000, new Date('2026-01-01T00:11:00.000Z'));
+    await store.processTeamBatches(DELIVERY_KEY, new Date('2026-01-01T00:11:00.000Z'));
     expect(segments()).toEqual([
       expect.objectContaining({
         id: 'earliest-b',
@@ -1299,7 +1430,7 @@ describe('EpicTimeStore', () => {
         closed: true,
       });
     }
-    await store.processTeamBatches(DELIVERY_KEY, 30_000, new Date('2026-01-01T00:21:00.000Z'));
+    await store.processTeamBatches(DELIVERY_KEY, new Date('2026-01-01T00:21:00.000Z'));
     expect(segments()).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: 'lexical-a', agent_id_snapshot: LEAD_ID }),
@@ -1326,7 +1457,7 @@ describe('EpicTimeStore', () => {
       .run(TEAM_ID, AGENT_ID);
 
     await expect(
-      store.processTeamBatches(DELIVERY_KEY, 30_000, new Date('2026-01-01T00:11:00.000Z')),
+      store.processTeamBatches(DELIVERY_KEY, new Date('2026-01-01T00:11:00.000Z')),
     ).resolves.toEqual({ sealedBatches: 0, finalizedBatches: 0, cancelledBatches: 1 });
     expect(batches()).toEqual([]);
     expect(segments()).toEqual([
@@ -1376,7 +1507,7 @@ describe('EpicTimeStore', () => {
     `);
 
     await expect(
-      store.processTeamBatches(DELIVERY_KEY, 30_000, new Date('2026-01-01T00:11:00.000Z')),
+      store.processTeamBatches(DELIVERY_KEY, new Date('2026-01-01T00:11:00.000Z')),
     ).rejects.toThrow('coordinator deletion failed');
     expect(batches()).toEqual([expect.objectContaining({ id: 'batch-rollback' })]);
     expect(segments()).toEqual(
@@ -1535,7 +1666,6 @@ describe('EpicTimeStore', () => {
     const settleInput = (force: boolean) => ({
       projectId: PROJECT_ID,
       trackingStartedAt: TRACKING,
-      idleTimeoutMs: 30_000,
       deliveryKey: DELIVERY_KEY,
       force,
       now: NOW,
@@ -1557,7 +1687,7 @@ describe('EpicTimeStore', () => {
     });
 
     it('never creates a segment or watermark for an excluded project', async () => {
-      const result = await store.reconcileSession(SESSION_ID, TRACKING, 30_000, NOW, {
+      const result = await store.reconcileSession(SESSION_ID, TRACKING, NOW, {
         excludedProjectIds: [PROJECT_ID],
       });
 
@@ -1572,7 +1702,7 @@ describe('EpicTimeStore', () => {
       insertBatch('batch-sealed', '2026-01-01T00:00:02.000Z', '2026-01-01T00:00:03.000Z');
       sqlite.prepare(`DELETE FROM team_members`).run();
 
-      const excluded = await store.processTeamBatches(DELIVERY_KEY, 30_000, NOW, {
+      const excluded = await store.processTeamBatches(DELIVERY_KEY, NOW, {
         excludedProjectIds: [PROJECT_ID],
       });
 
@@ -1581,7 +1711,7 @@ describe('EpicTimeStore', () => {
         ['batch-open', null],
         ['batch-sealed', '2026-01-01T00:00:03.000Z'],
       ]);
-      await store.processTeamBatches(DELIVERY_KEY, 30_000, NOW);
+      await store.processTeamBatches(DELIVERY_KEY, NOW);
       expect(batches()).toEqual([]);
     });
 
@@ -1592,7 +1722,6 @@ describe('EpicTimeStore', () => {
         sessionId: SESSION_ID,
         agentId: AGENT_ID,
         trackingStartedAt: TRACKING,
-        idleTimeoutMs: 30_000,
         deliveryKey: DELIVERY_KEY,
         now: NOW,
         excludedProjectIds: [PROJECT_ID],
@@ -1974,7 +2103,6 @@ describe('EpicTimeStore', () => {
 
       const processed = await store.processTeamBatches(
         DELIVERY_KEY,
-        30_000,
         new Date('2026-01-01T00:40:00.000Z'),
       );
       expect(processed).toMatchObject({ sealedBatches: 1, finalizedBatches: 1 });

@@ -87,6 +87,20 @@ describe('SessionLifecycleFacade', () => {
           { id: 'other', agentId: 'a2' },
         ]);
 
+        const restartProof = {
+          providerId: 'provider-1',
+          providerName: 'opencode',
+          configuredBinPath: 'pane-cli',
+          projectId: 'p1',
+          projectRootPath: '/project',
+          paneProof: {
+            entry: '/pane-bin/pane-cli',
+            path: '/pane-bin:/usr/bin',
+            launchPaths: { runtimeRoot: '/runtime' },
+          },
+          version: { version: '1.0.12', contextKey: 'checked-context' },
+        };
+        sessionRuntime.verifyAgentProvider.mockResolvedValue(restartProof);
         const result = await facade.restart('a1', 'p1', options);
 
         expect(sessionsService.terminateSession).toHaveBeenCalledWith(
@@ -94,7 +108,10 @@ describe('SessionLifecycleFacade', () => {
           { source, reason: 'restart' },
           { expectedAgentId: 'a1', admit: expect.any(Function) },
         );
-        expect(sessionRuntime.launch).toHaveBeenCalledWith({ agentId: 'a1', projectId: 'p1' });
+        expect(sessionRuntime.launch).toHaveBeenCalledWith(
+          { agentId: 'a1', projectId: 'p1' },
+          restartProof,
+        );
         expect(result).toEqual({ id: 'new-session' });
       },
     );
@@ -117,7 +134,10 @@ describe('SessionLifecycleFacade', () => {
       const { facade, sessionRuntime, sessionsService } = build();
       await facade.restart('a1', 'p1');
       expect(sessionsService.terminateSession).not.toHaveBeenCalled();
-      expect(sessionRuntime.launch).toHaveBeenCalledWith({ agentId: 'a1', projectId: 'p1' });
+      expect(sessionRuntime.launch).toHaveBeenCalledWith(
+        { agentId: 'a1', projectId: 'p1' },
+        undefined,
+      );
     });
 
     it('still launches when terminating the existing session fails (best-effort)', async () => {
@@ -129,7 +149,10 @@ describe('SessionLifecycleFacade', () => {
 
       const result = await facade.restart('a1', 'p1');
 
-      expect(sessionRuntime.launch).toHaveBeenCalledWith({ agentId: 'a1', projectId: 'p1' });
+      expect(sessionRuntime.launch).toHaveBeenCalledWith(
+        { agentId: 'a1', projectId: 'p1' },
+        undefined,
+      );
       expect(result).toEqual({ id: 'new-session' });
     });
   });

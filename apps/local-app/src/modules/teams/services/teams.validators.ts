@@ -1,9 +1,5 @@
 import { ValidationError } from '../../../common/errors/error-types';
-import type {
-  AgentStorage,
-  AgentProfileStorage,
-  ProfileProviderConfigStorage,
-} from '../../storage/interfaces/storage.interface';
+import type { TransactionalStorage } from '../../storage/interfaces/storage.interface';
 
 /**
  * The single set of team validation rules shared by createTeam and updateTeam.
@@ -89,13 +85,13 @@ export function validateSelectionsAgainstProfiles(
   }
 }
 
-export async function validateAgentsInProject(
-  storage: AgentStorage,
+export function validateAgentsInProject(
+  storage: Pick<TransactionalStorage, 'getAgentSync'>,
   projectId: string,
   agentIds: string[],
-): Promise<void> {
+): void {
   for (const agentId of agentIds) {
-    const agent = await storage.getAgent(agentId);
+    const agent = storage.getAgentSync(agentId);
     if (agent.projectId !== projectId) {
       throw new ValidationError(`Agent "${agent.name}" belongs to a different project`, {
         agentId,
@@ -106,14 +102,14 @@ export async function validateAgentsInProject(
   }
 }
 
-export async function validateProfilesInProject(
-  storage: AgentProfileStorage,
+export function validateProfilesInProject(
+  storage: Pick<TransactionalStorage, 'getAgentProfileSync'>,
   projectId: string,
   profileIds: string[],
-): Promise<void> {
+): void {
   const uniqueIds = [...new Set(profileIds)];
   for (const profileId of uniqueIds) {
-    const profile = await storage.getAgentProfile(profileId);
+    const profile = storage.getAgentProfileSync(profileId);
     if (profile.projectId !== projectId) {
       throw new ValidationError(`Profile "${profile.name}" belongs to a different project`, {
         profileId,
@@ -124,13 +120,13 @@ export async function validateProfilesInProject(
   }
 }
 
-export async function validateConfigProfileConsistency(
-  storage: ProfileProviderConfigStorage,
+export function validateConfigProfileConsistency(
+  storage: Pick<TransactionalStorage, 'getProfileProviderConfigSync'>,
   selections: ProfileConfigSelection[],
-): Promise<void> {
+): void {
   for (const sel of selections) {
     for (const configId of sel.configIds) {
-      const config = await storage.getProfileProviderConfig(configId);
+      const config = storage.getProfileProviderConfigSync(configId);
       if (config.profileId !== sel.profileId) {
         throw new ValidationError(
           `Config "${configId}" belongs to profile "${config.profileId}", not "${sel.profileId}"`,

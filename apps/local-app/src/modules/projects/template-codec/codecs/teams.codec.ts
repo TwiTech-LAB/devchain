@@ -4,43 +4,60 @@
  * Apply composes the three legacy steps that the orchestrator used to run inline:
  *  1. `applyTeamOverrides` (the shared Task-2 pure helper) — merge `teamOverrides` onto the
  *     exported teams and remap profile names through the family-selection map;
- *  2. `pruneUnavailableTeamProfileSelections` — drop config selections whose provider was
- *     filtered out, keeping genuine template typos so strict import still surfaces them;
+ *  2. drop config selections whose provider was filtered out, keeping genuine template typos
+ *     so strict import still surfaces them. Replace planning does this against the planned
+ *     provider configs and checks each team's references and limits; other paths run
+ *     `pruneUnavailableTeamProfileSelections` at write time;
  *  3. create each team, resolving member/lead/profile/config references against current
  *     storage. ImportContext supplies the remap and provider-filter inputs used before
  *     creation; current storage remains the source of truth for name and config resolution.
  * A preserved roster arrives with its permissions resolved and skips the first two steps.
  *
- * Mode-conditional fatality (matrix row 13): replace = FATAL with scoped cleanup (teams
- * created this run are deleted before re-throwing, so no partial-orphan teams survive);
- * create = NON-FATAL (declared `onFailure: { replace: 'fatal', create: 'swallow' }` — the
- * pipeline catches and logs, the run continues). Both modes invoke this codec; the declaration
- * keeps their failure behavior explicit.
+ * Failure (matrix row 13): replace is fatal, and the replace transaction rolls back. Create
+ * is non-fatal (`onFailure: { replace: 'fatal', create: 'swallow' }`): the section
+ * transaction rolls back, and create continues.
  */
+import { presetNameKey } from '@devchain/shared';
+import { ValidationError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
-import { buildProviderConfigLookupKey } from '../../helpers/profile-mapping.helpers';
 import {
-  applyTeamOverrides,
-  type RemappableTeam,
-  type TeamOverrideEntry,
-} from '../../helpers/team-overrides.helpers';
+  buildProviderConfigLookupKey,
+  planStoredProfileConfigs,
+} from '../../helpers/template-agent-binding.helpers';
+import { ALL_PROJECT_ROWS } from '../../helpers/project-list-options';
+import { agentNameKey } from '../../../storage/models/agent-name-key';
+import { applyTeamOverrides, type RemappableTeam } from '../../helpers/team-overrides.helpers';
 import type {
   AgentProfileStorage,
   AgentStorage,
   ProfileProviderConfigStorage,
 } from '../../../storage/interfaces/storage.interface';
+import {
+  PlannedTemplateCodec,
+  sectionResult,
+  type CodecPlanRuntime,
+  type CodecProgramRuntime,
+  type SectionProgram,
+} from '../section-program';
+import {
+  dedupeProfileConfigSelections,
+  validateConcurrentTasksCap,
+  validateLeadInMembers,
+  validateMemberCapacity,
+  validateMemberNonEmpty,
+  validateSelectionsAgainstProfiles,
+} from '../../../teams/services/teams.validators';
 import type { ImportContext } from '../import-context';
 import type {
   CodecApplyResult,
-  CodecApplyRuntime,
   ParsedTemplatePayload,
   PipelineMode,
-  TemplateSectionCodec,
 } from '../template-section-codec';
 
 const logger = createLogger('TeamsCodec');
 
 type TeamsSection = ParsedTemplatePayload['teams'];
+type TeamsPlan = { teams: RemappableTeam[]; pruned: boolean };
 
 /** Teams-service slice the export builder reads (list + detail). */
 export interface TeamsExportService {
@@ -76,7 +93,7 @@ export async function buildExportTeams(
   teamsService: TeamsExportService,
   storage: AgentProfileStorage & AgentStorage & ProfileProviderConfigStorage,
 ) {
-  const { items: teamList } = await teamsService.listTeams(project.id, { limit: 10000 });
+  const { items: teamList } = await teamsService.listTeams(project.id, ALL_PROJECT_ROWS);
   const result: Array<{
     name: string;
     description: string | null;
@@ -201,7 +218,24 @@ export function pruneUnavailableTeamProfileSelections<
     );
   }
 
-  return exportedTeams.map((team) => {
+  return pruneTeamSelections(exportedTeams, (profileName, configName) => {
+    const profileId = profileNameToNewId.get(presetNameKey(profileName));
+    return (
+      profileId !== undefined &&
+      knownConfigNamesByNewProfileId.get(profileId)?.has(presetNameKey(configName)) === true &&
+      !configLookupMap.has(buildProviderConfigLookupKey(profileId, configName))
+    );
+  });
+}
+
+function pruneTeamSelections<
+  TTeam extends {
+    name: string;
+    profileNames?: string[];
+    profileSelections?: Array<{ profileName: string; configNames: string[] }>;
+  },
+>(teams: TTeam[], isUnavailable: (profileName: string, configName: string) => boolean): TTeam[] {
+  return teams.map((team) => {
     if (!team.profileSelections || team.profileSelections.length === 0) {
       return team;
     }
@@ -214,22 +248,9 @@ export function pruneUnavailableTeamProfileSelections<
         continue;
       }
 
-      const newProfileId = profileNameToNewId.get(selection.profileName.trim().toLowerCase());
-      if (!newProfileId) {
-        profileSelections.push(selection);
-        continue;
-      }
-
-      const knownConfigNames = knownConfigNamesByNewProfileId.get(newProfileId) ?? new Set();
       const availableConfigNames: string[] = [];
       for (const configName of selection.configNames) {
-        const lookupKey = buildProviderConfigLookupKey(newProfileId, configName);
-        if (configLookupMap.has(lookupKey)) {
-          availableConfigNames.push(configName);
-          continue;
-        }
-
-        if (knownConfigNames.has(configName.trim().toLowerCase())) {
+        if (isUnavailable(selection.profileName, configName)) {
           logger.warn(
             {
               teamName: team.name,
@@ -282,7 +303,65 @@ export function pruneUnavailableTeamProfileSelections<
   });
 }
 
-class TeamsCodec implements TemplateSectionCodec<TeamsSection> {
+function requireTeamReference<T>(value: T | undefined, message: string): T {
+  if (value === undefined) throw new ValidationError(message);
+  return value;
+}
+
+function resolveTeamRoster(team: RemappableTeam, findAgent: (name: string) => string | undefined) {
+  const members = team.memberAgentNames.map((name) =>
+    requireTeamReference(
+      findAgent(agentNameKey(name)),
+      `Team "${team.name}" references agent "${name}" which was not found in the project`,
+    ),
+  );
+  const leadName = team.teamLeadAgentName;
+  const lead = leadName
+    ? requireTeamReference(
+        findAgent(agentNameKey(leadName)),
+        `Team "${team.name}" references team lead "${leadName}" which was not found in the project`,
+      )
+    : null;
+  return { members, lead };
+}
+
+function resolveTeamProfiles(
+  team: RemappableTeam,
+  findProfile: (name: string) => string | undefined,
+) {
+  return (team.profileNames ?? []).map((name) =>
+    requireTeamReference(
+      findProfile(presetNameKey(name)),
+      `Team "${team.name}" references profile "${name}" which was not found in the project`,
+    ),
+  );
+}
+
+function resolveSelectionProfile(
+  teamName: string,
+  profileName: string,
+  findProfile: (name: string) => string | undefined,
+) {
+  return requireTeamReference(
+    findProfile(presetNameKey(profileName)),
+    `Team "${teamName}" references profile "${profileName}" in profileSelections which was not found in the project`,
+  );
+}
+
+function resolveSelectionConfigs(
+  teamName: string,
+  selection: NonNullable<RemappableTeam['profileSelections']>[number],
+  findConfig: (name: string) => string | undefined,
+) {
+  return selection.configNames.map((name) =>
+    requireTeamReference(
+      findConfig(presetNameKey(name)),
+      `Team "${teamName}" references config "${name}" for profile "${selection.profileName}" which was not found`,
+    ),
+  );
+}
+
+class TeamsCodec extends PlannedTemplateCodec<TeamsSection, TeamsPlan> {
   readonly declaration = {
     // `selectedProfilesByFamily` (applyTeamOverrides + prune), `profileIdMap` +
     // `configLookupMap` (prune) come from the ImportContext. Agent/profile name→id
@@ -292,7 +371,7 @@ class TeamsCodec implements TemplateSectionCodec<TeamsSection> {
     writes: [],
     requiresState: ['agentsPersisted'],
     modes: ['replace', 'create'],
-    // Matrix row 13: replace = fatal (scoped cleanup re-throws), create = non-fatal (logged).
+    // Matrix row 13: replace is fatal; create is non-fatal (logged).
     onFailure: { replace: 'fatal', create: 'swallow' } as const,
   } as const;
 
@@ -305,60 +384,124 @@ class TeamsCodec implements TemplateSectionCodec<TeamsSection> {
     return [];
   }
 
-  async apply(
-    teams: TeamsSection,
+  protected prepare(
+    teams: RemappableTeam[],
     ctx: ImportContext,
-    _mode: PipelineMode,
-    rt: CodecApplyRuntime,
-  ): Promise<CodecApplyResult> {
-    if (!rt.teamsService) {
-      return { section: 'teams', log: { teams: 0 } };
-    }
-    if (!teams || teams.length === 0) {
-      return { section: 'teams', log: { teams: 0 } };
+    mode: PipelineMode,
+    rt: CodecPlanRuntime,
+  ): TeamsPlan {
+    if (!teams?.length || !ctx.has('selectedProfilesByFamily')) {
+      return { teams: teams ?? [], pruned: false };
     }
 
-    const { projectId } = rt;
-    const selectedProfilesByFamily = ctx.get('selectedProfilesByFamily');
-    const teamOverrides = rt.teamOverrides;
-
-    if (!rt.applyPreservedRoster && teamOverrides) {
-      for (const override of teamOverrides) {
-        if (
-          !teams.some(
-            (team) => team.name.trim().toLowerCase() === override.teamName.trim().toLowerCase(),
-          )
-        ) {
+    const selected = ctx.get('selectedProfilesByFamily');
+    if (!rt.applyPreservedRoster) {
+      for (const override of rt.teamOverrides ?? []) {
+        if (!teams.some((team) => presetNameKey(team.name) === presetNameKey(override.teamName))) {
           logger.warn(
             { teamName: override.teamName },
             'teamOverrides references unknown team; skipping',
           );
         }
       }
+      teams = applyTeamOverrides(
+        teams,
+        rt.teamOverrides,
+        selected.profileNameRemapMap,
+        selected.profilesToCreate,
+      );
     }
+    const agentNames = rt.plannedAgentNames;
+    if (mode !== 'replace' || !agentNames) return { teams, pruned: false };
 
-    const profileIdMap = ctx.get('profileIdMap');
-    const teamsToImport = rt.applyPreservedRoster
+    const installed = rt.installedProviders ?? new Map<string, string>();
+    const selectedProviders = rt.selectedProviders ?? installed;
+    const profiles = new Map(
+      selected.profilesToCreate.map((profile) => {
+        const { configs } = planStoredProfileConfigs(profile, installed, selectedProviders);
+        return [
+          presetNameKey(profile.name),
+          {
+            knownConfigs: new Set(
+              profile.id ? profile.providerConfigs?.map(({ name }) => presetNameKey(name)) : [],
+            ),
+            availableConfigs: new Set(configs.map(({ data }) => presetNameKey(data.name))),
+          },
+        ];
+      }),
+    );
+    const effectiveTeams = rt.applyPreservedRoster
       ? teams
-      : pruneUnavailableTeamProfileSelections(
-          applyTeamOverrides(
-            teams,
-            teamOverrides as TeamOverrideEntry[] | undefined,
-            selectedProfilesByFamily.profileNameRemapMap,
-            selectedProfilesByFamily.profilesToCreate,
-          ),
-          selectedProfilesByFamily.profilesToCreate,
-          profileIdMap,
-          ctx.get('configLookupMap'),
+      : pruneTeamSelections(teams, (profileName, configName) => {
+          const profile = profiles.get(presetNameKey(profileName));
+          const config = presetNameKey(configName);
+          return (
+            profile?.knownConfigs.has(config) === true && !profile.availableConfigs.has(config)
+          );
+        });
+
+    const findProfile = (name: string) => (profiles.has(name) ? name : undefined);
+    for (const team of effectiveTeams) {
+      try {
+        const { members, lead } = resolveTeamRoster(team, (name) =>
+          agentNames.has(name) ? name : undefined,
         );
+        const uniqueMembers = [...new Set(members)];
+        validateMemberNonEmpty(uniqueMembers);
+        validateLeadInMembers(lead, uniqueMembers);
+
+        const profileIds = resolveTeamProfiles(team, findProfile);
+        const selections = (team.profileSelections ?? []).flatMap((selection) => {
+          const profileId = resolveSelectionProfile(team.name, selection.profileName, findProfile);
+          const configIds = resolveSelectionConfigs(team.name, selection, (name) =>
+            profiles.get(profileId)?.availableConfigs.has(name) ? name : undefined,
+          );
+          return configIds.length ? [{ profileId, configIds }] : [];
+        });
+        validateSelectionsAgainstProfiles(
+          dedupeProfileConfigSelections(selections) ?? [],
+          profileIds,
+        );
+
+        const maxMembers = team.maxMembers ?? 5;
+        validateConcurrentTasksCap(team.maxConcurrentTasks ?? maxMembers, maxMembers);
+        validateMemberCapacity(uniqueMembers, lead, maxMembers, 'Initial team exceeds maxMembers');
+      } catch (error) {
+        if (!(error instanceof ValidationError)) throw error;
+        throw new ValidationError(error.message, { ...error.details, teamName: team.name });
+      }
+    }
+    return { teams: effectiveTeams, pruned: true };
+  }
+
+  protected *write(
+    { teams, pruned }: TeamsPlan,
+    ctx: ImportContext,
+    _mode: PipelineMode,
+    rt: CodecProgramRuntime,
+  ): SectionProgram<CodecApplyResult> {
+    if (!rt.teamsService || !teams.length) return { section: 'teams', log: { teams: 0 } };
+
+    const { projectId } = rt;
+    const selectedProfilesByFamily = ctx.get('selectedProfilesByFamily');
+    const profileIdMap = ctx.get('profileIdMap');
+    const teamsToImport =
+      pruned || rt.applyPreservedRoster
+        ? teams
+        : pruneUnavailableTeamProfileSelections(
+            teams,
+            selectedProfilesByFamily.profilesToCreate,
+            profileIdMap,
+            ctx.get('configLookupMap'),
+          );
 
     // Ordinary imports can reference profiles already in storage. The preserved roster
     // uses the selected profiles created by this import.
     const { storage } = rt;
-    const { items: agents } = await storage.listAgents(projectId, { limit: 10000 });
+    const { items: agents } = yield* sectionResult(storage.listAgents(projectId, ALL_PROJECT_ROWS));
     const agentNameToId = new Map<string, string>();
     for (const agent of agents) {
-      agentNameToId.set(agent.name.trim().toLowerCase(), agent.id);
+      agentNameToId.set(agentNameKey(agent.name), agent.id);
     }
 
     const profileNameToId = new Map<string, string>();
@@ -369,7 +512,9 @@ class TeamsCodec implements TemplateSectionCodec<TeamsSection> {
         if (id) profileNameToId.set(name, id);
       }
     } else {
-      const { items: profiles } = await storage.listAgentProfiles({ projectId });
+      const { items: profiles } = yield* sectionResult(
+        storage.listAgentProfiles({ projectId, ...ALL_PROJECT_ROWS }),
+      );
       for (const profile of profiles) {
         profileNameToId.set(profile.name.trim().toLowerCase(), profile.id);
       }
@@ -379,7 +524,7 @@ class TeamsCodec implements TemplateSectionCodec<TeamsSection> {
 
     try {
       for (const exportedTeam of teamsToImport) {
-        const created = await this.createTeam(
+        const created = yield* this.createTeam(
           projectId,
           exportedTeam,
           agentNameToId,
@@ -392,16 +537,15 @@ class TeamsCodec implements TemplateSectionCodec<TeamsSection> {
 
       return { section: 'teams', log: { teams: createdTeamIds.length } };
     } catch (error) {
-      // Scoped cleanup: delete only the teams created in THIS run so a partial failure
-      // never leaves orphan teams behind. Pre-existing teams (replace path cleared them
-      // up front via cleanupTeamsForProject; create path has none yet) are untouched.
-      if (createdTeamIds.length > 0) {
+      // Outside a transaction (`atomic` unset), delete only the teams created in this run.
+      // Inside one, the owner's rollback removes them.
+      if (!rt.atomic && createdTeamIds.length > 0) {
         logger.warn(
           { createdTeamIds, error },
           'Teams import failed; cleaning up partially created teams',
         );
         try {
-          await rt.teamsService.deleteTeamsByIds(createdTeamIds);
+          yield* sectionResult(rt.teamsService.deleteTeamsByIds(createdTeamIds));
         } catch (cleanupError) {
           logger.error({ cleanupError }, 'Failed to clean up partially imported teams');
         }
@@ -411,101 +555,59 @@ class TeamsCodec implements TemplateSectionCodec<TeamsSection> {
   }
 
   /** Resolve one team's name-based refs to ids and persist it (verbatim createImportedTeams). */
-  private async createTeam(
+  private *createTeam(
     projectId: string,
     exportedTeam: RemappableTeam,
     agentNameToId: Map<string, string>,
     profileNameToId: Map<string, string>,
-    storage: CodecApplyRuntime['storage'],
-    rt: CodecApplyRuntime,
-  ): Promise<{ id: string }> {
-    // Resolve member agent IDs
-    const memberAgentIds: string[] = [];
-    for (const memberName of exportedTeam.memberAgentNames) {
-      const agentId = agentNameToId.get(memberName.trim().toLowerCase());
-      if (!agentId) {
-        throw new Error(
-          `Team "${exportedTeam.name}" references agent "${memberName}" which was not found in the project`,
-        );
-      }
-      memberAgentIds.push(agentId);
-    }
+    storage: CodecProgramRuntime['storage'],
+    rt: CodecProgramRuntime,
+  ): SectionProgram<{ id: string }> {
+    const { members: memberAgentIds, lead: teamLeadAgentId } = resolveTeamRoster(
+      exportedTeam,
+      (name) => agentNameToId.get(name),
+    );
+    const findProfile = (name: string) => profileNameToId.get(name);
+    const profileIds = resolveTeamProfiles(exportedTeam, findProfile);
 
-    // Resolve team lead agent ID
-    let teamLeadAgentId: string | null = null;
-    if (exportedTeam.teamLeadAgentName) {
-      teamLeadAgentId =
-        agentNameToId.get(exportedTeam.teamLeadAgentName.trim().toLowerCase()) ?? null;
-      if (!teamLeadAgentId) {
-        throw new Error(
-          `Team "${exportedTeam.name}" references team lead "${exportedTeam.teamLeadAgentName}" which was not found in the project`,
-        );
-      }
-    }
-
-    // Resolve profile IDs
-    const profileIds: string[] = [];
-    if (exportedTeam.profileNames) {
-      for (const profileName of exportedTeam.profileNames) {
-        const profileId = profileNameToId.get(profileName.trim().toLowerCase());
-        if (!profileId) {
-          throw new Error(
-            `Team "${exportedTeam.name}" references profile "${profileName}" which was not found in the project`,
-          );
-        }
-        profileIds.push(profileId);
-      }
-    }
-
-    // Resolve profileSelections → profileConfigSelections (ID-based) — list each profile's
-    // configs and map name→id (verbatim from createImportedTeams).
     let profileConfigSelections: Array<{ profileId: string; configIds: string[] }> | undefined;
-    if (exportedTeam.profileSelections && exportedTeam.profileSelections.length > 0) {
+    if (exportedTeam.profileSelections?.length) {
       profileConfigSelections = [];
-      for (const sel of exportedTeam.profileSelections) {
-        const profileId = profileNameToId.get(sel.profileName.trim().toLowerCase());
-        if (!profileId) {
-          throw new Error(
-            `Team "${exportedTeam.name}" references profile "${sel.profileName}" in profileSelections which was not found in the project`,
-          );
-        }
-        const configs = await storage.listProfileProviderConfigsByProfile(profileId);
-        const configNameToId = new Map<string, string>();
-        for (const c of configs) {
-          configNameToId.set(c.name.trim().toLowerCase(), c.id);
-        }
-        const configIds: string[] = [];
-        for (const configName of sel.configNames) {
-          const configId = configNameToId.get(configName.trim().toLowerCase());
-          if (!configId) {
-            throw new Error(
-              `Team "${exportedTeam.name}" references config "${configName}" for profile "${sel.profileName}" which was not found`,
-            );
-          }
-          configIds.push(configId);
-        }
-        if (configIds.length > 0) {
-          profileConfigSelections.push({ profileId, configIds });
-        }
+      for (const selection of exportedTeam.profileSelections) {
+        const profileId = resolveSelectionProfile(
+          exportedTeam.name,
+          selection.profileName,
+          findProfile,
+        );
+        const configs = yield* sectionResult(
+          storage.listProfileProviderConfigsByProfile(profileId),
+        );
+        const configNameToId = new Map(configs.map(({ name, id }) => [presetNameKey(name), id]));
+        const configIds = resolveSelectionConfigs(exportedTeam.name, selection, (name) =>
+          configNameToId.get(name),
+        );
+        if (configIds.length > 0) profileConfigSelections.push({ profileId, configIds });
       }
     }
 
-    return rt.teamsService!.createTeam({
-      projectId,
-      name: exportedTeam.name,
-      description: exportedTeam.description ?? null,
-      teamLeadAgentId,
-      memberAgentIds,
-      ...(exportedTeam.maxMembers !== undefined ? { maxMembers: exportedTeam.maxMembers } : {}),
-      ...(exportedTeam.maxConcurrentTasks !== undefined
-        ? { maxConcurrentTasks: exportedTeam.maxConcurrentTasks }
-        : {}),
-      ...(exportedTeam.allowTeamLeadCreateAgents !== undefined
-        ? { allowTeamLeadCreateAgents: exportedTeam.allowTeamLeadCreateAgents }
-        : {}),
-      profileIds,
-      ...(profileConfigSelections ? { profileConfigSelections } : {}),
-    });
+    return yield* sectionResult(
+      rt.teamsService!.createTeam({
+        projectId,
+        name: exportedTeam.name,
+        description: exportedTeam.description ?? null,
+        teamLeadAgentId,
+        memberAgentIds,
+        ...(exportedTeam.maxMembers !== undefined ? { maxMembers: exportedTeam.maxMembers } : {}),
+        ...(exportedTeam.maxConcurrentTasks !== undefined
+          ? { maxConcurrentTasks: exportedTeam.maxConcurrentTasks }
+          : {}),
+        ...(exportedTeam.allowTeamLeadCreateAgents !== undefined
+          ? { allowTeamLeadCreateAgents: exportedTeam.allowTeamLeadCreateAgents }
+          : {}),
+        profileIds,
+        ...(profileConfigSelections ? { profileConfigSelections } : {}),
+      }),
+    );
   }
 }
 

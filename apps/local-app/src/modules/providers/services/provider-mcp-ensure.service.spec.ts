@@ -1,8 +1,12 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import * as path from 'path';
+import { parse } from 'smol-toml';
 import { ProviderMcpEnsureService } from './provider-mcp-ensure.service';
 import { McpProviderRegistrationService } from './mcp-provider-registration.service';
 import { ProviderAdapterFactory } from '../adapters';
+import { CodexAdapter } from '../adapters/codex.adapter';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { ProjectRemoteError, ValidationError } from '../../../common/errors/error-types';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
@@ -931,6 +935,61 @@ describe('ProviderMcpEnsureService', () => {
 
       expect(result).toEqual({ success: true, warnings: [] });
       expect(claudeProvisionProjectPath).toHaveBeenCalledWith(projectPath, context);
+    });
+
+    it.each([
+      { description: 'writes trust in both homes', homeNames: ['codex-a', 'codex-b'], runs: 2 },
+      {
+        description: 'shares one run for the same home',
+        homeNames: ['codex-a', 'codex-a'],
+        runs: 1,
+      },
+    ])('concurrent Codex provisioning $description', async ({ homeNames, runs }) => {
+      const tempRoot = await mkdtemp(path.join(tmpdir(), 'devchain-codex-provision-'));
+      try {
+        const projectRoot = path.join(tempRoot, 'project');
+        await mkdir(projectRoot);
+        mockStorage.listProjects.mockResolvedValue({
+          items: [
+            {
+              id: 'project-1',
+              workspaceId: 'ws-1',
+              name: 'Project 1',
+              description: null,
+              rootPath: projectRoot,
+              isTemplate: false,
+              createdAt: '2024-01-01T00:00:00.000Z',
+              updatedAt: '2024-01-01T00:00:00.000Z',
+            },
+          ],
+          total: 1,
+          limit: 1000,
+          offset: 0,
+        });
+        const provider = createProvider({ name: 'codex' });
+        const adapter = new CodexAdapter();
+        const provision = jest.spyOn(adapter, 'provisionProjectPath');
+        mockAdapterFactory.getAdapter.mockReturnValue(adapter);
+        const homes = homeNames.map((name) => path.join(tempRoot, name));
+
+        const results = await Promise.all(
+          homes.map((CODEX_HOME) =>
+            service.ensureProjectProvisioning(provider, projectRoot, { env: { CODEX_HOME } }),
+          ),
+        );
+
+        expect(results).toEqual([
+          { success: true, warnings: [] },
+          { success: true, warnings: [] },
+        ]);
+        for (const home of new Set(homes)) {
+          const config = parse(await readFile(path.join(home, 'config.toml'), 'utf8'));
+          expect(config.projects).toMatchObject({ [projectRoot]: { trust_level: 'trusted' } });
+        }
+        expect(provision).toHaveBeenCalledTimes(runs);
+      } finally {
+        await rm(tempRoot, { recursive: true, force: true });
+      }
     });
 
     it('performs zero MCP registration calls and no project-local settings writes', async () => {

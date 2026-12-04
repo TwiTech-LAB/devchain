@@ -217,7 +217,9 @@ export function buildExternalWorkAreaBoard(
       };
     });
 
-  if (provider === 'clickup' && remaining.size > 0) {
+  // A task that no column claims goes to Other: a ClickUp status outside the workflow, or any
+  // task of a Jira board whose configuration could not be read (it then has no columns).
+  if (remaining.size > 0) {
     columns.push({
       key: 'other',
       name: 'Other',

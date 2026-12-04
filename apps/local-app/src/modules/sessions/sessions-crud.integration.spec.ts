@@ -68,6 +68,7 @@ const mockPty = {
   setOutputHandler: jest.fn(),
   startStreaming: jest.fn().mockResolvedValue(undefined),
   stopStreaming: jest.fn(),
+  isStreaming: jest.fn().mockReturnValue(false),
 };
 beforeAll(async () => {
   rootDir = await mkdtemp(join(tmpdir(), 'devchain-session-http-'));
@@ -523,7 +524,7 @@ interface SeedAgentOpts {
 }
 function seedRestoreAgent(
   sqlite: Database.Database,
-  { projectId, agentId, providerName = 'claude', binPath = '/usr/bin/claude' }: SeedAgentOpts,
+  { projectId, agentId, providerName = 'claude', binPath = '/bin/sh' }: SeedAgentOpts,
 ): { providerId: string; profileId: string; ppcId: string } {
   const profileId = uuid(900);
   const providerId = uuid(901);
@@ -782,6 +783,7 @@ describe('POST /api/sessions/:id/restore', () => {
     const client = { id: 'writer' } as Socket;
     registry.get(sessionId)!.subscribe(client.id);
     const gateway = app.get(TerminalGateway);
+    gateway.handleFocus(client, { sessionId });
     const gesture = { sessionId, projectId, gestureId: randomUUID() };
     expect(
       (await gateway.handleImageBegin(client, { ...gesture, projectId: randomUUID() })).status,
@@ -938,7 +940,7 @@ describe('POST /api/sessions/:id/restore', () => {
       sqlite
         .prepare(
           `INSERT INTO providers (id, name, bin_path, mcp_configured, created_at, updated_at)
-           VALUES (?, 'codex', '/usr/bin/codex', 1, ?, ?)`,
+           VALUES (?, 'codex', '/bin/sh', 1, ?, ?)`,
         )
         .run(codexId, NOW, NOW);
       sqlite

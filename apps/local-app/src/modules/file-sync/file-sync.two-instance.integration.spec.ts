@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  statSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -33,7 +34,6 @@ import { ensureProvider } from '../remotes/replica/__fixtures__/replica-seed';
 import { FileSyncHandoff } from '../remotes/operations/file-sync-handoff';
 import { RemoteFileSyncService } from '../remotes/sync/remote-file-sync.service';
 import { RemoteBindingsService } from '../remotes/services/remote-bindings.service';
-import { GitOwnerStore } from '../remotes/git-owner.store';
 import { GitCoordinatorStore } from '../remotes/git-coordinator/git-coordinator.store';
 import { RemoteLiveSyncService } from '../remotes/sync/remote-live-sync.service';
 import { HomeGitGuardService } from './home-git-guard.service';
@@ -342,6 +342,58 @@ describeWithBinary(
       });
 
       // Disconnect: home holds the remote's last changes before it owns the project again.
+      const head = git(host, 'rev-parse', 'HEAD');
+      const previous = git(host, 'rev-parse', 'HEAD^');
+      const edit = '.git/refs/heads/final-edit';
+      const deletion = '.git/refs/heads/final-delete';
+      git(host, 'branch', 'final-edit');
+      git(host, 'branch', 'final-delete');
+      await host.app.get(FileSyncService).rescan(gitId());
+      await waitForValue(
+        async () =>
+          read(code(home, edit)) === `${head}\n` && read(code(home, deletion)) === `${head}\n`,
+        30_000,
+      );
+      const object = code(home, `.git/objects/${head.slice(0, 2)}/${head.slice(2)}`);
+      const original = statSync(object);
+      const objectRestored = () => {
+        const restored = statSync(object, { throwIfNoEntry: false });
+        return restored !== undefined && Math.abs(restored.mtimeMs - original.mtimeMs) < 1;
+      };
+      const final = handoff.final.bind(handoff);
+      jest.spyOn(handoff, 'final').mockImplementationOnce(async (...args) => {
+        write(code(home, edit), `${previous}\n`);
+        utimesSync(object, original.atime, new Date(original.mtimeMs + 60_000));
+        await homeSync.rescan(gitId());
+        await waitForValue(
+          async () => (await homeSync.status(gitId())).receiveOnlyChangedFiles >= 2,
+          30_000,
+        );
+        const revert = homeSync.revertLocalChanges.bind(homeSync);
+        jest.spyOn(homeSync, 'revertLocalChanges').mockImplementationOnce(async (...args) => {
+          await revert(...args);
+          await waitForValue(
+            async () => read(code(home, edit)) === `${head}\n` && objectRestored(),
+            30_000,
+          );
+          // Let the first Revert finish before introducing a deletion on its own.
+          unlinkSync(code(home, deletion));
+          await homeSync.rescan(gitId());
+          await waitForValue(async () => {
+            const state = await homeSync.status(gitId());
+            return state.receiveOnlyChangedFiles === 0 && state.receiveOnlyChangedDeletes === 1;
+          }, 30_000);
+        });
+        const wait = homeSync.waitForComplete.bind(homeSync);
+        const bounded = jest
+          .spyOn(homeSync, 'waitForComplete')
+          .mockImplementation((id, options) => wait(id, { ...options, timeoutMs: 20_000 }));
+        try {
+          await final(...args);
+        } finally {
+          bounded.mockRestore();
+        }
+      });
       write(code(host, 'src/app/main.ts'), 'export const owner = "host";\n');
       const remove = bindings.delete.bind(bindings);
       const atUnbind: (string | null)[] = [];
@@ -352,6 +404,9 @@ describeWithBinary(
 
       write(code(home, 'src/app/last-save.ts'), 'saved immediately before disconnect\n');
       await run('detach');
+      expect(read(code(home, edit))).toBe(`${head}\n`);
+      expect(read(code(home, deletion))).toBe(`${head}\n`);
+      expect(objectRestored()).toBe(true);
       expect(read(code(host, 'src/app/last-save.ts'))).toBe(
         'saved immediately before disconnect\n',
       );
@@ -484,9 +539,9 @@ describeWithBinary(
       await run('attach');
       await home.app.get(RemoteLiveSyncService).runExclusive(seed.projectId, async () => {
         await home.app.get(HomeGitGuardService).remove(seed.projectId, { refreshIndex: true });
-        home.app.get(GitOwnerStore).set(seed.projectId, 'home');
         const vmRecord = host.app.get(GitCoordinatorStore);
-        vmRecord.write(seed.projectId, { ...vmRecord.read(seed.projectId), owner: 'home' });
+        const record = { ...vmRecord.read(seed.projectId), owner: 'home' as const };
+        vmRecord.write(seed.projectId, record);
         await home.app.get(FileSyncHandoff).flipBackToHost(remote.id, seed.projectId, false);
       });
       write(code(home, 'file.txt'), 'PC commit\n');

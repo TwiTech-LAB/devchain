@@ -616,22 +616,6 @@ describe('handleTeamsCreateAgent', () => {
     expect(result.error?.code).toBe('AMBIGUOUS_CONFIG_NAME');
   });
 
-  it('returns AGENT_NAME_EXISTS for duplicate name', async () => {
-    const ctx = makeCtx();
-    (
-      ctx.teamsService as unknown as { createTeamAgent: jest.Mock }
-    ).createTeamAgent.mockResolvedValueOnce({
-      error: {
-        code: 'AGENT_NAME_EXISTS',
-        message: 'An agent named "New Agent" already exists in this project',
-      },
-    });
-    const result = await handleTeamsCreateAgent(ctx, validParams);
-
-    expect(result.success).toBe(false);
-    expect(result.error?.code).toBe('AGENT_NAME_EXISTS');
-  });
-
   it('creates agent without description (inherits from config)', async () => {
     const ctx = makeCtx();
     const paramsNoDesc = {

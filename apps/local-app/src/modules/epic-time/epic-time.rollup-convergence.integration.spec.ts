@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../common/test/transaction-admission.helper';
 import { createTestDatabase } from '../../common/test/test-database.helper';
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
@@ -31,7 +32,7 @@ describe('related-time rollup convergence', () => {
       new EpicTimeStore(db as unknown as BetterSQLite3Database),
       // The convergence lane never assigns buffers; a fail-loud publish stub
       // keeps any accidental event publication visible.
-      { publish: async () => null } as unknown as EventsService,
+      { publishHint: () => undefined } as unknown as EventsService,
       createProjectWriteGateStub() as unknown as ProjectWriteGate,
     );
     project = await storage.createProject({
@@ -366,11 +367,7 @@ describe('related-time rollup convergence', () => {
     // instead of displacing the new route with stale ones.
     const agent = await seedAgent('Racer');
     const agentContext = { actor: { type: 'agent' as const, id: agent.id } };
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const held = storage.runInTransaction(async () => gate);
+    const { held, release } = holdTransactionAdmission(sqlite);
     const agentDelete = storage.deleteEpicRelation(a.id, b.id, agentContext);
     const agentRoute = storage.setEpicRelation(
       {

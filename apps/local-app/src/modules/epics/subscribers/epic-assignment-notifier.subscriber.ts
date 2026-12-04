@@ -4,7 +4,6 @@ import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-
 import { getEventMetadata } from '../../events/services/events.service';
 import { EventLogService } from '../../events/services/event-log.service';
 import { SettingsService } from '../../settings/services/settings.service';
-import { DEFAULT_EPIC_ASSIGNED_TEMPLATE } from '../../settings/services/settings.constants';
 import {
   STORAGE_SERVICE,
   type StorageService,
@@ -22,8 +21,6 @@ import type {
   RecipientResult,
 } from '../../agent-message-delivery/dtos/delivery.types';
 import { withoutDisabledRecipients } from '../../agent-message-delivery/delivery-outcome';
-
-const TEMPLATE_SETTING_KEY = 'events.epicAssigned.template';
 
 const UNKNOWN_STATUS = 'Unknown';
 
@@ -108,7 +105,7 @@ export class EpicAssignmentNotifierSubscriber {
 
       const teamCtx = await this.resolveTeamTemplateContext(payload.agentId, payload.projectId);
 
-      const template = this.resolveTemplate();
+      const template = this.settingsService.getEpicAssignedTemplate();
       const epicStatus = await this.resolveStatusName(template, payload.epicId, {
         statusName: payload.statusName,
         statusId: payload.statusId,
@@ -206,7 +203,7 @@ export class EpicAssignmentNotifierSubscriber {
 
       const teamCtx = await this.resolveTeamTemplateContext(newAgentId, payload.projectId);
 
-      const template = this.resolveTemplate();
+      const template = this.settingsService.getEpicAssignedTemplate();
       const epicStatus = await this.resolveStatusName(template, payload.epicId, {
         statusName: payload.changes.statusId?.currentName,
         statusId: payload.changes.statusId?.current,
@@ -368,29 +365,6 @@ export class EpicAssignmentNotifierSubscriber {
 
     const code = (error as { code?: unknown }).code;
     return typeof code === 'string' ? code : undefined;
-  }
-
-  private resolveTemplate(): string {
-    const raw = this.settingsService.getSetting(TEMPLATE_SETTING_KEY);
-    if (!raw) {
-      return DEFAULT_EPIC_ASSIGNED_TEMPLATE;
-    }
-
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      return DEFAULT_EPIC_ASSIGNED_TEMPLATE;
-    }
-
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (typeof parsed === 'string' && parsed.trim().length > 0) {
-        return parsed.trim();
-      }
-    } catch {
-      // Value is not JSON encoded, fall back to raw string
-    }
-
-    return trimmed;
   }
 
   private async resolveNames(

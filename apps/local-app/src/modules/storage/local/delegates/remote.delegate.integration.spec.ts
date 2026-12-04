@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { IntegrationCredentialCipher } from '../integration-credential-cipher';
 import { RemoteApiKeyService } from '../../../remotes/auth/remote-api-key.service';
+import { writeSettingValue } from '../../../settings/local/project-settings-slices';
 import Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -256,9 +257,17 @@ describe('RemoteStorageDelegate (integration)', () => {
       });
       const project = await seedProject();
       insertBinding(project.id, remote.id);
+      const activePresets = { [project.id]: 'Base' };
+      writeSettingValue(sqlite, 'projectActivePresets', activePresets);
 
       // Deleting the project is refused while the binding exists (project.delegate guard).
-      await expect(service.deleteProject(project.id)).rejects.toThrow(ConflictError);
+      await expect(service.deleteProject(project.id)).rejects.toMatchObject({
+        details: { code: 'PROJECT_HAS_REMOTE_BINDING', projectId: project.id },
+      });
+      expect(await service.getProject(project.id)).toMatchObject({ id: project.id });
+      expect(
+        sqlite.prepare('SELECT value FROM settings WHERE key = ?').get('projectActivePresets'),
+      ).toEqual({ value: JSON.stringify(activePresets) });
 
       // Direct SQL delete on the remote is restricted by the FK (app-level guard is in deleteRemote).
       expect(() => sqlite.prepare('DELETE FROM remotes WHERE id = ?').run(remote.id)).toThrow(
@@ -367,6 +376,36 @@ describe('RemoteStorageDelegate (integration)', () => {
       expect(
         (await service.listRemoteOperations({ states: ['running'] })).map((op) => op.id),
       ).toEqual([third.id]);
+    });
+
+    it('keeps the failed operation open if its replacement cannot be inserted', async () => {
+      const project = await seedProject();
+      const remote = await service.createRemote({
+        name: 'vm-1',
+        baseUrl: 'http://10.0.0.1:3000',
+        kind: 'address',
+      });
+      const input = { remoteId: remote.id, projectId: project.id, steps };
+      const prior = await service.createRemoteOperation({
+        ...input,
+        kind: 'force_sync',
+        details: { gitAdmissionClosed: true },
+      });
+      await service.updateRemoteOperation(prior.id, { state: 'failed' });
+
+      await expect(
+        service.createRemoteOperation({
+          ...input,
+          id: prior.id,
+          kind: 'detach',
+          details: { force: true, gitAdmissionClosed: true },
+          supersedes: { id: prior.id, details: { gitAdmissionClosed: false } },
+        }),
+      ).rejects.toBeInstanceOf(ConflictError);
+      expect(await service.getRemoteOperation(prior.id)).toMatchObject({
+        state: 'failed',
+        details: { gitAdmissionClosed: true },
+      });
     });
 
     it('round-trips steps and details as JSON and keeps unspecified fields on update', async () => {

@@ -23,7 +23,7 @@ import {
   TeamMemberCapReachedError,
 } from '../../../common/errors/error-types';
 import { TeamsStore } from './teams.store';
-import { TransactionRunner } from '../../storage/db/transaction-runner';
+import { LocalStorageService } from '../../storage/local/local-storage.service';
 
 /** Hold Date at `iso`; promises and timers stay real. Call jest.useRealTimers() after. */
 function freezeDate(iso: string): void {
@@ -1533,14 +1533,20 @@ describe('TeamsStore', () => {
     });
 
     it('keeps the seat of a disabled agent against the create-agent cap', async () => {
+      const storage = new LocalStorageService(db);
+      const { profileId, providerConfigId } = await storage.getAgent(lead);
       await expect(
         store.createTeamAgentAtomicCapped({
           teamId,
           maxMembers: 3,
           teamLeadAgentId: lead,
-          createAgentFn: async () => {
-            throw new Error('must not be reached');
-          },
+          createAgentFn: () =>
+            storage.createAgentInTransaction({
+              projectId,
+              profileId,
+              providerConfigId,
+              name: 'Candidate',
+            }),
         }),
       ).rejects.toThrow(TeamMemberCapReachedError);
     });
@@ -1576,47 +1582,6 @@ describe('TeamsStore', () => {
       await insertEpic(disabled, parent);
 
       expect(await store.countBusyTeamMembers(teamId, lead)).toBe(1);
-    });
-  });
-
-  describe('createTeamAgentAtomicCapped', () => {
-    it('throws TeamMemberCapReachedError when at cap', async () => {
-      const agentA = await seedAgent(db, projectId, 'CapA');
-      const agentB = await seedAgent(db, projectId, 'CapB');
-      const agentLead = await seedAgent(db, projectId, 'CapLead');
-
-      const team = await store.createTeam({
-        projectId,
-        name: 'Capped Team',
-        memberAgentIds: [agentLead, agentA, agentB],
-        teamLeadAgentId: agentLead,
-        maxMembers: 2,
-        maxConcurrentTasks: 2,
-      });
-
-      const newAgentId = await seedAgent(db, projectId, 'CapC');
-
-      await expect(
-        store.createTeamAgentAtomicCapped({
-          teamId: team.id,
-          maxMembers: 2,
-          teamLeadAgentId: agentLead,
-          createAgentFn: async () => ({
-            id: newAgentId,
-            projectId,
-            profileId: 'p',
-            providerConfigId: 'c',
-            modelOverride: null,
-            effortOverride: null,
-            isProjectOwner: false,
-            disabled: false,
-            name: 'CapC',
-            description: null,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          }),
-        }),
-      ).rejects.toThrow(TeamMemberCapReachedError);
     });
   });
 
@@ -1740,80 +1705,13 @@ describe('TeamsStore', () => {
     });
   });
 
-  describe('TransactionRunner.runImmediateAsync usage', () => {
-    it.each([
-      'createTeam',
-      'updateTeam',
-      'deleteTeamsByIds',
-      'createTeamAgentAtomicCapped',
-      'replaceTeamProfileConfigs',
-    ] as const)('%s invokes runImmediateAsync once', async (operation) => {
-      const profileA = await seedProfile(db, projectId, 'RunnerProfile');
-      const teamInput = {
-        projectId,
-        name: 'RunnerTest',
-        memberAgentIds: [agentA],
-        maxMembers: 5,
-        profileIds: [profileA],
-      };
-      const team = operation === 'createTeam' ? null : await store.createTeam(teamInput);
-      const newAgentId =
-        operation === 'createTeamAgentAtomicCapped'
-          ? await seedAgent(db, projectId, 'RunnerCapAgent')
-          : null;
-      const spy = jest.spyOn(TransactionRunner.prototype, 'runImmediateAsync');
-      try {
-        switch (operation) {
-          case 'createTeam':
-            await store.createTeam(teamInput);
-            break;
-          case 'updateTeam':
-            await store.updateTeam(team!.id, { name: 'RunnerTest-Updated' });
-            break;
-          case 'deleteTeamsByIds':
-            await store.deleteTeamsByIds([team!.id]);
-            break;
-          case 'replaceTeamProfileConfigs':
-            await store.replaceTeamProfileConfigs(team!.id, [
-              { profileId: profileA, configIds: [] },
-            ]);
-            break;
-          case 'createTeamAgentAtomicCapped':
-            await store.createTeamAgentAtomicCapped({
-              teamId: team!.id,
-              maxMembers: 5,
-              teamLeadAgentId: null,
-              createAgentFn: async () => ({
-                id: newAgentId!,
-                projectId,
-                profileId: 'p',
-                providerConfigId: 'c',
-                modelOverride: null,
-                effortOverride: null,
-                isProjectOwner: false,
-                disabled: false,
-                name: 'RunnerCapAgent',
-                description: null,
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              }),
-            });
-            break;
-        }
-        expect(spy).toHaveBeenCalledTimes(1);
-      } finally {
-        spy.mockRestore();
-      }
-    });
-
+  describe('transaction rollback', () => {
     it('ConflictError on unique-constraint triggers rollback (no partial writes)', async () => {
       await store.createTeam({
         projectId,
         name: 'ConflictRollback',
         memberAgentIds: [agentA],
       });
-
-      const spy = jest.spyOn(TransactionRunner.prototype, 'runImmediateAsync');
 
       await expect(
         store.createTeam({
@@ -1823,60 +1721,10 @@ describe('TeamsStore', () => {
         }),
       ).rejects.toThrow(ConflictError);
 
-      expect(spy).toHaveBeenCalledTimes(1);
-      spy.mockRestore();
-
       const all = await store.listTeams(projectId);
       const matches = all.items.filter((t) => t.name === 'ConflictRollback');
       expect(matches).toHaveLength(1);
       expect(matches[0].memberCount).toBe(1);
-    });
-
-    it('TeamMemberCapReachedError triggers rollback (no partial member insert)', async () => {
-      const agentLead = await seedAgent(db, projectId, 'CapErrLead');
-      const agentM1 = await seedAgent(db, projectId, 'CapErrM1');
-      const agentM2 = await seedAgent(db, projectId, 'CapErrM2');
-
-      const team = await store.createTeam({
-        projectId,
-        name: 'CapErrTeam',
-        memberAgentIds: [agentLead, agentM1, agentM2],
-        teamLeadAgentId: agentLead,
-        maxMembers: 2,
-        maxConcurrentTasks: 2,
-      });
-
-      const newAgentId = await seedAgent(db, projectId, 'CapErrNew');
-      const spy = jest.spyOn(TransactionRunner.prototype, 'runImmediateAsync');
-
-      await expect(
-        store.createTeamAgentAtomicCapped({
-          teamId: team.id,
-          maxMembers: 2,
-          teamLeadAgentId: agentLead,
-          createAgentFn: async () => ({
-            id: newAgentId,
-            projectId,
-            profileId: 'p',
-            providerConfigId: 'c',
-            modelOverride: null,
-            effortOverride: null,
-            isProjectOwner: false,
-            disabled: false,
-            name: 'CapErrNew',
-            description: null,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          }),
-        }),
-      ).rejects.toThrow(TeamMemberCapReachedError);
-
-      expect(spy).toHaveBeenCalledTimes(1);
-      spy.mockRestore();
-
-      const fetched = await store.getTeam(team.id);
-      expect(fetched!.members).toHaveLength(3);
-      expect(fetched!.members.map((m) => m.agentId)).not.toContain(newAgentId);
     });
   });
 

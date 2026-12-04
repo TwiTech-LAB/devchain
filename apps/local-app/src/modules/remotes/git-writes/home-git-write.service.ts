@@ -21,8 +21,9 @@ import {
 import { GitProcessIdentity } from '../git-coordinator/git-process-identity';
 import { RemoteHostClient, RemoteHostRequestError } from '../operations/remote-host.client';
 import { hostErrorCode } from '../transport/host-transport';
-import { GitOwnerStore } from '../git-owner.store';
+import { GitOwnerStore, isTransitionVerdict, type GitOwnerVerdict } from '../git-owner.store';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
+import { FolderPairs } from '../sync/folder-pair';
 import { ChangeBarrierTimeoutError, scanSequences, waitForChangeBarrier } from './change-barrier';
 import {
   HomeGitTransitions,
@@ -101,6 +102,7 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     private readonly owners: GitOwnerStore,
     private readonly backupRecovery: HomeGitRecoveryService,
     @Inject(HOME_GIT_WRITE_TIMINGS) private readonly timings: HomeGitWriteTimings,
+    @Inject(FolderPairs) private readonly folderPairs: Pick<FolderPairs, 'for'>,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -137,7 +139,7 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
   recoveryWarning(
     projectId: string,
     remoteId: string,
-    vm: { name: string; forcedReclaim: NonNullable<GitCoordinatorRecord['forcedReclaim']> },
+    vm: { name: string; forcedReclaim?: GitCoordinatorRecord['forcedReclaim'] },
   ): Promise<string | undefined> {
     return this.backupRecovery.warning(projectId, remoteId, vm);
   }
@@ -432,19 +434,11 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
       sequences[folderId] = sequence ?? Number.MAX_SAFE_INTEGER;
     await waitForChangeBarrier({
       sequences,
-      needed: (folderId, sequence) => {
-        signal.throwIfAborted();
-        return this.files.remoteNeedThrough(folderId, vmDevice, sequence);
-      },
-      receiver: (folderId) =>
-        this.host.syncStatus(remoteId, folderId, undefined, { allErrors: true }),
-      revert: git && {
-        folderId: git.id,
-        send: () => {
-          signal.throwIfAborted();
-          return this.host.syncRevert(remoteId, git.id, this.owners.fence(projectId));
-        },
-      },
+      pair: this.folderPairs.for(remoteId),
+      receiver: 'vm',
+      revertFolderId: git?.id,
+      signal,
+      needed: (folderId, sequence) => this.files.remoteNeedThrough(folderId, vmDevice, sequence),
       timeoutMs: this.timings.barrierMs,
       pollMs: this.timings.barrierPollMs,
       sleep: (ms) => this.sleep(ms, signal),
@@ -475,16 +469,18 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
         signal,
         published,
       };
-      if (record.transition?.kind === 'reclaim') {
-        this.handleSuperseded(projectId, remoteId);
-        throw gitReclaimPending();
-      }
-      if (record.transition) await this.handover(context);
-      else if (record.owner === 'home') {
+      const verdict = this.owners.verdict(projectId, record);
+      if (isTransitionVerdict(verdict)) {
+        if (verdict.kind === 'reclaim') {
+          this.handleSuperseded(projectId, remoteId);
+          throw gitReclaimPending();
+        }
+        await this.handover(context);
+      } else if (record.owner === 'home') {
         // Only this PC hands Git over, so a home-owned record is ours, even if the cache lags.
-        this.owners.remember(projectId, record);
+        this.owners.commitSettled(projectId, record);
         return record.generation;
-      } else if (await this.stepDown(context)) {
+      } else if (await this.stepDown(context, verdict)) {
         await this.resumeConfirmations(projectId);
       } else {
         await this.handover(context);
@@ -546,22 +542,25 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     const settled = await this.admission.runExclusive(projectId, async () => {
       const record = await this.host.gitCoordinatorStatus(remoteId, projectId);
       if (this.recovering.get(projectId) === remoteId) return;
-      if (record.transition) {
-        if (record.transition.kind === 'reclaim') await this.stopConfirmations(projectId);
+      const verdict = this.owners.verdict(projectId, record);
+      if (isTransitionVerdict(verdict)) {
+        if (verdict.kind === 'reclaim') await this.stopConfirmations(projectId);
         return;
       }
       if (record.owner === 'home') {
-        if (this.ownedGeneration(projectId) !== record.generation)
-          this.owners.remember(projectId, record);
+        if (verdict === 'home_ahead') this.owners.commitSettled(projectId, record);
         this.adopt(projectId, remoteId, record);
       } else {
-        await this.stepDown({
-          projectId,
-          remoteId,
-          remoteName: await this.remoteName(remoteId),
-          record,
-          signal: this.stop.signal,
-        });
+        await this.stepDown(
+          {
+            projectId,
+            remoteId,
+            remoteName: await this.remoteName(remoteId),
+            record,
+            signal: this.stop.signal,
+          },
+          verdict,
+        );
       }
       await this.resumeConfirmations(projectId);
       return true;
@@ -574,6 +573,7 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     remoteId: string,
     record: GitCoordinatorRecord,
   ): Promise<boolean> {
+    const verdict = this.owners.verdict(projectId, record);
     const { writes, handover } = this.supersededWork(
       projectId,
       remoteId,
@@ -585,10 +585,8 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
       handover ||
       this.steppingDown.has(projectId) ||
       this.store.stepDownStartedAt(projectId, remoteId, record.generation) !== null ||
-      record.transition?.kind === 'reclaim' ||
-      (record.owner === 'vm' &&
-        record.generation > this.owners.generation(projectId) &&
-        (this.owners.get(projectId) === 'home' || record.forcedReclaim !== undefined)) ||
+      verdict === 'vm_reclaimed' ||
+      (isTransitionVerdict(verdict) && verdict.kind === 'reclaim') ||
       (await this.backupRecovery.list(projectId)).some(
         (backup) =>
           backup.remoteId === remoteId &&
@@ -617,14 +615,12 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     };
   }
 
-  private async stepDown(context: HomeGitTransitionContext): Promise<boolean> {
+  private async stepDown(
+    context: HomeGitTransitionContext,
+    verdict: Extract<GitOwnerVerdict, string>,
+  ): Promise<boolean> {
     const { projectId, remoteId, record } = context;
-    if (
-      record.owner !== 'vm' ||
-      record.transition ||
-      record.generation <= this.owners.generation(projectId)
-    )
-      return false;
+    if (record.owner !== 'vm') return false;
 
     const startedAt = this.store.stepDownStartedAt(projectId, remoteId, record.generation);
     const writes = this.store.list().filter((write) => write.projectId === projectId);
@@ -635,11 +631,14 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
       writes,
     );
     const preserveSuperseded = superseded.length > 0 || supersededHandover;
-    if (startedAt === null && this.owners.get(projectId) !== 'home' && !preserveSuperseded) {
-      const git = (await this.files.projectFolders(projectId)).find(({ kind }) => kind === 'git');
-      if (!git || (await this.files.folderConfiguration(git.id)).type === 'receiveonly') {
-        this.owners.remember(projectId, record);
-        return false;
+    if (startedAt === null && !preserveSuperseded) {
+      if (verdict !== 'vm_reclaimed' && verdict !== 'vm_moved') return false;
+      if (this.owners.get(projectId) !== 'home') {
+        const git = (await this.files.projectFolders(projectId)).find(({ kind }) => kind === 'git');
+        if (!git || (await this.files.folderConfiguration(git.id)).type === 'receiveonly') {
+          this.owners.commitSettled(projectId, record);
+          return false;
+        }
       }
     }
 
@@ -729,12 +728,13 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
           });
           record = await this.host.gitCoordinatorStatus(remoteId, projectId);
         }
-        if (record.transition) return;
+        const verdict = this.owners.verdict(projectId, record);
+        if (isTransitionVerdict(verdict)) return;
         if (record.owner === 'home') {
-          this.owners.remember(projectId, record);
+          this.owners.commitSettled(projectId, record);
           this.adopt(projectId, remoteId, record);
         } else {
-          await this.stepDown({ ...context, record });
+          await this.stepDown({ ...context, record }, verdict);
         }
         await this.resumeConfirmations(projectId);
         this.recovering.delete(projectId);

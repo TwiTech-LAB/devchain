@@ -126,6 +126,7 @@ describe('Vault v2 end to end', () => {
         setOutputHandler: jest.fn(),
         startStreaming: jest.fn().mockResolvedValue(undefined),
         stopStreaming: jest.fn(),
+        isStreaming: jest.fn().mockReturnValue(false),
       })
       .overrideProvider(VAULT_KEYSTORE)
       .useValue({
@@ -170,8 +171,11 @@ describe('Vault v2 end to end', () => {
        VALUES ('prompt-init', ?, 'Initialize Agent', 'You are {agent_name}.', 'T', 'T')`,
       PROJECT,
     );
-    insert(`INSERT INTO settings (id, key, value, created_at, updated_at)
-            VALUES ('s-init', 'initialSessionPromptId', 'prompt-init', 'T', 'T')`);
+    insert(
+      `INSERT INTO settings (id, key, value, created_at, updated_at)
+       VALUES ('s-init', 'initialSessionPromptIds', ?, 'T', 'T')`,
+      JSON.stringify({ [PROJECT]: 'prompt-init' }),
+    );
 
     expect((await http('POST', '/api/vault/setup', { mode: 'recovery' })).statusCode).toBe(200);
     const coders = [{ projectId: PROJECT, mode: 'families', familySlugs: ['coder'] }];

@@ -69,6 +69,60 @@ describe('ClaudeAdapter', () => {
     });
   });
 
+  describe('ensureProjectSettings', () => {
+    const settingsPath = join('/home/user/project', '.claude', 'settings.local.json');
+    const mockReadFile = readFile as jest.MockedFunction<typeof readFile>;
+    const mockWriteFile = writeFile as jest.MockedFunction<typeof writeFile>;
+
+    beforeEach(() => {
+      mockReadFile.mockReset();
+      mockWriteFile.mockReset();
+    });
+
+    it('adds the DevChain permission and keeps the user rules', async () => {
+      mockReadFile.mockResolvedValue(
+        JSON.stringify({
+          permissions: { allow: ['Bash(ls:*)'], deny: ['Bash(rm:*)'] },
+          model: 'x',
+        }),
+      );
+
+      await adapter.ensureProjectSettings('/home/user/project');
+
+      expect(mockWriteFile).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(mockWriteFile.mock.calls[0][1] as string)).toEqual({
+        permissions: { allow: ['Bash(ls:*)', 'mcp__devchain'], deny: ['Bash(rm:*)'] },
+        model: 'x',
+      });
+    });
+
+    it('creates the file when it does not exist', async () => {
+      mockReadFile.mockRejectedValue(Object.assign(new Error('missing'), { code: 'ENOENT' }));
+
+      await adapter.ensureProjectSettings('/home/user/project');
+
+      expect(mockWriteFile).toHaveBeenCalledWith(
+        settingsPath,
+        expect.stringContaining('"mcp__devchain"'),
+        'utf-8',
+      );
+    });
+
+    it.each([
+      ['not valid JSON', '{"permissions": {"deny": ["Bash(rm:*)"],}}'],
+      ['root is not an object', '[]'],
+      ['"permissions" is not an object', '{"permissions": "deny all"}'],
+      ['"permissions.allow" is not a list', '{"permissions": {"allow": "Bash(ls:*)"}}'],
+    ])('leaves a file that it cannot merge unchanged (%s)', async (reason, content) => {
+      mockReadFile.mockResolvedValue(content);
+
+      await expect(adapter.ensureProjectSettings('/home/user/project')).rejects.toThrow(
+        `${reason}; left unchanged`,
+      );
+      expect(mockWriteFile).not.toHaveBeenCalled();
+    });
+  });
+
   describe('launchInitialPromptBehavior', () => {
     it('exposes preKeys with Enter and preDelayMs of 2000', () => {
       expect(adapter.launchInitialPromptBehavior).toBeDefined();

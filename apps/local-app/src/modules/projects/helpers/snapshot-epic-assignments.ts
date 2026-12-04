@@ -1,5 +1,8 @@
 import { ValidationError } from '../../../common/errors/error-types';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
+import type { Epic } from '../../storage/models/domain.models';
+import { agentNameKey } from '../../storage/models/agent-name-key';
+import { ALL_PROJECT_ROWS } from './project-list-options';
 
 export type SnapshotEpicAssignments = ReadonlyMap<string, string>;
 
@@ -36,32 +39,39 @@ export async function captureSnapshotEpicAssignments(
   return assignments;
 }
 
-export async function restoreSnapshotEpicAssignments(
+type EpicAssignmentUpdate = { epicId: string; agentId: string; version: number };
+
+function collectSnapshotUpdates(
+  epics: Epic[],
+  assignments: SnapshotEpicAssignments,
+  recreatedAgents: ReadonlyMap<string, string>,
+  updates: EpicAssignmentUpdate[],
+): void {
+  for (const epic of epics) {
+    const name = assignments.get(epic.id);
+    if (name === undefined) continue;
+    const agentId = recreatedAgents.get(agentNameKey(name));
+    if (!agentId) {
+      throw new ValidationError(
+        `Cannot restore assignment for epic "${epic.title}". Agent "${name}" is missing from the restored roster.`,
+      );
+    }
+    if (epic.agentId !== agentId) updates.push({ epicId: epic.id, agentId, version: epic.version });
+  }
+}
+
+export function restoreSnapshotEpicAssignmentsInTransaction(
   projectId: string,
   assignments: SnapshotEpicAssignments,
   recreatedAgents: ReadonlyMap<string, string>,
-  storage: EpicReader & Pick<StorageService, 'updateEpic'>,
+  storage: Pick<StorageService, 'listEpicsSync' | 'updateEpicInTransaction'>,
 ) {
-  const updates: Array<{ epicId: string; agentId: string; version: number }> = [];
-  let epicsTotal = 0;
-  for await (const epics of projectEpicPages(projectId, storage)) {
-    epicsTotal += epics.length;
-    for (const epic of epics) {
-      const name = assignments.get(epic.id);
-      if (name === undefined) continue;
-      const agentId = recreatedAgents.get(name.trim().toLowerCase());
-      if (!agentId) {
-        throw new ValidationError(
-          `Cannot restore assignment for epic "${epic.title}". Agent "${name}" is missing from the restored roster.`,
-        );
-      }
-      if (epic.agentId !== agentId)
-        updates.push({ epicId: epic.id, agentId, version: epic.version });
-    }
-  }
-
+  const updates: EpicAssignmentUpdate[] = [];
+  const { items } = storage.listEpicsSync(projectId, ALL_PROJECT_ROWS);
+  const epicsTotal = items.length;
+  collectSnapshotUpdates(items, assignments, recreatedAgents, updates);
   for (const { epicId, agentId, version } of updates) {
-    await storage.updateEpic(epicId, { agentId }, version);
+    storage.updateEpicInTransaction(epicId, { agentId }, version);
   }
   return { epicsTotal, epicsRemapped: updates.length, epicsCleared: 0 };
 }

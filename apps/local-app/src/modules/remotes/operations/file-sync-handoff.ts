@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { GitOwnerStore, type GitOwner } from '../git-owner.store';
 import { hostname } from 'node:os';
 import { AppError } from '../../../common/errors/error-types';
@@ -11,17 +11,15 @@ import {
   ConflictBaselineSchema,
   CONFLICT_BASELINE_MAX,
   RECEIVE_ONLY_SAMPLE_MAX,
+  revertibleReceiveOnlyCount,
   shareFolderIdOf,
   type FolderSyncStatus,
-  type SyncFolderPatch,
-  type SyncStatusOptions,
+  type SyncFolderRequest,
 } from '../../file-sync/file-sync.dto';
 import {
   FileSyncService,
   FileSyncTimeoutError,
   codeFolderId,
-  gitFolderProjectId,
-  projectFolderId,
   projectFolderList,
   senderIndexReached,
   evaluateCompletion,
@@ -33,12 +31,18 @@ import {
 import { FileSyncManagedExclusionsStore } from '../../file-sync/file-sync-managed-exclusions.store';
 import { HomeGitGuardService } from '../../file-sync/home-git-guard.service';
 import { projectRepository } from '../../file-sync/project-repository';
-import { SyncthingRestError } from '../../file-sync/syncthing-rest.client';
 import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
-import { RemoteHostClient, RemoteHostRequestError } from './remote-host.client';
-import type { RemoteOperationStepRun } from './remote-operation.types';
-import type { GitFence } from '../git-coordinator/git-coordinator.dto';
+import { INITIAL_GIT_FENCE, RemoteHostClient } from './remote-host.client';
+import { requireProjectId, type RemoteOperationStepRun } from './remote-operation.types';
+import type { GitCoordinatorRecord, GitFence } from '../git-coordinator/git-coordinator.dto';
 import { HomeGitWriteService } from '../git-writes/home-git-write.service';
+import {
+  FolderPairs,
+  opposite,
+  sharedGitStatus,
+  type FolderPair,
+  type FolderSide,
+} from '../sync/folder-pair';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
 import { deleteSyncthingTempFiles } from './syncthing-temp-cleanup';
 
@@ -55,6 +59,17 @@ const GIT_RECOVERY_PENDING = 'GIT_RECOVERY_PENDING';
 const GIT_RECOVERY_MESSAGE = 'This PC is saving Git work that the VM replaced.';
 const DISCONNECT_RETRY_AFTER_RECOVERY = `${GIT_RECOVERY_MESSAGE} Run the Disconnect again after the recovery finishes.`;
 const CANCEL_DISCONNECT_FOR_RECOVERY = `${GIT_RECOVERY_MESSAGE} Cancel the Disconnect, then try again after the recovery finishes.`;
+const FORCE_SYNC_START_RECOVERY_PENDING = `${GIT_RECOVERY_MESSAGE} Start Force sync again after the recovery finishes. If it never finishes, select Disconnect. If the Disconnect also stops for Git recovery, open it in Activity and select Force disconnect.`;
+const FORCE_SYNC_RECOVERY_PENDING = `${GIT_RECOVERY_MESSAGE} Select Retry after the recovery finishes. If it never finishes, select Force disconnect on the project row.`;
+
+/**
+ * Refuses a Force sync start while Git recovery is pending. No operation exists yet, so the
+ * project row offers only Disconnect. A Disconnect that stops for the same recovery fails, and
+ * its failed operation offers Force disconnect.
+ */
+export function forceSyncStartRecoveryPending(): AppError {
+  return new AppError(FORCE_SYNC_START_RECOVERY_PENDING, GIT_RECOVERY_PENDING, 409);
+}
 
 /** What the file-sync steps keep in `operation.details.fileSync`. */
 export interface FileSyncDetails {
@@ -75,10 +90,9 @@ export class FileSyncNotConnectedError extends AppError {
   }
 }
 
-type Side = 'home' | 'host';
-type Devices = { home: string; host: string };
+type Devices = Record<FolderSide, string>;
 /** How a sync error message names each side. */
-const SIDE_NAMES: Record<Side, string> = { home: 'this PC', host: 'the VM' };
+const SIDE_NAMES: Record<FolderSide, string> = { home: 'this PC', vm: 'the VM' };
 
 /** The receiver's files a copy replaced or deleted. */
 export interface ReplacedReport {
@@ -118,7 +132,7 @@ const SYNC_WAIT: WaitLimit = { timeoutMs: SYNC_TIMEOUT_MS, stall: false };
 /** One copy that rebuilds both indexes of some folders from one side. */
 interface FolderCopy<F extends SyncedFolder> {
   folders: F[];
-  sender: Side;
+  sender: FolderSide;
   /** Creates both sides paused: the sender `sendonly`, the receiver `receiveonly` with a backup. */
   create(folder: F, devices: Devices): Promise<void>;
   wait: WaitLimit;
@@ -159,6 +173,7 @@ export class FileSyncHandoff {
     private readonly processExecutor: ProcessExecutor,
     private readonly gitOwner: GitOwnerStore,
     private readonly homeGit: HomeGitWriteService,
+    @Inject(FolderPairs) private readonly folderPairs: Pick<FolderPairs, 'for'>,
   ) {}
 
   /** Stops an in-flight Connect or Git settlement at its next cancellation boundary. */
@@ -175,6 +190,7 @@ export class FileSyncHandoff {
     this.active.set(run.operation.id, controller);
     try {
       const { remoteId } = run.operation;
+      const pair = this.folderPairs.for(remoteId);
       const ignores = this.syncIgnores(projectId);
       // The persisted step-start marker owns cancellation cleanup even when
       // this request changes hooks but loses its response.
@@ -212,23 +228,24 @@ export class FileSyncHandoff {
           paused: true,
         };
         const mergeCode = merge && folder.kind === 'code';
-        if (mergeCode) await this.fileSync.updateFolder(folder.id, { paused: true });
+        if (mergeCode) await pair.update('home', folder.id, { paused: true });
         else
           await this.fileSync.ensureFolder({
             ...request,
             type: 'sendonly',
-            peerDeviceId: devices.host,
+            peerDeviceId: devices.vm,
           });
-        await this.host.syncFolders(remoteId, {
+        const vmRequest: SyncFolderRequest = {
           ...request,
           type: mergeCode ? 'sendreceive' : 'receiveonly',
           peerDeviceId: devices.home,
-        });
+        };
+        await this.createVmFolder(remoteId, vmRequest, INITIAL_GIT_FENCE);
       }
       if (merge) {
-        await this.host.syncFolderType(remoteId, codeId, { paused: false });
-        await this.host.syncScan(remoteId, codeId);
-        await this.waitHostIdle(remoteId, codeId, controller.signal);
+        await pair.update('vm', codeId, { paused: false });
+        await pair.scan('vm', codeId);
+        await this.waitVmIdle(pair, codeId, controller.signal);
         if (
           run.details.vmEdits === undefined &&
           run.details.fileSyncConflictBaseline === undefined
@@ -261,11 +278,11 @@ export class FileSyncHandoff {
           ignores,
           paused: true,
           type: 'sendreceive',
-          peerDeviceId: devices.host,
+          peerDeviceId: devices.vm,
         });
       }
-      await this.unpauseAll(remoteId, folders);
-      await this.waitAll(run, folders, {
+      await this.unpauseAll(pair, folders);
+      await this.waitAll(run, pair, folders, {
         sender: 'home',
         devices,
         symmetricCode: merge,
@@ -319,40 +336,23 @@ export class FileSyncHandoff {
   async flipToHost(run: RemoteOperationStepRun, projectId: string): Promise<void> {
     const { remoteId } = run.operation;
     const folders = await this.fileSync.projectFolders(projectId);
-    await this.hostDirections(remoteId, folders, 'vm', false);
+    await this.hostDirections(this.folderPairs.for(remoteId), folders, 'vm', false);
     if (folders.some((folder) => folder.kind === 'git')) {
       const guardWarning = await this.guard.install(projectId, remoteId);
       if (guardWarning) await run.progress({ guardWarning });
     }
   }
 
-  async flipGit(run: RemoteOperationStepRun, projectId: string, owner: GitOwner): Promise<void> {
-    const { remoteId } = run.operation;
-    const folderId = projectFolderId(projectId, 'git');
-    const ignores = gitIgnores(true);
-    if (owner === 'home') {
-      await this.update('host', remoteId, folderId, { type: 'receiveonly', ignores });
-      await this.fileSync.updateFolder(folderId, { type: 'sendonly', ignores });
-    } else {
-      await this.fileSync.updateFolder(folderId, { type: 'receiveonly', ignores });
-      await this.update('host', remoteId, folderId, { type: 'sendonly', ignores });
-    }
-    this.gitOwner.set(projectId, owner);
-    await this.update('host', remoteId, folderId, { paused: false });
-    await this.fileSync.updateFolder(folderId, { paused: false });
-  }
-
   /** Rebuilds both indexes from the selected source; Retry repeats the whole copy. */
   async forceCopy(
     run: RemoteOperationStepRun,
     projectId: string,
-    source: 'home' | 'vm',
+    sender: FolderSide,
     kinds: readonly ProjectFolder['kind'][],
   ): Promise<void> {
     const { remoteId, id: operationId } = run.operation;
     const folders = projectFolderList(projectId, kinds);
-    const sender: Side = source === 'home' ? 'home' : 'host';
-    const receiver: Side = sender === 'home' ? 'host' : 'home';
+    const receiver = opposite(sender);
     const backups: ForceSyncDetails['backups'] = [];
     for (const folder of folders) {
       const request = { projectId, kind: folder.kind, forceCopy: { operationId } };
@@ -360,13 +360,14 @@ export class FileSyncHandoff {
         receiver === 'home'
           ? await this.fileSync.forceCopyBackup(request)
           : await this.host.syncForceCopyBackup(remoteId, request);
-      backups.push({ side: receiver === 'home' ? 'home' : 'vm', kind: folder.kind, path });
+      backups.push({ side: receiver, kind: folder.kind, path });
     }
     await this.forceProgress(run, { backups, verified: false });
-    await this.followVmGit(remoteId, projectId);
+    await this.followVmGit(remoteId, projectId, { forceSync: true });
     await this.guard.remove(projectId, { refreshIndex: false });
     await this.host.removeGitGuard(remoteId, projectId, {}, this.gitOwner.fence(projectId));
     const ignores = this.syncIgnores(projectId);
+    await run.progress({ forceSyncSharesMayBeRemoved: true }, { durable: true });
     await this.copyFolders(run, {
       folders,
       sender,
@@ -380,19 +381,16 @@ export class FileSyncHandoff {
         await this.fileSync.ensureFolder({
           ...request,
           type: sender === 'home' ? 'sendonly' : 'receiveonly',
-          peerDeviceId: devices.host,
+          peerDeviceId: devices.vm,
           ...(receiver === 'home' && { forceCopy: { operationId } }),
         });
-        await this.host.syncFolders(
-          remoteId,
-          {
-            ...request,
-            type: sender === 'host' ? 'sendonly' : 'receiveonly',
-            peerDeviceId: devices.home,
-            ...(receiver === 'host' && { forceCopy: { operationId } }),
-          },
-          ...this.gitFence(folder.id),
-        );
+        const vmRequest: SyncFolderRequest = {
+          ...request,
+          type: sender === 'vm' ? 'sendonly' : 'receiveonly',
+          peerDeviceId: devices.home,
+          ...(receiver === 'vm' && { forceCopy: { operationId } }),
+        };
+        await this.createVmFolder(remoteId, vmRequest);
       },
       wait: SYNC_WAIT,
       earlier: this.forceDetails(run).replaced as ForceSyncDetails['replaced'],
@@ -424,7 +422,7 @@ export class FileSyncHandoff {
         sender: 'home',
         create: async (_folder, devices) => {
           await this.fileSync.ensureShareFolder(
-            { ...request, type: 'sendonly', peerDeviceId: devices.host },
+            { ...request, type: 'sendonly', peerDeviceId: devices.vm },
             { createMissing: false },
           );
           const created = await this.host.syncShareFolder(remoteId, {
@@ -473,10 +471,10 @@ export class FileSyncHandoff {
     });
     assertSameShare(created.id, folderId);
     await this.fileSync.ensureShareFolder(
-      { ...request, peerDeviceId: devices.host },
+      { ...request, peerDeviceId: devices.vm },
       { createMissing: false },
     );
-    await this.unpauseAll(remoteId, [{ id: folderId, kind: 'share' }]);
+    await this.unpauseAll(this.folderPairs.for(remoteId), [{ id: folderId, kind: 'share' }]);
   }
 
   /**
@@ -484,10 +482,11 @@ export class FileSyncHandoff {
    * removed; the next share of the path removes it first.
    */
   async removeShare(remoteId: string, shareId: string): Promise<string | null> {
+    const pair = this.folderPairs.for(remoteId);
     const folderId = shareFolderIdOf(shareId);
-    await this.fileSync.removeFolder(folderId);
+    await pair.remove('home', folderId);
     try {
-      await this.host.syncRemoveFolder(remoteId, folderId);
+      await pair.remove('vm', folderId);
       return null;
     } catch (error) {
       logger.warn({ remoteId, folderId }, 'Remote share folder was not removed');
@@ -496,8 +495,8 @@ export class FileSyncHandoff {
   }
 
   /**
-   * The shared copy order. Removing both folders first drops the old Syncthing indexes. Revert
-   * on the receiver happens only after the source index reached it (`waitAll`).
+   * Removing both folders first drops the old Syncthing indexes. The fresh source index must
+   * reach the receiver before Override.
    */
   private async copyFolders<F extends SyncedFolder>(
     run: RemoteOperationStepRun,
@@ -505,43 +504,28 @@ export class FileSyncHandoff {
   ): Promise<void> {
     const { remoteId } = run.operation;
     const { folders, sender, signal } = copy;
-    const receiver: Side = sender === 'home' ? 'host' : 'home';
+    const pair = this.folderPairs.for(remoteId);
+    const receiver = opposite(sender);
     for (const folder of folders) {
-      for (const side of ['home', 'host'] as const) {
-        try {
-          if (side === 'home') await this.fileSync.removeFolder(folder.id);
-          else await this.host.syncRemoveFolder(remoteId, folder.id, ...this.gitFence(folder.id));
-        } catch (error) {
-          if (
-            !(
-              (error instanceof SyncthingRestError || error instanceof RemoteHostRequestError) &&
-              error.status === 404
-            )
-          )
-            throw error;
-        }
-      }
+      await pair.remove('home', folder.id);
+      await pair.remove('vm', folder.id);
     }
     const devices = await this.pair(remoteId, signal);
     for (const folder of folders) await copy.create(folder, devices);
-    await this.unpauseAll(remoteId, folders);
+    await this.unpauseAll(pair, folders);
     for (const folder of folders) {
       await Promise.all([
-        this.scan(sender, remoteId, folder.id, signal),
-        this.scan(receiver, remoteId, folder.id, signal),
+        pair.scan(sender, folder.id, { signal }),
+        pair.scan(receiver, folder.id, { signal }),
       ]);
     }
     for (const folder of folders) {
-      await this.waitBarrier(remoteId, folder.id, sender, copy.wait, signal);
-      if (sender === 'home') await this.fileSync.override(folder.id);
-      else await this.host.syncOverride(remoteId, folder.id, ...this.gitFence(folder.id));
+      await this.waitBarrier(pair, folder.id, sender, copy.wait, signal);
+      await pair.override(sender, folder.id);
     }
     const replaced: ReplacedReport = { count: 0, sample: [] };
     for (const folder of folders) {
-      const changed =
-        receiver === 'home'
-          ? await this.fileSync.localChanges(folder.id)
-          : await this.host.syncLocalChanges(remoteId, folder.id);
+      const changed = await pair.localChanges(receiver, folder.id);
       replaced.count += changed.count;
       replaced.sample.push(
         ...changed.sample
@@ -561,11 +545,9 @@ export class FileSyncHandoff {
     await copy.record(replaced);
     let waitError: unknown;
     try {
-      await this.waitAll(run, folders, {
+      await this.waitAll(run, pair, folders, {
         sender,
         devices,
-        symmetricCode: false,
-        requireNoReceiveOnlyChanges: true,
         wait: copy.wait,
         signal,
       });
@@ -573,7 +555,15 @@ export class FileSyncHandoff {
       waitError = error;
     }
     signal?.throwIfAborted();
-    await this.verifyCopy(remoteId, folders, sender, devices, copy.label);
+    // After a failed wait, one read is enough to report what is wrong.
+    await this.verifyCopy(
+      pair,
+      folders,
+      sender,
+      devices,
+      copy.label,
+      waitError ? undefined : { timeoutMs: copy.wait.timeoutMs, signal },
+    );
     if (waitError) throw waitError;
   }
 
@@ -586,7 +576,7 @@ export class FileSyncHandoff {
     if (this.forceDetails(run).verified !== true)
       throw new AppError('Force sync has not verified the copy.', 'FORCE_SYNC_NOT_VERIFIED', 409);
     const { remoteId } = run.operation;
-    const owner = await this.followVmGit(remoteId, projectId);
+    const owner = await this.followVmGit(remoteId, projectId, { forceSync: true });
     const devices = await this.pair(remoteId);
     const folders = projectFolderList(projectId, kinds);
     const ignores = this.syncIgnores(projectId);
@@ -602,19 +592,15 @@ export class FileSyncHandoff {
           ...request,
           type:
             folder.kind === 'code' ? 'sendreceive' : owner === 'home' ? 'sendonly' : 'receiveonly',
-          peerDeviceId: devices.host,
+          peerDeviceId: devices.vm,
         });
       const ensureHost = () =>
-        this.host.syncFolders(
-          remoteId,
-          {
-            ...request,
-            type:
-              folder.kind === 'code' ? 'sendreceive' : owner === 'vm' ? 'sendonly' : 'receiveonly',
-            peerDeviceId: devices.home,
-          },
-          ...this.gitFence(folder.id),
-        );
+        this.createVmFolder(remoteId, {
+          ...request,
+          type:
+            folder.kind === 'code' ? 'sendreceive' : owner === 'vm' ? 'sendonly' : 'receiveonly',
+          peerDeviceId: devices.home,
+        });
       if (folder.kind === 'git' && owner === 'home') {
         await ensureHost();
         await ensureHome();
@@ -623,7 +609,7 @@ export class FileSyncHandoff {
         await ensureHost();
       }
     }
-    await this.unpauseAll(remoteId, folders);
+    await this.unpauseAll(this.folderPairs.for(remoteId), folders);
     if (kinds.includes('git')) {
       if (owner === 'vm') {
         const guardWarning = await this.guard.install(projectId, remoteId);
@@ -669,20 +655,20 @@ export class FileSyncHandoff {
   }
 
   private async waitBarrier(
-    remoteId: string,
+    pair: FolderPair,
     folderId: string,
-    sender: Side,
+    sender: FolderSide,
     wait: WaitLimit,
     signal?: AbortSignal,
   ): Promise<void> {
-    const receiver = sender === 'home' ? 'host' : 'home';
+    const receiver = opposite(sender);
     let deadline = Date.now() + wait.timeoutMs;
     let seen: string | null = null;
     for (;;) {
       signal?.throwIfAborted();
       const [source, target] = await Promise.all([
-        this.status(sender, remoteId, folderId),
-        this.status(receiver, remoteId, folderId),
+        pair.status(sender, folderId),
+        pair.status(receiver, folderId),
       ]);
       if (senderIndexReached(source, target)) return;
       const position = [
@@ -703,21 +689,38 @@ export class FileSyncHandoff {
     }
   }
 
+  /**
+   * Checks each folder once both sides are idle. A scan or pull that starts after the wait (Git
+   * folders rescan every 10 s) is read again until `settle` runs out; then the last read decides.
+   */
   private async verifyCopy(
-    remoteId: string,
+    pair: FolderPair,
     folders: SyncedFolder[],
-    sender: Side,
+    sender: FolderSide,
     devices: Devices,
     label: string,
+    settle?: { timeoutMs: number; signal?: AbortSignal },
   ): Promise<void> {
-    const receiver: Side = sender === 'home' ? 'host' : 'home';
+    const receiver = opposite(sender);
+    const deadline = settle ? Date.now() + settle.timeoutMs : 0;
     const problems: string[] = [];
     const failedFiles: string[] = [];
     for (const folder of folders) {
-      const [source, target] = await Promise.all([
-        this.status(sender, remoteId, folder.id, devices[receiver], { allErrors: true }),
-        this.status(receiver, remoteId, folder.id, undefined, { allErrors: true }),
-      ]);
+      const read = () =>
+        Promise.all([
+          pair.status(sender, folder.id, { peer: devices[receiver], allErrors: true }),
+          pair.status(receiver, folder.id, { allErrors: true }),
+        ]);
+      let [source, target] = await read();
+      while (
+        settle &&
+        (source.state !== 'idle' || target.state !== 'idle') &&
+        Date.now() < deadline
+      ) {
+        await sleep(POLL_MS);
+        settle.signal?.throwIfAborted();
+        [source, target] = await read();
+      }
       const targetErrors = forceErrors(target);
       failedFiles.push(
         ...targetErrors.failures
@@ -726,7 +729,7 @@ export class FileSyncHandoff {
       );
       if (
         !evaluateCompletion(source, target).done ||
-        target.receiveOnlyChangedFiles !== 0 ||
+        revertibleReceiveOnlyCount(target) !== 0 ||
         forceErrors(source).failed ||
         targetErrors.failed
       ) {
@@ -751,9 +754,8 @@ export class FileSyncHandoff {
     remoteId: string,
     detaching: boolean,
   ): Promise<void> {
-    const folders = await this.fileSync.projectFolders(projectId);
-    if (!folders.some(({ kind }) => kind === 'git')) return;
-    const record = await this.host.gitCoordinatorStatus(remoteId, projectId);
+    const record = await sharedGitStatus(this.fileSync, this.host, projectId, remoteId);
+    if (!record) return;
     if (!detaching) {
       try {
         await this.homeGit.stepDownIfReclaimed(projectId, remoteId);
@@ -776,6 +778,7 @@ export class FileSyncHandoff {
   /** Disconnect preserves both code copies; only receive-only git changes may be reverted. */
   async final(run: RemoteOperationStepRun, projectId: string): Promise<void> {
     const { remoteId } = run.operation;
+    const pair = this.folderPairs.for(remoteId);
     const folders = await this.fileSync.projectFolders(projectId);
     const owner = folders.some((folder) => folder.kind === 'git')
       ? await this.settleVmGit(run, projectId)
@@ -792,22 +795,18 @@ export class FileSyncHandoff {
         paused: true,
       };
       const ensureHost = () =>
-        this.host.syncFolders(
-          remoteId,
-          {
-            ...request,
-            type:
-              folder.kind === 'code' ? 'sendreceive' : owner === 'vm' ? 'sendonly' : 'receiveonly',
-            peerDeviceId: devices.home,
-          },
-          ...this.gitFence(folder.id),
-        );
+        this.createVmFolder(remoteId, {
+          ...request,
+          type:
+            folder.kind === 'code' ? 'sendreceive' : owner === 'vm' ? 'sendonly' : 'receiveonly',
+          peerDeviceId: devices.home,
+        });
       const ensureHome = () =>
         this.fileSync.ensureFolder({
           ...request,
           type:
             folder.kind === 'code' ? 'sendreceive' : owner === 'home' ? 'sendonly' : 'receiveonly',
-          peerDeviceId: devices.host,
+          peerDeviceId: devices.vm,
         });
       if (folder.kind === 'git' && owner === 'vm') {
         await ensureHome();
@@ -817,9 +816,9 @@ export class FileSyncHandoff {
         await ensureHome();
       }
     }
-    await this.unpauseAll(remoteId, folders);
-    await this.waitAll(run, folders, {
-      sender: (folder) => (folder.kind === 'git' && owner === 'home' ? 'home' : 'host'),
+    await this.unpauseAll(pair, folders);
+    await this.waitAll(run, pair, folders, {
+      sender: (folder) => (folder.kind === 'git' ? owner : 'vm'),
       devices,
       symmetricCode: true,
     });
@@ -832,14 +831,14 @@ export class FileSyncHandoff {
    */
   async flipToHome(run: RemoteOperationStepRun, projectId: string, force: boolean): Promise<void> {
     const { remoteId } = run.operation;
+    const pair = this.folderPairs.for(remoteId);
     const folders = await this.fileSync.projectFolders(projectId);
     if (!force && folders.some((folder) => folder.kind === 'git'))
       await this.followVmGit(remoteId, projectId);
+    const options = { force, missingOk: true };
     for (const folder of folders) {
-      if (!force) {
-        await this.update('host', remoteId, folder.id, { type: 'receiveonly', paused: true });
-      }
-      await this.update('home', remoteId, folder.id, { type: 'sendonly', paused: true });
+      await pair.update('vm', folder.id, { type: 'receiveonly', paused: true }, options);
+      await pair.update('home', folder.id, { type: 'sendonly', paused: true }, options);
     }
     if (force) {
       await run.progress({
@@ -868,15 +867,16 @@ export class FileSyncHandoff {
    * Returns why the remote's folders could not be removed, if they could not.
    */
   async removeFolders(remoteId: string, projectId: string): Promise<string | null> {
+    const pair = this.folderPairs.for(remoteId);
     const folders = projectFolderList(projectId);
     // The VM never owned git before bind_remote, so home's index is still its own.
     await this.guard.remove(projectId, { refreshIndex: false });
     for (const folder of folders) {
-      await this.fileSync.removeFolder(folder.id);
+      await pair.remove('home', folder.id);
     }
     try {
       for (const folder of folders) {
-        await this.host.syncRemoveFolder(remoteId, folder.id, ...this.gitFence(folder.id));
+        await pair.remove('vm', folder.id);
       }
       return null;
     } catch (error) {
@@ -892,7 +892,7 @@ export class FileSyncHandoff {
       force || !folders.some((folder) => folder.kind === 'git')
         ? this.gitOwner.get(projectId)
         : await this.followVmGit(remoteId, projectId);
-    await this.hostDirections(remoteId, folders, owner, force, false);
+    await this.hostDirections(this.folderPairs.for(remoteId), folders, owner, force, false);
     if (folders.some((folder) => folder.kind === 'git')) {
       let guardWarning: string | null = null;
       if (owner === 'vm') guardWarning = await this.guard.reinstall(projectId, remoteId);
@@ -912,30 +912,24 @@ export class FileSyncHandoff {
   }
 
   private async hostDirections(
-    remoteId: string,
+    pair: FolderPair,
     folders: ProjectFolder[],
     owner: GitOwner,
     force: boolean,
     paused?: boolean,
   ): Promise<void> {
+    const options = { force, missingOk: true };
+    const pause = paused === undefined ? {} : { paused };
     for (const folder of folders) {
-      const pause = paused === undefined ? {} : { paused };
       if (folder.kind === 'git') {
         const ignores = gitIgnores(true);
-        const receiver = owner === 'vm' ? 'home' : 'host';
-        const sender = owner === 'vm' ? 'host' : 'home';
-        if (receiver === 'home' || !force)
-          await this.update(receiver, remoteId, folder.id, {
-            type: 'receiveonly',
-            ignores,
-            ...pause,
-          });
-        if (sender === 'home' || !force)
-          await this.update(sender, remoteId, folder.id, { type: 'sendonly', ignores, ...pause });
+        const receiver = opposite(owner);
+        await pair.update(receiver, folder.id, { type: 'receiveonly', ignores, ...pause }, options);
+        await pair.update(owner, folder.id, { type: 'sendonly', ignores, ...pause }, options);
       } else {
-        if (!force)
-          await this.update('host', remoteId, folder.id, { type: 'sendreceive', ...pause });
-        await this.update('home', remoteId, folder.id, { type: 'sendreceive', ...pause });
+        const patch = { type: 'sendreceive' as const, ...pause };
+        await pair.update('vm', folder.id, patch, options);
+        await pair.update('home', folder.id, patch, options);
       }
     }
   }
@@ -943,6 +937,16 @@ export class FileSyncHandoff {
   async forcedLoss(projectId: string): Promise<FileSyncLoss> {
     const folders = await this.fileSync.projectNeed(projectId);
     return folders ? { folders } : 'unknown';
+  }
+
+  private createVmFolder(remoteId: string, request: SyncFolderRequest, gitFence?: GitFence) {
+    return request.kind === 'git'
+      ? this.host.syncFolders(
+          remoteId,
+          { ...request, kind: 'git' },
+          gitFence ?? this.gitOwner.fence(request.projectId),
+        )
+      : this.host.syncFolders(remoteId, { ...request, kind: 'code' });
   }
 
   private syncIgnores(projectId: string): string[] {
@@ -976,26 +980,22 @@ export class FileSyncHandoff {
       if (Date.now() >= deadline) throw new FileSyncNotConnectedError(host.address);
       await sleep(POLL_MS);
     }
-    return { home: home.deviceId, host: host.deviceId };
+    return { home: home.deviceId, vm: host.deviceId };
   }
 
   /** Starts both sides of every folder; each side already has its type. */
-  private async unpauseAll(remoteId: string, folders: SyncedFolder[]): Promise<void> {
+  private async unpauseAll(pair: FolderPair, folders: SyncedFolder[]): Promise<void> {
     for (const folder of folders) {
-      await this.update('host', remoteId, folder.id, { paused: false });
-      await this.update('home', remoteId, folder.id, { paused: false });
+      await pair.update('vm', folder.id, { paused: false }, { missingOk: true });
+      await pair.update('home', folder.id, { paused: false }, { missingOk: true });
     }
   }
 
-  private async waitHostIdle(
-    remoteId: string,
-    folderId: string,
-    signal: AbortSignal,
-  ): Promise<void> {
+  private async waitVmIdle(pair: FolderPair, folderId: string, signal: AbortSignal): Promise<void> {
     const deadline = Date.now() + SYNC_TIMEOUT_MS;
     for (;;) {
       signal.throwIfAborted();
-      const status = await this.host.syncStatus(remoteId, folderId);
+      const status = await pair.status('vm', folderId);
       signal.throwIfAborted();
       if (status.error || status.errors)
         throw new FileSyncTimeoutError(folderId, null, status.error ?? 'VM scan failed');
@@ -1008,17 +1008,16 @@ export class FileSyncHandoff {
 
   private async waitAll(
     run: RemoteOperationStepRun,
+    pair: FolderPair,
     folders: SyncedFolder[],
     options: {
-      sender: Side | ((folder: SyncedFolder) => Side);
+      sender: FolderSide | ((folder: SyncedFolder) => FolderSide);
       devices: Devices;
       symmetricCode?: boolean;
-      requireNoReceiveOnlyChanges?: boolean;
       wait?: WaitLimit;
       signal?: AbortSignal;
     },
   ): Promise<void> {
-    const { remoteId } = run.operation;
     const progress: Record<string, SyncProgress> = {};
     const report = () => run.progress({ fileSync: { folders: { ...progress } } });
     for (const folder of folders) {
@@ -1034,33 +1033,26 @@ export class FileSyncHandoff {
         try {
           const sender =
             typeof options.sender === 'function' ? options.sender(folder) : options.sender;
-          const receiver: Side = sender === 'home' ? 'host' : 'home';
+          const receiver = opposite(sender);
           const receiverDevice = options.devices[receiver];
           const symmetric = options.symmetricCode === true && folder.kind === 'code';
           await Promise.all([
-            this.scan(sender, remoteId, folder.id, options.signal),
-            ...(symmetric ? [this.scan(receiver, remoteId, folder.id)] : []),
+            pair.scan(sender, folder.id, { signal: options.signal }),
+            ...(symmetric ? [pair.scan(receiver, folder.id)] : []),
           ]);
           progress[folder.id] = await this.fileSync.waitForComplete(folder.id, {
             symmetric,
-            requireNoReceiveOnlyChanges: options.requireNoReceiveOnlyChanges,
-            sender: () => this.status(sender, remoteId, folder.id, receiverDevice),
+            requireNoReceiveOnlyChanges: !symmetric,
+            sender: () => pair.status(sender, folder.id, { peer: receiverDevice }),
             receiver: async () => {
-              const status = await this.status(
-                receiver,
-                remoteId,
-                folder.id,
-                symmetric ? options.devices[sender] : undefined,
-              );
-              if (!symmetric && status.receiveOnlyChangedFiles > 0) {
+              const receiverStatus = await pair.status(receiver, folder.id, {
+                peer: symmetric ? options.devices[sender] : undefined,
+              });
+              if (!symmetric) {
                 signal.throwIfAborted();
-                const source = await this.status(sender, remoteId, folder.id);
-                signal.throwIfAborted();
-                // Reverting before the source index arrives would delete every local file.
-                if (senderIndexReached(source, status))
-                  await this.revert(receiver, remoteId, folder.id);
+                await pair.revertReceiver(receiver, folder.id, { receiverStatus, stop: signal });
               }
-              return status;
+              return receiverStatus;
             },
             timeoutMs: (options.wait ?? SYNC_WAIT).timeoutMs,
             stallTimeout: (options.wait ?? SYNC_WAIT).stall,
@@ -1081,76 +1073,78 @@ export class FileSyncHandoff {
     await report();
   }
 
-  private async update(
-    side: Side,
+  /**
+   * Refuses a started Force sync while Git recovery is pending. A failed Force sync shows Force
+   * disconnect on the project row. The start refuses with `forceSyncStartRecoveryPending`.
+   */
+  async assertForceSyncRecoveryComplete(
     remoteId: string,
-    folderId: string,
-    patch: SyncFolderPatch,
+    projectId: string,
+    record: GitCoordinatorRecord,
   ): Promise<void> {
-    try {
-      if (side === 'home') await this.fileSync.updateFolder(folderId, patch);
-      else await this.host.syncFolderType(remoteId, folderId, patch, ...this.gitFence(folderId));
-    } catch (error) {
-      if (
-        (error instanceof SyncthingRestError || error instanceof RemoteHostRequestError) &&
-        error.status === 404
-      )
-        return;
-      throw error;
+    if (await this.homeGit.hasPendingRecovery(projectId, remoteId, record))
+      throw new AppError(FORCE_SYNC_RECOVERY_PENDING, GIT_RECOVERY_PENDING, 409);
+  }
+
+  async prepareForceSyncGit(run: RemoteOperationStepRun): Promise<void> {
+    const { remoteId } = run.operation;
+    const projectId = requireProjectId(run.operation);
+    let record =
+      run.details.gitAdmissionClosed === true
+        ? await this.host.gitCoordinatorRecord(remoteId, projectId)
+        : null;
+    if (!record?.closed) {
+      await this.closeVmGitAdmission(run, projectId);
+      record = await this.host.gitCoordinatorRecord(remoteId, projectId);
     }
-  }
-
-  private status(
-    side: Side,
-    remoteId: string,
-    folderId: string,
-    peerDeviceId?: string,
-    options?: SyncStatusOptions,
-  ): Promise<FolderSyncStatus> {
-    if (options)
-      return side === 'home'
-        ? this.fileSync.status(folderId, peerDeviceId, options)
-        : this.host.syncStatus(remoteId, folderId, peerDeviceId, options);
-    return side === 'home'
-      ? this.fileSync.status(folderId, peerDeviceId)
-      : this.host.syncStatus(remoteId, folderId, peerDeviceId);
-  }
-
-  /** Only the home scan takes a cancel signal; the host side scans through the host routes. */
-  private scan(
-    side: Side,
-    remoteId: string,
-    folderId: string,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    return side === 'home'
-      ? this.fileSync.rescan(folderId, signal)
-      : this.host.syncScan(remoteId, folderId, ...this.gitFence(folderId));
-  }
-
-  private revert(side: Side, remoteId: string, folderId: string): Promise<void> {
-    return side === 'home'
-      ? this.fileSync.revertLocalChanges(folderId)
-      : this.host.syncRevert(remoteId, folderId, ...this.gitFence(folderId));
-  }
-
-  /** VM Git-folder calls carry the cached generation, so a VM that moved on refuses them. */
-  private gitFence(folderId: string): [] | [GitFence] {
-    const projectId = gitFolderProjectId(folderId);
-    return projectId === null ? [] : [this.gitOwner.fence(projectId)];
+    const deadline = Date.now() + GIT_SETTLE_TIMEOUT_MS;
+    while (
+      (Object.keys(record.vmHolds).length || record.transition?.kind === 'reclaim') &&
+      Date.now() < deadline
+    ) {
+      await sleep(POLL_MS);
+      record = await this.host.gitCoordinatorRecord(remoteId, projectId);
+    }
+    if (Object.keys(record.vmHolds).length)
+      throw new AppError(
+        'Git commands are still running on the VM. Retry Force sync after they finish.',
+        'GIT_STILL_BUSY',
+        409,
+      );
+    this.assertVmGitSettled(record);
+    await this.assertForceSyncRecoveryComplete(remoteId, projectId, record);
   }
 
   /** Takes the owner from the VM record, which must not be mid-transition. */
-  private async followVmGit(remoteId: string, projectId: string): Promise<GitOwner> {
-    const record = await this.host.gitCoordinatorStatus(remoteId, projectId);
+  private async followVmGit(
+    remoteId: string,
+    projectId: string,
+    { forceSync = false } = {},
+  ): Promise<GitOwner> {
+    const record = await (forceSync
+      ? this.host.gitCoordinatorRecord(remoteId, projectId)
+      : this.host.gitCoordinatorStatus(remoteId, projectId));
+    this.assertVmGitSettled(record);
+    if (forceSync) await this.assertForceSyncRecoveryComplete(remoteId, projectId, record);
+    this.gitOwner.commitSettled(projectId, record);
+    return record.owner;
+  }
+
+  private assertVmGitSettled(record: GitCoordinatorRecord): void {
     if (record.transition)
       throw new AppError(
         'Git is moving between this PC and the VM. Retry after the move finishes.',
         'GIT_TRANSITION_PENDING',
         409,
       );
-    this.gitOwner.remember(projectId, record);
-    return record.owner;
+  }
+
+  private async closeVmGitAdmission(
+    run: RemoteOperationStepRun,
+    projectId: string,
+  ): Promise<GitCoordinatorRecord> {
+    await run.progress({ gitAdmissionClosed: true }, { durable: true });
+    return this.host.gitCoordinatorClose(run.operation.remoteId, projectId);
   }
 
   /**
@@ -1159,8 +1153,7 @@ export class FileSyncHandoff {
    */
   private async settleVmGit(run: RemoteOperationStepRun, projectId: string): Promise<GitOwner> {
     const { remoteId } = run.operation;
-    await run.progress({ gitAdmissionClosed: true }, { durable: true });
-    let record = await this.host.gitCoordinatorClose(remoteId, projectId);
+    let record = await this.closeVmGitAdmission(run, projectId);
     const deadline = Date.now() + GIT_SETTLE_TIMEOUT_MS;
     for (;;) {
       const busy = [
@@ -1180,7 +1173,7 @@ export class FileSyncHandoff {
     }
     if (await this.homeGit.hasPendingRecovery(projectId, remoteId, record))
       throw new AppError(CANCEL_DISCONNECT_FOR_RECOVERY, GIT_RECOVERY_PENDING, 409);
-    this.gitOwner.remember(projectId, record);
+    this.gitOwner.commitSettled(projectId, record);
     return record.owner;
   }
 }
@@ -1193,6 +1186,17 @@ function assertSameShare(created: string, expected: string): void {
       'SHARE_FOLDER_ID_MISMATCH',
       409,
     );
+}
+
+/** Ends the reopen obligation that `closeVmGitAdmission` records: reopens VM Git, then clears it. */
+export async function reopenVmGitAdmission(
+  host: Pick<RemoteHostClient, 'gitCoordinatorReopen'>,
+  operation: RemoteOperationStepRun['operation'],
+  details: Record<string, unknown>,
+): Promise<void> {
+  if (details.gitAdmissionClosed !== true) return;
+  await host.gitCoordinatorReopen(operation.remoteId, requireProjectId(operation));
+  details.gitAdmissionClosed = false;
 }
 
 function sleep(ms: number): Promise<void> {

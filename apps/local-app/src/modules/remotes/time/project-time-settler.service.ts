@@ -37,7 +37,7 @@ export class ProjectTimeSettler {
       finalizedBatchIds: [],
       cancelledBatchIds: [],
     };
-    const { trackingStartedAt, idleTimeoutMs } = this.store.readActivationSettings();
+    const { trackingStartedAt } = this.store.readActivationSettings();
     // Accounting never ran on this instance: there is nothing to settle.
     if (!trackingStartedAt) return settlement;
 
@@ -47,7 +47,6 @@ export class ProjectTimeSettler {
       const pass = await this.store.settleProjectTime({
         projectId,
         trackingStartedAt,
-        idleTimeoutMs,
         deliveryKey: EPIC_TIME_DELIVERY_KEY,
         force,
       });

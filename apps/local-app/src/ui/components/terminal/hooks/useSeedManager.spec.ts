@@ -128,7 +128,14 @@ describe('useSeedManager', () => {
       pump.write('1234567890');
       pump.write('overflow');
       pump.write('overflow2');
-      result.current.handleSeedChunk({ chunk: 0, totalChunks: 1, data: 'replace' });
+      result.current.handleSeedChunk({
+        chunk: 0,
+        totalChunks: 1,
+        data: 'replace',
+        sequenceEpoch: 'epoch-A',
+        recoveryEpoch: 1,
+        capturedSequence: 4,
+      });
     });
 
     expect(pump.getSnapshot().status).toBe('recovering');
@@ -153,7 +160,14 @@ describe('useSeedManager', () => {
     act(() => {
       result.current.handleSeedChunk({ chunk: 0, totalChunks: 1, data: 'initial' });
       result.current.prepareForResync();
-      result.current.handleSeedChunk({ chunk: 0, totalChunks: 1, data: 'fresh' });
+      result.current.handleSeedChunk({
+        chunk: 0,
+        totalChunks: 1,
+        data: 'fresh',
+        sequenceEpoch: 'epoch-A',
+        recoveryEpoch: 1,
+        capturedSequence: 4,
+      });
     });
 
     expect(mockTerminal.write.mock.calls.map(([data]) => data)).toEqual([
@@ -331,6 +345,7 @@ describe('useSeedManager', () => {
             chunk,
             totalChunks: 5,
             data: 'partial-' + chunk,
+            sequenceEpoch: 'epoch-A',
             recoveryEpoch: 4,
             capturedSequence: 17,
           });
@@ -343,7 +358,7 @@ describe('useSeedManager', () => {
       expect(pump.getSnapshot().status).toBe('recovering');
       expect(expectingSeedRef.current).toBe(true);
       expect(onRecoveryTimeout).toHaveBeenCalledWith(
-        { sessionId: 'recovery-timeout-session', recoveryEpoch: 4 },
+        { sessionId: 'recovery-timeout-session', sequenceEpoch: 'epoch-A', recoveryEpoch: 4 },
         true,
       );
       expect(mockDispatch).toHaveBeenCalledWith({ type: 'SEED_TIMEOUT' });
@@ -358,6 +373,7 @@ describe('useSeedManager', () => {
           chunk: 0,
           totalChunks: 2,
           data: 'stale-0',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 4,
           capturedSequence: 17,
         });
@@ -368,6 +384,7 @@ describe('useSeedManager', () => {
           chunk: 1,
           totalChunks: 2,
           data: 'stale-1',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 4,
           capturedSequence: 17,
         });
@@ -381,6 +398,7 @@ describe('useSeedManager', () => {
           chunk: 0,
           totalChunks: 1,
           data: 'fresh-snapshot',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 5,
           capturedSequence: 23,
         });
@@ -395,6 +413,7 @@ describe('useSeedManager', () => {
       expect(onRecoveryComplete).toHaveBeenCalledTimes(1);
       expect(onRecoveryComplete).toHaveBeenCalledWith({
         sessionId: 'recovery-timeout-session',
+        sequenceEpoch: 'epoch-A',
         recoveryEpoch: 5,
         capturedSequence: 23,
       });
@@ -412,6 +431,7 @@ describe('useSeedManager', () => {
           chunk: 0,
           totalChunks: 2,
           data: 'first-attempt',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 4,
           capturedSequence: 17,
         });
@@ -420,6 +440,7 @@ describe('useSeedManager', () => {
           chunk: 0,
           totalChunks: 2,
           data: 'retry-attempt',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 5,
           capturedSequence: 23,
         });
@@ -427,8 +448,14 @@ describe('useSeedManager', () => {
       });
 
       expect(onRecoveryTimeout.mock.calls).toEqual([
-        [{ sessionId: 'recovery-timeout-session', recoveryEpoch: 4 }, true],
-        [{ sessionId: 'recovery-timeout-session', recoveryEpoch: 5 }, false],
+        [
+          { sessionId: 'recovery-timeout-session', sequenceEpoch: 'epoch-A', recoveryEpoch: 4 },
+          true,
+        ],
+        [
+          { sessionId: 'recovery-timeout-session', sequenceEpoch: 'epoch-A', recoveryEpoch: 5 },
+          false,
+        ],
       ]);
       expect(contentWrites()).toEqual([]);
       expect(pump.getSnapshot().status).toBe('recovering');
@@ -784,6 +811,7 @@ describe('useSeedManager', () => {
           chunk: 0,
           totalChunks: 1,
           data: 'snapshot',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 4,
           capturedSequence: 17,
         });
@@ -794,6 +822,7 @@ describe('useSeedManager', () => {
       expect(onRecoveryComplete).toHaveBeenCalledTimes(1);
       expect(onRecoveryComplete).toHaveBeenCalledWith({
         sessionId: 'recovery-sess',
+        sequenceEpoch: 'epoch-A',
         recoveryEpoch: 4,
         capturedSequence: 17,
       });
@@ -803,6 +832,7 @@ describe('useSeedManager', () => {
           chunk: 0,
           totalChunks: 1,
           data: 'duplicate',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 4,
           capturedSequence: 17,
         });
@@ -833,6 +863,7 @@ describe('useSeedManager', () => {
           chunk: 0,
           totalChunks: 1,
           data: 'first',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 4,
           capturedSequence: 17,
         });
@@ -840,6 +871,7 @@ describe('useSeedManager', () => {
           chunk: 0,
           totalChunks: 1,
           data: 'replacement',
+          sequenceEpoch: 'epoch-A',
           recoveryEpoch: 5,
           capturedSequence: 23,
         });
@@ -849,11 +881,13 @@ describe('useSeedManager', () => {
       expect(contentWrites()[1]).toEqual(['replacement', expect.any(Function)]);
       expect(onRecoveryComplete).toHaveBeenNthCalledWith(1, {
         sessionId: 'replacement-sess',
+        sequenceEpoch: 'epoch-A',
         recoveryEpoch: 4,
         capturedSequence: 17,
       });
       expect(onRecoveryComplete).toHaveBeenNthCalledWith(2, {
         sessionId: 'replacement-sess',
+        sequenceEpoch: 'epoch-A',
         recoveryEpoch: 5,
         capturedSequence: 23,
       });
@@ -927,7 +961,8 @@ describe('useSeedManager', () => {
   });
 
   describe('empty initial completion', () => {
-    const renderSeedManager = (pump?: TerminalWritePump) => {
+    const renderSeedManager = (pump = new TerminalWritePump({ onOverflow: jest.fn() })) => {
+      pump.setTerminal(mockTerminal);
       const onSeedReady = jest.fn();
       const { result } = renderHook(() =>
         useSeedManager(
@@ -965,7 +1000,6 @@ describe('useSeedManager', () => {
     it('does not drive the write pump seed/recovery machinery', () => {
       expectingSeedRef.current = true;
       const pump = new TerminalWritePump({ onOverflow: jest.fn() });
-      pump.setTerminal(mockTerminal);
       const { result } = renderSeedManager(pump);
 
       act(() => {

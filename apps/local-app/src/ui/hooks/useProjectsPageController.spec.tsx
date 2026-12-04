@@ -1277,6 +1277,25 @@ describe('useProjectsPageController semantic presentation', () => {
     });
   });
 
+  it('shows the server option-name refusal from the create wizard', async () => {
+    const message =
+      'Profile "Team Reviewer" has options with the same name ("Standard", "standard").';
+    const api = new InMemoryProjectsPageApi({
+      projects: { items: [project('one')] },
+      templates: [template],
+      setupPreview: emptyPreview(),
+    });
+    jest.spyOn(api, 'createFromTemplate').mockRejectedValue(new Error(message));
+    const { result } = renderController(api);
+    await readyRows(result);
+    await submitCreate(result);
+    await waitFor(() =>
+      expect(mockToast).toHaveBeenCalledWith(
+        expect.objectContaining({ description: message, variant: 'destructive' }),
+      ),
+    );
+  });
+
   it('uses the exact destructive toast for invalid import JSON', async () => {
     const api = new InMemoryProjectsPageApi({ projects: { items: [project('one')] } });
     const { result } = renderController(api);

@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
@@ -5,8 +6,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { ConflictError } from '../../../common/errors/error-types';
-import { TransactionRunner } from '../db/transaction-runner';
+import { PROJECT_REPLICA_SETTING_KEYS } from '@devchain/shared';
+import { ConflictError, NotFoundError } from '../../../common/errors/error-types';
+import { GuestsService } from '../../guests/services/guests.service';
+import { writeSettingValue } from '../../settings/local/project-settings-slices';
 import { IntegrationCredentialCipher } from './integration-credential-cipher';
 import { LocalStorageService } from './local-storage.service';
 
@@ -16,16 +19,6 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
     resolve = resolvePromise;
   });
   return { promise, resolve };
-}
-
-async function waitUntil(predicate: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (predicate()) {
-      return;
-    }
-    await Promise.resolve();
-  }
-  throw new Error('Timed out waiting for the storage transaction to start.');
 }
 
 describe('LocalStorageService project deletion transactions', () => {
@@ -73,6 +66,32 @@ describe('LocalStorageService project deletion transactions', () => {
     );
   }
 
+  // The migrated SQLite schema and the real storage transaction own these cascades.
+  it('deletes a project and its tagged prompt, profile, and tags', async () => {
+    const projectId = await seedProject('Project with tagged prompt and profile');
+    const tag = await service.createTag({ projectId, name: 'project-tag' });
+    const prompt = await service.createPrompt({
+      projectId,
+      title: 'Project prompt',
+      content: 'Prompt content',
+      tags: [tag.name],
+    });
+    const profile = await service.createAgentProfile({ projectId, name: 'Project profile' });
+    const promptTagRows = () =>
+      sqlite.prepare('SELECT tag_id FROM prompt_tags WHERE prompt_id = ?').all(prompt.id);
+    expect(promptTagRows()).toContainEqual({ tag_id: tag.id });
+
+    await service.deleteProject(projectId);
+
+    await expect(service.getProject(projectId)).rejects.toThrow(NotFoundError);
+    await expect(service.getPrompt(prompt.id)).rejects.toThrow(NotFoundError);
+    await expect(service.getAgentProfile(profile.id)).rejects.toThrow(NotFoundError);
+    await expect(service.getTag(tag.id)).rejects.toThrow(NotFoundError);
+    expect((await service.listPrompts({ projectId })).items).toEqual([]);
+    expect((await service.listTags(projectId)).items).toEqual([]);
+    expect(promptTagRows()).toEqual([]);
+  });
+
   it('rejects a connected project before deleting any children', async () => {
     const projectId = await seedProject('Connected project');
     const tag = await service.createTag({ projectId, name: 'retained-child' });
@@ -116,11 +135,7 @@ describe('LocalStorageService project deletion transactions', () => {
 
   it('serializes connect-first so deletion observes and preserves the connection', async () => {
     const projectId = await seedProject('Connect first');
-    const blocker = deferred();
-    const held = new TransactionRunner(sqlite).runImmediateAsync(async () => {
-      await blocker.promise;
-    });
-    await waitUntil(() => sqlite.inTransaction);
+    const { held, release } = holdTransactionAdmission(sqlite);
 
     const verified = deferred();
     const connection = service.replaceIntegrationConnection(
@@ -137,7 +152,7 @@ describe('LocalStorageService project deletion transactions', () => {
     await Promise.resolve();
     const deletion = service.deleteProject(projectId);
 
-    blocker.resolve();
+    release();
     await held;
     await expect(connection).resolves.toMatchObject({ projectId, provider: 'clickup' });
     await expect(deletion).rejects.toMatchObject({
@@ -146,26 +161,130 @@ describe('LocalStorageService project deletion transactions', () => {
     expect(sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)).toBeDefined();
   });
 
-  it('serializes delete-first so the later connection insert fails its project foreign key', async () => {
+  it('rejects a connection insert when its project is deleted during credential verification', async () => {
     const projectId = await seedProject('Delete first');
-    const deletion = service.deleteProject(projectId);
-    await waitUntil(() => sqlite.inTransaction);
-
-    const verify = jest.fn().mockResolvedValue(undefined);
+    const verifying = deferred();
+    const verified = deferred();
     const connection = service.replaceIntegrationConnection(
       {
         projectId,
         provider: 'clickup',
         credentials: { provider: 'clickup', token: 'delete-first-token' },
       },
-      verify,
+      () => {
+        verifying.resolve();
+        return verified.promise;
+      },
     );
 
-    await expect(deletion).resolves.toBeUndefined();
-    await expect(connection).rejects.toMatchObject({ code: 'SQLITE_CONSTRAINT_FOREIGNKEY' });
-    expect(verify).toHaveBeenCalledTimes(1);
+    const rejected = expect(connection).rejects.toMatchObject({
+      code: 'SQLITE_CONSTRAINT_FOREIGNKEY',
+    });
+    await verifying.promise;
+    await expect(service.deleteProject(projectId)).resolves.toBeUndefined();
+    verified.resolve();
+    await rejected;
     expect(sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)).toBeUndefined();
     expect(sqlite.prepare('SELECT id FROM integration_connections').all()).toEqual([]);
+  });
+
+  function settingsRows(): unknown[] {
+    return sqlite.prepare('SELECT * FROM settings ORDER BY key').all();
+  }
+
+  function settingValue(key: string): string | undefined {
+    const row = sqlite.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row?.value;
+  }
+
+  // The storage integration exercises the real deletion transaction from both entry points.
+  it.each(['regular', 'guest sandbox'])(
+    'clears all six settings slices of a %s project',
+    async (kind) => {
+      const guests = new GuestsService(service, {} as never, {} as never);
+      const projectId =
+        kind === 'regular'
+          ? await seedProject('Settings to delete')
+          : (await guests.getOrCreateSandboxProject()).id;
+      const survivor = await seedProject('Settings to retain');
+      for (const key of PROJECT_REPLICA_SETTING_KEYS) {
+        writeSettingValue(sqlite, key, {
+          [projectId]: `deleted ${key}`,
+          [survivor]: `kept ${key}`,
+        });
+      }
+
+      if (kind === 'regular') {
+        await service.deleteProject(projectId);
+      } else {
+        await guests.initializeAndCleanup();
+      }
+
+      expect(sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)).toBeUndefined();
+      for (const key of PROJECT_REPLICA_SETTING_KEYS) {
+        expect(JSON.parse(settingValue(key) ?? 'null')).toEqual({ [survivor]: `kept ${key}` });
+      }
+    },
+  );
+
+  it('rolls back project deletion and earlier slice removals when a settings write fails', async () => {
+    const projectId = await seedProject('Settings rollback');
+    const tag = await service.createTag({ projectId, name: 'child to restore' });
+    writeSettingValue(sqlite, 'initialSessionPromptIds', { [projectId]: 'prompt-id' });
+    writeSettingValue(sqlite, 'projectActivePresets', { [projectId]: 'Base' });
+    const before = settingsRows();
+    sqlite.exec(`
+      CREATE TRIGGER reject_active_preset_clear
+      BEFORE UPDATE ON settings
+      WHEN NEW.key = 'projectActivePresets'
+      BEGIN
+        SELECT RAISE(ABORT, 'forced settings cleanup failure');
+      END;
+    `);
+
+    await expect(service.deleteProject(projectId)).rejects.toThrow(
+      'forced settings cleanup failure',
+    );
+
+    expect(await service.getProject(projectId)).toMatchObject({ id: projectId });
+    expect(sqlite.prepare('SELECT id FROM tags WHERE id = ?').get(tag.id)).toEqual({ id: tag.id });
+    expect(settingsRows()).toEqual(before);
+  });
+
+  it.each(['{invalid', '[]'])(
+    'preserves an unreadable settings map %j during deletion',
+    async (raw) => {
+      const projectId = await seedProject('Unreadable settings on delete');
+      writeSettingValue(sqlite, 'projectPresets', {});
+      sqlite.prepare('UPDATE settings SET value = ? WHERE key = ?').run(raw, 'projectPresets');
+      writeSettingValue(sqlite, 'projectActivePresets', { [projectId]: 'Base' });
+
+      await service.deleteProject(projectId);
+
+      expect(sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)).toBeUndefined();
+      expect(settingValue('projectPresets')).toBe(raw);
+      expect(settingValue('projectActivePresets')).toBe('{}');
+    },
+  );
+
+  it('skips settings writes when the project has no slice', async () => {
+    const projectId = await seedProject('No settings to delete');
+    const survivor = await seedProject('Only project with settings');
+    writeSettingValue(sqlite, 'autoClean.statusIds', { [survivor]: ['status-id'] });
+    const before = settingsRows();
+    sqlite.exec(`
+      CREATE TRIGGER reject_settings_update BEFORE UPDATE ON settings
+      BEGIN SELECT RAISE(ABORT, 'unexpected settings update'); END;
+      CREATE TRIGGER reject_settings_insert BEFORE INSERT ON settings
+      BEGIN SELECT RAISE(ABORT, 'unexpected settings insert'); END;
+    `);
+
+    await service.deleteProject(projectId);
+
+    expect(sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)).toBeUndefined();
+    expect(settingsRows()).toEqual(before);
   });
 
   function seedProviderEnv(env: Record<string, string>): string {

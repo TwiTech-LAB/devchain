@@ -8,34 +8,35 @@
  *   profile of the project has are dropped and logged; when none is left the Vault is Off,
  *   never widened to "all agents".
  *
- * Runs LAST in both flows and is non-fatal: replace-import has no transaction, so a failure
- * here must not be able to leave later sections unapplied, and the storage write is a single
- * transaction, so a swallowed failure keeps the previous access. It writes through storage,
- * not VaultAccessService: that service refuses access changes while the Vault is locked and
- * ANY project is remote-bound, which would refuse unrelated local imports. ProjectWriteGate
- * already refuses imports into remote-owned projects before any section runs.
+ * Runs last in both flows. Replace isolates this write in a savepoint so a swallowed failure
+ * keeps the previous access. VaultAccessService blocks changes while the Vault is locked
+ * and any project is remote-bound. Template imports use storage and ProjectWriteGate to
+ * check ownership of the target project.
  */
 import type { ExportVaultAccess } from '@devchain/shared';
 import { createLogger } from '../../../../common/logging/logger';
+import { ALL_PROJECT_ROWS } from '../../helpers/project-list-options';
 import type { VaultFamilyAccess, VaultGrantAccess } from '../../../storage/models/domain.models';
+import {
+  PlannedTemplateCodec,
+  sectionResult,
+  type CodecProgramRuntime,
+  type SectionProgram,
+} from '../section-program';
 import type { ImportContext } from '../import-context';
 import type {
   CodecApplyResult,
-  CodecApplyRuntime,
   ParsedTemplatePayload,
   PipelineMode,
-  TemplateSectionCodec,
 } from '../template-section-codec';
 
 const logger = createLogger('VaultAccessCodec');
 
 type VaultAccessSection = ExportVaultAccess | undefined;
 
-const PROFILE_LIST_LIMIT = 10000;
-
 const normalizeSlug = (slug: string): string => slug.trim().toLowerCase();
 
-class VaultAccessCodec implements TemplateSectionCodec<VaultAccessSection> {
+class VaultAccessCodec extends PlannedTemplateCodec<VaultAccessSection> {
   readonly declaration = {
     section: 'vaultAccess',
     reads: [],
@@ -54,12 +55,18 @@ class VaultAccessCodec implements TemplateSectionCodec<VaultAccessSection> {
     return undefined;
   }
 
-  async apply(
+  protected prepare(section: VaultAccessSection): VaultAccessSection {
+    return section?.mode === 'families'
+      ? { ...section, familySlugs: [...new Set(section.familySlugs.map(normalizeSlug))] }
+      : section;
+  }
+
+  protected *write(
     vaultAccess: VaultAccessSection,
     _ctx: ImportContext,
     mode: PipelineMode,
-    rt: CodecApplyRuntime,
-  ): Promise<CodecApplyResult> {
+    rt: CodecProgramRuntime,
+  ): SectionProgram<CodecApplyResult> {
     if (!vaultAccess) {
       return { section: 'vaultAccess', log: { applied: false } };
     }
@@ -69,17 +76,15 @@ class VaultAccessCodec implements TemplateSectionCodec<VaultAccessSection> {
     let droppedFamilySlugs: string[] = [];
 
     if (vaultAccess.mode === 'families') {
-      const { items: profiles } = await storage.listAgentProfiles({
-        projectId,
-        limit: PROFILE_LIST_LIMIT,
-        offset: 0,
-      });
+      const { items: profiles } = yield* sectionResult(
+        storage.listAgentProfiles({ projectId, ...ALL_PROJECT_ROWS }),
+      );
       const projectFamilies = new Set(
         profiles.flatMap((profile) =>
           profile.familySlug ? [normalizeSlug(profile.familySlug)] : [],
         ),
       );
-      const wanted = [...new Set(vaultAccess.familySlugs.map(normalizeSlug))];
+      const wanted = vaultAccess.familySlugs;
       const kept = wanted.filter((slug) => projectFamilies.has(slug));
       droppedFamilySlugs = wanted.filter((slug) => !projectFamilies.has(slug));
       if (droppedFamilySlugs.length > 0) {
@@ -91,7 +96,7 @@ class VaultAccessCodec implements TemplateSectionCodec<VaultAccessSection> {
       access = kept.length > 0 ? { mode: 'families', familySlugs: kept } : { mode: 'none' };
     }
 
-    await storage.setVaultFamilyAccess(projectId, access);
+    yield* sectionResult(storage.setVaultFamilyAccess(projectId, access));
     const log = {
       applied: true,
       accessMode: access.mode,

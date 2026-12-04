@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import {
   BusyError,
   ConflictError,
+  NotFoundError,
   OptimisticLockError,
   ValidationError,
 } from '../../../common/errors/error-types';
@@ -167,7 +168,12 @@ describe('EpicEstimateLoggingService', () => {
   let timeMutations: jest.Mocked<
     Pick<
       ExternalTimeMutationService,
-      'inspectOperation' | 'createEstimateTimeEntry' | 'verifyOperation' | 'acknowledgeOperation'
+      | 'inspectOperation'
+      | 'createEstimateTimeEntry'
+      | 'verifyOperation'
+      | 'acknowledgeOperation'
+      | 'beginEstimateDispatch'
+      | 'isEstimateDispatchRunning'
     >
   >;
   let mirrorSync: { pullNow: jest.Mock };
@@ -192,6 +198,8 @@ describe('EpicEstimateLoggingService', () => {
     };
     epicTime = { getDailyProjection: jest.fn() };
     timeMutations = {
+      beginEstimateDispatch: jest.fn().mockReturnValue(jest.fn()),
+      isEstimateDispatchRunning: jest.fn().mockReturnValue(false),
       inspectOperation: jest.fn(),
       createEstimateTimeEntry: jest.fn(),
       verifyOperation: jest.fn(),
@@ -1556,6 +1564,76 @@ describe('EpicEstimateLoggingService', () => {
     expect(timeMutations.verifyOperation).not.toHaveBeenCalled();
   });
 
+  it('keeps estimate export, Set logged, and legacy assignment closed without a link', async () => {
+    storage.findExternalTaskLink.mockResolvedValue(null);
+    storage.getExternalEstimateLogState.mockResolvedValue(pending());
+
+    await expect(
+      service.createTimeEntry({
+        ...context,
+        requestKey: REQUEST_KEY,
+        timeZone: 'UTC',
+        estimateTotalMinutes: 30,
+        expectedRevision: 1,
+        dailySnapshot: [{ activityDate: '2026-08-30', minutes: 30 }],
+      }),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    await expect(
+      service.setLoggedMinutes({
+        ...context,
+        loggedMinutes: 30,
+        expectedRevision: 1,
+        timeZone: 'UTC',
+      }),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    await expect(
+      service.assignLegacyCheckpoint({ ...context, expectedLegacyRevision: 1 }),
+    ).rejects.toBeInstanceOf(NotFoundError);
+    expect(storage.getExternalEstimateLogState).not.toHaveBeenCalled();
+    expect(storage.findUnassignedExternalEstimateLogCheckpoint).not.toHaveBeenCalled();
+    expect(timeMutations.createEstimateTimeEntry).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: 'a stale request epoch',
+      replacement: connection,
+      requestEpoch: connection.generation - 1,
+      reason: 'connection_epoch_mismatch',
+    },
+    {
+      label: 'a different connection',
+      replacement: { ...connection, id: 'other-connection' },
+      requestEpoch: connection.generation,
+      reason: 'connection_superseded',
+    },
+    {
+      label: 'a pending row from a previous generation',
+      replacement: { ...connection, generation: connection.generation + 1 },
+      requestEpoch: connection.generation + 1,
+      reason: 'connection_superseded',
+    },
+  ])('refuses unlinked recovery with $label', async ({ replacement, requestEpoch, reason }) => {
+    const state = pending();
+    storage.findExternalTaskLink.mockResolvedValue(null);
+    storage.getIntegrationConnection.mockResolvedValue(replacement);
+    storage.getExternalEstimateLogState.mockResolvedValue(state);
+    const request = { ...context, expectedEpoch: requestEpoch };
+
+    await expect(service.getState(request)).rejects.toMatchObject({ details: { reason } });
+    await expect(
+      service.resolveOperation({
+        ...request,
+        operationId: state.pendingOperationId,
+        expectedRevision: state.revision,
+        action: 'logged',
+      }),
+    ).rejects.toMatchObject({ details: { reason } });
+    expect(storage.findUnassignedExternalEstimateLogCheckpoint).not.toHaveBeenCalled();
+    expect(storage.storeExternalEstimateLogResolution).not.toHaveBeenCalled();
+    expect(timeMutations.inspectOperation).not.toHaveBeenCalled();
+  });
+
   it('resumes a stored logged choice after receipt loss without acknowledgement', async () => {
     const state = pending({ pendingResolution: 'logged', revision: 3 });
     storage.getExternalEstimateLogState.mockResolvedValue(state);
@@ -1865,7 +1943,13 @@ describe('EpicEstimateLoggingService legacy ownership signal and recovery', () =
   >;
   let epicTime: jest.Mocked<Pick<EpicTimeService, 'getDailyProjection'>>;
   let timeMutations: jest.Mocked<
-    Pick<ExternalTimeMutationService, 'inspectOperation' | 'createEstimateTimeEntry'>
+    Pick<
+      ExternalTimeMutationService,
+      | 'inspectOperation'
+      | 'createEstimateTimeEntry'
+      | 'beginEstimateDispatch'
+      | 'isEstimateDispatchRunning'
+    >
   >;
   let service: EpicEstimateLoggingService;
 
@@ -1914,7 +1998,12 @@ describe('EpicEstimateLoggingService legacy ownership signal and recovery', () =
       assignUnassignedExternalEstimateLogCheckpoint: jest.fn(),
     };
     epicTime = { getDailyProjection: jest.fn() };
-    timeMutations = { inspectOperation: jest.fn(), createEstimateTimeEntry: jest.fn() };
+    timeMutations = {
+      inspectOperation: jest.fn(),
+      createEstimateTimeEntry: jest.fn(),
+      beginEstimateDispatch: jest.fn().mockReturnValue(jest.fn()),
+      isEstimateDispatchRunning: jest.fn().mockReturnValue(false),
+    };
     service = new EpicEstimateLoggingService(
       storage as unknown as StorageService,
       epicTime as unknown as EpicTimeService,

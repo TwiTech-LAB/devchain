@@ -1,22 +1,13 @@
-import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
+import { NotFoundError } from '../../../common/errors/error-types';
 import type { ProfileProviderConfigStorage } from '../../storage/interfaces/storage.interface';
 import type { ProfileProviderConfig } from '../../storage/models/domain.models';
+import { configNotFound, configProfileMismatch } from '../../storage/models/profile-config-errors';
 
-/**
- * The codes an agent config edit and a restore switch answer for a config the agent cannot use.
- * Clients read them, so both writers share these builders.
- */
-export function configNotFound(configId: string): ValidationError {
-  return new ValidationError('Provider config not found', { code: 'CONFIG_NOT_FOUND', configId });
-}
-
-/** Never names the config's own profile: it may belong to another project. */
-export function configProfileMismatch(configId: string, profileId: string): ValidationError {
-  return new ValidationError('Provider config does not belong to the selected profile', {
-    code: 'CONFIG_PROFILE_MISMATCH',
-    configId,
-    expectedProfileId: profileId,
-  });
+export function pickAgentProviderConfig(
+  configs: readonly ProfileProviderConfig[],
+  providerConfigId: string | null | undefined,
+): ProfileProviderConfig | undefined {
+  return configs.find((config) => config.id === providerConfigId) ?? configs[0];
 }
 
 /**

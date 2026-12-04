@@ -26,7 +26,6 @@ import {
   type ExternalEstimateLogDailyCheckpoint,
   type ExternalEstimateLogIdentity,
   type ExternalEstimateLogState,
-  type ExternalTaskLink,
   type IntegrationConnection,
 } from '../../storage/models/domain.models';
 import {
@@ -60,10 +59,11 @@ function dailyOperationId(keyHash: string, index: number): string {
 interface ResolvedEstimateTaskContext {
   request: ExternalEstimateTaskContext;
   identity: ExternalEstimateLogIdentity;
-  link: ExternalTaskLink;
-  epic: Epic;
+  epic: Epic | null;
   connection: IntegrationConnection;
 }
+
+type LinkedEstimateTaskContext = ResolvedEstimateTaskContext & { epic: Epic };
 
 type EstimateSettlementOutcome = 'logged' | 'not_logged';
 
@@ -106,8 +106,8 @@ export class EpicEstimateLoggingService {
   ) {}
 
   async getState(input: ExternalEstimateTaskContext): Promise<ExternalEstimateLogSnapshot> {
-    const context = await this.resolveContext(input);
-    const stored = await this.storage.getExternalEstimateLogState(context.identity);
+    const context = await this.resolveContext(input, 'linked_or_pending');
+    const stored = await this.readAdmittedState(context);
     const state = stored ? (await this.reconcilePending(context, stored)).state : null;
     return this.snapshot(context, state);
   }
@@ -271,7 +271,11 @@ export class EpicEstimateLoggingService {
           },
         );
       }
-      let prepared: Extract<ExternalEstimateLogState, { pendingOperationId: string }>;
+      // The prepared row is visible while dispatch is still reading the
+      // baseline, before there is any provider receipt to inspect.
+      const finishDispatch = this.timeMutations.beginEstimateDispatch(operationId);
+      let prepared: Extract<ExternalEstimateLogState, { pendingOperationId: string }> | undefined;
+      let result: Awaited<ReturnType<ExternalTimeMutationService['createEstimateTimeEntry']>>;
       try {
         prepared = this.requirePendingValue(
           await this.storage.prepareExternalEstimateLogOperation({
@@ -289,30 +293,6 @@ export class EpicEstimateLoggingService {
           }),
           operationId,
         );
-      } catch (error) {
-        // A CAS race between the continuity read and this prepare, or a home
-        // unlink of the task begun since, means a competing write landed
-        // mid-loop: no provider write happens.
-        if (
-          (error instanceof OptimisticLockError ||
-            (error instanceof BusyError &&
-              error.details?.reason === EXTERNAL_TASK_UNLINK_PENDING)) &&
-          entriesLogged > 0
-        ) {
-          return this.createOutcome(
-            'partially_logged',
-            entriesLogged,
-            minutesLogged,
-            true,
-            'concurrent_write',
-            context,
-          );
-        }
-        throw error;
-      }
-
-      let result: Awaited<ReturnType<ExternalTimeMutationService['createEstimateTimeEntry']>>;
-      try {
         result = await this.timeMutations.createEstimateTimeEntry(
           input.projectId,
           input.provider,
@@ -326,6 +306,26 @@ export class EpicEstimateLoggingService {
           input.expectedEpoch,
         );
       } catch (error) {
+        if (!prepared) {
+          // A competing revision or home unlink can win after the continuity
+          // read, in which case the confirmed prefix is the whole result.
+          if (
+            entriesLogged > 0 &&
+            (error instanceof OptimisticLockError ||
+              (error instanceof BusyError &&
+                error.details?.reason === EXTERNAL_TASK_UNLINK_PENDING))
+          ) {
+            return this.createOutcome(
+              'partially_logged',
+              entriesLogged,
+              minutesLogged,
+              true,
+              'concurrent_write',
+              context,
+            );
+          }
+          throw error;
+        }
         await this.clearKnownFailureFromCurrentCall(context, prepared, operationId);
         if (entriesLogged > 0) {
           // The confirmed prefix stays durable; the fixed safe reason never
@@ -340,6 +340,8 @@ export class EpicEstimateLoggingService {
           );
         }
         throw error;
+      } finally {
+        finishDispatch();
       }
 
       const inspection = this.requireMatchingInspection(prepared, operationId);
@@ -446,9 +448,20 @@ export class EpicEstimateLoggingService {
   async resolveOperation(
     input: ResolveExternalEstimateOperationInput,
   ): Promise<ResolveExternalEstimateOperationResult> {
-    const context = await this.resolveContext(input);
-    const state = await this.requirePendingState(context.identity, input.operationId);
+    const context = await this.resolveContext(input, 'linked_or_pending');
+    const state = await this.readAdmittedState(context);
+    if (!state || state.pendingOperationId === null) {
+      throw new NotFoundError('Pending estimate operation');
+    }
+    if (state.pendingOperationId !== input.operationId) {
+      throw new ConflictError('A different estimate operation is pending.', {
+        reason: 'estimate_operation_mismatch',
+      });
+    }
     this.assertExpectedRevision(state, input.expectedRevision);
+    if (this.timeMutations.isEstimateDispatchRunning(state.pendingOperationId)) {
+      throw this.operationInProgress();
+    }
 
     if (input.action === 'verify') {
       return this.verify(context, state);
@@ -463,9 +476,7 @@ export class EpicEstimateLoggingService {
     if (state.pendingResolution !== null) {
       const resumed = await this.resumeStoredResolution(context, state);
       if (resumed.outcome === null) {
-        throw new BusyError('The estimate operation is still in progress.', {
-          reason: 'operation_in_progress',
-        });
+        throw this.operationInProgress();
       }
       return {
         outcome: resumed.outcome,
@@ -487,9 +498,7 @@ export class EpicEstimateLoggingService {
       };
     }
     if (isOperationInProgress(inspection.phase)) {
-      throw new BusyError('The estimate operation is still in progress.', {
-        reason: 'operation_in_progress',
-      });
+      throw this.operationInProgress();
     }
     if (inspection.phase !== 'outcome_unknown') {
       return { outcome: 'unresolved', snapshot: await this.snapshot(context, state) };
@@ -539,9 +548,7 @@ export class EpicEstimateLoggingService {
         };
       }
       if (isOperationInProgress(inspection.phase)) {
-        throw new BusyError('The estimate operation is still in progress.', {
-          reason: 'operation_in_progress',
-        });
+        throw this.operationInProgress();
       }
       if (
         inspection.phase !== 'outcome_unknown' &&
@@ -563,9 +570,7 @@ export class EpicEstimateLoggingService {
     const stored = this.requirePendingValue(storedState, state.pendingOperationId);
     const applied = await this.resumeStoredResolution(context, stored);
     if (applied.outcome === null) {
-      throw new BusyError('The estimate operation is still in progress.', {
-        reason: 'operation_in_progress',
-      });
+      throw this.operationInProgress();
     }
     return { outcome: applied.outcome, snapshot: await this.snapshot(context, applied.state) };
   }
@@ -574,7 +579,10 @@ export class EpicEstimateLoggingService {
     context: ResolvedEstimateTaskContext,
     state: ExternalEstimateLogState,
   ): Promise<PendingReconciliation> {
-    if (state.pendingOperationId === null) {
+    if (
+      state.pendingOperationId === null ||
+      this.timeMutations.isEstimateDispatchRunning(state.pendingOperationId)
+    ) {
       return { state, outcome: null };
     }
 
@@ -745,8 +753,7 @@ export class EpicEstimateLoggingService {
     context: ResolvedEstimateTaskContext,
     state: ExternalEstimateLogState | null,
   ): Promise<ExternalEstimateLogSnapshot> {
-    // resolveContext already authorized the project, current connection
-    // epoch, and local link, so the exact unassigned probe may run.
+    // Callers admit the legacy probe through a link or an owned pending row.
     const legacyCheckpoint = await this.readLegacyCheckpoint(context);
     if (!state) {
       return {
@@ -852,7 +859,10 @@ export class EpicEstimateLoggingService {
     if (inspection) {
       this.assertInspectionMatches(state, inspection);
     }
-    if (inspection?.phase === 'pending' || inspection?.phase === 'dispatched') {
+    if (
+      this.timeMutations.isEstimateDispatchRunning(state.pendingOperationId) ||
+      (inspection && isOperationInProgress(inspection.phase))
+    ) {
       return {
         pendingDisposition: 'busy',
         canVerify: false,
@@ -912,22 +922,6 @@ export class EpicEstimateLoggingService {
     }
   }
 
-  private async requirePendingState(
-    identity: ExternalEstimateLogIdentity,
-    operationId: string,
-  ): Promise<Extract<ExternalEstimateLogState, { pendingOperationId: string }>> {
-    const state = await this.storage.getExternalEstimateLogState(identity);
-    if (!state || state.pendingOperationId === null) {
-      throw new NotFoundError('Pending estimate operation');
-    }
-    if (state.pendingOperationId !== operationId) {
-      throw new ConflictError('A different estimate operation is pending.', {
-        reason: 'estimate_operation_mismatch',
-      });
-    }
-    return state;
-  }
-
   private requirePendingValue(
     state: ExternalEstimateLogState,
     operationId: string,
@@ -940,8 +934,14 @@ export class EpicEstimateLoggingService {
     return state;
   }
 
+  private resolveContext(input: ExternalEstimateTaskContext): Promise<LinkedEstimateTaskContext>;
+  private resolveContext(
+    input: ExternalEstimateTaskContext,
+    admission: 'linked_or_pending',
+  ): Promise<ResolvedEstimateTaskContext>;
   private async resolveContext(
     input: ExternalEstimateTaskContext,
+    admission?: 'linked_or_pending',
   ): Promise<ResolvedEstimateTaskContext> {
     const request = this.normalizeContext(input);
     const identity = {
@@ -962,7 +962,7 @@ export class EpicEstimateLoggingService {
         provider: request.provider,
       }),
     ]);
-    if (!link) {
+    if (!link && !admission) {
       throw new NotFoundError('External task link');
     }
     if (connection?.projectId !== request.projectId || connection.provider !== request.provider) {
@@ -975,6 +975,9 @@ export class EpicEstimateLoggingService {
         reason: 'connection_epoch_mismatch',
       });
     }
+    if (!link) {
+      return { request, identity, epic: null, connection };
+    }
     if (link.connectionId !== connection.id) {
       throw new ConflictError('The external task link does not belong to the current connection.', {
         reason: 'link_connection_mismatch',
@@ -984,7 +987,24 @@ export class EpicEstimateLoggingService {
     if (epic.projectId !== request.projectId) {
       throw new NotFoundError('External task link');
     }
-    return { request, identity, link, epic, connection };
+    return { request, identity, epic, connection };
+  }
+
+  private async readAdmittedState(
+    context: ResolvedEstimateTaskContext,
+  ): Promise<ExternalEstimateLogState | null> {
+    const state = await this.storage.getExternalEstimateLogState(context.identity);
+    if (!context.epic) {
+      if (!state || state.pendingOperationId === null) {
+        throw new NotFoundError('External task link');
+      }
+      if (!this.isCurrentPendingEpoch(context, state)) {
+        throw new ConflictError('The estimate operation belongs to a different connection epoch.', {
+          reason: 'connection_superseded',
+        });
+      }
+    }
+    return state;
   }
 
   private normalizeContext(input: ExternalEstimateTaskContext): ExternalEstimateTaskContext {
@@ -1021,6 +1041,12 @@ export class EpicEstimateLoggingService {
     if (state.revision !== expectedRevision) {
       throw this.optimisticLock(state, expectedRevision);
     }
+  }
+
+  private operationInProgress(): BusyError {
+    return new BusyError('The estimate operation is still in progress.', {
+      reason: 'operation_in_progress',
+    });
   }
 
   private optimisticLock(

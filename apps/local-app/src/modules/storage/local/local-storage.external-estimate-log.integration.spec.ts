@@ -474,9 +474,10 @@ describe('LocalStorageService external estimate log states', () => {
   });
 
   it('joins an outer storage transaction and rolls back the checkpoint with it', async () => {
+    let write!: ReturnType<typeof storage.setExternalEstimateLoggedMinutes>;
     await expect(
-      storage.runInTransaction(async () => {
-        await storage.setExternalEstimateLoggedMinutes({
+      storage.runInSyncTransaction(() => {
+        write = storage.setExternalEstimateLoggedMinutes({
           ...identity,
           loggedMinutes: 90,
           expectedRevision: 0,
@@ -487,6 +488,7 @@ describe('LocalStorageService external estimate log states', () => {
         throw new ValidationError('force outer rollback');
       }),
     ).rejects.toThrow('force outer rollback');
+    await write;
 
     await expect(storage.getExternalEstimateLogState(identity)).resolves.toBeNull();
   });

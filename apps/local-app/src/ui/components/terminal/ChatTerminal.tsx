@@ -277,8 +277,21 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
   }, []);
 
   // Subscription management
-  const { lastSequenceRef, isSubscribedRef, expectingSeedRef, attemptSubscription } =
-    useTerminalSubscription(sessionId, xtermRef, dispatchConn, historySync, socket);
+  const {
+    lastSequenceRef,
+    isSubscribedRef,
+    expectingSeedRef,
+    reportedDimensionsRef,
+    attemptSubscription,
+    endSubscription,
+  } = useTerminalSubscription(sessionId, terminalRef, xtermRef, dispatchConn, historySync, socket);
+  const { claimFromGesture, claimForInput } = useTerminalFocus(
+    terminalRef,
+    sessionId,
+    isSubscribedRef,
+    isAuthorityRef,
+    socket,
+  );
 
   useLayoutEffect(() => {
     if (
@@ -363,9 +376,8 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
       recoveryAbortAckTimeoutRef.current = null;
     }
     pendingResyncSequenceRef.current = null;
-    lastSequenceRef.current = 0;
     expectingSeedRef.current = true;
-    isSubscribedRef.current = false;
+    endSubscription('disconnect');
     // Invalidate any active history attempt and drop its unapplied buffer before reconnect.
     historySync.invalidateAttempt();
     historySync.suspend();
@@ -375,9 +387,10 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     setIsTerminalReady(false);
     writePump.setTerminal(null);
     writePump.setTerminal(xtermRef.current);
+    writePump.beginRecovery();
     socket.disconnect();
     socket.connect();
-  }, [expectingSeedRef, historySync, isSubscribedRef, lastSequenceRef, socket, writePump]);
+  }, [endSubscription, expectingSeedRef, historySync, socket, writePump]);
 
   const handleRecoveryTimeout = useCallback(
     (abort: TerminalResyncAbortPayload, retryAllowed: boolean) => {
@@ -436,6 +449,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     isAuthorityRef,
     suppressCtrlCWithSelectionRef,
     socketTarget === 'project' ? handleClipboardFiles : undefined,
+    claimForInput,
   );
 
   // Seed management
@@ -444,6 +458,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     seedTimeoutRef,
     queueOrWrite,
     prepareForResync,
+    isFreshView,
     handleSeedChunk,
     handleSeedEmpty,
     flushPendingWrites,
@@ -459,6 +474,8 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     historySync,
     () => {
       setIsTerminalReady(true);
+      reportTerminalSize();
+      claimFromGesture();
       // Auto-focus terminal after seed is ready
       xtermRef.current?.focus?.();
       // Post-seed viewport-mode restore: the seed (capture-pane) replays cells but NOT DEC
@@ -473,7 +490,6 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     scrollbackLines,
     writePump,
     (payload) => {
-      lastSequenceRef.current = payload.capturedSequence;
       pendingResyncSequenceRef.current = null;
       const completion = {
         sessionId,
@@ -484,19 +500,31 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
       socket.emit('terminal:resync_complete', completion);
     },
     handleRecoveryTimeout,
-    (payload) => {
-      // seed_empty is a successful non-writing replacement: its capture watermark is the
-      // highest sequence already represented by the preserved terminal rows.
-      lastSequenceRef.current = payload.capturedSequence;
+    (capturedSequence) => {
+      lastSequenceRef.current = capturedSequence;
     },
   );
 
-  // Resize handling - pass expectingSeedRef to skip resize events during seed loading.
-  // hasHistoryRef is intentionally NOT passed: the seed and full_history handlers own that flag.
-  useTerminalResize(terminalRef, xtermRef, fitAddonRef, sessionId, expectingSeedRef, socket);
-
-  // Focus handling
-  useTerminalFocus(containerRef, sessionId, isSubscribedRef, socket);
+  const reportTerminalSize = useTerminalResize({
+    terminalRef,
+    xtermRef,
+    fitAddonRef,
+    sessionId,
+    isSubscribedRef,
+    reportedDimensionsRef,
+    expectingSeedRef,
+    seedStateRef,
+    onShow: claimFromGesture,
+    socket,
+  });
+  const handleSubscribed = useCallback(
+    (screenReady: boolean) => {
+      if (screenReady) reportTerminalSize();
+      claimFromGesture();
+      notifySubscribed();
+    },
+    [reportTerminalSize, claimFromGesture, notifySubscribed],
+  );
 
   // Message handling
   const handleMessage = useTerminalMessageHandlers(
@@ -515,6 +543,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     pendingResyncSequenceRef,
     seedStateRef,
     prepareForResync,
+    isFreshView,
     queueOrWrite,
     handleSeedChunk,
     handleSeedEmpty,
@@ -523,7 +552,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     onSessionEnded,
     scrollbackLines,
     socket,
-    notifySubscribed,
+    handleSubscribed,
     writePump,
     resetRecoveryDomain,
     scrollIntentControllerRef,
@@ -541,7 +570,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
         termLog('socket_disconnect_event', { sessionId });
         isAuthorityRef.current = false;
         dispatchConn({ type: 'SOCKET_DISCONNECT' });
-        isSubscribedRef.current = false;
+        endSubscription('disconnect');
         // Invalidate any active history attempt and drop its unapplied buffer before reconnect
         // work, so a late full_history from the dead socket cannot touch the pump or baseline.
         historySync.invalidateAttempt();
@@ -560,9 +589,9 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     };
   }, [
     attemptSubscription,
+    endSubscription,
     handleMessage,
     sessionId,
-    isSubscribedRef,
     appTheme,
     historySync,
     resetRecoveryTimeoutEpisode,
@@ -573,10 +602,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
   useEffect(() => {
     return () => {
       termLog('terminal_dispose_complete_cleanup', { sessionId });
-      if (socket.connected && isSubscribedRef.current) {
-        socket.emit('terminal:unsubscribe', { sessionId });
-      }
-      isSubscribedRef.current = false;
+      endSubscription('leave');
       if (seedTimeoutRef.current) {
         clearTimeout(seedTimeoutRef.current);
         seedTimeoutRef.current = null;
@@ -586,7 +612,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
         recoveryAbortAckTimeoutRef.current = null;
       }
       seedStateRef.current = null;
-      lastSequenceRef.current = 0;
+      lastSequenceRef.current = null;
       isAuthorityRef.current = false;
       expectingSeedRef.current = false;
       pendingResyncSequenceRef.current = null;
@@ -597,14 +623,13 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     };
   }, [
     sessionId,
-    isSubscribedRef,
+    endSubscription,
     seedTimeoutRef,
     seedStateRef,
     lastSequenceRef,
     expectingSeedRef,
     pendingResyncSequenceRef,
     historySync,
-    socket,
   ]);
 
   // Reset the history-refresh owner when the session changes so a prior session's capability,
@@ -697,9 +722,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     }
     const input = form.draft.text;
     if (!input.trim() || !socket.connected) return;
-    if (isSubscribedRef.current && !isAuthorityRef.current) {
-      socket.emit('terminal:focus', { sessionId });
-    }
+    claimForInput();
     socket.emit('terminal:input', { sessionId, data: input });
     form.clear();
     inputRef.current?.focus();

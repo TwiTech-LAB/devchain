@@ -8,7 +8,12 @@ import {
 } from './file-sync-paths';
 import { FileSyncIgnoresStore } from './file-sync-ignores.store';
 import { SyncthingManager } from './syncthing-manager.service';
-import { FolderSyncStatusSchema, SCAN_TIMEOUT_MS, type FolderSyncStatus } from './file-sync.dto';
+import {
+  FolderSyncStatusSchema,
+  SCAN_TIMEOUT_MS,
+  revertibleReceiveOnlyCount,
+  type FolderSyncStatus,
+} from './file-sync.dto';
 import {
   FileSyncService,
   FileSyncTimeoutError,
@@ -158,7 +163,11 @@ describe('FileSyncService.rescan', () => {
     const request = jest.fn(async (_method: string, path: string) =>
       path.startsWith('/rest/db/localchanged')
         ? { files: Array.from({ length: 201 }, (_, i) => ({ name: `file-${i}` })) }
-        : status({ receiveOnlyChangedFiles: 300 }),
+        : status({
+            receiveOnlyChangedFiles: 300,
+            receiveOnlyChangedDeletes: 3,
+            receiveOnlyChangedSymlinks: 2,
+          }),
     );
     const service = new FileSyncService(
       { getConnection: () => ({ client: { request } }) } as never,
@@ -167,7 +176,7 @@ describe('FileSyncService.rescan', () => {
       {} as never,
     );
     const changes = await service.localChanges('code:p1');
-    expect(changes.count).toBe(300);
+    expect(changes.count).toBe(305);
     expect(changes.sample).toHaveLength(200);
     expect(changes.sample.at(-1)).toBe('file-199');
     expect(request).toHaveBeenCalledWith(
@@ -409,7 +418,11 @@ describe('FileSyncService.waitForComplete', () => {
   const service = new FileSyncService({} as never, {} as never, {} as never, {} as never);
 
   // Injected indexes and timers prove asynchronous Revert cannot finish the copy early.
-  it('waits for receive-only changes to clear when the copy requires it', async () => {
+  it.each([
+    'receiveOnlyChangedFiles',
+    'receiveOnlyChangedDeletes',
+    'receiveOnlyChangedSymlinks',
+  ] as const)('waits for %s to clear when the copy requires it', async (counter) => {
     jest.useFakeTimers();
     try {
       let changes = 1;
@@ -417,7 +430,7 @@ describe('FileSyncService.waitForComplete', () => {
       const copy = service
         .waitForComplete('code:p1', {
           sender: async () => status({ peer: PEER_DONE }),
-          receiver: async () => status({ receiveOnlyChangedFiles: changes }),
+          receiver: async () => status({ [counter]: changes }),
           timeoutMs: 5_000,
           pollIntervalMs: 10,
           requireNoReceiveOnlyChanges: true,
@@ -685,7 +698,7 @@ describe('FileSyncService health status projection', () => {
     expect(request).toHaveBeenCalledWith('GET', '/rest/config/folders/code%3Ap1');
   });
 
-  it('reads error and errors and requests peer completion on the home REST client', async () => {
+  it('maps Syncthing folder status fields and peer completion', async () => {
     const { request, files } = setup();
     const peer = { ...PEER_DONE, needItems: 1, needDeletes: 4 };
     request
@@ -697,6 +710,8 @@ describe('FileSyncService health status projection', () => {
         sequence: 42,
         globalBytes: 2048,
         needDeletes: 3,
+        receiveOnlyChangedDeletes: 4,
+        receiveOnlyChangedSymlinks: 2,
         watchError: 'too many files',
       })
       .mockResolvedValueOnce(peer);
@@ -708,6 +723,8 @@ describe('FileSyncService health status projection', () => {
       sequence: 42,
       globalBytes: 2048,
       needDeletes: 3,
+      receiveOnlyChangedDeletes: 4,
+      receiveOnlyChangedSymlinks: 2,
       watchError: 'too many files',
       peer,
     });
@@ -719,7 +736,23 @@ describe('FileSyncService health status projection', () => {
     expect(FolderSyncStatusSchema.parse(result)).toMatchObject({ error: 'disk full', errors: 2 });
   });
 
-  it('accepts status from an older VM that has no error fields', () => {
-    expect(FolderSyncStatusSchema.parse(status())).toEqual(status());
+  it('accepts status from an older VM and counts its receive-only files', () => {
+    const olderStatus = status({ receiveOnlyChangedFiles: 3 });
+    const parsed = FolderSyncStatusSchema.parse(olderStatus);
+    expect(parsed).toEqual(olderStatus);
+    expect(revertibleReceiveOnlyCount(parsed)).toBe(3);
+  });
+
+  it('counts files, deletions and symlinks in a status that also reports directories', () => {
+    const raw = {
+      ...status({
+        receiveOnlyChangedFiles: 3,
+        receiveOnlyChangedDeletes: 2,
+        receiveOnlyChangedSymlinks: 1,
+      }),
+      receiveOnlyChangedDirectories: 4,
+      receiveOnlyTotalItems: 10,
+    };
+    expect(revertibleReceiveOnlyCount(raw)).toBe(6);
   });
 });

@@ -8,13 +8,16 @@
 import { createSubscribersFromPayloadWithHelper } from '../../helpers/project-runtime.helpers';
 import type { SubscriberTemplateInput } from '../../helpers/project-runtime.helpers';
 import type { EventFilter } from '../../../storage/models/domain.models';
+import {
+  PlannedTemplateCodec,
+  type CodecProgramRuntime,
+  type SectionProgram,
+} from '../section-program';
 import type { ImportContext } from '../import-context';
 import type {
   CodecApplyResult,
-  CodecApplyRuntime,
   ParsedTemplatePayload,
   PipelineMode,
-  TemplateSectionCodec,
 } from '../template-section-codec';
 
 type SubscribersSection = ParsedTemplatePayload['subscribers'];
@@ -59,7 +62,7 @@ export function buildExportSubscribers(subscribers: ReadonlyArray<ExportSubscrib
   }));
 }
 
-class SubscribersCodec implements TemplateSectionCodec<SubscribersSection> {
+class SubscribersCodec extends PlannedTemplateCodec<SubscribersSection, SubscriberTemplateInput[]> {
   readonly declaration = {
     section: 'subscribers',
     reads: [],
@@ -77,15 +80,24 @@ class SubscribersCodec implements TemplateSectionCodec<SubscribersSection> {
     return [];
   }
 
-  async apply(
-    subscribers: SubscribersSection,
+  protected prepare(subscribers: SubscribersSection): SubscriberTemplateInput[] {
+    return subscribers.map((subscriber) => ({
+      ...subscriber,
+      eventFilter: (subscriber.eventFilter ?? null) as EventFilter | null,
+      position: subscriber.position ?? 0,
+      priority: subscriber.priority ?? 0,
+    }));
+  }
+
+  protected *write(
+    subscribers: SubscriberTemplateInput[],
     ctx: ImportContext,
     _mode: PipelineMode,
-    rt: CodecApplyRuntime,
-  ): Promise<CodecApplyResult> {
-    const { created, subscriberIdMap } = await createSubscribersFromPayloadWithHelper(
+    rt: CodecProgramRuntime,
+  ): SectionProgram<CodecApplyResult> {
+    const { created, subscriberIdMap } = yield* createSubscribersFromPayloadWithHelper(
       rt.projectId,
-      subscribers as SubscriberTemplateInput[],
+      subscribers,
       rt.storage,
     );
 

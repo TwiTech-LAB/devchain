@@ -11,7 +11,7 @@ import { RemoteBindingsService } from '../services/remote-bindings.service';
 import { RemoteFileSyncService } from '../sync/remote-file-sync.service';
 import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
 import { HOST_API_KEY_REJECTED, HOST_API_KEY_REJECTED_MESSAGE } from '../host-api-key';
-import { FileSyncHandoff, type ForceSyncDetails } from './file-sync-handoff';
+import { FileSyncHandoff, reopenVmGitAdmission, type ForceSyncDetails } from './file-sync-handoff';
 import { RemoteHostClient } from './remote-host.client';
 import { ForceSyncSourceSchema, type ForceSyncSource } from './remote-operation.dto';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
@@ -71,21 +71,40 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
         },
       },
       {
+        id: 'close_git_admission',
+        label: 'Wait for Git on the VM',
+        run: (run) => this.reopenOnPreCopyFailure(run, () => this.handoff.prepareForceSyncGit(run)),
+      },
+      {
         id: 'force_copy',
         label: 'Copy files',
+        detailsBeforeStart: (operation) => {
+          if (
+            operation.details.forceSyncSharesMayBeRemoved !== undefined ||
+            operation.steps.some((step) => step.id === 'close_git_admission')
+          )
+            return;
+          // Legacy copies could remove shares without writing their own checkpoint.
+          return { forceSyncSharesMayBeRemoved: stepStarted(operation, 'force_copy') };
+        },
         run: (run) =>
-          this.handoff.forceCopy(
-            run,
-            requireProjectId(run.operation),
-            ForceSyncSourceSchema.parse(run.details.source),
-            KindsSchema.parse(run.details.kinds),
-          ),
+          this.reopenOnPreCopyFailure(run, async () => {
+            // Legacy plans omit the close step. A refused attempt can also reopen admission.
+            await this.handoff.prepareForceSyncGit(run);
+            await this.handoff.forceCopy(
+              run,
+              requireProjectId(run.operation),
+              ForceSyncSourceSchema.parse(run.details.source),
+              KindsSchema.parse(run.details.kinds),
+            );
+          }),
       },
       {
         id: 'restore',
         label: 'Turn normal file sync back on',
         run: async (run) => {
           const projectId = requireProjectId(run.operation);
+          await this.handoff.prepareForceSyncGit(run);
           await this.handoff.restoreConnected(run, projectId, KindsSchema.parse(run.details.kinds));
           this.upkeep.forget(projectId);
         },
@@ -93,7 +112,10 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
       {
         id: 'thaw_host',
         label: 'Unlock the project on the VM',
-        run: ({ operation }) => this.host.thaw(operation.remoteId, requireProjectId(operation)),
+        run: async (run) => {
+          await reopenVmGitAdmission(this.host, run.operation, run.details);
+          await this.host.thaw(run.operation.remoteId, requireProjectId(run.operation));
+        },
       },
     ];
   }
@@ -115,9 +137,26 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
       });
   }
 
-  async rollback(operation: RemoteOperation): Promise<void> {
+  async rollback(operation: RemoteOperation): Promise<Record<string, unknown> | void> {
+    const details = { ...operation.details };
+    await reopenVmGitAdmission(this.host, operation, details);
     if (stepStarted(operation, 'freeze_host'))
       await this.host.thaw(operation.remoteId, requireProjectId(operation));
+    if (operation.details.gitAdmissionClosed === true) return { gitAdmissionClosed: false };
+  }
+
+  private async reopenOnPreCopyFailure(
+    run: RemoteOperationStepRun,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await action();
+    } catch (error) {
+      if (run.details.forceSyncSharesMayBeRemoved !== true) {
+        await reopenVmGitAdmission(this.host, run.operation, run.details);
+      }
+      throw error;
+    }
   }
 
   private async preflight(run: RemoteOperationStepRun): Promise<void> {
@@ -156,6 +195,8 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
           'There is no file sync connection to the VM.',
           { remoteId },
         );
+      const record = await this.host.gitCoordinatorRecord(remoteId, projectId);
+      await this.handoff.assertForceSyncRecoveryComplete(remoteId, projectId, record);
       const source = ForceSyncSourceSchema.parse(run.details.source);
       const project = await this.storage.getProject(projectId);
       const homeRoot = await this.files.folderPath(projectId);

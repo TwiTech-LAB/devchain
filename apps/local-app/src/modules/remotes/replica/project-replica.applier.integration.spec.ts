@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { BUILT_IN_SKILL_SOURCE_NAMES } from '../../../common/constants/built-in-skill-sources';
 /**
  * ProjectReplicaApplier over two migrated in-memory SQLite databases.
@@ -10,7 +11,6 @@ import type Database from 'better-sqlite3';
 import fs from 'node:fs';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { VM_DESTROY_FENCE_PATH } from '../../../common/config/vm-destroy-fence';
-import { TransactionRunner } from '../../storage/db/transaction-runner';
 import { HostSharedVmStore } from '../host/host-shared-vm.store';
 import { readAbandonedProjects } from '../../storage/local/helpers/host-abandoned-projects';
 import { randomUUID } from 'node:crypto';
@@ -191,19 +191,7 @@ describe('ProjectReplicaApplier (integration)', () => {
     const fence = fenceFixture();
     const store = new HostSharedVmStore(drizzle(host));
     await store.abandon('A');
-    let release!: () => void;
-    let entered!: () => void;
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const blocked = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const holding = new TransactionRunner(host).runImmediateAsync(async () => {
-      entered();
-      await blocked;
-    });
-    await started;
+    const { held, release } = holdTransactionAdmission(host);
     const importing = applier.apply(replica, {
       mode: 'full',
       remoteId: null,
@@ -217,7 +205,7 @@ describe('ProjectReplicaApplier (integration)', () => {
     });
     fence.set(activeFence());
     release();
-    await holding;
+    await held;
     await refusal;
     expect(store.connectedCount()).toBe(0);
     expect(host.prepare('SELECT id FROM projects').all()).toEqual([]);
@@ -660,7 +648,7 @@ describe('ProjectReplicaApplier (integration)', () => {
     expect(events[1].payload).toMatchObject({ changedEpicIds: [], deletedEpicIds: [] });
   });
 
-  it('applies swapped positions, an agent removal with its sessions and a new agent in one live apply', async () => {
+  it('applies swapped positions and deletes sessions of a removed agent with no heir', async () => {
     await applier.apply(await build('attach'), { mode: 'full', remoteId: null, cursor: null });
     hostSeed.insert('sessions', {
       id: 'host-session-agent-2',
@@ -700,7 +688,7 @@ describe('ProjectReplicaApplier (integration)', () => {
       { id: 'A-status', position: 1 },
     ]);
     expect(count(host, "SELECT 1 FROM agents WHERE id = 'agent-2'")).toBe(0);
-    expect(count(host, "SELECT 1 FROM sessions WHERE agent_id = 'agent-2'")).toBe(0);
+    expect(count(host, "SELECT 1 FROM sessions WHERE id = 'host-session-agent-2'")).toBe(0);
     expect(
       host
         .prepare(
@@ -716,6 +704,131 @@ describe('ProjectReplicaApplier (integration)', () => {
     });
     expect(count(host, "SELECT 1 FROM agent_profiles WHERE id = 'profile-new'")).toBe(1);
   });
+
+  it('stops and moves both stale home sessions to the kept family heir until the final pull', async () => {
+    home
+      .prepare('UPDATE agent_profiles SET family_slug = ? WHERE id IN (?, ?)')
+      .run('\tÉQUIPE ', 'profile-a', 'profile-global');
+    homeSeed.insert('sessions', {
+      id: 'session-2',
+      parent_session_id: 'session-1',
+      agent_id: 'agent-2',
+      status: 'stopped',
+      started_at: T,
+      ...stamps,
+    });
+    await applier.apply(await build('attach'), { mode: 'full', remoteId: null, cursor: null });
+    home.exec("UPDATE sessions SET status = 'running' WHERE id IN ('session-1', 'session-2')");
+
+    hostSeed.seedProfile('profile-new', 'A', 'host-claude');
+    hostSeed.seedAgent('family-heir', 'A', 'profile-new');
+    hostSeed.seedAgent('disabled-family-agent', 'A', 'profile-new');
+    host.exec(`
+      UPDATE agents SET name = 'Zulu' WHERE id = 'family-heir';
+      UPDATE agents SET name = 'Alpha', disabled = 1 WHERE id = 'disabled-family-agent';
+      UPDATE sessions SET agent_id = 'family-heir';
+      DELETE FROM agents WHERE id IN ('agent-1', 'agent-2');
+      DELETE FROM profile_provider_configs WHERE profile_id = 'profile-a';
+      DELETE FROM agent_profiles WHERE id = 'profile-a';
+      UPDATE agent_profiles SET family_slug = 'équipe' WHERE id = 'profile-new';
+    `);
+
+    const live = await build('live', hostBuilder);
+    const applyLive = () =>
+      homeApplier.apply(live, { mode: 'live', remoteId: 'remote-1', cursor: T });
+    const readSessions = home.prepare(
+      'SELECT id, agent_id, status, ended_at, parent_session_id FROM sessions ORDER BY id',
+    );
+    await applyLive();
+
+    const moved = readSessions.all();
+    expect(moved).toEqual([
+      {
+        id: 'session-1',
+        agent_id: 'family-heir',
+        status: 'stopped',
+        ended_at: expect.any(String),
+        parent_session_id: null,
+      },
+      {
+        id: 'session-2',
+        agent_id: 'family-heir',
+        status: 'stopped',
+        ended_at: expect.any(String),
+        parent_session_id: 'session-1',
+      },
+    ]);
+    expect(
+      count(home, "SELECT 1 FROM epic_time_session_watermarks WHERE session_id = 'session-1'"),
+    ).toBe(1);
+    expect(count(home, "SELECT 1 FROM agents WHERE id IN ('agent-1', 'agent-2')")).toBe(0);
+    expect(count(home, "SELECT 1 FROM agent_profiles WHERE id = 'profile-a'")).toBe(0);
+    await applyLive();
+    expect(readSessions.all()).toEqual(moved);
+
+    host.exec(`
+      UPDATE sessions SET agent_id = 'disabled-family-agent', ended_at = '${T}';
+      UPDATE sessions SET status = 'failed' WHERE id = 'session-1';
+    `);
+    await homeApplier.apply(await build('detach', hostBuilder), {
+      mode: 'full',
+      remoteId: 'remote-1',
+      cursor: T,
+    });
+    expect(readSessions.all()).toEqual([
+      {
+        id: 'session-1',
+        agent_id: 'disabled-family-agent',
+        status: 'failed',
+        ended_at: T,
+        parent_session_id: null,
+      },
+      {
+        id: 'session-2',
+        agent_id: 'disabled-family-agent',
+        status: 'stopped',
+        ended_at: T,
+        parent_session_id: 'session-1',
+      },
+    ]);
+  });
+
+  it.each([
+    { familySlug: null, scenario: 'with slugless profiles' },
+    { familySlug: 'writer', scenario: 'ahead of a family match' },
+  ])(
+    'moves a failed home session to the same normalized name $scenario',
+    async ({ familySlug }) => {
+      home.prepare('UPDATE agents SET name = ? WHERE id = ?').run('\tÉditeur ', 'agent-1');
+      home
+        .prepare("UPDATE agent_profiles SET family_slug = ? WHERE id = 'profile-a'")
+        .run(familySlug);
+      home
+        .prepare('UPDATE sessions SET status = ?, ended_at = ? WHERE id = ?')
+        .run('failed', T, 'session-1');
+      await applier.apply(await build('attach'), { mode: 'full', remoteId: null, cursor: null });
+
+      hostSeed.seedProfile('profile-new', 'A', 'host-claude');
+      hostSeed.seedAgent('same-name-agent', 'A', 'profile-new');
+      hostSeed.seedAgent('different-name-agent', 'A', 'profile-a');
+      host.exec(`
+      UPDATE agents SET name = 'éditeur' WHERE id = 'same-name-agent';
+      UPDATE sessions SET agent_id = 'same-name-agent' WHERE id = 'session-1';
+      DELETE FROM agents WHERE id = 'agent-1';
+    `);
+      await homeApplier.apply(await build('live', hostBuilder), {
+        mode: 'live',
+        remoteId: 'remote-1',
+        cursor: T,
+      });
+
+      expect(
+        home
+          .prepare('SELECT agent_id, status, ended_at FROM sessions WHERE id = ?')
+          .get('session-1'),
+      ).toEqual({ agent_id: 'same-name-agent', status: 'failed', ended_at: T });
+    },
+  );
 
   it('applies a relation-only change without touching epics', async () => {
     await applier.apply(await build('attach'), { mode: 'full', remoteId: null, cursor: null });
@@ -1819,6 +1932,12 @@ describe('ProjectReplicaApplier (integration)', () => {
       });
     const links = (db: Database.Database) =>
       db.prepare('SELECT id, epic_id, connection_id FROM external_task_links ORDER BY id').all();
+    const linkTasks = () =>
+      mirror()
+        .prepare(
+          'SELECT id, connection_id, provider, remote_task_id FROM external_task_links ORDER BY id',
+        )
+        .all();
     const projections = () =>
       (
         mirror()
@@ -1959,7 +2078,136 @@ describe('ProjectReplicaApplier (integration)', () => {
       expect(projections()).toEqual([]);
     });
 
-    it("sets home's connection on insert or on a rebind to it, never on update, and brings links home on detach", async () => {
+    it('inserts a VM link without a connection when its hint names another provider', async () => {
+      connection(mirrorSeed(), 'conn-jira');
+      for (const seed of [mirrorSeed(), vmSeed()]) {
+        connection(seed, 'conn-clickup', 'A', 'clickup');
+      }
+      vmSeed().insert('external_task_links', ordinary('link-a', 'epic-1', 'A-1', 'conn-clickup'));
+
+      const { summary } = await pull();
+
+      expect(links(mirror())).toEqual([{ id: 'link-a', epic_id: 'epic-1', connection_id: null }]);
+      expect(summary.linkChangedEpicIds).toEqual(['epic-1']);
+    });
+
+    it.each([
+      { change: 'provider and task', provider: 'jira', task: 'S-j' },
+      { change: 'task', provider: 'clickup', task: 'S-j' },
+    ])(
+      'skips a VM row that changes the $change of an existing link before any takeover',
+      async ({ provider, task }) => {
+        for (const seed of [mirrorSeed(), vmSeed()]) {
+          connection(seed, 'conn-home');
+          connection(seed, 'conn-clickup', 'A', 'clickup');
+        }
+        const clickup = {
+          ...ordinary('link-a', 'epic-1', 'A-1', 'conn-clickup'),
+          provider: 'clickup',
+        };
+        mirrorSeed().insert('external_task_links', clickup);
+        project('proj-j', 'epic-2', 'link-elsewhere', 'S-j');
+        vmSeed().insert('external_task_links', {
+          ...clickup,
+          provider,
+          remote_task_id: task,
+          connection_id: 'conn-home',
+        });
+
+        const { summary } = await pull();
+
+        expect(linkTasks()).toEqual([
+          {
+            id: 'link-a',
+            connection_id: 'conn-clickup',
+            provider: 'clickup',
+            remote_task_id: 'A-1',
+          },
+          { id: 'rec-proj-j', connection_id: null, provider: 'jira', remote_task_id: 'S-j' },
+        ]);
+        expect(projections()).toEqual(['proj-j']);
+        expect(summary.linkChangedEpicIds).toEqual([]);
+      },
+    );
+
+    it.each(['link-0', 'link-z'])(
+      'keeps a link the VM still sends when a new row %s claims its task, on every pull',
+      async (freshId) => {
+        for (const seed of [mirrorSeed(), vmSeed()]) {
+          connection(seed, 'conn-home');
+          connection(seed, 'conn-clickup', 'A', 'clickup');
+        }
+        const original = {
+          ...ordinary('link-original', 'epic-1', '901', 'conn-clickup'),
+          provider: 'clickup',
+        };
+        mirrorSeed().insert('external_task_links', original);
+        project('proj-a1', 'epic-2', 'link-elsewhere', 'A-1');
+        // Two contradicting rows: the old id moves to a managed task, a new id takes its task.
+        vmSeed().insert('external_task_links', {
+          ...original,
+          provider: 'jira',
+          remote_task_id: 'A-1',
+          connection_id: 'conn-home',
+        });
+        vmSeed().insert('external_task_links', {
+          ...original,
+          id: freshId,
+          epic_id: 'epic-3',
+        });
+
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await pull();
+
+          expect(linkTasks()).toEqual([
+            {
+              id: 'link-original',
+              connection_id: 'conn-clickup',
+              provider: 'clickup',
+              remote_task_id: '901',
+            },
+            { id: 'rec-proj-a1', connection_id: null, provider: 'jira', remote_task_id: 'A-1' },
+          ]);
+          expect(projections()).toEqual(['proj-a1']);
+        }
+      },
+    );
+
+    it('replaces a recognition link whose projection is missing and marks both epics', async () => {
+      mirrorSeed().insert('external_task_links', {
+        ...ordinary('rec-missing', 'epic-2', 'S-missing'),
+        source_snapshot: snapshot('proj-missing'),
+      });
+      vmSeed().insert('external_task_links', ordinary('link-takeover', 'epic-3', 'S-missing'));
+
+      const { summary } = await pull();
+
+      expect(links(mirror())).toEqual([
+        { id: 'link-takeover', epic_id: 'epic-3', connection_id: null },
+      ]);
+      expect(summary.linkChangedEpicIds).toEqual(['epic-2', 'epic-3']);
+    });
+
+    it('keeps the recognition link of a projection with foreign ownership and applies unrelated links', async () => {
+      mirrorSeed().seedProject('B');
+      connection(mirrorSeed(), 'conn-foreign', 'B');
+      project('proj-protected', 'epic-2', 'link-parent', 'S-protected', {
+        connectionId: 'conn-foreign',
+      });
+      vmSeed().insert('external_task_links', ordinary('link-takeover', 'epic-3', 'S-protected'));
+      vmSeed().insert('external_task_links', ordinary('link-unrelated', 'epic-1', 'P-1'));
+
+      const { summary } = await pull();
+
+      expect(projections()).toEqual(['proj-protected']);
+      expect(links(mirror())).toEqual([
+        { id: 'link-unrelated', epic_id: 'epic-1', connection_id: null },
+        { id: 'rec-proj-protected', epic_id: 'epic-2', connection_id: null },
+      ]);
+      expect(summary.linkChangedEpicIds).toEqual(['epic-1']);
+    });
+
+    it('carries home connections from insert and receipt rebind through updates and detach', async () => {
       const bReplica = await homeBuilder.build({ projectIds: ['B'], scope: 'attach' });
       if (!bReplica.ok) throw new Error(JSON.stringify(bReplica.errors));
       await applier.apply(bReplica.replica, { mode: 'full', remoteId: null, cursor: null });
@@ -1974,32 +2222,15 @@ describe('ProjectReplicaApplier (integration)', () => {
         'external_link_receipts',
         receipt('r-1', 1, 'set', 'epic-1', 'link-a', 'A-1'),
       );
-      // Detached links the VM rebound: to home's connection, to a connection of another
-      // project, and to one home no longer has.
-      for (const [seq, id, epicId, task, connectionId, provider] of [
-        [2, 'link-c', 'epic-3', 'C-1', 'conn-home', 'jira'],
-        [3, 'link-d', 'epic-p', 'D-1', 'conn-other', 'jira'],
-        [4, 'link-e', 'epic-c', 'E-1', 'conn-vm-only', 'clickup'],
-      ] as const) {
-        mirrorSeed().insert('external_task_links', { ...ordinary(id, epicId, task), provider });
-        vmSeed().insert('external_task_links', {
-          ...ordinary(id, epicId, task, connectionId),
-          provider,
-        });
-        vmSeed().insert('external_link_receipts', {
-          ...receipt(`r-${seq}`, seq, 'set', epicId, id, task),
-          provider,
-        });
-      }
+      mirrorSeed().insert('external_task_links', ordinary('link-c', 'epic-3', 'C-1'));
+      vmSeed().insert('external_task_links', ordinary('link-c', 'epic-3', 'C-1', 'conn-home'));
+      vmSeed().insert(
+        'external_link_receipts',
+        receipt('r-2', 2, 'set', 'epic-3', 'link-c', 'C-1'),
+      );
 
       const { summary } = await pull();
-      expect(summary.linkChangedEpicIds).toEqual([
-        'epic-1',
-        'epic-2',
-        'epic-3',
-        'epic-c',
-        'epic-p',
-      ]);
+      expect(summary.linkChangedEpicIds).toEqual(['epic-1', 'epic-2', 'epic-3']);
       vm()
         .prepare(
           `UPDATE external_task_links SET connection_id = 'conn-other', source_snapshot = ?, updated_at = ?
@@ -2022,10 +2253,8 @@ describe('ProjectReplicaApplier (integration)', () => {
         { id: 'link-a', epic_id: 'epic-1', connection_id: 'conn-home' },
         { id: 'link-b', epic_id: 'epic-2', connection_id: null },
         { id: 'link-c', epic_id: 'epic-3', connection_id: 'conn-home' },
-        { id: 'link-d', epic_id: 'epic-p', connection_id: null },
-        { id: 'link-e', epic_id: 'epic-c', connection_id: null },
       ]);
-      expect(receiptIds()).toEqual(['r-1', 'r-2', 'r-3', 'r-4']);
+      expect(receiptIds()).toEqual(['r-1', 'r-2']);
     });
 
     it('keeps the receipt markers through a retried detach pull, until the binding goes', async () => {

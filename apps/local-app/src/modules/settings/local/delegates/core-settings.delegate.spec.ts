@@ -1,3 +1,4 @@
+import { holdTransactionAdmission } from '../../../../common/test/transaction-admission.helper';
 import Database from 'better-sqlite3';
 import { EventEmitter2 } from 'eventemitter2';
 import { CoreSettingsDelegate } from './core-settings.delegate';
@@ -206,38 +207,6 @@ describe('CoreSettingsDelegate', () => {
     });
   });
 
-  describe('Invariant: normalizeSkillSourcesMap', () => {
-    it('normalizes keys to lowercase and trims whitespace', () => {
-      const result = delegate.normalizeSkillSourcesMap({
-        '  GitHub  ': true,
-        NPM: false,
-      });
-      expect(result).toEqual({ github: true, npm: false });
-    });
-
-    it('filters out non-boolean values', () => {
-      const result = delegate.normalizeSkillSourcesMap({
-        valid: true,
-        invalid: 'yes' as unknown as boolean,
-        alsoInvalid: 1 as unknown as boolean,
-      });
-      expect(result).toEqual({ valid: true });
-    });
-
-    it('filters out empty/whitespace-only keys', () => {
-      const result = delegate.normalizeSkillSourcesMap({
-        '': true,
-        '   ': true,
-        valid: false,
-      });
-      expect(result).toEqual({ valid: false });
-    });
-
-    it('returns empty object for empty input', () => {
-      expect(delegate.normalizeSkillSourcesMap({})).toEqual({});
-    });
-  });
-
   describe('Invariant: the built-in devchain source is always enabled', () => {
     const storedSources = (): Record<string, boolean> =>
       JSON.parse(
@@ -247,12 +216,6 @@ describe('CoreSettingsDelegate', () => {
           }
         ).value,
       );
-
-    it('normalization drops the devchain key and keeps devchain-local', () => {
-      expect(
-        delegate.normalizeSkillSourcesMap({ ' DEVCHAIN ': false, 'devchain-local': false }),
-      ).toEqual({ 'devchain-local': false });
-    });
 
     it('the settings GET omits a legacy devchain=false', () => {
       upsert(db, 'skills.sources', JSON.stringify({ devchain: false, other: false }));
@@ -369,21 +332,15 @@ describe('CoreSettingsDelegate', () => {
       expect(settings.dbPath).toBeUndefined();
     });
 
-    it('keeps a save made while another owner holds an async transaction that rolls back', async () => {
-      let started!: () => void;
-      const outerStarted = new Promise<void>((resolve) => (started = resolve));
-      let release!: () => void;
-      const outerReleased = new Promise<void>((resolve) => (release = resolve));
-      const outer = new TransactionRunner(db).runImmediateAsync(async () => {
+    it('keeps a queued save after an earlier owner rolls back', async () => {
+      const { held, release } = holdTransactionAdmission(db);
+      const outer = new TransactionRunner(db).runImmediateQueued(() => {
         upsert(db, 'terminal.inputMode', 'tty');
-        started();
-        await outerReleased;
         throw new Error('outer rollback');
       });
-      await outerStarted;
-
       const save = delegate.updateSettings({ dbPath: '/kept/path' });
       release();
+      await held;
 
       await expect(outer).rejects.toThrow('outer rollback');
       await save;

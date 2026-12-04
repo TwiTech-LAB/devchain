@@ -96,8 +96,10 @@ export class GuestHealthService implements OnModuleInit, OnModuleDestroy {
     // Stop existing monitoring if any
     this.stopMonitoring(guest.id);
 
-    const interval = setInterval(async () => {
-      await this.checkGuestHealth(guest);
+    const interval = setInterval(() => {
+      void this.checkGuestHealth(guest).catch((error: unknown) => {
+        logger.error({ guestId: guest.id, error: String(error) }, 'Error checking guest health');
+      });
     }, GUEST_HEALTH_CHECK_INTERVAL_MS);
 
     this.healthCheckIntervals.set(guest.id, interval);
@@ -124,21 +126,16 @@ export class GuestHealthService implements OnModuleInit, OnModuleDestroy {
    */
   private async checkGuestHealth(guest: Guest): Promise<void> {
     if (this.gate && !this.gate.isWritable(guest.projectId)) return;
-    try {
-      const sessionExists = await this.terminalIO.sessionExists({ name: guest.tmuxSessionId });
+    const sessionExists = await this.terminalIO.sessionExists({ name: guest.tmuxSessionId });
 
-      if (!sessionExists) {
-        logger.info(
-          { guestId: guest.id, tmuxSessionId: guest.tmuxSessionId },
-          'Tmux session no longer exists, cleaning up guest',
-        );
-        await this.handleGuestDeath(guest);
-      } else {
-        // Update last seen timestamp
-        await this.guestsService.updateGuestLastSeen(guest.id);
-      }
-    } catch (error) {
-      logger.error({ guestId: guest.id, error: String(error) }, 'Error checking guest health');
+    if (!sessionExists) {
+      logger.info(
+        { guestId: guest.id, tmuxSessionId: guest.tmuxSessionId },
+        'Tmux session no longer exists, cleaning up guest',
+      );
+      await this.handleGuestDeath(guest);
+    } else {
+      await this.guestsService.updateGuestLastSeen(guest.id);
     }
   }
 

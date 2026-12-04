@@ -5,7 +5,7 @@ import {
   projectIds,
 } from '../write-gate/storage-write-scope';
 import type { StorageScopeResolver } from '../write-gate/storage-write-scope';
-import type { StorageService } from '../interfaces/storage.interface';
+import type { StorageService, TransactionalStorage } from '../interfaces/storage.interface';
 import type { SnapshotPromptWriter } from '../interfaces/snapshot-prompt-writer.interface';
 import type { ProjectStorageDelegate } from './delegates/project.delegate';
 import type { ProjectWorkspaceStorageDelegate } from './delegates/project-workspace.delegate';
@@ -84,11 +84,18 @@ type RouteFor<K extends keyof StorageContract> = {
     : never;
 }[keyof LocalStorageDelegates];
 
+type SynchronousStorageMethod =
+  | keyof TransactionalStorage
+  | 'createPromptFromSnapshotInTransaction';
+
 export type StorageRoutes = {
-  [K in keyof StorageContract]: { delegate: RouteFor<K> } & (
-    | { scope: 'exempt'; reason: string }
-    | { scope: 'read' | 'global' | StorageScopeResolver<Parameters<StorageContract[K]>> }
-  );
+  [K in keyof StorageContract]: { delegate: RouteFor<K> } & (K extends SynchronousStorageMethod
+    ? { synchronous: true }
+    : { synchronous?: never }) &
+    (
+      | { scope: 'exempt'; reason: string }
+      | { scope: 'read' | 'global' | StorageScopeResolver<Parameters<StorageContract[K]>> }
+    );
 };
 
 const HOME_OWNED_VAULT_REASON =
@@ -97,10 +104,11 @@ const HOME_OWNED_VAULT_REASON =
 const HOME_OWNED_INTEGRATION_REASON =
   'External integration state remains owned by home when projects run remotely.';
 
-export const STORAGE_ROUTES = {
+const STANDARD_STORAGE_ROUTES = {
   getFeatureFlags: { delegate: 'project', scope: 'read' },
   createProject: { delegate: 'project', scope: 'global' },
-  runInTransaction: { delegate: 'project', scope: 'read' },
+  runInSyncTransaction: { delegate: 'project', scope: 'read' },
+  runInTransactionSavepoint: { delegate: 'project', scope: 'read' },
   createProjectShell: { delegate: 'project', scope: 'global' },
   getProject: { delegate: 'project', scope: 'read' },
   findProjectByPath: { delegate: 'project', scope: 'read' },
@@ -267,10 +275,6 @@ export const STORAGE_ROUTES = {
   },
   deleteStatus: { delegate: 'status', scope: ownedBy('status') },
   createEpic: { delegate: 'epic', scope: projectIds(([data]) => [data.projectId]) },
-  createEpicWithinTransaction: {
-    delegate: 'epic',
-    scope: projectIds(([data]) => [data.projectId]),
-  },
   getEpic: { delegate: 'epic', scope: 'read' },
   listEpics: { delegate: 'epic', scope: 'read' },
   listEpicsByStatus: { delegate: 'epic', scope: 'read' },
@@ -278,6 +282,13 @@ export const STORAGE_ROUTES = {
   listAssignedEpics: { delegate: 'epic', scope: 'read' },
   createEpicForProject: { delegate: 'epic', scope: projectIds(([projectId]) => [projectId]) },
   updateEpic: {
+    delegate: 'epic',
+    scope: combineScopes(
+      ownedBy('epic'),
+      projectIds(([, data]) => [data.projectId]),
+    ),
+  },
+  updateEpicAndClearSubEpicAgents: {
     delegate: 'epic',
     scope: combineScopes(
       ownedBy('epic'),
@@ -351,6 +362,7 @@ export const STORAGE_ROUTES = {
   listProviders: { delegate: 'provider', scope: 'read' },
   listProvidersByIds: { delegate: 'provider', scope: 'read' },
   updateProvider: { delegate: 'provider', scope: 'global' },
+  mergeProviderSettings: { delegate: 'provider', scope: 'global' },
   deleteProvider: { delegate: 'provider', scope: 'global' },
   upsertProviderPluginDefault: { delegate: 'providerPluginPolicy', scope: 'global' },
   getProviderPluginDefault: { delegate: 'providerPluginPolicy', scope: 'read' },
@@ -533,6 +545,7 @@ export const STORAGE_ROUTES = {
   updateScheduledEpic: { delegate: 'scheduledEpic', scope: ownedBy('schedule') },
   deleteScheduledEpic: { delegate: 'scheduledEpic', scope: ownedBy('schedule') },
   updateScheduledEpicRuntimeState: { delegate: 'scheduledEpic', scope: ownedBy('schedule') },
+  advanceScheduledEpicCursor: { delegate: 'scheduledEpic', scope: ownedBy('schedule') },
   listDueScheduledEpics: { delegate: 'scheduledEpic', scope: 'read' },
   createScheduledEpicRun: {
     delegate: 'scheduledEpic',
@@ -549,11 +562,13 @@ export const STORAGE_ROUTES = {
   applySessionPlan: {
     delegate: 'session',
     scope: combineScopes(
-      entityProjects('session', ([toReassign, toDelete]) => [
+      entityProjects('session', ([toReassign, toDelete, familyGroups = []]) => [
         ...toReassign.map((entry) => entry.sessionId),
         ...toDelete,
+        ...familyGroups.flatMap((group) => group.sessionIds),
       ]),
       entityProjects('agent', ([toReassign]) => toReassign.map((entry) => entry.newAgentId)),
+      projectIds(([, , familyGroups = []]) => familyGroups.map((group) => group.projectId)),
     ),
   },
   replaceIntegrationConnection: {
@@ -625,13 +640,16 @@ export const STORAGE_ROUTES = {
     delegate: 'integration',
     scope: entityProjects('epic', ([data]) => [data.epicId]),
   },
-  createRemoteProjectExternalTaskLink: {
-    delegate: 'integration',
-    scope: 'exempt',
-    reason: 'Home maintains external task links for remote-owned projects.',
-  },
   setEpicExternalTaskLink: { delegate: 'integration', scope: ownedBy('epic') },
   deleteExternalTaskLink: { delegate: 'integration', scope: ownedBy('epic') },
+  listProjectionIdsReleasedByEpicLinkChange: { delegate: 'integration', scope: 'read' },
+  updateLinkedEpic: {
+    delegate: 'integration',
+    scope: combineScopes(
+      entityProjects('epic', ([input]) => [input.epicId]),
+      projectIds(([input]) => [input.data.projectId]),
+    ),
+  },
   importHostedExternalTask: {
     delegate: 'integration',
     scope: projectIds(([data]) => [data.epic.projectId]),
@@ -665,6 +683,11 @@ export const STORAGE_ROUTES = {
     scope: 'read',
   },
   updateExternalManagedSubtaskLink: {
+    delegate: 'externalManagedSubtask',
+    scope: 'exempt',
+    reason: HOME_OWNED_INTEGRATION_REASON,
+  },
+  transitionExternalManagedSubtaskLink: {
     delegate: 'externalManagedSubtask',
     scope: 'exempt',
     reason: HOME_OWNED_INTEGRATION_REASON,
@@ -724,5 +747,133 @@ export const STORAGE_ROUTES = {
     delegate: 'externalEstimateLog',
     scope: 'exempt',
     reason: HOME_OWNED_INTEGRATION_REASON,
+  },
+} as const satisfies Omit<StorageRoutes, SynchronousStorageMethod>;
+
+export const STORAGE_ROUTES = {
+  ...STANDARD_STORAGE_ROUTES,
+  createProjectShellInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.createProjectShell,
+    synchronous: true,
+  },
+  createStatusInTransaction: { ...STANDARD_STORAGE_ROUTES.createStatus, synchronous: true },
+  updateStatusInTransaction: { ...STANDARD_STORAGE_ROUTES.updateStatus, synchronous: true },
+  deleteStatusInTransaction: { ...STANDARD_STORAGE_ROUTES.deleteStatus, synchronous: true },
+  updateEpicsStatusInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.updateEpicsStatus,
+    synchronous: true,
+  },
+  createEpicInTransaction: {
+    delegate: 'epic',
+    scope: projectIds(([data]) => [data.projectId]),
+    synchronous: true,
+  },
+  updateEpicInTransaction: { ...STANDARD_STORAGE_ROUTES.updateEpic, synchronous: true },
+  getWorkspaceEpicsByIdPrefixSync: {
+    ...STANDARD_STORAGE_ROUTES.getWorkspaceEpicsByIdPrefix,
+    synchronous: true,
+  },
+  setEpicRelationInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.setEpicRelation,
+    synchronous: true,
+  },
+  findExternalTaskLinkSync: { ...STANDARD_STORAGE_ROUTES.findExternalTaskLink, synchronous: true },
+  createRemoteProjectExternalTaskLinkInTransaction: {
+    delegate: 'integration',
+    scope: 'exempt',
+    reason: 'Home maintains external task links for remote-owned projects.',
+    synchronous: true,
+  },
+  setEpicExternalTaskLinkInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.setEpicExternalTaskLink,
+    synchronous: true,
+  },
+  deleteExternalTaskLinkInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.deleteExternalTaskLink,
+    synchronous: true,
+  },
+  createPromptInTransaction: { ...STANDARD_STORAGE_ROUTES.createPrompt, synchronous: true },
+  createPromptFromSnapshotInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.createPromptFromSnapshot,
+    synchronous: true,
+  },
+  deletePromptInTransaction: { ...STANDARD_STORAGE_ROUTES.deletePrompt, synchronous: true },
+  createAgentProfileInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.createAgentProfile,
+    synchronous: true,
+  },
+  deleteAgentProfileInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.deleteAgentProfile,
+    synchronous: true,
+  },
+  createProfileProviderConfigInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.createProfileProviderConfig,
+    synchronous: true,
+  },
+  createAgentInTransaction: { ...STANDARD_STORAGE_ROUTES.createAgent, synchronous: true },
+  updateAgentInTransaction: { ...STANDARD_STORAGE_ROUTES.updateAgent, synchronous: true },
+  deleteAgentInTransaction: { ...STANDARD_STORAGE_ROUTES.deleteAgent, synchronous: true },
+  createWatcherInTransaction: { ...STANDARD_STORAGE_ROUTES.createWatcher, synchronous: true },
+  updateWatcherInTransaction: { ...STANDARD_STORAGE_ROUTES.updateWatcher, synchronous: true },
+  deleteWatcherInTransaction: { ...STANDARD_STORAGE_ROUTES.deleteWatcher, synchronous: true },
+  createSubscriberInTransaction: { ...STANDARD_STORAGE_ROUTES.createSubscriber, synchronous: true },
+  deleteSubscriberInTransaction: { ...STANDARD_STORAGE_ROUTES.deleteSubscriber, synchronous: true },
+  createScheduledEpicInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.createScheduledEpic,
+    synchronous: true,
+  },
+  updateScheduledEpicInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.updateScheduledEpic,
+    synchronous: true,
+  },
+  deleteScheduledEpicInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.deleteScheduledEpic,
+    synchronous: true,
+  },
+  parkSessionsFromAgentsInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.parkSessionsFromAgents,
+    synchronous: true,
+  },
+  applySessionPlanInTransaction: { ...STANDARD_STORAGE_ROUTES.applySessionPlan, synchronous: true },
+  getStatusSync: { ...STANDARD_STORAGE_ROUTES.getStatus, synchronous: true },
+  listStatusesSync: { ...STANDARD_STORAGE_ROUTES.listStatuses, synchronous: true },
+  getEpicSync: { ...STANDARD_STORAGE_ROUTES.getEpic, synchronous: true },
+  listEpicsSync: { ...STANDARD_STORAGE_ROUTES.listEpics, synchronous: true },
+  listPromptsSync: { ...STANDARD_STORAGE_ROUTES.listPrompts, synchronous: true },
+  listProvidersSync: { ...STANDARD_STORAGE_ROUTES.listProviders, synchronous: true },
+  listVaultFamilyAccessSync: {
+    ...STANDARD_STORAGE_ROUTES.listVaultFamilyAccess,
+    synchronous: true,
+  },
+  setVaultFamilyAccessInTransaction: {
+    ...STANDARD_STORAGE_ROUTES.setVaultFamilyAccess,
+    synchronous: true,
+  },
+  getAgentProfileSync: { ...STANDARD_STORAGE_ROUTES.getAgentProfile, synchronous: true },
+  listAgentProfilesSync: { ...STANDARD_STORAGE_ROUTES.listAgentProfiles, synchronous: true },
+  listProjectProfilePromptLinksSync: { delegate: 'agentProfile', scope: 'read', synchronous: true },
+  getProfileProviderConfigSync: {
+    ...STANDARD_STORAGE_ROUTES.getProfileProviderConfig,
+    synchronous: true,
+  },
+  listProfileProviderConfigsByProfileSync: {
+    ...STANDARD_STORAGE_ROUTES.listProfileProviderConfigsByProfile,
+    synchronous: true,
+  },
+  listProfileProviderConfigsByIdsSync: {
+    ...STANDARD_STORAGE_ROUTES.listProfileProviderConfigsByIds,
+    synchronous: true,
+  },
+  getAgentSync: { ...STANDARD_STORAGE_ROUTES.getAgent, synchronous: true },
+  listAgentsSync: { ...STANDARD_STORAGE_ROUTES.listAgents, synchronous: true },
+  getWatcherSync: { ...STANDARD_STORAGE_ROUTES.getWatcher, synchronous: true },
+  listWatchersSync: { ...STANDARD_STORAGE_ROUTES.listWatchers, synchronous: true },
+  listSubscribersSync: { ...STANDARD_STORAGE_ROUTES.listSubscribers, synchronous: true },
+  getScheduledEpicSync: { ...STANDARD_STORAGE_ROUTES.getScheduledEpic, synchronous: true },
+  listScheduledEpicsSync: { ...STANDARD_STORAGE_ROUTES.listScheduledEpics, synchronous: true },
+  listProjectOpenScheduledEpicRunsSync: {
+    delegate: 'scheduledEpic',
+    scope: 'read',
+    synchronous: true,
   },
 } as const satisfies StorageRoutes;

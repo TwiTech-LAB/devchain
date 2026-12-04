@@ -1,15 +1,7 @@
-import {
-  ConflictError,
-  NotFoundError,
-  ProjectRemoteError,
-  ValidationError,
-} from '../../../common/errors/error-types';
+import { ConflictError, NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import type { EventsService } from '../../events/services/events.service';
 import type { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
-import {
-  createProjectWriteGateStub,
-  type ProjectWriteGateStub,
-} from '../../storage/write-gate/testing/project-write-gate.stub';
+import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 import type { EpicTimeStore, EpicTimeSummarySegment } from './epic-time.store';
 import { EpicTimeService } from './epic-time.service';
 
@@ -32,8 +24,7 @@ describe('EpicTimeService', () => {
       | 'resetAgentTimeBuffer'
     >
   >;
-  let events: { publish: jest.Mock };
-  let admission: ProjectWriteGateStub;
+  let events: { publishHint: jest.Mock };
   let service: EpicTimeService;
 
   beforeEach(() => {
@@ -47,12 +38,11 @@ describe('EpicTimeService', () => {
       assignAgentTimeBuffer: jest.fn(),
       resetAgentTimeBuffer: jest.fn(),
     };
-    events = { publish: jest.fn().mockResolvedValue(null) };
-    admission = createProjectWriteGateStub();
+    events = { publishHint: jest.fn() };
     service = new EpicTimeService(
       store as unknown as EpicTimeStore,
       events as unknown as EventsService,
-      admission as unknown as ProjectWriteGate,
+      createProjectWriteGateStub() as unknown as ProjectWriteGate,
     );
   });
 
@@ -702,42 +692,16 @@ describe('EpicTimeService', () => {
         if (fails) {
           store[method].mockRejectedValue(new ConflictError('stale'));
           await expect(service[method](input)).rejects.toThrow(ConflictError);
-          expect(events.publish).not.toHaveBeenCalled();
+          expect(events.publishHint).not.toHaveBeenCalled();
         } else {
           store[method].mockResolvedValue({ workspaceId: 'workspace-1' });
           await expect(service[method](input)).resolves.toEqual({ workspaceId: 'workspace-1' });
-          expect(events.publish).toHaveBeenCalledTimes(1);
-          expect(events.publish).toHaveBeenCalledWith('epic.time.scope.invalidated', {
+          expect(events.publishHint).toHaveBeenCalledTimes(1);
+          expect(events.publishHint).toHaveBeenCalledWith('epic.time.scope.invalidated', {
             workspaceId: 'workspace-1',
           });
         }
       },
     );
-
-    it('refuses assignment and reset before the store when the project is not writable here', async () => {
-      const projectId = '11111111-1111-4111-8111-111111111111';
-      admission.assertWritable.mockImplementation(() => {
-        throw new ProjectRemoteError(projectId, 'remote-1', 'lab');
-      });
-      const base = {
-        projectId,
-        agentId: 'agent-1',
-        capturedAt: '2026-01-02T00:00:00.000Z',
-        snapshotToken: 'a'.repeat(64),
-      };
-
-      await expect(
-        service.assignAgentTimeBuffer({
-          ...base,
-          targetEpicId: '22222222-2222-4222-8222-222222222222',
-        }),
-      ).rejects.toThrow(ProjectRemoteError);
-      await expect(service.resetAgentTimeBuffer(base)).rejects.toThrow(ProjectRemoteError);
-
-      expect(admission.assertWritable).toHaveBeenCalledWith(projectId);
-      expect(store.assignAgentTimeBuffer).not.toHaveBeenCalled();
-      expect(store.resetAgentTimeBuffer).not.toHaveBeenCalled();
-      expect(events.publish).not.toHaveBeenCalled();
-    });
   });
 });

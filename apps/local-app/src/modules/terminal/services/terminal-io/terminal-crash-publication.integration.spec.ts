@@ -12,6 +12,7 @@ import {
 } from '../process-executor/fake-process-executor';
 import { TerminalIOService } from './terminal-io.service';
 import { HumanPromptStateService } from '../human-prompt-state.service';
+import { SessionRuntimeStarter } from '../../../sessions/services/session-runtime/session-runtime-starter.service';
 import { SessionRestorePipeline } from '../../../sessions/services/session-runtime/session-restore-pipeline.service';
 import { SessionCoordinatorService } from '../../../sessions/services/session-coordinator.service';
 import {
@@ -192,6 +193,28 @@ describe('terminal crash publication', () => {
     expect(crashed).toHaveBeenCalledWith({ sessionId: 'session-1', sessionName: tmuxName });
     expect(cleanupSessionLifecycle).toHaveBeenCalledTimes(1);
 
+    const providerRuntimePreparation = {
+      createPlan: jest.fn().mockResolvedValue({}),
+      materialize: jest.fn().mockResolvedValue({
+        config: { commandArgs: ['test-provider', '--resume', 'provider-session-1'] },
+        typedArgs: ['/bin/sh', '/private/launch/restore.sh'],
+        rollback: jest.fn(),
+        afterCommand: jest.fn().mockResolvedValue(undefined),
+      }),
+    };
+    const runtimeStarter = new SessionRuntimeStarter(
+      providerRuntimePreparation as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      terminalIO,
+      {
+        startStreaming: jest.fn().mockResolvedValue(undefined),
+        isStreaming: jest.fn().mockReturnValue(false),
+      } as never,
+      { get: jest.fn(), create: jest.fn(), bind: jest.fn(), dispose: jest.fn() } as never,
+      events,
+    );
     const restore = new SessionRestorePipeline(
       db,
       {
@@ -205,26 +228,17 @@ describe('terminal crash publication', () => {
         getProviderEnvForProject: jest.fn().mockReturnValue(null),
       } as never,
       new SessionCoordinatorService(),
-      { getAdapter: jest.fn().mockReturnValue({}) } as never,
-      terminalIO,
-      { startStreaming: jest.fn().mockResolvedValue(undefined), stopStreaming: jest.fn() } as never,
-      { get: jest.fn(), create: jest.fn(), bind: jest.fn(), dispose: jest.fn() } as never,
+      runtimeStarter,
       events,
       { cancelScheduledClear: jest.fn().mockReturnValue(null) } as never,
+      providerRuntimePreparation as never,
       {
-        createPlan: jest.fn().mockResolvedValue({}),
-        materialize: jest.fn().mockResolvedValue({
-          config: { commandArgs: ['test-provider', '--resume', 'provider-session-1'] },
-          typedArgs: ['/bin/sh', '/private/launch/restore.sh'],
-          rollback: jest.fn(),
-          afterCommand: jest.fn().mockResolvedValue(undefined),
-        }),
+        check: jest
+          .fn()
+          .mockResolvedValue({ provider: fakeProvider(), adapter: {}, providerBinPath: '/bin/sh' }),
       } as never,
-      { runChecks: jest.fn().mockResolvedValue({ overall: 'pass' }) } as never,
-      {} as never,
       new SessionRowStore(db),
       // Plain restore does not use the rollback collaborators.
-      {} as never,
       {} as never,
       {} as never,
     );

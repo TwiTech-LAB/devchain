@@ -10,6 +10,8 @@ import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { IntegrationCredentialCipher } from '../../storage/local/integration-credential-cipher';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import type { RemoteOperation } from '../../storage/models/domain.models';
+import type { GitCoordinatorRecord } from '../git-coordinator/git-coordinator.dto';
+import { FileSyncHandoff } from './file-sync-handoff';
 import { ForceSyncOperation } from './force-sync.operation';
 import { RemoteOperationRunner } from './remote-operation.runner';
 import { RemoteOperationsController } from './remote-operations.controller';
@@ -35,8 +37,14 @@ describe('persisted Force sync', () => {
   let remoteId: string;
   let order: string[];
   let upkeep: { forceSyncOffer: jest.Mock; forget: jest.Mock };
-  let host: { freeze: jest.Mock; stopSessions: jest.Mock; thaw: jest.Mock };
+  let host: {
+    freeze: jest.Mock;
+    stopSessions: jest.Mock;
+    thaw: jest.Mock;
+    gitCoordinatorReopen: jest.Mock;
+  };
   let handoff: { forceCopy: jest.Mock; restoreConnected: jest.Mock };
+  let hasPendingRecovery: jest.Mock;
 
   beforeEach(async () => {
     const database = createTestDatabase();
@@ -65,6 +73,21 @@ describe('persisted Force sync', () => {
     await storage.createRemoteProjectBinding({ projectId, remoteId });
     await storage.updateRemoteProjectBinding(projectId, { state: 'remote' });
     order = [];
+    const record: GitCoordinatorRecord = {
+      owner: 'vm',
+      generation: 0,
+      homeName: null,
+      homeWrites: {},
+      checkpoint: null,
+      vmHolds: {},
+      transition: null,
+    };
+    const gitCoordinatorRecord = async () => ({ ...record });
+    const gitCoordinatorClose = async () => {
+      order.push('close');
+      record.closed = true;
+      return gitCoordinatorRecord();
+    };
     upkeep = {
       forceSyncOffer: jest.fn(async () => ({
         offered: true,
@@ -84,6 +107,11 @@ describe('persisted Force sync', () => {
       }),
       thaw: jest.fn(async () => {
         order.push('thaw');
+      }),
+      gitCoordinatorReopen: jest.fn(async () => {
+        order.push('reopen');
+        delete record.closed;
+        return gitCoordinatorRecord();
       }),
     };
     handoff = {
@@ -108,12 +136,27 @@ describe('persisted Force sync', () => {
       }),
     };
     const facts = { exists: true, repository: true };
+    hasPendingRecovery = jest.fn(async () => false);
+    const recoveryHandoff = new FileSyncHandoff(
+      {} as never,
+      { gitCoordinatorRecord, gitCoordinatorClose } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      { hasPendingRecovery } as never,
+      { for: jest.fn() },
+    );
+    jest.spyOn(recoveryHandoff, 'ensureAvailable').mockResolvedValue(undefined);
+    jest.spyOn(recoveryHandoff, 'forceCopy').mockImplementation(handoff.forceCopy);
+    jest.spyOn(recoveryHandoff, 'restoreConnected').mockImplementation(handoff.restoreConnected);
     const definition = new ForceSyncOperation(
       storage,
       { refresh: async () => ({ online: true, versionMatches: true }) } as never,
       { get: (id: string) => storage.getRemoteProjectBinding(id) } as never,
       {
         ...host,
+        gitCoordinatorRecord,
         syncDevice: async () => ({ deviceId: 'VM' }),
         syncInspect: async () => facts,
       } as never,
@@ -124,7 +167,7 @@ describe('persisted Force sync', () => {
           return facts;
         },
       } as never,
-      { ...handoff, ensureAvailable: async () => undefined } as never,
+      recoveryHandoff,
       { runExclusive: async (_: string, work: () => Promise<void>) => work() } as never,
       upkeep as never,
     );
@@ -154,8 +197,8 @@ describe('persisted Force sync', () => {
       {} as never,
       upkeep as never,
       {} as never,
-      {} as never,
-      {} as never,
+      { gitCoordinatorRecord } as never,
+      { hasPendingRecovery } as never,
     );
     const module = await Test.createTestingModule({
       controllers: [RemoteOperationsController],
@@ -194,16 +237,27 @@ describe('persisted Force sync', () => {
       expect(response.statusCode).toBe(202);
       const done = await settle(response.json().id);
       expect(done.state).toBe('done');
-      expect(order).toEqual(['preflight', 'freeze', 'stop', 'copy', 'restore', 'forget', 'thaw']);
+      expect(order).toEqual([
+        'preflight',
+        'freeze',
+        'stop',
+        'close',
+        'copy',
+        'restore',
+        'forget',
+        'reopen',
+        'thaw',
+      ]);
       expect(done.steps.map((step) => step.id)).toEqual([
         'preflight',
         'freeze_host',
         'stop_host_sessions',
+        'close_git_admission',
         'force_copy',
         'restore',
         'thaw_host',
       ]);
-      expect(done.steps[3].label).toBe(
+      expect(done.steps.find((step) => step.id === 'force_copy')?.label).toBe(
         `Copy files from ${source === 'home' ? 'this PC' : 'the VM'}`,
       );
       expect(done.details).toMatchObject({
@@ -230,6 +284,39 @@ describe('persisted Force sync', () => {
     expect(response.statusCode).toBe(409);
     expect(response.json().message).toBe('Repair file permissions before using Force sync.');
     expect(await storage.listRemoteOperations()).toEqual([]);
+    expect(handoff.forceCopy).not.toHaveBeenCalled();
+  });
+
+  it('refuses to start Force sync during Git recovery without creating an operation', async () => {
+    hasPendingRecovery.mockResolvedValue(true);
+    const response = await start();
+    expect(response.statusCode).toBe(409);
+    // No operation exists, so the row offers only Disconnect; its failed operation offers Force disconnect.
+    expect(response.json()).toMatchObject({
+      code: 'GIT_RECOVERY_PENDING',
+      message: expect.stringMatching(
+        /select Disconnect\..*open it in Activity and select Force disconnect/,
+      ),
+    });
+    expect(await storage.listRemoteOperations()).toEqual([]);
+  });
+
+  it('refuses preflight if Git recovery starts after the start check', async () => {
+    hasPendingRecovery.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const response = await start();
+    expect(response.statusCode).toBe(202);
+    const failed = await settle(response.json().id);
+    expect(failed.state).toBe('failed');
+    expect(failed.steps[0]).toMatchObject({
+      id: 'preflight',
+      state: 'failed',
+      // A failed Force sync shows Force disconnect on the project row.
+      error: {
+        code: 'GIT_RECOVERY_PENDING',
+        message: expect.stringContaining('select Force disconnect on the project row'),
+      },
+    });
+    expect(host.freeze).not.toHaveBeenCalled();
     expect(handoff.forceCopy).not.toHaveBeenCalled();
   });
 

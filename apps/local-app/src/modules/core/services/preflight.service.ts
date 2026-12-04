@@ -1,5 +1,5 @@
 import { Injectable, Inject } from '@nestjs/common';
-import { access, mkdir, constants } from 'fs/promises';
+import { access, constants, lstat, mkdir, stat } from 'fs/promises';
 import { createLogger } from '../../../common/logging/logger';
 import * as path from 'path';
 import {
@@ -31,11 +31,23 @@ import { MAX_RUNTIME_CONTEXT_WINDOW_TOKENS } from '../../runtime-context-capture
 
 const logger = createLogger('PreflightService');
 
+type PreflightConfig = Pick<ProfileProviderConfig, 'id' | 'env' | 'options'>;
+
+interface SessionPreflight {
+  providerOverride: Provider;
+  config: PreflightConfig;
+  env: Readonly<Record<string, string>>;
+  /** Repeat only the provider checks after an MCP repair. */
+  recheck?: boolean;
+  /** Check directory access without creating the preflight directory. */
+  readOnlyWorkspace?: boolean;
+}
+
 /** A provider to check, with the profiles, configs and agents of the project that use it. */
 interface ProviderInfo {
   provider: Provider;
   profiles: AgentProfile[];
-  configs: ProfileProviderConfig[];
+  configs: PreflightConfig[];
   agentNames: string[];
 }
 
@@ -64,6 +76,7 @@ export interface ProviderCheck {
   configId?: string;
   configEnvStatus?: 'pass' | 'fail' | 'warn';
   configEnvMessage?: string;
+  configOptionsStatus?: 'fail';
   providerEnvStatus?: 'pass' | 'fail' | 'warn';
   providerEnvMessage?: string;
   /** Agent names using this provider */
@@ -256,20 +269,12 @@ export class PreflightService {
     return providerMap;
   }
 
-  /**
-   * Run all preflight checks. `providerIds` are checked as well when no project agent uses them
-   * now; ENABLED_PROVIDERS still filters them. With `onlyRequestedProviders`, only `providerIds`
-   * are checked, with no tmux or `.devchain` check, so `overall` covers them alone; their checks
-   * are the same as in a full run. `providerEnvs` gives, by provider id, the environment that
-   * provider's MCP registrations are listed in; a provider without one is listed in `process.env`.
-   */
+  /** With a session, check only its own provider and config in the session environment. */
   async runChecks(
     projectPath?: string,
     opts?: {
       includeAllProviders?: boolean;
-      providerIds?: readonly string[];
-      onlyRequestedProviders?: boolean;
-      providerEnvs?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+      session?: SessionPreflight;
     },
   ): Promise<PreflightResult> {
     if (isPreflightSkipped()) {
@@ -293,16 +298,17 @@ export class PreflightService {
     const checks: PreflightCheck[] = [];
     const providerChecks: ProviderCheck[] = [];
 
-    const includeAllProviders = opts?.includeAllProviders === true;
-    const requestedOnly = opts?.onlyRequestedProviders === true;
+    const session = opts?.session;
+    const includeAllProviders = !session && opts?.includeAllProviders === true;
+    const checkSystem = !includeAllProviders && !session?.recheck;
 
     // Check tmux (skipped when includeAllProviders — not needed for Providers page)
-    if (!includeAllProviders && !requestedOnly) {
+    if (checkSystem) {
       checks.push(await this.checkTmux());
     }
 
     let scopedProjectId: string | null | undefined = undefined;
-    if (projectPath) {
+    if (!session && projectPath) {
       try {
         const project = await this.storage.findProjectByPath(projectPath);
         scopedProjectId = project?.id;
@@ -317,24 +323,29 @@ export class PreflightService {
 
     // Collect provider info — all providers (includeAllProviders) or agent-scoped (default)
     try {
-      const providerInfoMap = includeAllProviders
-        ? await this.collectAllProvidersForProject(scopedProjectId)
-        : await this.collectProviderInfoFromAgents(scopedProjectId);
-      await this.addRequestedProviders(providerInfoMap, opts?.providerIds ?? []);
-      if (requestedOnly) {
-        const requested = new Set(opts?.providerIds);
-        for (const id of [...providerInfoMap.keys()]) {
-          if (!requested.has(id)) providerInfoMap.delete(id);
-        }
-      }
+      const providerInfos = session
+        ? [
+            {
+              provider: session.providerOverride,
+              profiles: [],
+              configs: [session.config],
+              agentNames: [],
+            },
+          ]
+        : [
+            ...(includeAllProviders
+              ? await this.collectAllProvidersForProject(scopedProjectId)
+              : await this.collectProviderInfoFromAgents(scopedProjectId)
+            ).values(),
+          ];
       const enabledProviders = this.getEnabledProvidersFilter();
       logger.debug(
-        { providerCount: providerInfoMap.size, enabledProviders: enabledProviders ?? 'all' },
+        { providerCount: providerInfos.length, enabledProviders: enabledProviders ?? 'all' },
         'Collected providers from agent configs for preflight',
       );
 
       if (includeAllProviders) {
-        const filteredInfos = [...providerInfoMap.values()].filter(
+        const filteredInfos = providerInfos.filter(
           (info) =>
             !enabledProviders ||
             enabledProviders.has((info.provider.name ?? '').trim().toLowerCase()),
@@ -347,7 +358,6 @@ export class PreflightService {
               info.configs,
               info.agentNames,
               projectPath,
-              opts?.providerEnvs?.[info.provider.id],
             ),
           ),
         );
@@ -386,7 +396,7 @@ export class PreflightService {
           }
         }
       } else {
-        for (const info of providerInfoMap.values()) {
+        for (const info of providerInfos) {
           if (
             enabledProviders &&
             !enabledProviders.has((info.provider.name ?? '').trim().toLowerCase())
@@ -407,7 +417,7 @@ export class PreflightService {
                 info.configs,
                 info.agentNames,
                 projectPath,
-                opts?.providerEnvs?.[info.provider.id],
+                session?.env,
               ),
             );
           } catch (error) {
@@ -435,8 +445,8 @@ export class PreflightService {
     }
 
     // Check project .devchain/ write access (skipped in includeAllProviders mode)
-    if (!includeAllProviders && !requestedOnly && projectPath) {
-      checks.push(await this.checkDevchainAccess(projectPath));
+    if (checkSystem && projectPath) {
+      checks.push(await this.checkDevchainAccess(projectPath, session?.readOnlyWorkspace));
     }
 
     // Determine overall status (including provider checks)
@@ -459,17 +469,6 @@ export class PreflightService {
       'Preflight checks completed',
     );
     return result;
-  }
-
-  private async addRequestedProviders(
-    providerInfoMap: Map<string, ProviderInfo>,
-    providerIds: readonly string[],
-  ): Promise<void> {
-    const missing = [...new Set(providerIds)].filter((id) => !providerInfoMap.has(id));
-    if (missing.length === 0) return;
-    for (const provider of await this.storage.listProvidersByIds(missing)) {
-      providerInfoMap.set(provider.id, { provider, profiles: [], configs: [], agentNames: [] });
-    }
   }
 
   private getEnabledProvidersFilter(): Set<string> | null {
@@ -666,6 +665,7 @@ export class PreflightService {
     profiles: AgentProfile[],
     projectPath?: string,
     env?: Readonly<Record<string, string>>,
+    invalidSessionConfig = false,
   ): Promise<ProviderCheck> {
     let binaryStatus: 'pass' | 'fail' | 'warn' = 'warn';
     let binaryMessage = `${provider.name} binary not configured`;
@@ -702,18 +702,16 @@ export class PreflightService {
 
     // Options validation moved to checkProviderWithConfig (uses config.options, not profile.options)
 
-    const { mcpStatus, mcpMessage, mcpDetails } = await this.evaluateMcpStatus(
-      provider,
-      projectPath,
-      env,
-    );
+    const { mcpStatus, mcpMessage, mcpDetails } = invalidSessionConfig
+      ? {}
+      : await this.evaluateMcpStatus(provider, projectPath, env);
 
     // Best-effort, NON-BLOCKING auth probe (S1): a logged-out hint becomes a
     // 'warn' (never 'fail') — the keyring is authoritative and the real error
     // surfaces at launch. Only providers declaring AuthProbeCapability run this.
     const { authStatus, authMessage, authDetails } = await this.evaluateAuthStatus(provider);
 
-    const statusCollection: Array<'pass' | 'fail' | 'warn'> = [binaryStatus, mcpStatus, authStatus];
+    const statusCollection = [binaryStatus, mcpStatus, authStatus];
     const overallStatus = statusCollection.includes('fail')
       ? 'fail'
       : statusCollection.includes('warn')
@@ -759,14 +757,11 @@ export class PreflightService {
   private async checkProviderWithConfig(
     provider: Provider,
     profiles: AgentProfile[],
-    configs: ProfileProviderConfig[],
+    configs: PreflightConfig[],
     agentNames: string[],
     projectPath?: string,
     env?: Readonly<Record<string, string>>,
   ): Promise<ProviderCheck> {
-    // Get base provider check
-    const baseCheck = await this.checkProvider(provider, profiles, projectPath, env);
-
     // Validate provider-level env vars
     let providerEnvStatus: 'pass' | 'fail' | 'warn' = 'pass';
     let providerEnvMessage: string | undefined;
@@ -865,12 +860,26 @@ export class PreflightService {
       }
     }
 
+    const optionsFailed = configOptionErrors.length > 0;
+    // A malformed session environment can prevent the CLI from spawning. Keep the
+    // configuration failure visible so it cannot be treated as a missing provider check.
+    const invalidSessionConfig =
+      env !== undefined &&
+      (providerEnvStatus === 'fail' || configEnvStatus === 'fail' || optionsFailed);
+    const baseCheck = await this.checkProvider(
+      provider,
+      profiles,
+      projectPath,
+      env,
+      invalidSessionConfig,
+    );
+
     // Combine status
     const statusCollection: Array<'pass' | 'fail' | 'warn'> = [
       baseCheck.status,
       providerEnvStatus,
       configEnvStatus,
-      configOptionErrors.length > 0 ? 'fail' : 'pass',
+      optionsFailed ? 'fail' : 'pass',
     ];
     const overallStatus = statusCollection.includes('fail')
       ? 'fail'
@@ -883,9 +892,7 @@ export class PreflightService {
       baseCheck.details,
       providerEnvMessage,
       configEnvMessage,
-      configOptionErrors.length > 0
-        ? `Config options: ${configOptionErrors.join(' | ')}`
-        : undefined,
+      optionsFailed ? `Config options: ${configOptionErrors.join(' | ')}` : undefined,
     ]
       .filter(Boolean)
       .join(' | ');
@@ -898,6 +905,7 @@ export class PreflightService {
       providerEnvMessage,
       configEnvStatus,
       configEnvMessage,
+      ...(env !== undefined && optionsFailed && { configOptionsStatus: 'fail' as const }),
       usedByAgents: agentNames.length > 0 ? agentNames : undefined,
     };
   }
@@ -905,43 +913,42 @@ export class PreflightService {
   /**
    * Check write access to project .devchain/ directory
    */
-  private async checkDevchainAccess(projectPath: string): Promise<PreflightCheck> {
+  private async checkDevchainAccess(
+    projectPath: string,
+    readOnly = false,
+  ): Promise<PreflightCheck> {
+    const devchainPath = path.join(projectPath, '.devchain');
     try {
-      const devchainPath = path.join(projectPath, '.devchain');
-
-      // Try to access directory
-      try {
-        await access(devchainPath, constants.W_OK);
-        return {
-          name: '.devchain access',
-          status: 'pass',
-          message: `Write access to ${devchainPath} verified`,
-        };
-      } catch (accessError) {
-        // Directory might not exist, try to create it
-        try {
-          await mkdir(devchainPath, { recursive: true });
-          return {
-            name: '.devchain access',
-            status: 'pass',
-            message: `Created ${devchainPath} with write access`,
-          };
-        } catch (mkdirError) {
-          return {
-            name: '.devchain access',
-            status: 'fail',
-            message: `Cannot create/write to ${devchainPath}`,
-            details: `Error: ${mkdirError instanceof Error ? mkdirError.message : 'Unknown error'}. Check directory permissions.`,
-          };
-        }
+      if (readOnly) {
+        const directory = await this.workspaceAccessDirectory(projectPath, devchainPath);
+        if (!(await stat(directory)).isDirectory()) throw new Error('Expected a directory.');
+        await access(directory, constants.W_OK | constants.X_OK);
+      } else {
+        await mkdir(devchainPath, { recursive: true });
+        await access(devchainPath, constants.W_OK | constants.X_OK);
       }
+      return {
+        name: '.devchain access',
+        status: 'pass',
+        message: `Write access to ${devchainPath} verified`,
+      };
     } catch (error) {
       return {
         name: '.devchain access',
         status: 'fail',
-        message: 'Failed to check .devchain directory',
-        details: error instanceof Error ? error.message : 'Unknown error',
+        message: `Cannot create/write to ${devchainPath}`,
+        details: `Error: ${error instanceof Error ? error.message : 'Unknown error'}. Check directory permissions.`,
       };
+    }
+  }
+
+  private async workspaceAccessDirectory(projectPath: string, devchainPath: string) {
+    try {
+      await lstat(devchainPath);
+      return devchainPath;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return projectPath;
     }
   }
 

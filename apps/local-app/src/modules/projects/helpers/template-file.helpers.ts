@@ -2,7 +2,7 @@ import { NotFoundError, StorageError, ValidationError } from '../../../common/er
 import { createLogger } from '../../../common/logging/logger';
 import { resolveTemplatesDirectory } from '../../../common/templates-directory';
 import { existsSync, readdirSync, readFileSync } from 'fs';
-import { basename, resolve, sep } from 'path';
+import { resolve, sep } from 'path';
 
 const logger = createLogger('ProjectsService');
 
@@ -101,10 +101,4 @@ export function slugify(value: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/(^-|-$)/g, '');
-}
-
-export function deriveSlugFromPath(filePath: string): string {
-  const filename = basename(filePath);
-  const nameWithoutExt = filename.replace(/\.json$/i, '');
-  return slugify(nameWithoutExt);
 }

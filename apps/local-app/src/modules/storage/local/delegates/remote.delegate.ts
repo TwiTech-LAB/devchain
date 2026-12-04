@@ -485,6 +485,34 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
       this.getRemoteSync(data.remoteId);
       const id = data.id ?? randomUUID();
       const now = new Date().toISOString();
+      if (data.supersedes) {
+        const prior = this.getOperationSync(data.supersedes.id);
+        if (
+          prior.state !== 'failed' ||
+          prior.projectId !== data.projectId ||
+          prior.remoteId !== data.remoteId
+        ) {
+          throw new ConflictError('The failed operation can no longer be taken over.', {
+            code: 'REMOTE_OPERATION_STATE_CHANGED',
+            operationId: prior.id,
+            state: prior.state,
+          });
+        }
+        this.rawClient
+          .prepare(
+            "UPDATE remote_operations SET state = 'cancelled', details = ?, updated_at = ? WHERE id = ?",
+          )
+          .run(
+            JSON.stringify({
+              ...prior.details,
+              ...data.supersedes.details,
+              supersededAt: now,
+              supersededBy: id,
+            }),
+            now,
+            prior.id,
+          );
+      }
       try {
         this.rawClient
           .prepare(

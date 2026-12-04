@@ -24,6 +24,7 @@ import { ManagedExclusionsCheckService } from './managed-exclusions-check.servic
 import { ManagedExclusionsRemovalStore } from './managed-exclusions-removal.store';
 import type { ManagedExclusionRow } from './remote-file-sync.dto';
 import { RemoteFileSyncService } from './remote-file-sync.service';
+import { FolderPairs } from './folder-pair';
 
 const root = '/checkout';
 const project = 'p';
@@ -113,6 +114,7 @@ describe('live sync Docker exclusion removal', () => {
     const module = await Test.createTestingModule({
       providers: [
         RemoteFileSyncService,
+        FolderPairs,
         ManagedExclusionsRemovalStore,
         FileSyncAutoFixStore,
         FileSyncManagedExclusionsStore,
@@ -122,6 +124,7 @@ describe('live sync Docker exclusion removal', () => {
         {
           provide: RemoteHostClient,
           useValue: {
+            syncFolderExists: async (_remote: string, id: string) => vm.folders.has(id),
             syncFolderType: (
               _remote: string,
               id: string,
@@ -235,7 +238,6 @@ describe('live sync Docker exclusion removal', () => {
   it.each(['stopped', 'forgotten state', 'detaching', 'different remote', 'open hold'])(
     'aborts the write after evaluation for %s',
     async (reason) => {
-      const folderCheck = jest.spyOn(home, 'projectFolders');
       evaluate.mockImplementationOnce(async () => {
         getBinding.mockImplementationOnce(async () => {
           if (reason === 'stopped') active = false;
@@ -252,7 +254,6 @@ describe('live sync Docker exclusion removal', () => {
       expect(evaluate).toHaveBeenCalledTimes(1);
       expect(changeCount()).toEqual(before);
       expect(pushes).toEqual([]);
-      expect(folderCheck).not.toHaveBeenCalled();
       if (reason === 'forgotten state') return;
       active = true;
       held = false;

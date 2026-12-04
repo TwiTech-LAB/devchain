@@ -51,7 +51,7 @@ export class SessionLifecycleFacade {
   ): Promise<SessionDetailDto> {
     // Refuse before the terminate so a refused launch never leaves the agent stopped. This also
     // checks write admission first.
-    await this.sessionRuntime.verifyAgentProvider(agentId, projectId);
+    const restartProof = await this.sessionRuntime.verifyAgentProvider(agentId, projectId);
     const activeSessions = await this.sessionsService.listActiveSessions(projectId);
     const existing = activeSessions.find((s) => s.agentId === agentId);
     if (existing) {
@@ -75,7 +75,7 @@ export class SessionLifecycleFacade {
         );
       }
     }
-    return this.sessionRuntime.launch({ agentId, projectId });
+    return this.sessionRuntime.launch({ agentId, projectId }, restartProof);
   }
 
   /**

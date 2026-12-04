@@ -1,33 +1,47 @@
+import { ExportSchema } from '@devchain/shared';
 import type { PreservationReview } from '../../../common/project-preservation.contract';
 import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
 import { createLogger } from '../../../common/logging/logger';
 import { ValidationError, NotFoundError } from '../../../common/errors/error-types';
 import type { PromptReferenceValidationFailure } from '../../../common/prompt-references';
 import { PROMPT_TRANSFER_POLICY, type PromptTransferCounts } from '../../../common/prompt-transfer';
-import { buildActiveSessionReadiness, type ImportReadiness } from '../helpers/project-import';
+import { findTemplateOptionNameCollisions } from '../../../common/template-option-names';
+import {
+  buildActiveSessionReadiness,
+  importTargetChanged,
+  matchesTemplateIdentity,
+  preMutationFailure,
+  type ImportEffectWarning,
+  type ImportReadiness,
+} from '../helpers/project-import';
 import type { SnapshotEpicAssignments } from '../helpers/snapshot-epic-assignments';
 import type { SetupPreviewResponse } from '../dtos/setup-preview.dto';
 import { RegistryOrchestrationService } from '../../registry/services/registry-orchestration.service';
 import type { CachedTemplate } from '../../registry/services/template-cache.service';
 import { UnifiedTemplateService } from '../../registry/services/unified-template.service';
 import { SessionsService } from '../../sessions/services/sessions.service';
+import { isUnreadableProjectMapError } from '../../settings/local/project-settings-slices';
+import { getTemplateProjectSettingsMapKeys } from '../template-codec/codecs/project-settings.codec';
 import { SettingsService } from '../../settings/services/settings.service';
-import type { TemplatePresetDto } from '../../settings/dtos/settings.dto';
 import { ProjectsService, type ImportProjectInput } from './projects.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 
 const logger = createLogger('ProjectTemplateUpgradeService');
 
+const RESTORE_PROJECT_SETTING_KEYS = [
+  'projectPresets',
+  'registryTemplates',
+  'projectActivePresets',
+] as const;
+
 interface BackupEntry {
   projectId: string;
   data: unknown;
   epicAssignments: SnapshotEpicAssignments;
-  presets: TemplatePresetDto[];
+  presets: unknown[] | undefined;
   activePreset: string | null;
   createdAt: string;
-  templateSlug: string;
-  fromVersion: string;
-  source: 'bundled' | 'registry' | 'file';
+  metadata: ProjectTemplateMetadata & { installedVersion: string };
 }
 
 export interface UpgradeProjectInput
@@ -40,6 +54,7 @@ export interface UpgradeProjectInput
     | 'teamOverrides'
     | 'statusMappings'
     | 'preserveTeamSetup'
+    | 'expectedDeletedScheduleIds'
   > {
   projectId: string;
   targetVersion: string;
@@ -55,15 +70,14 @@ export interface UpgradePreviewInput
 }
 
 /**
- * Result of an upgrade operation (always-200-with-payload pattern)
+ * Result of an upgrade operation
  *
- * The upgrade endpoint always returns HTTP 200 with this structure,
- * allowing the UI to handle partial success states:
+ * This structure allows the UI to handle partial success states:
  *
  * - `success=true`: Upgrade succeeded, `newVersion` is set
  * - `success=false, restored=true`: Upgrade failed, auto-restore succeeded
  * - `success=false, restored=false`: Upgrade failed, auto-restore failed, `backupId` provided for manual restore
- * - `success=false, restored=undefined`: Pre-upgrade validation failed (no backup created)
+ * - `success=false, mutationStarted=false`: Upgrade refused before project mutation
  */
 export interface UpgradeResult {
   /** Whether the upgrade succeeded */
@@ -72,14 +86,18 @@ export interface UpgradeResult {
   newVersion?: string;
   /** Error message when upgrade failed */
   error?: string;
+  /** Error code when the upgrade is refused before project mutation. */
+  code?: string;
   /** True if auto-restore succeeded after upgrade failure */
   restored?: boolean;
   /** Backup ID for manual restore (only when restored=false) */
   backupId?: string;
   /** Exact template prompt outcome on successful upgrade. */
   promptTransfer?: PromptTransferCounts;
-  /** False when template validation rejected the upgrade before project mutation. */
+  /** False when the upgrade failed before the replace committed. */
   mutationStarted?: false;
+  /** Failed effects following a committed replace. */
+  warnings?: ImportEffectWarning[];
   /** Actionable prompt references when a template would skip required prompts. */
   promptReferenceValidation?: PromptReferenceValidationFailure['promptReferenceValidation'];
   /** Structured replace-import readiness details for non-mutating failures. */
@@ -173,7 +191,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
     }
 
     const activePreset = this.settingsService.getProjectActivePreset(projectId);
-    const presets = this.settingsService.getProjectPresets(projectId);
+    const presets = this.settingsService.readStoredProjectPresets(projectId);
 
     // Export current project state without redacting profile-config env. Provider-level env
     // continues through the exporter's fixed sanitizer.
@@ -188,7 +206,6 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
     // Generate backup ID
     const backupId = `backup-${projectId}-${Date.now()}`;
 
-    // Store backup with source for proper restore
     this.backups.set(backupId, {
       projectId,
       data: exportData,
@@ -196,9 +213,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
       presets,
       activePreset,
       createdAt: new Date().toISOString(),
-      templateSlug: metadata.templateSlug,
-      fromVersion: metadata.installedVersion,
-      source: metadata.source ?? 'registry',
+      metadata: { ...metadata, installedVersion: metadata.installedVersion },
     });
 
     logger.info(
@@ -300,6 +315,12 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
     }
   }
 
+  /** A refusal before the first write for an unreadable map; any other error is rethrown. */
+  private unreadableMapsRefusal(error: unknown): UpgradeResult {
+    if (!isUnreadableProjectMapError(error)) throw error;
+    return { success: false, mutationStarted: false, error: error.message, code: error.code };
+  }
+
   private targetFailure(error: string): UpgradeTargetResolution {
     return {
       success: false,
@@ -337,10 +358,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
   /**
    * Upgrade a project to a newer template version
    *
-   * **Error Handling Pattern: Always-200-with-payload**
-   *
-   * This method uses a result-object pattern (always returns 200 with `UpgradeResult`)
-   * rather than throwing HTTP exceptions. This is intentional because:
+   * This method returns an `UpgradeResult` to preserve recovery details:
    *
    * 1. **Partial success states**: Upgrade can fail but auto-restore can succeed,
    *    requiring rich response payloads (`success`, `restored`, `backupId`)
@@ -359,11 +377,22 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
     // Admit before template downloads and backup creation.
     this.gate.assertWritable(projectId);
 
+    try {
+      this.settingsService.assertProjectMapsReadable(RESTORE_PROJECT_SETTING_KEYS);
+    } catch (error) {
+      return this.unreadableMapsRefusal(error);
+    }
+
     const resolution = await this.resolveUpgradeTarget({ projectId, targetVersion });
     if (!resolution.success) {
       return resolution.result;
     }
     const { metadata, source, content: templateContent } = resolution.target;
+    if (
+      !matchesTemplateIdentity(this.settingsService.getProjectTemplateMetadata(projectId), metadata)
+    ) {
+      return importTargetChanged();
+    }
 
     const activeSessions = this.sessionsService
       .getActiveSessionsForProject(projectId)
@@ -390,11 +419,66 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
       };
     }
 
+    let committed = false;
     try {
+      // Recovery requires a valid snapshot and readable settings maps, including the
+      // auto-clean map when the target's statuses make the restore update it.
+      const backup = ExportSchema.safeParse(this.backups.get(backupId)?.data);
+      if (!backup.success) {
+        this.backups.delete(backupId);
+        const issue = backup.error.issues[0];
+        return {
+          success: false,
+          mutationStarted: false,
+          error: `Failed to create backup: the project snapshot cannot be restored (${issue?.path.join('.') || 'snapshot'}: ${issue?.message ?? 'invalid'})`,
+        };
+      }
+      // A restore can only store a collision if the snapshot declares one. Use the restore
+      // import's dry-run to check the final selection and installed configs before any write.
+      if (
+        backup.data.profiles.some(
+          ({ providerConfigs }) =>
+            findTemplateOptionNameCollisions(providerConfigs?.map(({ name }) => name) ?? []).length,
+        )
+      ) {
+        const check = await this.projectsService.importProject({
+          projectId,
+          payload: backup.data,
+          dryRun: true,
+          reportPreMutationFailure: true,
+          promptTransferPolicy: PROMPT_TRANSFER_POLICY.Snapshot,
+        });
+        const collision =
+          'readiness' in check
+            ? check.readiness?.issues.find(({ code }) => code === 'ambiguous_profile_options')
+            : undefined;
+        const failure = collision?.message ?? ('error' in check ? check.error : undefined);
+        if (failure) {
+          this.backups.delete(backupId);
+          return { success: false, mutationStarted: false, error: failure };
+        }
+      }
+      this.settingsService.assertProjectMapsReadable(
+        getTemplateProjectSettingsMapKeys(backup.data, {
+          mode: 'replace',
+          existingStatuses: ExportSchema.safeParse(templateContent).data?.statuses ?? [],
+        }),
+      );
+
       const importResult = await this.projectsService.importProject({
         projectId,
         payload: templateContent,
         dryRun: false,
+        reportPreMutationFailure: true,
+        sidecars: {
+          kind: 'upgrade',
+          expectedMetadata: metadata,
+          installedVersion: targetVersion,
+          installedAt: new Date().toISOString(),
+          onCommitted: () => {
+            committed = true;
+          },
+        },
         ...(input.selectedProviderNames !== undefined
           ? { selectedProviderNames: input.selectedProviderNames }
           : {}),
@@ -406,6 +490,9 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
         ...(input.teamOverrides !== undefined ? { teamOverrides: input.teamOverrides } : {}),
         ...(input.statusMappings !== undefined ? { statusMappings: input.statusMappings } : {}),
         ...(input.preserveTeamSetup ? { preserveTeamSetup: input.preserveTeamSetup } : {}),
+        ...(input.expectedDeletedScheduleIds !== undefined
+          ? { expectedDeletedScheduleIds: input.expectedDeletedScheduleIds }
+          : {}),
       });
 
       if (!('success' in importResult) || !importResult.success) {
@@ -417,11 +504,12 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
         }
 
         const failure: UpgradeResult = { success: false, error: importError };
-        const mutationDidNotStart =
-          'mutationStarted' in importResult && importResult.mutationStarted === false;
-        if (mutationDidNotStart) {
+        if (!committed) {
           this.backups.delete(backupId);
           failure.mutationStarted = false;
+          if ('code' in importResult && importResult.code) {
+            failure.code = importResult.code;
+          }
         } else {
           failure.backupId = backupId;
         }
@@ -437,16 +525,6 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
         return failure;
       }
 
-      // Update metadata with new version
-      await this.settingsService.setProjectTemplateMetadata(projectId, {
-        ...metadata,
-        installedVersion: targetVersion,
-        installedAt: new Date().toISOString(),
-      });
-
-      // Clear backup after successful upgrade
-      this.backups.delete(backupId);
-
       logger.info(
         {
           projectId,
@@ -457,7 +535,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
         'Project upgraded successfully',
       );
 
-      return {
+      const result: UpgradeResult = {
         success: true,
         newVersion: targetVersion,
         ...(importResult.preservationPlan
@@ -466,10 +544,18 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
         ...('promptTransfer' in importResult
           ? { promptTransfer: importResult.promptTransfer }
           : {}),
+        ...('warnings' in importResult ? { warnings: importResult.warnings } : {}),
       };
+      this.backups.delete(backupId);
+      return result;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : 'Upgrade failed';
       logger.error({ projectId, targetVersion, error: errorMessage }, 'Upgrade failed');
+
+      if (!committed) {
+        this.backups.delete(backupId);
+        return preMutationFailure(error);
+      }
 
       // Attempt auto-restore
       try {
@@ -500,24 +586,14 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
   }
 
   /**
-   * Restore from a backup after failed upgrade
-   *
-   * **Error Handling Pattern: HTTP Exceptions**
-   *
-   * This method throws exceptions (mapped to HTTP errors by the controller)
-   * rather than returning result objects. This is intentional because:
-   *
-   * 1. **Simple pass/fail**: Restore either works completely or fails completely
-   * 2. **No partial states**: Unlike upgrade, there's no recovery context needed
-   * 3. **Standard API behavior**: 404 for missing backup, 500 for import failures
-   *
-   * When called internally by `upgradeProject()` for auto-restore, exceptions
-   * are caught and converted to result-object fields (`restored: false`).
+   * Restore the snapshot and its project settings. A failed restore retains the
+   * backup so the caller can retry before it expires.
    *
    * @throws {NotFoundError} When backup doesn't exist (404)
+   * @throws {ValidationError} When a settings map needed by restore is unreadable (400)
    * @throws {Error} When project import fails (500)
    */
-  async restoreBackup(backupId: string): Promise<void> {
+  async restoreBackup(backupId: string): Promise<Pick<UpgradeResult, 'warnings'>> {
     logger.info({ backupId }, 'Restoring from backup');
 
     const backup = this.backups.get(backupId);
@@ -525,13 +601,20 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
       throw new NotFoundError('Backup', backupId);
     }
 
-    // Restore project state
+    this.settingsService.assertProjectMapsReadable(RESTORE_PROJECT_SETTING_KEYS);
+
     const importResult = await this.projectsService.importProject({
       projectId: backup.projectId,
       payload: backup.data,
       dryRun: false,
       promptTransferPolicy: PROMPT_TRANSFER_POLICY.Snapshot,
       snapshotEpicAssignments: backup.epicAssignments,
+      sidecars: {
+        kind: 'snapshot',
+        metadata: backup.metadata,
+        presets: backup.presets,
+        activePreset: backup.activePreset,
+      },
     });
     if (!('success' in importResult) || importResult.success !== true) {
       const detail =
@@ -541,27 +624,13 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
       throw new Error(`Backup restore import failed${detail}`);
     }
 
-    await this.settingsService.setProjectPresets(backup.projectId, backup.presets);
-
-    // Restore original metadata with correct source
-    await this.settingsService.setProjectTemplateMetadata(backup.projectId, {
-      templateSlug: backup.templateSlug,
-      source: backup.source,
-      installedVersion: backup.fromVersion,
-      registryUrl:
-        backup.source === 'registry' ? this.settingsService.getRegistryConfig().url : null,
-      installedAt: new Date().toISOString(),
-    });
-
-    await this.settingsService.setProjectActivePreset(backup.projectId, backup.activePreset);
-
-    // Remove backup only after every restored sidecar has been persisted.
     this.backups.delete(backupId);
 
     logger.info(
-      { backupId, projectId: backup.projectId, restoredVersion: backup.fromVersion },
+      { backupId, projectId: backup.projectId, restoredVersion: backup.metadata.installedVersion },
       'Backup restored successfully',
     );
+    return 'warnings' in importResult ? { warnings: importResult.warnings } : {};
   }
 
   /**
@@ -576,7 +645,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
     return {
       projectId: backup.projectId,
       createdAt: backup.createdAt,
-      fromVersion: backup.fromVersion,
+      fromVersion: backup.metadata.installedVersion,
     };
   }
 

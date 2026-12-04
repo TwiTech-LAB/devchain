@@ -6,6 +6,9 @@ import {
   type CreateEpicForProjectInput,
   type ListOptions,
   type ListResult,
+  type EpicAgentCascadeUpdateResult,
+  type EpicExternalTaskChange,
+  type EpicExternalTaskOutcome,
   type AgentStorage,
   type EpicStorage,
   type GuestStorage,
@@ -17,7 +20,6 @@ import type {
   EpicComment,
   EpicRelationCandidate,
   ExternalTaskLink,
-  ExternalTaskLinkChangeResult,
   ExternalTaskLinkInput,
   ExternalTaskLinkWriteOptions,
   UpdateEpic,
@@ -42,16 +44,17 @@ import {
   RelationConfirmationRequiredError,
   RelationRouteConflictError,
   type RelationRouteEffectFacts,
-  ProjectionLockCoverageError,
 } from '../../../common/errors/error-types';
 import { SettingsService } from '../../settings/services/settings.service';
 import { normalizeExternalTaskSourceUrl } from '../../external-integrations/models/external-task-source';
 import type { ExternalTaskSourceSummary } from '../../external-integrations/models/external-provider.models';
+import type { EventPayload } from '../../events/catalog';
+import { epicUpdatedEvent } from '../../events/catalog/epic.updated';
 import type { PreparedEvent } from '../../events/services/durable-event-registry.service';
 import { ManagedProjectionLock } from '../../external-integrations/subscribers/managed-projection-lock';
 import { isOrdinaryExternalTaskLink } from '../../storage/models/domain.models';
 import { externalImportIdempotencyKey } from '../../storage/local/helpers/external-import-key';
-import { resolveEpicRelationTarget } from './epic-relation-target-resolver';
+import { resolveEpicRelationTargetSync } from './epic-relation-target-resolver';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import {
   isDefinitiveLinkWriteRefusal,
@@ -75,7 +78,21 @@ interface EpicBroadcastPayload {
   data: unknown;
 }
 
+type EpicHintName = 'epic.relations.invalidated' | 'epic.time.scope.invalidated';
+type EpicHint = {
+  [Name in EpicHintName]: { name: Name; payload: EventPayload<Name> };
+}[EpicHintName];
+
 type EpicUpdatedChanges = PreparedEvent<'epic.updated'>['payload']['changes'];
+
+const epicUpdatedStoredFields = epicUpdatedEvent.schema.pick({
+  epicId: true,
+  projectId: true,
+  parentId: true,
+  version: true,
+  epicTitle: true,
+  projectName: true,
+});
 
 interface EpicUpdatedChangeNames {
   statusId?: { previousName?: string; currentName?: string };
@@ -95,7 +112,6 @@ interface EpicCreatedNames {
 
 interface EpicCreatedLookup {
   id?: string;
-  projectId: string;
   statusId?: string;
   agentId?: string | null;
   parentId?: string | null;
@@ -125,17 +141,7 @@ export interface UpdateEpicOutcome {
   externalTask?: EpicExternalTaskOutcome;
 }
 
-/**
- * Sets the epic's one ordinary link to a remote task already read from the
- * vendor, or clears it (the exact `linkId` when given).
- */
-export type EpicExternalTaskChange =
-  | { set: ExternalTaskLinkInput }
-  | { clear: true; linkId?: string };
-
-export interface EpicExternalTaskOutcome extends ExternalTaskLinkChangeResult {
-  change: 'set' | 'clear';
-}
+export type { EpicExternalTaskOutcome } from '../../storage/interfaces/storage.interface';
 
 /**
  * Service-level update input: scalar UpdateEpic fields plus patch-style
@@ -178,7 +184,7 @@ export interface EpicRelationInputOperation {
 export interface CreateEpicForProjectOperationInput extends CreateEpicForProjectInput {
   relation?: EpicRelationInputOperation;
   relations?: EpicRelationInputOperation[];
-  /** Written in the epic's own create transaction; see `setEpicExternalTaskLink`. */
+  /** Written in the epic's own create transaction; see `setEpicExternalTaskLinkInTransaction`. */
   externalTaskLink?: ExternalTaskLinkInput;
 }
 
@@ -198,15 +204,19 @@ export class EpicsService {
       Pick<
         StorageService,
         | 'createEpicWithExternalTaskLink'
-        | 'createRemoteProjectExternalTaskLink'
-        | 'setEpicExternalTaskLink'
-        | 'deleteExternalTaskLink'
-        | 'findExternalTaskLink'
+        | 'createEpicInTransaction'
+        | 'getStatusSync'
+        | 'createRemoteProjectExternalTaskLinkInTransaction'
+        | 'setEpicExternalTaskLinkInTransaction'
+        | 'setEpicRelationInTransaction'
+        | 'getEpicSync'
+        | 'getWorkspaceEpicsByIdPrefixSync'
+        | 'updateLinkedEpic'
+        | 'listProjectionIdsReleasedByEpicLinkChange'
+        | 'findExternalTaskLinkSync'
         | 'getIntegrationConnection'
         | 'listExternalTaskLinksForEpic'
         | 'listExternalTaskLinksForEpics'
-        | 'listExternalManagedSubtaskLinksForEpicSnapshot'
-        | 'listExternalManagedSubtaskLinksByParentSourceLink'
         | 'beginExternalLinkRelease'
         | 'closeExternalLinkReleaseAttempt'
       >,
@@ -229,7 +239,10 @@ export class EpicsService {
     // Clear agentId if creating in an auto-clean status
     this.applyAutoCleanIfNeeded(data.projectId, data.statusId, data);
     const createData = { ...data, createdBy: this.deriveCreatedBy(context) };
-    const names = await this.resolveEpicCreatedNames(createData, context?.actor);
+    const project = await this.resolveEpicWriteProject(data.projectId);
+    const names = await this.resolveEpicCreatedNames(createData, context?.actor, {
+      projectName: project?.name,
+    });
 
     let prepared: PreparedEvent<'epic.created'> | null = null;
     const epic = await this.storage.createEpic(
@@ -237,7 +250,7 @@ export class EpicsService {
       (created) => (prepared = this.prepareEpicCreatedEvent(created, context, names)),
     );
 
-    this.emitPreparedCreated(prepared);
+    this.afterEpicCommit({ events: this.preparedCreatedEvents(epic.id, prepared) });
 
     return epic;
   }
@@ -251,7 +264,10 @@ export class EpicsService {
     const epic = { ...data.epic };
     this.applyAutoCleanIfNeeded(epic.projectId, epic.statusId, epic);
     const createData = { ...epic, createdBy: this.deriveCreatedBy(context) };
-    const names = await this.resolveEpicCreatedNames(createData, context?.actor);
+    const project = await this.resolveEpicWriteProject(epic.projectId);
+    const names = await this.resolveEpicCreatedNames(createData, context?.actor, {
+      projectName: project?.name,
+    });
 
     let prepared: PreparedEvent<'epic.created'> | null = null;
     const result = await this.storage.createEpicWithExternalTaskLink(
@@ -264,15 +280,9 @@ export class EpicsService {
           ? (prepared = this.prepareEpicCreatedEvent(created.epic, context, names))
           : null,
     );
-    if (result.created) {
-      this.emitPreparedCreated(prepared);
-    }
-    // The ordinary link row changes linked-boundary rollups for the workspace;
-    // published after the storage call commits, never inside its transaction.
-    const project = await this.storage.getProject(data.epic.projectId);
-    await this.eventsService.publish('epic.time.scope.invalidated', {
-      workspaceId: project.workspaceId,
-      externalLinks: true,
+    this.afterEpicCommit({
+      events: result.created ? this.preparedCreatedEvents(result.epic.id, prepared) : [],
+      hints: this.linkScopeHints(project?.workspaceId),
     });
     return result;
   }
@@ -380,14 +390,14 @@ export class EpicsService {
       link.remoteTaskId,
     );
     const findLink = () =>
-      this.storage.findExternalTaskLink(
+      this.storage.findExternalTaskLinkSync(
         project.id,
         link.provider,
         link.remoteScopeKey,
         link.remoteTaskId,
       );
-    const existingImport = async (existing: ExternalTaskLink) => ({
-      epic: await this.storage.getEpic(existing.epicId),
+    const existingImport = (existing: ExternalTaskLink) => ({
+      epic: this.storage.getEpicSync(existing.epicId),
       externalTaskLink: existing,
       created: false,
     });
@@ -395,7 +405,7 @@ export class EpicsService {
     // Home's link rows are current only here; for a VM that owns the links the mirror
     // can be stale, so `onHost` lets the VM decide whether the task is linked.
     const atHome = async (): Promise<CreateEpicWithExternalTaskLinkResult> => {
-      const linked = await findLink();
+      const linked = findLink();
       if (linked) return existingImport(linked);
       const epicId =
         (await this.hostClient.findEpicByIdempotencyKey(remoteId, project.id, idempotencyKey)) ??
@@ -411,11 +421,11 @@ export class EpicsService {
 
       await this.mirrorSync.pullNow(project.id);
 
-      return this.storage.runInTransaction(async () => {
-        const winner = await findLink();
+      return this.storage.runInSyncTransaction(() => {
+        const winner = findLink();
         if (winner) return existingImport(winner);
-        const epic = await this.getMirroredEpic(epicId, remoteId, project.id);
-        const externalTaskLink = await this.storage.createRemoteProjectExternalTaskLink({
+        const epic = this.getMirroredEpic(epicId, remoteId, project.id);
+        const externalTaskLink = this.storage.createRemoteProjectExternalTaskLinkInTransaction({
           ...link,
           epicId,
         });
@@ -436,8 +446,8 @@ export class EpicsService {
         },
       });
       await this.mirrorSync.pullNow(project.id);
-      const epic = await this.getMirroredEpic(answer.epicId, remoteId, project.id);
-      const mirrored = await findLink();
+      const epic = this.getMirroredEpic(answer.epicId, remoteId, project.id);
+      const mirrored = findLink();
       const externalTaskLink: ExternalTaskLink =
         mirrored?.id === answer.linkId
           ? mirrored
@@ -459,19 +469,15 @@ export class EpicsService {
     );
 
     if (result.created) {
-      await this.publishLinkScopeInvalidated(project.id, project.workspaceId);
+      this.afterEpicCommit({ hints: this.linkScopeHints(project.workspaceId) });
     }
     return result;
   }
 
   /** `pullNow` leaves the mirror as it is when the host is unreachable. */
-  private async getMirroredEpic(
-    epicId: string,
-    remoteId: string,
-    projectId: string,
-  ): Promise<Epic> {
+  private getMirroredEpic(epicId: string, remoteId: string, projectId: string): Epic {
     try {
-      return await this.storage.getEpic(epicId);
+      return this.storage.getEpicSync(epicId);
     } catch (error) {
       if (!(error instanceof NotFoundError)) throw error;
       throw new ConflictError(
@@ -522,6 +528,7 @@ export class EpicsService {
     if (owner?.state === 'remote') {
       const { remoteId } = owner;
       const projectId = epic.projectId;
+      const project = await this.resolveEpicWriteProject(projectId);
       // Home keeps the estimate ledger, so before each dispatch, a retry after a reseed
       // too, it checks the tasks this unlink removes (the parent's and its managed
       // subtasks') for pending estimates and records the dispatch as an attempt. Until
@@ -559,7 +566,7 @@ export class EpicsService {
           { code: 'REMOTE_UNLINK_PENDING', retryable: false, remoteId, projectId, epicId, linkId },
         );
       }
-      await this.publishLinkScopeInvalidated(projectId);
+      this.afterEpicCommit({ hints: this.linkScopeHints(project?.workspaceId) });
       return;
     }
     await this.updateEpicWithOutcome(
@@ -638,6 +645,7 @@ export class EpicsService {
     projectId: string,
     input: CreateEpicForProjectOperationInput,
     context?: EpicOperationContext,
+    beforeInsert?: () => undefined,
   ): Promise<Epic> {
     // Admit before emitting status/name lookup warnings.
     this.gate.assertWritable(projectId);
@@ -663,43 +671,43 @@ export class EpicsService {
       agentId,
       createdBy: this.deriveCreatedBy(context),
     };
+    const project = await this.resolveEpicWriteProject(projectId);
     const names = await this.resolveEpicCreatedNames(
       {
-        projectId,
         statusId: createInput.statusId,
         agentId: createInput.agentId ?? null,
         parentId: createInput.parentId ?? null,
         createdBy: createInput.createdBy,
       },
       context?.actor,
-      { statusName: statusSnapshot.statusName, agentName },
+      { projectName: project?.name, statusName: statusSnapshot.statusName, agentName },
     );
 
     let prepared: PreparedEvent<'epic.created'> | null = null;
     let preparedLink: PreparedEvent<'epic.external_link.changed'> | null = null;
     let relationWorkspaceId: string | null = null;
     let epic: Epic;
-    // One transaction of its own; a caller's outer transaction would make the
-    // queued admission below throw.
-    if (relationList.length > 0 || externalTaskLink) {
-      const transactionStatusId = createInput.statusId;
-      if (!transactionStatusId) {
-        throw new ValidationError('Project has no statuses configured.', { projectId });
-      }
-      const status = await this.storage.getStatus(transactionStatusId);
-      if (status.projectId !== projectId) {
-        throw new ValidationError('Status must belong to the target project.', {
-          statusId: status.id,
-          projectId,
-        });
-      }
-      epic = await this.storage.runInTransaction(() =>
-        this.storage.createEpicWithinTransaction(
+    if (beforeInsert || relationList.length > 0 || externalTaskLink) {
+      epic = await this.storage.runInSyncTransaction(() => {
+        // The check protects references resolved before the writer took the queue.
+        beforeInsert?.();
+        const statusId = createInput.statusId;
+        if (!statusId) {
+          throw new ValidationError('Project has no statuses configured.', { projectId });
+        }
+        const status = this.storage.getStatusSync(statusId);
+        if (status.projectId !== projectId) {
+          throw new ValidationError('Status must belong to the target project.', {
+            statusId,
+            projectId,
+          });
+        }
+        return this.storage.createEpicInTransaction(
           {
             projectId,
             title: createInput.title,
             description: createInput.description ?? null,
-            statusId: transactionStatusId,
+            statusId,
             parentId: createInput.parentId ?? null,
             agentId: createInput.agentId ?? null,
             createdBy: createInput.createdBy,
@@ -708,16 +716,12 @@ export class EpicsService {
             data: null,
           },
           (created) => (prepared = this.prepareEpicCreatedEvent(created, context, names)),
-          async (created) => {
+          (created) => {
             if (relationList.length > 0) {
-              relationWorkspaceId = await this.attachEpicRelations(
-                created.id,
-                relationList,
-                context,
-              );
+              relationWorkspaceId = this.attachEpicRelations(created.id, relationList, context);
             }
             if (externalTaskLink) {
-              await this.storage.setEpicExternalTaskLink(
+              this.storage.setEpicExternalTaskLinkInTransaction(
                 created.id,
                 externalTaskLink,
                 (link) => (preparedLink = this.prepareExternalLinkChanged(link, 'set')),
@@ -725,8 +729,8 @@ export class EpicsService {
               );
             }
           },
-        ),
-      );
+        );
+      });
     } else {
       epic = await this.storage.createEpicForProject(
         projectId,
@@ -735,21 +739,13 @@ export class EpicsService {
       );
     }
 
-    this.emitPreparedCreated(prepared);
-    if (preparedLink) {
-      this.eventsService.emitCommitted(preparedLink);
-    }
-    if (relationList.length > 0) {
-      if (!relationWorkspaceId) {
-        throw new StorageError('Epic relation creation did not resolve its workspace scope.');
-      }
-      await this.eventsService.publish('epic.relations.invalidated', {
-        workspaceId: relationWorkspaceId,
-      });
-    }
+    const events = this.preparedCreatedEvents(epic.id, prepared);
+    if (preparedLink) events.push(preparedLink);
+    const hints = this.relationHints(relationWorkspaceId);
     if (externalTaskLink) {
-      await this.publishLinkScopeInvalidated(projectId);
+      hints.push(...this.linkScopeHints(project?.workspaceId));
     }
+    this.afterEpicCommit({ events, hints });
 
     return epic;
   }
@@ -766,26 +762,22 @@ export class EpicsService {
     });
   }
 
-  /**
-   * A link row changes linked-boundary time rollups; published only after
-   * commit. The link change has already committed, so a failure here is
-   * logged and never fails the caller.
-   */
-  private async publishLinkScopeInvalidated(
-    projectId: string,
-    workspaceId?: string,
-  ): Promise<void> {
+  private relationHints(workspaceId: string | null | undefined): EpicHint[] {
+    return workspaceId ? [{ name: 'epic.relations.invalidated', payload: { workspaceId } }] : [];
+  }
+
+  private linkScopeHints(workspaceId: string | undefined): EpicHint[] {
+    return workspaceId
+      ? [{ name: 'epic.time.scope.invalidated', payload: { workspaceId, externalLinks: true } }]
+      : [];
+  }
+
+  private async resolveEpicWriteProject(projectId: string): Promise<Project | undefined> {
     try {
-      const resolved = workspaceId ?? (await this.storage.getProject(projectId)).workspaceId;
-      await this.eventsService.publish('epic.time.scope.invalidated', {
-        workspaceId: resolved,
-        externalLinks: true,
-      });
+      return await this.storage.getProject(projectId);
     } catch (error) {
-      this.logger.warn(
-        { projectId, error },
-        'Failed to publish the epic-time scope hint after an external link change',
-      );
+      this.logger.warn({ projectId, error }, 'Failed to resolve project before epic write');
+      return undefined;
     }
   }
 
@@ -797,24 +789,21 @@ export class EpicsService {
    * index, and a second eligible Related time route from the new Epic becomes
    * a create-specific route conflict instead of a displacement confirmation.
    */
-  private async attachEpicRelations(
+  private attachEpicRelations(
     createdEpicId: string,
     relationList: EpicRelationInputOperation[],
     context?: EpicOperationContext,
-  ): Promise<string> {
+  ): string {
     const resolvedTargets: Array<{ index: number; id: string }> = [];
     const seenTargetIds = new Set<string>();
     for (let index = 0; index < relationList.length; index += 1) {
       const relationInput = relationList[index];
       let target: EpicRelationCandidate;
       try {
-        target = await resolveEpicRelationTarget(
+        target = resolveEpicRelationTargetSync(
           this.storage,
           createdEpicId,
           relationInput.relatedEpicId,
-          {
-            excludeMcpHidden: true,
-          },
         );
       } catch (error) {
         throw this.indexRelationError(error, index);
@@ -835,7 +824,7 @@ export class EpicsService {
     let workspaceId: string | null = null;
     for (const resolved of resolvedTargets) {
       try {
-        const result = await this.storage.setEpicRelation(
+        const result = this.storage.setEpicRelationInTransaction(
           {
             epicId: createdEpicId,
             relatedEpicId: resolved.id,
@@ -890,18 +879,17 @@ export class EpicsService {
   }
 
   /**
-   * Resolves descriptionEdits/appendDescription against the freshly read epic,
-   * then performs the versioned update with the resulting description text.
-   * The edit helper throws before any storage write when a `find` text cannot
-   * be matched uniquely, leaving the stored description and version untouched.
+   * Call outside an outer storage transaction so announcements follow the owning commit.
    */
   private async updateEpicWithDescriptionEditOutcome(
     id: string,
     data: UpdateEpicOperationInput,
     expectedVersion: number,
     context?: EpicOperationContext,
+    autoCleanStatusIds?: readonly string[],
   ): Promise<{
     epic: Epic;
+    clearedSubEpics: EpicAgentCascadeUpdateResult['clearedSubEpics'];
     descriptionEdit?: EpicDescriptionEditOutcome;
     externalTask?: EpicExternalTaskOutcome;
   }> {
@@ -938,9 +926,14 @@ export class EpicsService {
       }
     }
 
-    // Clear agentId if moving to an auto-clean status
-    if (updateData.statusId !== undefined && updateData.statusId !== before.statusId) {
-      this.applyAutoCleanIfNeeded(before.projectId, updateData.statusId, updateData);
+    const autoCleanIds =
+      autoCleanStatusIds ?? this.settingsService.getAutoCleanStatusIds(before.projectId);
+    const shouldCascade =
+      !!updateData.statusId &&
+      updateData.statusId !== before.statusId &&
+      autoCleanIds.includes(updateData.statusId);
+    if (shouldCascade) {
+      updateData.agentId = null;
     }
 
     const changeNames = await this.resolveEpicUpdatedChangeNames(
@@ -968,8 +961,7 @@ export class EpicsService {
 
     let prepared: PreparedEvent<'epic.updated'> | null = null;
     let preparedLink: PreparedEvent<'epic.external_link.changed'> | null = null;
-    let linkOutcome: EpicExternalTaskOutcome | undefined;
-    const eventFactory = (current: Epic, previous: Epic) => {
+    const eventFactory = (current: Epic, previous: Epic, linkOutcome?: EpicExternalTaskOutcome) => {
       const changes = this.buildEpicChanges(previous, current, updateData, changeNames);
       if (linkOutcome) {
         const key = this.projectExternalTaskSourceSummary(linkOutcome.link).remoteKey;
@@ -1005,100 +997,95 @@ export class EpicsService {
       return prepared;
     };
 
-    let updated: Epic;
+    let result: EpicAgentCascadeUpdateResult & { externalTask?: EpicExternalTaskOutcome };
     if (externalTask) {
-      updated = await this.withReleasedProjectionsLocked(id, externalTask, async () => {
-        // Version first: a stale unlink must fail as a version conflict,
-        // not on a link another writer already changed.
-        const current = await this.storage.getEpic(id);
-        if (current.version !== expectedVersion) {
-          throw new OptimisticLockError('Epic', id, {
+      result = await this.withReleasedProjectionsLocked(id, externalTask, (lockedProjectionIds) =>
+        this.storage.updateLinkedEpic(
+          {
+            epicId: id,
+            data: updateData,
             expectedVersion,
-            actualVersion: current.version,
-          });
-        }
-        if ('clear' in externalTask) {
-          const result = await this.storage.deleteExternalTaskLink(
-            id,
-            externalTask.linkId ?? null,
-            (link) => (preparedLink = this.prepareExternalLinkChanged(link, 'clear')),
-            this.linkWriteOptions(),
-          );
-          linkOutcome = { change: 'clear', ...result };
-        } else {
-          const result = await this.storage.setEpicExternalTaskLink(
-            id,
-            externalTask.set,
-            (link) => (preparedLink = this.prepareExternalLinkChanged(link, 'set')),
-            this.linkWriteOptions(),
-          );
-          linkOutcome = { change: 'set', ...result };
-        }
-        return this.storage.updateEpic(id, updateData, expectedVersion, eventFactory);
-      });
+            change: externalTask,
+            lockedProjectionIds,
+            clearSubEpicAgents: shouldCascade,
+            linkOptions: this.linkWriteOptions(),
+          },
+          {
+            epic: eventFactory,
+            link: (link) =>
+              (preparedLink = this.prepareExternalLinkChanged(
+                link,
+                'clear' in externalTask ? 'clear' : 'set',
+              )),
+          },
+        ),
+      );
+    } else if (shouldCascade) {
+      result = await this.storage.updateEpicAndClearSubEpicAgents(
+        id,
+        updateData,
+        expectedVersion,
+        eventFactory,
+      );
     } else {
-      updated = await this.storage.updateEpic(id, updateData, expectedVersion, eventFactory);
+      result = {
+        epic: await this.storage.updateEpic(id, updateData, expectedVersion, eventFactory),
+        clearedSubEpics: [],
+      };
     }
 
-    if (prepared) {
-      this.eventsService.emitCommitted(prepared);
-    }
-    if (preparedLink) {
-      this.eventsService.emitCommitted(preparedLink);
-    }
-    if (linkOutcome) {
-      await this.publishLinkScopeInvalidated(before.projectId, projectWorkspaceId);
-    }
-
-    // CASCADE: Clear all sub-epics' agents when parent moves to auto-clean status
-    if (updateData.statusId !== undefined && updateData.statusId !== before.statusId) {
-      const autoCleanIds = this.settingsService.getAutoCleanStatusIds(before.projectId);
-      if (autoCleanIds.includes(updateData.statusId)) {
-        await this.cascadeClearSubEpicAgents(updated.id);
-      }
-    }
-
-    // A parent change reshapes related-time rollups for both endpoint scopes;
-    // the hint rides after commit so it never lands inside the write transaction.
+    const { epic: updated, clearedSubEpics, externalTask: linkOutcome } = result;
+    const events: PreparedEvent[] = [];
+    if (prepared) events.push(prepared);
+    if (preparedLink) events.push(preparedLink);
+    const hints = linkOutcome ? this.linkScopeHints(projectWorkspaceId) : [];
     if (
       projectWorkspaceId &&
       updateData.parentId !== undefined &&
       before.parentId !== updated.parentId
     ) {
-      await this.eventsService.publish('epic.time.scope.invalidated', {
-        workspaceId: projectWorkspaceId,
+      hints.push({
+        name: 'epic.time.scope.invalidated',
+        payload: { workspaceId: projectWorkspaceId },
       });
     }
+    this.afterEpicCommit({
+      events,
+      broadcasts: clearedSubEpics.map(({ epic, previousAgentId }) => ({
+        projectId: epic.projectId,
+        type: 'updated',
+        data: {
+          epic: this.buildEpicSnapshot(epic),
+          changes: { agentId: { previous: previousAgentId, current: null } },
+        },
+      })),
+      hints,
+    });
 
-    return { epic: updated, descriptionEdit, externalTask: linkOutcome };
+    return {
+      epic: updated,
+      clearedSubEpics,
+      descriptionEdit,
+      externalTask: linkOutcome,
+    };
   }
 
   /**
-   * Runs `write` in one transaction while holding the projection lock of every
-   * managed projection the link change releases, so a release never lands
-   * between a projection's admission and its vendor call. Managed sync creates
-   * a row before it locks it, so the set read before locking can miss one: the
-   * transaction reads the set again and, when a row is not locked, rolls back
-   * and retries with the wider set. Locks are never awaited inside the
-   * transaction.
+   * Runs `write` while it holds the projection lock of every managed projection
+   * that the link change releases, so a release never lands between a
+   * projection's admission and its vendor call. `write` reads the set again in
+   * its transaction and throws `ProjectionLockCoverageError` for a projection
+   * that it did not get; `runCovering` then retries with the wider set. The
+   * locks are taken before the transaction opens.
    */
   private async withReleasedProjectionsLocked<T>(
     epicId: string,
     change: EpicExternalTaskChange,
-    write: () => Promise<T>,
+    write: (lockedIds: readonly string[]) => Promise<T>,
   ): Promise<T> {
     return this.projectionLock.runCovering(
-      await this.projectionIdsReleasedBy(epicId, change),
-      (lockedIds) =>
-        this.storage.runInTransaction(async () => {
-          const locked = new Set(lockedIds);
-          const released = await this.projectionIdsReleasedBy(epicId, change);
-          const unlocked = released.filter((managedLinkId) => !locked.has(managedLinkId));
-          if (unlocked.length > 0) {
-            throw new ProjectionLockCoverageError(unlocked);
-          }
-          return write();
-        }),
+      await this.storage.listProjectionIdsReleasedByEpicLinkChange(epicId, change),
+      write,
       () =>
         new AppError(
           'Managed subtask sync keeps adding subtasks for this epic; try again.',
@@ -1112,26 +1099,6 @@ export class EpicsService {
   /** On a claimed VM every project is home's: its link writes leave receipts for home. */
   private linkWriteOptions(): ExternalTaskLinkWriteOptions {
     return { vmHosted: this.host.isClaimedHost() };
-  }
-
-  /** Managed projections the link change would release, read from current rows. */
-  private async projectionIdsReleasedBy(
-    epicId: string,
-    change: EpicExternalTaskChange,
-  ): Promise<string[]> {
-    if (!('clear' in change)) {
-      const rows = await this.storage.listExternalManagedSubtaskLinksForEpicSnapshot(epicId);
-      return rows.map((row) => row.id);
-    }
-    const links = await this.storage.listExternalTaskLinksForEpic(epicId);
-    const link = change.linkId
-      ? links.find((candidate) => candidate.id === change.linkId)
-      : links.find(isOrdinaryExternalTaskLink);
-    if (!link) {
-      return [];
-    }
-    const rows = await this.storage.listExternalManagedSubtaskLinksByParentSourceLink(link.id);
-    return rows.map((row) => row.id);
   }
 
   async updateEpicWithOutcome(
@@ -1173,20 +1140,15 @@ export class EpicsService {
     };
   }
 
-  // Bulk update delegates to updateEpic(), publishing epic.updated for each changed epic
-  // Additional no-op skip: if targetAgentId === current.agentId, entire update is skipped
   async bulkUpdateEpics(
     updates: Array<{ id: string; statusId?: string; agentId?: string | null; version: number }>,
     expectedParentId: string | null = null,
     context?: EpicOperationContext,
   ): Promise<Epic[]> {
-    if (!updates.length) {
-      return [];
-    }
-
     const seen = new Set<string>();
-    const results: Epic[] = [];
     let projectId: string | null = null;
+    let autoCleanIds: readonly string[] = [];
+    let eventProject: Promise<Project | undefined> | undefined;
 
     for (const update of updates) {
       if (seen.has(update.id)) {
@@ -1204,15 +1166,16 @@ export class EpicsService {
 
       const current = await this.storage.getEpic(update.id);
 
-      if (projectId && current.projectId !== projectId) {
+      if (projectId === null) {
+        projectId = current.projectId;
+        autoCleanIds = this.settingsService.getAutoCleanStatusIds(projectId);
+      } else if (current.projectId !== projectId) {
         throw new ValidationError('All epics in a bulk update must belong to the same project', {
           epicId: current.id,
           projectId: current.projectId,
           expectedProjectId: projectId,
         });
       }
-      projectId = projectId ?? current.projectId;
-
       if (
         expectedParentId &&
         current.id !== expectedParentId &&
@@ -1225,26 +1188,102 @@ export class EpicsService {
         });
       }
 
-      const targetStatusId = update.statusId ?? current.statusId;
-      const targetAgentId =
-        update.agentId === undefined ? current.agentId : (update.agentId ?? null);
-
-      if (targetStatusId === current.statusId && targetAgentId === current.agentId) {
-        continue; // skip no-op updates to avoid unnecessary version bumps
+      this.assertEpicVersion(current, update.version);
+      const status = await this.storage.getStatus(update.statusId ?? current.statusId);
+      if (status.projectId !== projectId) {
+        throw new ValidationError('Status must belong to the target project.', {
+          statusId: status.id,
+          projectId,
+        });
+      }
+      const { agentId } = update;
+      const isAutoClean = autoCleanIds.includes(status.id);
+      const setsAssignee = agentId != null && !isAutoClean;
+      if (setsAssignee) {
+        const agent = await this.storage.getAgent(agentId);
+        if (agent.projectId !== projectId) {
+          throw new ValidationError('Agent must belong to the same project as the epic.', {
+            projectId,
+            agentProjectId: agent.projectId,
+            agentId: agent.id,
+          });
+        }
       }
 
+      const requestedAgentId = agentId !== undefined && isAutoClean ? null : agentId;
+      const targetAgentId = requestedAgentId === undefined ? current.agentId : requestedAgentId;
+      // An earlier parent cascade can turn a same-assignee request into a write.
+      if (status.id === current.statusId && targetAgentId === current.agentId && !setsAssignee) {
+        continue;
+      }
+
+      eventProject ??= this.resolveEpicWriteProject(projectId);
+      const project = await eventProject;
+      const fields = epicUpdatedStoredFields.safeParse({
+        epicId: current.id,
+        projectId: current.projectId,
+        parentId: current.parentId ?? null,
+        // The lowest version the row's event can carry: this request's cascade only raises it.
+        version: current.version + 1,
+        epicTitle: current.title,
+        projectName: project?.name,
+      });
+      if (!fields.success) {
+        throw new ValidationError('Stored epic fields cannot form an update event', {
+          epicId: current.id,
+          issues: fields.error.issues,
+        });
+      }
+    }
+
+    const results: Epic[] = [];
+    const cascadedVersions = new Map<
+      string,
+      EpicAgentCascadeUpdateResult['clearedSubEpics'][number]
+    >();
+    for (const update of updates) {
+      const current = await this.storage.getEpic(update.id);
+      const cascade = cascadedVersions.get(update.id);
+      const expectedVersion =
+        cascade?.previousVersion === update.version ? cascade.epic.version : update.version;
+      this.assertEpicVersion(current, expectedVersion);
+
+      const targetStatusId = update.statusId ?? current.statusId;
       const payload: UpdateEpic = {};
       if (update.statusId !== undefined) {
         payload.statusId = update.statusId;
       }
       if (update.agentId !== undefined) {
-        payload.agentId = update.agentId ?? null;
+        // An explicit bulk assignment resolves to null when the effective status is auto-clean.
+        payload.agentId = autoCleanIds.includes(targetStatusId) ? null : update.agentId;
       }
-
-      results.push(await this.updateEpic(update.id, payload, update.version, context));
+      const targetAgentId = payload.agentId === undefined ? current.agentId : payload.agentId;
+      if (targetStatusId === current.statusId && targetAgentId === current.agentId) {
+        continue;
+      }
+      const outcome = await this.updateEpicWithDescriptionEditOutcome(
+        update.id,
+        payload,
+        expectedVersion,
+        context,
+        autoCleanIds,
+      );
+      results.push(outcome.epic);
+      for (const cleared of outcome.clearedSubEpics) {
+        cascadedVersions.set(cleared.epic.id, cleared);
+      }
     }
 
     return results;
+  }
+
+  private assertEpicVersion(epic: Epic, expectedVersion: number): void {
+    if (epic.version !== expectedVersion) {
+      throw new OptimisticLockError('Epic', epic.id, {
+        expectedVersion,
+        actualVersion: epic.version,
+      });
+    }
   }
 
   async deleteEpic(id: string, context?: EpicOperationContext): Promise<void> {
@@ -1263,16 +1302,12 @@ export class EpicsService {
       return event;
     });
 
-    if (prepared.length > 0) {
-      for (const event of prepared) {
-        this.eventsService.emitCommitted(event);
-      }
-    }
     if (!workspaceId) {
-      throw new StorageError('Epic deletion did not resolve its workspace invalidation scope.');
+      this.logger.error({ epicId: id }, 'Committed epic deletion is missing its workspace scope');
     }
-    await this.eventsService.publish('epic.relations.invalidated', {
-      workspaceId,
+    this.afterEpicCommit({
+      events: prepared,
+      hints: this.relationHints(workspaceId),
     });
   }
 
@@ -1390,9 +1425,7 @@ export class EpicsService {
       },
     );
 
-    if (prepared) {
-      this.eventsService.emitCommitted(prepared);
-    }
+    this.afterEpicCommit({ events: prepared ? [prepared] : [] });
 
     return comment;
   }
@@ -1486,50 +1519,6 @@ export class EpicsService {
   }
 
   /**
-   * Recursively fetches all sub-epics (descendants) of a parent epic.
-   */
-  private async getAllSubEpicsRecursive(parentId: string): Promise<Epic[]> {
-    const result: Epic[] = [];
-    const { items: directChildren } = await this.storage.listSubEpics(parentId, { limit: 1000 });
-
-    for (const child of directChildren) {
-      result.push(child);
-      const descendants = await this.getAllSubEpicsRecursive(child.id);
-      result.push(...descendants);
-    }
-
-    return result;
-  }
-
-  /**
-   * Cascades agent clearing to all sub-epics when parent moves to auto-clean status.
-   *
-   * EVENT SUPPRESSION: This method intentionally bypasses the service layer by calling
-   * `this.storage.updateEpic()` directly. This prevents epic.updated
-   * events from being published for each sub-epic, which would cause event spam when
-   * a parent with many descendants moves to an auto-clean status.
-   *
-   * The WS broadcast is still sent for real-time UI updates (not persisted events).
-   */
-  private async cascadeClearSubEpicAgents(parentId: string): Promise<void> {
-    const subEpics = await this.getAllSubEpicsRecursive(parentId);
-
-    for (const subEpic of subEpics) {
-      if (subEpic.agentId !== null) {
-        // Direct storage update - bypasses service to suppress epic.updated events
-        await this.storage.updateEpic(subEpic.id, { agentId: null }, subEpic.version);
-
-        // Transient broadcast for UI sync only (not a persisted event)
-        const updated = await this.storage.getEpic(subEpic.id);
-        this.emitBroadcast(updated.projectId, 'updated', {
-          epic: this.buildEpicSnapshot(updated),
-          changes: { agentId: { previous: subEpic.agentId, current: null } },
-        });
-      }
-    }
-  }
-
-  /**
    * Resolves human-readable names for epic.created event payload.
    * Returns partial object with resolved names; missing lookups are omitted (graceful degradation).
    */
@@ -1539,17 +1528,6 @@ export class EpicsService {
     knownNames: EpicCreatedNames = {},
   ): Promise<EpicCreatedNames> {
     const result: EpicCreatedNames = { ...knownNames };
-
-    // Resolve project name
-    try {
-      const project = await this.storage.getProject(epic.projectId);
-      result.projectName ??= project.name;
-    } catch (error) {
-      this.logger.warn(
-        { epicId: epic.id, projectId: epic.projectId, error },
-        'Failed to resolve project name for epic.created',
-      );
-    }
 
     // Resolve status name (if statusId is set)
     if (epic.statusId && !result.statusName) {
@@ -1669,11 +1647,32 @@ export class EpicsService {
     }
   }
 
-  private emitPreparedCreated(prepared: PreparedEvent<'epic.created'> | null): void {
+  private preparedCreatedEvents(
+    epicId: string,
+    prepared: PreparedEvent<'epic.created'> | null,
+  ): PreparedEvent[] {
     if (!prepared) {
-      throw new Error('Storage did not append the required epic.created event.');
+      this.logger.error(
+        { epicId },
+        'Committed epic creation is missing its required epic.created event',
+      );
+      return [];
     }
-    this.eventsService.emitCommitted(prepared);
+    return [prepared];
+  }
+
+  private afterEpicCommit({
+    events = [],
+    broadcasts = [],
+    hints = [],
+  }: {
+    events?: readonly PreparedEvent[];
+    broadcasts?: readonly EpicBroadcastPayload[];
+    hints?: readonly EpicHint[];
+  }): void {
+    for (const event of events) this.eventsService.emitCommitted(event);
+    for (const broadcast of broadcasts) this.emitBroadcast(broadcast);
+    for (const { name, payload } of hints) this.eventsService.publishHint(name, payload);
   }
 
   private deriveCreatedBy(context?: EpicOperationContext): string | null {
@@ -1878,15 +1877,7 @@ export class EpicsService {
     return names;
   }
 
-  private emitBroadcast(
-    projectId: string,
-    type: EpicBroadcastPayload['type'],
-    data: unknown,
-  ): void {
-    this.eventEmitter.emit('epic.broadcast', {
-      projectId,
-      type,
-      data,
-    } satisfies EpicBroadcastPayload);
+  private emitBroadcast(broadcast: EpicBroadcastPayload): void {
+    this.eventEmitter.emit('epic.broadcast', broadcast);
   }
 }

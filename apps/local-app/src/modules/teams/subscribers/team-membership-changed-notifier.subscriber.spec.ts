@@ -171,7 +171,7 @@ describe('TeamMembershipChangedNotifierSubscriber', () => {
           body: "Agent 'Old Agent' was removed from team 'Alpha Team'.",
           source: 'team.member.removed',
         }),
-        { submitKeys: ['Enter'] },
+        { submitKeys: ['Enter'], requireActiveSession: true },
       );
     });
 

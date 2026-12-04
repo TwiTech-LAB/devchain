@@ -19,6 +19,8 @@ jest.mock('@/ui/lib/socket', () => ({
 
 describe('useTerminalSubscription', () => {
   let mockTerminal: Terminal;
+  let terminalRef: { current: HTMLDivElement };
+  let visible: boolean;
   let mockDispatch: jest.Mock;
   let historySync: TerminalHistorySync;
 
@@ -28,24 +30,30 @@ describe('useTerminalSubscription', () => {
       rows: 24,
     } as Terminal;
 
+    visible = true;
+    terminalRef = { current: document.createElement('div') };
+    Object.defineProperty(terminalRef.current, 'offsetParent', {
+      get: () => (visible ? document.body : null),
+    });
+
     mockDispatch = jest.fn();
     historySync = createTerminalHistorySync();
     mockSocket.connected = false;
     jest.clearAllMocks();
   });
 
-  it.each(['disconnected', 'not-ready', 'already-subscribed'])(
+  it.each(['disconnected', 'not-ready', 'subscribe already sent', 'subscribe acknowledged'])(
     'blocks subscription when %s',
     (reason) => {
       mockSocket.connected = reason !== 'disconnected';
       const xtermRef = { current: reason === 'not-ready' ? null : mockTerminal };
       const { result } = renderHook(() =>
-        useTerminalSubscription('test-session', xtermRef, mockDispatch, historySync),
+        useTerminalSubscription('test-session', terminalRef, xtermRef, mockDispatch, historySync),
       );
-      if (reason === 'already-subscribed') {
+      if (reason.startsWith('subscribe')) {
         act(() => {
           expect(result.current.attemptSubscription()).toBe(true);
-          result.current.isSubscribedRef.current = true;
+          result.current.isSubscribedRef.current = reason === 'subscribe acknowledged';
         });
         mockSocket.emit.mockClear();
       }
@@ -60,7 +68,7 @@ describe('useTerminalSubscription', () => {
     mockSocket.connected = true;
 
     const { result } = renderHook(() =>
-      useTerminalSubscription(sessionId, xtermRef, mockDispatch, historySync),
+      useTerminalSubscription(sessionId, terminalRef, xtermRef, mockDispatch, historySync),
     );
 
     expect(result.current.expectingSeedRef.current).toBe(false);
@@ -89,6 +97,35 @@ describe('useTerminalSubscription', () => {
     expect(result.current.expectingSeedRef.current).toBe(true);
   });
 
+  it('omits dimensions on a hidden reconnect and clears the previous size baseline', () => {
+    mockSocket.connected = true;
+    const { result } = renderHook(() =>
+      useTerminalSubscription(
+        'hidden-session',
+        terminalRef,
+        { current: mockTerminal },
+        mockDispatch,
+        historySync,
+      ),
+    );
+
+    act(() => result.current.attemptSubscription());
+    expect(result.current.reportedDimensionsRef.current).toEqual({ cols: 80, rows: 24 });
+
+    act(() => result.current.endSubscription('disconnect'));
+    result.current.expectingSeedRef.current = false;
+    result.current.lastSequenceRef.current = 0;
+    visible = false;
+    historySync.reconcileEpoch('epoch-A');
+    act(() => result.current.attemptSubscription());
+
+    const payload = mockSocket.emit.mock.calls.at(-1)?.[1];
+    expect(payload).not.toHaveProperty('cols');
+    expect(payload).not.toHaveProperty('rows');
+    expect(result.current.reportedDimensionsRef.current).toBeNull();
+    expect(result.current.expectingSeedRef.current).toBe(false);
+  });
+
   it('should use provided socket instead of singleton fallback when passed', () => {
     const sessionId = 'test-session';
     const xtermRef = { current: mockTerminal };
@@ -103,6 +140,7 @@ describe('useTerminalSubscription', () => {
     const { result } = renderHook(() =>
       useTerminalSubscription(
         sessionId,
+        terminalRef,
         xtermRef,
         mockDispatch,
         historySync,
@@ -120,6 +158,8 @@ describe('useTerminalSubscription', () => {
       expect.objectContaining({ sessionId }),
     );
     expect(providedSocket.emit).not.toHaveBeenCalledWith('terminal:focus', { sessionId });
+    act(() => result.current.endSubscription('leave'));
+    expect(providedSocket.emit).toHaveBeenLastCalledWith('terminal:unsubscribe', { sessionId });
     expect(mockSocket.emit).not.toHaveBeenCalled();
   });
 
@@ -129,7 +169,7 @@ describe('useTerminalSubscription', () => {
     mockSocket.connected = true;
 
     const { result } = renderHook(() =>
-      useTerminalSubscription(sessionId, xtermRef, mockDispatch, historySync),
+      useTerminalSubscription(sessionId, terminalRef, xtermRef, mockDispatch, historySync),
     );
 
     // First subscription (first attach - sets hasEverSubscribedRef to true)
@@ -141,14 +181,16 @@ describe('useTerminalSubscription', () => {
     // reconnect cursor has a domain to pair the sequence with.
     mockSocket.emit.mockClear();
     act(() => {
-      result.current.isSubscribedRef.current = false; // Allow re-subscription
+      mockSocket.connected = false;
+      result.current.endSubscription('disconnect');
       historySync.reconcileEpoch('epoch-A');
       result.current.lastSequenceRef.current = sequence;
     });
 
     // Reconnection attempt (not first attach) sends BOTH cursor fields.
     act(() => {
-      result.current.attemptSubscription();
+      mockSocket.connected = true;
+      expect(result.current.attemptSubscription()).toBe(true);
     });
 
     expect(mockSocket.emit).toHaveBeenCalledWith(
@@ -158,5 +200,6 @@ describe('useTerminalSubscription', () => {
         sequenceEpoch: 'epoch-A',
       }),
     );
+    expect(mockSocket.emit).not.toHaveBeenCalledWith('terminal:unsubscribe', expect.anything());
   });
 });

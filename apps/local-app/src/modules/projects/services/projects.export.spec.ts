@@ -5,7 +5,6 @@ import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SettingsService } from '../../settings/services/settings.service';
 import { WatchersService } from '../../watchers/services/watchers.service';
-import { WatcherRunnerService } from '../../watchers/services/watcher-runner.service';
 import { UnifiedTemplateService } from '../../registry/services/unified-template.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import * as devchainShared from '@devchain/shared';
@@ -35,9 +34,10 @@ function mockParseResult(overrides: Partial<ParsedExport>): ParsedExport {
   };
 }
 
-import { createMockProject } from '../../../../test/factories';
+import { createMockProject, createMockSessionPlanCounts } from '../../../../test/factories';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { mockReplaceStorage } from '../testing/mock-replace-storage';
 
 describe('ProjectsService', () => {
   let service: ProjectsService;
@@ -93,10 +93,12 @@ describe('ProjectsService', () => {
     getActiveSessionsForProject: jest.Mock;
   };
   let settings: {
-    updateSettings: jest.Mock;
+    setProjectSettings: jest.Mock;
     getSettings: jest.Mock;
     getAutoCleanStatusIds: jest.Mock;
     getRegistryConfig: jest.Mock;
+    assertProjectMapsReadable: jest.Mock;
+    readStoredProjectPresets: jest.Mock;
     setProjectTemplateMetadata: jest.Mock;
     getProjectTemplateMetadata: jest.Mock;
     getProjectPresets: jest.Mock;
@@ -105,9 +107,6 @@ describe('ProjectsService', () => {
   let watchersService: {
     deleteWatcher: jest.Mock;
     createWatcher: jest.Mock;
-  };
-  let watcherRunner: {
-    startWatcher: jest.Mock;
   };
   let unifiedTemplateService: {
     getTemplate: jest.Mock;
@@ -151,14 +150,14 @@ describe('ProjectsService', () => {
       deleteStatus: jest.fn(),
       createProjectWithTemplate: jest.fn(),
       countEpicsByStatus: jest.fn().mockResolvedValue(0),
-      listEpics: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 1000, offset: 0 }),
+      listEpics: jest.fn().mockReturnValue({ items: [], total: 0, limit: 1000, offset: 0 }),
       updateEpic: jest.fn(),
       updateStatus: jest.fn(),
       updateEpicsStatus: jest.fn().mockResolvedValue(0),
       listWatchers: jest.fn().mockResolvedValue([]),
       listSubscribers: jest.fn().mockResolvedValue([]),
       listVaultFamilyAccess: jest.fn().mockResolvedValue([]),
-      listScheduledEpics: jest.fn().mockResolvedValue({ items: [], total: 0 }),
+      listScheduledEpics: jest.fn().mockReturnValue({ items: [], total: 0 }),
       createWatcher: jest.fn(),
       createSubscriber: jest.fn(),
       deleteSubscriber: jest.fn(),
@@ -173,8 +172,8 @@ describe('ProjectsService', () => {
       getAgent: jest.fn(),
       getAgentProfile: jest.fn(),
       getProfileProviderConfig: jest.fn(),
-      parkSessionsFromAgents: jest.fn().mockResolvedValue(new Map()),
-      applySessionPlan: jest.fn().mockResolvedValue(undefined),
+      parkSessionsFromAgents: jest.fn().mockReturnValue(new Map()),
+      applySessionPlan: jest.fn().mockReturnValue(createMockSessionPlanCounts()),
     };
 
     sessions = {
@@ -183,23 +182,21 @@ describe('ProjectsService', () => {
     };
 
     settings = {
-      updateSettings: jest.fn(),
+      setProjectSettings: jest.fn(),
       getSettings: jest.fn().mockReturnValue({}),
       getAutoCleanStatusIds: jest.fn().mockReturnValue([]),
       getRegistryConfig: jest.fn().mockReturnValue({ url: 'https://registry.example.com' }),
+      assertProjectMapsReadable: jest.fn(),
+      readStoredProjectPresets: jest.fn(),
       setProjectTemplateMetadata: jest.fn().mockResolvedValue(undefined),
       getProjectTemplateMetadata: jest.fn().mockReturnValue(null),
       getProjectPresets: jest.fn().mockReturnValue([]),
-      mergeProjectTemplatePresets: jest.fn().mockResolvedValue(undefined),
+      mergeProjectTemplatePresets: jest.fn(),
     };
 
     watchersService = {
       deleteWatcher: jest.fn(),
-      createWatcher: jest.fn().mockResolvedValue({ id: 'mock-watcher-id', enabled: false }),
-    };
-
-    watcherRunner = {
-      startWatcher: jest.fn(),
+      createWatcher: jest.fn().mockReturnValue({ id: 'mock-watcher-id', enabled: false }),
     };
 
     unifiedTemplateService = {
@@ -216,7 +213,7 @@ describe('ProjectsService', () => {
         ProjectsService,
         {
           provide: STORAGE_SERVICE,
-          useValue: storage,
+          useValue: mockReplaceStorage(storage),
         },
         {
           provide: SessionsService,
@@ -224,15 +221,19 @@ describe('ProjectsService', () => {
         },
         {
           provide: SettingsService,
-          useValue: settings,
+          useValue: {
+            ...settings,
+            readTemplatePlanSettings: jest.fn(),
+            setProjectSettingsInTransaction: settings.setProjectSettings,
+            mergeProjectTemplatePresetsInTransaction: settings.mergeProjectTemplatePresets,
+          },
         },
         {
           provide: WatchersService,
-          useValue: watchersService,
-        },
-        {
-          provide: WatcherRunnerService,
-          useValue: watcherRunner,
+          useValue: {
+            createWatcherInTransaction: watchersService.createWatcher,
+            deleteWatcherInTransaction: watchersService.deleteWatcher,
+          },
         },
         {
           provide: UnifiedTemplateService,
@@ -241,13 +242,11 @@ describe('ProjectsService', () => {
         {
           provide: TeamsService,
           useValue: {
-            deleteTeamsByProject: jest.fn().mockResolvedValue(undefined),
+            deleteTeamsByProjectInTransaction: jest.fn(),
             listTeams: jest.fn().mockResolvedValue({ items: [] }),
+            listTeamsSync: jest.fn().mockReturnValue({ items: [] }),
+            createTeamInTransaction: jest.fn(),
             getTeam: jest.fn().mockResolvedValue(null),
-            createTeam: jest.fn().mockImplementation(async (data: Record<string, unknown>) => ({
-              id: `team-${Date.now()}`,
-              ...data,
-            })),
           },
         },
         {
@@ -953,14 +952,14 @@ describe('ProjectsService', () => {
         expect.objectContaining({ id: watcherId, idleAfterSeconds: 20 }),
       );
 
-      storage.listProviders.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listWatchers.mockResolvedValue([]);
-      storage.listSubscribers.mockResolvedValue([]);
-      storage.listEpics.mockResolvedValue({ items: [], total: 0, limit: 100000, offset: 0 });
+      storage.listProviders.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listWatchers.mockReturnValue([]);
+      storage.listSubscribers.mockReturnValue([]);
+      storage.listEpics.mockReturnValue({ items: [], total: 0, limit: 100000, offset: 0 });
 
       const { _manifest: _omittedManifest, ...importPayload } = exported;
       void _omittedManifest;
@@ -996,6 +995,7 @@ describe('ProjectsService', () => {
           name: 'Roundtrip watcher',
           idleAfterSeconds: 20,
         }),
+        expect.any(Function),
       );
     });
 
@@ -1255,9 +1255,7 @@ describe('ProjectsService', () => {
     ])('$label', async ({ stored, options, expected }) => {
       const projectId = 'project-123';
 
-      (settings as { getProjectPresets: jest.Mock }).getProjectPresets = jest
-        .fn()
-        .mockReturnValue(stored);
+      settings.getProjectPresets.mockReturnValue(stored);
 
       storage.getProject.mockResolvedValue({
         id: projectId,
@@ -1310,9 +1308,7 @@ describe('ProjectsService', () => {
         },
       ];
 
-      (settings as { getProjectPresets: jest.Mock }).getProjectPresets = jest
-        .fn()
-        .mockReturnValue(presets);
+      settings.getProjectPresets.mockReturnValue(presets);
 
       storage.getProject.mockResolvedValue({
         id: projectId,
@@ -1337,18 +1333,19 @@ describe('ProjectsService', () => {
       const exported = await service.exportProject(projectId);
       expect(exported.presets).toEqual(presets);
 
-      storage.listProviders.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
-      storage.listPrompts.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listAgentProfiles.mockResolvedValue({
+      storage.listProviders.mockReturnValue({ items: [], total: 0, limit: 100, offset: 0 });
+      storage.listPrompts.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listAgentProfiles.mockReturnValue({
         items: [],
         total: 0,
         limit: 10000,
         offset: 0,
       });
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
-      storage.listStatuses.mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listAgents.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
+      storage.listWatchers.mockReturnValue([]);
+      storage.listSubscribers.mockReturnValue([]);
       sessions.getActiveSessionsForProject.mockReturnValue([]);
-      settings.updateSettings.mockResolvedValue(undefined);
 
       const { _manifest: _omittedManifest, ...importPayload } = exported;
       void _omittedManifest;

@@ -1,19 +1,22 @@
+import Database from 'better-sqlite3';
 import { MessagePoolSettingsDelegate } from './message-pool-settings.delegate';
 import type { SettingsDto } from '../../dtos/settings.dto';
 
 describe('MessagePoolSettingsDelegate', () => {
   let delegate: MessagePoolSettingsDelegate;
   let mockGetSettings: jest.Mock<SettingsDto>;
-  let mockUpdateSettings: jest.Mock;
+  let sqlite: Database.Database;
 
   beforeEach(() => {
     mockGetSettings = jest.fn().mockReturnValue({});
-    mockUpdateSettings = jest.fn().mockResolvedValue({});
+    sqlite = new Database(':memory:');
     delegate = new MessagePoolSettingsDelegate({
       getSettings: mockGetSettings,
-      updateSettings: mockUpdateSettings,
+      sqlite,
     });
   });
+
+  afterEach(() => sqlite.close());
 
   describe('getMessagePoolConfig', () => {
     it('returns defaults when no settings configured', () => {
@@ -106,62 +109,6 @@ describe('MessagePoolSettingsDelegate', () => {
       });
       const settings = delegate.getProjectPoolSettings('project-1');
       expect(settings).toEqual({ delayMs: 2000 });
-    });
-  });
-
-  describe('setProjectPoolSettings', () => {
-    it('preserves existing project settings when adding new project', async () => {
-      mockGetSettings.mockReturnValue({
-        messagePool: {
-          projects: {
-            'project-existing': { delayMs: 5000 },
-          },
-        },
-      });
-
-      await delegate.setProjectPoolSettings('project-new', { enabled: false });
-
-      expect(mockUpdateSettings).toHaveBeenCalledWith({
-        messagePool: {
-          projects: {
-            'project-existing': { delayMs: 5000 },
-            'project-new': { enabled: false },
-          },
-        },
-      });
-    });
-
-    it('removes project settings when null is passed', async () => {
-      mockGetSettings.mockReturnValue({
-        messagePool: {
-          projects: {
-            'project-1': { delayMs: 5000 },
-            'project-2': { delayMs: 3000 },
-          },
-        },
-      });
-
-      await delegate.setProjectPoolSettings('project-1', null);
-
-      expect(mockUpdateSettings).toHaveBeenCalledWith({
-        messagePool: {
-          projects: {
-            'project-2': { delayMs: 3000 },
-          },
-        },
-      });
-    });
-
-    it('handles remove when no projects exist', async () => {
-      mockGetSettings.mockReturnValue({});
-
-      await delegate.setProjectPoolSettings('project-1', null);
-
-      expect(mockUpdateSettings).toHaveBeenCalledWith({
-        messagePool: {
-          projects: {},
-        },
-      });
     });
   });
 });

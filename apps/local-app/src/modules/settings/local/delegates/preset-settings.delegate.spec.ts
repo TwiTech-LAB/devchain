@@ -126,123 +126,6 @@ describe('PresetSettingsDelegate', () => {
     });
   });
 
-  describe('preset name cascades', () => {
-    const builderSelection = { profileName: ' CODER ', configNames: [' CONFIG1 ', 'Other'] };
-    const reviewerSelection = { profileName: 'Reviewer', configNames: ['Config1'] };
-    const builders = {
-      teamName: ' BUILDERS ',
-      profileSelections: [builderSelection, reviewerSelection],
-    };
-    const reviewers = { teamName: 'Reviewers', profileSelections: [] };
-    const coders = { ...builders, teamName: 'Coders' };
-    const original = {
-      name: 'Team setup',
-      description: 'Kept during cascades',
-      origin: 'user',
-      agentConfigs: [
-        { agentName: ' Coder1 ', providerConfigName: 'Config1', effortOverride: 'high' },
-        { agentName: 'Reviewer1', providerConfigName: 'Config1', modelOverride: 'opus' },
-      ],
-      teamConfigs: [builders, reviewers],
-    };
-    const configRename = {
-      profileId: 'profile-coder',
-      profileName: 'Coder',
-      oldName: 'Config1',
-      newName: 'Config2',
-    };
-    const configRenamed = {
-      ...builders,
-      profileSelections: [
-        { ...builderSelection, configNames: ['Config2', 'Other'] },
-        reviewerSelection,
-      ],
-    };
-
-    // SQLite verifies each cascade preserves the rest of the persisted preset.
-    it.each([
-      {
-        rule: 'config rename updates agent and team references for the matching profile',
-        stored: original,
-        cascade: () =>
-          delegate.renameProviderConfigInProjectPresets('proj-1', {
-            ...configRename,
-            agents: [
-              { name: 'Coder1', profileId: 'profile-coder' },
-              { name: 'Reviewer1', profileId: 'profile-reviewer' },
-            ],
-          }),
-        expected: {
-          ...original,
-          agentConfigs: [
-            { ...original.agentConfigs[0], providerConfigName: 'Config2' },
-            original.agentConfigs[1],
-          ],
-          teamConfigs: [configRenamed, reviewers],
-        },
-      },
-      {
-        rule: 'config rename updates team references when no agents use the profile',
-        stored: original,
-        cascade: () =>
-          delegate.renameProviderConfigInProjectPresets('proj-1', { ...configRename, agents: [] }),
-        expected: { ...original, teamConfigs: [configRenamed, reviewers] },
-      },
-      {
-        rule: 'team rename updates the matching entry',
-        stored: original,
-        cascade: () => delegate.renameTeamInProjectPresets('proj-1', 'Builders', 'Coders'),
-        expected: { ...original, teamConfigs: [coders, reviewers] },
-      },
-      {
-        rule: 'team rename keeps the first source entry when the destination already exists',
-        stored: {
-          ...original,
-          teamConfigs: [
-            { teamName: ' CODERS ', profileSelections: [] },
-            builders,
-            { teamName: 'builders', profileSelections: [] },
-            reviewers,
-          ],
-        },
-        cascade: () => delegate.renameTeamInProjectPresets('proj-1', 'Builders', 'Coders'),
-        expected: { ...original, teamConfigs: [coders, reviewers] },
-      },
-      {
-        rule: 'team disband removes all matching entries',
-        stored: { ...original, teamConfigs: [builders, reviewers, { ...builders }] },
-        cascade: () => delegate.removeTeamFromProjectPresets('proj-1', 'Builders'),
-        expected: { ...original, teamConfigs: [reviewers] },
-      },
-      {
-        rule: 'profile rename updates the matching selection',
-        stored: original,
-        cascade: () => delegate.renameProfileInProjectPresets('proj-1', 'Coder', 'Developer'),
-        expected: {
-          ...original,
-          teamConfigs: [
-            {
-              ...builders,
-              profileSelections: [
-                { ...builderSelection, profileName: 'Developer' },
-                reviewerSelection,
-              ],
-            },
-            reviewers,
-          ],
-        },
-      },
-    ])('$rule', async ({ stored, cascade, expected }) => {
-      await delegate.setProjectPresets('proj-1', [stored, validPreset]);
-      await delegate.setProjectPresets('proj-2', [stored]);
-
-      await cascade();
-
-      expect(delegate.getProjectPresets('proj-1')).toEqual([expected, validPreset]);
-      expect(delegate.getProjectPresets('proj-2')).toEqual([stored]);
-    });
-  });
-
   const teamConfigs = [
     {
       teamName: 'Builders',
@@ -500,6 +383,85 @@ describe('PresetSettingsDelegate', () => {
     });
   });
 
+  describe('Invariant: a write keeps every stored preset', () => {
+    // A replica can bring a preset that no longer matches the schema (an empty config name).
+    const unparsed = {
+      name: 'Imported',
+      description: 'Kept as stored',
+      origin: 'user',
+      agentConfigs: [
+        { agentName: 'Subject', providerConfigName: 'Config1' },
+        { agentName: 'Other', providerConfigName: '' },
+      ],
+    };
+    const working = {
+      name: 'Working',
+      origin: 'user',
+      agentConfigs: [{ agentName: 'Subject', providerConfigName: 'Config1' }],
+      teamConfigs: [{ teamName: 'Builders', profileSelections: [] }],
+    };
+
+    function seed(): void {
+      db.prepare(
+        "INSERT INTO settings VALUES ('1', 'projectPresets', ?, datetime('now'), datetime('now'))",
+      ).run(JSON.stringify({ 'proj-1': [unparsed, working] }));
+    }
+
+    function storedPresets(): Array<{ name: string }> {
+      const row = db.prepare("SELECT value FROM settings WHERE key = 'projectPresets'").get() as {
+        value: string;
+      };
+      return JSON.parse(row.value)['proj-1'];
+    }
+
+    const storedNames = () => storedPresets().map(({ name }) => name);
+    const storedUnparsed = () => storedPresets().find(({ name }) => name === 'Imported');
+
+    it.each<[string, (d: PresetSettingsDelegate) => Promise<unknown>, string[]]>([
+      [
+        'a preset create',
+        (d) => d.createProjectPreset('proj-1', { name: 'New', agentConfigs: [] }),
+        ['New'],
+      ],
+      [
+        'a preset update',
+        (d) => d.updateProjectPreset('proj-1', 'Working', { description: 'Changed' }),
+        [],
+      ],
+      ['a preset delete', (d) => d.deleteProjectPreset('proj-1', 'Working'), []],
+    ])('%s keeps a stored preset that does not parse', async (_label, write, added) => {
+      seed();
+
+      await write(delegate);
+
+      expect(storedUnparsed()).toEqual(unparsed);
+      expect(storedNames()).toEqual(expect.arrayContaining(['Imported', ...added]));
+    });
+
+    it('a template preset replaces a stored user preset of the same name that does not parse', async () => {
+      seed();
+
+      await delegate.mergeProjectTemplatePresets(
+        'proj-1',
+        [{ name: ' imported ', agentConfigs: [] }],
+        ['Subject'],
+        ['Builders'],
+      );
+
+      expect(storedUnparsed()).toBeUndefined();
+      expect(storedNames()).toEqual([' imported ', 'Working']);
+    });
+
+    it('a template merge keeps a stored user preset that does not parse', async () => {
+      seed();
+
+      await delegate.mergeProjectTemplatePresets('proj-1', [], ['Subject'], ['Builders']);
+
+      expect(storedUnparsed()).toEqual(unparsed);
+      expect(storedNames()).toEqual(['Working', 'Imported']);
+    });
+  });
+
   describe('Invariant: schema validation', () => {
     it('rejects update with invalid name type', async () => {
       await delegate.createProjectPreset('proj-1', validPreset);
@@ -571,21 +533,6 @@ describe('PresetSettingsDelegate', () => {
       expect(delegate.getProjectPresets('proj-2')).toHaveLength(1);
     });
 
-    it('getAllProjectPresetsMap returns all projects with presets', async () => {
-      await delegate.setProjectPresets('proj-1', [validPreset]);
-      await delegate.setProjectPresets('proj-2', [validPreset2]);
-
-      const map = delegate.getAllProjectPresetsMap();
-      expect(map.size).toBe(2);
-      expect(map.get('proj-1')).toHaveLength(1);
-      expect(map.get('proj-2')).toHaveLength(1);
-    });
-
-    it('getAllProjectPresetsMap returns empty map when no presets', () => {
-      const map = delegate.getAllProjectPresetsMap();
-      expect(map.size).toBe(0);
-    });
-
     it('getProjectActivePreset returns null when not set', () => {
       expect(delegate.getProjectActivePreset('proj-1')).toBeNull();
     });
@@ -619,298 +566,19 @@ describe('PresetSettingsDelegate', () => {
     });
   });
 
-  describe('removeAgentFromProjectPresets', () => {
-    it('removes matching agentConfigs from all presets for the project (case-insensitive)', async () => {
-      await delegate.setProjectPresets('proj-1', [
-        {
-          name: 'Preset A',
-          description: 'kept',
-          agentConfigs: [
-            { agentName: 'Coder', providerConfigName: 'Config1' },
-            { agentName: 'Reviewer', providerConfigName: 'Config2' },
-          ],
-        },
-        {
-          name: 'Preset B',
-          agentConfigs: [
-            { agentName: 'CODER', providerConfigName: 'Config3' },
-            { agentName: 'Other', providerConfigName: 'Config4' },
-          ],
-        },
-      ]);
-      await delegate.setProjectPresets('proj-2', [
-        {
-          name: 'Other Project Preset',
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'Config5' }],
-        },
-      ]);
+  it('preserves effortOverride when updateProjectPreset replaces agentConfigs', async () => {
+    await delegate.setProjectPresets('proj-1', [
+      {
+        name: 'Preset A',
+        agentConfigs: [{ agentName: 'Coder', providerConfigName: 'cfg', effortOverride: 'low' }],
+      },
+    ]);
 
-      await delegate.removeAgentFromProjectPresets('proj-1', 'coder');
-
-      expect(delegate.getProjectPresets('proj-1')).toEqual([
-        {
-          name: 'Preset A',
-          description: 'kept',
-          agentConfigs: [{ agentName: 'Reviewer', providerConfigName: 'Config2' }],
-        },
-        {
-          name: 'Preset B',
-          agentConfigs: [{ agentName: 'Other', providerConfigName: 'Config4' }],
-        },
-      ]);
-      // Other project unaffected
-      expect(delegate.getProjectPresets('proj-2')[0].agentConfigs).toHaveLength(1);
+    await delegate.updateProjectPreset('proj-1', 'Preset A', {
+      agentConfigs: [{ agentName: 'Coder', providerConfigName: 'cfg', effortOverride: 'high' }],
     });
 
-    it('trims agent name before matching', async () => {
-      await delegate.setProjectPresets('proj-1', [
-        { name: 'P', agentConfigs: [{ agentName: 'Agent1', providerConfigName: 'C' }] },
-      ]);
-
-      await delegate.removeAgentFromProjectPresets('proj-1', '  Agent1  ');
-
-      expect(delegate.getProjectPresets('proj-1')[0].agentConfigs).toHaveLength(0);
-    });
-
-    it('preserves empty presets with agentConfigs: []', async () => {
-      await delegate.setProjectPresets('proj-1', [
-        { name: 'P', agentConfigs: [{ agentName: 'OnlyAgent', providerConfigName: 'C' }] },
-      ]);
-
-      await delegate.removeAgentFromProjectPresets('proj-1', 'OnlyAgent');
-
-      const presets = delegate.getProjectPresets('proj-1');
-      expect(presets).toHaveLength(1);
-      expect(presets[0].name).toBe('P');
-      expect(presets[0].agentConfigs).toEqual([]);
-    });
-
-    it('throws ValidationError for whitespace-only agent name', async () => {
-      await expect(delegate.removeAgentFromProjectPresets('proj-1', '   ')).rejects.toThrow(
-        ValidationError,
-      );
-
-      await expect(delegate.removeAgentFromProjectPresets('proj-1', '')).rejects.toThrow(
-        ValidationError,
-      );
-    });
-
-    it('is a no-op and does not write when no preset entry changes', async () => {
-      await delegate.setProjectPresets('proj-1', [validPreset]);
-
-      const originalPrepare = db.prepare.bind(db);
-      let writeCount = 0;
-      const spy = jest.spyOn(db, 'prepare').mockImplementation((sql: string) => {
-        const stmt = originalPrepare(sql);
-        if (sql.includes('INSERT INTO settings')) {
-          const originalRun = stmt.run.bind(stmt);
-          stmt.run = (...args: unknown[]) => {
-            writeCount++;
-            return originalRun(...args);
-          };
-        }
-        return stmt;
-      });
-
-      await delegate.removeAgentFromProjectPresets('proj-1', 'NonExistentAgent');
-
-      spy.mockRestore();
-      expect(writeCount).toBe(0);
-      expect(delegate.getProjectPresets('proj-1')).toEqual([validPreset]);
-    });
-
-    it('preserves modelOverride on remaining agentConfigs after removal', async () => {
-      await delegate.setProjectPresets('proj-1', [
-        {
-          name: 'P',
-          agentConfigs: [
-            { agentName: 'ToRemove', providerConfigName: 'C1', modelOverride: 'openai/gpt-5' },
-            { agentName: 'Keeper', providerConfigName: 'C2', modelOverride: 'claude-opus' },
-            { agentName: 'KeeperNull', providerConfigName: 'C3', modelOverride: null },
-          ],
-        },
-      ]);
-
-      await delegate.removeAgentFromProjectPresets('proj-1', 'ToRemove');
-
-      const configs = delegate.getProjectPresets('proj-1')[0].agentConfigs;
-      expect(configs).toHaveLength(2);
-      expect(configs[0]).toEqual({
-        agentName: 'Keeper',
-        providerConfigName: 'C2',
-        modelOverride: 'claude-opus',
-      });
-      expect(configs[1]).toEqual({
-        agentName: 'KeeperNull',
-        providerConfigName: 'C3',
-        modelOverride: null,
-      });
-    });
-  });
-
-  describe('renameProviderConfigInProjectPresets', () => {
-    it('renames only matching provider config references for agents mapped to the target profile', async () => {
-      await delegate.setProjectPresets('proj-1', [
-        {
-          name: 'Preset A',
-          description: 'kept',
-          agentConfigs: [
-            {
-              agentName: 'Coder',
-              providerConfigName: ' Old Config ',
-              modelOverride: 'openai/gpt-5',
-            },
-            { agentName: 'Reviewer', providerConfigName: 'Old Config', modelOverride: null },
-            { agentName: 'Other', providerConfigName: 'Different Config' },
-          ],
-        },
-        {
-          name: 'Preset B',
-          agentConfigs: [{ agentName: 'coder', providerConfigName: 'OLD CONFIG' }],
-        },
-      ]);
-      await delegate.setProjectPresets('proj-2', [validPreset2]);
-      await delegate.setProjectActivePreset('proj-1', 'Preset A');
-
-      await delegate.renameProviderConfigInProjectPresets('proj-1', {
-        profileId: 'profile-target',
-        oldName: 'old config',
-        newName: 'New Config',
-        agents: [
-          { name: ' coder ', profileId: 'profile-target' },
-          { name: 'Reviewer', profileId: 'profile-other' },
-        ],
-      });
-
-      expect(delegate.getProjectPresets('proj-1')).toEqual([
-        {
-          name: 'Preset A',
-          description: 'kept',
-          agentConfigs: [
-            {
-              agentName: 'Coder',
-              providerConfigName: 'New Config',
-              modelOverride: 'openai/gpt-5',
-            },
-            { agentName: 'Reviewer', providerConfigName: 'Old Config', modelOverride: null },
-            { agentName: 'Other', providerConfigName: 'Different Config' },
-          ],
-        },
-        {
-          name: 'Preset B',
-          agentConfigs: [{ agentName: 'coder', providerConfigName: 'New Config' }],
-        },
-      ]);
-      expect(delegate.getProjectPresets('proj-2')).toEqual([validPreset2]);
-      expect(delegate.getProjectActivePreset('proj-1')).toBe('Preset A');
-    });
-
-    it('updates casing-only renames in stored preset export values', async () => {
-      await delegate.setProjectPresets('proj-1', [
-        {
-          name: 'Preset A',
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'Config Alpha' }],
-        },
-      ]);
-
-      await delegate.renameProviderConfigInProjectPresets('proj-1', {
-        profileId: 'profile-target',
-        oldName: 'Config Alpha',
-        newName: 'config alpha',
-        agents: [{ name: 'Coder', profileId: 'profile-target' }],
-      });
-
-      expect(delegate.getProjectPresets('proj-1')[0].agentConfigs[0].providerConfigName).toBe(
-        'config alpha',
-      );
-    });
-
-    it('does not write settings when no preset entries change', async () => {
-      await delegate.setProjectPresets('proj-1', [validPreset]);
-
-      const originalPrepare = db.prepare.bind(db);
-      let writeCount = 0;
-      const spy = jest.spyOn(db, 'prepare').mockImplementation((sql: string) => {
-        const stmt = originalPrepare(sql);
-        if (sql.includes('INSERT INTO settings')) {
-          const originalRun = stmt.run.bind(stmt);
-          stmt.run = (...args: unknown[]) => {
-            writeCount++;
-            return originalRun(...args);
-          };
-        }
-        return stmt;
-      });
-
-      await delegate.renameProviderConfigInProjectPresets('proj-1', {
-        profileId: 'profile-target',
-        oldName: 'Missing Config',
-        newName: 'New Config',
-        agents: [{ name: 'Agent1', profileId: 'profile-target' }],
-      });
-
-      spy.mockRestore();
-      expect(writeCount).toBe(0);
-      expect(delegate.getProjectPresets('proj-1')).toEqual([validPreset]);
-    });
-
-    it('rejects empty rename values before writing invalid preset data', async () => {
-      await delegate.setProjectPresets('proj-1', [validPreset]);
-
-      await expect(
-        delegate.renameProviderConfigInProjectPresets('proj-1', {
-          profileId: 'profile-target',
-          oldName: 'Config1',
-          newName: '   ',
-          agents: [{ name: 'Agent1', profileId: 'profile-target' }],
-        }),
-      ).rejects.toThrow(ValidationError);
-
-      expect(delegate.getProjectPresets('proj-1')).toEqual([validPreset]);
-    });
-
-    it('preserves effortOverride through provider-config rename', async () => {
-      await delegate.setProjectPresets('proj-1', [
-        {
-          name: 'Preset A',
-          agentConfigs: [
-            {
-              agentName: 'Coder',
-              providerConfigName: 'Old Config',
-              modelOverride: 'openai/gpt-5',
-              effortOverride: 'high',
-            },
-          ],
-        },
-      ]);
-
-      await delegate.renameProviderConfigInProjectPresets('proj-1', {
-        profileId: 'profile-target',
-        oldName: 'Old Config',
-        newName: 'New Config',
-        agents: [{ name: 'Coder', profileId: 'profile-target' }],
-      });
-
-      const configs = delegate.getProjectPresets('proj-1')[0].agentConfigs;
-      expect(configs[0].providerConfigName).toBe('New Config');
-      expect(configs[0].modelOverride).toBe('openai/gpt-5');
-      expect(configs[0].effortOverride).toBe('high');
-    });
-
-    it('preserves effortOverride when updateProjectPreset replaces agentConfigs', async () => {
-      await delegate.setProjectPresets('proj-1', [
-        {
-          name: 'Preset A',
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'cfg', effortOverride: 'low' }],
-        },
-      ]);
-
-      await delegate.updateProjectPreset('proj-1', 'Preset A', {
-        agentConfigs: [{ agentName: 'Coder', providerConfigName: 'cfg', effortOverride: 'high' }],
-      });
-
-      const configs = delegate.getProjectPresets('proj-1')[0].agentConfigs;
-      expect(configs[0].effortOverride).toBe('high');
-    });
+    const configs = delegate.getProjectPresets('proj-1')[0].agentConfigs;
+    expect(configs[0].effortOverride).toBe('high');
   });
 });

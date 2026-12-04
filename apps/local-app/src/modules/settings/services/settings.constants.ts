@@ -1,5 +1,3 @@
-import type { TerminalInputMode } from '../dtos/settings.dto';
-
 export {
   DEFAULT_TERMINAL_SCROLLBACK,
   MIN_TERMINAL_SCROLLBACK,
@@ -10,6 +8,8 @@ export {
 export const DEFAULT_TERMINAL_SEED_MAX_BYTES = 1024 * 1024;
 export const MIN_TERMINAL_SEED_MAX_BYTES = 64 * 1024;
 export const MAX_TERMINAL_SEED_MAX_BYTES = 4 * 1024 * 1024;
+export const TERMINAL_INPUT_MODES = ['form', 'tty'] as const;
+export type TerminalInputMode = (typeof TERMINAL_INPUT_MODES)[number];
 export const DEFAULT_TERMINAL_INPUT_MODE: TerminalInputMode = 'tty';
 
 export const DEFAULT_MESSAGE_POOL_ENABLED = true;
@@ -34,8 +34,9 @@ export const DEFAULT_MESSAGING_FOLLOW_NOTE = true;
 export const DEFAULT_EPIC_ASSIGNED_TEMPLATE =
   '[Epic Assignment]\n{epic_title} is now assigned to {agent_name} in {project_name}. Status: {epic_status}. (Epic ID: {epic_id})';
 
-/** Fallback of `activity.idleTimeoutMs` shared by its readers. */
 export const DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS = 30000;
+export const MIN_ACTIVITY_IDLE_TIMEOUT_MS = 1000;
+export const MAX_ACTIVITY_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 
 export interface ProjectPoolSettings {
   enabled?: boolean;

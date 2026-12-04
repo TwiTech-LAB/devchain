@@ -88,7 +88,7 @@ export function useSeedManager(
   providedWritePump?: TerminalWritePumpApi,
   onRecoveryComplete?: (payload: TerminalResyncCompletePayload) => void,
   onRecoveryTimeout?: (payload: TerminalResyncAbortPayload, retryAllowed: boolean) => void,
-  onEmptySeedComplete?: (payload: TerminalSeedEmptyPayload) => void,
+  onSeedApplied?: (capturedSequence: number | null) => void,
 ) {
   const seedStateRef = useRef<SeedState | null>(null);
   const seedTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -102,8 +102,7 @@ export function useSeedManager(
 
   const writeToTerminal = useCallback(
     (chunk: string) => {
-      if (!chunk) return;
-      writePump.write(chunk, { kind: 'live' });
+      return chunk.length > 0 && writePump.write(chunk, { kind: 'live' });
     },
     [writePump],
   );
@@ -117,13 +116,13 @@ export function useSeedManager(
       // Post-seed jiggle protection: ignore data during the window after seed write
       // to prevent TUI redraw responses from duplicating content
       if (ignoreDataUntilRef.current > 0 && Date.now() < ignoreDataUntilRef.current) {
-        return;
+        return false;
       }
       if (ignoreDataUntilRef.current > 0) {
         ignoreDataUntilRef.current = 0;
       }
 
-      writeToTerminal(chunk);
+      return writeToTerminal(chunk);
     },
     [writeToTerminal],
   );
@@ -133,7 +132,6 @@ export function useSeedManager(
       clearTimeout(seedTimeoutRef.current);
       seedTimeoutRef.current = null;
     }
-    seedWrittenForTerminalRef.current = null;
     writePump.beginRecovery();
     // Recovery unsettles history and drops any active attempt (a late full_history from the
     // pre-recovery attempt must not touch the write pump or baseline).
@@ -146,6 +144,16 @@ export function useSeedManager(
     };
     dispatchConn({ type: 'SEED_START' });
   }, [dispatchConn, expectingSeedRef, historySync, writePump]);
+
+  const isFreshView = useCallback(() => {
+    const terminal = xtermRef.current;
+    return (
+      terminal !== null &&
+      seedWrittenForTerminalRef.current !== terminal &&
+      seedStateRef.current === null &&
+      writePump.getSnapshot().status === 'ready'
+    );
+  }, [writePump, xtermRef]);
 
   const handleSeedChunk = useCallback(
     (seedPayload: TerminalSeedPayload) => {
@@ -162,19 +170,21 @@ export function useSeedManager(
         recoveryEpoch,
         capturedSequence,
       } = seedPayload;
-      const isRecoverySeed = recoveryEpoch !== undefined && capturedSequence !== undefined;
+      const isRecoverySeed = recoveryEpoch !== undefined;
 
-      // Recovery state is domain-scoped: once a live domain is known, a recovery seed MUST carry the
-      // matching `sequenceEpoch`. Fail closed on a missing OR mismatched epoch so a retired-domain
-      // chunk (or an un-stamped one) is never assembled or written into the new domain. When no
-      // domain is known yet (pre-subscribe), there is nothing to conflict with, so it is allowed.
+      // A replacement must identify the capture point and match the active sequence domain.
       const currentEpoch = historySync.getSequenceEpoch();
-      if (isRecoverySeed && currentEpoch !== null && sequenceEpoch !== currentEpoch) {
+      if (
+        isRecoverySeed &&
+        (capturedSequence === undefined ||
+          sequenceEpoch === undefined ||
+          (currentEpoch !== null && sequenceEpoch !== currentEpoch))
+      ) {
         return;
       }
 
       if (
-        recoveryEpoch !== undefined &&
+        isRecoverySeed &&
         (recoveryEpoch <= completedRecoveryEpochRef.current ||
           recoveryEpoch <= abortedRecoveryEpochRef.current ||
           (seedStateRef.current?.recoveryEpoch !== undefined &&
@@ -183,12 +193,12 @@ export function useSeedManager(
         return;
       }
 
-      // CRITICAL: Check deduplication BEFORE any reset() calls
-      // If this terminal instance already received a seed, ignore all new seed chunks
+      // Ordinary chunks can already be in transit when recovery cancels the subscribe seed.
+      if (!isRecoverySeed && writePump.isDesynchronized()) return;
+
       if (
         xtermRef.current &&
         seedWrittenForTerminalRef.current === xtermRef.current &&
-        !writePump.isDesynchronized() &&
         !isRecoverySeed
       ) {
         termLog('seed_blocked_already_seeded', { sessionId, chunk });
@@ -225,7 +235,7 @@ export function useSeedManager(
         };
         // A fresh seed/recovery is a mount-time replay phase, not browsable history yet:
         // unsettle now, re-settle only after xterm applies the async replacement write below.
-        if (isRecoverySeed || writePump.isDesynchronized()) {
+        if (isRecoverySeed) {
           writePump.beginRecovery();
           historySync.beginRecovery();
         } else {
@@ -320,7 +330,7 @@ export function useSeedManager(
           if (hasHistory !== undefined) {
             state.hasHistory = hasHistory;
           }
-          if (recoveryEpoch !== undefined && capturedSequence !== undefined) {
+          if (isRecoverySeed) {
             state.sequenceEpoch = sequenceEpoch;
             state.recoveryEpoch = recoveryEpoch;
             state.capturedSequence = capturedSequence;
@@ -385,6 +395,7 @@ export function useSeedManager(
                 return;
               }
 
+              onSeedApplied?.(state.capturedSequence ?? null);
               writePump.completeRecovery();
               seedStateRef.current = null;
               dispatchConn({ type: 'SEED_COMPLETE' });
@@ -424,7 +435,9 @@ export function useSeedManager(
               // Signal ready after a short delay so the xterm write/render settles. Re-check the live
               // domain: a recovery can clear finishSeedWrite in epoch B, then the domain can switch to
               // C before this fires — a stale readiness signal must not mark the new domain ready.
-              setTimeout(() => {
+              // A new seed or recovery cancels this callback along with any assembly timeout.
+              seedTimeoutRef.current = setTimeout(() => {
+                seedTimeoutRef.current = null;
                 if (isRetiredRecoveryWrite()) {
                   return;
                 }
@@ -486,6 +499,7 @@ export function useSeedManager(
       expectingSeedRef,
       historySync,
       onSeedReady,
+      onSeedApplied,
       onRecoveryComplete,
       onRecoveryTimeout,
       scrollbackLines,
@@ -493,42 +507,37 @@ export function useSeedManager(
     ],
   );
 
-  /**
-   * Resolve a successful empty initial capture. The server sends this instead of a seed
-   * chunk when the first capture was empty; it must complete the seed attempt WITHOUT
-   * resetting xterm, clearing already-rendered live rows, or driving the write pump's
-   * seed/recovery machinery (the pump never entered seeding for an empty capture).
-   */
   const handleSeedEmpty = useCallback(
     (payload: TerminalSeedEmptyPayload) => {
-      // Scoped to the initial attach that is awaiting a seed; ignore any stray completion
-      // so it cannot clobber a healthy settled session's baseline.
+      // An empty completion belongs to a subscribe seed. During resync, the replacement
+      // arrives as seed_ansi with a recovery watermark even when its content is empty.
       if (!expectingSeedRef.current) {
         termLog('seed_empty_ignored', { sessionId, reason: 'not_expecting_seed' });
         return;
       }
-      if (seedTimeoutRef.current) {
-        clearTimeout(seedTimeoutRef.current);
-        seedTimeoutRef.current = null;
-      }
-      seedStateRef.current = null;
+      if (!isFreshView()) return;
       expectingSeedRef.current = false;
+      seedWrittenForTerminalRef.current = xtermRef.current;
 
-      // Adopt the baseline (0 is valid) and settle readiness. No reset / beginSeed /
-      // completeRecovery: the write pump did not enter seeding for an empty capture.
+      // Live rows may already be visible on a first attach with an empty capture.
       historySync.commitBaseline(payload.capturedSequence);
       historySync.setSnapshotHasMore(false);
       historySync.settle();
-      onEmptySeedComplete?.(payload);
-
+      onSeedApplied?.(payload.capturedSequence);
       dispatchConn({ type: 'SEED_COMPLETE' });
-      termLog('seed_empty_completion', {
-        sessionId,
-        capturedSequence: payload.capturedSequence,
-      });
+      termLog('seed_empty_completion', { sessionId, capturedSequence: payload.capturedSequence });
       onSeedReady?.();
     },
-    [dispatchConn, expectingSeedRef, historySync, onEmptySeedComplete, onSeedReady, sessionId],
+    [
+      dispatchConn,
+      expectingSeedRef,
+      historySync,
+      isFreshView,
+      onSeedApplied,
+      onSeedReady,
+      sessionId,
+      xtermRef,
+    ],
   );
 
   useEffect(
@@ -586,6 +595,7 @@ export function useSeedManager(
     flushPendingWrites,
     queueOrWrite,
     prepareForResync,
+    isFreshView,
     handleSeedChunk,
     handleSeedEmpty,
     setIgnoreWindow,

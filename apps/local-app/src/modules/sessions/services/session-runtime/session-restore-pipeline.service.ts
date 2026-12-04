@@ -1,6 +1,8 @@
-import { SessionRowStore } from '../../../storage/sessions/session-row.store';
+import {
+  SessionRowStore,
+  type RestoreSourceRow,
+} from '../../../storage/sessions/session-row.store';
 import { Injectable, Inject } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { DB_CONNECTION } from '../../../storage/db/db.provider';
@@ -16,49 +18,34 @@ import {
 import {
   AgentDisabledError,
   AppError,
-  ValidationError,
   NotFoundError,
   ConflictError,
   ForbiddenError,
 } from '../../../../common/errors/error-types';
-import { createLogger } from '../../../../common/logging/logger';
 import { SessionCoordinatorService } from '../session-coordinator.service';
-import { ProviderAdapterFactory } from '../../../providers/adapters/provider-adapter.factory';
-import { TerminalIOService } from '../../../terminal/services/terminal-io/terminal-io.service';
-import { PtyService } from '../../../terminal/services/pty.service';
-import { TerminalSessionRegistry } from '../../../terminal/services/terminal-session/terminal-session-registry';
 import { TerminalStreamService } from '../../../terminal/services/terminal-stream.service';
 import { EventsService } from '../../../events/services/events.service';
-import { PreflightService } from '../../../core/services/preflight.service';
-import { ProviderMcpEnsureService } from '../../../providers/services/provider-mcp-ensure.service';
 import { buildTmuxSessionName } from '../../utils/tmux-naming.util';
 import { CleanupStack } from './cleanup-stack';
-import { ensureMcpReadiness } from './ensure-mcp-readiness';
-import type { RollbackSessionDto, SessionDetailDto } from '../../dtos/sessions.dto';
+import { SessionProviderReadinessService } from './session-provider-readiness.service';
+import { SessionRuntimeStarter } from './session-runtime-starter.service';
+import type { SessionDetailDto } from '../../dtos/sessions.dto';
+import { ProviderRuntimePreparationService } from '../provider-runtime-preparation';
+import type { Agent } from '../../../storage/models/domain.models';
 import {
-  ProviderRuntimePreparationService,
-  type ProviderRuntimePlan,
-} from '../provider-runtime-preparation';
-import type { ProviderAdapter } from '../../../providers/adapters/provider-adapter.interface';
-import type { ProfileProviderConfig } from '../../../storage/models/domain.models';
-import {
+  agentSessionRunning,
   expectedReplacement,
-  runningSessionChanged,
-  savePointNotOfSession,
-  savePointsTeamMember,
   sessionLineageRunning,
   sessionNotRestorable,
   sessionOwnerChanged,
   sessionRunningOnOtherAgent,
-  SessionSavePointsService,
-  transcriptSize,
-} from '../session-save-points.service';
-import type { SessionSavePointCopy } from '../../../providers/adapters/capabilities/session-fork.capability';
-import { SessionLaunchPipeline, type ForkLaunchProvider } from './session-launch-pipeline.service';
-import { getTranscriptSourceKind } from '../../../session-reader/services/transcript-path-validator.service';
+} from '../conversation-copy/conversation-copy.errors';
+import {
+  ConversationCopyService,
+  type RollbackRequest,
+} from '../conversation-copy/conversation-copy.service';
 import type {
   RestoreClaim,
-  RollbackRecordCopy,
   SwitchConfigRefusal,
 } from '../../../storage/sessions/session-row.store';
 import { HooksService } from '../../../hooks/services/hooks.service';
@@ -66,27 +53,8 @@ import { publishAgentsUpdated } from '../../../events/catalog/agent.updated';
 import {
   configNotFound,
   configProfileMismatch,
-  getProfileConfigOrThrow,
-} from '../../../profiles/services/profile-config-ownership';
-
-const logger = createLogger('SessionRestorePipeline');
-
-interface RestoreSourceRow {
-  id: string;
-  kind: 'session' | 'save_point';
-  parent_session_id: string | null;
-  epic_id: string | null;
-  agent_id: string;
-  tmux_session_id: string | null;
-  status: SessionDetailDto['status'];
-  started_at: string;
-  ended_at: string | null;
-  transcript_path: string | null;
-  provider_session_id: string | null;
-  provider_name_at_launch: string | null;
-  created_at: string;
-  updated_at: string;
-}
+} from '../../../storage/models/profile-config-errors';
+import { resolveSessionLaunchTarget } from './launch-target';
 
 export interface RestoreRequest {
   sessionId: string;
@@ -103,21 +71,6 @@ export interface RestoreRequest {
   admit: () => void;
   /** Stops a running session of `agentId` while the caller holds that agent's lock. */
   stopReplacement: (sessionId: string, agentId: string) => Promise<void>;
-}
-
-export interface RollbackRequest extends RollbackSessionDto {
-  sessionId: string;
-  /** Project write admission, checked before provider writes and inside the commit. */
-  admit: () => void;
-}
-
-interface CheckedRollback {
-  session: RestoreSourceRow;
-  savePoint: { providerSessionId: string; transcriptPath: string };
-  /** The conversation to keep as the `Before rollback` record, when one is requested and exists. */
-  current: { providerSessionId: string; transcriptPath: string } | null;
-  target: Awaited<ReturnType<SessionRestorePipeline['resolveLaunchTarget']>>;
-  fork: ForkLaunchProvider;
 }
 
 /** The switch config and the profile it must belong to. */
@@ -190,18 +143,13 @@ export class SessionRestorePipeline {
       ProjectStorage &
       Pick<StorageService, 'getEpic' | 'getProvider' | 'getProviderEnvForProject'>,
     private readonly sessionCoordinator: SessionCoordinatorService,
-    private readonly providerAdapterFactory: ProviderAdapterFactory,
-    private readonly terminalIO: TerminalIOService,
-    private readonly ptyService: PtyService,
-    private readonly terminalSessionRegistry: TerminalSessionRegistry,
+    private readonly runtimeStarter: SessionRuntimeStarter,
     private readonly eventsService: EventsService,
     private readonly streamService: TerminalStreamService,
     private readonly providerRuntimePreparation: ProviderRuntimePreparationService,
-    private readonly preflightService: PreflightService,
-    private readonly mcpEnsureService: ProviderMcpEnsureService,
+    private readonly providerReadiness: SessionProviderReadinessService,
     private readonly sessionRows: SessionRowStore,
-    private readonly launchPipeline: SessionLaunchPipeline,
-    private readonly savePoints: SessionSavePointsService,
+    private readonly conversationCopy: ConversationCopyService,
     private readonly hooks: HooksService,
   ) {
     this.sqlite = getRawSqliteClient(db);
@@ -227,9 +175,9 @@ export class SessionRestorePipeline {
       throw sessionOwnerChanged();
     }
 
-    await this.assertAgentInProject(source.agent_id, projectId);
+    let agent = await this.getAgentInProject(source.agent_id, projectId);
     if (targetId !== source.agent_id) {
-      await this.assertAgentInProject(targetId, projectId);
+      agent = await this.getAgentInProject(targetId, projectId);
       if (!this.sessionRows.listFamilyAgentIds(targetId).includes(source.agent_id)) {
         throw new ForbiddenError('The session belongs to an agent outside the target family', {
           code: 'SESSION_FAMILY_MISMATCH',
@@ -243,17 +191,23 @@ export class SessionRestorePipeline {
     this.checkNotRunningElsewhere(source, targetId);
     this.validateRestorable(source);
 
-    const target = await this.resolveLaunchTarget(
-      targetId,
-      projectId,
-      source.epic_id,
+    const epicId = source.epic_id;
+    const target = await resolveSessionLaunchTarget(this.storage, agent, {
       switchConfigId,
-    );
-    if (switchConfigId === undefined) {
-      this.checkProviderMismatch(source, target.provider.name);
-    } else {
-      this.checkSwitchProvider(source, target.provider.name);
-    }
+      readEpic: epicId ? () => this.storage.getEpic(epicId).catch(() => null) : undefined,
+      includeProviderEnv: observedOwnerId !== undefined,
+      checkProvider: (provider) => {
+        if (switchConfigId === undefined) {
+          ConversationCopyService.assertProviderMatch(
+            source.provider_name_at_launch,
+            provider.name,
+            'restore',
+          );
+        } else {
+          this.checkSwitchProvider(source, provider.name);
+        }
+      },
+    });
     return { source, targetId, target };
   }
 
@@ -289,7 +243,7 @@ export class SessionRestorePipeline {
           switchConfigId,
           ownerId,
         );
-        const { agent, project, epic, provider, options, configEnv } = target;
+        const { agent, project, epic, options, configEnv, providerEnv } = target;
         const switching = switchConfigId !== undefined;
 
         // Synchronous: the second call must run with no await before the stop.
@@ -298,46 +252,40 @@ export class SessionRestorePipeline {
             ? expectedReplacement(this.sessionRows, targetId, replaceRunningSessionId)
             : null;
           if (!replacing) this.checkNoRunningSession(targetId, false);
-          this.assertNoRunningLineage(sessionId, replacementId);
+          ConversationCopyService.assertNoRunningLineage(
+            this.sessionRows,
+            sessionId,
+            replacementId,
+            'restore',
+          );
           return replacementId;
         };
         // Before any provider write: a refused restore must not repair MCP or provision trust.
         checkEligible();
 
         // Destination checks: a running replacement must not stop for a restore that cannot start.
-        if (!provider.binPath) {
-          throw new ValidationError(`Provider ${provider.name} is missing a binary path`, {
-            providerId: provider.id,
+        const { provider, adapter, providerBinPath, paneProof } =
+          await this.providerReadiness.check(target, {
+            mode: 'restore',
+            switching,
           });
-        }
-
-        const adapter = this.providerAdapterFactory.getAdapter(provider.name);
-        // A restored session re-enters a live agent conversation; if the
-        // devchain MCP registration drifted since launch, the restored agent
-        // runs without DevChain tools. This repair is also the ONLY restore
-        // path that may write provider trust — the full ensureMcp includes it.
-        await ensureMcpReadiness({
-          storage: this.storage,
-          preflightService: this.preflightService,
-          mcpEnsureService: this.mcpEnsureService,
-          launchRules: adapter,
-          provider,
-          projectId: project.id,
-          projectRootPath: project.rootPath,
-          configEnv,
-          // The switch destination may be a provider that no project agent uses yet.
-          requireProviderCheck: switching,
-        });
 
         // Phase 5: create the read-only restore runtime plan
-        const tmuxSessionName = this.tmuxSessionNameFor(project.name, locked, agent.id);
+        const tmuxSessionName = buildTmuxSessionName(
+          project.name,
+          locked.epic_id,
+          agent.id,
+          locked.id,
+        );
 
         const providerRuntimePlan = await this.providerRuntimePreparation.createPlan({
           mode: 'restore',
           providerSessionId: locked.provider_session_id!,
           adapter,
           provider,
-          providerBinPath: provider.binPath,
+          providerBinPath,
+          launchPaths: paneProof?.launchPaths,
+          panePath: paneProof?.path,
           projectId: project.id,
           projectName: project.name,
           projectRootPath: project.rootPath,
@@ -349,6 +297,7 @@ export class SessionRestorePipeline {
           configEffort: target.configEffort,
           profileOptions: options,
           configEnv,
+          providerEnv,
           sessionId: locked.id,
           tmuxSessionName,
         });
@@ -410,13 +359,10 @@ export class SessionRestorePipeline {
         // retention deadline that passes during the start would clear the restored session.
         cancelledRetentionMs = this.streamService.cancelScheduledClear(locked.id);
 
-        await this.startRuntime(
+        await this.startRestored(
           locked,
-          adapter,
-          providerRuntimePlan,
-          tmuxSessionName,
-          project.rootPath,
           provider.name,
+          { sessionId: locked.id, adapter, plan: providerRuntimePlan, tmuxSessionName, project },
           cleanup,
         );
         if (agentRevert) await publishAgentsUpdated(this.eventsService, projectId, [targetId]);
@@ -453,29 +399,17 @@ export class SessionRestorePipeline {
     });
   }
 
-  /** Preflight with no side effects. The session can still be the running session here. */
-  async validateRollback(request: RollbackRequest) {
-    const { session, target, fork } = await this.checkRollback(request);
-    return {
-      agentId: session.agent_id,
-      project: target.project,
-      configEnv: target.configEnv,
-      provider: { ...target.provider, binPath: fork.providerBinPath },
-    };
-  }
-
-  /**
-   * Restarts a stopped or failed session at one of its save points on the same row. A failure
-   * before the commit leaves the old binding. After the commit the row stays at the save point
-   * even when the start fails; that error carries `ROLLBACK_START_FAILED`.
-   */
-  async rollback(request: RollbackRequest): Promise<SessionDetailDto> {
-    const session = this.readSessionRow(request.sessionId);
-    if (!session) throw new NotFoundError('Session', request.sessionId);
-    const ownerId = session.agent_id;
-    return this.sessionCoordinator.withAgentLock(ownerId, () =>
-      this.rollbackUnderLock(request, ownerId),
-    );
+  /** Starts a restored runtime, then binds the provider of a row that has none yet. */
+  private async startRestored(
+    locked: { id: string; provider_name_at_launch: string | null },
+    providerName: string,
+    input: Parameters<SessionRuntimeStarter['startRestore']>[0],
+    cleanup: CleanupStack,
+  ): Promise<void> {
+    await this.runtimeStarter.startRestore(input, cleanup);
+    if (locked.provider_name_at_launch === null) {
+      this.sessionRows.bindRestoredProvider(locked.id, providerName);
+    }
   }
 
   /** A rollback while the caller holds the lock of `ownerId`, the session's expected owner. */
@@ -484,7 +418,7 @@ export class SessionRestorePipeline {
     let committed = false;
 
     try {
-      const checked = await this.checkRollback(request, ownerId);
+      const checked = await this.conversationCopy.afterRollbackStop(request, ownerId);
       const { session: locked, target, fork } = checked;
       // The check passed, so the old runtime is stopped. From here its hooks are dropped at the
       // hook entry and again at the transcript bind (see `HooksService.firedBeforeFence`), so
@@ -496,91 +430,23 @@ export class SessionRestorePipeline {
           if (!committed) this.streamService.scheduleClear(locked.id, cancelledRetentionMs);
         });
       }
-      const { agent, project, epic, provider, options, configEnv } = target;
-      // The target resolved under the lock can be another config than the one checked before
-      // the stop, so it gets its own provider and MCP readiness check before any provider write.
-      await this.launchPipeline.verifyProvider(
-        { ...provider, binPath: fork.providerBinPath },
-        project.rootPath,
-        project.id,
-        configEnv,
-      );
-
-      // Must run before the plan: a Devin plan replaces the export that this copy reads.
+      const { agent, project, epic, provider } = target;
+      await this.providerReadiness.verifyCopyProvider(checked);
+      await this.conversationCopy.assertCopySettingsUnchanged(checked);
       request.admit();
-      const copy = checked.current
-        ? await this.copyCurrentConversation(checked.current, checked)
-        : null;
-      const record = copy?.record ?? null;
-      // The commit stores the copy as the `Before rollback` record; until then it is unbound.
-      cleanup.push('discardRecordCopy', async () => {
-        if (!committed) await copy?.discardUnboundTranscript?.();
-      });
-
-      const adapter = fork.adapter;
-      const tmuxSessionName = this.tmuxSessionNameFor(project.name, locked, agent.id);
-      const providerRuntimePlan = await this.providerRuntimePreparation.createPlan({
-        mode: 'fork',
-        adapter,
-        savePoint: checked.savePoint,
-        cliVersion: fork.cliVersion,
-        helperEnv: fork.helperEnv,
-        provider,
-        providerBinPath: fork.providerBinPath,
-        projectId: project.id,
-        projectName: project.name,
-        projectRootPath: project.rootPath,
-        agentId: agent.id,
-        agentModelOverride: agent.modelOverride,
-        agentEffortOverride: agent.effortOverride,
-        configModel: target.configModel,
-        configEffort: target.configEffort,
-        profileOptions: options,
-        configEnv,
-        sessionId: locked.id,
-        tmuxSessionName,
-      });
-      const binding = providerRuntimePlan.fork;
-      // Best effort, as every cleanup step: a failed discard is logged and never replaces the
-      // error that refused the commit.
-      cleanup.push('discardRuntimeCopy', async () => {
-        if (!committed) await providerRuntimePlan.discardUnboundTranscript?.();
-      });
-
-      const now = new Date().toISOString();
-      if (!binding) {
-        throw new ValidationError('Provider runtime plan is missing the fork binding');
-      }
-      const commit = await this.sessionRows.commitRollback({
-        ...binding,
-        sessionId: locked.id,
-        ownerId,
-        tmuxSessionName,
-        now,
-        record,
-        admit: request.admit,
-      });
-      if (commit.outcome === 'lineageRunning') throw sessionLineageRunning(commit.running);
-      if (commit.outcome === 'invalidState') {
-        throw sessionNotRestorable();
-      }
+      const { plan, binding, tmuxSessionName, committedAt } =
+        await this.conversationCopy.prepareRollback(checked, request.admit);
       committed = true;
-      await providerRuntimePlan.commitBoundTranscript?.();
       cleanup.push('flipToRunning', async () => {
         await this.sessionRows.rollbackRestore(locked, new Date().toISOString());
       });
 
       // The old conversation's frames must not replay into the restarted session.
       this.streamService.retireReplay(locked.id);
-      await this.launchPipeline.setupHooksConfig(provider, project.rootPath);
-
-      await this.startRuntime(
+      await this.startRestored(
         locked,
-        adapter,
-        providerRuntimePlan,
-        tmuxSessionName,
-        project.rootPath,
         provider.name,
+        { sessionId: locked.id, adapter: fork.adapter, plan, tmuxSessionName, project },
         cleanup,
       );
       await this.publishRestored({
@@ -603,7 +469,7 @@ export class SessionRestorePipeline {
         endedAt: null,
         transcriptPath: binding.transcriptPath,
         createdAt: locked.created_at,
-        updatedAt: now,
+        updatedAt: committedAt,
         epic: epic ? { id: epic.id, title: epic.title, projectId: epic.projectId } : null,
         agent: { id: agent.id, name: agent.name, profileId: agent.profileId },
         project: { id: project.id, name: project.name, rootPath: project.rootPath },
@@ -614,200 +480,9 @@ export class SessionRestorePipeline {
     }
   }
 
-  /**
-   * With `lockedOwnerId`, the checks run under that agent's lock, after any replacement stopped:
-   * the session must then still belong to it, be stopped or failed, and no session of the agent
-   * may run.
-   */
-  private async checkRollback(
-    request: RollbackRequest,
-    lockedOwnerId?: string,
-  ): Promise<CheckedRollback> {
-    const session = this.readSessionRow(request.sessionId);
-    if (!session || session.kind !== 'session') {
-      throw new NotFoundError('Session', request.sessionId);
-    }
-    for (const owner of [request.expectedAgentId, lockedOwnerId]) {
-      if (owner !== undefined && session.agent_id !== owner) throw sessionOwnerChanged();
-    }
-    const agent = await this.storage.getAgent(session.agent_id);
-    if (agent.projectId !== request.projectId) {
-      throw new ForbiddenError('Agent does not belong to the specified project', {
-        agentId: session.agent_id,
-        projectId: request.projectId,
-      });
-    }
-    const savePoint = this.readSessionRow(request.savePointId);
-    if (
-      savePoint?.kind !== 'save_point' ||
-      savePoint.parent_session_id !== session.id ||
-      savePoint.agent_id !== session.agent_id
-    ) {
-      throw savePointNotOfSession();
-    }
-    if (!savePoint.provider_session_id || !savePoint.transcript_path) {
-      throw new ConflictError('Save point has no provider session ID', {
-        code: 'NO_PROVIDER_SESSION_ID',
-      });
-    }
-    if (lockedOwnerId !== undefined) {
-      if (session.status !== 'stopped' && session.status !== 'failed') {
-        throw sessionNotRestorable();
-      }
-      this.checkNoRunningSession(session.agent_id, request.replaceRunningSessionId !== undefined);
-      // Again after the replacement stopped, before the provider writes its copies.
-      this.assertNoRunningLineage(session.id, null);
-    }
-
-    const target = await this.resolveLaunchTarget(
-      session.agent_id,
-      request.projectId,
-      session.epic_id,
-    );
-    const providerName = target.provider.name;
-    this.checkProviderMismatch(session, providerName);
-    this.checkProviderMismatch(savePoint, providerName);
-    const fork = await this.launchPipeline.requireForkSupport(target);
-    if (await this.savePoints.isTeamMember(session.agent_id, request.projectId)) {
-      throw savePointsTeamMember();
-    }
-    const source = await this.launchPipeline.readableForkSource(
-      {
-        providerSessionId: savePoint.provider_session_id,
-        transcriptPath: savePoint.transcript_path,
-      },
-      fork.adapter,
-      providerName,
-    );
-    const current =
-      request.keepCurrent && session.provider_session_id && session.transcript_path
-        ? {
-            providerSessionId: session.provider_session_id,
-            transcriptPath: await this.savePoints.readableTranscript(
-              session.transcript_path,
-              providerName,
-            ),
-          }
-        : null;
-    return { session, savePoint: source, current, target, fork };
-  }
-
-  private async copyCurrentConversation(
-    current: NonNullable<CheckedRollback['current']>,
-    { target, fork }: CheckedRollback,
-  ): Promise<
-    { record: RollbackRecordCopy } & Pick<SessionSavePointCopy, 'discardUnboundTranscript'>
-  > {
-    const { provider, project, configEnv } = target;
-    const copy = await fork.adapter.createSavePoint({
-      ...current,
-      projectId: project.id,
-      projectPath: project.rootPath,
-      providerBinPath: fork.providerBinPath,
-      // A fresh ID: the adapter names provider files after it, and replaced records keep theirs.
-      sessionId: randomUUID(),
-      cliVersion: fork.cliVersion,
-      env: { ...this.storage.getProviderEnvForProject(provider.id, project.id), ...configEnv },
-      helperEnv: fork.helperEnv,
-    });
-    try {
-      const transcriptPath = await this.savePoints.readableTranscript(
-        copy.transcriptPath,
-        provider.name,
-      );
-      const sizeBytes =
-        getTranscriptSourceKind(provider.name) === 'file'
-          ? await transcriptSize(transcriptPath)
-          : null;
-      return {
-        record: { providerSessionId: copy.providerSessionId, transcriptPath, sizeBytes },
-        discardUnboundTranscript: copy.discardUnboundTranscript,
-      };
-    } catch (error) {
-      await copy.discardUnboundTranscript?.().catch(() => undefined);
-      throw error;
-    }
-  }
-
   // ─────────────────────────────────────────────────────────────────────────
   // Helpers
   // ─────────────────────────────────────────────────────────────────────────
-
-  private tmuxSessionNameFor(
-    projectName: string,
-    row: Pick<RestoreSourceRow, 'id' | 'epic_id'>,
-    agentId: string,
-  ): string {
-    const projectSlug = projectName
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/(^-|-$)/g, '');
-    return buildTmuxSessionName(projectSlug, row.epic_id ?? 'independent', agentId, row.id);
-  }
-
-  /** Phases 7 and 8 of a restore, after the row is running: materialize, tmux, stream, type. */
-  private async startRuntime(
-    row: Pick<RestoreSourceRow, 'id' | 'provider_name_at_launch'>,
-    adapter: ProviderAdapter,
-    providerRuntimePlan: ProviderRuntimePlan,
-    tmuxSessionName: string,
-    projectRootPath: string,
-    providerName: string,
-    cleanup: CleanupStack,
-  ): Promise<void> {
-    const providerRuntime = await this.providerRuntimePreparation.materialize(providerRuntimePlan);
-    cleanup.push('providerRuntime', providerRuntime.rollback);
-
-    // Phase 7: createTmuxSession
-    await this.terminalIO.createEmptySession(tmuxSessionName, { cwd: projectRootPath });
-    cleanup.push('createTmuxSession', async () => {
-      const result = await this.terminalIO.destroyExpectedSession(
-        { name: tmuxSessionName },
-        { onUnknownError: 'retire' },
-      );
-      if (result.outcome === 'unknown-error') {
-        logger.warn(
-          { tmuxSessionName, error: result.error },
-          'Failed to destroy tmux during rollback',
-        );
-      }
-    });
-
-    await this.terminalIO.setAlternateScreen(
-      { name: tmuxSessionName },
-      adapter.terminalOutputBehavior?.usesAlternateScreen ?? false,
-    );
-    this.terminalIO.startHealthCheck(tmuxSessionName, row.id);
-
-    // Phase 8: bindStreaming (BEFORE issuing the restore command)
-    // The row was stopped/failed (validated under the agent lock), so any
-    // surviving registry entry is stale — dispose it instead of failing
-    // with "TerminalSession already exists".
-    if (this.terminalSessionRegistry.get(row.id)) {
-      logger.warn(
-        { sessionId: row.id },
-        'Stale TerminalSession registry entry found during restore — disposing',
-      );
-      this.ptyService.stopStreaming(row.id);
-      this.terminalSessionRegistry.dispose(row.id);
-    }
-    this.terminalSessionRegistry.create(row.id, tmuxSessionName, {
-      normalizeCapturedLineEndings: true,
-    });
-    cleanup.push('bindStreaming', async () => {
-      this.terminalSessionRegistry.dispose(row.id);
-    });
-
-    await this.ptyService.startStreaming(row.id, tmuxSessionName);
-    this.terminalSessionRegistry.bind(row.id, this.terminalIO);
-
-    // Issue the restore command — streaming is bound, output is captured
-    await this.terminalIO.typeCommand({ name: tmuxSessionName }, providerRuntime.typedArgs);
-    await providerRuntime.afterCommand();
-    if (row.provider_name_at_launch === null) {
-      this.sessionRows.bindRestoredProvider(row.id, providerName);
-    }
-  }
 
   /** Phase 9: emit session.restored (NOT session.started), the transcript, and presence. */
   private async publishRestored(input: {
@@ -855,19 +530,7 @@ export class SessionRestorePipeline {
   }
 
   private readSessionRow(sessionId: string): RestoreSourceRow | undefined {
-    return this.sqlite
-      .prepare(
-        `SELECT id, kind, parent_session_id, epic_id, agent_id, tmux_session_id, status, started_at, ended_at,
-                transcript_path, provider_session_id, provider_name_at_launch, created_at, updated_at
-         FROM sessions WHERE id = ?`,
-      )
-      .get(sessionId) as RestoreSourceRow | undefined;
-  }
-
-  /** Refuses to set the session running while a row other than `replacementId` shares its identity. */
-  assertNoRunningLineage(sessionId: string, replacementId: string | null): void {
-    const running = this.sessionRows.findRunningLineage(sessionId, replacementId);
-    if (running) throw sessionLineageRunning(running);
+    return this.sessionRows.getRestoreSourceRow(sessionId);
   }
 
   assertRestorableKind(sessionId: string): void {
@@ -891,7 +554,7 @@ export class SessionRestorePipeline {
     }
   }
 
-  private async assertAgentInProject(agentId: string, projectId: string): Promise<void> {
+  private async getAgentInProject(agentId: string, projectId: string): Promise<Agent> {
     const agent = await this.storage.getAgent(agentId);
     if (agent.projectId !== projectId) {
       throw new ForbiddenError('Agent does not belong to the specified project', {
@@ -899,6 +562,7 @@ export class SessionRestorePipeline {
         projectId,
       });
     }
+    return agent;
   }
 
   private validateRestorable(row: RestoreSourceRow): void {
@@ -909,17 +573,6 @@ export class SessionRestorePipeline {
     if (!row.provider_session_id) {
       throw new ConflictError('Session has no provider session ID', {
         code: 'NO_PROVIDER_SESSION_ID',
-      });
-    }
-  }
-
-  private checkProviderMismatch(row: RestoreSourceRow, currentProviderName: string): void {
-    if (
-      row.provider_name_at_launch &&
-      !sameProviderName(currentProviderName, row.provider_name_at_launch)
-    ) {
-      throw new ConflictError('Current provider differs from launch-time provider', {
-        code: 'PROVIDER_MISMATCH',
       });
     }
   }
@@ -940,60 +593,6 @@ export class SessionRestorePipeline {
     const running = this.sqlite
       .prepare(`SELECT id FROM sessions WHERE agent_id = ? AND status = 'running' LIMIT 1`)
       .get(agentId);
-    if (running) {
-      if (replacing) throw runningSessionChanged();
-      throw new ConflictError('Agent already has a running session', {
-        code: 'INVALID_SESSION_STATE',
-      });
-    }
-  }
-
-  /** With `switchConfigId`, launches on that config of the agent's profile and never another. */
-  private async resolveLaunchTarget(
-    agentId: string,
-    projectId: string,
-    epicId: string | null,
-    switchConfigId?: string,
-  ) {
-    const agent = await this.storage.getAgent(agentId);
-    if (agent.disabled) {
-      throw new AgentDisabledError(agent);
-    }
-    const project = await this.storage.getProject(projectId);
-    const epic = epicId ? await this.storage.getEpic(epicId).catch(() => null) : null;
-    const profile = await this.storage.getAgentProfile(agent.profileId);
-
-    let config: ProfileProviderConfig | undefined;
-    if (switchConfigId !== undefined) {
-      config = await getProfileConfigOrThrow(this.storage, switchConfigId, profile.id);
-    } else {
-      const configs = await this.storage.listProfileProviderConfigsByProfile(profile.id);
-      config = agent.providerConfigId
-        ? (configs.find((c) => c.id === agent.providerConfigId) ?? configs[0])
-        : configs[0];
-    }
-
-    if (!config) {
-      throw new ValidationError('Profile has no provider configurations', {
-        profileId: profile.id,
-      });
-    }
-
-    const provider = await this.storage.getProvider(config.providerId);
-
-    return {
-      agent,
-      project,
-      epic,
-      profile,
-      provider,
-      configId: config.id,
-      options: config.options,
-      configEnv: config.env,
-      // Structured model/effort defaults remain separate so runtime planning
-      // applies the same precedence contract as a fresh launch.
-      configModel: config.model,
-      configEffort: config.effort,
-    };
+    if (running) throw agentSessionRunning(replacing);
   }
 }

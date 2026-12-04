@@ -1,5 +1,5 @@
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+export const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export interface ProcessExecutorOptions {
   readonly argv: readonly string[];

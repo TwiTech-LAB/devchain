@@ -12,9 +12,10 @@ import type {
   StatusStorage,
   SubscriberStorage,
   VaultEntryStorage,
-  WatcherStorage,
+  TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
 import { resolveExportPresets } from './profile-mapping.helpers';
+import { ALL_PROJECT_ROWS } from './project-list-options';
 import type { ProjectPreset } from './project-presets.helpers';
 // Export builders colocated with their section codecs (moved out of this file).
 import { loadExportPrompts } from '../template-codec/codecs/prompts.codec';
@@ -51,7 +52,7 @@ interface ExportProjectDeps {
     ScheduledEpicStorage &
     StatusStorage &
     SubscriberStorage &
-    WatcherStorage &
+    Pick<TransactionalStorage, 'listWatchersSync'> &
     Pick<VaultEntryStorage, 'listVaultFamilyAccess'> &
     Pick<
       StorageService,
@@ -182,6 +183,7 @@ export async function exportProjectWithHelper(
 }
 
 async function loadExportState(projectId: string, deps: ExportProjectDeps) {
+  const listOptions = ALL_PROJECT_ROWS;
   const [
     project,
     promptsRes,
@@ -194,13 +196,14 @@ async function loadExportState(projectId: string, deps: ExportProjectDeps) {
     subscribersRes,
   ] = await Promise.all([
     deps.storage.getProject(projectId),
-    deps.storage.listPrompts({ projectId, limit: 1000, offset: 0 }),
-    deps.storage.listAgentProfiles({ projectId, limit: 1000, offset: 0 }),
-    deps.storage.listAgents(projectId, { limit: 1000, offset: 0 }),
-    deps.storage.listStatuses(projectId, { limit: 1000, offset: 0 }),
+    deps.storage.listPrompts({ projectId, ...listOptions }),
+    deps.storage.listAgentProfiles({ projectId, ...listOptions }),
+    deps.storage.listAgents(projectId, listOptions),
+    deps.storage.listStatuses(projectId, listOptions),
     deps.storage.getInitialSessionPrompt(projectId),
     Promise.resolve(deps.settings.getSettings()),
-    deps.storage.listWatchers(projectId),
+    // The sync read does not rewrite a legacy idle condition: an export changes no row.
+    deps.storage.listWatchersSync(projectId),
     deps.storage.listSubscribers(projectId),
   ]);
 

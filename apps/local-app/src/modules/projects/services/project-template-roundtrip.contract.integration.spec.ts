@@ -34,27 +34,28 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 import type { SnapshotPromptWriter } from '../../storage/interfaces/snapshot-prompt-writer.interface';
+import {
+  decodeProjectMap,
+  writeRawSettingValue,
+} from '../../settings/local/project-settings-slices';
 import { SettingsService } from '../../settings/services/settings.service';
 import { TeamsStore } from '../../teams/storage/teams.store';
 
-import { importProjectWithHelper } from '../helpers/project-import';
+import {
+  importProjectWithHelper,
+  remapEpicAgentAssignmentsInTransaction,
+} from '../helpers/project-import';
 import { captureSnapshotEpicAssignments } from '../helpers/snapshot-epic-assignments';
 import { exportProjectWithHelper } from '../helpers/project-export';
 import { createFromTemplateWithHelper } from '../helpers/template-loader';
 import { computeFamilyAlternativesFromStorage } from '../helpers/profile-mapping.helpers';
 import {
-  applyAgentConfigs,
-  applyPresetWithHelper,
+  applyAgentConfigsInTransaction,
+  applyPresetInTransaction,
   type ApplyPresetNameMaps,
 } from '../helpers/project-presets.helpers';
-import {
-  applyProjectSettingsWithHelper,
-  createSubscribersFromPayloadWithHelper,
-  createWatchersFromPayloadWithHelper,
-  getImportErrorMessage,
-  normalizeProfileOptions,
-} from '../helpers/project-runtime.helpers';
-import { deriveSlugFromPath, slugify } from '../helpers/template-file.helpers';
+import { getImportErrorMessage } from '../helpers/project-runtime.helpers';
+import { slugify } from '../helpers/template-file.helpers';
 import { getNextRunAt } from '../../scheduled-epics/helpers/cron-helpers';
 import { ConflictError } from '../../../common/errors/error-types';
 import { PROMPT_TRANSFER_POLICY } from '../../../common/prompt-transfer';
@@ -99,10 +100,24 @@ function teamsAdapter(teamsStore: TeamsStore) {
       };
     },
     getTeam: (id: string) => teamsStore.getTeam(id),
+    getTeamSync: (id: string) => teamsStore.getTeamSync(id),
+    listTeamsSync: teamsStore.listTeamsSync.bind(teamsStore),
+    createTeamInTransaction: teamsStore.createTeamInTransaction.bind(teamsStore),
+    applyPresetTeamSelectionsInTransaction: (
+      id: string,
+      profileConfigSelections: NonNullable<
+        Parameters<TeamsStore['updateTeam']>[1]['profileConfigSelections']
+      >,
+    ) =>
+      teamsStore.runTeamSavepoint(() =>
+        teamsStore.updateTeamInTransaction(id, { profileConfigSelections }),
+      ),
     updateTeam: (id: string, data: Parameters<TeamsStore['updateTeam']>[1]) =>
       teamsStore.updateTeam(id, data),
     createTeam: (data: Parameters<TeamsStore['createTeam']>[0]) => teamsStore.createTeam(data),
     deleteTeamsByProject: (projectId: string) => teamsStore.deleteTeamsByProject(projectId),
+    deleteTeamsByProjectInTransaction:
+      teamsStore.deleteTeamsByProjectInTransaction.bind(teamsStore),
     deleteTeamsByIds: (ids: string[]) => teamsStore.deleteTeamsByIds(ids),
   };
 }
@@ -124,47 +139,21 @@ function importDeps(h: Harness) {
     storage: h.storage,
     snapshotPromptWriter: h.snapshotPromptWriter,
     settings: h.settings,
+    gate: createProjectWriteGateStub(),
     watchersService: {
-      deleteWatcher: (watcherId: string) => h.storage.deleteWatcher(watcherId),
+      createWatcherInTransaction: h.storage.createWatcherInTransaction,
+      deleteWatcherInTransaction: h.storage.deleteWatcherInTransaction,
     },
     sessions: { getActiveSessionsForProject: () => [] },
-    cleanupTeamsForProject: (projectId: string) => h.teamsStore.deleteTeamsByProject(projectId),
     unifiedTemplateService: {
+      hasVersion: () => false,
       getBundledTemplate: () => {
         throw new Error('not bundled');
       },
     } as never,
     computeFamilyAlternatives: (profiles: never, agents: never, selected?: string[]) =>
       computeFamilyAlternativesFromStorage(h.storage, profiles, agents, undefined, selected),
-    createWatchersFromPayload: (projectId: string, watchers: never, maps: never) =>
-      createWatchersFromPayloadWithHelper(projectId, watchers, maps, {
-        createWatcher: (data: never) => h.storage.createWatcher(data),
-      } as never),
-    createSubscribersFromPayload: (projectId: string, subscribers: never) =>
-      createSubscribersFromPayloadWithHelper(projectId, subscribers, h.storage),
-    applyProjectSettings: (
-      projectId: string,
-      projectSettings: never,
-      maps: never,
-      archiveStatusId: string | null,
-    ) =>
-      applyProjectSettingsWithHelper(projectId, projectSettings, maps, archiveStatusId, h.settings),
     getImportErrorMessage,
-    applyAgentConfigs: (projectId: string, agentConfigs: never, nameMaps?: never) =>
-      applyAgentConfigs(projectId, agentConfigs, { storage: h.storage }, nameMaps),
-    applyPreset: (
-      projectId: string,
-      presetName: string,
-      nameMaps: ApplyPresetNameMaps,
-      skipTeamNames: ReadonlySet<string>,
-    ) =>
-      applyPresetWithHelper(
-        projectId,
-        presetName,
-        { storage: h.storage, settings: h.settings, teamsService },
-        nameMaps,
-        skipTeamNames,
-      ),
     teamsService,
     scheduledEpicsRefresh: { refreshScheduleWindow: () => {} },
     computeNextRunAt: getNextRunAt,
@@ -189,39 +178,31 @@ function createDeps(h: Harness, template: Record<string, unknown>) {
         version: String((template._manifest as AnyRec | undefined)?.version ?? '1.0.0'),
       }),
     } as never,
-    deriveSlugFromPath,
     computeFamilyAlternatives: (profiles: never, agents: never, selected?: string[]) =>
       computeFamilyAlternativesFromStorage(h.storage, profiles, agents, undefined, selected),
-    normalizeProfileOptions,
-    applyProjectSettings: (
-      projectId: string,
-      projectSettings: never,
-      maps: never,
-      archiveStatusId: string | null,
-    ) =>
-      applyProjectSettingsWithHelper(projectId, projectSettings, maps, archiveStatusId, h.settings),
-    createWatchersFromPayload: (projectId: string, watchers: never, maps: never) =>
-      createWatchersFromPayloadWithHelper(projectId, watchers, maps, {
-        createWatcher: (data: never) => h.storage.createWatcher(data),
-      } as never),
-    createSubscribersFromPayload: (projectId: string, subscribers: never) =>
-      createSubscribersFromPayloadWithHelper(projectId, subscribers, h.storage),
     applyPreset: (
       projectId: string,
       presetName: string,
       nameMaps: ApplyPresetNameMaps,
       skipTeamNames: ReadonlySet<string>,
     ) =>
-      applyPresetWithHelper(
-        projectId,
-        presetName,
-        { storage: h.storage, settings: h.settings, teamsService },
-        nameMaps,
-        skipTeamNames,
+      h.storage.runInSyncTransaction(() =>
+        applyPresetInTransaction(
+          projectId,
+          presetName,
+          { storage: h.storage, settings: h.settings, teamsService },
+          nameMaps,
+          skipTeamNames,
+        ),
       ),
     applyAgentConfigs: (projectId: string, agentConfigs: never, nameMaps?: never) =>
-      applyAgentConfigs(projectId, agentConfigs, { storage: h.storage }, nameMaps),
+      h.storage.runInSyncTransaction(() =>
+        applyAgentConfigsInTransaction(projectId, agentConfigs, h.storage, nameMaps),
+      ),
     teamsService: teamsService as never,
+    watchersService: {
+      createWatcherInTransaction: h.storage.createWatcherInTransaction,
+    },
     scheduledEpicsRefresh: { refreshScheduleWindow: () => {} },
     computeNextRunAt: getNextRunAt,
   };
@@ -805,7 +786,7 @@ function createRealStorageUpgradeService(
   options: {
     sessions?: { getActiveSessionsForProject: (projectId: string) => unknown[] };
     failAfterFirstMutation?: boolean;
-    beforeForwardEpicRemap?: () => Promise<void>;
+    beforeForwardEpicRemap?: () => void;
   } = {},
 ) {
   const sessions = options.sessions ?? { getActiveSessionsForProject: () => [] };
@@ -825,9 +806,11 @@ function createRealStorageUpgradeService(
         importCalls === 1 && beforeRemap
           ? {
               ...teams,
-              createTeam: async (data: Parameters<TeamsStore['createTeam']>[0]) => {
-                await beforeRemap();
-                return teams.createTeam(data);
+              createTeamInTransaction: (
+                data: Parameters<TeamsStore['createTeamInTransaction']>[0],
+              ) => {
+                beforeRemap();
+                return teams.createTeamInTransaction(data);
               },
             }
           : teams;
@@ -990,14 +973,30 @@ async function seedPlanningProject(h: Harness) {
     statusId: status.id,
     agentId: worker.id,
   });
+  insertSession(h, { id: 'specialist-session', agentId: worker.id, epicId: epic.id });
+  return { projectId, target, worker, epic };
+}
+
+/** Inserts a completed session row with fixed timestamps. */
+function insertSession(
+  h: Harness,
+  row: { id: string; agentId: string; status?: 'stopped' | 'failed'; epicId?: string },
+): void {
   const timestamp = '2026-01-01T00:00:00.000Z';
   h.sqlite
     .prepare(
       `INSERT INTO sessions (id, agent_id, epic_id, status, started_at, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run('specialist-session', worker.id, epic.id, 'stopped', timestamp, timestamp, timestamp);
-  return { projectId, target, worker, epic };
+    .run(
+      row.id,
+      row.agentId,
+      row.epicId ?? null,
+      row.status ?? 'stopped',
+      timestamp,
+      timestamp,
+      timestamp,
+    );
 }
 
 function specialistSession(h: Harness) {
@@ -1036,6 +1035,158 @@ describe('template round-trip contract safety net (real storage)', () => {
 
   afterEach(() => {
     h.sqlite.close();
+  });
+
+  it('refuses replace import before changing project data when the auto-clean map is unreadable', async () => {
+    const projectId = await freshProject(h, 'Unreadable import settings');
+    const [originalStatus] = (await h.storage.listStatuses(projectId)).items;
+    await h.settings.setProjectSettings(projectId, { autoCleanStatusIds: [originalStatus.id] });
+    h.sqlite.prepare("UPDATE settings SET value = ? WHERE key = 'autoClean.statusIds'").run('{');
+    const snapshot = () =>
+      ['projects', 'statuses', 'prompts', 'agent_profiles', 'agents', 'sessions', 'settings'].map(
+        (table) => h.sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+      );
+    const before = snapshot();
+
+    await expect(
+      importProjectWithHelper(
+        {
+          projectId,
+          payload: {
+            statuses: [{ label: 'New Archive', color: '#000000', position: 0 }],
+            projectSettings: { autoCleanStatusLabels: ['New Archive'] },
+          },
+        },
+        importDeps(h) as never,
+      ),
+    ).rejects.toMatchObject({ statusCode: 400, code: 'SETTINGS_UNREADABLE' });
+    expect(snapshot()).toEqual(before);
+  });
+
+  // Replace import is the first layer that crosses profile recreation and resolves parked owners.
+  it('keeps sessions by name or family and deletes sessions whose family is gone', async () => {
+    await seedClaudeProvider(h);
+    const projectId = await freshProject(h, 'Session history');
+    const template = legacyV1Template();
+    const architect = {
+      id: BUILDER_PROFILE_ID,
+      name: 'Architect',
+      provider: { name: 'claude' },
+      familySlug: 'architect',
+    };
+    const reviewer = {
+      id: LEGACY_PROFILE_ID,
+      name: 'Reviewer',
+      provider: { name: 'claude' },
+      familySlug: 'reviewer',
+    };
+    const brainstormer = { name: 'Brainstormer', profileId: architect.id };
+    const sameName = { name: 'Reviewer', profileId: architect.id };
+    const droppedAgent = { name: 'Dropped', profileId: reviewer.id };
+    const clone = { ...brainstormer, name: 'Brainstormer (2)' };
+
+    await expect(
+      importProjectWithHelper(
+        {
+          projectId,
+          payload: {
+            ...template,
+            profiles: [architect, reviewer],
+            agents: [brainstormer, clone, sameName, droppedAgent],
+          },
+        },
+        importDeps(h) as never,
+      ),
+    ).resolves.toMatchObject({ success: true });
+
+    for (const [name, id, status] of [
+      [clone.name, 'family-session', 'stopped'],
+      [sameName.name, 'name-session', 'failed'],
+      [droppedAgent.name, 'removed-session', 'failed'],
+    ] as const) {
+      const agent = await h.storage.getAgentByName(projectId, name);
+      insertSession(h, { id, agentId: agent.id, status });
+    }
+
+    const renamedFamily = { ...reviewer, familySlug: 'new-reviewer' };
+    await expect(
+      importProjectWithHelper(
+        {
+          projectId,
+          payload: {
+            ...template,
+            profiles: [architect, renamedFamily],
+            agents: [brainstormer, { ...sameName, profileId: renamedFamily.id }],
+          },
+        },
+        importDeps(h) as never,
+      ),
+    ).resolves.toMatchObject({
+      success: true,
+      sessionPreservation: { preservedCount: 2, removedCount: 1 },
+    });
+
+    const newBrainstormer = await h.storage.getAgentByName(projectId, brainstormer.name);
+    const newReviewer = await h.storage.getAgentByName(projectId, sameName.name);
+    expect(h.sqlite.prepare('SELECT id, agent_id FROM sessions ORDER BY id').all()).toEqual([
+      { id: 'family-session', agent_id: newBrainstormer.id },
+      { id: 'name-session', agent_id: newReviewer.id },
+    ]);
+  });
+
+  // Replace import is the first layer where the codec writes the '' name key and both the
+  // session step and the Keep-mode epic remap read it after the roster is recreated.
+  it('keeps the session and the epic of an agent whose name is only spaces in Keep mode', async () => {
+    await seedClaudeProvider(h);
+    const projectId = await freshProject(h, 'Blank name');
+    const template = legacyV1Template();
+    const payload = {
+      ...template,
+      agents: [{ name: '   ', profileId: LEGACY_PROFILE_ID }],
+    };
+    const blankAgentId = () =>
+      (
+        h.sqlite
+          .prepare('SELECT id FROM agents WHERE project_id = ? AND name = ?')
+          .get(projectId, '   ') as { id: string }
+      ).id;
+
+    await expect(
+      importProjectWithHelper({ projectId, payload }, importDeps(h) as never),
+    ).resolves.toMatchObject({ success: true });
+    const oldAgentId = blankAgentId();
+    insertSession(h, { id: 'blank-session', agentId: oldAgentId });
+    const [status] = (await h.storage.listStatuses(projectId)).items;
+    const epic = await h.storage.createEpicForProject(projectId, {
+      title: 'Blank agent work',
+      statusId: status.id,
+      agentId: oldAgentId,
+    });
+    // Keep retains a local agent through its team; only Keep remaps epic assignments by name.
+    await h.teamsStore.createTeam({
+      projectId,
+      name: 'Blank team',
+      teamLeadAgentId: oldAgentId,
+      memberAgentIds: [oldAgentId],
+    });
+
+    await expect(
+      importProjectWithHelper(
+        { projectId, payload, preserveTeamSetup: {} },
+        importDeps(h) as never,
+      ),
+    ).resolves.toMatchObject({
+      success: true,
+      sessionPreservation: { preservedCount: 1, removedCount: 0 },
+      counts: { epics: { agentRemapped: 1, agentCleared: 0 } },
+    });
+
+    const newAgentId = blankAgentId();
+    expect(newAgentId).not.toBe(oldAgentId);
+    expect(
+      h.sqlite.prepare('SELECT agent_id FROM sessions WHERE id = ?').get('blank-session'),
+    ).toEqual({ agent_id: newAgentId });
+    expect((await h.storage.getEpic(epic.id)).agentId).toBe(newAgentId);
   });
 
   describe('all-section normalized round-trip is idempotent on current code', () => {
@@ -1385,6 +1536,150 @@ describe('template round-trip contract safety net (real storage)', () => {
   });
 
   describe('configured template upgrade and recovery', () => {
+    it('keeps agent IDs and disabled state when an unreadable message-pool map refuses upgrade', async () => {
+      const { projectId, legacyStatusId } = await seedConfiguredUpgradeSource(
+        h,
+        'Upgrade With Unreadable Message Pool',
+        'Current Preset',
+      );
+      const worker = await h.storage.getAgentByName(projectId, 'Worker');
+      await h.teamsStore.createTeam({ projectId, name: 'Local Team', memberAgentIds: [worker.id] });
+      await h.storage.disableAgent(worker.id);
+      const originalAgents = (await h.storage.listAgents(projectId)).items;
+      expect(originalAgents).toEqual([expect.objectContaining({ id: worker.id, disabled: true })]);
+
+      writeRawSettingValue(h.sqlite, 'messagePool.projects', '[]');
+      const before = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      const { service } = createRealStorageUpgradeService(h, {
+        ...configuredUpgradeTargetTemplate(),
+        projectSettings: { messagePoolSettings: { enabled: false } },
+      });
+
+      const result = await service.upgradeProject({
+        projectId,
+        targetVersion: '2.0.0',
+        ...configuredUpgradeControls(legacyStatusId),
+      });
+
+      expect(result).toEqual({
+        success: false,
+        mutationStarted: false,
+        code: 'SETTINGS_UNREADABLE',
+        error: expect.stringContaining('messagePool.projects'),
+      });
+      expect(service.getProjectBackups(projectId)).toEqual([]);
+      expect((await h.storage.listAgents(projectId)).items).toEqual(originalAgents);
+      const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      expect(normalizeExport(after)).toEqual(normalizeExport(before));
+    });
+
+    it.each([
+      ['registryTemplates', 'SETTINGS_UNREADABLE'],
+      ['projectActivePresets', 'SETTINGS_UNREADABLE'],
+      ['projectPresets', 'PRESETS_UNREADABLE'],
+    ])(
+      'refuses an unreadable %s map before backing up an upgrade with no preset',
+      async (key, code) => {
+        const { projectId, legacyStatusId } = await seedConfiguredUpgradeSource(
+          h,
+          'Upgrade With Unreadable Restore Map',
+          null,
+        );
+        const { service } = createRealStorageUpgradeService(h, configuredUpgradeTargetTemplate());
+        const createBackup = jest.spyOn(service, 'createBackup');
+        writeRawSettingValue(h.sqlite, key, '[]');
+
+        const result = await service.upgradeProject({
+          projectId,
+          targetVersion: '2.0.0',
+          ...configuredUpgradeControls(legacyStatusId),
+          presetName: undefined,
+        });
+
+        expect(result).toEqual({
+          success: false,
+          mutationStarted: false,
+          code,
+          error: expect.stringContaining(key),
+        });
+        expect(createBackup).not.toHaveBeenCalled();
+        expect(service.getProjectBackups(projectId)).toEqual([]);
+      },
+    );
+
+    it('refuses before the first write when its backup does not match the export schema', async () => {
+      const { projectId, legacyStatusId } = await seedConfiguredUpgradeSource(
+        h,
+        'Upgrade With Unimportable Backup',
+        null,
+      );
+      // A replica can carry this value; the backup then fails the export schema.
+      writeRawSettingValue(
+        h.sqlite,
+        'messagePool.projects',
+        JSON.stringify({ [projectId]: { enabled: 'yes' } }),
+      );
+      const originalAgents = (await h.storage.listAgents(projectId)).items;
+      const before = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      const { service } = createRealStorageUpgradeService(h, configuredUpgradeTargetTemplate(), {
+        failAfterFirstMutation: true,
+      });
+
+      const result = await service.upgradeProject({
+        projectId,
+        targetVersion: '2.0.0',
+        ...configuredUpgradeControls(legacyStatusId),
+      });
+
+      expect(result).toEqual({
+        success: false,
+        mutationStarted: false,
+        error: expect.stringContaining('projectSettings.messagePoolSettings.enabled'),
+      });
+      expect(service.getProjectBackups(projectId)).toEqual([]);
+      expect((await h.storage.listAgents(projectId)).items).toEqual(originalAgents);
+      const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      expect(normalizeExport(after)).toEqual(normalizeExport(before));
+    });
+
+    it('refuses before the first write when the restore of its backup needs an unreadable map', async () => {
+      const { projectId, legacyStatusId } = await seedConfiguredUpgradeSource(
+        h,
+        'Upgrade With Unreadable Recovery Map',
+        null,
+      );
+      // The backup's statuses then select the Archive fallback of the restore's auto-clean map.
+      await h.storage.createStatus({ projectId, label: 'Archive', color: '#000000', position: 9 });
+      writeRawSettingValue(h.sqlite, 'autoClean.statusIds', '[]');
+      const originalAgents = (await h.storage.listAgents(projectId)).items;
+      const before = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      const { service } = createRealStorageUpgradeService(
+        h,
+        {
+          ...configuredUpgradeTargetTemplate(),
+          projectSettings: { autoCleanStatusLabels: ['Not present'] },
+        },
+        { failAfterFirstMutation: true },
+      );
+
+      const result = await service.upgradeProject({
+        projectId,
+        targetVersion: '2.0.0',
+        ...configuredUpgradeControls(legacyStatusId),
+      });
+
+      expect(result).toEqual({
+        success: false,
+        mutationStarted: false,
+        code: 'SETTINGS_UNREADABLE',
+        error: expect.stringContaining('autoClean.statusIds'),
+      });
+      expect(service.getProjectBackups(projectId)).toEqual([]);
+      expect((await h.storage.listAgents(projectId)).items).toEqual(originalAgents);
+      const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      expect(normalizeExport(after)).toEqual(normalizeExport(before));
+    });
+
     it.each([
       {
         phase: 'before epic remapping',
@@ -1404,10 +1699,12 @@ describe('template round-trip contract safety net (real storage)', () => {
         const { service, getLastUpgradeImportResult } = createRealStorageUpgradeService(h, target, {
           failAfterFirstMutation: !early,
           beforeForwardEpicRemap: early
-            ? async () => {
-                const forwardWorker = await h.storage.getAgentByName(projectId, worker.name);
-                expect(forwardWorker.id).not.toBe(worker.id);
-                expect(await h.storage.getEpic(epic.id)).toMatchObject({ agentId: null });
+            ? () => {
+                const forwardWorker = h.storage
+                  .listAgentsSync(projectId)
+                  .items.find((agent) => agent.name === worker.name);
+                expect(forwardWorker?.id).not.toBe(worker.id);
+                expect(h.storage.getEpicSync(epic.id)).toMatchObject({ agentId: null });
                 failedBeforeRemap = true;
                 throw new Error('Injected failure before epic remapping');
               }
@@ -1457,11 +1754,11 @@ describe('template round-trip contract safety net (real storage)', () => {
               ]),
             },
           });
-        expect(result).toEqual({
-          success: false,
-          error,
-          restored: true,
-        });
+        expect(result).toEqual(
+          early
+            ? { success: false, error, mutationStarted: false, code: 'storage_error' }
+            : { success: false, error, restored: true },
+        );
         expect(service.getProjectBackups(projectId)).toEqual([]);
         const { items: teams } = await h.teamsStore.listTeams(projectId);
         expect(teams).toEqual([
@@ -1488,7 +1785,8 @@ describe('template round-trip contract safety net (real storage)', () => {
           agent_id: restoredWorker.id,
           epic_id: epic.id,
         });
-        expect(restoredWorker.id).not.toBe(worker.id);
+        if (early) expect(restoredWorker.id).toBe(worker.id);
+        else expect(restoredWorker.id).not.toBe(worker.id);
         expect(await h.storage.getEpic(epic.id)).toMatchObject({ agentId: restoredWorker.id });
         expect(h.settings.getProjectActivePreset(projectId)).toBe('Original planning preset');
         expect(h.settings.getProjectTemplateMetadata(projectId)).toMatchObject({
@@ -1755,6 +2053,43 @@ describe('template round-trip contract safety net (real storage)', () => {
       },
     );
 
+    it('restores the complete stored preset list after a post-mutation upgrade failure', async () => {
+      const { projectId, legacyStatusId } = await seedConfiguredUpgradeSource(
+        h,
+        'Raw Presets Recovery',
+        null,
+      );
+      const agentConfig = { agentName: 'Worker', providerConfigName: 'claude-current' };
+      const presets = [
+        { name: 'First', origin: 'user', agentConfigs: [agentConfig] },
+        {
+          name: 'Second',
+          origin: 'user',
+          description: 'Remember the worker configuration',
+          agentConfigs: [agentConfig, { ...agentConfig, agentName: 3 }],
+        },
+      ];
+      writeRawSettingValue(h.sqlite, 'projectPresets', JSON.stringify({ [projectId]: presets }));
+      await h.settings.setProjectActivePreset(projectId, 'Second');
+      const { service } = createRealStorageUpgradeService(h, configuredUpgradeTargetTemplate(), {
+        failAfterFirstMutation: true,
+      });
+
+      const result = await service.upgradeProject({
+        projectId,
+        targetVersion: '2.0.0',
+        ...configuredUpgradeControls(legacyStatusId),
+      });
+
+      expect(result).toEqual({
+        success: false,
+        error: 'Injected failure after target mutation',
+        restored: true,
+      });
+      expect(decodeProjectMap(h.sqlite, 'projectPresets')[projectId]).toEqual(presets);
+      expect(h.settings.getProjectActivePreset(projectId)).toBe('Second');
+    });
+
     it('returns a non-mutating race outcome and discards the backup when a session starts during backup', async () => {
       const { projectId, legacyStatusId } = await seedConfiguredUpgradeSource(
         h,
@@ -1800,6 +2135,41 @@ describe('template round-trip contract safety net (real storage)', () => {
       expect(service.getProjectBackups(projectId)).toEqual([]);
       expect(result).not.toHaveProperty('backupId');
       expect(result).not.toHaveProperty('restored');
+      const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      expect(normalizeExport(after)).toEqual(normalizeExport(before));
+    });
+
+    it('refuses the upgrade before its backup when the stored presets of the project are not a list', async () => {
+      const { projectId, legacyStatusId } = await seedConfiguredUpgradeSource(
+        h,
+        'Configured Upgrade Unlisted Presets',
+        'Current Preset',
+      );
+      await h.settings.setProjectPresets(projectId, [{ name: 'Current Preset', agentConfigs: [] }]);
+      const readMap = h.sqlite.prepare("SELECT value FROM settings WHERE key = 'projectPresets'");
+      const map = JSON.parse((readMap.get() as { value: string }).value) as AnyRec;
+      const stored = JSON.stringify({
+        ...map,
+        [projectId]: { name: 'Current Preset', agentConfigs: [] },
+      });
+      h.sqlite.prepare("UPDATE settings SET value = ? WHERE key = 'projectPresets'").run(stored);
+      const before = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      const { service } = createRealStorageUpgradeService(h, configuredUpgradeTargetTemplate());
+
+      const result = await service.upgradeProject({
+        projectId,
+        targetVersion: '2.0.0',
+        ...configuredUpgradeControls(legacyStatusId),
+      });
+
+      expect(result).toEqual({
+        success: false,
+        mutationStarted: false,
+        error: 'Failed to create backup: Stored presets of the project are unreadable',
+      });
+      expect(service.getProjectBackups(projectId)).toEqual([]);
+      expect((readMap.get() as { value: string }).value).toBe(stored);
+      expect(h.settings.getProjectActivePreset(projectId)).toBe('Current Preset');
       const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
       expect(normalizeExport(after)).toEqual(normalizeExport(before));
     });
@@ -2119,6 +2489,32 @@ describe('template round-trip contract safety net (real storage)', () => {
   });
 
   describe('replace import preset application', () => {
+    it('refuses before the first write when the stored presets of the project are not a list', async () => {
+      await seedClaudeProvider(h);
+      const projectId = await freshProject(h, 'Preset Replace Unlisted');
+      // A detach replica can carry one preset as an object.
+      const map = decodeProjectMap(h.sqlite, 'projectPresets');
+      const stored = JSON.stringify({
+        ...map,
+        [projectId]: { name: 'Current', description: 'Kept', agentConfigs: [] },
+      });
+      writeRawSettingValue(h.sqlite, 'projectPresets', stored);
+      const before = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+
+      await expect(
+        importProjectWithHelper(
+          { projectId, payload: templateWithTeamClearingPreset() },
+          importDeps(h) as never,
+        ),
+      ).rejects.toMatchObject({ statusCode: 400, code: 'PRESETS_UNREADABLE' });
+
+      expect(
+        h.sqlite.prepare("SELECT value FROM settings WHERE key = 'projectPresets'").get(),
+      ).toEqual({ value: stored });
+      const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
+      expect(normalizeExport(after)).toEqual(normalizeExport(before));
+    });
+
     it('applies the freshly stored preset when the team override sets only a limit', async () => {
       await seedClaudeProvider(h);
       const projectId = await freshProject(h, 'Preset Replace');
@@ -2180,9 +2576,12 @@ describe('template round-trip contract safety net (real storage)', () => {
     async (operation) => {
       await seedClaudeProvider(h);
       const payload = templateWithTeamClearingPreset();
+      const error = new Error('Preset team write failed');
       const update = jest
-        .spyOn(h.teamsStore, 'updateTeam')
-        .mockRejectedValueOnce(new Error('Preset team write failed'));
+        .spyOn(h.teamsStore, 'updateTeamInTransaction')
+        .mockImplementationOnce(() => {
+          throw error;
+        });
       let projectId: string;
 
       if (operation === 'create') {
@@ -2299,8 +2698,8 @@ describe('template round-trip contract safety net (real storage)', () => {
         familyAlternatives: expect.arrayContaining([
           expect.objectContaining({
             familySlug: 'specialist-family',
-            defaultProvider: 'codex',
-            defaultProviderAvailable: false,
+            defaultProvider: 'claude',
+            defaultProviderAvailable: true,
             availableProviders: ['claude'],
           }),
         ]),
@@ -2484,7 +2883,10 @@ describe('template round-trip contract safety net (real storage)', () => {
       },
     ])('applies the planned replacement for $label', async ({ configName, providerName }) => {
       const { projectId, target, worker } = await seedPlanningProject(h);
-      const controls = { ...PRESERVATION_CONTROLS, preserveTeamSetup: {} };
+      const controls = {
+        selectedProviderNames: PRESERVATION_CONTROLS.selectedProviderNames,
+        preserveTeamSetup: {},
+      };
       const profile = target.profiles.find(({ id }) => id === TARGET_CLAUDE_PROFILE_ID)!;
       profile.providerConfigs[0] = {
         ...profile.providerConfigs[0],
@@ -2771,11 +3173,48 @@ describe('template round-trip contract safety net (real storage)', () => {
     );
   });
 
+  it('remaps an epic using its version after agent and status writes', async () => {
+    const { projectId, worker, epic } = await seedPlanningProject(h);
+    const newStatus = await h.storage.createStatus({
+      projectId,
+      label: 'Remapped',
+      color: '#123456',
+      position: 99,
+    });
+    const before = await h.storage.getEpic(epic.id);
+
+    const agentId = await h.storage.runInSyncTransaction(() => {
+      h.storage.deleteAgentInTransaction(worker.id, { presets: 'keep' });
+      h.storage.updateEpicsStatusInTransaction(before.statusId, newStatus.id);
+      const agent = h.storage.createAgentInTransaction({
+        projectId,
+        profileId: worker.profileId,
+        providerConfigId: worker.providerConfigId,
+        name: worker.name,
+      });
+      const result = remapEpicAgentAssignmentsInTransaction(
+        projectId,
+        new Map([[worker.id, worker.name.trim().toLowerCase()]]),
+        new Map([[worker.name.trim().toLowerCase(), agent.id]]),
+        h.storage,
+        new Map([[epic.id, worker.id]]),
+      );
+      expect(result.epicsRemapped).toBe(1);
+      return agent.id;
+    });
+
+    await expect(h.storage.getEpic(epic.id)).resolves.toMatchObject({
+      agentId,
+      statusId: newStatus.id,
+      version: before.version + 3,
+    });
+  });
+
   describe('create-from-template against real storage (preset + teamOverrides + familyProviderMappings)', () => {
     it('creates a project with all sections (preset + teamOverrides + familyProviderMappings)', async () => {
       await seedClaudeProvider(h);
 
-      const transactionSpy = jest.spyOn(h.storage, 'runInTransaction');
+      const transactionSpy = jest.spyOn(h.storage, 'runInSyncTransaction');
 
       const result = await createFromTemplateWithHelper(
         {
@@ -2812,7 +3251,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         agents: expect.any(Number),
         statuses: expect.any(Number),
       });
-      expect(transactionSpy).toHaveBeenCalledTimes(1);
+      expect(transactionSpy).toHaveBeenCalledTimes(9);
 
       const agents = await h.storage.listAgents(String(project.id), { limit: 100, offset: 0 });
       expect(agents.items.filter((agent) => agent.isProjectOwner)).toEqual([
@@ -2859,34 +3298,137 @@ describe('template round-trip contract safety net (real storage)', () => {
     });
 
     // Create-core atomicity: a mid-core failure must roll back the WHOLE project (no orphan row).
-    it('[create-atomicity] mid-core failure leaves no orphan project row', async () => {
+    it('rolls back every core row when the agents section fails', async () => {
       await seedClaudeProvider(h);
-
-      const before = await h.storage.listProjects({ limit: 1000, offset: 0 });
-      const beforeCount = before.total;
-
-      // Inject a failure at the LAST create-core step (agents run after project row + statuses +
-      // prompts + profiles inside the single runInTransaction). The whole core must roll back.
-      const realCreateAgent = h.storage.createAgent.bind(h.storage);
-      (h.storage as unknown as { createAgent: unknown }).createAgent = () => {
-        throw new Error('injected mid-core failure');
-      };
+      const projectId = '44444444-4444-4444-8444-444444444444';
+      const coreTables = [
+        'projects',
+        'statuses',
+        'prompts',
+        'prompt_tags',
+        'agent_profiles',
+        'profile_provider_configs',
+        'agents',
+        'tags',
+        'source_project_enabled',
+      ];
+      const counts = () =>
+        coreTables.map((table) => h.sqlite.prepare(`SELECT COUNT(*) FROM ${table}`).pluck().get());
+      const before = counts();
+      const failure = new Error('injected mid-core failure');
+      const createAgent = h.storage.createAgentInTransaction;
+      const agentSpy = jest
+        .spyOn(h.storage, 'createAgentInTransaction')
+        .mockImplementationOnce((data) => {
+          createAgent(data);
+          expect(h.storage.listAgentsSync(projectId).items).toHaveLength(1);
+          expect(h.storage.listPromptsSync({ projectId }).items.length).toBeGreaterThan(0);
+          throw failure;
+        });
 
       try {
         await expect(
           createFromTemplateWithHelper(
-            { name: 'Orphan Check', rootPath: '/tmp/orphan-check', slug: 'roundtrip-all' },
+            {
+              name: 'Orphan Check',
+              rootPath: '/tmp/orphan-check',
+              slug: 'roundtrip-all',
+              projectId,
+            },
             createDeps(h, allSectionsTemplate()) as never,
           ),
-        ).rejects.toThrow();
+        ).rejects.toBe(failure);
+        expect(counts()).toEqual(before);
       } finally {
-        (h.storage as unknown as { createAgent: unknown }).createAgent = realCreateAgent;
+        agentSpy.mockRestore();
       }
+    });
 
-      // No project row (or its statuses/prompts/profiles) survived the rolled-back transaction.
-      const after = await h.storage.listProjects({ limit: 1000, offset: 0 });
-      expect(after.total).toBe(beforeCount);
-      expect(after.items.some((p) => p.name === 'Orphan Check')).toBe(false);
+    it('keeps an independent project write released by the failing core', async () => {
+      await seedClaudeProvider(h);
+      const otherProject = await h.storage.createProject({
+        name: 'Independent project',
+        rootPath: '/tmp/independent-project',
+        description: null,
+        isTemplate: false,
+      });
+      let releaseWrite!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      const independent = ready.then(() => {
+        const timestamp = new Date().toISOString();
+        h.sqlite
+          .prepare(
+            'INSERT INTO statuses (id, project_id, label, color, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+          )
+          .run(
+            'independent-write',
+            otherProject.id,
+            'Independent',
+            '#123456',
+            99,
+            timestamp,
+            timestamp,
+          );
+      });
+      const failure = new Error('Abort core with independent work ready');
+      const agentSpy = jest
+        .spyOn(h.storage, 'createAgentInTransaction')
+        .mockImplementationOnce(() => {
+          releaseWrite();
+          throw failure;
+        });
+
+      try {
+        await expect(
+          createFromTemplateWithHelper(
+            { name: 'Aborted project', rootPath: '/tmp/aborted-project', slug: 'roundtrip-all' },
+            createDeps(h, allSectionsTemplate()) as never,
+          ),
+        ).rejects.toBe(failure);
+        await independent;
+        await expect(h.storage.getStatus('independent-write')).resolves.toMatchObject({
+          projectId: otherProject.id,
+        });
+      } finally {
+        releaseWrite();
+        await independent;
+        agentSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      { providerModels: [{ providerName: 'claude', models: [' '] }] },
+      { providerEfforts: [{ providerName: 'claude', efforts: [''] }] },
+    ])('refuses an empty provider catalog name before creating the shell', async (catalog) => {
+      await seedClaudeProvider(h);
+      const before = await h.storage.listProjects();
+
+      await expect(
+        createFromTemplateWithHelper(
+          { name: 'Invalid catalog', rootPath: '/tmp/invalid-catalog', slug: 'roundtrip-all' },
+          createDeps(h, { ...allSectionsTemplate(), ...catalog }) as never,
+        ),
+      ).rejects.toThrow(/Provider (model|effort) names must not be empty/);
+
+      await expect(h.storage.listProjects()).resolves.toEqual(before);
+    });
+
+    it('rolls back the whole teams section and continues template creation', async () => {
+      await seedClaudeProvider(h);
+      const template = allSectionsTemplate();
+      const [team] = template.teams as AnyRec[];
+      const result = await createFromTemplateWithHelper(
+        { name: 'Team rollback', rootPath: '/tmp/team-rollback', slug: 'roundtrip-all' },
+        createDeps(h, { ...template, teams: [team, { ...team }] }) as never,
+      );
+
+      expect(result.success).toBe(true);
+      const project = (result as { project: { id: string } }).project;
+      expect(h.teamsStore.listTeamsSync(project.id).items).toEqual([]);
+      expect(h.storage.listAgentsSync(project.id).items.length).toBeGreaterThan(0);
+      expect(h.storage.listScheduledEpicsSync(project.id).items.length).toBeGreaterThan(0);
     });
 
     // A client-supplied projectId that collides with an existing project must surface as a domain

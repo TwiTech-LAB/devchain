@@ -280,6 +280,12 @@ export const hostRoutes = {
     timeoutMs: CONTROL_TIMEOUT_MS,
     statuses: { 200: GitCoordinatorStatusSchema },
   },
+  gitCoordinatorRecord: {
+    method: 'GET',
+    path: (params: ProjectParams) => `${projectPath(params)}/git-coordinator/record`,
+    timeoutMs: CONTROL_TIMEOUT_MS,
+    statuses: { 200: GitCoordinatorRecordSchema },
+  },
   gitCoordinatorIndex: {
     method: 'GET',
     path: (params: ProjectParams) => `${projectPath(params)}/git-coordinator/index`,

@@ -21,6 +21,8 @@ export interface RemoteOperationStepRun {
 export interface RemoteOperationStepDefinition {
   id: string;
   label: string;
+  /** Details to merge and save atomically with the step's start. Receives the prior step state. */
+  detailsBeforeStart?(operation: RemoteOperation): Record<string, unknown> | undefined;
   /**
    * Must be idempotent: after a crash or a retry the step runs again from the
    * start, possibly after some of its effects already happened.

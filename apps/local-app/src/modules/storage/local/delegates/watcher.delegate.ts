@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { desc, eq, type SQL } from 'drizzle-orm';
+import { terminalWatchers } from '../../db/schema';
 import type { WatcherStorage } from '../../interfaces/storage.interface';
 import type { CreateWatcher, UpdateWatcher, Watcher } from '../../models/domain.models';
 import { NotFoundError } from '../../../../common/errors/error-types';
@@ -12,50 +15,53 @@ export class WatcherStorageDelegate extends BaseStorageDelegate implements Watch
   }
 
   async listWatchers(projectId: string): Promise<Watcher[]> {
-    const { terminalWatchers } = await import('../../db/schema');
-    const { eq, desc } = await import('drizzle-orm');
+    return this.listWatchersWhere(eq(terminalWatchers.projectId, projectId)).map((watcher) =>
+      this.convertLegacyIdleWatcher(watcher, true),
+    );
+  }
 
-    const rows = await this.db
+  listWatchersSync(projectId: string): Watcher[] {
+    return this.listWatchersWhere(eq(terminalWatchers.projectId, projectId)).map((watcher) =>
+      this.convertLegacyIdleWatcher(watcher, false),
+    );
+  }
+
+  private listWatchersWhere(where: SQL): Watcher[] {
+    return this.db
       .select()
       .from(terminalWatchers)
-      .where(eq(terminalWatchers.projectId, projectId))
-      .orderBy(desc(terminalWatchers.createdAt));
-
-    const mappedWatchers = rows.map(
-      (row) =>
-        ({
-          ...row,
-          condition: row.condition as Watcher['condition'],
-        }) as Watcher,
-    );
-    return Promise.all(mappedWatchers.map((watcher) => this.convertLegacyIdleWatcher(watcher)));
+      .where(where)
+      .orderBy(desc(terminalWatchers.createdAt))
+      .all()
+      .map((row) => this.mapWatcher(row));
   }
 
   async getWatcher(id: string): Promise<Watcher | null> {
-    const { terminalWatchers } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
+    const watcher = this.readWatcher(id);
+    return watcher ? this.convertLegacyIdleWatcher(watcher, true) : null;
+  }
 
-    const result = await this.db
-      .select()
-      .from(terminalWatchers)
-      .where(eq(terminalWatchers.id, id))
-      .limit(1);
+  getWatcherSync(id: string): Watcher | null {
+    const watcher = this.readWatcher(id);
+    return watcher ? this.convertLegacyIdleWatcher(watcher, false) : null;
+  }
 
-    if (!result[0]) {
-      return null;
-    }
+  private readWatcher(id: string): Watcher | null {
+    const row = this.db.select().from(terminalWatchers).where(eq(terminalWatchers.id, id)).get();
+    return row ? this.mapWatcher(row) : null;
+  }
 
-    const watcher = {
-      ...result[0],
-      condition: result[0].condition as Watcher['condition'],
-    } as Watcher;
-    return this.convertLegacyIdleWatcher(watcher);
+  private mapWatcher(row: typeof terminalWatchers.$inferSelect): Watcher {
+    return { ...row, condition: row.condition as Watcher['condition'] } as Watcher;
   }
 
   async createWatcher(data: CreateWatcher): Promise<Watcher> {
-    const { randomUUID } = await import('crypto');
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.createWatcherInTransaction(data));
+  }
+
+  createWatcherInTransaction(data: CreateWatcher): Watcher {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
-    const { terminalWatchers } = await import('../../db/schema');
 
     const watcher: Watcher = {
       id: randomUUID(),
@@ -64,77 +70,72 @@ export class WatcherStorageDelegate extends BaseStorageDelegate implements Watch
       updatedAt: now,
     };
 
-    await this.db.insert(terminalWatchers).values({
-      id: watcher.id,
-      projectId: watcher.projectId,
-      name: watcher.name,
-      description: watcher.description,
-      enabled: watcher.enabled,
-      scope: watcher.scope,
-      scopeFilterId: watcher.scopeFilterId,
-      pollIntervalMs: watcher.pollIntervalMs,
-      viewportLines: watcher.viewportLines,
-      idleAfterSeconds: watcher.idleAfterSeconds,
-      condition: watcher.condition,
-      cooldownMs: watcher.cooldownMs,
-      cooldownMode: watcher.cooldownMode,
-      eventName: watcher.eventName,
-      createdAt: watcher.createdAt,
-      updatedAt: watcher.updatedAt,
-    });
+    this.db
+      .insert(terminalWatchers)
+      .values({
+        id: watcher.id,
+        projectId: watcher.projectId,
+        name: watcher.name,
+        description: watcher.description,
+        enabled: watcher.enabled,
+        scope: watcher.scope,
+        scopeFilterId: watcher.scopeFilterId,
+        pollIntervalMs: watcher.pollIntervalMs,
+        viewportLines: watcher.viewportLines,
+        idleAfterSeconds: watcher.idleAfterSeconds,
+        condition: watcher.condition,
+        cooldownMs: watcher.cooldownMs,
+        cooldownMode: watcher.cooldownMode,
+        eventName: watcher.eventName,
+        createdAt: watcher.createdAt,
+        updatedAt: watcher.updatedAt,
+      })
+      .run();
 
     return watcher;
   }
 
   async updateWatcher(id: string, data: UpdateWatcher): Promise<Watcher> {
-    const { terminalWatchers } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const now = new Date().toISOString();
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.updateWatcherInTransaction(id, data));
+  }
 
-    const existing = await this.getWatcher(id);
+  updateWatcherInTransaction(id: string, data: UpdateWatcher): Watcher {
+    this.txRunner.assertActiveOwnership();
+    const now = new Date().toISOString();
+    const existing = this.readWatcher(id);
     if (!existing) {
       throw new NotFoundError('Watcher', id);
     }
+    this.convertLegacyIdleWatcher(existing, true);
 
-    await this.db
+    const updated = this.db
       .update(terminalWatchers)
       .set({ ...data, updatedAt: now })
-      .where(eq(terminalWatchers.id, id));
-
-    const updated = await this.getWatcher(id);
+      .where(eq(terminalWatchers.id, id))
+      .returning()
+      .get();
     if (!updated) {
       throw new NotFoundError('Watcher', id);
     }
-    return updated;
+    return this.convertLegacyIdleWatcher(this.mapWatcher(updated), true);
   }
 
   async deleteWatcher(id: string): Promise<void> {
-    const { terminalWatchers } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    await this.db.delete(terminalWatchers).where(eq(terminalWatchers.id, id));
+    return this.txRunner.runImmediateQueuedOrJoin(() => this.deleteWatcherInTransaction(id));
+  }
+
+  deleteWatcherInTransaction(id: string): void {
+    this.txRunner.assertActiveOwnership();
+    this.db.delete(terminalWatchers).where(eq(terminalWatchers.id, id)).run();
   }
 
   async listEnabledWatchers(): Promise<Watcher[]> {
-    const { terminalWatchers } = await import('../../db/schema');
-    const { eq, desc } = await import('drizzle-orm');
-
-    const rows = await this.db
-      .select()
-      .from(terminalWatchers)
-      .where(eq(terminalWatchers.enabled, true))
-      .orderBy(desc(terminalWatchers.createdAt));
-
-    const mappedWatchers = rows.map(
-      (row) =>
-        ({
-          ...row,
-          condition: row.condition as Watcher['condition'],
-        }) as Watcher,
+    return this.listWatchersWhere(eq(terminalWatchers.enabled, true)).map((watcher) =>
+      this.convertLegacyIdleWatcher(watcher, true),
     );
-    return Promise.all(mappedWatchers.map((watcher) => this.convertLegacyIdleWatcher(watcher)));
   }
 
-  private async convertLegacyIdleWatcher(watcher: Watcher): Promise<Watcher> {
+  private convertLegacyIdleWatcher(watcher: Watcher, persist: boolean): Watcher {
     const rawCondition = watcher.condition as unknown as {
       type?: string;
       pattern?: string;
@@ -156,6 +157,8 @@ export class WatcherStorageDelegate extends BaseStorageDelegate implements Watch
       condition: convertedCondition,
     };
 
+    if (!persist) return convertedWatcher;
+
     logger.warn(
       {
         watcherId: watcher.id,
@@ -167,16 +170,15 @@ export class WatcherStorageDelegate extends BaseStorageDelegate implements Watch
     );
 
     try {
-      const { terminalWatchers } = await import('../../db/schema');
-      const { eq } = await import('drizzle-orm');
-      await this.db
+      this.db
         .update(terminalWatchers)
         .set({
           idleAfterSeconds,
           condition: convertedCondition,
           updatedAt: new Date().toISOString(),
         })
-        .where(eq(terminalWatchers.id, watcher.id));
+        .where(eq(terminalWatchers.id, watcher.id))
+        .run();
     } catch (error) {
       logger.warn(
         { watcherId: watcher.id, error: String(error) },

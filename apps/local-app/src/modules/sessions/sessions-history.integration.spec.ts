@@ -3,6 +3,7 @@
  * Bootstraps a real NestJS app with a temp SQLite database and seeds data
  * via raw SQL to avoid dependency on the full service layer.
  */
+import { spawnSync } from 'node:child_process';
 import {
   mkdir,
   mkdtemp,
@@ -17,10 +18,14 @@ import {
 import { delimiter, dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { Test } from '@nestjs/testing';
+import { HostResolver } from '@devchain/shared';
 import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
 import { AppModule } from '../../app.module';
-import { resetEnvConfig } from '../../common/config/env.config';
+import { getEnvConfig, resetEnvConfig } from '../../common/config/env.config';
+import { DEVCHAIN_CLI_PATH, devchainCliBin } from '../../common/devchain-cli-launcher';
 import { devinTranscriptPath } from '../../common/devin-transcript-paths';
+import { GIT_SHIM_BIN, GIT_SHIM_ON_VM } from '../../common/git-shim-paths';
+import { createLogger } from '../../common/logging/logger';
 import { DB_CONNECTION } from '../storage/db/db.provider';
 import { beforeRollbackRecordId, SessionRowStore } from '../storage/sessions/session-row.store';
 import { ProjectWriteGate } from '../storage/write-gate/project-write-gate';
@@ -29,10 +34,14 @@ import type Database from 'better-sqlite3';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { applyExternalBoundaryMocks } from '../../common/test/app-bootstrap.helper';
 import { createTestDatabase } from '../../common/test/test-database.helper';
+import { EventsService } from '../events/services/events.service';
 import { SettingsService } from '../settings/services/settings.service';
 import { MobileChatRpcService } from '../cloud-tunnel/services/mobile-chat-rpc.service';
 import { PROVIDER_CLI_INSTALL_ROOT } from '../providers/services/provider-cli-install-state.service';
-import { ProviderCliVersionProbe } from '../providers/services/provider-cli-version-probe.service';
+import {
+  PROVIDER_CLI_VERSION_PROBE_TTL_MS,
+  ProviderCliVersionProbe,
+} from '../providers/services/provider-cli-version-probe.service';
 import type { CreateSessionSavePointInput } from '../providers/adapters/capabilities/session-fork.capability';
 import { ProviderAdapterFactory } from '../providers/adapters';
 import type { AntigravityAdapter } from '../providers/adapters/antigravity.adapter';
@@ -42,14 +51,16 @@ import {
   TranscriptPathValidator,
 } from '../session-reader/services/transcript-path-validator.service';
 import { TerminalIOService } from '../terminal/services/terminal-io/terminal-io.service';
+import { HumanPromptStateService } from '../terminal/services/human-prompt-state.service';
 import { PtyService } from '../terminal/services/pty.service';
 import { TerminalSessionRegistry } from '../terminal/services/terminal-session/terminal-session-registry';
 import { ProcessExecutor } from '../terminal/services/process-executor/process-executor.port';
 import { ChildProcessExecutor } from '../terminal/services/process-executor/child-process-executor';
 import { PreflightService } from '../core/services/preflight.service';
+import { RuntimeDirectoryService } from '../runtime-directory/runtime-directory.service';
 import { SessionsService } from './services/sessions.service';
 import { SessionLifecycleFacade } from './services/session-lifecycle-facade.service';
-import { SessionSavePointsService } from './services/session-save-points.service';
+import { ConversationCopyService } from './services/conversation-copy/conversation-copy.service';
 import { SessionContextResolver } from '../mcp/services/utils/session-context-resolver';
 import { STORAGE_SERVICE } from '../storage/interfaces/storage.interface';
 import type {
@@ -58,14 +69,18 @@ import type {
   SessionTreeResponseDto,
 } from './dtos/sessions.dto';
 
-jest.mock('../../common/logging/logger', () => ({
-  createLogger: () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }),
-}));
+jest.mock('../../common/logging/logger', () => {
+  const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
+  return { createLogger: () => logger };
+});
 
 // Reuse the app while clearing fixture domain rows between cases.
 let app: NestFastifyApplication;
 let sqlite: Database.Database;
 let rootDir: string;
+const projectBinaryName = 'devchain-project-only-cli';
+const gitShimDirectory = () => join(rootDir, 'git-shim');
+const onVm = jest.fn(() => false);
 const isolatedEnv = [
   'HOME',
   'DB_PATH',
@@ -95,9 +110,11 @@ const mockPty = {
   setOutputHandler: jest.fn(),
   startStreaming: jest.fn().mockResolvedValue(undefined),
   stopStreaming: jest.fn(),
+  isStreaming: jest.fn().mockReturnValue(false),
 };
 beforeAll(async () => {
   rootDir = await mkdtemp(join(tmpdir(), 'devchain-session-http-'));
+  await writeFile(join(rootDir, 'stand-in-cli.js'), 'process.exit(1);\n');
   Object.assign(process.env, {
     HOME: rootDir,
     DB_PATH: rootDir,
@@ -132,11 +149,26 @@ beforeAll(async () => {
     )
     .overrideProvider(PROVIDER_CLI_INSTALL_ROOT)
     .useValue(join(rootDir, 'provider-clis'))
+    .overrideProvider(GIT_SHIM_BIN)
+    .useValue(gitShimDirectory())
+    .overrideProvider(GIT_SHIM_ON_VM)
+    .useValue(onVm)
+    .overrideProvider(DEVCHAIN_CLI_PATH)
+    .useValue(join(rootDir, 'stand-in-cli.js'))
     .overrideProvider(TerminalIOService)
     .useValue(mockTerminalIO)
     .overrideProvider(PtyService)
     .useValue(mockPty)
     .compile();
+  const run = jest.mocked(moduleRef.get(ProcessExecutor).run);
+  const fallback = run.getMockImplementation()!;
+  const executor = new ChildProcessExecutor();
+  run.mockImplementation((request) => {
+    const [command, entry] = request.argv;
+    return (command === 'which' || command === 'where') && entry?.endsWith(projectBinaryName)
+      ? executor.run(request)
+      : fallback(request);
+  });
   app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter(), {
     logger: false,
   });
@@ -471,6 +503,48 @@ describe('session save points and tree API', () => {
   const treeUrl = `/api/sessions/agents/${agentId}/tree?projectId=${projectId}`;
   const adapterWithoutFork = { providerName: 'claude', buildLaunchArgs: () => ({ argv: [] }) };
 
+  /** Makes the provider a bare `claude` that only its own PATH finds; returns that entry. */
+  const useProfileCli = async () => {
+    const dir = join(rootDir, 'profile-bin');
+    await mkdir(dir, { recursive: true });
+    const entry = join(dir, 'claude');
+    await writeFile(entry, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    sqlite
+      .prepare('UPDATE providers SET bin_path = ?, env = ? WHERE id = ?')
+      .run('claude', JSON.stringify({ PATH: `${dir}${delimiter}${process.env.PATH}` }), providerId);
+    return entry;
+  };
+  /** A passing preflight result, with or without the check of this provider. */
+  const preflightResult = (withCheck: boolean) => ({
+    overall: 'pass' as const,
+    checks: [],
+    providers: withCheck
+      ? [
+          {
+            id: providerId,
+            name: 'claude',
+            status: 'pass' as const,
+            message: 'ok',
+            binPath: '/bin/sh',
+            binaryStatus: 'pass' as const,
+            binaryMessage: 'ok',
+            mcpStatus: 'pass' as const,
+          },
+        ]
+      : [],
+    supportedMcpProviders: [],
+    timestamp: NOW,
+  });
+  /** The suite skips preflight; these requests need its real rule for a missing check. */
+  const withPreflight = async <T>(request: () => Promise<T>): Promise<T> => {
+    process.env.SKIP_PREFLIGHT = '0';
+    try {
+      return await request();
+    } finally {
+      process.env.SKIP_PREFLIGHT = '1';
+    }
+  };
+
   interface SessionFixture {
     id: string;
     status: SessionTreeNodeDto['status'];
@@ -560,9 +634,903 @@ describe('session save points and tree API', () => {
 
   beforeEach(() => {
     seedAgent(sqlite, { projectId, agentId });
-    sqlite
-      .prepare('UPDATE providers SET bin_path = ? WHERE id = ?')
-      .run('/test/claude', providerId);
+    sqlite.prepare('UPDATE providers SET bin_path = ? WHERE id = ?').run('/bin/sh', providerId);
+  });
+
+  describe('provider entry for launch and restore', () => {
+    const relativeEntry = `bin/${projectBinaryName}`;
+    const createProvider = (binPath: string, env: Record<string, string>, name = 'codex') =>
+      inject().inject({
+        method: 'POST',
+        url: '/api/providers',
+        payload: { name, binPath, env },
+      });
+    const editProvider = (binPath: string, env: Record<string, string>, name?: string) =>
+      inject().inject({
+        method: 'PUT',
+        url: `/api/providers/${providerId}`,
+        payload: { name, binPath, env },
+      });
+    const storedEntry = (id: string) =>
+      sqlite.prepare('SELECT bin_path, env FROM providers WHERE id = ?').get(id);
+    const createProjectBin = async () => {
+      const project = await mkdtemp(join(rootDir, 'provider-entry-'));
+      const bin = join(project, 'bin');
+      await mkdir(bin);
+      await writeFile(join(bin, projectBinaryName), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      sqlite.prepare('UPDATE projects SET root_path = ? WHERE id = ?').run(project, projectId);
+      return bin;
+    };
+    const launch = () =>
+      inject().inject({
+        method: 'POST',
+        url: '/api/sessions/launch',
+        payload: { projectId, agentId },
+      });
+    const restore = (replaceRunningSessionId?: string, switchToProviderConfigId?: string) =>
+      inject().inject({
+        method: 'POST',
+        url: '/api/sessions/' + sourceId + '/restore',
+        payload: { projectId, replaceRunningSessionId, switchToProviderConfigId },
+      });
+    const restart = () =>
+      inject().inject({
+        method: 'POST',
+        url: '/api/agents/' + agentId + '/restart',
+        payload: { projectId },
+      });
+    const replacementId = uuid(1800);
+    const replacement = { name: 'running-replacement' };
+    const switchConfigId = uuid(1801);
+    const paneOutput = 'private-shell-output-for-binary-probe';
+    const paneEnv = 'private-environment-for-binary-probe';
+
+    async function saveDestination(name: string, binPath: string, switching = false) {
+      const response = await createProvider(binPath, {}, name);
+      expect(response.statusCode).toBe(201);
+      const { provider } = response.json<{ provider: { id: string; binPath: string } }>();
+      expect(provider.binPath).toBe(binPath);
+      expect(storedEntry(provider.id)).toMatchObject({ bin_path: binPath });
+      if (switching) {
+        sqlite
+          .prepare(
+            'INSERT INTO profile_provider_configs (id, profile_id, provider_id, name, position, created_at, updated_at) ' +
+              "SELECT ?, profile_id, ?, 'Destination', 1, ?, ? FROM agents WHERE id = ?",
+          )
+          .run(switchConfigId, provider.id, NOW, NOW, agentId);
+      } else {
+        sqlite
+          .prepare(
+            'UPDATE profile_provider_configs SET provider_id = ? WHERE id = (SELECT provider_config_id FROM agents WHERE id = ?)',
+          )
+          .run(provider.id, agentId);
+      }
+      return provider.id;
+    }
+
+    async function withIsolatedPane(
+      startup: string,
+      test: (fixture: {
+        project: string;
+        terminal: TerminalIOService;
+        probeResults: (string | null)[];
+      }) => Promise<void>,
+    ) {
+      const project = await realpath(await mkdtemp(join(rootDir, 'entry-')));
+      sqlite.prepare('UPDATE projects SET root_path = ? WHERE id = ?').run(project, projectId);
+      const config = join(project, 'tmux.conf');
+      const rc = join(project, 'shellrc');
+      await writeFile(
+        config,
+        'set -g default-shell /bin/bash\n' +
+          'set -g default-command "/bin/bash --noprofile --rcfile ' +
+          rc +
+          ' -i"\n',
+      );
+      await writeFile(
+        rc,
+        'if [ -n "$TMUX_PANE" ]; then\n' +
+          '  printf "%s\\n" ' +
+          paneOutput +
+          '\n' +
+          '  export PROBE_PRIVATE_ENV=' +
+          paneEnv +
+          '\n' +
+          '  ' +
+          (startup || ':') +
+          '\n' +
+          'fi\n',
+      );
+      const executor = new ChildProcessExecutor();
+      const run = executor.run.bind(executor);
+      const socket = join(project, 'socket');
+      jest.spyOn(executor, 'run').mockImplementation((request) =>
+        run({
+          ...request,
+          argv: ['tmux', '-S', socket, '-f', config, ...request.argv.slice(1)],
+        }),
+      );
+      const terminal = new TerminalIOService(
+        executor,
+        app.get(EventsService),
+        new HumanPromptStateService(),
+        app.get(SettingsService),
+      );
+      const probes: string[] = [];
+      const resultPaths = new Map<string, string>();
+      const probeInvocations: { argv: string[]; scriptMode: number; directoryMode: number }[] = [];
+      const probeResults: (string | null)[] = [];
+      const capturedOutput: string[] = [];
+      const { createEmptySession, destroyExpectedSession, sessionExists, typeCommand } =
+        mockTerminalIO;
+      const createFallback = createEmptySession.getMockImplementation()!;
+      const destroyFallback = destroyExpectedSession.getMockImplementation()!;
+      const existsFallback = sessionExists.getMockImplementation()!;
+      const typeFallback = typeCommand.getMockImplementation()!;
+      createEmptySession.mockImplementation((name: string, options) => {
+        if (name.startsWith('devchain-probe-')) probes.push(name);
+        return terminal.createEmptySession(name, options);
+      });
+      destroyExpectedSession.mockImplementation(
+        async (...[target, policy]: Parameters<TerminalIOService['destroyExpectedSession']>) => {
+          if (probes.includes(target.name)) {
+            const path = resultPaths.get(target.name)!;
+            const hasResult = (await readdir(dirname(path))).includes('result');
+            probeResults.push(hasResult ? await readFile(path, 'utf8') : null);
+            const output = await executor.run({
+              argv: ['tmux', 'capture-pane', '-p', '-S', '-50', '-t', '=' + target.name + ':'],
+              mode: 'pipe',
+            });
+            capturedOutput.push(output.stdout);
+          }
+          return terminal.destroyExpectedSession(target, policy);
+        },
+      );
+      sessionExists.mockImplementation(terminal.sessionExists.bind(terminal));
+      typeCommand.mockImplementation(async (target: { name: string }, argv: string[]) => {
+        if (!probes.includes(target.name)) return typeFallback(target, argv);
+        const [, scriptPath, , resultPath] = argv;
+        resultPaths.set(target.name, resultPath);
+        probeInvocations.push({
+          argv,
+          scriptMode: (await stat(scriptPath)).mode & 0o777,
+          directoryMode: (await stat(dirname(resultPath))).mode & 0o777,
+        });
+        await terminal.typeCommand(target, argv);
+      });
+      try {
+        await test({ project, terminal, probeResults });
+        for (const name of probes) expect(await terminal.sessionExists({ name })).toBe(false);
+        for (const path of resultPaths.values()) {
+          await expect(stat(dirname(path))).rejects.toMatchObject({ code: 'ENOENT' });
+        }
+        expect(probeInvocations).toHaveLength(probes.length);
+        for (const { argv, scriptMode, directoryMode } of probeInvocations) {
+          expect(argv).toHaveLength(4);
+          expect(argv[0]).toBe('/bin/sh');
+          expect(dirname(argv[1])).toBe(dirname(argv[3]));
+          expect(scriptMode).toBe(0o600);
+          expect(directoryMode).toBe(0o700);
+        }
+        expect(capturedOutput).toHaveLength(probes.length);
+        for (const output of capturedOutput) expect(output).toContain(paneOutput);
+        const logger = createLogger('probe-test');
+        const logs = JSON.stringify(
+          [logger.info, logger.warn, logger.error, logger.debug].map(
+            (level) => jest.mocked(level).mock.calls,
+          ),
+        );
+        expect(logs).not.toContain(paneOutput);
+        expect(logs).not.toContain(paneEnv);
+      } finally {
+        createEmptySession.mockImplementation(createFallback);
+        destroyExpectedSession.mockImplementation(destroyFallback);
+        sessionExists.mockImplementation(existsFallback);
+        typeCommand.mockImplementation(typeFallback);
+        await terminal.beforeApplicationShutdown();
+        await executor.run({ argv: ['tmux', 'kill-server'], mode: 'pipe' });
+      }
+    }
+
+    async function seedReplacement(terminal: TerminalIOService, project: string, name: string) {
+      await terminal.createSession(replacement.name, ['/bin/sleep', '90'], { cwd: project });
+      seedSession({ id: replacementId, status: 'running', tmuxName: replacement.name });
+      seedSession({
+        id: sourceId,
+        status: 'stopped',
+        nativeId: providerSessionId,
+        providerName: name,
+      });
+    }
+
+    async function expectReplacementRunning(terminal: TerminalIOService) {
+      expect(sessionStatus(replacementId)).toBe('running');
+      expect(sessionStatus(sourceId)).toBe('stopped');
+      expect(await terminal.sessionExists(replacement)).toBe(true);
+      expect(mockTerminalIO.destroyExpectedSession).not.toHaveBeenCalledWith(
+        replacement,
+        expect.anything(),
+      );
+    }
+
+    async function withCodexEntry(
+      project: string,
+      name: string,
+      test: (entry: string, callsPath: string) => Promise<void>,
+    ) {
+      const entry = join(project, 'bin', name);
+      const callsPath = join(project, 'mcp-calls');
+      const { HOST, PORT } = getEnvConfig();
+      const endpoint = HostResolver.buildInternalBaseUrl({ host: HOST, port: PORT }) + '/mcp';
+      await mkdir(dirname(entry));
+      await writeFile(
+        entry,
+        '#!/bin/sh\n' +
+          'if [ "$1" = "--version" ]; then printf "codex 2.0.1\\n"; exit 0; fi\n' +
+          '[ "$3 $4" = "mcp list" ] || exit 4\n' +
+          'printf "%s\\n" "$0" >> "' +
+          callsPath +
+          '"\n' +
+          'printf "devchain %s\\n" "' +
+          endpoint +
+          '"\n',
+        { mode: 0o700 },
+      );
+      const run = jest.mocked(app.get(ProcessExecutor).run);
+      const fallback = run.getMockImplementation()!;
+      const executor = new ChildProcessExecutor();
+      const factory = app.get(ProviderAdapterFactory);
+      const getAdapter = factory.getAdapter.bind(factory);
+      const codex = Object.create(getAdapter('codex'), {
+        requiresCliVersion: { value: true },
+      }) as ReturnType<ProviderAdapterFactory['getAdapter']>;
+      const adapterSpy = jest
+        .spyOn(factory, 'getAdapter')
+        .mockImplementation((provider) => (provider === 'codex' ? codex : getAdapter(provider)));
+      run.mockImplementation((request) =>
+        request.argv[0] === entry ? executor.run(request) : fallback(request),
+      );
+      try {
+        await test(entry, callsPath);
+      } finally {
+        run.mockImplementation(fallback);
+        adapterSpy.mockRestore();
+      }
+    }
+
+    async function withPaneNodeEntry(
+      project: string,
+      name: string,
+      script: string,
+      test: (fixture: {
+        entry: string;
+        serverPath: string;
+        calls: () => Promise<{ action: string; path: string }[]>;
+      }) => Promise<void>,
+      { paneDir = 'pane-tools', serverHasNode = false } = {},
+    ) {
+      const serverPath = join(project, 'server-tools');
+      const entry = join(project, paneDir, name);
+      const tmuxBin = spawnSync('which', ['tmux'], { encoding: 'utf8' }).stdout.trim();
+      await mkdir(serverPath);
+      await Promise.all([
+        symlink(tmuxBin, join(serverPath, 'tmux')),
+        symlink('/bin/sh', join(serverPath, 'sh')),
+        symlink('/bin/mv', join(serverPath, 'mv')),
+      ]);
+      if (serverHasNode) await symlink(process.execPath, join(serverPath, 'node'));
+      await mkdir(dirname(entry));
+      await symlink(process.execPath, join(dirname(entry), 'node'));
+      await writeFile(
+        entry,
+        [
+          '#!/usr/bin/env node',
+          "const fs = require('node:fs');",
+          'const args = process.argv.slice(2);',
+          'const action = args[0] === "--version" ? "version" : args[args.indexOf("mcp") + 1];',
+          'fs.appendFileSync("node-cli-calls", JSON.stringify({ action, path: process.env.PATH }) + "\\n");',
+          script,
+          '',
+        ].join('\n'),
+        { mode: 0o700 },
+      );
+      const calls = async () =>
+        (await readFile(join(project, 'node-cli-calls'), 'utf8'))
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as { action: string; path: string });
+      const executor = new ChildProcessExecutor();
+      const serverNode = await executor.run({
+        argv: ['/usr/bin/env', 'node', '--version'],
+        env: { PATH: serverPath },
+        mode: 'pipe',
+      });
+      expect(serverNode.success).toBe(serverHasNode);
+
+      const run = jest.mocked(app.get(ProcessExecutor).run);
+      const fallback = run.getMockImplementation()!;
+      const previousPath = process.env.PATH;
+      process.env.PATH = serverPath;
+      run.mockImplementation((request) =>
+        request.argv[0] === entry ? executor.run(request) : fallback(request),
+      );
+      try {
+        await test({ entry, serverPath, calls });
+      } finally {
+        run.mockImplementation(fallback);
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      }
+    }
+
+    const nodePaneStartup = 'export PATH="$PWD/pane-tools:$PWD/server-tools"';
+    const nodeVersionScript =
+      'if (action !== "version") process.exit(9);\n' +
+      'console.log(fs.readFileSync("version-pin", "utf8") + " " + process.env.PATH);';
+
+    function expectPanePathPrivate(response: { body: string }, panePath: string) {
+      const encodedPath = JSON.stringify(panePath).slice(1, -1);
+      expect(response.body).not.toContain(encodedPath);
+      const logger = createLogger('probe-test');
+      for (const level of [logger.info, logger.warn, logger.error, logger.debug]) {
+        expect(JSON.stringify(jest.mocked(level).mock.calls)).not.toContain(encodedPath);
+      }
+    }
+
+    function launchScript() {
+      const call = mockTerminalIO.typeCommand.mock.calls.find(
+        ([target]) => !target.name.startsWith('devchain-probe-'),
+      );
+      expect(call).toBeDefined();
+      return readFile(call![1][1], 'utf8');
+    }
+
+    function expectBinaryNotFound(
+      response: { statusCode: number; json(): unknown },
+      binPath: string,
+      id: string,
+    ) {
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({
+        message: 'Provider binary not found: ' + binPath,
+        details: { reason: 'binary_not_found', binPath, providerId: id, providerName: 'devin' },
+      });
+    }
+
+    it.each([projectBinaryName, relativeEntry])(
+      'creates a provider with project entry %s',
+      async (binPath) => {
+        const env = { PATH: await createProjectBin() };
+        const response = await createProvider(`  ${binPath}  `, env);
+
+        expect(response.statusCode).toBe(201);
+        const { provider } = response.json<{ provider: { id: string; binPath: string } }>();
+        expect(provider.binPath).toBe(binPath);
+        expect(storedEntry(provider.id)).toMatchObject({
+          bin_path: binPath,
+          env: JSON.stringify(env),
+        });
+      },
+    );
+
+    it.each([projectBinaryName, relativeEntry])(
+      'edits a provider to use project entry %s',
+      async (binPath) => {
+        const env = { PATH: await createProjectBin() };
+        const response = await editProvider(`  ${binPath}  `, env);
+
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({ binPath, env });
+        expect(storedEntry(providerId)).toMatchObject({
+          bin_path: binPath,
+          env: JSON.stringify(env),
+        });
+      },
+    );
+
+    it('edits the environment when the Providers page resends the saved binary entry', async () => {
+      const path = await createProjectBin();
+      sqlite
+        .prepare('UPDATE providers SET bin_path = ?, env = ? WHERE id = ?')
+        .run(projectBinaryName, JSON.stringify({ PATH: path }), providerId);
+      const env = { PATH: path, TEST_PROVIDER_SETTING: 'updated' };
+      const response = await editProvider(projectBinaryName, env);
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ binPath: projectBinaryName, env });
+      expect(storedEntry(providerId)).toMatchObject({
+        bin_path: projectBinaryName,
+        env: JSON.stringify(env),
+      });
+    });
+
+    it.each([
+      ['missing', 'Provider binary path does not exist.'],
+      ['directory', 'Provider binary path must point to an executable file.'],
+      ['non-executable', 'Provider binary path is not executable.'],
+    ])('refuses a %s absolute binary path on create and edit', async (kind, message) => {
+      const bin = await createProjectBin();
+      const binPath = kind === 'directory' ? bin : join(bin, kind);
+      if (kind === 'non-executable') await writeFile(binPath, '', { mode: 0o600 });
+      const env = { PATH: bin };
+
+      for (const response of [
+        await createProvider(binPath, env),
+        await editProvider(binPath, env),
+      ]) {
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toMatchObject({ message, details: { field: 'binPath' } });
+      }
+    });
+
+    it.each([
+      { mode: 'launch', configuredName: projectBinaryName, sessionPath: 'bin' },
+      { mode: 'restore', configuredName: projectBinaryName, sessionPath: 'bin' },
+      { mode: 'restore', configuredName: relativeEntry, sessionPath: '/empty' },
+    ])(
+      'uses the session entry from $configuredName for $mode, MCP and the version probe',
+      async ({ mode, configuredName, sessionPath }) => {
+        const project = await realpath(await mkdtemp(join(rootDir, 'session-entry-')));
+        const binDir = join(project, 'bin');
+        const dispatcher = join(binDir, 'launcher');
+        const entry = join(binDir, projectBinaryName);
+        const callsPath = join(project, 'cli-calls');
+        const { HOST, PORT } = getEnvConfig();
+        const endpoint = HostResolver.buildInternalBaseUrl({ host: HOST, port: PORT }) + '/mcp';
+        await mkdir(binDir);
+        await writeFile(
+          dispatcher,
+          [
+            '#!/bin/sh',
+            `case "$0" in */${projectBinaryName}) ;; *) exit 3 ;; esac`,
+            'if [ "$1" = "--version" ]; then',
+            '  printf "%s|%s|%s|version\\n" "$0" "$PWD" "$SESSION_CLI_VERSION" >> "$SESSION_CLI_CALLS"',
+            '  printf "%s\\n" "$SESSION_CLI_VERSION"',
+            'else',
+            '  [ "$3 $4" = "mcp list" ] || exit 4',
+            '  printf "%s|%s|%s|mcp\\n" "$0" "$PWD" "$SESSION_CLI_VERSION" >> "$SESSION_CLI_CALLS"',
+            '  printf "devchain %s\\n" "' + endpoint + '"',
+            'fi',
+          ].join('\n'),
+          { mode: 0o700 },
+        );
+        await symlink(dispatcher, entry);
+        sqlite.prepare('UPDATE projects SET root_path = ? WHERE id = ?').run(project, projectId);
+        const edited = await editProvider(
+          configuredName,
+          { PATH: '/empty', SESSION_CLI_CALLS: callsPath },
+          'codex',
+        );
+        expect(edited.statusCode).toBe(200);
+        sqlite
+          .prepare(
+            'UPDATE profile_provider_configs SET env = ? WHERE id = (SELECT provider_config_id FROM agents WHERE id = ?)',
+          )
+          .run(JSON.stringify({ PATH: sessionPath, SESSION_CLI_VERSION: 'codex 2.0.1' }), agentId);
+        if (mode === 'restore') {
+          seedSession({
+            id: sourceId,
+            status: 'stopped',
+            nativeId: providerSessionId,
+            providerName: 'codex',
+          });
+        }
+        const factory = app.get(ProviderAdapterFactory);
+        const getAdapter = factory.getAdapter.bind(factory);
+        const codex = Object.create(getAdapter('codex'), {
+          requiresCliVersion: { value: true },
+        }) as ReturnType<ProviderAdapterFactory['getAdapter']>;
+        const adapterSpy = jest
+          .spyOn(factory, 'getAdapter')
+          .mockImplementation((name) => (name === 'codex' ? codex : getAdapter(name)));
+        const run = jest.mocked(app.get(ProcessExecutor).run);
+        const fallback = run.getMockImplementation()!;
+        const executor = new ChildProcessExecutor();
+        run.mockImplementation((request) =>
+          request.argv[0] === entry || request.argv[0] === dispatcher
+            ? executor.run(request)
+            : fallback(request),
+        );
+        try {
+          const response = await withPreflight(mode === 'launch' ? launch : restore);
+
+          expect(response.statusCode).toBe(201);
+          const [, [, script]] = mockTerminalIO.typeCommand.mock.calls[0];
+          expect(await readFile(script, 'utf8')).toContain("'" + entry + "'");
+          expect(await readFile(callsPath, 'utf8')).toBe(
+            [entry, project, 'codex 2.0.1', 'mcp'].join('|') +
+              '\n' +
+              [entry, project, 'codex 2.0.1', 'version'].join('|') +
+              '\n',
+          );
+        } finally {
+          run.mockImplementation(fallback);
+          adapterSpy.mockRestore();
+        }
+      },
+      20_000,
+    );
+
+    it('refuses a bare name missing from the session PATH before starting tmux', async () => {
+      sqlite
+        .prepare('UPDATE providers SET bin_path = ?, env = ? WHERE id = ?')
+        .run('missing-cli', JSON.stringify({ PATH: join(rootDir, 'empty-bin') }), providerId);
+      const response = await launch();
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({
+        details: { reason: 'binary_not_found', binPath: 'missing-cli' },
+      });
+      expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();
+    });
+
+    // Only an isolated real pane reproduces shell startup that depends on TMUX_PANE.
+    const itWithTmux = spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0 ? it : it.skip;
+    itWithTmux(
+      'uses the pane PATH for real Codex MCP list, repair and recheck',
+      async () => {
+        await withIsolatedPane(nodePaneStartup, async ({ project, terminal, probeResults }) => {
+          const { HOST, PORT } = getEnvConfig();
+          const endpoint = HostResolver.buildInternalBaseUrl({ host: HOST, port: PORT }) + '/mcp';
+          const binPath = 'pane-codex';
+          const script = [
+            'if (action === "add") fs.writeFileSync("mcp-registered", "yes");',
+            'if (action === "list" && fs.existsSync("mcp-registered")) console.log("devchain ' +
+              endpoint +
+              '");',
+          ].join('\n');
+          await withPaneNodeEntry(
+            project,
+            binPath,
+            script,
+            async ({ entry, serverPath, calls }) => {
+              const panePath = dirname(entry) + ':' + serverPath;
+              await saveDestination('codex', binPath);
+              await seedReplacement(terminal, project, 'codex');
+
+              const response = await withPreflight(() => restore(replacementId));
+
+              expect(response.statusCode).toBe(201);
+              const commands = await calls();
+              expect(commands[0].action).toBe('list');
+              expect(commands.some(({ action }) => action === 'add')).toBe(true);
+              expect(commands.at(-1)?.action).toBe('list');
+              expect(commands.every(({ path }) => path === panePath)).toBe(true);
+              expect(probeResults.map((result) => result?.split('\0'))).toEqual([
+                ['0', entry, panePath],
+              ]);
+              const scriptText = await launchScript();
+              expect(scriptText).toContain("'" + binPath + "'");
+              expect(scriptText).not.toContain(panePath);
+              expect(scriptText).not.toContain("'PATH=");
+              expectPanePathPrivate(response, panePath);
+            },
+          );
+        });
+      },
+      25_000,
+    );
+
+    itWithTmux(
+      'reads the OpenCode restore version with the pane PATH',
+      async () => {
+        await withIsolatedPane(nodePaneStartup, async ({ project, terminal }) => {
+          const binPath = 'pane-opencode';
+          await withPaneNodeEntry(
+            project,
+            binPath,
+            nodeVersionScript,
+            async ({ entry, serverPath, calls }) => {
+              const panePath = dirname(entry) + ':' + serverPath;
+              await writeFile(join(project, 'version-pin'), '1.0.12');
+              await saveDestination('opencode', binPath);
+              await seedReplacement(terminal, project, 'opencode');
+
+              const response = await withPreflight(() => restore(replacementId));
+
+              expect(response.statusCode).toBe(201);
+              expect(await calls()).toEqual([{ action: 'version', path: panePath }]);
+              expect(sessionStatus(replacementId)).toBe('stopped');
+              expect(await launchScript()).not.toContain(panePath);
+              expectPanePathPrivate(response, panePath);
+            },
+          );
+        });
+      },
+      25_000,
+    );
+
+    itWithTmux(
+      'checks a fresh OpenCode version before repair and carries the approved version through cache expiry',
+      async () => {
+        await withIsolatedPane(nodePaneStartup, async ({ project, terminal, probeResults }) => {
+          const binPath = 'pane-opencode';
+          await withPaneNodeEntry(
+            project,
+            binPath,
+            nodeVersionScript,
+            async ({ entry, serverPath, calls }) => {
+              const panePath = dirname(entry) + ':' + serverPath;
+              const pin = join(project, 'version-pin');
+              const mcpConfig = join(project, 'opencode.json');
+              await writeFile(pin, '3.0.1');
+              await writeFile(mcpConfig, '{}\n');
+              await saveDestination('opencode', binPath);
+              await seedReplacement(terminal, project, 'opencode');
+
+              const refused = await withPreflight(restart);
+
+              expect(refused.statusCode).toBe(400);
+              expect(refused.json()).toMatchObject({
+                message: expect.stringContaining('Unsupported OpenCode version'),
+                details: { reason: 'unsupported_opencode_version', binPath },
+              });
+              await expectReplacementRunning(terminal);
+              expect(await readFile(mcpConfig, 'utf8')).toBe('{}\n');
+              await expect(stat(join(project, '.devchain'))).rejects.toMatchObject({
+                code: 'ENOENT',
+              });
+              expect(probeResults).toHaveLength(1);
+              expect(await calls()).toEqual([{ action: 'version', path: panePath }]);
+              expectPanePathPrivate(refused, panePath);
+
+              await writeFile(pin, '1.0.12');
+              const sessions = app.get(SessionsService);
+              const terminate = sessions.terminateSession.bind(sessions);
+              const realNow = Date.now;
+              const clock = jest.spyOn(Date, 'now');
+              const expireVersion = jest
+                .spyOn(sessions, 'terminateSession')
+                .mockImplementationOnce(async (...args) => {
+                  const stopped = await terminate(...args);
+                  await writeFile(pin, '3.0.1');
+                  clock.mockImplementation(() => realNow() + PROVIDER_CLI_VERSION_PROBE_TTL_MS + 1);
+                  return stopped;
+                });
+              const restarted = await withPreflight(restart).finally(() => {
+                clock.mockRestore();
+                expireVersion.mockRestore();
+              });
+
+              expect(restarted.statusCode).toBe(201);
+              expect(restarted.json()).toMatchObject({
+                terminateStatus: 'success',
+                session: { status: 'running' },
+              });
+              expect(sessionStatus(replacementId)).toBe('stopped');
+              expect(await terminal.sessionExists(replacement)).toBe(false);
+              expect(await readFile(mcpConfig, 'utf8')).toContain('devchain');
+              expect(probeResults).toHaveLength(2);
+              expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(3);
+              expect(await calls()).toEqual([
+                { action: 'version', path: panePath },
+                { action: 'version', path: panePath },
+              ]);
+              expect(await launchScript()).not.toContain(panePath);
+              expectPanePathPrivate(restarted, panePath);
+            },
+          );
+        });
+      },
+      25_000,
+    );
+
+    itWithTmux(
+      'reads a newline in the probe entry and keeps the server PATH for an invalid pane PATH',
+      async () => {
+        const startup = 'export PATH="$PWD/"$\'pane\\nentry\'":$PWD/server-tools:"$\'\\r\'';
+        await withIsolatedPane(startup, async ({ project, terminal, probeResults }) => {
+          const binPath = 'pane-opencode';
+          await withPaneNodeEntry(
+            project,
+            binPath,
+            nodeVersionScript,
+            async ({ entry, serverPath, calls }) => {
+              const panePath = dirname(entry) + ':' + serverPath + ':\r';
+              await writeFile(join(project, 'version-pin'), '1.0.12');
+              await saveDestination('opencode', binPath);
+              await seedReplacement(terminal, project, 'opencode');
+
+              const response = await withPreflight(() => restore(replacementId));
+
+              expect(response.statusCode).toBe(201);
+              expect(probeResults.map((result) => result?.split('\0'))).toEqual([
+                ['0', entry, panePath],
+              ]);
+              expect(await calls()).toEqual([{ action: 'version', path: serverPath }]);
+              expect(await launchScript()).not.toContain("'PATH=");
+              expectPanePathPrivate(response, panePath);
+            },
+            { paneDir: 'pane\nentry', serverHasNode: true },
+          );
+        });
+      },
+      25_000,
+    );
+
+    itWithTmux.each([
+      { binPath: 'bin/cli', file: 'cli', startup: '', switching: true },
+      {
+        binPath: 'devchain-pane-cli',
+        file: 'devchain-pane-cli',
+        startup: 'export PATH="$PWD/bin:$PATH"',
+        switching: false,
+      },
+    ])(
+      'restores a saved $binPath without an explicit PATH and uses the file for Codex MCP',
+      async ({ binPath, file, startup, switching }) => {
+        await withIsolatedPane(startup, async ({ project, terminal, probeResults }) => {
+          await withCodexEntry(project, file, async (entry, callsPath) => {
+            await saveDestination('codex', binPath, switching);
+            await seedReplacement(terminal, project, 'codex');
+
+            const response = await withPreflight(() =>
+              restore(replacementId, switching ? switchConfigId : undefined),
+            );
+
+            expect(response.statusCode).toBe(201);
+            expect(sessionStatus(sourceId)).toBe('running');
+            expect(sessionStatus(replacementId)).toBe('stopped');
+            expect(await terminal.sessionExists(replacement)).toBe(false);
+            expect(await readFile(callsPath, 'utf8')).toBe(entry + '\n');
+            expect(await launchScript()).toContain("'" + (startup ? binPath : entry) + "'");
+            expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(startup ? 2 : 1);
+            expect(probeResults.map((result) => result?.split('\0').slice(0, 2))).toEqual(
+              startup ? [['0', entry]] : [],
+            );
+          });
+        });
+      },
+      25_000,
+    );
+
+    itWithTmux.each([
+      { binPath: 'git', operation: 'restore' },
+      { binPath: 'git', operation: 'restart' },
+      { binPath: 'devchain', operation: 'restore' },
+    ])(
+      'refuses $operation when the launch PATH would shadow $binPath',
+      async ({ binPath, operation }) => {
+        await withIsolatedPane(
+          'export PATH="$PWD/bin:$PATH"',
+          async ({ project, terminal, probeResults }) => {
+            const paneBin = join(project, 'bin');
+            const runtime = app.get(RuntimeDirectoryService);
+            const runtimeRoot = join(project, 'runtime');
+            const resolvedRuntime = await runtime.resolve();
+            const resolveRuntime = jest
+              .spyOn(runtime, 'resolve')
+              .mockResolvedValue({ ...resolvedRuntime, path: runtimeRoot });
+            const installedLauncher = join(devchainCliBin(runtimeRoot), 'devchain');
+            const shim = join(gitShimDirectory(), 'git');
+            try {
+              await mkdir(paneBin);
+              await writeFile(join(paneBin, binPath), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+              if (binPath === 'git') {
+                await mkdir(gitShimDirectory(), { recursive: true });
+                await writeFile(shim, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+                onVm.mockReturnValue(true);
+              }
+              const id = await saveDestination('devin', binPath);
+              await seedReplacement(terminal, project, 'devin');
+
+              const response = await withPreflight(
+                operation === 'restart' ? restart : () => restore(replacementId),
+              );
+
+              expect(response.statusCode).toBe(400);
+              expect(response.json()).toMatchObject({
+                message: expect.stringContaining('shadowed on the session PATH'),
+                details: {
+                  reason: 'binary_not_found',
+                  binPath,
+                  providerId: id,
+                  providerName: 'devin',
+                },
+              });
+              await expectReplacementRunning(terminal);
+              expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(1);
+              expect(probeResults.map((result) => result?.split('\0').slice(0, 2))).toEqual([
+                ['0', join(paneBin, binPath)],
+              ]);
+              await expect(stat(installedLauncher)).rejects.toMatchObject({ code: 'ENOENT' });
+            } finally {
+              resolveRuntime.mockRestore();
+              onVm.mockReturnValue(false);
+              await rm(shim, { force: true });
+            }
+          },
+        );
+      },
+    );
+
+    const missingBare = 'devchain-missing-pane-cli';
+    const slowStartup = '/bin/sleep 40';
+    itWithTmux.each([
+      { binPath: 'bin/cli', startup: '', probes: 0 },
+      { binPath: missingBare, startup: '', probes: 1 },
+      {
+        binPath: 'devchain-function-cli',
+        startup: 'devchain-function-cli() { return 0; }',
+        probes: 1,
+      },
+      { binPath: 'devchain-slow-cli', startup: slowStartup, probes: 1 },
+    ])(
+      'refuses a Devin restore of $binPath before stopping the replacement',
+      async ({ binPath, startup, probes }) => {
+        await withIsolatedPane(startup, async ({ project, terminal, probeResults }) => {
+          const id = await saveDestination('devin', binPath);
+          await seedReplacement(terminal, project, 'devin');
+
+          expectBinaryNotFound(await withPreflight(() => restore(replacementId)), binPath, id);
+
+          await expectReplacementRunning(terminal);
+          expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(probes);
+          expect(probeResults.map(Boolean)).toEqual(probes ? [startup !== slowStartup] : []);
+          if (probes) {
+            expect(mockTerminalIO.createEmptySession).toHaveBeenCalledWith(
+              expect.stringMatching(/^devchain-probe-/),
+              { cwd: project },
+            );
+          }
+        });
+      },
+      25_000,
+    );
+
+    itWithTmux(
+      'continues a plain launch with a warning when the probe times out',
+      async () => {
+        await withIsolatedPane(slowStartup, async ({ probeResults }) => {
+          const entry = 'devchain-slow-cli';
+          const providerId = await saveDestination('devin', entry);
+
+          expect((await withPreflight(launch)).statusCode).toBe(201);
+
+          expect(createLogger('probe-test').warn).toHaveBeenCalledWith(
+            { providerId },
+            'Provider binary probe timed out; continuing launch',
+          );
+          expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(2);
+          expect(probeResults).toEqual([null]);
+          expect(await launchScript()).toContain("'" + entry + "'");
+        });
+      },
+      35_000,
+    );
+
+    itWithTmux(
+      'refuses a plain launch with a mistyped bare name before its session starts',
+      async () => {
+        await withIsolatedPane('', async ({ project }) => {
+          const id = await saveDestination('devin', missingBare);
+
+          expectBinaryNotFound(await withPreflight(launch), missingBare, id);
+
+          expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(1);
+          expect(mockTerminalIO.createEmptySession).toHaveBeenCalledWith(
+            expect.stringMatching(/^devchain-probe-/),
+            { cwd: project },
+          );
+          expect(sqlite.prepare('SELECT id FROM sessions').all()).toEqual([]);
+        });
+      },
+    );
+
+    itWithTmux(
+      'refuses a restart with a mistyped bare name before stopping the running session',
+      async () => {
+        await withIsolatedPane('', async ({ project, terminal }) => {
+          const id = await saveDestination('devin', missingBare);
+          await seedReplacement(terminal, project, 'devin');
+
+          expectBinaryNotFound(await withPreflight(restart), missingBare, id);
+
+          await expectReplacementRunning(terminal);
+          expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(1);
+        });
+      },
+    );
   });
 
   describe('POST /api/sessions/:id/save-points', () => {
@@ -689,7 +1657,7 @@ describe('session save points and tree API', () => {
         .mockReturnValueOnce(adapter);
       const probe = jest
         .spyOn(app.get(ProviderCliVersionProbe), 'probeForFork')
-        .mockResolvedValueOnce({ providerBinPath: '/test/claude', cliVersion: 'opencode 2.0.31' });
+        .mockResolvedValueOnce({ providerBinPath: '/bin/sh', cliVersion: 'opencode 2.0.31' });
       try {
         const response = await save();
 
@@ -838,12 +1806,15 @@ describe('session save points and tree API', () => {
       seedSource();
       const adapter = app.get(ClaudeAdapter);
       const copy = adapter.createSavePoint.bind(adapter);
+      let copyPath: string | undefined;
       const spy = jest.spyOn(adapter, 'createSavePoint').mockImplementationOnce(async (input) => {
         // The terminal activity service writes this on each turn start, outside the agent lock.
         sqlite
           .prepare('UPDATE sessions SET activity_state = ?, busy_since = ? WHERE id = ?')
           .run(endState, LATER, sourceId);
-        return copy(input);
+        const created = await copy(input);
+        copyPath = created.transcriptPath;
+        return created;
       });
 
       try {
@@ -851,6 +1822,9 @@ describe('session save points and tree API', () => {
         expect(response.statusCode).toBe(409);
         expect(response.json()).toMatchObject({ details: { code: 'SESSION_BUSY' } });
         expect(savedRows()).toHaveLength(0);
+        // No row names the provider's copy, so it is discarded.
+        await expect(stat(copyPath!)).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(await readFile(sourcePath, 'utf8')).toBe(sourceContents);
       } finally {
         spy.mockRestore();
       }
@@ -1005,9 +1979,7 @@ describe('session save points and tree API', () => {
             ...(operation === 'fork during planning' ? [expect.objectContaining(child)] : []),
           ]);
           expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();
-          if (operation !== 'save during copy') {
-            expect((await readdir(dirname(savePath))).sort()).toEqual(filesBefore);
-          }
+          expect((await readdir(dirname(savePath))).sort()).toEqual(filesBefore);
         } finally {
           gate.markThawed(projectId);
         }
@@ -1224,11 +2196,12 @@ describe('session save points and tree API', () => {
           tmuxName,
           activityState: busy ? 'busy' : undefined,
         });
-        if (busyLate) {
-          const savePoints = app.get(SessionSavePointsService);
-          const getForkSupport = savePoints.getForkSupport.bind(savePoints);
+        const conversationCopy = app.get(ConversationCopyService);
+        const getForkSupport = conversationCopy.getForkSupport.bind(conversationCopy);
+        const supportSpy = busyLate ? jest.spyOn(conversationCopy, 'getForkSupport') : undefined;
+        if (supportSpy) {
           let calls = 0;
-          jest.spyOn(savePoints, 'getForkSupport').mockImplementation(async (...args) => {
+          supportSpy.mockImplementation(async (...args) => {
             // The first call is the preflight; the second is the check right before the stop.
             if (++calls === 2) {
               sqlite
@@ -1241,6 +2214,7 @@ describe('session save points and tree API', () => {
 
         const response = await start(replacement, runningId);
 
+        if (supportSpy) expect(supportSpy).toHaveBeenCalledTimes(2);
         expect(response.statusCode).toBe(409);
         expect(response.json()).toMatchObject({ details: { code } });
         expect(row(runningId)).toMatchObject({ status: 'running' });
@@ -1279,7 +2253,7 @@ describe('session save points and tree API', () => {
           };
           jest.spyOn(app.get(ProviderAdapterFactory), 'getAdapter').mockReturnValue(adapter);
           jest.spyOn(app.get(ProviderCliVersionProbe), 'probeForFork').mockResolvedValue({
-            providerBinPath: '/test/claude',
+            providerBinPath: '/bin/sh',
             cliVersion: '2.0.0',
           });
           const forbiddenEnv = JSON.stringify({ COPILOT_HOME: '/test/other-store' });
@@ -1351,7 +2325,7 @@ describe('session save points and tree API', () => {
           .mockReturnValue(reason === 'no fork capability' ? adapterWithoutFork : versionedAdapter);
         const probe = jest
           .spyOn(app.get(ProviderCliVersionProbe), 'probeForFork')
-          .mockResolvedValue({ providerBinPath: '/test/claude', cliVersion: '1.9.0' });
+          .mockResolvedValue({ providerBinPath: '/bin/sh', cliVersion: '1.9.0' });
         try {
           const tree = await inject().inject({ url: treeUrl });
           expect(tree.statusCode).toBe(200);
@@ -1382,10 +2356,11 @@ describe('session save points and tree API', () => {
     it.each([
       { server: '2.0.31', configured: '1.19.0', eligible: false },
       { server: '1.19.0', configured: '2.0.31', eligible: true },
+      { server: '1.19.0', configured: '2.0.31', eligible: true, changePathDuringStop: true },
       { server: '2.0.31', configured: null, eligible: false },
     ])(
-      'uses configured OpenCode $configured with server OpenCode $server for tree, save and fork',
-      async ({ server, configured, eligible }) => {
+      'uses configured OpenCode $configured with server OpenCode $server (PATH edit during stop: $changePathDuringStop)',
+      async ({ server, configured, eligible, changePathDuringStop }) => {
         const fixture = await realpath(await mkdtemp(join(rootDir, 'fork-cli-path-')));
         const serverDir = join(fixture, 'server');
         const configuredDir = join(fixture, 'configured');
@@ -1457,7 +2432,7 @@ describe('session save points and tree API', () => {
             ? executor.run(request)
             : runMock(request);
         });
-        if (eligible) {
+        if (changePathDuringStop) {
           const sessions = app.get(SessionsService);
           const terminate = sessions.terminateSessionUnderLock.bind(sessions);
           jest
@@ -1480,11 +2455,25 @@ describe('session save points and tree API', () => {
           if (eligible) {
             expect(saved.statusCode).toBe(201);
             expect(saved.json()).toMatchObject({ providerSessionId: 'ses_saved' });
-            expect(forked.statusCode).toBe(201);
-            expect(row(forked.json<{ id: string }>().id)).toMatchObject({
-              provider_session_id: 'ses_child',
-              status: 'running',
-            });
+            if (changePathDuringStop) {
+              expect(forked.statusCode).toBe(409);
+              expect(forked.json()).toMatchObject({
+                details: { code: 'SAVE_POINTS_UNSUPPORTED_PROVIDER' },
+              });
+              expect(row(sourceId)).toMatchObject({ status: 'stopped' });
+              expect(
+                sqlite
+                  .prepare('SELECT id FROM sessions WHERE parent_session_id = ?')
+                  .all(savePointId),
+              ).toEqual([]);
+              expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();
+            } else {
+              expect(forked.statusCode).toBe(201);
+              expect(row(forked.json<{ id: string }>().id)).toMatchObject({
+                provider_session_id: 'ses_child',
+                status: 'running',
+              });
+            }
             expect(
               run.mock.calls
                 .map(([request]) => request)
@@ -1493,10 +2482,13 @@ describe('session save points and tree API', () => {
             ).toEqual([
               [configuredBin, '--version', configuredDir],
               [configuredBin, 'api', configuredDir],
-              [configuredBin, 'api', configuredDir],
+              changePathDuringStop
+                ? [serverBin, '--version', serverDir]
+                : [configuredBin, 'api', configuredDir],
             ]);
+            const finalCall = changePathDuringStop ? 'server --version' : 'configured api';
             expect(await readFile(callsPath, 'utf8')).toBe(
-              'configured --version\nconfigured api\nconfigured api\n',
+              `configured --version\nconfigured api\n${finalCall}\n`,
             );
           } else {
             for (const response of [saved, forked]) {
@@ -1523,7 +2515,7 @@ describe('session save points and tree API', () => {
       seedRunning();
       jest.spyOn(app.get(PreflightService), 'runChecks').mockResolvedValueOnce({
         overall: 'fail',
-        checks: [{ name: 'provider', status: 'fail', message: 'preflight failed' }],
+        checks: [{ name: 'tmux', status: 'fail', message: 'preflight failed' }],
         providers: [],
         supportedMcpProviders: [],
         timestamp: NOW,
@@ -1536,6 +2528,249 @@ describe('session save points and tree API', () => {
       expect(mockTerminalIO.destroyExpectedSession).not.toHaveBeenCalled();
     });
 
+    // HTTP, persisted settings and the launch script show what the provider check and both
+    // provider operations actually receive when the selected config changes.
+    it.each(['before the lock', 'during the stop'] as const)(
+      'checks and uses the same fork settings when the config changes %s',
+      async (timing) => {
+        seedSavePoint();
+        seedRunning();
+        const newConfigId = uuid(909);
+        sqlite
+          .prepare('UPDATE profile_provider_configs SET env = ? WHERE id = ?')
+          .run(JSON.stringify({ FORK_TEST_CONFIG: 'original' }), uuid(902));
+        sqlite
+          .prepare('UPDATE providers SET env = ? WHERE id = ?')
+          .run(JSON.stringify({ FORK_TEST_PROVIDER: 'provider' }), providerId);
+        sqlite
+          .prepare(
+            `INSERT INTO profile_provider_configs
+                     (id, profile_id, provider_id, name, position, env, created_at, updated_at)
+                  SELECT ?, profile_id, ?, 'Other', 1, ?, ?, ? FROM agents WHERE id = ?`,
+          )
+          .run(
+            newConfigId,
+            providerId,
+            JSON.stringify({ FORK_TEST_CONFIG: 'selected' }),
+            NOW,
+            NOW,
+            agentId,
+          );
+        const selectConfig = () =>
+          sqlite
+            .prepare('UPDATE agents SET provider_config_id = ? WHERE id = ?')
+            .run(newConfigId, agentId);
+        const preflight = app.get(PreflightService);
+        const runChecks = preflight.runChecks.bind(preflight);
+        const checks = jest.spyOn(preflight, 'runChecks');
+        if (timing === 'before the lock') {
+          checks.mockImplementationOnce(async (...args) => {
+            const result = await runChecks(...args);
+            selectConfig();
+            return result;
+          });
+        } else {
+          const sessions = app.get(SessionsService);
+          const terminate = sessions.terminateSessionUnderLock.bind(sessions);
+          jest
+            .spyOn(sessions, 'terminateSessionUnderLock')
+            .mockImplementationOnce(async (...args) => {
+              await terminate(...args);
+              selectConfig();
+            });
+        }
+        const prepare = jest.spyOn(app.get(ClaudeAdapter), 'prepareForkLaunch');
+
+        const response = await start(runningId);
+
+        expect(response.statusCode).toBe(201);
+        expect(checks.mock.calls.map(([, options]) => options?.session?.env)).toEqual([
+          { FORK_TEST_CONFIG: 'original', FORK_TEST_PROVIDER: 'provider' },
+          { FORK_TEST_CONFIG: 'selected', FORK_TEST_PROVIDER: 'provider' },
+        ]);
+        expect(prepare).toHaveBeenCalledTimes(1);
+        expect(prepare).toHaveBeenCalledWith(
+          expect.objectContaining({
+            env: expect.objectContaining({
+              FORK_TEST_CONFIG: 'selected',
+              FORK_TEST_PROVIDER: 'provider',
+            }),
+            helperEnv: expect.objectContaining({
+              FORK_TEST_CONFIG: 'selected',
+              FORK_TEST_PROVIDER: 'provider',
+            }),
+          }),
+        );
+        const [, [, launchScript]] = mockTerminalIO.typeCommand.mock.calls[0];
+        const script = await readFile(launchScript, 'utf8');
+        expect(script).toContain('FORK_TEST_CONFIG=selected');
+        expect(script).toContain('FORK_TEST_PROVIDER=provider');
+      },
+    );
+
+    // The persisted provider env changes while the second readiness check is in flight.
+    it('refuses a provider env edit during the locked readiness check before copying', async () => {
+      seedSavePoint();
+      seedRunning();
+      const preflight = app.get(PreflightService);
+      const runChecks = preflight.runChecks.bind(preflight);
+      jest
+        .spyOn(preflight, 'runChecks')
+        .mockImplementationOnce(runChecks)
+        .mockImplementationOnce(async (...args) => {
+          const result = await runChecks(...args);
+          sqlite
+            .prepare('UPDATE providers SET env = ? WHERE id = ?')
+            .run(JSON.stringify({ FORK_TEST_PROVIDER: 'changed' }), providerId);
+          return result;
+        });
+      const prepare = jest.spyOn(app.get(ClaudeAdapter), 'prepareForkLaunch');
+
+      const response = await start(runningId);
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ details: { code: 'PROVIDER_SETTINGS_CHANGED' } });
+      expect(row(runningId)).toMatchObject({ status: 'stopped' });
+      expect(
+        sqlite.prepare('SELECT id FROM sessions WHERE parent_session_id = ?').all(savePointId),
+      ).toEqual([]);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();
+    });
+
+    // Real planning reaches runtime directory resolution after inserting the child.
+    it('refuses a provider env edit during fork planning and allows a retry', async () => {
+      seedSavePoint();
+      seedRunning();
+      const runtimeDirectory = app.get(RuntimeDirectoryService);
+      const resolve = runtimeDirectory.resolve.bind(runtimeDirectory);
+      jest.spyOn(runtimeDirectory, 'resolve').mockImplementationOnce(async () => {
+        const result = await resolve();
+        sqlite
+          .prepare('UPDATE providers SET env = ? WHERE id = ?')
+          .run(JSON.stringify({ FORK_TEST_PROVIDER: 'changed-during-planning' }), providerId);
+        return result;
+      });
+      const prepare = jest.spyOn(app.get(ClaudeAdapter), 'prepareForkLaunch');
+      const children = sqlite.prepare(
+        'SELECT status, provider_session_id, transcript_path FROM sessions WHERE parent_session_id = ?',
+      );
+
+      const response = await start(runningId);
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ details: { code: 'PROVIDER_SETTINGS_CHANGED' } });
+      expect(row(runningId)).toMatchObject({ status: 'stopped' });
+      expect(children.all(savePointId)).toEqual([
+        { status: 'failed', provider_session_id: null, transcript_path: null },
+      ]);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();
+
+      const retry = await start();
+
+      expect(retry.statusCode).toBe(201);
+      expect(row(retry.json<{ id: string }>().id)).toMatchObject({ status: 'running' });
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(prepare).toHaveBeenCalledWith(
+        expect.objectContaining({
+          helperEnv: expect.objectContaining({ FORK_TEST_PROVIDER: 'changed-during-planning' }),
+        }),
+      );
+    });
+
+    it('leaves the replaced session restorable when readiness fails under the lock', async () => {
+      seedSavePoint();
+      seedRunning();
+      const preflight = app.get(PreflightService);
+      const runChecks = preflight.runChecks.bind(preflight);
+      jest
+        .spyOn(preflight, 'runChecks')
+        .mockImplementationOnce(runChecks)
+        .mockResolvedValueOnce({
+          overall: 'fail',
+          checks: [{ name: 'tmux', status: 'fail', message: 'locked preflight failed' }],
+          providers: [],
+          supportedMcpProviders: [],
+          timestamp: NOW,
+        });
+      const prepare = jest.spyOn(app.get(ClaudeAdapter), 'prepareForkLaunch');
+
+      const response = await start(runningId);
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({
+        details: { failedChecks: expect.stringContaining('locked preflight failed') },
+      });
+      expect(row(runningId)).toMatchObject({ status: 'stopped' });
+      expect(prepare).not.toHaveBeenCalled();
+      expect((await restore(runningId)).statusCode).toBe(201);
+    });
+
+    // A real file that only the provider's PATH finds: both checks, the copy and the resume use it.
+    it('checks, copies and resumes a fork with the entry that the copy helper PATH selects', async () => {
+      seedSavePoint();
+      seedRunning();
+      const entry = await useProfileCli();
+      const verify = jest.spyOn(app.get(PreflightService), 'runChecks');
+      const prepare = jest.spyOn(app.get(ClaudeAdapter), 'prepareForkLaunch');
+
+      const response = await start(runningId);
+
+      expect(response.statusCode).toBe(201);
+      expect(
+        verify.mock.calls.map(([, options]) => options?.session?.providerOverride.binPath),
+      ).toEqual([entry, entry]);
+      expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ providerBinPath: entry }));
+      const [, [, launchScript]] = mockTerminalIO.typeCommand.mock.calls[0];
+      expect(await readFile(launchScript, 'utf8')).toContain(entry);
+    });
+
+    it('refuses a fork before the stop when the copy helper PATH finds no binary', async () => {
+      seedSavePoint();
+      seedRunning();
+      sqlite
+        .prepare('UPDATE providers SET bin_path = ?, env = ? WHERE id = ?')
+        .run('claude', JSON.stringify({ PATH: join(rootDir, 'empty-bin') }), providerId);
+
+      const response = await start(runningId);
+
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({
+        details: { reason: 'binary_not_found', binPath: 'claude' },
+      });
+      expect(row(runningId)).toMatchObject({ status: 'running' });
+      expect(mockTerminalIO.destroyExpectedSession).not.toHaveBeenCalled();
+    });
+
+    // Real preflight rule (SKIP_PREFLIGHT unset); the results leave out the selected provider.
+    it.each(['before the lock', 'under the lock'] as const)(
+      'refuses a fork when preflight returns no check for the provider %s',
+      async (timing) => {
+        seedSavePoint();
+        seedRunning();
+        const runChecks = jest.spyOn(app.get(PreflightService), 'runChecks');
+        if (timing === 'under the lock') runChecks.mockResolvedValueOnce(preflightResult(true));
+        runChecks.mockResolvedValueOnce(preflightResult(false));
+        const prepare = jest.spyOn(app.get(ClaudeAdapter), 'prepareForkLaunch');
+
+        const response = await withPreflight(() => start(runningId));
+
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toMatchObject({
+          message: 'Preflight checks failed',
+          details: {
+            failedChecks: expect.stringContaining('Preflight returned no check for the provider'),
+          },
+        });
+        expect(row(runningId)).toMatchObject({
+          status: timing === 'before the lock' ? 'running' : 'stopped',
+        });
+        expect(prepare).not.toHaveBeenCalled();
+        expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();
+      },
+    );
+
     // HTTP and SQLite expose the conflict and the original row across both lifecycle boundaries.
     it.each(['preflight', 'after termination'] as const)(
       'returns a provider mismatch when the selected configuration changes %s',
@@ -1547,7 +2782,7 @@ describe('session save points and tree API', () => {
         sqlite
           .prepare(
             `INSERT INTO providers (id, name, bin_path, created_at, updated_at)
-                    VALUES (?, 'codex', '/test/codex', ?, ?)`,
+                    VALUES (?, 'codex', '/bin/sh', ?, ?)`,
           )
           .run(codexProviderId, NOW, NOW);
         sqlite
@@ -1687,6 +2922,15 @@ describe('session save points and tree API', () => {
         expect(row(runningId)).toMatchObject({ status: 'stopped' });
         expect((await restore(runningId)).statusCode).toBe(201);
         expect(row(runningId)).toMatchObject({ status: 'running' });
+        if (!bound) {
+          await writeFile(
+            savePath,
+            JSON.stringify({ sessionId: providerSessionId, type: 'user' }) + '\n',
+          );
+          const retry = await start(runningId);
+          expect(retry.statusCode).toBe(201);
+          expect(row(retry.json<{ id: string }>().id)).toMatchObject({ status: 'running' });
+        }
       },
     );
 
@@ -1900,6 +3144,47 @@ describe('session save points and tree API', () => {
       return nativeId;
     }
 
+    // A real file that only the provider's PATH finds: both checks, the copy and the resume use it.
+    it('checks, copies and resumes a rollback with the entry that the copy helper PATH selects', async () => {
+      const entry = await useProfileCli();
+      const verify = jest.spyOn(app.get(PreflightService), 'runChecks');
+
+      const response = await rollback({ keepCurrent: false });
+
+      expect(response.statusCode).toBe(201);
+      expect(
+        verify.mock.calls.map(([, options]) => options?.session?.providerOverride.binPath),
+      ).toEqual([entry, entry]);
+      const [, [, launchScript]] = mockTerminalIO.typeCommand.mock.calls[0];
+      expect(await readFile(launchScript, 'utf8')).toContain(entry);
+    });
+
+    // Real preflight rule (SKIP_PREFLIGHT unset); the results leave out the selected provider.
+    it.each(['before the lock', 'under the lock'] as const)(
+      'refuses a rollback when preflight returns no check for the provider %s',
+      async (timing) => {
+        const runChecks = jest.spyOn(app.get(PreflightService), 'runChecks');
+        if (timing === 'under the lock') runChecks.mockResolvedValueOnce(preflightResult(true));
+        runChecks.mockResolvedValueOnce(preflightResult(false));
+
+        const response = await withPreflight(() => rollback({ keepCurrent: false }));
+
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toMatchObject({
+          message: 'Preflight checks failed',
+          details: {
+            failedChecks: expect.stringContaining('Preflight returned no check for the provider'),
+          },
+        });
+        expect(row(sessionId)).toMatchObject({
+          status: 'stopped',
+          provider_session_id: currentNativeId,
+        });
+        expect(children(sessionId)).toEqual([{ id: savePointId }]);
+        expect(mockTerminalIO.typeCommand).not.toHaveBeenCalled();
+      },
+    );
+
     // HTTP and SQLite show that the row keeps its identity and moves to a copy of the save point.
     it('rolls back a stopped session, then the running busy session, on the same row', async () => {
       const savePoint = row(savePointId);
@@ -1971,6 +3256,47 @@ describe('session save points and tree API', () => {
       );
     });
 
+    // Real rows and transcripts show what remains available after post-commit startup fails.
+    it('keeps the committed copies when finalization throws and the rollback cannot start', async () => {
+      const adapter = app.get(ClaudeAdapter);
+      const prepare = adapter.prepareForkLaunch.bind(adapter);
+      const finalize = jest.fn(async () => {
+        throw new Error('cannot remove the old export');
+      });
+      jest.spyOn(adapter, 'prepareForkLaunch').mockImplementationOnce(async (input) => ({
+        ...(await prepare(input)),
+        commitBoundTranscript: finalize,
+      }));
+      mockTerminalIO.typeCommand.mockRejectedValueOnce(new Error('launch failed'));
+
+      const response = await rollback({ keepCurrent: true });
+
+      expect(response.statusCode).toBe(500);
+      expect(response.json()).toMatchObject({ details: { code: 'ROLLBACK_START_FAILED' } });
+      expect(finalize).toHaveBeenCalledTimes(1);
+      const session = row(sessionId)!;
+      const record = row(beforeRollbackRecordId(sessionId))!;
+      expect(session.status).toBe('stopped');
+      expect(session.provider_session_id).not.toBe(currentNativeId);
+      expect(await readFile(session.transcript_path!, 'utf8')).toBe(
+        transcript(session.provider_session_id!, 'saved turn'),
+      );
+      expect(await readFile(record.transcript_path!, 'utf8')).toBe(
+        transcript(record.provider_session_id!, 'current turn'),
+      );
+
+      const restored = await inject().inject({
+        method: 'POST',
+        url: `/api/sessions/${sessionId}/restore`,
+        payload: { projectId },
+      });
+      expect(restored.statusCode).toBe(201);
+      expect(row(sessionId)).toMatchObject({
+        status: 'running',
+        provider_session_id: session.provider_session_id,
+      });
+    });
+
     // HTTP and SQLite show which running session a confirmed replacement stops.
     it('stops a different running session only when it is the confirmed replacement', async () => {
       seedSession({
@@ -2015,6 +3341,116 @@ describe('session save points and tree API', () => {
         thaw();
       }
     });
+
+    // A persisted config switch after preflight verifies the lock-held check through HTTP.
+    it('refuses a switched rollback provider before stopping the replacement', async () => {
+      seedSession({ id: otherId, status: 'running', nativeId: uuid(87), tmuxName: 'other' });
+      const codexProviderId = uuid(910);
+      const codexConfigId = uuid(911);
+      sqlite
+        .prepare(
+          'INSERT INTO providers (id, name, bin_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(codexProviderId, 'codex', '/bin/sh', NOW, NOW);
+      sqlite
+        .prepare(
+          `INSERT INTO profile_provider_configs (id, profile_id, provider_id, name, position, created_at, updated_at)
+           SELECT ?, profile_id, ?, 'Codex', 1, ?, ? FROM agents WHERE id = ?`,
+        )
+        .run(codexConfigId, codexProviderId, NOW, NOW, agentId);
+      const preflight = app.get(PreflightService);
+      const runChecks = preflight.runChecks.bind(preflight);
+      jest.spyOn(preflight, 'runChecks').mockImplementationOnce(async (...args) => {
+        const result = await runChecks(...args);
+        sqlite
+          .prepare('UPDATE agents SET provider_config_id = ? WHERE id = ?')
+          .run(codexConfigId, agentId);
+        return result;
+      });
+      const before = row(sessionId);
+
+      const response = await rollback({ keepCurrent: true, replaceRunningSessionId: otherId });
+
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ details: { code: 'PROVIDER_MISMATCH' } });
+      expect(row(otherId)).toMatchObject({ status: 'running', tmux_session_id: 'other' });
+      expect(row(sessionId)).toEqual(before);
+      expect(row(beforeRollbackRecordId(sessionId))).toBeUndefined();
+      expect(mockTerminalIO.destroyExpectedSession).not.toHaveBeenCalled();
+    });
+
+    // Apply each change in the actual awaited step, using the persisted rows and provider boundary.
+    it.each([
+      {
+        change: 'a provider env edit during locked readiness',
+        keepCurrent: true,
+        status: 409,
+        code: 'PROVIDER_SETTINGS_CHANGED',
+      },
+      {
+        change: 'a project freeze during locked readiness',
+        keepCurrent: true,
+        status: 423,
+        code: 'PROJECT_FROZEN',
+      },
+      {
+        change: 'a provider env edit during planning without a record',
+        keepCurrent: false,
+        status: 409,
+        code: 'PROVIDER_SETTINGS_CHANGED',
+      },
+    ] as const)(
+      'refuses $change before making a rollback copy',
+      async ({ keepCurrent, status, code }) => {
+        seedSession({ id: otherId, status: 'running', nativeId: uuid(87), tmuxName: 'other' });
+        const gate = app.get(ProjectWriteGate);
+        const editProvider = () => {
+          sqlite
+            .prepare('UPDATE providers SET env = ? WHERE id = ?')
+            .run(JSON.stringify({ ROLLBACK_TEST_PROVIDER: 'changed' }), providerId);
+        };
+        if (keepCurrent) {
+          const preflight = app.get(PreflightService);
+          const runChecks = preflight.runChecks.bind(preflight);
+          jest
+            .spyOn(preflight, 'runChecks')
+            .mockImplementationOnce(runChecks)
+            .mockImplementationOnce(async (...args) => {
+              const result = await runChecks(...args);
+              if (code === 'PROJECT_FROZEN') gate.markFrozen(projectId, NOW);
+              else editProvider();
+              return result;
+            });
+        } else {
+          const runtimeDirectory = app.get(RuntimeDirectoryService);
+          const resolve = runtimeDirectory.resolve.bind(runtimeDirectory);
+          jest.spyOn(runtimeDirectory, 'resolve').mockImplementationOnce(async () => {
+            const result = await resolve();
+            editProvider();
+            return result;
+          });
+        }
+        const adapter = app.get(ClaudeAdapter);
+        const recordCopy = jest.spyOn(adapter, 'createSavePoint');
+        const runtimeCopy = jest.spyOn(adapter, 'prepareForkLaunch');
+        const before = row(sessionId);
+
+        try {
+          const response = await rollback({ keepCurrent, replaceRunningSessionId: otherId });
+
+          expect(response.statusCode).toBe(status);
+          expect(response.json()).toMatchObject(status === 409 ? { details: { code } } : { code });
+          expect(row(otherId)).toMatchObject({ status: 'stopped' });
+          expect(row(sessionId)).toEqual(before);
+          expect(row(beforeRollbackRecordId(sessionId))).toBeUndefined();
+          expect(recordCopy).not.toHaveBeenCalled();
+          expect(runtimeCopy).not.toHaveBeenCalled();
+          expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();
+        } finally {
+          gate.markThawed(projectId);
+        }
+      },
+    );
 
     // HTTP, SQLite, and the terminal boundary show that preflight refusals have no side effects.
     it.each([
@@ -2145,7 +3581,6 @@ describe('session save points and tree API', () => {
   });
 
   describe('restart with an inaccessible provider binary', () => {
-    // The real preflight runs `access` on the configured path, so the check is not faked.
     it('POST /api/agents/:id/restart refuses before the stop and leaves the session running', async () => {
       const runningId = uuid(97);
       seedSession({
@@ -2172,7 +3607,10 @@ describe('session save points and tree API', () => {
       }
 
       expect(response.statusCode).toBe(400);
-      expect(response.json<{ message: string }>().message).toContain('failed the binary check');
+      expect(response.json()).toMatchObject({
+        message: expect.stringContaining('Provider binary not found:'),
+        details: { reason: 'binary_not_found', providerId, providerName: 'claude' },
+      });
       expect(sessionStatus(runningId)).toBe('running');
       expect(mockTerminalIO.destroyExpectedSession).not.toHaveBeenCalled();
       expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();

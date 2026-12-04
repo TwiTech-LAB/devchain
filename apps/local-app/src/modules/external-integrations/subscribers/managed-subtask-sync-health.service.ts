@@ -10,12 +10,15 @@ import type {
   IntegrationCredentials,
   IntegrationProvider,
 } from '../../storage/models/domain.models';
+import {
+  canVerifyManagedSubtask,
+  managedSubtaskRetryDecision,
+} from '../../storage/models/managed-subtask-state';
 import { normalizeExternalTaskSourceUrl } from '../models/external-task-source';
 import {
   ExternalSubtaskSyncSubscriber,
   type ManagedSubtaskReconcileResult,
 } from './external-subtask-sync.subscriber';
-import { managedSubtaskRetryDecision } from './managed-subtask-recovery-policy';
 
 export type ManagedSubtaskSyncHealthStatus =
   | 'disabled'
@@ -163,7 +166,6 @@ export class ManagedSubtaskSyncHealthService {
     const storedUrl = recognition?.sourceSnapshot.webUrl;
     const openInSourceUrl =
       normalizeExternalTaskSourceUrl(row.provider, storedUrl) ?? this.derivedUrl(row, credentials);
-    const retryDecision = managedSubtaskRetryDecision(row);
     return {
       id: row.id,
       epicId: row.epicIdSnapshot,
@@ -173,9 +175,8 @@ export class ManagedSubtaskSyncHealthService {
       retryAt: row.retryAt,
       remoteTaskId: row.remoteTaskId,
       openInSourceUrl,
-      canVerify:
-        row.operationPhase === 'outcome_unknown' || row.operationPhase === 'needs_attention',
-      canRetry: retryDecision.allowed,
+      canVerify: canVerifyManagedSubtask(row),
+      canRetry: managedSubtaskRetryDecision(row).allowed,
     };
   }
 

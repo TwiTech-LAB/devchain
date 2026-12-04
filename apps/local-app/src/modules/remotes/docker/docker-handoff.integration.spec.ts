@@ -28,6 +28,7 @@ import type { DockerImportInventory } from '../operations/docker-import-inventor
 import { RemoteHostClient } from '../operations/remote-host.client';
 import type { RemoteOperationStepRun } from '../operations/remote-operation.types';
 import { FileSyncHandoff } from '../operations/file-sync-handoff';
+import { FolderPairs } from '../sync/folder-pair';
 import { buildRecord, DockerHandoff } from './docker-handoff';
 import { DockerHandoffStore } from './docker-handoff.store';
 import type { DockerTransferDetails } from './docker-plan.dto';
@@ -666,7 +667,7 @@ it('excludes every start-empty bind on both peers before resetting, preserving h
     .mockImplementation(async (_remote, device) => peerSync.addPeer(device));
   jest
     .spyOn(host, 'syncFolders')
-    .mockImplementation(async (_remote, request) => peerSync.ensureFolder(request));
+    .mockImplementation(async (...[, request]) => peerSync.ensureFolder(request));
   jest
     .spyOn(host, 'syncFolderType')
     .mockImplementation(async (_remote, id, patch) => peerSync.updateFolder(id, patch));
@@ -674,14 +675,16 @@ it('excludes every start-empty bind on both peers before resetting, preserving h
     .spyOn(host, 'syncStatus')
     .mockImplementation(async (_remote, id, device) => peerSync.status(id, device));
   jest.spyOn(host, 'syncScan').mockResolvedValue(undefined);
+  const owner = { get: () => 'vm', fence: () => ({ expectedGeneration: 0, transitionId: null }) };
   const sync = new FileSyncHandoff(
     homeSync as unknown as FileSyncService,
     host,
     { get: (projectId: string) => exclusions.get(projectId) ?? [] } as never,
     {} as never,
     git,
-    { get: () => 'vm', fence: () => ({ expectedGeneration: 0, transitionId: null }) } as never,
+    owner as never,
     {} as never,
+    new FolderPairs(homeSync as never, host, owner as never),
   );
   const prepare = host.dockerPrepareBinds.bind(host);
   const prepareBinds = jest

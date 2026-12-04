@@ -7,6 +7,7 @@
 import { ConflictError } from '../../../common/errors/error-types';
 import { resetEnvConfig } from '../../../common/config/env.config';
 import type {
+  CreateRemoteOperation,
   RemoteOperation,
   RemoteOperationStep,
   RemoteOperationStepState,
@@ -71,7 +72,16 @@ describe('RemoteOperationsService.gitOwnerStatus', () => {
       {} as never,
       { gitCoordinatorStatus: status } as never,
       { folderPath: async () => '/project' } as never,
-      { run: async () => ({ success: true, stdout: liveRefs.join('\n') }) } as never,
+      {
+        run: async () => ({
+          success: true,
+          exitCode: 0,
+          stdout: liveRefs.join('\n'),
+          stderr: '',
+          timedOut: false,
+          truncated: false,
+        }),
+      } as never,
       {} as never,
     );
     jest.spyOn(recovery, 'list').mockResolvedValue(recoveries);
@@ -90,7 +100,7 @@ describe('RemoteOperationsService.gitOwnerStatus', () => {
       { gitCoordinatorStatus: status } as never,
       { lastError: () => lastError, recoveryWarning: recovery.warning.bind(recovery) } as never,
     );
-    return { service, storage, status };
+    return { service, storage, status, recovery };
   }
 
   it('reports the VM record: owner, generation, in-flight writes, checkpoint and transition', async () => {
@@ -122,6 +132,20 @@ describe('RemoteOperationsService.gitOwnerStatus', () => {
     const pending = `${prefix} because this PC was away. Recovery of this PC's Git work is pending.`;
     const recovered = `${prefix}. This PC's work is in: ${refs.join(', ')}. Merge or delete these branches.`;
     const staged = `Staged changes had conflicts and are in /home/devchain/.devchain/backups/git/project-1/${backup}/index.`;
+    const regular = "The VM 'vm-01' took Git back";
+    const regularPending = `${regular}. Recovery of this PC's Git work is pending.`;
+    const regularRecovered = `${regular}. This PC's work is in: ${refs.join(', ')}. Merge or delete these branches.`;
+    const recoveries = (state: HomeGitRecovery['state']): HomeGitRecovery[] => [
+      {
+        remoteId: 'remote-1',
+        pcName: 'pc',
+        createdAt: Date.parse(time),
+        time: backup,
+        state,
+        refs: [branch, tag],
+        stagedSkipped: undefined,
+      },
+    ];
 
     // The service contract combines the coordinator record, recovery marker and live refs.
     it.each([
@@ -130,29 +154,79 @@ describe('RemoteOperationsService.gitOwnerStatus', () => {
       ['recovered', reclaim, 'recovered', refs, undefined, [recovered]],
       ['staged conflicts', reclaim, 'recovered', refs, 'conflicts', [`${recovered} ${staged}`]],
       ['refs deleted', reclaim, 'recovered', [], undefined, []],
-      ['no forced reclaim', undefined, 'recovered', refs, undefined, []],
+      ['a regular reclaim, recovered', undefined, 'recovered', refs, undefined, [regularRecovered]],
+      ['a regular reclaim, pending', undefined, 'pending', [], undefined, [regularPending]],
+      ['a regular reclaim, refs deleted', undefined, 'recovered', [], undefined, []],
     ] as const)(
       'reports the warning for %s',
       async (_case, forcedReclaim, state, refs, stagedSkipped, warnings) => {
         const { service } = serviceFor({
           status: jest.fn().mockResolvedValue({ ...record, homeWrites: {}, forcedReclaim }),
-          recoveries: [
-            {
-              remoteId: 'remote-1',
-              pcName: 'pc',
-              createdAt: Date.parse(time),
-              time: backup,
-              state,
-              refs: [branch, tag],
-              stagedSkipped,
-            },
-          ],
+          recoveries: [{ ...recoveries(state)[0], stagedSkipped }],
           liveRefs: [...refs],
         });
 
         expect((await service.gitOwnerStatus('project-1')).warnings).toEqual(warnings);
       },
     );
+
+    it('gives the binding list the recovered refs of a regular reclaim', async () => {
+      const { recovery } = serviceFor({
+        status: jest.fn().mockResolvedValue({ ...record, homeWrites: {} }),
+        recoveries: recoveries('recovered'),
+        liveRefs: [...refs],
+      });
+
+      await expect(recovery.warning('project-1', 'remote-1')).resolves.toBe(regularRecovered);
+    });
+
+    it('shows the saved index path when no refs were recovered', async () => {
+      const { service } = serviceFor({
+        status: jest.fn().mockResolvedValue({ ...record, homeWrites: {} }),
+        recoveries: [{ ...recoveries('nothing')[0], refs: [], stagedSkipped: 'unreadable' }],
+      });
+
+      expect((await service.gitOwnerStatus('project-1')).warnings).toEqual([
+        `Git could not recover the staged changes saved in /home/devchain/.devchain/backups/git/project-1/${backup}/index.`,
+      ]);
+    });
+
+    it('reports the recovered refs when the VM record cannot be read', async () => {
+      const { service, recovery } = serviceFor({
+        status: jest.fn().mockRejectedValue(new Error('offline')),
+        recoveries: recoveries('recovered'),
+        liveRefs: [...refs],
+      });
+
+      expect((await service.gitOwnerStatus('project-1')).warnings).toContain(regularRecovered);
+      await expect(recovery.warning('project-1', 'remote-1')).resolves.toBe(regularRecovered);
+    });
+
+    describe("another VM's recovered refs", () => {
+      const other = 'refs/heads/devchain-recovered/pc-2026-10-01T00-00-00-000Z/feature';
+      const previousVm = { ...recoveries('recovered')[0], remoteId: 'remote-0', refs: [other] };
+
+      it('give a new VM no warning', async () => {
+        const { service, recovery } = serviceFor({
+          status: jest.fn().mockResolvedValue({ ...record, homeWrites: {} }),
+          recoveries: [previousVm],
+          liveRefs: [other],
+        });
+
+        expect((await service.gitOwnerStatus('project-1')).warnings).toEqual([]);
+        await expect(recovery.warning('project-1', 'remote-1')).resolves.toBeUndefined();
+      });
+
+      it("stay out of this VM's warning", async () => {
+        const { recovery } = serviceFor({
+          status: jest.fn().mockResolvedValue({ ...record, homeWrites: {} }),
+          recoveries: [...recoveries('recovered'), previousVm],
+          liveRefs: [...refs, other],
+        });
+
+        await expect(recovery.warning('project-1', 'remote-1')).resolves.toBe(regularRecovered);
+      });
+    });
   });
 
   describe('stuck home writes', () => {
@@ -309,9 +383,8 @@ describe('RemoteOperationsService.detach', () => {
     getProject: jest.Mock;
     listRemoteOperations: jest.Mock;
     getRemoteOperation: jest.Mock;
-    updateRemoteOperation: jest.Mock;
   };
-  let runner: { whenIdle: jest.Mock; supersede: jest.Mock; start: jest.Mock };
+  let runner: { whenIdle: jest.Mock; start: jest.Mock };
   let service: RemoteOperationsService;
 
   beforeEach(() => {
@@ -327,26 +400,13 @@ describe('RemoteOperationsService.detach', () => {
         calls.push(`read ${id}`);
         return structuredClone(rows.get(id));
       }),
-      updateRemoteOperation: jest.fn(async (id: string, data: Partial<RemoteOperation>) => {
-        const row = { ...rows.get(id)!, ...data };
-        rows.set(id, row);
-        return row;
-      }),
     };
     runner = {
       whenIdle: jest.fn(async (id: string) => void calls.push(`idle ${id}`)),
-      supersede: jest.fn(async (row: RemoteOperation, details: Record<string, unknown>) => {
-        calls.push(`supersede ${row.id}`);
-        const cancelled = {
-          ...row,
-          state: 'cancelled' as const,
-          details: { ...row.details, ...details },
-        };
-        rows.set(row.id, cancelled);
-        return cancelled;
-      }),
-      start: jest.fn(async (input: { kind: string; details: Record<string, unknown> }) => {
-        const open = [...rows.values()].find((row) => ['running', 'failed'].includes(row.state));
+      start: jest.fn(async (input: Omit<CreateRemoteOperation, 'steps'>) => {
+        const open = [...rows.values()].find(
+          (row) => row.id !== input.supersedes?.id && ['running', 'failed'].includes(row.state),
+        );
         if (open) throw new ConflictError('open', { code: 'REMOTE_OPERATION_IN_PROGRESS' });
         calls.push(`start ${input.kind}`);
         const detach = operation({
@@ -355,6 +415,19 @@ describe('RemoteOperationsService.detach', () => {
           state: 'running',
           details: input.details,
         });
+        if (input.supersedes) {
+          const prior = rows.get(input.supersedes.id)!;
+          rows.set(prior.id, {
+            ...prior,
+            state: 'cancelled',
+            details: {
+              ...prior.details,
+              ...input.supersedes.details,
+              supersededAt: new Date().toISOString(),
+              supersededBy: detach.id,
+            },
+          });
+        }
         rows.set(detach.id, detach);
         return detach;
       }),
@@ -380,7 +453,9 @@ describe('RemoteOperationsService.detach', () => {
     const detach = await service.detach('remote-1', 'project-1', false);
 
     expect(detach).toMatchObject({ id: 'op-detach', details: { force: false } });
-    expect(runner.supersede).not.toHaveBeenCalled();
+    expect(runner.start).toHaveBeenCalledWith(
+      expect.not.objectContaining({ supersedes: expect.anything() }),
+    );
   });
 
   it.each([false, true])(
@@ -390,12 +465,7 @@ describe('RemoteOperationsService.detach', () => {
 
       const detach = await service.detach('remote-1', 'project-1', force);
 
-      expect(calls).toEqual([
-        'idle op-attach',
-        'read op-attach',
-        'supersede op-attach',
-        'start detach',
-      ]);
+      expect(calls).toEqual(['idle op-attach', 'read op-attach', 'start detach']);
       expect(detach.details).toEqual({ force });
       expect(rows.get('op-attach')).toMatchObject({
         state: 'cancelled',
@@ -417,7 +487,6 @@ describe('RemoteOperationsService.detach', () => {
       details: { code: 'REMOTE_OPERATION_IN_PROGRESS', operationId: 'op-attach' },
     });
     expect(calls).toEqual(['idle op-attach', 'read op-attach']);
-    expect(runner.supersede).not.toHaveBeenCalled();
     expect(runner.start).not.toHaveBeenCalled();
   });
 
@@ -431,7 +500,7 @@ describe('RemoteOperationsService.detach', () => {
       message: expect.stringContaining('cancel it instead'),
       details: { code: 'REMOTE_OPERATION_IN_PROGRESS', operationId: 'op-attach' },
     });
-    expect(runner.supersede).not.toHaveBeenCalled();
+    expect(runner.start).not.toHaveBeenCalled();
     expect(rows.get('op-attach')?.state).toBe('failed');
   });
 
@@ -444,7 +513,15 @@ describe('RemoteOperationsService.detach', () => {
         backups: [{ side: 'vm', kind: 'code', path: '/backup' }],
         replaced: { count: 2, sample: ['changed'] },
       };
-      rows.set('op-old', operation({ id: 'op-old', kind, steps: [], details: { forceSync } }));
+      rows.set(
+        'op-old',
+        operation({
+          id: 'op-old',
+          kind,
+          steps: [],
+          details: { forceSync, gitAdmissionClosed: true },
+        }),
+      );
 
       await expect(service.detach('remote-1', 'project-1', false)).rejects.toMatchObject({
         details: { code: 'REMOTE_OPERATION_IN_PROGRESS', operationId: 'op-old' },
@@ -452,9 +529,10 @@ describe('RemoteOperationsService.detach', () => {
       const detach = await service.detach('remote-1', 'project-1', true);
 
       expect(detach.id).toBe('op-detach');
+      expect(detach.details.gitAdmissionClosed).toBe(true);
       expect(rows.get('op-old')).toMatchObject({
         state: 'cancelled',
-        details: { forceSync, supersededBy: 'op-detach' },
+        details: { forceSync, gitAdmissionClosed: false, supersededBy: 'op-detach' },
       });
     },
   );
@@ -466,7 +544,6 @@ describe('RemoteOperationsService.detach', () => {
       details: { code: 'REMOTE_OPERATION_IN_PROGRESS' },
     });
     expect(runner.whenIdle).not.toHaveBeenCalled();
-    expect(runner.supersede).not.toHaveBeenCalled();
   });
 });
 

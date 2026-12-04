@@ -6,8 +6,7 @@ import { STORAGE_SERVICE, type StorageService } from '../../storage/interfaces/s
 import type { Project } from '../../storage/models/domain.models';
 import { ProjectRegistryImportService } from '../services/project-registry-import.service';
 import { ProjectTemplateUpgradeService } from '../services/project-template-upgrade.service';
-import { ConflictException, HttpStatus, NotFoundException } from '@nestjs/common';
-import { HTTP_CODE_METADATA } from '@nestjs/common/constants';
+import { NotFoundException } from '@nestjs/common';
 import { resetEnvConfig } from '../../../common/config/env.config';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../storage/db/schema';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
@@ -32,7 +31,6 @@ describe('ProjectsController', () => {
       | 'deleteProject'
       | 'listAgentProfiles'
       | 'listAllProfileProviderConfigs'
-      | 'listAgents'
     >
   >;
   let projectsService: jest.Mocked<
@@ -47,8 +45,6 @@ describe('ProjectsController', () => {
       | 'deleteProject'
       | 'getTemplateManifestForProject'
       | 'getBundledUpgradesForProjects'
-      | 'doesProjectMatchPreset'
-      | 'applyPreset'
     >
   >;
   let templateUpgradeService: jest.Mocked<
@@ -67,12 +63,6 @@ describe('ProjectsController', () => {
       | 'getAllProjectTemplateMetadataMap'
       | 'clearProjectTemplateMetadata'
       | 'clearProjectPresets'
-      | 'getProjectPresets'
-      | 'getProjectActivePreset'
-      | 'setProjectActivePreset'
-      | 'createProjectPreset'
-      | 'updateProjectPreset'
-      | 'deleteProjectPreset'
     >
   >;
 
@@ -91,7 +81,6 @@ describe('ProjectsController', () => {
         .fn()
         .mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
       listAllProfileProviderConfigs: jest.fn().mockResolvedValue([]),
-      listAgents: jest.fn().mockResolvedValue({ items: [], total: 0, limit: 1000, offset: 0 }),
     };
 
     projectsService = {
@@ -104,8 +93,6 @@ describe('ProjectsController', () => {
       deleteProject: jest.fn(),
       getTemplateManifestForProject: jest.fn(),
       getBundledUpgradesForProjects: jest.fn().mockReturnValue(new Map()),
-      doesProjectMatchPreset: jest.fn(),
-      applyPreset: jest.fn(),
     };
 
     templateUpgradeService = {
@@ -125,12 +112,6 @@ describe('ProjectsController', () => {
       getAllProjectTemplateMetadataMap: jest.fn().mockReturnValue(new Map()),
       clearProjectTemplateMetadata: jest.fn(),
       clearProjectPresets: jest.fn(),
-      getProjectPresets: jest.fn().mockReturnValue([]),
-      getProjectActivePreset: jest.fn().mockReturnValue(null),
-      setProjectActivePreset: jest.fn(),
-      createProjectPreset: jest.fn().mockResolvedValue(undefined),
-      updateProjectPreset: jest.fn().mockResolvedValue(undefined),
-      deleteProjectPreset: jest.fn().mockResolvedValue(undefined),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -185,21 +166,6 @@ describe('ProjectsController', () => {
   // Legacy POST /api/projects removed; creation is template-only now.
 
   describe('template upgrade endpoints', () => {
-    it('returns HTTP 200 for result-envelope POST endpoints', () => {
-      expect(
-        Reflect.getMetadata(HTTP_CODE_METADATA, ProjectsController.prototype.upgradeTemplate),
-      ).toBe(HttpStatus.OK);
-      expect(
-        Reflect.getMetadata(
-          HTTP_CODE_METADATA,
-          ProjectsController.prototype.previewTemplateUpgrade,
-        ),
-      ).toBe(HttpStatus.OK);
-      expect(
-        Reflect.getMetadata(HTTP_CODE_METADATA, ProjectsController.prototype.restoreTemplateBackup),
-      ).toBe(HttpStatus.OK);
-    });
-
     it('validates and forwards every upgrade wizard selection', async () => {
       templateUpgradeService.upgradeProject!.mockResolvedValue({
         success: true,
@@ -237,17 +203,6 @@ describe('ProjectsController', () => {
         teamOverrides: body.teamOverrides,
         statusMappings: body.statusMappings,
       });
-    });
-
-    it('rejects presetName together with agentOverrides', async () => {
-      await expect(
-        controller.upgradeTemplate('p1', {
-          targetVersion: '2.0.0',
-          presetName: 'Balanced',
-          agentOverrides: [{ agentName: 'Coder', providerConfigName: 'Claude Default' }],
-        }),
-      ).rejects.toThrow('Provide either presetName or agentOverrides, but not both');
-      expect(templateUpgradeService.upgradeProject).not.toHaveBeenCalled();
     });
 
     it('throws NotFoundException when restore backup belongs to another project', async () => {
@@ -775,19 +730,6 @@ describe('ProjectsController', () => {
       ).rejects.toThrow('Duplicate teamName in teamOverrides');
     });
 
-    it('rejects when presetName and agentOverrides are both provided (400)', async () => {
-      await expect(
-        controller.createProjectFromTemplate({
-          name: 'New',
-          rootPath: '/tmp/new',
-          slug: 'my-template',
-          presetName: 'default',
-          agentOverrides: [{ agentName: 'Coder', providerConfigName: 'claude-config' }],
-        }),
-      ).rejects.toThrow('Provide either presetName or agentOverrides, but not both');
-      expect(projectsService.createFromTemplate).not.toHaveBeenCalled();
-    });
-
     it('accepts selectedProviderNames and normalizes them to lowercase', async () => {
       const mockResult = {
         success: true,
@@ -969,16 +911,6 @@ describe('ProjectsController', () => {
       expect(payload.agents).toEqual([{ name: 'Coder' }]);
     });
 
-    it('rejects when presetName and agentOverrides are both provided (400)', async () => {
-      await expect(
-        controller.importProject('p1', undefined, {
-          presetName: 'default',
-          agentOverrides: [{ agentName: 'Coder', providerConfigName: 'claude-config' }],
-        } as unknown as Record<string, unknown>),
-      ).rejects.toThrow('Provide either presetName or agentOverrides, but not both');
-      expect(projectsService.importProject).not.toHaveBeenCalled();
-    });
-
     it('validates, forwards, and strips presetName from the template payload', async () => {
       projectsService.importProject.mockResolvedValue({
         success: true,
@@ -1012,393 +944,6 @@ describe('ProjectsController', () => {
       // Stripped from the ExportSchema-bound payload (would otherwise be swallowed by `...payload`).
       expect(payload.selectedProviderNames).toBeUndefined();
       expect(payload.agents).toEqual([{ name: 'Coder' }]);
-    });
-  });
-
-  describe('GET /api/projects/:id/presets', () => {
-    beforeEach(() => {
-      // Add preset method to settings service mock
-      settingsService.getProjectPresets = jest.fn();
-      settingsService.getProjectActivePreset = jest.fn();
-      settingsService.setProjectActivePreset = jest.fn();
-      projectsService.doesProjectMatchPreset = jest.fn();
-    });
-
-    it('returns stored presets for project', async () => {
-      const presets = [
-        {
-          name: 'default',
-          description: 'Default configuration',
-          agentConfigs: [
-            { agentName: 'Coder', providerConfigName: 'claude-config' },
-            { agentName: 'Reviewer', providerConfigName: 'agy-config' },
-          ],
-        },
-        {
-          name: 'minimal',
-          description: null,
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'basic-config' }],
-        },
-      ];
-
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      settingsService.getProjectPresets.mockReturnValue(presets);
-      settingsService.getProjectActivePreset.mockReturnValue(null);
-
-      const result = await controller.getProjectPresets('p1');
-
-      expect(result).toEqual({ presets, activePreset: null });
-      expect(settingsService.getProjectPresets).toHaveBeenCalledWith('p1');
-    });
-
-    it('returns activePreset when set and matches current config', async () => {
-      const presets = [
-        {
-          name: 'default',
-          description: 'Default configuration',
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'claude-config' }],
-        },
-      ];
-
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      settingsService.getProjectPresets.mockReturnValue(presets);
-      settingsService.getProjectActivePreset.mockReturnValue('default');
-      projectsService.doesProjectMatchPreset.mockResolvedValue(true);
-
-      const result = await controller.getProjectPresets('p1');
-
-      expect(result).toEqual({ presets, activePreset: 'default' });
-      expect(projectsService.doesProjectMatchPreset).toHaveBeenCalledWith('p1', presets[0]);
-      expect(settingsService.setProjectActivePreset).not.toHaveBeenCalled();
-    });
-
-    it('returns null activePreset when drifted (config no longer matches)', async () => {
-      const presets = [
-        {
-          name: 'default',
-          description: 'Default configuration',
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'claude-config' }],
-        },
-      ];
-
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      settingsService.getProjectPresets.mockReturnValue(presets);
-      settingsService.getProjectActivePreset.mockReturnValue('default');
-      projectsService.doesProjectMatchPreset.mockResolvedValue(
-        false, // Drifted
-      );
-
-      const result = await controller.getProjectPresets('p1');
-
-      expect(result).toEqual({ presets, activePreset: null });
-      expect(settingsService.setProjectActivePreset).toHaveBeenCalledWith('p1', null);
-    });
-
-    it('returns null activePreset when stored preset no longer exists', async () => {
-      const presets = [
-        {
-          name: 'other-preset',
-          description: 'Other configuration',
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'claude-config' }],
-        },
-      ];
-
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      settingsService.getProjectPresets.mockReturnValue(presets);
-      settingsService.getProjectActivePreset.mockReturnValue(
-        'default', // This preset no longer exists in the presets array
-      );
-
-      const result = await controller.getProjectPresets('p1');
-
-      expect(result).toEqual({ presets, activePreset: null });
-      expect(settingsService.setProjectActivePreset).toHaveBeenCalledWith('p1', null);
-      expect(projectsService.doesProjectMatchPreset).not.toHaveBeenCalled();
-    });
-
-    it('canonicalizes activePreset when stored name differs only in case (regression)', async () => {
-      const presets = [
-        {
-          name: 'MyPreset',
-          description: 'Default configuration',
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'claude-config' }],
-        },
-      ];
-
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      settingsService.getProjectPresets.mockReturnValue(presets);
-      settingsService.getProjectActivePreset.mockReturnValue(
-        'mypreset', // Stored as lowercase
-      );
-      projectsService.doesProjectMatchPreset.mockResolvedValue(true);
-
-      const result = await controller.getProjectPresets('p1');
-
-      // Should canonicalize to the preset's actual name
-      expect(result).toEqual({ presets, activePreset: 'MyPreset' });
-      expect(settingsService.setProjectActivePreset).toHaveBeenCalledWith('p1', 'MyPreset');
-    });
-  });
-
-  describe('POST /api/projects/:id/presets/apply', () => {
-    beforeEach(() => {
-      // Add preset method to settings service mock
-      settingsService.getProjectPresets = jest.fn();
-      projectsService.applyPreset = jest.fn();
-    });
-
-    it('applies preset and returns updated agents', async () => {
-      const projectId = 'p1';
-      const presetName = 'default';
-
-      storage.getProject.mockResolvedValue(makeProject({ id: projectId }));
-
-      const presets = [
-        {
-          name: presetName,
-          description: 'Default configuration',
-          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'claude-config' }],
-        },
-      ];
-      settingsService.getProjectPresets.mockReturnValue(presets);
-
-      const applyResult = { applied: 1, warnings: [], teamsApplied: 0 };
-      projectsService.applyPreset.mockResolvedValue(applyResult);
-
-      const updatedAgents = [
-        {
-          id: 'agent-1',
-          projectId,
-          isProjectOwner: false,
-          disabled: false,
-          profileId: 'profile-1',
-          providerConfigId: 'config-1',
-          modelOverride: null,
-          effortOverride: null,
-          name: 'Coder',
-          description: null,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-      ];
-      storage.listAgents.mockResolvedValue({
-        items: updatedAgents,
-        total: 1,
-        limit: 1000,
-        offset: 0,
-      });
-
-      const result = await controller.applyPreset(projectId, { presetName });
-
-      expect(result).toEqual({
-        applied: 1,
-        teamsApplied: 0,
-        warnings: [],
-        agents: updatedAgents,
-      });
-      expect(projectsService.applyPreset).toHaveBeenCalledWith(projectId, presetName);
-    });
-
-    it('returns warnings when preset application has partial success', async () => {
-      const projectId = 'p1';
-      const presetName = 'default';
-
-      storage.getProject.mockResolvedValue(makeProject({ id: projectId }));
-
-      const presets = [
-        {
-          name: presetName,
-          agentConfigs: [{ agentName: 'MissingAgent', providerConfigName: 'config' }],
-        },
-      ];
-      settingsService.getProjectPresets.mockReturnValue(presets);
-
-      const applyResult = {
-        applied: 0,
-        warnings: ['Agent "MissingAgent" not found in project'],
-        teamsApplied: 0,
-      };
-      projectsService.applyPreset.mockResolvedValue(applyResult);
-
-      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 1000, offset: 0 });
-
-      const result = await controller.applyPreset(projectId, { presetName });
-
-      expect(result.warnings).toContain('Agent "MissingAgent" not found in project');
-    });
-  });
-
-  describe('POST /api/projects/:id/presets', () => {
-    const createProjectPresetMock = jest.fn().mockResolvedValue(undefined);
-
-    beforeEach(() => {
-      createProjectPresetMock.mockClear();
-      settingsService.createProjectPreset = createProjectPresetMock;
-      settingsService.getProjectPresets = jest.fn();
-    });
-
-    const validPreset = {
-      name: 'My Preset',
-      description: 'A test preset',
-      agentConfigs: [
-        { agentName: 'Coder', providerConfigName: 'claude-config' },
-        { agentName: 'Reviewer', providerConfigName: 'agy-config' },
-      ],
-    };
-
-    it('throws ConflictException when name already exists', async () => {
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      const createError = new Error(
-        'Preset with name "My Preset" already exists (case-insensitive)',
-      );
-      createProjectPresetMock.mockRejectedValue(createError);
-
-      let error: Error | undefined;
-      try {
-        await controller.createPreset('p1', validPreset);
-      } catch (e) {
-        error = e as Error;
-      }
-
-      expect(error).toBeInstanceOf(ConflictException);
-    });
-  });
-
-  describe('PATCH /api/projects/:id/presets', () => {
-    const updateProjectPresetMock = jest.fn().mockResolvedValue(undefined);
-    const getProjectPresetsMock = jest.fn().mockReturnValue([]);
-
-    beforeEach(() => {
-      updateProjectPresetMock.mockClear();
-      getProjectPresetsMock.mockClear();
-      settingsService.updateProjectPreset = updateProjectPresetMock;
-      settingsService.getProjectPresets = getProjectPresetsMock;
-    });
-
-    it('updates preset name', async () => {
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      const updatedPresets = [
-        { name: 'Renamed Preset', description: 'Original description', agentConfigs: [] },
-      ];
-      getProjectPresetsMock.mockReturnValue(updatedPresets);
-
-      const result = await controller.updatePreset('p1', {
-        presetName: 'existing preset',
-        updates: { name: 'Renamed Preset' },
-      });
-
-      expect(result?.name).toBe('Renamed Preset');
-      expect(updateProjectPresetMock).toHaveBeenCalledWith('p1', 'existing preset', {
-        name: 'Renamed Preset',
-      });
-    });
-
-    it('updates agent configs', async () => {
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      const updatedPresets = [
-        {
-          name: 'Existing Preset',
-          description: 'Original description',
-          agentConfigs: [
-            { agentName: 'Coder', providerConfigName: 'new-config' },
-            { agentName: 'Reviewer', providerConfigName: 'review-config' },
-          ],
-        },
-      ];
-      getProjectPresetsMock.mockReturnValue(updatedPresets);
-
-      const result = await controller.updatePreset('p1', {
-        presetName: 'Existing Preset',
-        updates: {
-          agentConfigs: [
-            { agentName: 'Coder', providerConfigName: 'new-config' },
-            { agentName: 'Reviewer', providerConfigName: 'review-config' },
-          ],
-        },
-      });
-
-      expect(result?.agentConfigs).toHaveLength(2);
-    });
-
-    it('throws ConflictException when new name already exists', async () => {
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      const conflictError = new Error('Preset with name "Other Preset" already exists');
-      updateProjectPresetMock.mockRejectedValue(conflictError);
-
-      let error: Error | undefined;
-      try {
-        await controller.updatePreset('p1', {
-          presetName: 'Existing Preset',
-          updates: { name: 'Other Preset' },
-        });
-      } catch (e) {
-        error = e as Error;
-      }
-
-      expect(error).toBeInstanceOf(ConflictException);
-    });
-
-    it('throws NotFoundException when preset not found', async () => {
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      const notFoundError = new Error('Preset "Nonexistent" not found');
-      updateProjectPresetMock.mockRejectedValue(notFoundError);
-
-      let error: Error | undefined;
-      try {
-        await controller.updatePreset('p1', {
-          presetName: 'Nonexistent',
-          updates: { name: 'New Name' },
-        });
-      } catch (e) {
-        error = e as Error;
-      }
-
-      expect(error).toBeInstanceOf(NotFoundException);
-    });
-  });
-
-  describe('DELETE /api/projects/:id/presets', () => {
-    const deleteProjectPresetMock = jest.fn().mockResolvedValue(undefined);
-
-    beforeEach(() => {
-      deleteProjectPresetMock.mockClear();
-      settingsService.deleteProjectPreset = deleteProjectPresetMock;
-    });
-
-    it('deletes preset by name', async () => {
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      settingsService.deleteProjectPreset.mockResolvedValue(undefined);
-
-      const result = await controller.deletePreset('p1', {
-        presetName: 'My Preset',
-      });
-
-      expect(result).toEqual({ deleted: true });
-      expect(settingsService.deleteProjectPreset).toHaveBeenCalledWith('p1', 'My Preset');
-    });
-
-    it('deletes preset case-insensitively', async () => {
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      settingsService.deleteProjectPreset.mockResolvedValue(undefined);
-
-      await controller.deletePreset('p1', { presetName: 'my preset' });
-
-      expect(settingsService.deleteProjectPreset).toHaveBeenCalledWith('p1', 'my preset');
-    });
-
-    it('throws NotFoundException when preset not found', async () => {
-      storage.getProject.mockResolvedValue(makeProject({ id: 'p1' }));
-      const notFoundError = new Error('Preset "Nonexistent" not found');
-      deleteProjectPresetMock.mockRejectedValue(notFoundError);
-
-      let error: Error | undefined;
-      try {
-        await controller.deletePreset('p1', { presetName: 'Nonexistent' });
-      } catch (e) {
-        error = e as Error;
-      }
-
-      expect(error).toBeInstanceOf(NotFoundException);
     });
   });
 });

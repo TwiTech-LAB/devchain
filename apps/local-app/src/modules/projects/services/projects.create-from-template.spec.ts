@@ -2,9 +2,8 @@ import { createTestDatabase } from '../../../common/test/test-database.helper';
 /**
  * ProjectsService.createFromTemplate — behavior suite (real in-memory storage).
  *
- * Rearchitected for Task 8: the create path no longer calls the (deleted)
- * `storage.createProjectWithTemplate`. It now runs `storage.runInTransaction` →
- * `createProjectShell` + the template-codec pipeline (real per-entity storage methods),
+ * The create path opens a synchronous transaction for the project shell and the
+ * template codecs that write through it.
  * then post-tx codecs (watchers, subscribers, teams, scheduledEpics, projectSettings,
  * presets, providerSettings, providerModels, providerEfforts), then template metadata +
  * preset application.
@@ -34,17 +33,10 @@ import { ValidationError, NotFoundError } from '../../../common/errors/error-typ
 import { createFromTemplateWithHelper } from '../helpers/template-loader';
 import { computeFamilyAlternativesFromStorage } from '../helpers/profile-mapping.helpers';
 import {
-  applyAgentConfigs,
-  applyPresetWithHelper,
+  applyAgentConfigsInTransaction,
+  applyPresetInTransaction,
   type ApplyPresetNameMaps,
 } from '../helpers/project-presets.helpers';
-import {
-  applyProjectSettingsWithHelper,
-  createSubscribersFromPayloadWithHelper,
-  createWatchersFromPayloadWithHelper,
-  normalizeProfileOptions,
-} from '../helpers/project-runtime.helpers';
-import { deriveSlugFromPath } from '../helpers/template-file.helpers';
 import { getNextRunAt } from '../../scheduled-epics/helpers/cron-helpers';
 
 jest.mock('../../../common/logging/logger', () => ({
@@ -86,6 +78,18 @@ function teamsAdapter(teamsStore: TeamsStore) {
       };
     },
     getTeam: (id: string) => teamsStore.getTeam(id),
+    getTeamSync: (id: string) => teamsStore.getTeamSync(id),
+    listTeamsSync: teamsStore.listTeamsSync.bind(teamsStore),
+    createTeamInTransaction: teamsStore.createTeamInTransaction.bind(teamsStore),
+    applyPresetTeamSelectionsInTransaction: (
+      id: string,
+      profileConfigSelections: NonNullable<
+        Parameters<TeamsStore['updateTeam']>[1]['profileConfigSelections']
+      >,
+    ) =>
+      teamsStore.runTeamSavepoint(() =>
+        teamsStore.updateTeamInTransaction(id, { profileConfigSelections }),
+      ),
     updateTeam: (id: string, data: Parameters<TeamsStore['updateTeam']>[1]) =>
       teamsStore.updateTeam(id, data),
     createTeam: (data: Parameters<TeamsStore['createTeam']>[0]) => teamsStore.createTeam(data),
@@ -146,16 +150,16 @@ interface DepsBundle {
  */
 function buildDeps(h: Harness, unified: UnifiedMock): DepsBundle {
   const adapter = teamsAdapter(h.teamsStore);
-  const createTeam = jest.fn((data: Parameters<typeof adapter.createTeam>[0]) =>
-    adapter.createTeam(data),
+  const createTeam = jest.fn((data: Parameters<typeof adapter.createTeamInTransaction>[0]) =>
+    adapter.createTeamInTransaction(data),
   );
   const deleteTeamsByIds = jest.fn((ids: string[]) => adapter.deleteTeamsByIds(ids));
-  const teamsService = { ...adapter, createTeam, deleteTeamsByIds };
+  const teamsService = { ...adapter, createTeamInTransaction: createTeam, deleteTeamsByIds };
 
   const createWatcher = jest.fn((data: Parameters<StorageService['createWatcher']>[0]) =>
-    h.storage.createWatcher(data),
+    h.storage.createWatcherInTransaction(data),
   );
-  const watchersService = { createWatcher };
+  const watchersService = { createWatcherInTransaction: createWatcher };
 
   const refreshScheduleWindow = jest.fn();
 
@@ -163,38 +167,29 @@ function buildDeps(h: Harness, unified: UnifiedMock): DepsBundle {
     storage: h.storage,
     settings: h.settings,
     unifiedTemplateService: unified,
-    deriveSlugFromPath,
     computeFamilyAlternatives: (profiles: never, agents: never, selected?: string[]) =>
       computeFamilyAlternativesFromStorage(h.storage, profiles, agents, undefined, selected),
-    normalizeProfileOptions,
-    applyProjectSettings: (
-      projectId: string,
-      projectSettings: never,
-      maps: never,
-      archiveStatusId: string | null,
-    ) =>
-      applyProjectSettingsWithHelper(projectId, projectSettings, maps, archiveStatusId, h.settings),
-    createWatchersFromPayload: (projectId: string, watchers: never, maps: never) =>
-      createWatchersFromPayloadWithHelper(projectId, watchers, maps, watchersService as never),
-    createSubscribersFromPayload: (projectId: string, subscribers: never) =>
-      createSubscribersFromPayloadWithHelper(projectId, subscribers, h.storage),
     applyPreset: (
       projectId: string,
       presetName: string,
       nameMaps: ApplyPresetNameMaps,
       skipTeamNames: ReadonlySet<string>,
     ) =>
-      applyPresetWithHelper(
-        projectId,
-        presetName,
-        { storage: h.storage, settings: h.settings, teamsService },
-        nameMaps,
-        skipTeamNames,
+      h.storage.runInSyncTransaction(() =>
+        applyPresetInTransaction(
+          projectId,
+          presetName,
+          { storage: h.storage, settings: h.settings, teamsService },
+          nameMaps,
+          skipTeamNames,
+        ),
       ),
     applyAgentConfigs: (projectId: string, agentConfigs: never, nameMaps?: never) =>
-      applyAgentConfigs(projectId, agentConfigs, { storage: h.storage }, nameMaps),
+      h.storage.runInSyncTransaction(() =>
+        applyAgentConfigsInTransaction(projectId, agentConfigs, h.storage, nameMaps),
+      ),
     teamsService: teamsService as never,
-    watchersService: watchersService as never,
+    watchersService,
     scheduledEpicsRefresh: { refreshScheduleWindow },
     computeNextRunAt: getNextRunAt,
   };
@@ -285,6 +280,105 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
   // Validation & template loading.
   // -------------------------------------------------------------------------
   describe('validation & loading', () => {
+    it('refuses an unreadable settings map before creating the project row', async () => {
+      h.sqlite
+        .prepare(
+          "INSERT INTO settings (id, key, value, created_at, updated_at) VALUES ('bad-presets', 'projectPresets', '[]', '', '')",
+        )
+        .run();
+      const { deps } = buildDeps(h, bundledUnified(emptyTemplate()));
+      const listProjectIds = () => h.sqlite.prepare('SELECT id FROM projects ORDER BY id').all();
+      const before = listProjectIds();
+
+      await expect(
+        createFromTemplateWithHelper(
+          { name: 'Unreadable presets', rootPath: '/test/unreadable-presets', slug: 'empty' },
+          deps as never,
+        ),
+      ).rejects.toMatchObject({ statusCode: 400, code: 'PRESETS_UNREADABLE' });
+      expect(listProjectIds()).toEqual(before);
+    });
+
+    const promptId = '44444444-4444-4444-8444-444444444444';
+    const prompt = { title: 'Welcome', content: 'Start here' };
+
+    it.each([
+      {
+        label: 'a missing title',
+        template: { projectSettings: { initialPromptTitle: 'Missing' } },
+        resolves: false,
+      },
+      {
+        label: 'a missing ID and title',
+        template: { initialPrompt: { promptId, title: 'Missing' }, prompts: [prompt] },
+        resolves: false,
+      },
+      {
+        label: 'an explicit transferred ID',
+        template: {
+          initialPrompt: { promptId, title: 'Missing' },
+          prompts: [{ ...prompt, id: promptId }],
+        },
+        resolves: true,
+      },
+      {
+        label: 'a case-insensitive title fallback to a prompt without an export ID',
+        template: { initialPrompt: { promptId, title: 'WELCOME' }, prompts: [prompt] },
+        resolves: true,
+      },
+    ])('checks the unreadable initial-prompt map for $label', async ({ template, resolves }) => {
+      h.sqlite
+        .prepare(
+          "INSERT INTO settings (id, key, value, created_at, updated_at) VALUES ('bad-prompt-map', 'initialSessionPromptIds', '{', '', '')",
+        )
+        .run();
+      const { deps } = buildDeps(h, bundledUnified({ ...emptyTemplate(), ...template }));
+      const listProjects = () => h.sqlite.prepare('SELECT id FROM projects').all();
+      const before = listProjects();
+      const result = createFromTemplateWithHelper(
+        { name: 'Template with initial prompt', rootPath: '/test/prompt-map', slug: 'empty' },
+        deps as never,
+      );
+
+      if (resolves) {
+        await expect(result).rejects.toMatchObject({
+          statusCode: 400,
+          code: 'SETTINGS_UNREADABLE',
+        });
+        expect(listProjects()).toEqual(before);
+      } else {
+        await expect(result).resolves.toMatchObject({ success: true, initialPromptSet: false });
+        expect(listProjects()).toHaveLength(before.length + 1);
+      }
+      expect(
+        h.sqlite.prepare("SELECT value FROM settings WHERE id = 'bad-prompt-map'").get(),
+      ).toEqual({ value: '{' });
+    });
+
+    it('rejects duplicate normalized agent names before opening the create transaction', async () => {
+      const unified = bundledUnified(
+        claudeTemplate({
+          agents: [
+            { name: 'Coder', profileId: PROFILE_ID },
+            { name: ' CODER ', profileId: PROFILE_ID },
+          ],
+        }),
+      );
+      const { deps } = buildDeps(h, unified);
+      const transaction = jest.spyOn(h.storage, 'runInSyncTransaction');
+
+      await expect(
+        createFromTemplateWithHelper(
+          { name: 'Test Project', rootPath: '/test/duplicates', slug: 'duplicate-agents' },
+          deps as never,
+        ),
+      ).rejects.toMatchObject({
+        message: 'Template has duplicate agent names',
+        details: { duplicates: [' CODER '] },
+      });
+      expect(transaction).not.toHaveBeenCalled();
+    });
+
     it('throws ValidationError for invalid template content', async () => {
       const unified = bundledUnified({ invalid: 'content without required fields' } as AnyRec);
       const { deps } = buildDeps(h, unified);
@@ -414,7 +508,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
         ],
       });
       const { deps } = buildDeps(h, bundledUnified(template));
-      const createProjectShell = jest.spyOn(h.storage, 'createProjectShell');
+      const createProjectShell = jest.spyOn(h.storage, 'createProjectShellInTransaction');
 
       const result = await createFromTemplateWithHelper(
         { name: 'Unsafe Project', rootPath: '/test/unsafe', slug: 'unsafe' },
@@ -564,27 +658,6 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
         source: 'file',
         installedVersion: '2.0.0',
         registryUrl: null,
-      });
-    });
-
-    it('derives the slug from the filename when _manifest.slug is absent', async () => {
-      const unified = fileUnified(emptyTemplate(), null);
-      const { deps } = buildDeps(h, unified);
-
-      const result = (await createFromTemplateWithHelper(
-        {
-          name: 'Test Project',
-          rootPath: '/test',
-          templatePath: '/path/to/my-custom-template.json',
-        },
-        deps as never,
-      )) as AnyRec;
-
-      const meta = h.settings.getProjectTemplateMetadata((result.project as AnyRec).id as string);
-      expect(meta).toMatchObject({
-        templateSlug: 'my-custom-template',
-        source: 'file',
-        installedVersion: null,
       });
     });
 
@@ -1362,7 +1435,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
     const profileId2 = 'eeeeeeee-2222-4222-8222-222222222222';
     const fmAgentId = 'eeeeeeee-3333-4333-8333-333333333333';
 
-    it('reports which families need a mapping when the default provider is missing', async () => {
+    it('reports a family ready when its only installed variant substitutes for the default', async () => {
       await seedClaudeProvider(h); // codex is NOT installed
       const profiles = [
         { id: profileId1, name: 'Coder Codex', provider: { name: 'codex' }, familySlug: 'coder' },
@@ -1372,12 +1445,16 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const familyResult = await computeFamilyAlternativesFromStorage(h.storage, profiles, agents);
 
-      expect(familyResult.alternatives.some((alt) => !alt.defaultProviderAvailable)).toBe(true);
+      expect(familyResult.alternatives).toEqual([
+        expect.objectContaining({
+          familySlug: 'coder',
+          defaultProvider: 'claude',
+          defaultProviderAvailable: true,
+          availableProviders: ['claude'],
+        }),
+      ]);
       expect(familyResult.missingProviders).toContain('codex');
       expect(familyResult.canImport).toBe(true);
-      expect(familyResult.alternatives).toHaveLength(1);
-      expect(familyResult.alternatives[0].familySlug).toBe('coder');
-      expect(familyResult.alternatives[0].availableProviders).toContain('claude');
     });
 
     it('creates the remapped (claude, not codex) profile when a mapping is provided', async () => {

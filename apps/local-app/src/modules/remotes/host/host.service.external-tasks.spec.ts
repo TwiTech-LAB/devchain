@@ -22,13 +22,13 @@ const body = {
 function setup(claimed = true) {
   const storage = {
     getStatus: jest.fn(async () => ({ id: 'status-1', projectId: 'P', label: 'New' })),
-    getEpic: jest.fn(async () => ({ id: 'epic-1', projectId: 'P', version: 4 })),
-    updateEpic: jest.fn(async (_id: string, _data: unknown, _version: number, factory) =>
+    getEpicSync: jest.fn(() => ({ id: 'epic-1', projectId: 'P', version: 4 })),
+    updateEpicInTransaction: jest.fn((_id: string, _data: unknown, _version: number, factory) =>
       factory({ id: 'epic-1', projectId: 'P', parentId: null, version: 5, title: 'Epic' }),
     ),
-    runInTransaction: jest.fn((fn: () => Promise<unknown>) => fn()),
+    runInSyncTransaction: jest.fn(async (fn: () => unknown) => fn()),
     importHostedExternalTask: jest.fn(),
-    deleteExternalTaskLink: jest.fn(async () => ({
+    deleteExternalTaskLinkInTransaction: jest.fn(() => ({
       link: { id: 'link-1', sourceSnapshot: { remoteKey: 'ENG-1' } },
     })),
   };
@@ -66,7 +66,7 @@ describe('HostService external task routes', () => {
       expect((error as ConflictError).details).toMatchObject({ code: 'HOST_NOT_CLAIMED' });
     }
     expect(storage.importHostedExternalTask).not.toHaveBeenCalled();
-    expect(storage.deleteExternalTaskLink).not.toHaveBeenCalled();
+    expect(storage.deleteExternalTaskLinkInTransaction).not.toHaveBeenCalled();
   });
 
   it('refuses a status or epic of another project as not found', async () => {
@@ -77,7 +77,7 @@ describe('HostService external task routes', () => {
       NotFoundError,
     );
     expect(storage.importHostedExternalTask).not.toHaveBeenCalled();
-    expect(storage.deleteExternalTaskLink).not.toHaveBeenCalled();
+    expect(storage.deleteExternalTaskLinkInTransaction).not.toHaveBeenCalled();
   });
 
   it('announces epic.created after commit only for an epic the import created', async () => {
@@ -119,26 +119,36 @@ describe('HostService external task routes', () => {
   it('removes the exact link as a VM write and advances the epic version in the same transaction', async () => {
     const { service, storage, events } = setup();
     let inTransaction = false;
-    storage.runInTransaction.mockImplementation(async (fn: () => Promise<unknown>) => {
+    storage.runInSyncTransaction.mockImplementation(async (fn: () => unknown) => {
       inTransaction = true;
       try {
-        return await fn();
+        return fn();
       } finally {
         inTransaction = false;
       }
     });
     const seen: boolean[] = [];
-    storage.deleteExternalTaskLink.mockImplementation(async () => {
+    storage.deleteExternalTaskLinkInTransaction.mockImplementation(() => {
       seen.push(inTransaction);
       return { link: { id: 'link-1', sourceSnapshot: { remoteKey: 'ENG-1' } } };
     });
 
     await service.unlinkExternalTask('P', 'epic-1', 'link-1');
 
-    expect(storage.deleteExternalTaskLink).toHaveBeenCalledWith('epic-1', 'link-1', undefined, {
-      vmHosted: true,
-    });
-    expect(storage.updateEpic).toHaveBeenCalledWith('epic-1', {}, 4, expect.any(Function));
+    expect(storage.deleteExternalTaskLinkInTransaction).toHaveBeenCalledWith(
+      'epic-1',
+      'link-1',
+      undefined,
+      {
+        vmHosted: true,
+      },
+    );
+    expect(storage.updateEpicInTransaction).toHaveBeenCalledWith(
+      'epic-1',
+      {},
+      4,
+      expect.any(Function),
+    );
     expect(seen).toEqual([true]);
     expect(events.emitCommitted).toHaveBeenCalledWith({
       name: 'epic.updated',
@@ -152,11 +162,13 @@ describe('HostService external task routes', () => {
 
   it('leaves the version alone and announces nothing when the exact link is refused', async () => {
     const { service, storage, events } = setup();
-    storage.deleteExternalTaskLink.mockRejectedValue(new ConflictError('stale'));
+    storage.deleteExternalTaskLinkInTransaction.mockImplementation(() => {
+      throw new ConflictError('stale');
+    });
 
     await expect(service.unlinkExternalTask('P', 'epic-1', 'link-1')).rejects.toThrow('stale');
 
-    expect(storage.updateEpic).not.toHaveBeenCalled();
+    expect(storage.updateEpicInTransaction).not.toHaveBeenCalled();
     expect(events.emitCommitted).not.toHaveBeenCalled();
   });
 });

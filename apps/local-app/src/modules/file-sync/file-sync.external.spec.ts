@@ -12,7 +12,7 @@ import { dirname, join } from 'path';
 import { resetEnvConfig } from '../../common/config/env.config';
 import { fixtureTls, installFixtureTlsFront } from '../../common/test/tls-fixture';
 import { AllExceptionsFilter } from '../../common/filters/http-exception.filter';
-import { RemoteHostClient } from '../remotes/operations/remote-host.client';
+import { INITIAL_GIT_FENCE, RemoteHostClient } from '../remotes/operations/remote-host.client';
 import { DB_CONNECTION } from '../storage/db/db.provider';
 import { STORAGE_SERVICE } from '../storage/interfaces/storage.interface';
 import { FILE_SYNC_PATHS, type FileSyncPaths } from './file-sync-paths';
@@ -63,7 +63,11 @@ describeWithBinary(
         .overrideProvider(DB_CONNECTION)
         .useValue(drizzle(sqlite))
         .overrideProvider(STORAGE_SERVICE)
-        .useValue({ getProject: async (id: string) => ({ id, rootPath: `/srv/projects/${id}` }) })
+        .useValue({
+          getProject: async (id: string) => ({ id, rootPath: `/srv/projects/${id}` }),
+          listRemoteProjectBindings: async () => [],
+          listFrozenProjects: async () => [],
+        })
         .overrideProvider(FILE_SYNC_PATHS)
         .useValue(pathsFor(side))
         .compile();
@@ -199,16 +203,20 @@ describeWithBinary(
         ignores: ['*.lock'],
         paused: true,
       });
-      await client.syncFolders('r1', {
-        projectId: 'p1',
-        kind: 'git',
-        type: 'receiveonly',
-        peerDeviceId: homeDevice.deviceId,
-        ignores: ['*.lock'],
-        paused: true,
-      });
+      await client.syncFolders(
+        'r1',
+        {
+          projectId: 'p1',
+          kind: 'git',
+          type: 'receiveonly',
+          peerDeviceId: homeDevice.deviceId,
+          ignores: ['*.lock'],
+          paused: true,
+        },
+        INITIAL_GIT_FENCE,
+      );
       await home.updateFolder('git:p1', { paused: false });
-      await client.syncFolderType('r1', 'git:p1', { paused: false });
+      await client.syncFolderType('r1', 'git:p1', { paused: false }, INITIAL_GIT_FENCE);
       await home.waitForComplete('git:p1', {
         sender: () => home.status('git:p1', hostDevice.deviceId),
         receiver: () => client.syncStatus('r1', 'git:p1'),
@@ -254,7 +262,12 @@ describeWithBinary(
       await client.syncFolderType('r1', 'code:p1', { type: 'sendreceive' });
       const gitIgnores = ['*.lock', '/hooks', '/index'];
       await home.updateFolder('git:p1', { type: 'receiveonly', ignores: gitIgnores });
-      await client.syncFolderType('r1', 'git:p1', { type: 'sendonly', ignores: gitIgnores });
+      await client.syncFolderType(
+        'r1',
+        'git:p1',
+        { type: 'sendonly', ignores: gitIgnores },
+        INITIAL_GIT_FENCE,
+      );
       write('host', '.git/refs/heads/main', 'host commit');
       write('host', '.git/index', 'host index');
       write('host', '.git/hooks/pre-commit', 'host hook');

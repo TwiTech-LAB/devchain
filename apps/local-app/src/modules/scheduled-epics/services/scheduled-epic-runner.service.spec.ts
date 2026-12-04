@@ -92,6 +92,7 @@ function createMockStorage(): jest.Mocked<
     | 'listScheduledEpicRuns'
     | 'updateScheduledEpicRun'
     | 'updateScheduledEpicRuntimeState'
+    | 'advanceScheduledEpicCursor'
     | 'claimScheduledEpicRun'
   >
 > {
@@ -105,6 +106,7 @@ function createMockStorage(): jest.Mocked<
     listScheduledEpicRuns: jest.fn(),
     updateScheduledEpicRun: jest.fn(),
     updateScheduledEpicRuntimeState: jest.fn(),
+    advanceScheduledEpicCursor: jest.fn().mockResolvedValue(true),
     claimScheduledEpicRun: jest.fn(),
   };
 }
@@ -167,6 +169,8 @@ describe('ScheduledEpicRunnerService', () => {
       expect(epicsService.createEpicForProject).toHaveBeenCalledWith(
         'proj-1',
         expect.objectContaining({ title: expect.any(String) }),
+        undefined,
+        expect.any(Function),
       );
       expect(epicsService.createEpicForProject.mock.calls[0][1]).not.toHaveProperty('createdBy');
       expect(storage.updateScheduledEpicRun).toHaveBeenCalledWith(
@@ -230,9 +234,10 @@ describe('ScheduledEpicRunnerService', () => {
       await internals.processSchedule(schedule, now.toISOString());
 
       expect(storage.createScheduledEpicRun).not.toHaveBeenCalled();
-      expect(storage.updateScheduledEpicRuntimeState).toHaveBeenCalledWith(
+      expect(storage.advanceScheduledEpicCursor).toHaveBeenCalledWith(
         'sched-1',
-        expect.objectContaining({ nextRunAt: expect.any(String) }),
+        schedule,
+        expect.any(String),
       );
     });
 
@@ -572,18 +577,12 @@ describe('ScheduledEpicRunnerService', () => {
       const scan1Claims = storage.createScheduledEpicRun.mock.calls.length;
       expect(scan1Claims).toBeLessThanOrEqual(10);
 
-      const runtimeCalls = storage.updateScheduledEpicRuntimeState.mock.calls;
-      const lastRuntimeCall = runtimeCalls[runtimeCalls.length - 1];
-      const preservedNextRunAt = (lastRuntimeCall?.[1] as Record<string, unknown>)
-        ?.nextRunAt as string;
+      const preservedNextRunAt = storage.advanceScheduledEpicCursor.mock.lastCall?.[2];
 
-      expect(preservedNextRunAt).toBeDefined();
-      expect(new Date(preservedNextRunAt).getTime()).toBeLessThan(now.getTime());
+      expect(preservedNextRunAt).toEqual(expect.any(String));
+      expect(new Date(preservedNextRunAt!).getTime()).toBeLessThan(now.getTime());
 
       storage.createScheduledEpicRun.mockClear();
-      storage.updateScheduledEpicRuntimeState.mockImplementation(async (_id, data) =>
-        makeSchedule({ ...data } as Partial<ScheduledEpic>),
-      );
 
       const scan2Schedule = makeSchedule({
         ...schedule,

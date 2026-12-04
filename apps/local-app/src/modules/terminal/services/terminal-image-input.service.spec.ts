@@ -20,6 +20,7 @@ function fixture(provider = 'claude') {
   const registry = new TerminalSessionRegistry(undefined, prompt);
   const session = registry.create(gesture.sessionId, target.name);
   session.subscribe('writer');
+  session.claimAuthority('writer');
   const command = jest.fn(async ({ argv }: ProcessExecutorOptions) => {
     let stdout = '';
     if (argv.includes(';')) stdout = '%72 100 8 2\ncurrent draft';

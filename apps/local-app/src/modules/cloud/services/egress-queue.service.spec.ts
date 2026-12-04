@@ -246,6 +246,63 @@ describe('EgressQueueService', () => {
       expect(internals.queue.map((e) => e.payload.sourceEventId)).toEqual(['evt-1', 'evt-2']);
     });
 
+    it('sends each entry once when a send takes longer than the drain interval', async () => {
+      queue.onModuleDestroy();
+      jest.useFakeTimers();
+      const slow = new EgressQueueService(cloudSession, refreshGate, broadcaster);
+      try {
+        const seen: string[] = [];
+        const replies: Array<() => void> = [];
+        jest.spyOn(global, 'fetch').mockImplementation((_url, init) => {
+          seen.push(JSON.parse((init as RequestInit).body as string).sourceEventId);
+          return new Promise((resolve) =>
+            replies.push(() => resolve(new Response('{}', { status: 200 }))),
+          );
+        });
+        slow.enqueue(makePayload('evt-1'));
+        slow.enqueue(makePayload('evt-2'));
+
+        // Three drain ticks pass while the server holds the first send.
+        await jest.advanceTimersByTimeAsync(350);
+        expect(seen).toEqual(['evt-1']);
+        replies.shift()?.();
+        await jest.advanceTimersByTimeAsync(100);
+        replies.shift()?.();
+        await jest.advanceTimersByTimeAsync(100);
+
+        expect(seen).toEqual(['evt-1', 'evt-2']);
+        expect(slow.length).toBe(0);
+      } finally {
+        slow.onModuleDestroy();
+        jest.useRealTimers();
+      }
+    });
+
+    it.each([
+      ['a delivery', 200],
+      ['a terminal refusal', 400],
+    ])(
+      'keeps the next entry when an overflow drops the sending entry before %s',
+      async (_case, status) => {
+        let reply!: () => void;
+        jest.spyOn(global, 'fetch').mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              reply = () => resolve(new Response('{}', { status }));
+            }),
+        );
+        for (let i = 0; i < 1000; i++) queue.enqueue(makePayload(`evt-${i}`));
+
+        const sending = internals.drainOnce(); // evt-0 is in flight
+        queue.enqueue(makePayload('evt-1000')); // the overflow drops evt-0
+        reply();
+        await sending;
+
+        expect(queue.length).toBe(1000);
+        expect(internals.queue[0].payload.sourceEventId).toBe('evt-1');
+      },
+    );
+
     it('should cap queue at 1000 entries (overflow drops the OLDEST, in-process only)', () => {
       for (let i = 0; i < 1005; i++) {
         queue.enqueue(makePayload(`evt-${i}`));

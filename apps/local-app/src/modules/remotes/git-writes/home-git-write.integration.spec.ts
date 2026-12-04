@@ -12,6 +12,7 @@ import { AllExceptionsFilter } from '../../../common/filters/http-exception.filt
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { waitForValue } from '../../../common/test/two-instance.fixture';
 import { FileSyncService } from '../../file-sync/file-sync.service';
+import { FolderPairs } from '../sync/folder-pair';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { ChildProcessExecutor } from '../../terminal/services/process-executor/child-process-executor';
@@ -54,7 +55,7 @@ import { HomeGitRecoveryService } from './home-git-recovery.service';
   };
   const bindings = { get: jest.fn(), list: jest.fn() };
   const vm = {
-    owner: 'home',
+    owner: 'home' as const,
     generation: 2,
     homeName: 'PC',
     homeWrites: {},
@@ -68,6 +69,7 @@ import { HomeGitRecoveryService } from './home-git-recovery.service';
       controllers: [HomeGitWriteController],
       providers: [
         HomeGitWriteService,
+        FolderPairs,
         HomeGitWriteStore,
         { provide: HomeGitRecoveryService, useValue: { schedule: jest.fn() } },
         GitProcessIdentity,
@@ -124,7 +126,7 @@ import { HomeGitRecoveryService } from './home-git-recovery.service';
     files.status.mockResolvedValue({ sequence: 1 });
     files.remoteNeedThrough.mockResolvedValue([]);
     await openApp();
-    app.get(GitOwnerStore).remember('connected', { owner: 'home', generation: 2 });
+    app.get(GitOwnerStore).commitSettled('connected', vm);
   });
   afterEach(async () => {
     await app.close();

@@ -173,6 +173,101 @@ function resolutionAnnouncement(
   }
 }
 
+export function ExternalEstimatePendingAlert({
+  estimateLog,
+  sourceUrl,
+  onAnnounce,
+}: Pick<ExternalEstimateTimePanelProps, 'estimateLog' | 'sourceUrl' | 'onAnnounce'>) {
+  const state = estimateLog.state;
+  const pending = state?.pending;
+
+  useEffect(() => {
+    if (estimateLog.resolve.isSuccess && estimateLog.resolve.data) {
+      onAnnounce(resolutionAnnouncement(estimateLog.resolve.data.outcome));
+    }
+  }, [estimateLog.resolve.data, estimateLog.resolve.isSuccess, onAnnounce]);
+
+  if (!state || !pending) return null;
+
+  return (
+    <Alert variant="destructive">
+      <AlertTitle>{pendingTitle(state.pendingDisposition)}</AlertTitle>
+      <AlertDescription>
+        <p>
+          {pendingExplanation(
+            state.pendingDisposition,
+            state.canVerify,
+            pending.activityDate,
+            pending.deltaMinutes,
+          )}
+        </p>
+        {pending.resolution ? (
+          <p className="mt-2 text-xs">
+            Saved choice: {pending.resolution === 'logged' ? 'Mark logged' : 'Mark not logged'}.
+          </p>
+        ) : null}
+        <div className="mt-2 flex flex-wrap gap-2">
+          {state.canVerify ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() =>
+                estimateLog.resolveOperation(pending.operationId, 'verify', state.revision)
+              }
+              disabled={estimateLog.resolve.isPending}
+            >
+              {estimateLog.resolve.isPending ? 'Verifying…' : 'Verify'}
+            </Button>
+          ) : null}
+          {sourceUrl ? (
+            <Button asChild size="sm" variant="outline">
+              <a href={sourceUrl} target="_blank" rel="noreferrer">
+                Open in source <ExternalLink className="ml-1 h-3.5 w-3.5" aria-hidden="true" />
+              </a>
+            </Button>
+          ) : null}
+          {state.pendingDisposition === 'outcome_unknown' ||
+          state.pendingDisposition === 'manual_review' ? (
+            <>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  estimateLog.resolveOperation(pending.operationId, 'logged', state.revision)
+                }
+                disabled={estimateLog.resolve.isPending}
+              >
+                Mark logged
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  estimateLog.resolveOperation(pending.operationId, 'not_logged', state.revision)
+                }
+                disabled={estimateLog.resolve.isPending}
+              >
+                Mark not logged
+              </Button>
+            </>
+          ) : null}
+        </div>
+        {estimateLog.resolve.isError ? (
+          <p role="alert" className="mt-2 text-xs">
+            {getErrorMessage(
+              estimateLog.resolve.error,
+              'The estimate operation could not be resolved.',
+            )}
+          </p>
+        ) : null}
+      </AlertDescription>
+    </Alert>
+  );
+}
+
 export function ExternalEstimateTimePanel({
   focalEpicId,
   summary,
@@ -196,7 +291,6 @@ export function ExternalEstimateTimePanel({
   const currentMinutes = summary.totalMinutes;
   const loggedMinutes = state?.loggedMinutes ?? 0;
   const deltaMinutes = Math.max(0, currentMinutes - loggedMinutes);
-  const pending = state?.pending ?? null;
   const capturedDailyTotals = useMemo(() => groupItemsByDate(summary), [summary]);
 
   // The preview rides the same shared allocator the server uses, so the
@@ -267,12 +361,6 @@ export function ExternalEstimateTimePanel({
       setRestoreSetFocus(false);
     }
   }, [restoreSetFocus, setDialogOpen]);
-
-  useEffect(() => {
-    if (estimateLog.resolve.isSuccess && estimateLog.resolve.data) {
-      onAnnounce(resolutionAnnouncement(estimateLog.resolve.data.outcome));
-    }
-  }, [estimateLog.resolve.data, estimateLog.resolve.isSuccess, onAnnounce]);
 
   useEffect(() => {
     if (estimateLog.assignLegacy.isSuccess) {
@@ -547,93 +635,11 @@ export function ExternalEstimateTimePanel({
             </div>
           ) : null}
 
-          {pending ? (
-            <Alert variant="destructive">
-              <AlertTitle>{pendingTitle(state.pendingDisposition)}</AlertTitle>
-              <AlertDescription>
-                <p>
-                  {pendingExplanation(
-                    state.pendingDisposition,
-                    state.canVerify,
-                    pending.activityDate,
-                    pending.deltaMinutes,
-                  )}
-                </p>
-                {pending.resolution ? (
-                  <p className="mt-2 text-xs">
-                    Saved choice:{' '}
-                    {pending.resolution === 'logged' ? 'Mark logged' : 'Mark not logged'}.
-                  </p>
-                ) : null}
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {state.canVerify ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() =>
-                        estimateLog.resolveOperation(pending.operationId, 'verify', state.revision)
-                      }
-                      disabled={estimateLog.resolve.isPending}
-                    >
-                      {estimateLog.resolve.isPending ? 'Verifying…' : 'Verify'}
-                    </Button>
-                  ) : null}
-                  {sourceUrl ? (
-                    <Button asChild size="sm" variant="outline">
-                      <a href={sourceUrl} target="_blank" rel="noreferrer">
-                        Open in source{' '}
-                        <ExternalLink className="ml-1 h-3.5 w-3.5" aria-hidden="true" />
-                      </a>
-                    </Button>
-                  ) : null}
-                  {state.pendingDisposition === 'outcome_unknown' ||
-                  state.pendingDisposition === 'manual_review' ? (
-                    <>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          estimateLog.resolveOperation(
-                            pending.operationId,
-                            'logged',
-                            state.revision,
-                          )
-                        }
-                        disabled={estimateLog.resolve.isPending}
-                      >
-                        Mark logged
-                      </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          estimateLog.resolveOperation(
-                            pending.operationId,
-                            'not_logged',
-                            state.revision,
-                          )
-                        }
-                        disabled={estimateLog.resolve.isPending}
-                      >
-                        Mark not logged
-                      </Button>
-                    </>
-                  ) : null}
-                </div>
-                {estimateLog.resolve.isError ? (
-                  <p role="alert" className="mt-2 text-xs">
-                    {getErrorMessage(
-                      estimateLog.resolve.error,
-                      'The estimate operation could not be resolved.',
-                    )}
-                  </p>
-                ) : null}
-              </AlertDescription>
-            </Alert>
-          ) : null}
+          <ExternalEstimatePendingAlert
+            estimateLog={estimateLog}
+            sourceUrl={sourceUrl}
+            onAnnounce={onAnnounce}
+          />
         </>
       ) : null}
 

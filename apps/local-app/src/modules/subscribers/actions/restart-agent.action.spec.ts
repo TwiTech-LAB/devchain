@@ -234,17 +234,28 @@ describe('RestartAgentAction', () => {
       expect(data.previousSessionId).toBeUndefined();
     });
 
-    it('should launch new independent session without epicId', async () => {
-      const inputs = {};
-
-      await restartAgentAction.execute(mockContext, inputs);
-
-      expect(mockSessionRuntime.launch).toHaveBeenCalledWith({
-        agentId: 'agent-456',
+    it('passes the restart proof when launching the new independent session', async () => {
+      const restartProof = {
+        providerId: 'provider-1',
+        providerName: 'opencode',
+        configuredBinPath: 'pane-cli',
         projectId: 'project-789',
-        // epicId intentionally omitted
-        options: { silent: true },
-      });
+        projectRootPath: '/project',
+        paneProof: {
+          entry: '/pane-bin/pane-cli',
+          path: '/pane-bin:/usr/bin',
+          launchPaths: { runtimeRoot: '/runtime' },
+        },
+        version: { version: '1.0.12', contextKey: 'checked-context' },
+      };
+      mockSessionRuntime.verifyAgentProvider.mockResolvedValueOnce(restartProof);
+
+      await restartAgentAction.execute(mockContext, {});
+
+      expect(mockSessionRuntime.launch).toHaveBeenCalledWith(
+        { agentId: 'agent-456', projectId: 'project-789', options: { silent: true } },
+        restartProof,
+      );
     });
   });
 

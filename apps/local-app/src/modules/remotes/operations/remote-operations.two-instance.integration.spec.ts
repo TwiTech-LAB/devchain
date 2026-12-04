@@ -128,6 +128,16 @@ describe('remote operations between two instances', () => {
   const hostHasProject = (projectId: string) =>
     Boolean(instances.host.sqlite.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId));
 
+  const readPresetMap = (sqlite: Database.Database) =>
+    (
+      sqlite.prepare("SELECT value FROM settings WHERE key = 'projectPresets'").get() as
+        | { value: string }
+        | undefined
+    )?.value;
+  const writePresetMap = (sqlite: Database.Database, value: string) =>
+    sqlite.prepare("UPDATE settings SET value = ? WHERE key = 'projectPresets'").run(value);
+  const unreadablePresets = { code: 'SETTINGS_UNREADABLE', key: 'projectPresets' };
+
   beforeAll(async () => {
     instances = await startTwoInstances();
     const sqlite = instances.home.sqlite;
@@ -226,6 +236,27 @@ describe('remote operations between two instances', () => {
   }, 30_000);
 
   describe('attach then detach', () => {
+    it('refuses attach when the preset map is unreadable and leaves the host unchanged', async () => {
+      const homeSqlite = home().sqlite;
+      const hostSqlite = instances.host.sqlite;
+      const original = readPresetMap(homeSqlite)!;
+      const receiverBefore = readPresetMap(hostSqlite);
+      writePresetMap(homeSqlite, '{');
+      let started: RemoteOperation | undefined;
+      try {
+        started = await startOperation('attach', { projectId: 'A' });
+        const failed = await waitForState(started.id, 'failed');
+        expect(failed.steps[0].error).toMatchObject({
+          code: 'REPLICA_PREFLIGHT_FAILED',
+        });
+        expect(readPresetMap(hostSqlite)).toBe(receiverBefore);
+        expect(hostHasProject('A')).toBe(false);
+      } finally {
+        writePresetMap(homeSqlite, original);
+        if (started) await api(home(), 'POST', `/api/remotes/operations/${started.id}/cancel`);
+      }
+    });
+
     it('moves the project to the host with the same IDs and makes home read-only', async () => {
       const broadcast = jest.spyOn(
         home().app.get<RealtimeBroadcaster>(REALTIME_BROADCASTER),
@@ -416,6 +447,45 @@ describe('remote operations between two instances', () => {
       expect(home().app.get(ProjectFreezeService).isFrozen('A')).toBe(true);
       expect(hostHasProject('A')).toBe(true);
       expect(bindingEvents).toEqual([]);
+    });
+
+    it('refuses live pulls and detach when the host preset map is unreadable', async () => {
+      const hostSqlite = instances.host.sqlite;
+      const original = readPresetMap(hostSqlite)!;
+      const receiverBefore = readPresetMap(home().sqlite);
+      expect(receiverBefore).toBeDefined();
+      writePresetMap(hostSqlite, '[]');
+      let started: RemoteOperation | undefined;
+      try {
+        const live = await api(instances.host, 'GET', '/api/host/projects/A/changes');
+        expect(live.status).toBe(422);
+        expect(live.body).toMatchObject({
+          code: 'REPLICA_PREFLIGHT_FAILED',
+          details: { errors: [unreadablePresets] },
+        });
+        await home().app.get(RemoteLiveSyncService).pullNow('A');
+        expect(readPresetMap(home().sqlite)).toBe(receiverBefore);
+
+        const detach = await api(
+          instances.host,
+          'GET',
+          '/api/host/projects/A/replica?scope=detach',
+        );
+        expect(detach.status).toBe(422);
+        expect(detach.body).toMatchObject({
+          code: 'REPLICA_PREFLIGHT_FAILED',
+          details: { errors: [unreadablePresets] },
+        });
+        started = await startOperation('detach', { projectId: 'A' });
+        const failed = await waitForState(started.id, 'failed');
+        expect(failed.steps.find((step) => step.id === 'final_pull')?.error).toMatchObject({
+          code: 'REMOTE_HOST_REQUEST_FAILED',
+        });
+        expect(readPresetMap(home().sqlite)).toBe(receiverBefore);
+      } finally {
+        writePresetMap(hostSqlite, original);
+        if (started) await api(home(), 'POST', `/api/remotes/operations/${started.id}/cancel`);
+      }
     });
 
     it('cancelling a failed detach gives the project back to the remote', async () => {

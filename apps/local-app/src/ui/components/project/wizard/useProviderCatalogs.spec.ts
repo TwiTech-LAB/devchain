@@ -68,7 +68,7 @@ describe('modelPickPatch', () => {
 });
 
 describe('configPickPatch', () => {
-  const pick = { configName: 'oc', pinned: true, userSelectedOption: true };
+  const pick = { configName: 'oc', pinned: true };
 
   it('clears the effort when the picked config leaves no model', () => {
     expect(configPickPatch(OPENCODE_CATALOGS, row({ effortOverride: 'high' }), config())).toEqual({

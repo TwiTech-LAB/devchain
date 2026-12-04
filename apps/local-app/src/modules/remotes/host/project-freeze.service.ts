@@ -39,9 +39,7 @@ export class ProjectFreezeService {
 
   /** Idempotent: freezing a frozen project keeps its original `frozenAt`. */
   async freeze(projectId: string): Promise<FrozenProject> {
-    const frozenAt = this.gate.getFrozenAt(projectId) ?? new Date().toISOString();
-    await this.storage.setProjectFrozen(projectId, frozenAt);
-    this.gate.markFrozen(projectId, frozenAt);
+    const frozenAt = await this.storage.setProjectFrozen(projectId, new Date().toISOString());
     logger.info({ projectId }, 'Project frozen');
     return { projectId, frozenAt };
   }
@@ -58,7 +56,6 @@ export class ProjectFreezeService {
 
   async thaw(projectId: string): Promise<void> {
     await this.storage.setProjectFrozen(projectId, null);
-    this.gate.markThawed(projectId);
     logger.info({ projectId }, 'Project thawed');
   }
 

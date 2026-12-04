@@ -313,6 +313,10 @@ export class VaultEntryStorageDelegate extends BaseStorageDelegate implements Va
   }
 
   async listVaultFamilyAccess(filter?: { projectId?: string }): Promise<VaultFamilyAccess[]> {
+    return this.listVaultFamilyAccessSync(filter);
+  }
+
+  listVaultFamilyAccessSync(filter?: { projectId?: string }): VaultFamilyAccess[] {
     return this.selectFamilyAccessSync(filter?.projectId ?? null);
   }
 
@@ -320,11 +324,19 @@ export class VaultEntryStorageDelegate extends BaseStorageDelegate implements Va
     projectId: string,
     access: VaultGrantAccess,
   ): Promise<VaultFamilyAccess[]> {
-    return this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.requireProjectSync(projectId);
-      this.replaceFamilyAccessSync(projectId, access);
-      return this.selectFamilyAccessSync(projectId);
-    });
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.setVaultFamilyAccessInTransaction(projectId, access),
+    );
+  }
+
+  setVaultFamilyAccessInTransaction(
+    projectId: string,
+    access: VaultGrantAccess,
+  ): VaultFamilyAccess[] {
+    this.txRunner.assertActiveOwnership();
+    this.requireProjectSync(projectId);
+    this.replaceFamilyAccessSync(projectId, access);
+    return this.selectFamilyAccessSync(projectId);
   }
 
   async getVaultAccessDecision(

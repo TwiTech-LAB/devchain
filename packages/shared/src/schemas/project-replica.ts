@@ -829,6 +829,9 @@ export const ReplicaRowRefSchema = z
 export const ProjectReplicaPreflightErrorSchema = z.discriminatedUnion('code', [
   z.object({ code: z.literal('PROJECT_NOT_FOUND'), projectId: id }).strict(),
   z
+    .object({ code: z.literal('SETTINGS_UNREADABLE'), key: z.enum(PROJECT_REPLICA_SETTING_KEYS) })
+    .strict(),
+  z
     .object({
       code: z.literal('WORKSPACE_MISMATCH'),
       workspaceIds: z.array(id).min(2),

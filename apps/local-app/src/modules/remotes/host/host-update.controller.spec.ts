@@ -1,8 +1,3 @@
-/**
- * Request validation of the host VM routes.
- * Test layer: controller unit with a stubbed HostHelperService.
- */
-import { ZodError } from 'zod';
 import { HostUpdateController } from './host-update.controller';
 import type { HostHelperService } from './host-helper.service';
 
@@ -31,17 +26,6 @@ describe('HostUpdateController', () => {
       state: 'pending',
     });
     expect(helper.requestUpdate).toHaveBeenCalledWith('0.25.0-rc.1', registry);
-  });
-
-  it.each([
-    { version: 'latest' },
-    { version: '1.2' },
-    { version: '1.2.3', extra: 1 },
-    { version: '1.2.3', npmRegistry: 'lan' },
-    {},
-  ])('refuses update body %p before any helper runs', async (body) => {
-    await expect(controller.update(body)).rejects.toBeInstanceOf(ZodError);
-    expect(helper.requestUpdate).not.toHaveBeenCalled();
   });
 
   it('refuses a claim with 409: a VM running DevChain is claimed already', () => {

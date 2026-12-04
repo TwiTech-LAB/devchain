@@ -20,6 +20,15 @@ export class HostGitCoordinatorController {
     return this.coordinator.status(HostProjectIdSchema.parse(id));
   }
 
+  @Get('record')
+  @ApiOperation({ summary: 'Read the VM Git coordinator record for Force sync' })
+  @ApiOkResponse({ description: 'Durable coordinator record without a worktree list' })
+  record(
+    @Param('id') id: string,
+  ): Promise<HostHandlerResponse<typeof hostRoutes.gitCoordinatorRecord, 200>> {
+    return this.coordinator.record(HostProjectIdSchema.parse(id));
+  }
+
   @Get('index')
   @ApiOperation({ summary: 'Read the VM root index for a handover to the PC' })
   @ApiOkResponse({ description: 'Self-contained index snapshot, empty without an index' })
@@ -119,7 +128,7 @@ export class HostGitCoordinatorController {
 
   @Post('close')
   @HttpCode(200)
-  @ApiOperation({ summary: 'Close Git admission while the project disconnects' })
+  @ApiOperation({ summary: 'Close Git admission during a project operation' })
   @ApiOkResponse({ description: 'Record with admission closed; in-flight work continues' })
   close(
     @Param('id') id: string,
@@ -129,7 +138,7 @@ export class HostGitCoordinatorController {
 
   @Post('reopen')
   @HttpCode(200)
-  @ApiOperation({ summary: 'Admit Git again after a cancelled Disconnect' })
+  @ApiOperation({ summary: 'Reopen Git admission after a project operation' })
   @ApiOkResponse({ description: 'Record with admission open' })
   reopen(
     @Param('id') id: string,

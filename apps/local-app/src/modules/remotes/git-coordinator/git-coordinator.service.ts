@@ -1,10 +1,12 @@
 import { ConflictException, Inject, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import type { OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
 import type { z } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
 import { AppError } from '../../../common/errors/error-types';
 import { FileSyncService } from '../../file-sync/file-sync.service';
+import { projectRepository } from '../../file-sync/project-repository';
 import { HomeGitGuardService } from '../../file-sync/home-git-guard.service';
 import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
 import { ProjectGitMutex } from '../../worktrees/project-git-mutex';
@@ -112,6 +114,40 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
     });
   }
 
+  async record(projectId: string): Promise<GitCoordinatorRecord> {
+    return this.exclusive(projectId, async () => {
+      const root = await this.files.folderPath(projectId);
+      const record = this.readRecord(projectId);
+      await this.reconcile(projectId, record);
+      await this.validateGitMetadata(root);
+      return record;
+    });
+  }
+
+  /**
+   * A `.git` folder without Git's layout holds no repository, as in `projectRepository`. Force
+   * sync rebuilds it from this PC, and a Retry finds such a folder when its own copy stopped
+   * after creating the VM Git folder. A `.git` link or file, or a folder with the layout, must
+   * be this project's own repository.
+   */
+  private async validateGitMetadata(root: string): Promise<void> {
+    if ((await projectRepository(root)) === 'missing') {
+      if (!(await stat(root)).isDirectory()) throw new Error('The VM project path is not a folder');
+      return;
+    }
+
+    // An unusable local .git can make Git discover a parent repository instead.
+    const result = await this.executor.run({
+      argv: ['git', 'rev-parse', '--show-prefix'],
+      mode: 'pipe',
+      cwd: root,
+      env: internalGitEnv({ GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' }),
+      timeout: 15_000,
+    });
+    if (!result.success) throw new Error(`Cannot read VM Git metadata: ${result.stderr}`);
+    if (result.stdout.trim() !== '') throw new Error('Git resolved to a parent of the VM project');
+  }
+
   async acquireVmHold(projectId: string, request: VmHoldRequest): Promise<VmHoldAcquisition> {
     const adopted = await this.exclusive(projectId, async () => {
       await this.files.folderPath(projectId);
@@ -203,7 +239,7 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
       await this.files.folderPath(projectId);
       const record = this.readRecord(projectId);
       this.assertFence(record, request);
-      if (record.closed) throw disconnecting();
+      if (record.closed) throw gitAdmissionClosed();
       if (record.owner !== 'home' || record.transition)
         throw new AppError(
           'Git must finish moving to the PC before writing',
@@ -311,7 +347,7 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
       await this.reconcileFenced(projectId, record, retryFence);
       if (record.transition?.kind === 'handover' && record.transition.id === request.id)
         return record;
-      if (record.closed) throw disconnecting();
+      if (record.closed) throw gitAdmissionClosed();
       if (record.owner !== 'vm' || record.transition)
         throw new ConflictException('Git cannot start a handover');
       await this.assertNoSequencer(projectId);
@@ -352,12 +388,11 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
     });
   }
 
-  /** Disconnect: admits no new holds, home writes or transitions; in-flight ones finish. */
+  /** Admits no new holds, home writes or transitions. In-flight work can finish. */
   async close(projectId: string): Promise<GitCoordinatorRecord> {
     return this.setClosed(projectId, true);
   }
 
-  /** A cancelled Disconnect admits Git again. */
   async reopen(projectId: string): Promise<GitCoordinatorRecord> {
     return this.setClosed(projectId, false);
   }
@@ -482,6 +517,7 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
       const known = await this.reconcile(projectId, record);
       if (
         !known ||
+        record.closed ||
         record.owner !== 'vm' ||
         record.transition ||
         Object.keys(record.vmHolds).length
@@ -554,8 +590,7 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
         await this.files.folderPath(projectId);
         const record = this.readRecord(projectId);
         homeName = oneLine(record.homeName ?? homeName);
-        // A reclaim during Disconnect would move Git after home read the owner.
-        if (record.closed) throw disconnecting();
+        if (record.closed) throw gitAdmissionClosed();
         const known = await this.reconcile(projectId, record);
         if (!known) {
           reason = 'a persisted Git process cannot be verified';
@@ -687,6 +722,7 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
   private async setClosed(projectId: string, closed: boolean): Promise<GitCoordinatorRecord> {
     return this.exclusive(projectId, async () => {
       const record = this.readRecord(projectId);
+      if (closed === (record.closed === true)) return record;
       if (closed) record.closed = true;
       else delete record.closed;
       this.store.write(projectId, record);
@@ -872,9 +908,9 @@ function waitAndRetry(deadline: number, now: number): string {
   return ` This is temporary: this VM takes Git back at ${time} (in ${seconds} s) if the PC stays away. Wait until then and run the same command again. Do not stop your task.`;
 }
 
-function disconnecting(): AppError {
+function gitAdmissionClosed(): AppError {
   return new AppError(
-    'This project is disconnecting from its VM; Git runs again after the Disconnect.',
+    'A project operation is in progress. Retry Git after it finishes.',
     'GIT_PROJECT_DISCONNECTING',
     409,
   );

@@ -7,32 +7,28 @@ import { access, constants } from 'fs/promises';
 import { resolve } from 'path';
 import { createLogger } from '../../../../common/logging/logger';
 import { ValidationError } from '../../../../common/errors/error-types';
-import { isAlwaysEnabledSkillSource } from '../../../../common/constants/built-in-skill-sources';
-import { SettingsDto, TERMINAL_INPUT_MODES, TerminalInputMode } from '../../dtos/settings.dto';
 import {
-  DEFAULT_TERMINAL_SCROLLBACK,
-  MIN_TERMINAL_SCROLLBACK,
-  MAX_TERMINAL_SCROLLBACK,
-  DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
-} from '../../../../common/constants/terminal';
+  SettingsDto,
+  type RegistryTemplateMetadataDto,
+  type TemplatePresetDto,
+} from '../../dtos/settings.dto';
+import type { ProjectPoolSettings, ProjectSettings } from '../../services/settings.constants';
+import { decodeStoredString, settingsCodecs } from '../settings-codecs';
 import {
-  DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS,
-  DEFAULT_TERMINAL_SEED_MAX_BYTES,
-  MIN_TERMINAL_SEED_MAX_BYTES,
-  MAX_TERMINAL_SEED_MAX_BYTES,
-  DEFAULT_TERMINAL_INPUT_MODE,
-  MIN_MESSAGE_POOL_DELAY_MS,
-  MAX_MESSAGE_POOL_DELAY_MS,
-  MIN_MESSAGE_POOL_MAX_WAIT_MS,
-  MAX_MESSAGE_POOL_MAX_WAIT_MS,
-  MIN_MESSAGE_POOL_MAX_MESSAGES,
-  MAX_MESSAGE_POOL_MAX_MESSAGES,
-  DEFAULT_MESSAGING_FOLLOW_NOTE,
-} from '../../services/settings.constants';
+  decodeProjectMap,
+  mutateProjectSlice,
+  readProjectMap,
+  readSettingValue,
+  writeRawSettingValue,
+} from '../project-settings-slices';
 import { settingsTerminalChangedEvent } from '../../../events/catalog';
+import { settingsActivityChangedEvent } from '../../../events/catalog/settings.activity.changed';
+import type { EventsService } from '../../../events/services/events.service';
 import {
+  PROJECT_REPLICA_SETTING_KEYS,
   PROVIDER_USAGE_SETTINGS_DEFAULTS,
   ProviderUsageSettingsSchema,
+  type ProjectReplicaSettingKey,
   type ProviderUsageSettings,
 } from '@devchain/shared';
 
@@ -47,6 +43,7 @@ export interface CoreDelegateContext {
   gate?: ProjectWriteGate;
   sqlite: Database.Database;
   eventEmitter: EventEmitter2;
+  events?: Pick<EventsService, 'publishHint'>;
 }
 
 export class CoreSettingsDelegate {
@@ -54,12 +51,14 @@ export class CoreSettingsDelegate {
   private readonly txRunner: TransactionRunner;
   private readonly gate?: ProjectWriteGate;
   private readonly eventEmitter: EventEmitter2;
+  private readonly events?: Pick<EventsService, 'publishHint'>;
 
   constructor(context: CoreDelegateContext) {
     this.sqlite = context.sqlite;
     this.txRunner = new TransactionRunner(context.sqlite);
     this.gate = context.gate;
     this.eventEmitter = context.eventEmitter;
+    this.events = context.events;
   }
 
   getSettings(): SettingsDto {
@@ -73,37 +72,30 @@ export class CoreSettingsDelegate {
       if (row.key === 'instanceMode' || row.key === 'apiKey') {
         // Skip - no longer used
       } else if (row.key === 'registry.url') {
-        const valueStr = this.decodeStringSetting(row.value);
+        const valueStr = decodeStoredString(row.value);
         settings.registry = settings.registry ?? {};
         settings.registry.url = valueStr || undefined;
       } else if (row.key === 'registry.cacheDir') {
-        const valueStr = this.decodeStringSetting(row.value);
+        const valueStr = decodeStoredString(row.value);
         settings.registry = settings.registry ?? {};
         settings.registry.cacheDir = valueStr || undefined;
       } else if (row.key === 'registry.checkUpdatesOnStartup') {
-        const valueStr = this.decodeStringSetting(row.value);
+        const valueStr = decodeStoredString(row.value);
         settings.registry = settings.registry ?? {};
         settings.registry.checkUpdatesOnStartup = valueStr === 'true';
       } else if (row.key === 'skills.syncOnStartup') {
-        const valueStr = this.decodeStringSetting(row.value);
         settings.skills = settings.skills ?? {};
-        settings.skills.syncOnStartup = valueStr === 'true';
+        settings.skills.syncOnStartup = settingsCodecs[row.key].decode(row.value);
       } else if (row.key === 'cloud.instanceLabel') {
         // Empty string is the stored form of "no label" (hostname fallback).
-        const valueStr = this.decodeStringSetting(row.value);
+        const valueStr = decodeStoredString(row.value);
         settings.cloud = settings.cloud ?? {};
         settings.cloud.instanceLabel = valueStr || null;
       } else if (row.key === 'skills.sources') {
-        try {
-          const parsed = JSON.parse(row.value);
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            settings.skills = settings.skills ?? {};
-            settings.skills.sources = this.normalizeSkillSourcesMap(
-              parsed as Record<string, unknown>,
-            );
-          }
-        } catch (error) {
-          logger.warn({ error }, 'Failed to parse skills.sources');
+        const sources = settingsCodecs[row.key].decode(row.value);
+        if (sources) {
+          settings.skills = settings.skills ?? {};
+          settings.skills.sources = sources;
         }
       } else if (row.key === 'claudeBinaryPath') {
         settings.claudeBinaryPath = row.value;
@@ -115,201 +107,95 @@ export class CoreSettingsDelegate {
         const promptId = this.extractPromptId(row.value);
         settings.initialSessionPromptId = promptId ?? null;
       } else if (row.key === 'initialSessionPromptIds') {
-        try {
-          const map = JSON.parse(row.value);
-          if (typeof map === 'object' && map !== null) {
-            settings.initialSessionPromptIds = map;
-          }
-        } catch (error) {
-          logger.warn({ error }, 'Failed to parse initialSessionPromptIds');
+        const map = readProjectMap<string | null>(this.sqlite, row.key, row.value);
+        if (map) {
+          settings.initialSessionPromptIds = map;
         }
       } else if (row.key === 'terminal.seeding.mode') {
         // Legacy field - ignore
       } else if (row.key === 'terminal.scrollback.lines') {
-        const valueStr = this.decodeStringSetting(row.value);
-        const parsed = Number(valueStr);
-        if (Number.isFinite(parsed)) {
-          const clamped = Math.max(
-            MIN_TERMINAL_SCROLLBACK,
-            Math.min(parsed, MAX_TERMINAL_SCROLLBACK),
-          );
-          settings.terminal = settings.terminal ?? {};
-          settings.terminal.scrollbackLines = clamped;
-        } else {
-          logger.warn({ stored: valueStr }, 'Ignoring invalid terminal scrollback value');
-        }
+        settings.terminal = settings.terminal ?? {};
+        settings.terminal.scrollbackLines = settingsCodecs[row.key].decode(row.value);
       } else if (row.key === 'terminal.seeding.maxBytes') {
-        const valueStr = this.decodeStringSetting(row.value);
-        const parsed = Number(valueStr);
-        if (Number.isFinite(parsed)) {
-          const clamped = Math.max(
-            MIN_TERMINAL_SEED_MAX_BYTES,
-            Math.min(parsed, MAX_TERMINAL_SEED_MAX_BYTES),
-          );
-          settings.terminal = settings.terminal ?? {};
-          settings.terminal.seedingMaxBytes = clamped;
-        } else {
-          logger.warn({ stored: valueStr }, 'Ignoring invalid terminal seed max bytes value');
-        }
+        settings.terminal = settings.terminal ?? {};
+        settings.terminal.seedingMaxBytes = settingsCodecs[row.key].decode(row.value);
       } else if (row.key === 'events.epicAssigned.template') {
-        const template = this.decodeStringSetting(row.value);
-        settings.events = settings.events ?? {};
-        const currentEpicAssigned = settings.events.epicAssigned ?? {};
-        settings.events.epicAssigned = {
-          ...currentEpicAssigned,
-          template,
+        settings.events = {
+          epicAssigned: { template: settingsCodecs[row.key].decode(row.value) },
         };
       } else if (row.key === 'terminal.engine') {
         // Legacy field - ignore
       } else if (row.key === 'terminal.inputMode') {
-        const inputMode = this.decodeStringSetting(row.value) as TerminalInputMode;
-        if (TERMINAL_INPUT_MODES.includes(inputMode)) {
-          settings.terminal = settings.terminal ?? {};
-          settings.terminal.inputMode = inputMode;
-        }
-      } else if (row.key === 'terminal.suppressCtrlCWithSelection') {
-        const valueStr = this.decodeStringSetting(row.value);
-        // Strict 'true' comparison so a stored 'false' is never coerced back
-        // to the default by truthy handling.
         settings.terminal = settings.terminal ?? {};
-        settings.terminal.suppressCtrlCWithSelection = valueStr === 'true';
+        settings.terminal.inputMode = settingsCodecs[row.key].decode(row.value);
+      } else if (row.key === 'terminal.suppressCtrlCWithSelection') {
+        settings.terminal = settings.terminal ?? {};
+        settings.terminal.suppressCtrlCWithSelection = settingsCodecs[row.key].decode(row.value);
       } else if (row.key === 'activity.idleTimeoutMs') {
-        const valueStr = this.decodeStringSetting(row.value);
-        const parsed = Number(valueStr);
-        const idleTimeoutMs =
-          Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
-        settings.activity = settings.activity ?? {};
-        settings.activity.idleTimeoutMs = idleTimeoutMs;
+        settings.activity = { idleTimeoutMs: settingsCodecs[row.key].decode(row.value) };
       } else if (row.key === 'autoClean.statusIds') {
-        try {
-          const map = JSON.parse(row.value);
-          if (typeof map === 'object' && map !== null) {
-            settings.autoClean = settings.autoClean ?? {};
-            settings.autoClean.statusIds = map;
-          }
-        } catch (error) {
-          logger.warn({ error }, 'Failed to parse autoClean.statusIds');
+        const map = readProjectMap<string[]>(this.sqlite, row.key, row.value);
+        if (map) {
+          settings.autoClean = settings.autoClean ?? {};
+          settings.autoClean.statusIds = map;
         }
       } else if (row.key === 'messagePool.enabled') {
-        const valueStr = this.decodeStringSetting(row.value);
         settings.messagePool = settings.messagePool ?? {};
-        settings.messagePool.enabled = valueStr === 'true';
+        settings.messagePool.enabled = settingsCodecs[row.key].decode(row.value);
       } else if (row.key === 'messagePool.delayMs') {
-        const valueStr = this.decodeStringSetting(row.value);
-        const parsed = Number(valueStr);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          settings.messagePool = settings.messagePool ?? {};
-          settings.messagePool.delayMs = Math.max(
-            MIN_MESSAGE_POOL_DELAY_MS,
-            Math.min(parsed, MAX_MESSAGE_POOL_DELAY_MS),
-          );
-        }
-      } else if (row.key === 'messagePool.maxWaitMs') {
-        const valueStr = this.decodeStringSetting(row.value);
-        const parsed = Number(valueStr);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          settings.messagePool = settings.messagePool ?? {};
-          settings.messagePool.maxWaitMs = Math.max(
-            MIN_MESSAGE_POOL_MAX_WAIT_MS,
-            Math.min(parsed, MAX_MESSAGE_POOL_MAX_WAIT_MS),
-          );
-        }
-      } else if (row.key === 'messagePool.maxMessages') {
-        const valueStr = this.decodeStringSetting(row.value);
-        const parsed = Number(valueStr);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          settings.messagePool = settings.messagePool ?? {};
-          settings.messagePool.maxMessages = Math.max(
-            MIN_MESSAGE_POOL_MAX_MESSAGES,
-            Math.min(parsed, MAX_MESSAGE_POOL_MAX_MESSAGES),
-          );
-        }
-      } else if (row.key === 'messagePool.separator') {
-        const valueStr = this.decodeStringSetting(row.value);
         settings.messagePool = settings.messagePool ?? {};
-        settings.messagePool.separator = valueStr;
+        settings.messagePool.delayMs = settingsCodecs[row.key].decode(row.value);
+      } else if (row.key === 'messagePool.maxWaitMs') {
+        settings.messagePool = settings.messagePool ?? {};
+        settings.messagePool.maxWaitMs = settingsCodecs[row.key].decode(row.value);
+      } else if (row.key === 'messagePool.maxMessages') {
+        settings.messagePool = settings.messagePool ?? {};
+        settings.messagePool.maxMessages = settingsCodecs[row.key].decode(row.value);
+      } else if (row.key === 'messagePool.separator') {
+        settings.messagePool = settings.messagePool ?? {};
+        settings.messagePool.separator = settingsCodecs[row.key].decode(row.value);
       } else if (row.key === 'messagePool.projects') {
-        try {
-          const map = JSON.parse(row.value);
-          if (typeof map === 'object' && map !== null) {
-            settings.messagePool = settings.messagePool ?? {};
-            settings.messagePool.projects = map;
-          }
-        } catch (error) {
-          logger.warn({ error }, 'Failed to parse messagePool.projects');
+        const map = readProjectMap<ProjectPoolSettings>(this.sqlite, row.key, row.value);
+        if (map) {
+          settings.messagePool = settings.messagePool ?? {};
+          settings.messagePool.projects = map;
         }
       } else if (row.key === 'messaging.followNote') {
-        const valueStr = this.decodeStringSetting(row.value);
-        settings.messaging = settings.messaging ?? {};
-        settings.messaging.followNote = valueStr === 'true';
+        settings.messaging = { followNote: settingsCodecs[row.key].decode(row.value) };
       } else if (row.key.startsWith('providerUsage.')) {
         settings.providerUsage = settings.providerUsage ?? {};
         this.readProviderUsageSetting(settings.providerUsage, row.key, row.value);
       } else if (row.key === 'registryTemplates') {
-        try {
-          const map = JSON.parse(row.value);
-          if (typeof map === 'object' && map !== null) {
-            settings.registryTemplates = map;
-          }
-        } catch (error) {
-          logger.warn({ error }, 'Failed to parse registryTemplates');
+        const map = readProjectMap<RegistryTemplateMetadataDto>(this.sqlite, row.key, row.value);
+        if (map) {
+          settings.registryTemplates = map;
         }
       } else if (row.key === 'projectPresets') {
-        try {
-          const map = JSON.parse(row.value);
-          if (typeof map === 'object' && map !== null) {
-            settings.projectPresets = map;
-          }
-        } catch (error) {
-          logger.warn({ error }, 'Failed to parse projectPresets');
+        const map = readProjectMap<TemplatePresetDto[]>(this.sqlite, row.key, row.value);
+        if (map) {
+          settings.projectPresets = map;
         }
       } else if (row.key === 'projectActivePresets') {
-        try {
-          const map = JSON.parse(row.value);
-          if (typeof map === 'object' && map !== null) {
-            settings.projectActivePresets = map;
-          }
-        } catch (error) {
-          logger.warn({ error }, 'Failed to parse projectActivePresets');
+        const map = readProjectMap<string | null>(this.sqlite, row.key, row.value);
+        if (map) {
+          settings.projectActivePresets = map;
         }
       }
     }
 
-    const terminalSettings = settings.terminal ?? {};
-    const storedScrollback = terminalSettings.scrollbackLines ?? DEFAULT_TERMINAL_SCROLLBACK;
-    const storedSeedMaxBytes = terminalSettings.seedingMaxBytes ?? DEFAULT_TERMINAL_SEED_MAX_BYTES;
-    const effectiveScrollback = Math.max(
-      MIN_TERMINAL_SCROLLBACK,
-      Math.min(storedScrollback, MAX_TERMINAL_SCROLLBACK),
-    );
-    const effectiveSeedMaxBytes = Math.max(
-      MIN_TERMINAL_SEED_MAX_BYTES,
-      Math.min(storedSeedMaxBytes, MAX_TERMINAL_SEED_MAX_BYTES),
-    );
-
-    const storedInputMode = terminalSettings.inputMode ?? DEFAULT_TERMINAL_INPUT_MODE;
-    const inputMode: TerminalInputMode = TERMINAL_INPUT_MODES.includes(
-      storedInputMode as TerminalInputMode,
-    )
-      ? (storedInputMode as TerminalInputMode)
-      : DEFAULT_TERMINAL_INPUT_MODE;
-
-    // Must be ?? and not ||: a stored false is a deliberate user choice and
-    // has to survive every read path.
-    const suppressCtrlCWithSelection =
-      terminalSettings.suppressCtrlCWithSelection ??
-      DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION;
-
+    const terminal = settings.terminal;
     settings.terminal = {
-      scrollbackLines: effectiveScrollback,
-      seedingMaxBytes: effectiveSeedMaxBytes,
-      inputMode,
-      suppressCtrlCWithSelection,
+      scrollbackLines:
+        terminal?.scrollbackLines ?? settingsCodecs['terminal.scrollback.lines'].decode(undefined),
+      seedingMaxBytes:
+        terminal?.seedingMaxBytes ?? settingsCodecs['terminal.seeding.maxBytes'].decode(undefined),
+      inputMode: terminal?.inputMode ?? settingsCodecs['terminal.inputMode'].decode(undefined),
+      suppressCtrlCWithSelection:
+        terminal?.suppressCtrlCWithSelection ??
+        settingsCodecs['terminal.suppressCtrlCWithSelection'].decode(undefined),
     };
 
-    settings.messaging = {
-      followNote: settings.messaging?.followNote ?? DEFAULT_MESSAGING_FOLLOW_NOTE,
-    };
+    settings.messaging ??= { followNote: settingsCodecs['messaging.followNote'].decode(undefined) };
 
     settings.providerUsage = { ...PROVIDER_USAGE_SETTINGS_DEFAULTS, ...settings.providerUsage };
 
@@ -318,10 +204,7 @@ export class CoreSettingsDelegate {
   }
 
   getSetting(key: string): string | undefined {
-    const row = this.sqlite.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-      | { value: string }
-      | undefined;
-    return row ? this.decodeStringSetting(row.value) : undefined;
+    return decodeStoredString(readSettingValue(this.sqlite, key));
   }
 
   async updateSettings(settings: SettingsDto): Promise<SettingsDto> {
@@ -343,6 +226,9 @@ export class CoreSettingsDelegate {
     `);
 
     await this.txRunner.runImmediateQueuedOrJoin(() => {
+      if (settings.initialSessionPromptId !== undefined && settings.projectId) {
+        this.gate?.assertWritable(settings.projectId);
+      }
       this.assertProjectSlicesWritable(settings);
       if (settings.claudeBinaryPath !== undefined) {
         const normalizedPath =
@@ -366,73 +252,58 @@ export class CoreSettingsDelegate {
       }
 
       if (settings.initialSessionPromptId !== undefined) {
-        const normalized =
-          settings.initialSessionPromptId && settings.initialSessionPromptId.trim().length > 0
-            ? settings.initialSessionPromptId.trim()
-            : '';
-
         if (settings.projectId) {
-          const existing = this.getSetting('initialSessionPromptIds');
-          let map: Record<string, string | null> = {};
-          try {
-            if (existing) map = JSON.parse(existing);
-          } catch {
-            map = {};
-          }
-          map[settings.projectId] = normalized || null;
-          const encodedMap = JSON.stringify(map);
-          stmt.run(randomUUID(), 'initialSessionPromptIds', encodedMap, now, now);
+          this.writeProjectInitialPrompt(settings.projectId, settings.initialSessionPromptId);
         } else {
-          const encoded = JSON.stringify(normalized);
+          const encoded = JSON.stringify(settings.initialSessionPromptId?.trim() ?? '');
           stmt.run(randomUUID(), 'initialSessionPromptId', encoded, now, now);
         }
       }
 
       const eventTemplate = settings.events?.epicAssigned?.template;
       if (eventTemplate !== undefined) {
-        const normalized = eventTemplate ?? '';
-        const encoded = JSON.stringify(normalized);
+        const encoded = settingsCodecs['events.epicAssigned.template'].encode(eventTemplate);
         stmt.run(randomUUID(), 'events.epicAssigned.template', encoded, now, now);
       }
 
       const idleTimeoutMs = settings.activity?.idleTimeoutMs;
       if (idleTimeoutMs !== undefined) {
-        const coerced = Math.max(1000, Math.min(idleTimeoutMs, 24 * 60 * 60 * 1000));
-        stmt.run(randomUUID(), 'activity.idleTimeoutMs', String(coerced), now, now);
+        const key = 'activity.idleTimeoutMs';
+        const changed =
+          settingsCodecs[key].normalize(idleTimeoutMs) !== this.getActivityIdleTimeoutMs();
+        stmt.run(randomUUID(), key, settingsCodecs[key].encode(idleTimeoutMs), now, now);
+        if (changed) {
+          this.txRunner.afterCommit(() => {
+            this.events?.publishHint(settingsActivityChangedEvent.name, {});
+          });
+        }
       }
 
       const scrollbackLines = settings.terminal?.scrollbackLines;
       if (scrollbackLines !== undefined) {
-        const numeric = Math.max(
-          MIN_TERMINAL_SCROLLBACK,
-          Math.min(scrollbackLines, MAX_TERMINAL_SCROLLBACK),
-        );
-        stmt.run(randomUUID(), 'terminal.scrollback.lines', String(numeric), now, now);
+        const key = 'terminal.scrollback.lines';
+        stmt.run(randomUUID(), key, settingsCodecs[key].encode(scrollbackLines), now, now);
       }
 
       const seedingMaxBytes = settings.terminal?.seedingMaxBytes;
       if (seedingMaxBytes !== undefined) {
-        const numeric = Math.max(
-          MIN_TERMINAL_SEED_MAX_BYTES,
-          Math.min(seedingMaxBytes, MAX_TERMINAL_SEED_MAX_BYTES),
-        );
-        stmt.run(randomUUID(), 'terminal.seeding.maxBytes', String(numeric), now, now);
+        const key = 'terminal.seeding.maxBytes';
+        stmt.run(randomUUID(), key, settingsCodecs[key].encode(seedingMaxBytes), now, now);
       }
 
       const inputMode = settings.terminal?.inputMode;
       if (inputMode !== undefined) {
-        const inputModeToStore = TERMINAL_INPUT_MODES.includes(inputMode)
-          ? inputMode
-          : DEFAULT_TERMINAL_INPUT_MODE;
-        stmt.run(randomUUID(), 'terminal.inputMode', inputModeToStore, now, now);
+        const key = 'terminal.inputMode';
+        stmt.run(randomUUID(), key, settingsCodecs[key].encode(inputMode), now, now);
       }
 
       const suppressCtrlCWithSelection = settings.terminal?.suppressCtrlCWithSelection;
       if (suppressCtrlCWithSelection !== undefined) {
+        const key = 'terminal.suppressCtrlCWithSelection';
         stmt.run(
           randomUUID(),
-          'terminal.suppressCtrlCWithSelection',
-          String(suppressCtrlCWithSelection),
+          key,
+          settingsCodecs[key].encode(suppressCtrlCWithSelection),
           now,
           now,
         );
@@ -445,40 +316,51 @@ export class CoreSettingsDelegate {
 
       if (settings.messagePool !== undefined) {
         if (settings.messagePool.enabled !== undefined) {
+          const key = 'messagePool.enabled';
           stmt.run(
             randomUUID(),
-            'messagePool.enabled',
-            String(settings.messagePool.enabled),
+            key,
+            settingsCodecs[key].encode(settings.messagePool.enabled),
             now,
             now,
           );
         }
         if (settings.messagePool.delayMs !== undefined) {
-          const clamped = Math.max(
-            MIN_MESSAGE_POOL_DELAY_MS,
-            Math.min(settings.messagePool.delayMs, MAX_MESSAGE_POOL_DELAY_MS),
-          );
-          stmt.run(randomUUID(), 'messagePool.delayMs', String(clamped), now, now);
-        }
-        if (settings.messagePool.maxWaitMs !== undefined) {
-          const clamped = Math.max(
-            MIN_MESSAGE_POOL_MAX_WAIT_MS,
-            Math.min(settings.messagePool.maxWaitMs, MAX_MESSAGE_POOL_MAX_WAIT_MS),
-          );
-          stmt.run(randomUUID(), 'messagePool.maxWaitMs', String(clamped), now, now);
-        }
-        if (settings.messagePool.maxMessages !== undefined) {
-          const clamped = Math.max(
-            MIN_MESSAGE_POOL_MAX_MESSAGES,
-            Math.min(settings.messagePool.maxMessages, MAX_MESSAGE_POOL_MAX_MESSAGES),
-          );
-          stmt.run(randomUUID(), 'messagePool.maxMessages', String(clamped), now, now);
-        }
-        if (settings.messagePool.separator !== undefined) {
+          const key = 'messagePool.delayMs';
           stmt.run(
             randomUUID(),
-            'messagePool.separator',
-            JSON.stringify(settings.messagePool.separator),
+            key,
+            settingsCodecs[key].encode(settings.messagePool.delayMs),
+            now,
+            now,
+          );
+        }
+        if (settings.messagePool.maxWaitMs !== undefined) {
+          const key = 'messagePool.maxWaitMs';
+          stmt.run(
+            randomUUID(),
+            key,
+            settingsCodecs[key].encode(settings.messagePool.maxWaitMs),
+            now,
+            now,
+          );
+        }
+        if (settings.messagePool.maxMessages !== undefined) {
+          const key = 'messagePool.maxMessages';
+          stmt.run(
+            randomUUID(),
+            key,
+            settingsCodecs[key].encode(settings.messagePool.maxMessages),
+            now,
+            now,
+          );
+        }
+        if (settings.messagePool.separator !== undefined) {
+          const key = 'messagePool.separator';
+          stmt.run(
+            randomUUID(),
+            key,
+            settingsCodecs[key].encode(settings.messagePool.separator),
             now,
             now,
           );
@@ -491,7 +373,8 @@ export class CoreSettingsDelegate {
 
       const followNote = settings.messaging?.followNote;
       if (followNote !== undefined) {
-        stmt.run(randomUUID(), 'messaging.followNote', String(followNote), now, now);
+        const key = 'messaging.followNote';
+        stmt.run(randomUUID(), key, settingsCodecs[key].encode(followNote), now, now);
       }
 
       const providerUsage = settings.providerUsage;
@@ -530,17 +413,24 @@ export class CoreSettingsDelegate {
 
       if (settings.skills !== undefined) {
         if (settings.skills.syncOnStartup !== undefined) {
+          const key = 'skills.syncOnStartup';
           stmt.run(
             randomUUID(),
-            'skills.syncOnStartup',
-            String(settings.skills.syncOnStartup),
+            key,
+            settingsCodecs[key].encode(settings.skills.syncOnStartup),
             now,
             now,
           );
         }
         if (settings.skills.sources !== undefined) {
-          const encodedMap = JSON.stringify(this.normalizeSkillSourcesMap(settings.skills.sources));
-          stmt.run(randomUUID(), 'skills.sources', encodedMap, now, now);
+          const key = 'skills.sources';
+          stmt.run(
+            randomUUID(),
+            key,
+            settingsCodecs[key].encode(settings.skills.sources),
+            now,
+            now,
+          );
         }
       }
 
@@ -574,22 +464,19 @@ export class CoreSettingsDelegate {
     logger.info('Settings updated');
 
     if (settings.terminal?.scrollbackLines !== undefined) {
-      const clampedScrollback = Math.max(
-        MIN_TERMINAL_SCROLLBACK,
-        Math.min(settings.terminal.scrollbackLines, MAX_TERMINAL_SCROLLBACK),
-      );
-      const payload = { scrollbackLines: clampedScrollback };
+      const payload = {
+        scrollbackLines: settingsCodecs['terminal.scrollback.lines'].normalize(
+          settings.terminal.scrollbackLines,
+        ),
+      };
 
       try {
         settingsTerminalChangedEvent.schema.parse(payload);
         this.eventEmitter.emit('settings.terminal.changed', payload);
-        logger.debug(
-          { scrollbackLines: clampedScrollback },
-          'Emitted settings.terminal.changed event',
-        );
+        logger.debug(payload, 'Emitted settings.terminal.changed event');
       } catch (error) {
         logger.error(
-          { scrollbackLines: clampedScrollback, error },
+          { ...payload, error },
           'Failed to validate/emit settings.terminal.changed event',
         );
       }
@@ -602,42 +489,124 @@ export class CoreSettingsDelegate {
     if (!this.gate) return;
     const blockedProjectIds = this.gate.listNonWritableProjectIds();
     if (blockedProjectIds.length === 0) return;
-    if (update.initialSessionPromptId !== undefined && update.projectId) {
-      this.gate.assertWritable(update.projectId);
-    }
-    const current = this.getSettings();
-    const maps: Array<[Record<string, unknown> | undefined, Record<string, unknown> | undefined]> =
-      [
-        [update.initialSessionPromptIds, current.initialSessionPromptIds],
-        [update.autoClean?.statusIds, current.autoClean?.statusIds],
-        [update.messagePool?.projects, current.messagePool?.projects],
-        [update.registryTemplates, current.registryTemplates],
-        [update.projectPresets, current.projectPresets],
-        [update.projectActivePresets, current.projectActivePresets],
-      ];
-    for (const [next, stored] of maps) {
+    const maps: Record<ProjectReplicaSettingKey, Record<string, unknown> | undefined> = {
+      initialSessionPromptIds: update.initialSessionPromptIds,
+      'autoClean.statusIds': update.autoClean?.statusIds,
+      'messagePool.projects': update.messagePool?.projects,
+      registryTemplates: update.registryTemplates,
+      projectPresets: update.projectPresets,
+      projectActivePresets: update.projectActivePresets,
+    };
+    for (const key of PROJECT_REPLICA_SETTING_KEYS) {
+      const next = maps[key];
       if (next === undefined) continue;
+      const stored = this.decodeMapForWholeSettingsUpdate(key);
       for (const projectId of blockedProjectIds) {
-        if (JSON.stringify(next[projectId]) !== JSON.stringify(stored?.[projectId])) {
+        if (JSON.stringify(next[projectId]) !== JSON.stringify(stored[projectId])) {
           this.gate.assertWritable(projectId);
         }
       }
     }
   }
 
-  getScrollbackLines(): number {
-    const value = this.getSetting('terminal.scrollback.lines');
-    const parsed = value ? parseInt(value, 10) : DEFAULT_TERMINAL_SCROLLBACK;
-    if (!Number.isFinite(parsed)) {
-      return DEFAULT_TERMINAL_SCROLLBACK;
+  private decodeMapForWholeSettingsUpdate(key: ProjectReplicaSettingKey) {
+    try {
+      return decodeProjectMap(this.sqlite, key);
+    } catch (error) {
+      if (error instanceof ValidationError && error.code === 'PRESETS_UNREADABLE') {
+        throw new ValidationError(error.message, error.details, 'SETTINGS_UNREADABLE');
+      }
+      throw error;
     }
-    return Math.max(MIN_TERMINAL_SCROLLBACK, Math.min(MAX_TERMINAL_SCROLLBACK, parsed));
+  }
+
+  /** Only a list of status ids authorizes an automatic assignment clear. */
+  getAutoCleanStatusIds(projectId: string): string[] {
+    const entry = readProjectMap(this.sqlite, 'autoClean.statusIds')?.[projectId];
+    if (entry === undefined) return [];
+    if (!Array.isArray(entry)) {
+      logger.warn({ projectId }, 'Auto-clean status ids of the project are not a list');
+      return [];
+    }
+    return entry.filter((id): id is string => typeof id === 'string');
+  }
+
+  async setProjectSettings(projectId: string, settings: ProjectSettings): Promise<void> {
+    const updated = await this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.writeProjectSettings(projectId, settings),
+    );
+    if (updated) {
+      logger.info({ projectId, updates: Object.keys(settings) }, 'Project settings updated');
+    }
+  }
+
+  setProjectSettingsInTransaction(projectId: string, settings: ProjectSettings): void {
+    this.writeProjectSettings(projectId, settings);
+  }
+
+  private writeProjectSettings(projectId: string, settings: ProjectSettings): boolean {
+    this.txRunner.assertActiveOwnership();
+    const {
+      initialSessionPromptId,
+      autoCleanStatusIds,
+      messagePoolSettings,
+      epicAssignedTemplate,
+    } = settings;
+    const hasSlices =
+      initialSessionPromptId !== undefined ||
+      autoCleanStatusIds !== undefined ||
+      messagePoolSettings !== undefined;
+    if (!hasSlices && epicAssignedTemplate === undefined) return false;
+
+    if (hasSlices) this.gate?.assertWritable(projectId);
+    if (initialSessionPromptId !== undefined) {
+      this.writeProjectInitialPrompt(projectId, initialSessionPromptId);
+    }
+    if (autoCleanStatusIds !== undefined) {
+      mutateProjectSlice(this.sqlite, 'autoClean.statusIds', projectId, () => autoCleanStatusIds);
+    }
+    if (messagePoolSettings !== undefined) {
+      mutateProjectSlice(this.sqlite, 'messagePool.projects', projectId, () => messagePoolSettings);
+    }
+    if (epicAssignedTemplate !== undefined) {
+      const key = 'events.epicAssigned.template';
+      writeRawSettingValue(this.sqlite, key, settingsCodecs[key].encode(epicAssignedTemplate));
+    }
+    return true;
+  }
+
+  private writeProjectInitialPrompt(projectId: string, promptId: string | null): void {
+    mutateProjectSlice(
+      this.sqlite,
+      'initialSessionPromptIds',
+      projectId,
+      () => promptId?.trim() || null,
+    );
+  }
+
+  getScrollbackLines(): number {
+    const key = 'terminal.scrollback.lines';
+    return settingsCodecs[key].decode(readSettingValue(this.sqlite, key));
+  }
+
+  getTerminalSeedingMaxBytes(): number {
+    const key = 'terminal.seeding.maxBytes';
+    return settingsCodecs[key].decode(readSettingValue(this.sqlite, key));
+  }
+
+  getActivityIdleTimeoutMs(): number {
+    const key = 'activity.idleTimeoutMs';
+    return settingsCodecs[key].decode(readSettingValue(this.sqlite, key));
+  }
+
+  getEpicAssignedTemplate(): string {
+    const key = 'events.epicAssigned.template';
+    return settingsCodecs[key].effective(readSettingValue(this.sqlite, key));
   }
 
   getFollowNoteEnabled(): boolean {
-    const value = this.getSetting('messaging.followNote');
-    // Only a stored 'false' suppresses the note.
-    return value === undefined ? DEFAULT_MESSAGING_FOLLOW_NOTE : value !== 'false';
+    const key = 'messaging.followNote';
+    return settingsCodecs[key].decode(readSettingValue(this.sqlite, key));
   }
 
   getProviderUsageConfig(): ProviderUsageSettings {
@@ -657,7 +626,7 @@ export class CoreSettingsDelegate {
     key: string,
     rawValue: string,
   ): void {
-    const value = this.decodeStringSetting(rawValue);
+    const value = decodeStoredString(rawValue);
     const field = key.slice('providerUsage.'.length);
     const parsed = ProviderUsageSettingsSchema.partial().safeParse({
       [field]: field === 'enabled' ? value === 'true' : Number(value),
@@ -691,39 +660,6 @@ export class CoreSettingsDelegate {
         hint: `The ${providerName} binary path must point to an existing executable file. Please check the path and file permissions.`,
       });
     }
-  }
-
-  private decodeStringSetting(value: string): string {
-    const trimmed = value.trim();
-    if (!trimmed) {
-      return '';
-    }
-
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (typeof parsed === 'string') {
-        return parsed;
-      }
-    } catch {
-      // Not JSON encoded; fall back to raw string
-    }
-
-    return trimmed;
-  }
-
-  normalizeSkillSourcesMap(rawMap: Record<string, unknown>): Record<string, boolean> {
-    const normalized: Record<string, boolean> = {};
-    for (const [rawKey, rawValue] of Object.entries(rawMap)) {
-      if (typeof rawValue !== 'boolean') {
-        continue;
-      }
-      const normalizedKey = rawKey.trim().toLowerCase();
-      if (!normalizedKey || isAlwaysEnabledSkillSource(normalizedKey)) {
-        continue;
-      }
-      normalized[normalizedKey] = rawValue;
-    }
-    return normalized;
   }
 
   private extractPromptId(value: unknown): string | null {

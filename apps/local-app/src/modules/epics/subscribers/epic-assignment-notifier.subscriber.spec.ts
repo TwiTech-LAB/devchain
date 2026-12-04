@@ -2,7 +2,10 @@ import { EpicAssignmentNotifierSubscriber } from './epic-assignment-notifier.sub
 import type { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import type { EpicUpdatedEventPayload } from '../../events/catalog/epic.updated';
 import type { EventLogService } from '../../events/services/event-log.service';
-import type { SettingsService } from '../../settings/services/settings.service';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { createTestDatabase } from '../../../common/test/test-database.helper';
+import { DEFAULT_EPIC_ASSIGNED_TEMPLATE } from '../../settings/services/settings.constants';
+import { SettingsService } from '../../settings/services/settings.service';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 import type { TeamsService } from '../../teams/services/teams.service';
 
@@ -14,7 +17,7 @@ jest.mock('../../events/services/events.service', () => ({
 
 describe('EpicAssignmentNotifierSubscriber', () => {
   let eventLogService: { recordHandledOk: jest.Mock; recordHandledFail: jest.Mock };
-  let settingsService: { getSetting: jest.Mock };
+  let settingsService: { getEpicAssignedTemplate: jest.Mock };
   let deliverMock: jest.Mock;
   let messageDelivery: AgentMessageDeliveryService;
   let getRecipientContextMock: jest.Mock;
@@ -49,7 +52,9 @@ describe('EpicAssignmentNotifierSubscriber', () => {
       recordHandledFail: jest.fn().mockResolvedValue({ id: 'handler-fail' }),
     };
     settingsService = {
-      getSetting: jest.fn().mockReturnValue('[Epic Assignment]\n{epic_title} -> {agent_name}'),
+      getEpicAssignedTemplate: jest
+        .fn()
+        .mockReturnValue('[Epic Assignment]\n{epic_title} -> {agent_name}'),
     };
     deliverMock = jest.fn().mockResolvedValue({ status: 'queued', results: [] });
     messageDelivery = { deliver: deliverMock } as unknown as AgentMessageDeliveryService;
@@ -277,8 +282,35 @@ describe('EpicAssignmentNotifierSubscriber', () => {
     expect(eventLogService.recordHandledFail).not.toHaveBeenCalled();
   });
 
+  it('keeps the quotes of a saved assignment template in the delivered message', async () => {
+    const database = createTestDatabase();
+    try {
+      const settings = new SettingsService(database.db, new EventEmitter2());
+      await settings.updateSettings({ events: { epicAssigned: { template: '"{epic_title}"' } } });
+      const notifier = new EpicAssignmentNotifierSubscriber(
+        eventLogService as unknown as EventLogService,
+        settings,
+        messageDelivery,
+        teamsService,
+        storageService,
+      );
+
+      await notifier.handleEpicUpdated(basePayload);
+
+      expect(deliverMock).toHaveBeenCalledWith(
+        ['agent-1'],
+        expect.objectContaining({ body: '"Add Feature"' }),
+        { submitKeys: ['Enter'] },
+      );
+    } finally {
+      database.sqlite.close();
+    }
+  });
+
   it('fills missing names from storage when payload lacks context', async () => {
-    settingsService.getSetting.mockReturnValue('{epic_title} -> {agent_name} ({project_name})');
+    settingsService.getEpicAssignedTemplate.mockReturnValue(
+      '{epic_title} -> {agent_name} ({project_name})',
+    );
     getAgentMock.mockResolvedValue({ name: 'Storage Agent' });
     getProjectMock.mockResolvedValue({ name: 'Storage Project' });
     getEpicMock.mockResolvedValue({ title: 'Storage Epic' });
@@ -411,7 +443,7 @@ describe('EpicAssignmentNotifierSubscriber', () => {
 
   describe('team variables', () => {
     it('default template renders without stray team text for teamless agent', async () => {
-      settingsService.getSetting.mockReturnValue(null);
+      settingsService.getEpicAssignedTemplate.mockReturnValue(DEFAULT_EPIC_ASSIGNED_TEMPLATE);
       getEpicMock.mockResolvedValue({ title: 'Add Feature', statusId: 'status-1' });
       getStatusMock.mockResolvedValue({ label: 'In Progress' });
 
@@ -424,7 +456,7 @@ describe('EpicAssignmentNotifierSubscriber', () => {
     });
 
     it('uses the status name from the payload when the status changed with the assignment', async () => {
-      settingsService.getSetting.mockReturnValue('{epic_title}: {epic_status}');
+      settingsService.getEpicAssignedTemplate.mockReturnValue('{epic_title}: {epic_status}');
 
       await subscriber.handleEpicUpdated({
         ...basePayload,
@@ -440,7 +472,7 @@ describe('EpicAssignmentNotifierSubscriber', () => {
     });
 
     it('renders Unknown when the status lookup fails', async () => {
-      settingsService.getSetting.mockReturnValue('{epic_title}: {epic_status}');
+      settingsService.getEpicAssignedTemplate.mockReturnValue('{epic_title}: {epic_status}');
       getEpicMock.mockRejectedValue(new Error('not found'));
 
       await subscriber.handleEpicUpdated(basePayload);
@@ -449,7 +481,7 @@ describe('EpicAssignmentNotifierSubscriber', () => {
     });
 
     it('custom template resolves team variables from TeamsService.getRecipientContext', async () => {
-      settingsService.getSetting.mockReturnValue(
+      settingsService.getEpicAssignedTemplate.mockReturnValue(
         '{{#if is_team_lead}}LEAD{{else}}MEMBER{{/if}} {team_name}/{team_names}: {epic_title}',
       );
       getRecipientContextMock.mockResolvedValue({
@@ -465,7 +497,9 @@ describe('EpicAssignmentNotifierSubscriber', () => {
     });
 
     it('unknown literal tokens are preserved and legacy/native tokens both render', async () => {
-      settingsService.getSetting.mockReturnValue('{some_literal} {agent_name} / {{epic_title}}');
+      settingsService.getEpicAssignedTemplate.mockReturnValue(
+        '{some_literal} {agent_name} / {{epic_title}}',
+      );
 
       await subscriber.handleEpicUpdated(basePayload);
 

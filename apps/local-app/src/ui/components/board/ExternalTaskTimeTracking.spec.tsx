@@ -83,6 +83,12 @@ function timeLogUrls(): string[] {
     .filter((url) => url.includes('/time-logs'));
 }
 
+function historyReads(): number {
+  return fetchMock.mock.calls.filter(
+    ([url, init]) => String(url).includes('/time-entries?') && !(init as RequestInit)?.method,
+  ).length;
+}
+
 type TimeTrackingHarnessProps = Omit<
   React.ComponentProps<typeof ExternalTaskTimeTracking>,
   'timeEntries' | 'onHistoryOpenChange'
@@ -172,6 +178,9 @@ describe('ExternalTaskTimeTracking', () => {
 
   function serveHistory(payload: unknown): void {
     fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (String(url).includes('/estimate-log-state?') && !init?.method) {
+        return Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
+      }
       if (String(url).includes('/time-entries?') && !init?.method) {
         return Promise.resolve(jsonResponse(payload));
       }
@@ -289,7 +298,7 @@ describe('ExternalTaskTimeTracking', () => {
     expect(container.querySelector('form[aria-label="Log time"]')).not.toBeVisible();
     expect(screen.getByLabelText('Recent time entries')).not.toBeVisible();
     expect(container.querySelector('li[data-entry-id]')).toBeNull();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(historyReads()).toBe(0);
 
     const user = userEvent.setup();
     toggle.focus();
@@ -304,7 +313,7 @@ describe('ExternalTaskTimeTracking', () => {
       'open',
     );
     expect(container.querySelector('li[data-entry-id]')).toBeNull();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(historyReads()).toBe(0);
   });
 
   it('gates the estimate panel on unassigned legacy history and recovers ownership', async () => {
@@ -1486,9 +1495,12 @@ describe('ExternalTaskTimeTracking', () => {
       durationMs: 5_400_000,
       note: 'Updated remotely',
     });
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/estimate-log-state'))).toBe(
-      false,
-    );
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) =>
+          String(url).includes('/estimate-log-state') && (init as RequestInit)?.method === 'PUT',
+      ),
+    ).toBe(false);
   });
 
   it('hides cached rows again when history closes', async () => {
@@ -1523,12 +1535,12 @@ describe('ExternalTaskTimeTracking', () => {
     expect(screen.getByLabelText('Recent time entries').closest('details')).not.toHaveAttribute(
       'open',
     );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(historyReads()).toBe(1);
 
     await openTimeBlock();
     expect(screen.getByRole('form', { name: 'Log time' })).toBeVisible();
     expect(container.querySelector('li[data-entry-id]')).toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(historyReads()).toBe(1);
   });
 
   it.each([
@@ -1553,7 +1565,7 @@ describe('ExternalTaskTimeTracking', () => {
       'false',
     );
     expect(container.querySelector('li[data-entry-id]')).toBeNull();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(historyReads()).toBe(0);
   });
 
   it('renders incomplete and running-timer notices plus the empty state', async () => {

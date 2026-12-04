@@ -1,5 +1,12 @@
 import type { SQL } from 'drizzle-orm';
-import { and as andSync, eq as eqSync, isNull as isNullSync, or as orSync } from 'drizzle-orm';
+import {
+  and as andSync,
+  eq as eqSync,
+  inArray as inArraySync,
+  isNull as isNullSync,
+  or as orSync,
+  sql as sqlSync,
+} from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import {
   type AgentReadOptions,
@@ -14,6 +21,8 @@ import {
   type ListResult,
   type ListSubEpicsForParentsOptions,
   type FactualEventFactory,
+  type EpicAgentCascadeUpdateResult,
+  type EpicBeforeEventAppend,
   type EpicStorage,
 } from '../../interfaces/storage.interface';
 import {
@@ -105,21 +114,20 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     return this.txRunner.runImmediateQueued(() => this.insertEpic(data, eventFactory));
   }
 
-  async createEpicWithinTransaction(
+  createEpicInTransaction(
     data: CreateEpic,
     eventFactory?: (epic: Epic) => PreparedEvent | null,
-    beforeEventAppend?: (epic: Epic) => Promise<void>,
-  ): Promise<Epic> {
-    if (!this.rawClient.inTransaction) {
-      throw new StorageError('Epic transaction insert requires an active storage transaction.');
-    }
-    const epic = this.insertEpic(data);
-    await beforeEventAppend?.(epic);
-    this.appendEpicEvent(epic, eventFactory);
-    return epic;
+    beforeEventAppend?: EpicBeforeEventAppend,
+  ): Epic {
+    this.txRunner.assertActiveOwnership();
+    return this.insertEpic(data, eventFactory, beforeEventAppend);
   }
 
-  private insertEpic(data: CreateEpic, eventFactory?: (epic: Epic) => PreparedEvent | null): Epic {
+  private insertEpic(
+    data: CreateEpic,
+    eventFactory?: (epic: Epic) => PreparedEvent | null,
+    beforeEventAppend?: EpicBeforeEventAppend,
+  ): Epic {
     const now = new Date().toISOString();
 
     const epicId = randomUUID();
@@ -196,6 +204,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       }
     }
 
+    beforeEventAppend?.(epic);
     this.appendEpicEvent(epic, eventFactory);
     return epic;
   }
@@ -214,7 +223,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     return this.getEpicSync(id);
   }
 
-  private getEpicSync(id: string): Epic {
+  getEpicSync(id: string): Epic {
     const row = this.db.select().from(epicsTable).where(eqSync(epicsTable.id, id)).limit(1).get();
     if (!row) {
       throw new NotFoundError('Epic', id);
@@ -236,21 +245,24 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   }
 
   async listEpics(projectId: string, options: ListOptions = {}): Promise<ListResult<Epic>> {
-    const { epics } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
+    return this.listEpicsSync(projectId, options);
+  }
+
+  listEpicsSync(projectId: string, options: ListOptions = {}): ListResult<Epic> {
     const limit = options.limit || 100;
     const offset = options.offset || 0;
 
-    const items = await this.db
+    const items = this.db
       .select()
-      .from(epics)
-      .where(eq(epics.projectId, projectId))
+      .from(epicsTable)
+      .where(eqSync(epicsTable.projectId, projectId))
       .limit(limit)
-      .offset(offset);
+      .offset(offset)
+      .all();
 
     // Batch fetch tags for all epics in one query (avoids N+1)
     const epicIds = items.map((item) => item.id);
-    const tagsMap = await this.batchFetchTags(epicIds);
+    const tagsMap = this.batchFetchTags(epicIds);
 
     // Combine epics with their tags
     const itemsWithTags: Epic[] = items.map((item) => ({
@@ -283,7 +295,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
 
     // Batch fetch tags for all epics in one query (avoids N+1)
     const epicIds = items.map((item) => item.id);
-    const tagsMap = await this.batchFetchTags(epicIds);
+    const tagsMap = this.batchFetchTags(epicIds);
 
     // Combine epics with their tags
     const itemsWithTags: Epic[] = items.map((item) => ({
@@ -394,7 +406,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
 
     // Batch fetch tags for all epics in one query (avoids N+1)
     const epicIds = rows.map((row) => row.epic.id);
-    const tagsMap = await this.batchFetchTags(epicIds);
+    const tagsMap = this.batchFetchTags(epicIds);
 
     // Combine epics with their tags
     const items: Epic[] = rows.map((row) => ({
@@ -461,7 +473,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
 
     // Batch fetch tags for all epics in one query (avoids N+1)
     const epicIds = rows.map((row) => row.id);
-    const tagsMap = await this.batchFetchTags(epicIds);
+    const tagsMap = this.batchFetchTags(epicIds);
 
     // Combine epics with their tags
     const items: Epic[] = rows.map((row) => ({
@@ -539,13 +551,85 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     );
   }
 
-  async updateEpic(
+  updateEpic(
     id: string,
     data: UpdateEpic,
     expectedVersion: number,
     eventFactory?: FactualEventFactory<Epic, Epic>,
   ): Promise<Epic> {
-    return this.versionedMutationExecutor.execute({
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.updateEpicInTransaction(id, data, expectedVersion, eventFactory),
+    );
+  }
+
+  updateEpicAndClearSubEpicAgents(
+    id: string,
+    data: UpdateEpic,
+    expectedVersion: number,
+    eventFactory?: FactualEventFactory<Epic, Epic>,
+  ): Promise<EpicAgentCascadeUpdateResult> {
+    return this.txRunner.runImmediateQueuedOrJoin(() => {
+      if (this.writeGate) {
+        const owner = this.db
+          .select({ projectId: epicsTable.projectId })
+          .from(epicsTable)
+          .where(eqSync(epicsTable.id, id))
+          .get();
+        if (!owner) throw new NotFoundError('Epic', id);
+        this.writeGate.assertWritable(owner.projectId);
+        if (data.projectId !== undefined) this.writeGate.assertWritable(data.projectId);
+      }
+
+      return this.updateEpicWithOptionalCascadeInTransaction(
+        id,
+        data,
+        expectedVersion,
+        true,
+        eventFactory,
+      );
+    });
+  }
+
+  /** The owning compound write checks project admission before its first mutation. */
+  updateEpicWithOptionalCascadeInTransaction(
+    id: string,
+    data: UpdateEpic,
+    expectedVersion: number,
+    clearSubEpicAgents: boolean,
+    eventFactory?: FactualEventFactory<Epic, Epic>,
+  ): EpicAgentCascadeUpdateResult {
+    const epic = this.updateEpicInTransaction(id, data, expectedVersion, eventFactory);
+    if (!clearSubEpicAgents) return { epic, clearedSubEpics: [] };
+
+    const assignedDescendants = this.rawClient
+      .prepare(
+        `WITH RECURSIVE descendants(id, project_id, agent_id, version) AS (
+           SELECT id, project_id, agent_id, version FROM epics WHERE parent_id = ?
+           UNION ALL
+           SELECT e.id, e.project_id, e.agent_id, e.version
+           FROM epics e INNER JOIN descendants d ON e.parent_id = d.id
+         )
+         SELECT id, project_id, agent_id, version
+         FROM descendants WHERE agent_id IS NOT NULL ORDER BY id`,
+      )
+      .all(id) as Array<{ id: string; project_id: string; agent_id: string; version: number }>;
+
+    const clearedSubEpics = assignedDescendants.map((child) => {
+      this.writeGate?.assertWritable(child.project_id);
+      // Only the parent produces a durable event. The service broadcasts child snapshots.
+      const updated = this.updateEpicInTransaction(child.id, { agentId: null }, child.version);
+      return { epic: updated, previousAgentId: child.agent_id, previousVersion: child.version };
+    });
+    return { epic, clearedSubEpics };
+  }
+
+  updateEpicInTransaction(
+    id: string,
+    data: UpdateEpic,
+    expectedVersion: number,
+    eventFactory?: FactualEventFactory<Epic, Epic>,
+  ): Epic {
+    return this.versionedMutationExecutor.executeInTransaction({
       resource: 'Epic',
       id,
       expectedVersion,
@@ -731,7 +815,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       .offset(offset);
 
     const epicIds = rows.map((row) => row.id);
-    const tagsMap = await this.batchFetchTags(epicIds);
+    const tagsMap = this.batchFetchTags(epicIds);
 
     const items: Epic[] = rows.map((row) => ({
       ...row,
@@ -864,7 +948,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     // Batch fetch tags for all epics (chunked to stay under SQLite 999 param limit)
     if (allEpics.length > 0) {
       const epicIds = allEpics.map((e) => e.id);
-      const tagsMap = await this.batchFetchTags(epicIds);
+      const tagsMap = this.batchFetchTags(epicIds);
 
       // Attach tags to each epic
       for (const epic of allEpics) {
@@ -903,13 +987,19 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   }
 
   async updateEpicsStatus(oldStatusId: string, newStatusId: string): Promise<number> {
-    const { epics } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.updateEpicsStatusInTransaction(oldStatusId, newStatusId),
+    );
+  }
+
+  updateEpicsStatusInTransaction(oldStatusId: string, newStatusId: string): number {
+    this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
-    const result = await this.db
-      .update(epics)
-      .set({ statusId: newStatusId, updatedAt: now })
-      .where(eq(epics.statusId, oldStatusId));
+    const result = this.db
+      .update(epicsTable)
+      .set({ statusId: newStatusId, version: sqlSync`${epicsTable.version} + 1`, updatedAt: now })
+      .where(eqSync(epicsTable.statusId, oldStatusId))
+      .run();
     return result.changes ?? 0;
   }
 
@@ -1025,117 +1115,126 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     data: SetEpicRelation,
     context: EpicRelationWriteContext = { trustedLocalHuman: true },
   ): Promise<SetEpicRelationResult> {
-    return this.txRunner.runImmediateQueuedOrJoin(() => {
-      const [focal, related] = this.validateRelationPairSync(data.epicId, data.relatedEpicId);
-      this.authorizeRelationWriteSync(focal, related, context);
-      const { leftEpicId, rightEpicId } = this.canonicalRelationPair(focal.id, related.id);
-      const { type, direction } = this.toStoredRelation(focal.id, leftEpicId, data.type);
-      const createdBy = data.createdBy ?? null;
-      const createdByAgentId = data.createdByAgentId ?? null;
-      if (createdBy !== null && createdBy !== 'user' && createdBy !== 'agent') {
-        throw new ValidationError('Relation creator type must be user or agent.');
-      }
-      if (createdByAgentId !== null) {
-        if (createdBy !== 'agent') {
-          throw new ValidationError('An agent relation creator requires createdBy="agent".');
-        }
-        const creator = this.dependencies.getAgent(createdByAgentId);
-        if (creator.projectId !== focal.project_id) {
-          throw new ValidationError('Relation creator must belong to the focal Epic project.', {
-            createdByAgentId,
-            projectId: focal.project_id,
-          });
-        }
-      }
+    return this.txRunner.runImmediateQueuedOrJoin(() =>
+      this.setEpicRelationInTransaction(data, context),
+    );
+  }
 
-      const existing = this.rawClient
-        .prepare(
-          `SELECT id, left_epic_id, right_epic_id, type, direction,
+  setEpicRelationInTransaction(
+    data: SetEpicRelation,
+    context: EpicRelationWriteContext = { trustedLocalHuman: true },
+  ): SetEpicRelationResult {
+    this.txRunner.assertActiveOwnership();
+    const [focal, related] = this.validateRelationPairSync(data.epicId, data.relatedEpicId);
+    this.authorizeRelationWriteSync(focal, related, context);
+    const { leftEpicId, rightEpicId } = this.canonicalRelationPair(focal.id, related.id);
+    const { type, direction } = this.toStoredRelation(focal.id, leftEpicId, data.type);
+    const createdBy = data.createdBy ?? null;
+    const createdByAgentId = data.createdByAgentId ?? null;
+    if (createdBy !== null && createdBy !== 'user' && createdBy !== 'agent') {
+      throw new ValidationError('Relation creator type must be user or agent.');
+    }
+    if (createdByAgentId !== null) {
+      if (createdBy !== 'agent') {
+        throw new ValidationError('An agent relation creator requires createdBy="agent".');
+      }
+      const creator = this.dependencies.getAgent(createdByAgentId);
+      if (creator.projectId !== focal.project_id) {
+        throw new ValidationError('Relation creator must belong to the focal Epic project.', {
+          createdByAgentId,
+          projectId: focal.project_id,
+        });
+      }
+    }
+
+    const existing = this.rawClient
+      .prepare(
+        `SELECT id, left_epic_id, right_epic_id, type, direction,
                   created_by, created_by_agent_id, created_at, updated_at
            FROM epic_relations
            WHERE left_epic_id = ? AND right_epic_id = ?`,
-        )
-        .get(leftEpicId, rightEpicId) as EpicRelationRow | undefined;
-      if (existing?.type === type && existing.direction === direction) {
-        return {
-          ...this.mapEpicRelation(existing),
-          changed: false,
-          workspaceId: focal.workspace_id,
-        };
-      }
+      )
+      .get(leftEpicId, rightEpicId) as EpicRelationRow | undefined;
+    if (existing?.type === type && existing.direction === direction) {
+      return {
+        ...this.mapEpicRelation(existing),
+        changed: false,
+        workspaceId: focal.workspace_id,
+      };
+    }
 
-      // Eligible time routes are the subset of Related pairs whose endpoints
-      // are both root Epics in one project; every other Related linkage stays
-      // a plain directional link that owns no route.
-      const pairEligible =
-        focal.parent_id === null &&
-        related.parent_id === null &&
-        focal.project_id === related.project_id;
-      const directedEffect =
-        type === 'related' ? resolveRelationEndpoints(leftEpicId, rightEpicId, direction) : null;
-      const newEligibleRoute = pairEligible ? directedEffect : null;
-      const oldEffect =
-        existing && existing.type === 'related' && existing.direction !== 'none' && pairEligible
-          ? resolveRelationEndpoints(
-              existing.left_epic_id,
-              existing.right_epic_id,
-              existing.direction,
-            )
-          : null;
-      const effectUnchanged =
-        newEligibleRoute !== null &&
-        oldEffect !== null &&
-        newEligibleRoute.sourceEpicId === oldEffect.sourceEpicId &&
-        newEligibleRoute.targetEpicId === oldEffect.targetEpicId;
+    // Eligible time routes are the subset of Related pairs whose endpoints
+    // are both root Epics in one project; every other Related linkage stays
+    // a plain directional link that owns no route.
+    const pairEligible =
+      focal.parent_id === null &&
+      related.parent_id === null &&
+      focal.project_id === related.project_id;
+    const directedEffect =
+      type === 'related' ? resolveRelationEndpoints(leftEpicId, rightEpicId, direction) : null;
+    const newEligibleRoute = pairEligible ? directedEffect : null;
+    const oldEffect =
+      existing && existing.type === 'related' && existing.direction !== 'none' && pairEligible
+        ? resolveRelationEndpoints(
+            existing.left_epic_id,
+            existing.right_epic_id,
+            existing.direction,
+          )
+        : null;
+    const effectUnchanged =
+      newEligibleRoute !== null &&
+      oldEffect !== null &&
+      newEligibleRoute.sourceEpicId === oldEffect.sourceEpicId &&
+      newEligibleRoute.targetEpicId === oldEffect.targetEpicId;
 
-      // One eligible source holds one eligible target: this write displaces the
-      // pair's own stored route when the effect changes and any older route the
-      // new source holds on another pair. A flip whose new source already
-      // routes elsewhere displaces two at once and can never be confirmed by a
-      // single accepted-effect fact, so that shape is rejected outright.
-      const displacedEffects: RelationRouteEffectFacts[] = [];
-      if (oldEffect !== null && !effectUnchanged) {
-        displacedEffects.push(oldEffect);
+    // One eligible source holds one eligible target: this write displaces the
+    // pair's own stored route when the effect changes and any older route the
+    // new source holds on another pair. A flip whose new source already
+    // routes elsewhere displaces two at once and can never be confirmed by a
+    // single accepted-effect fact, so that shape is rejected outright.
+    const displacedEffects: RelationRouteEffectFacts[] = [];
+    if (oldEffect !== null && !effectUnchanged) {
+      displacedEffects.push(oldEffect);
+    }
+    if (newEligibleRoute) {
+      const otherRoute = this.findOutgoingEligibleRouteSync(
+        newEligibleRoute.sourceEpicId,
+        existing?.id,
+      );
+      if (otherRoute) {
+        displacedEffects.push(otherRoute);
       }
-      if (newEligibleRoute) {
-        const otherRoute = this.findOutgoingEligibleRouteSync(
-          newEligibleRoute.sourceEpicId,
-          existing?.id,
-        );
-        if (otherRoute) {
-          displacedEffects.push(otherRoute);
-        }
+    }
+    if (displacedEffects.length > 1) {
+      throw new ValidationError(
+        'This change would displace two active time routes. Delete one Related pair explicitly first, then retry the change.',
+        { displacedEffects },
+      );
+    }
+    const displacedEffect = displacedEffects[0] ?? null;
+    if (displacedEffect) {
+      // Humans must echo the current route facts; agents never carry them.
+      // Both surfaces receive the current target — the agent remedy is to
+      // delete the displaced Related pair explicitly and retry.
+      const accepted = data.acceptedRouteEffect;
+      if (
+        context.trustedLocalHuman !== true ||
+        !accepted ||
+        accepted.sourceEpicId !== displacedEffect.sourceEpicId ||
+        accepted.targetEpicId !== displacedEffect.targetEpicId
+      ) {
+        throw new RelationConfirmationRequiredError(displacedEffect);
       }
-      if (displacedEffects.length > 1) {
-        throw new ValidationError(
-          'This change would displace two active time routes. Delete one Related pair explicitly first, then retry the change.',
-          { displacedEffects },
-        );
-      }
-      const displacedEffect = displacedEffects[0] ?? null;
-      if (displacedEffect) {
-        // Humans must echo the current route facts; agents never carry them.
-        // Both surfaces receive the current target — the agent remedy is to
-        // delete the displaced Related pair explicitly and retry.
-        const accepted = data.acceptedRouteEffect;
-        if (
-          context.trustedLocalHuman !== true ||
-          !accepted ||
-          accepted.sourceEpicId !== displacedEffect.sourceEpicId ||
-          accepted.targetEpicId !== displacedEffect.targetEpicId
-        ) {
-          throw new RelationConfirmationRequiredError(displacedEffect);
-        }
-      }
-      if (newEligibleRoute) {
-        this.assertNoEligibleRouteCycleSync(newEligibleRoute, existing?.id);
-      }
+    }
+    if (newEligibleRoute) {
+      this.assertNoEligibleRouteCycleSync(newEligibleRoute, existing?.id);
+    }
 
-      const id = randomUUID();
-      const now = new Date().toISOString();
-      this.rawClient
-        .prepare(
-          `INSERT INTO epic_relations (
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.rawClient
+      .prepare(
+        `INSERT INTO epic_relations (
              id, left_epic_id, right_epic_id, type, direction,
              created_by, created_by_agent_id, created_at, updated_at
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1143,30 +1242,25 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
              type = excluded.type,
              direction = excluded.direction,
              updated_at = excluded.updated_at`,
-        )
-        .run(id, leftEpicId, rightEpicId, type, direction, createdBy, createdByAgentId, now, now);
-      if (newEligibleRoute) {
-        this.deleteOutgoingEligibleRouteSync(
-          newEligibleRoute.sourceEpicId,
-          leftEpicId,
-          rightEpicId,
-        );
-      }
+      )
+      .run(id, leftEpicId, rightEpicId, type, direction, createdBy, createdByAgentId, now, now);
+    if (newEligibleRoute) {
+      this.deleteOutgoingEligibleRouteSync(newEligibleRoute.sourceEpicId, leftEpicId, rightEpicId);
+    }
 
-      const row = this.rawClient
-        .prepare(
-          `SELECT id, left_epic_id, right_epic_id, type, direction,
+    const row = this.rawClient
+      .prepare(
+        `SELECT id, left_epic_id, right_epic_id, type, direction,
                   created_by, created_by_agent_id, created_at, updated_at
            FROM epic_relations
            WHERE left_epic_id = ? AND right_epic_id = ?`,
-        )
-        .get(leftEpicId, rightEpicId) as EpicRelationRow;
-      return {
-        ...this.mapEpicRelation(row),
-        changed: true,
-        workspaceId: focal.workspace_id,
-      };
-    });
+      )
+      .get(leftEpicId, rightEpicId) as EpicRelationRow;
+    return {
+      ...this.mapEpicRelation(row),
+      changed: true,
+      workspaceId: focal.workspace_id,
+    };
   }
 
   async deleteEpicRelation(
@@ -1490,6 +1584,14 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     prefix: string,
     options: EpicRelationReadOptions = {},
   ): Promise<EpicRelationCandidate[]> {
+    return this.getWorkspaceEpicsByIdPrefixSync(epicId, prefix, options);
+  }
+
+  getWorkspaceEpicsByIdPrefixSync(
+    epicId: string,
+    prefix: string,
+    options: EpicRelationReadOptions = {},
+  ): EpicRelationCandidate[] {
     const focal = this.getRelationContextSync(epicId);
     this.assertRelationReadWorkspace(focal, options);
     const normalizedPrefix = typeof prefix === 'string' ? prefix.trim().toLowerCase() : '';
@@ -2122,15 +2224,12 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
    * Batch fetch tags for multiple epic IDs with chunking.
    * Chunks IDs into batches of 500 to stay under SQLite's 999 parameter limit.
    */
-  private async batchFetchTags(epicIds: string[]): Promise<Map<string, string[]>> {
+  private batchFetchTags(epicIds: string[]): Map<string, string[]> {
     const tagsMap = new Map<string, string[]>();
 
     if (epicIds.length === 0) {
       return tagsMap;
     }
-
-    const { epicTags, tags } = await import('../../db/schema');
-    const { eq, inArray } = await import('drizzle-orm');
 
     // Chunk size of 500 stays well under SQLite's 999 parameter limit
     const CHUNK_SIZE = 500;
@@ -2141,14 +2240,15 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
 
     // Query tags for each chunk
     for (const chunk of chunks) {
-      const rows = await this.db
+      const rows = this.db
         .select({
-          epicId: epicTags.epicId,
-          tagName: tags.name,
+          epicId: epicTagsTable.epicId,
+          tagName: tagsTable.name,
         })
-        .from(epicTags)
-        .innerJoin(tags, eq(epicTags.tagId, tags.id))
-        .where(inArray(epicTags.epicId, chunk));
+        .from(epicTagsTable)
+        .innerJoin(tagsTable, eqSync(epicTagsTable.tagId, tagsTable.id))
+        .where(inArraySync(epicTagsTable.epicId, chunk))
+        .all();
 
       // Group tags by epicId
       for (const row of rows) {

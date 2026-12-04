@@ -1,4 +1,8 @@
 import { VaultUnavailableError } from '../../../common/errors/error-types';
+import { IntegrationAdmissionGuard } from '../../../common/guards/integration-admission.guard';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { Test } from '@nestjs/testing';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
@@ -7,7 +11,9 @@ import * as os from 'node:os';
 import { join } from 'node:path';
 import { remoteProjectSyncedEvent } from '../../events/catalog/remote.project.synced';
 import type { CommittedEvent } from '../../events/services/durable-event-registry.service';
-import type { EventsService } from '../../events/services/events.service';
+import { EventsService } from '../../events/services/events.service';
+import { EventLogService } from '../../events/services/event-log.service';
+import { EventsStreamService } from '../../events/services/events-stream.service';
 import { ProjectReplicaApplier } from '../../remotes/replica/project-replica.applier';
 import { ProjectReplicaBuilder } from '../../remotes/replica/project-replica.builder';
 import type {
@@ -16,23 +22,24 @@ import type {
   IntegrationCredentials,
   IntegrationProvider,
 } from '../../storage/models/domain.models';
+import { REMOTE_SCOPE_MISMATCH } from '../../storage/models/managed-subtask-state';
 import { IntegrationCredentialCipher } from '../../storage/local/integration-credential-cipher';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { ExternalProviderError } from '../errors/external-provider.errors';
+import { ManagedSubtaskSyncController } from '../connections/managed-subtask-sync.controller';
 import { ExternalTaskProviderRegistry } from '../external-task-provider.registry';
 import type { ExternalSubtaskSnapshot } from '../models/external-provider.models';
 import { ProviderOperationGate } from '../sessions/provider-operation-gate';
 import {
   ExternalSubtaskSyncSubscriber,
   MANAGED_SUBTASK_DELIVERY_KEY,
-  REMOTE_SCOPE_MISMATCH,
 } from './external-subtask-sync.subscriber';
-import { MANAGED_SUBTASK_RETRY_BLOCKED_REASONS } from './managed-subtask-recovery-policy';
 import {
   fakeSubtaskSyncProvider as fakeProvider,
   type FakeSubtaskSyncProvider as FakeProvider,
 } from '../testing/fake-subtask-sync-provider.fixture';
 import { ManagedProjectionLock } from './managed-projection-lock';
+import { ManagedSubtaskSyncHealthService } from './managed-subtask-sync-health.service';
 import { CommittedEventStore } from '../../events/services/committed-event.store';
 import { DurableEventDispatcherService } from '../../events/services/durable-event-dispatcher.service';
 import {
@@ -49,6 +56,7 @@ jest.mock('node:os', () => {
 // transaction hooks, cascade behavior, recognition joins, and persisted phases.
 describe('ExternalSubtaskSyncSubscriber', () => {
   let sqlite: Database.Database;
+  let db: ReturnType<typeof createTestDatabase>['db'];
   let storage: LocalStorageService;
   let secretDirectory: string;
   let cipher: IntegrationCredentialCipher;
@@ -57,6 +65,8 @@ describe('ExternalSubtaskSyncSubscriber', () => {
   let subscriber: ExternalSubtaskSyncSubscriber;
   let events: { registerDurableSubscriber: jest.Mock; publish: jest.Mock };
   let providerGate: ProviderOperationGate;
+  let projectionLock: ManagedProjectionLock;
+  let dispatcher: DurableEventDispatcherService;
   let projectId: string;
   let statusId: string;
   let parentId: string;
@@ -74,27 +84,42 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     rmSync(secretDirectory, { recursive: true, force: true });
   });
 
-  beforeEach(async () => {
-    const database = createTestDatabase();
-    sqlite = database.sqlite;
-    const db = database.db;
-    sqlite.pragma('foreign_keys = ON');
-    storage = new LocalStorageService(db, cipher);
-    clickup = fakeProvider('clickup');
-    jira = fakeProvider('jira');
+  function startInstance() {
+    const registry = new DurableEventRegistryService();
+    const store = new CommittedEventStore(db, registry);
+    storage = new LocalStorageService(db, cipher, store);
+    const eventsService = new EventsService(
+      new EventEmitter2(),
+      new EventLogService(db, new EventsStreamService({ broadcastEvent: jest.fn() }), store),
+      registry,
+    );
     events = {
-      registerDurableSubscriber: jest.fn().mockReturnValue(jest.fn()),
+      registerDurableSubscriber: jest.fn(
+        eventsService.registerDurableSubscriber.bind(eventsService),
+      ),
       publish: jest.fn().mockResolvedValue(null),
     };
     providerGate = new ProviderOperationGate();
+    projectionLock = new ManagedProjectionLock();
     subscriber = new ExternalSubtaskSyncSubscriber(
       storage,
-      events as unknown as EventsService,
+      Object.assign(eventsService, events),
       new ExternalTaskProviderRegistry([clickup.adapter, jira.adapter]),
       providerGate,
-      new ManagedProjectionLock(),
+      projectionLock,
       { isClaimedHost: () => false },
     );
+    dispatcher = new DurableEventDispatcherService(store, registry);
+  }
+
+  beforeEach(async () => {
+    const database = createTestDatabase();
+    sqlite = database.sqlite;
+    db = database.db;
+    sqlite.pragma('foreign_keys = ON');
+    clickup = fakeProvider('clickup');
+    jira = fakeProvider('jira');
+    startInstance();
 
     const project = await storage.createProject({
       name: 'Subscriber project',
@@ -451,6 +476,7 @@ describe('ExternalSubtaskSyncSubscriber', () => {
           'integration.connection.created',
           'integration.connection.updated',
           'integration.connection.deleted',
+          'integration.managed_subtask.removed',
           'remote.project.synced',
         ],
       }),
@@ -630,11 +656,11 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     sqlite
       .prepare('UPDATE integration_connections SET project_id = NULL WHERE id = ?')
       .run(connection.id);
-    await storage.updateExternalManagedSubtaskLink(managedRow.id, {
-      operationPhase: 'outcome_unknown',
-      safeErrorCode: 'provider_timeout',
-      retryAt: null,
-    });
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ?, retry_at = NULL WHERE id = ?',
+      )
+      .run('outcome_unknown', 'provider_timeout', managedRow.id);
 
     await expect(
       subscriber.verifyManagedLink(managedRow.id, 'different-legacy-connection'),
@@ -941,13 +967,18 @@ describe('ExternalSubtaskSyncSubscriber', () => {
         }),
       )
       .digest('hex');
-    await storage.updateExternalManagedSubtaskLink(row.id, {
-      desiredVersion: updated.version,
-      confirmedVersion: updated.version,
-      desiredFingerprint: historicalFingerprint,
-      confirmedFingerprint: historicalFingerprint,
-      operationPhase: 'confirmed',
-    });
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET desired_version = ?, confirmed_version = ?, desired_fingerprint = ?, confirmed_fingerprint = ?, operation_phase = ? WHERE id = ?',
+      )
+      .run(
+        updated.version,
+        updated.version,
+        historicalFingerprint,
+        historicalFingerprint,
+        'confirmed',
+        row.id,
+      );
 
     await subscriber.reconcileEpic(childId);
 
@@ -1002,11 +1033,11 @@ describe('ExternalSubtaskSyncSubscriber', () => {
       { title: 'Retry /home/project-owner/subscriber-project/src/retry.ts' },
       child.version,
     );
-    await storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'pre_dispatch',
-      safeErrorCode: 'provider_operation_busy',
-      retryAt: null,
-    });
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ?, retry_at = NULL WHERE id = ?',
+      )
+      .run('pre_dispatch', 'provider_operation_busy', row.id);
 
     await subscriber.retryManagedLink(row.id);
 
@@ -1020,11 +1051,11 @@ describe('ExternalSubtaskSyncSubscriber', () => {
   it('keeps the row state when manual Retry meets a locked Vault', async () => {
     await subscriber.reconcileEpic(childId);
     const row = await managed();
-    await storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'needs_attention',
-      safeErrorCode: 'provider_request_rejected',
-      retryAt: null,
-    });
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ?, retry_at = NULL WHERE id = ?',
+      )
+      .run('needs_attention', 'provider_request_rejected', row.id);
     jest
       .spyOn(storage, 'getIntegrationConnectionCredentialsById')
       .mockRejectedValueOnce(new VaultUnavailableError('locked'));
@@ -1235,6 +1266,33 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     });
   });
 
+  it('preserves the orphan diagnosis when credentials are replaced during create', async () => {
+    const create = clickup.create.getMockImplementation()!;
+    clickup.create.mockImplementationOnce(async (...args) => {
+      await providerGate.run({ projectId, provider: 'clickup' }, () =>
+        storage.replaceIntegrationConnection(
+          {
+            provider: 'clickup',
+            credentials: { provider: 'clickup', token: 'replacement-token' },
+            acknowledgeOrphanRisk: true,
+          },
+          async () => undefined,
+        ),
+      );
+      return create(...args);
+    });
+
+    await expect(subscriber.reconcileEpic(childId)).resolves.toEqual([
+      expect.objectContaining({ outcome: 'needs_attention' }),
+    ]);
+    expect(await managed()).toMatchObject({
+      operationPhase: 'dispatch_admitted',
+      tombstoneState: 'orphan_risk',
+      safeErrorCode: 'connection_changed_with_unresolved_outcome',
+    });
+    expect(clickup.create).toHaveBeenCalledTimes(1);
+  });
+
   it('skips an unmatched imported child and never duplicates it', async () => {
     const connection = await storage.getIntegrationConnection('clickup');
     await storage.createExternalTaskLink({
@@ -1350,6 +1408,66 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     expect(await storage.listExternalManagedSubtaskLinksByProvider('clickup')).toEqual([]);
   });
 
+  it.each(['delivery', 'Retry', 'Verify'] as const)(
+    'finishes a failed move-out delete and recreates on the original parent in the same %s',
+    async (trigger) => {
+      await subscriber.reconcileEpic(childId);
+      const original = await managed();
+      const child = await storage.getEpic(childId);
+      const moved = await storage.updateEpic(childId, { parentId: null }, child.version);
+      if (trigger !== 'Retry') {
+        clickup.delete.mockRejectedValueOnce(
+          new ExternalProviderError('clickup', 'timeout', {
+            dispatched: true,
+            retryAt: '2000-01-01T00:00:00.000Z',
+          }),
+        );
+      } else {
+        const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+        readExact.mockRejectedValueOnce(new ExternalProviderError('clickup', 'permission_denied'));
+      }
+      await subscriber.reconcileEpic(childId);
+      expect(await managed()).toMatchObject({ id: original.id, tombstoneState: 'move_out' });
+      const returned = await storage.updateEpic(childId, { parentId }, moved.version);
+      clickup.calls.length = 0;
+
+      if (trigger === 'delivery') {
+        await subscriber.handleCommittedEvent({
+          id: 'child-returned',
+          name: 'epic.updated',
+          payload: {
+            epicId: childId,
+            projectId,
+            parentId: returned.parentId ?? null,
+            version: returned.version,
+            epicTitle: returned.title,
+            changes: { parentId: { previous: null, current: parentId } },
+          },
+          requestId: null,
+          publishedAt: '2026-11-28T00:00:00.000Z',
+        });
+      } else {
+        const recovery =
+          trigger === 'Retry'
+            ? subscriber.retryManagedLink(original.id)
+            : subscriber.verifyManagedLink(original.id);
+        await expect(recovery).resolves.toMatchObject({
+          outcome: 'deleted',
+        });
+      }
+
+      expect(clickup.calls).toEqual(['clickup:delete', 'clickup:create']);
+      expect(clickup.remotes.has(original.remoteTaskId!)).toBe(false);
+      expect(await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId)).toEqual([
+        expect.objectContaining({
+          parentEpicIdSnapshot: parentId,
+          tombstoneState: 'active',
+          operationPhase: 'confirmed',
+        }),
+      ]);
+    },
+  );
+
   it('blocks replacement while the old-parent delete retries, then creates exactly once', async () => {
     await subscriber.reconcileEpic(childId);
     const secondParent = await storage.createEpic({
@@ -1387,7 +1505,9 @@ describe('ExternalSubtaskSyncSubscriber', () => {
       operationPhase: 'outcome_unknown',
     });
 
-    await storage.updateExternalManagedSubtaskLink(unresolved.id, { retryAt: null });
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET retry_at = NULL WHERE id = ?')
+      .run(unresolved.id);
     await subscriber.reconcileEpic(childId);
     await subscriber.reconcileEpic(childId);
 
@@ -1561,11 +1681,11 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     });
     const child = await storage.getEpic(childId);
     await storage.updateEpic(childId, { parentId: secondParent.id }, child.version);
-    await storage.updateExternalManagedSubtaskLink(clickupOld.id, {
-      operationPhase: 'outcome_unknown',
-      safeErrorCode: 'provider_timeout',
-      retryAt: null,
-    });
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ?, retry_at = NULL WHERE id = ?',
+      )
+      .run('outcome_unknown', 'provider_timeout', clickupOld.id);
     clickup.calls.length = 0;
     jira.calls.length = 0;
 
@@ -1775,11 +1895,12 @@ describe('ExternalSubtaskSyncSubscriber', () => {
         }),
       )
       .digest('hex');
-    const current = await storage.updateExternalManagedSubtaskLink(unknown.id, {
-      desiredVersion: updated.version,
-      desiredFingerprint,
-      retryAt: null,
-    });
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET desired_version = ?, desired_fingerprint = ?, retry_at = NULL WHERE id = ?',
+      )
+      .run(updated.version, desiredFingerprint, unknown.id);
+    const current = await storage.getExternalManagedSubtaskLink(unknown.id);
     const snapshot = clickup.remotes.get('crash-adopted-child')!;
     const adoptedFingerprint = createHash('sha256')
       .update(
@@ -1793,6 +1914,7 @@ describe('ExternalSubtaskSyncSubscriber', () => {
       .digest('hex');
     await storage.confirmExternalManagedSubtaskLink({
       managedLinkId: current.id,
+      observedFence: current,
       remoteTaskId: snapshot.remoteTaskId,
       remoteKey: snapshot.remoteKey,
       confirmedVersion: current.desiredVersion,
@@ -1859,34 +1981,30 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     });
   });
 
-  it.each(MANAGED_SUBTASK_RETRY_BLOCKED_REASONS)(
-    'rejects manual Retry for blocked reason %s',
-    async (safeErrorCode) => {
-      await subscriber.reconcileEpic(childId);
-      const managedRow = await managed();
-      await storage.updateExternalManagedSubtaskLink(managedRow.id, {
-        operationPhase: 'needs_attention',
-        safeErrorCode,
-      });
-
-      await expect(subscriber.retryManagedLink(managedRow.id)).rejects.toMatchObject({
-        details: { reason: safeErrorCode },
-      });
-      expect(clickup.update).not.toHaveBeenCalled();
-      expect(clickup.create).toHaveBeenCalledTimes(1);
-    },
-  );
-
-  it('rejects manual Retry when the projection is already confirmed', async () => {
+  it('checks Verify eligibility after acquiring the projection lock, before vendor work', async () => {
     await subscriber.reconcileEpic(childId);
-    const managedRow = await managed();
-
-    await expect(subscriber.retryManagedLink(managedRow.id)).rejects.toMatchObject({
-      details: { reason: 'retry_not_available' },
+    const original = await managed();
+    const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+    readExact.mockClear();
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+      .run('outcome_unknown', original.id);
+    const lockHeld = await projectionLock.run(original.id, async () => {
+      const verification = subscriber.verifyManagedLink(original.id);
+      sqlite
+        .prepare('UPDATE external_managed_subtask_links SET operation_phase = ? WHERE id = ?')
+        .run('confirmed', original.id);
+      const settled = await storage.getExternalManagedSubtaskLink(original.id);
+      return { verification, settled };
     });
 
-    expect(clickup.create).toHaveBeenCalledTimes(1);
-    expect(clickup.update).not.toHaveBeenCalled();
+    await expect(lockHeld.verification).rejects.toMatchObject({
+      code: 'conflict',
+    });
+
+    expect(readExact).not.toHaveBeenCalled();
+    expect(clickup.listOwned).not.toHaveBeenCalled();
+    expect(await managed()).toEqual(lockHeld.settled);
   });
 
   it('retries an unknown create only after a complete zero-match ownership scan', async () => {
@@ -1896,7 +2014,9 @@ describe('ExternalSubtaskSyncSubscriber', () => {
 
     await subscriber.reconcileEpic(childId);
     const unknown = await managed();
-    await storage.updateExternalManagedSubtaskLink(unknown.id, { retryAt: null });
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET retry_at = NULL WHERE id = ?')
+      .run(unknown.id);
     await subscriber.reconcileEpic(childId);
 
     expect(clickup.create).toHaveBeenCalledTimes(2);
@@ -1937,14 +2057,90 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     expect(clickup.create).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['active', 'removal'] as const)(
+    'blocks %s recovery when an incomplete ownership scan has one match',
+    async (recovery) => {
+      clickup.create.mockRejectedValueOnce(
+        new ExternalProviderError('clickup', 'timeout', { dispatched: true }),
+      );
+      await subscriber.reconcileEpic(childId);
+      const unknown = await managed();
+      const match: ExternalSubtaskSnapshot = {
+        remoteTaskId: 'partial-match',
+        remoteKey: 'MATCH-1',
+        parentRemoteTaskId: unknown.parentRemoteTaskId,
+        workAreaRemoteId: unknown.workAreaRemoteId,
+        ownershipToken: unknown.ownershipToken,
+        title: 'Child',
+        description: 'Description',
+      };
+      clickup.remotes.set(match.remoteTaskId, match);
+      clickup.listOwned.mockResolvedValueOnce({ items: [match], complete: false });
+      if (recovery === 'removal') {
+        await storage.deleteEpic(childId);
+      }
+      const confirm = jest.spyOn(storage, 'confirmExternalManagedSubtaskLink');
+
+      await expect(subscriber.verifyManagedLink(unknown.id)).resolves.toMatchObject({
+        outcome: 'needs_attention',
+        reason: 'ownership_scan_incomplete',
+      });
+
+      expect(await managed()).toMatchObject({
+        operationPhase: 'needs_attention',
+        safeErrorCode: 'ownership_scan_incomplete',
+        remoteTaskId: null,
+      });
+      expect(confirm).not.toHaveBeenCalled();
+      expect(clickup.create).toHaveBeenCalledTimes(1);
+      expect(clickup.update).not.toHaveBeenCalled();
+      expect(clickup.delete).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps an unknown create unknown when its ownership scan fails for a reason that does not clear by itself', async () => {
+    clickup.create.mockRejectedValueOnce(
+      new ExternalProviderError('clickup', 'timeout', { dispatched: true }),
+    );
+    await subscriber.reconcileEpic(childId);
+    const unknown = await managed();
+    clickup.listOwned.mockRejectedValueOnce(
+      new ExternalProviderError('clickup', 'authentication_failed'),
+    );
+
+    await subscriber.verifyManagedLink(unknown.id);
+
+    expect(await managed()).toMatchObject({
+      operationPhase: 'outcome_unknown',
+      safeErrorCode: 'provider_authentication_failed',
+    });
+    await expect(subscriber.retryManagedLink(unknown.id)).rejects.toMatchObject({
+      details: { reason: 'verification_required' },
+    });
+
+    // The first create may have reached the vendor, so a deleted child does not drop the row.
+    await storage.deleteEpic(childId);
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET retry_at = NULL WHERE id = ?')
+      .run(unknown.id);
+    clickup.listOwned.mockRejectedValueOnce(
+      new ExternalProviderError('clickup', 'authentication_failed'),
+    );
+    await subscriber.reconcileEpic(childId);
+
+    expect(await managed()).toMatchObject({ id: unknown.id, operationPhase: 'outcome_unknown' });
+    expect(clickup.create).toHaveBeenCalledTimes(1);
+  });
+
   it('recovers dispatch admission and repairs a missing ordinary recognition link', async () => {
     await subscriber.reconcileEpic(childId);
     const row = await managed();
     sqlite.prepare('DELETE FROM external_task_links WHERE epic_id = ?').run(childId);
-    await storage.updateExternalManagedSubtaskLink(row.id, {
-      operationPhase: 'dispatch_admitted',
-      safeErrorCode: null,
-    });
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = NULL WHERE id = ?',
+      )
+      .run('dispatch_admitted', row.id);
 
     await subscriber.reconcileEpic(childId);
 
@@ -1973,7 +2169,9 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     });
 
     await subscriber.reconcileEpic(childId);
-    await storage.updateExternalManagedSubtaskLink(row.id, { retryAt: null });
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET retry_at = NULL WHERE id = ?')
+      .run(row.id);
     await subscriber.reconcileEpic(childId);
 
     expect(clickup.update).toHaveBeenCalledTimes(1);
@@ -2070,6 +2268,107 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     expect(clickup.update).not.toHaveBeenCalled();
   });
 
+  it('leaves a remote create unconfirmed when the stored fence changes during dispatch', async () => {
+    const create = clickup.create.getMockImplementation()!;
+    clickup.create.mockImplementationOnce(async (credentials, context, input) => {
+      const snapshot: ExternalSubtaskSnapshot = await create(credentials, context, input);
+      const row = await managed();
+      await storage.updateExternalManagedSubtaskLink(row.id, {
+        connectionGeneration: row.connectionGeneration + 1,
+      });
+      return snapshot;
+    });
+
+    await expect(subscriber.reconcileEpic(childId)).resolves.toEqual([
+      expect.objectContaining({ outcome: 'retry' }),
+    ]);
+    expect(await managed()).toMatchObject({
+      operationPhase: 'dispatch_admitted',
+      remoteTaskId: null,
+      confirmedVersion: null,
+    });
+    expect(clickup.create).toHaveBeenCalledTimes(1);
+    await expect(
+      storage.listExternalTaskLinksByRemoteTask('clickup', 'clickup-child-1'),
+    ).resolves.toEqual([]);
+  });
+
+  it('refuses dispatch proof when the stored fence changes after the vendor read', async () => {
+    clickup.create.mockRejectedValueOnce(
+      new ExternalProviderError('clickup', 'timeout', { dispatched: true }),
+    );
+    await subscriber.reconcileEpic(childId);
+    const original = await managed();
+    const transition = storage.transitionExternalManagedSubtaskLink.bind(storage);
+    jest
+      .spyOn(storage, 'transitionExternalManagedSubtaskLink')
+      .mockImplementation(async (id, event, fields) => {
+        if (event.type === 'verification_proved_dispatch_safe') {
+          await storage.updateExternalManagedSubtaskLink(id, {
+            connectionGeneration: original.connectionGeneration + 1,
+          });
+        }
+        return transition(id, event, fields);
+      });
+
+    await expect(subscriber.verifyManagedLink(original.id)).resolves.toMatchObject({
+      outcome: 'retry',
+    });
+
+    expect(await managed()).toMatchObject({
+      operationPhase: 'outcome_unknown',
+      safeErrorCode: 'provider_timeout',
+      connectionGeneration: original.connectionGeneration + 1,
+    });
+    expect(clickup.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a blocking reason through credential refresh, desired changes, and failed or interrupted verification', async () => {
+    await subscriber.reconcileEpic(childId);
+    const original = await managed();
+    const replacement = await storage.replaceIntegrationConnection(
+      { provider: 'clickup', credentials: { provider: 'clickup', token: 'replacement-token' } },
+      async () => undefined,
+    );
+    const blockingReason = 'ownership_scan_incomplete';
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ? WHERE id = ?',
+      )
+      .run('outcome_unknown', blockingReason, original.id);
+    const child = await storage.getEpic(childId);
+    const edited = await storage.updateEpic(childId, { title: 'New desired title' }, child.version);
+    const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+    const read = readExact.getMockImplementation()!;
+    readExact
+      .mockImplementationOnce(read)
+      .mockRejectedValueOnce(new ExternalProviderError('clickup', 'permission_denied'));
+
+    await subscriber.reconcileEpic(childId);
+
+    expect(await managed()).toMatchObject({
+      operationPhase: 'outcome_unknown',
+      safeErrorCode: blockingReason,
+      connectionGeneration: replacement.generation,
+      desiredVersion: edited.version,
+    });
+
+    readExact.mockImplementationOnce(async (...args) => {
+      const snapshot = await read(...args);
+      await storage.updateIntegrationConnectionSyncSetting('clickup', false);
+      return snapshot;
+    });
+    await expect(subscriber.verifyManagedLink(original.id)).resolves.toMatchObject({
+      outcome: 'retry',
+      reason: 'connection_changed_during_verification',
+    });
+    expect(await managed()).toMatchObject({
+      operationPhase: 'outcome_unknown',
+      safeErrorCode: blockingReason,
+    });
+    expect(clickup.update).not.toHaveBeenCalled();
+  });
+
   it('keeps an unknown outcome on its generation when the re-fence read fails permanently', async () => {
     await subscriber.reconcileEpic(childId);
     const before = await managed();
@@ -2080,10 +2379,11 @@ describe('ExternalSubtaskSyncSubscriber', () => {
       },
       async () => undefined,
     );
-    await storage.updateExternalManagedSubtaskLink(before.id, {
-      operationPhase: 'outcome_unknown',
-      safeErrorCode: 'provider_timeout',
-    });
+    sqlite
+      .prepare(
+        'UPDATE external_managed_subtask_links SET operation_phase = ?, safe_error_code = ? WHERE id = ?',
+      )
+      .run('outcome_unknown', 'provider_timeout', before.id);
     const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
     readExact.mockClear();
     readExact.mockRejectedValueOnce(new ExternalProviderError('clickup', 'permission_denied'));
@@ -2130,7 +2430,9 @@ describe('ExternalSubtaskSyncSubscriber', () => {
       expect.objectContaining({ outcome: 'retry' }),
     ]);
     const unknown = await managed();
-    await storage.updateExternalManagedSubtaskLink(unknown.id, { retryAt: null });
+    sqlite
+      .prepare('UPDATE external_managed_subtask_links SET retry_at = NULL WHERE id = ?')
+      .run(unknown.id);
     await subscriber.reconcileEpic(childId);
 
     expect(clickup.delete).toHaveBeenCalledTimes(1);
@@ -2157,6 +2459,698 @@ describe('ExternalSubtaskSyncSubscriber', () => {
 
     expect(clickup.delete).toHaveBeenCalledTimes(1);
     expect(await storage.listExternalManagedSubtaskLinksByProvider('clickup')).toEqual([]);
+  });
+
+  it('refuses exact-absence proof when the stored fence changes during Verify', async () => {
+    await subscriber.reconcileEpic(childId);
+    const original = await managed();
+    const recognitionLinks = await storage.listExternalTaskLinksForEpic(childId);
+    expect(recognitionLinks).toEqual([
+      expect.objectContaining({ remoteTaskId: original.remoteTaskId }),
+    ]);
+
+    const child = await storage.getEpic(childId);
+    await storage.updateEpic(childId, { parentId: null }, child.version);
+    clickup.delete.mockImplementationOnce(async (_credentials, _context, proof) => {
+      clickup.remotes.delete(proof.remoteTaskId);
+      throw new ExternalProviderError('clickup', 'timeout', { dispatched: true });
+    });
+    await expect(subscriber.reconcileEpic(childId)).resolves.toEqual([
+      expect.objectContaining({ outcome: 'retry' }),
+    ]);
+    expect(await managed()).toMatchObject({ operationPhase: 'outcome_unknown' });
+
+    const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+    let storedAtProof: ExternalManagedSubtaskLink | undefined;
+    readExact.mockImplementationOnce(async (_credentials, _context, remoteTaskId: string) => {
+      storedAtProof = await storage.updateExternalManagedSubtaskLink(original.id, {
+        connectionGeneration: original.connectionGeneration + 1,
+      });
+      return clickup.remotes.get(remoteTaskId) ?? null;
+    });
+
+    await expect(subscriber.verifyManagedLink(original.id)).resolves.toMatchObject({
+      outcome: 'retry',
+      reason: 'connection_changed_during_verification',
+    });
+    expect(await managed()).toEqual(storedAtProof);
+    expect(await storage.listExternalTaskLinksForEpic(childId)).toEqual(recognitionLinks);
+    expect(await storage.getIntegrationConnectionById(original.connectionIdSnapshot)).toMatchObject(
+      {
+        generation: original.connectionGeneration,
+      },
+    );
+    expect(clickup.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps credential replacement outside the final fenced removal', async () => {
+    await subscriber.reconcileEpic(childId);
+    await storage.deleteEpic(childId);
+    const remove = storage.removeExternalManagedSubtaskLink.bind(storage);
+    jest
+      .spyOn(storage, 'removeExternalManagedSubtaskLink')
+      .mockImplementationOnce(async (id, observedFence, removalEvent) => {
+        await expect(
+          providerGate.run({ projectId, provider: 'clickup' }, () =>
+            storage.replaceIntegrationConnection(
+              {
+                provider: 'clickup',
+                credentials: { provider: 'clickup', token: 'replacement-token' },
+                acknowledgeOrphanRisk: true,
+              },
+              async () => undefined,
+            ),
+          ),
+        ).rejects.toMatchObject({ details: { reason: 'operation_in_progress' } });
+        return remove(id, observedFence, removalEvent);
+      });
+
+    await expect(subscriber.reconcileEpic(childId)).resolves.toEqual([
+      expect.objectContaining({ outcome: 'deleted' }),
+    ]);
+    expect(await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId)).toEqual([]);
+  });
+
+  it('keeps a delete unknown for retry when the gate is busy after dispatch', async () => {
+    await subscriber.reconcileEpic(childId);
+    await storage.deleteEpic(childId);
+    let release!: () => void;
+    let held: Promise<unknown> | undefined;
+    const remove = clickup.delete.getMockImplementation()!;
+    clickup.delete.mockImplementationOnce(async (...args) => {
+      const deleted = await remove(...args);
+      held = providerGate.run(
+        { projectId, provider: 'clickup' },
+        () => new Promise<void>((resolve) => (release = resolve)),
+      );
+      return deleted;
+    });
+
+    await expect(subscriber.reconcileEpic(childId)).resolves.toEqual([
+      expect.objectContaining({ outcome: 'retry', reason: 'provider_operation_busy' }),
+    ]);
+    release();
+    await held;
+    const [unknown] = await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId);
+    expect(unknown).toMatchObject({
+      operationPhase: 'outcome_unknown',
+      safeErrorCode: 'provider_operation_busy',
+      tombstoneState: 'local_deleted',
+    });
+    expect(unknown.retryAt).not.toBeNull();
+
+    await expect(subscriber.verifyManagedLink(unknown.id)).resolves.toMatchObject({
+      outcome: 'deleted',
+    });
+    expect(await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId)).toEqual([]);
+    expect(clickup.delete).toHaveBeenCalledTimes(1);
+  });
+
+  describe('settings-only fence revalidation', () => {
+    const scope = () => ({ projectId, provider: 'clickup' as const });
+
+    beforeEach(async () => {
+      await subscriber.reconcileEpic(childId);
+    });
+
+    async function changeParent(parent: string | null) {
+      const child = await storage.getEpic(childId);
+      await storage.updateEpic(childId, { parentId: parent }, child.version);
+    }
+
+    async function loseDeleteReply(tombstone: 'move_out' | 'local_deleted' = 'move_out') {
+      if (tombstone === 'local_deleted') {
+        await storage.deleteEpic(childId);
+      } else {
+        await changeParent(null);
+      }
+      const remove = clickup.delete.getMockImplementation()!;
+      clickup.delete.mockImplementationOnce(async (...args) => {
+        await remove(...args);
+        throw new ExternalProviderError('clickup', 'timeout', { dispatched: true });
+      });
+      await expect(subscriber.reconcileEpic(childId)).resolves.toEqual([
+        expect.objectContaining({ outcome: 'retry' }),
+      ]);
+      const unknown = await managed();
+      expect(unknown).toMatchObject({
+        operationPhase: 'outcome_unknown',
+        tombstoneState: tombstone,
+      });
+      expect(clickup.remotes.has(unknown.remoteTaskId!)).toBe(false);
+      return unknown;
+    }
+
+    async function pauseAndResume(row: ExternalManagedSubtaskLink) {
+      await storage.updateIntegrationConnectionSyncSetting(scope(), false);
+      const resumed = await storage.updateIntegrationConnectionSyncSetting(scope(), true);
+      expect(resumed).toMatchObject({
+        id: row.connectionIdSnapshot,
+        generation: row.connectionGeneration,
+      });
+      expect(resumed.syncSettingRevision).toBeGreaterThan(row.syncSettingRevision);
+      return resumed;
+    }
+
+    it.each(['move_out', 'local_deleted'] as const)(
+      'settles an unknown %s after pause and resume on exact absence',
+      async (tombstone) => {
+        const unknown = await loseDeleteReply(tombstone);
+        await pauseAndResume(unknown);
+        if (tombstone === 'move_out') {
+          await changeParent(parentId);
+        }
+        const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+        readExact.mockClear();
+        const transition = storage.transitionExternalManagedSubtaskLink.bind(storage);
+        jest
+          .spyOn(storage, 'transitionExternalManagedSubtaskLink')
+          .mockImplementation(async (id, event, fields) => {
+            if (event.type === 'settings_fence_refreshed') {
+              expect(providerGate.isHeld(scope())).toBe(true);
+            }
+            return transition(id, event, fields);
+          });
+
+        await expect(
+          subscriber.verifyManagedLink(unknown.id, unknown.connectionIdSnapshot),
+        ).resolves.toMatchObject({ outcome: 'deleted' });
+
+        expect(readExact).toHaveBeenCalledTimes(2);
+        expect(clickup.delete).toHaveBeenCalledTimes(1);
+        const projections = await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId);
+        if (tombstone === 'move_out') {
+          expect(projections).toEqual([
+            expect.objectContaining({
+              parentEpicIdSnapshot: parentId,
+              operationPhase: 'confirmed',
+            }),
+          ]);
+          expect(clickup.calls).toEqual(['clickup:create', 'clickup:delete', 'clickup:create']);
+        } else {
+          expect(projections).toEqual([]);
+          expect(clickup.calls).toEqual(['clickup:create', 'clickup:delete']);
+        }
+      },
+    );
+
+    it.each(['connection ID', 'credential generation'] as const)(
+      'keeps an absent unknown removal on the old fence after changing the %s',
+      async (changed) => {
+        const original = await managed();
+        if (changed === 'connection ID') {
+          await storage.disconnectIntegrationConnection(scope());
+        }
+        const connection = await storage.replaceIntegrationConnection(
+          {
+            ...scope(),
+            credentials: { provider: 'clickup', token: 'replacement-token' },
+            subtaskSyncEnabled: true,
+          },
+          async () => undefined,
+        );
+        if (changed === 'connection ID') {
+          await storage.setEpicExternalTaskLink(parentId, {
+            connectionId: connection.id,
+            connectionGeneration: connection.generation,
+            provider: 'clickup',
+            remoteScopeKey: original.remoteScopeKey,
+            remoteTaskId: original.parentRemoteTaskId,
+            sourceSnapshot: { workAreaId: original.workAreaRemoteId },
+          });
+        }
+        sqlite
+          .prepare(
+            `UPDATE external_managed_subtask_links
+          SET operation_phase = 'outcome_unknown', tombstone_state = 'move_out' WHERE id = ?`,
+          )
+          .run(original.id);
+        clickup.remotes.delete(original.remoteTaskId!);
+
+        await expect(subscriber.verifyManagedLink(original.id)).resolves.toMatchObject({
+          outcome: 'needs_attention',
+          reason: 'connection_generation_changed',
+        });
+
+        expect(await managed()).toMatchObject({
+          id: original.id,
+          tombstoneState: 'move_out',
+          connectionIdSnapshot: original.connectionIdSnapshot,
+          connectionGeneration: original.connectionGeneration,
+          syncSettingRevision: original.syncSettingRevision,
+        });
+        expect(clickup.calls).toEqual(['clickup:create']);
+      },
+    );
+
+    it('keeps an acknowledged orphan at its stored revision without contacting the vendor', async () => {
+      const unknown = await loseDeleteReply();
+      const orphan = await storage.transitionExternalManagedSubtaskLink(unknown.id, {
+        type: 'orphan_risk_acknowledged',
+      });
+      await pauseAndResume(orphan);
+      const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+      readExact.mockClear();
+
+      await subscriber.reconcileEpic(childId);
+      await expect(subscriber.verifyManagedLink(unknown.id)).rejects.toMatchObject({
+        details: { reason: 'orphan_risk' },
+      });
+
+      expect(await managed()).toEqual(orphan);
+      expect(readExact).not.toHaveBeenCalled();
+      expect(clickup.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['outcome_unknown', 'active'],
+      ['pre_dispatch', 'move_out'],
+      ['confirmed', 'move_out'],
+      ['needs_attention', 'move_out'],
+    ] as const)('stops absent %s / %s before verification', async (phase, tombstone) => {
+      const row = await managed();
+      sqlite
+        .prepare(
+          `UPDATE external_managed_subtask_links SET operation_phase = ?, tombstone_state = ? WHERE id = ?`,
+        )
+        .run(phase, tombstone, row.id);
+      clickup.remotes.delete(row.remoteTaskId!);
+      await pauseAndResume(row);
+
+      await expect(subscriber.reconcileEpic(childId)).resolves.toEqual([
+        expect.objectContaining({
+          outcome: 'needs_attention',
+          reason: 'connection_generation_changed',
+        }),
+      ]);
+      expect(await managed()).toMatchObject({
+        id: row.id,
+        tombstoneState: tombstone,
+        syncSettingRevision: row.syncSettingRevision,
+      });
+      expect(clickup.calls).toEqual(['clickup:create']);
+      if (phase === 'needs_attention') {
+        await expect(subscriber.verifyManagedLink(row.id)).resolves.toMatchObject({
+          outcome: 'deleted',
+        });
+      }
+    });
+
+    it('leaves the exact read outside the gate and defers when the commit gate is busy', async () => {
+      const unknown = await loseDeleteReply();
+      await pauseAndResume(unknown);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const competing: Array<Promise<unknown>> = [];
+      const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+      readExact.mockImplementationOnce(async () => {
+        competing.push(providerGate.run(scope(), () => held).catch((error: unknown) => error));
+        return null;
+      });
+
+      try {
+        await expect(subscriber.verifyManagedLink(unknown.id)).resolves.toMatchObject({
+          outcome: 'retry',
+          reason: 'connection_fence_verification_pending',
+        });
+      } finally {
+        release();
+        expect(await Promise.all(competing)).toEqual([undefined]);
+      }
+      expect(await managed()).toMatchObject({
+        operationPhase: 'outcome_unknown',
+        syncSettingRevision: unknown.syncSettingRevision,
+      });
+      expect(clickup.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the stored revision when credentials are replaced before the refresh commit', async () => {
+      const unknown = await loseDeleteReply();
+      await pauseAndResume(unknown);
+      const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+      readExact.mockImplementationOnce(() => {
+        const run = providerGate.run.bind(providerGate);
+        jest.spyOn(providerGate, 'run').mockImplementationOnce(async (gateScope, operation) => {
+          await run(scope(), () =>
+            storage.replaceIntegrationConnection(
+              {
+                ...scope(),
+                credentials: { provider: 'clickup', token: 'replacement-token' },
+                acknowledgeOrphanRisk: true,
+              },
+              async () => undefined,
+            ),
+          );
+          return run(gateScope, operation);
+        });
+        return null;
+      });
+
+      await expect(subscriber.verifyManagedLink(unknown.id)).resolves.toMatchObject({
+        outcome: 'needs_attention',
+      });
+
+      expect(await managed()).toMatchObject({
+        operationPhase: 'outcome_unknown',
+        tombstoneState: 'orphan_risk',
+        connectionGeneration: unknown.connectionGeneration,
+        syncSettingRevision: unknown.syncSettingRevision,
+      });
+      expect(clickup.delete).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('durable reconciliation after manual removal', () => {
+    const followUpName = 'integration.managed_subtask.removed';
+
+    beforeEach(async () => {
+      subscriber.onModuleInit();
+      await subscriber.reconcileEpic(childId);
+    });
+
+    function followUps() {
+      return sqlite
+        .prepare(
+          `
+        SELECT events.payload_json AS payload, event_handlers.status AS status
+        FROM events JOIN event_handlers ON event_handlers.event_id = events.id
+        WHERE events.name = ?
+      `,
+        )
+        .all(followUpName);
+    }
+
+    async function moveChild(destination: string | null) {
+      const child = await storage.getEpic(childId);
+      await storage.updateEpic(
+        childId,
+        { parentId: destination },
+        child.version,
+        (current, previous) => ({
+          id: randomUUID(),
+          name: 'epic.updated',
+          payload: {
+            epicId: current.id,
+            projectId: current.projectId,
+            parentId: current.parentId ?? null,
+            version: current.version,
+            epicTitle: current.title,
+            changes: { parentId: { previous: previous.parentId ?? null, current: destination } },
+          },
+          requestId: null,
+          publishedAt: new Date().toISOString(),
+        }),
+      );
+    }
+
+    async function linkToClickUp(epicId: string, remoteTaskId: string) {
+      const connection = (await storage.getIntegrationConnection({
+        projectId,
+        provider: 'clickup',
+      }))!;
+      return storage.setEpicExternalTaskLink(epicId, {
+        connectionId: connection.id,
+        connectionGeneration: connection.generation,
+        provider: 'clickup',
+        remoteScopeKey: 'workspace-clickup',
+        remoteTaskId,
+        sourceSnapshot: { workAreaId: 'list-clickup' },
+      });
+    }
+
+    async function denyRemoval(destination: string | null) {
+      const row = await managed();
+      await moveChild(destination);
+      const readExact = clickup.adapter.subtaskSync!.readExact as jest.Mock;
+      readExact.mockRejectedValueOnce(new ExternalProviderError('clickup', 'permission_denied'));
+      expect(await dispatcher.dispatchAvailable()).toBe(1);
+      expect(await managed()).toMatchObject({ id: row.id, operationPhase: 'needs_attention' });
+      return row;
+    }
+
+    async function otherLinkedParent() {
+      const parent = await storage.createEpic({
+        projectId,
+        statusId,
+        title: 'New parent',
+        description: null,
+        data: null,
+        tags: [],
+      });
+      await linkToClickUp(parent.id, 'other-remote-parent');
+      return parent.id;
+    }
+
+    function nextLockAttempt() {
+      return new Promise<string>((resolve) => {
+        const run = projectionLock.run.bind(projectionLock);
+        jest.spyOn(projectionLock, 'run').mockImplementationOnce((id, operation) => {
+          const queued = run(id, operation);
+          resolve(id);
+          return queued;
+        });
+      });
+    }
+
+    async function expectReplacement(destination: string) {
+      expect(await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId)).toEqual([
+        expect.objectContaining({ parentEpicIdSnapshot: destination, operationPhase: 'confirmed' }),
+      ]);
+      expect(clickup.calls).toEqual(['clickup:create', 'clickup:delete', 'clickup:create']);
+      expect(clickup.remotes.size).toBe(1);
+    }
+
+    it.each(['retryManagedLink', 'verifyManagedLink'] as const)(
+      '%s replaces a projection on the new parent using the authorized connection',
+      async (action) => {
+        const destination = await otherLinkedParent();
+        const old = await denyRemoval(destination);
+        const jiraConnection = await storage.replaceIntegrationConnection(
+          {
+            projectId,
+            provider: 'jira',
+            credentials: {
+              provider: 'jira',
+              siteUrl: 'https://acme.atlassian.net',
+              email: 'user@example.com',
+              token: 'test-token',
+            },
+            subtaskSyncEnabled: true,
+          },
+          async () => undefined,
+        );
+        await storage.createExternalTaskLink({
+          epicId: destination,
+          connectionId: jiraConnection.id,
+          provider: 'jira',
+          remoteScopeKey: 'acme.atlassian.net',
+          remoteTaskId: 'ENG-1',
+          sourceSnapshot: { workAreaId: 'board-jira' },
+        });
+
+        await expect(subscriber[action](old.id, old.connectionIdSnapshot)).resolves.toMatchObject({
+          outcome: 'deleted',
+        });
+        await dispatcher.dispatchAvailable();
+
+        await expectReplacement(destination);
+        expect(jira.create).not.toHaveBeenCalled();
+        expect(followUps()).toEqual([
+          {
+            payload: JSON.stringify({
+              epicId: childId,
+              provider: 'clickup',
+              connectionId: old.connectionIdSnapshot,
+            }),
+            status: 'delivered',
+          },
+        ]);
+      },
+    );
+
+    it('replaces a projection when the child returns during the in-flight manual delete', async () => {
+      const old = await denyRemoval(null);
+      let entered!: () => void;
+      let release!: () => void;
+      const deleting = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const remove = clickup.delete.getMockImplementation()!;
+      clickup.delete.mockImplementationOnce(async (...args) => {
+        entered();
+        await blocked;
+        return remove(...args);
+      });
+      const recovery = subscriber.retryManagedLink(old.id, old.connectionIdSnapshot);
+      await deleting;
+      await moveChild(parentId);
+      const queued = nextLockAttempt();
+      const delivery = dispatcher.dispatchAvailable();
+      await queued;
+      release();
+
+      await expect(recovery).resolves.toMatchObject({ outcome: 'deleted' });
+      await delivery;
+      await dispatcher.dispatchAvailable();
+      await expectReplacement(parentId);
+      expect(followUps()).toEqual([expect.objectContaining({ status: 'delivered' })]);
+    });
+
+    it('waits for the old projection lock when the dispatcher claims the follow-up immediately', async () => {
+      const destination = await otherLinkedParent();
+      const old = await denyRemoval(destination);
+      let entered!: () => void;
+      let release!: () => void;
+      const committed = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      events.publish.mockImplementationOnce(async () => {
+        entered();
+        await blocked;
+        return null;
+      });
+      const recovery = subscriber.retryManagedLink(old.id, old.connectionIdSnapshot);
+      await committed;
+      const queued = nextLockAttempt();
+      const delivery = dispatcher.dispatchAvailable();
+      try {
+        expect(await queued).toBe(old.id);
+        expect(clickup.calls).toEqual(['clickup:create', 'clickup:delete']);
+      } finally {
+        release();
+      }
+      await expect(recovery).resolves.toMatchObject({ outcome: 'deleted' });
+      await expect(delivery).resolves.toBe(1);
+      await expectReplacement(destination);
+    });
+
+    it.each(['parent unlink', 'ordinary child link'] as const)(
+      'honors an explicit %s while an epic delivery is waiting on a released row',
+      async (release) => {
+        const row = await managed();
+        await moveChild(parentId);
+        const pending = await projectionLock.run(row.id, async () => {
+          const queued = nextLockAttempt();
+          const delivery = dispatcher.dispatchAvailable();
+          await queued;
+          if (release === 'parent unlink') {
+            await storage.deleteExternalTaskLink(parentId, row.parentSourceLinkIdSnapshot);
+          } else {
+            await linkToClickUp(childId, 'ordinary-remote-task');
+          }
+          return { delivery };
+        });
+        await expect(pending.delivery).resolves.toBe(1);
+        expect(await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId)).toEqual([]);
+        expect(followUps()).toEqual([]);
+        expect(clickup.calls).toEqual(['clickup:create']);
+      },
+    );
+
+    it('replaces a projection in an ordinary move delivery without recording a manual follow-up', async () => {
+      const destination = await otherLinkedParent();
+      await moveChild(destination);
+
+      expect(await dispatcher.dispatchAvailable()).toBe(1);
+
+      await expectReplacement(destination);
+      expect(followUps()).toEqual([]);
+    });
+
+    it('resumes after restart and retries a transient create without failing the committed manual action', async () => {
+      const destination = await otherLinkedParent();
+      const old = await denyRemoval(destination);
+      jest
+        .spyOn(subscriber, 'reconcileEpic')
+        .mockRejectedValueOnce(new Error('immediate pass failed'));
+
+      const module = await Test.createTestingModule({
+        controllers: [ManagedSubtaskSyncController],
+        providers: [
+          {
+            provide: ManagedSubtaskSyncHealthService,
+            useValue: new ManagedSubtaskSyncHealthService(storage, subscriber),
+          },
+        ],
+      })
+        .overrideGuard(IntegrationAdmissionGuard)
+        .useValue({ canActivate: () => true })
+        .compile();
+      const app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter(), {
+        logger: false,
+      });
+      try {
+        await app.init();
+        const response = await app.inject({
+          method: 'POST',
+          url: `/api/integrations/connections/clickup/managed-subtasks/${old.id}/retry?projectId=${projectId}`,
+          payload: {},
+        });
+        expect(response.statusCode).toBe(201);
+        expect(response.json()).toMatchObject({ outcome: 'deleted' });
+      } finally {
+        await app.close();
+      }
+      expect(await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId)).toEqual([]);
+      expect(followUps()).toEqual([expect.objectContaining({ status: 'pending' })]);
+
+      subscriber.onModuleDestroy();
+      startInstance();
+      subscriber.onModuleInit();
+      jest.useFakeTimers();
+      try {
+        await providerGate.run({ projectId, provider: 'clickup' }, () =>
+          dispatcher.dispatchAvailable(),
+        );
+        expect(followUps()).toEqual([expect.objectContaining({ status: 'retry' })]);
+        expect(clickup.calls).toEqual(['clickup:create', 'clickup:delete']);
+
+        jest.setSystemTime(Date.now() + 31_000);
+        expect(await dispatcher.dispatchAvailable()).toBe(1);
+      } finally {
+        jest.useRealTimers();
+      }
+      await expectReplacement(destination);
+      expect(followUps()).toEqual([expect.objectContaining({ status: 'delivered' })]);
+    });
+
+    it('commits the manual removal and its delivery atomically', async () => {
+      const old = await denyRemoval(null);
+      sqlite.exec(`CREATE TEMP TRIGGER reject_removal_event BEFORE INSERT ON events
+        WHEN NEW.name = '${followUpName}' BEGIN SELECT RAISE(ABORT, 'follow-up insert failed'); END;`);
+
+      await expect(
+        subscriber.retryManagedLink(old.id, old.connectionIdSnapshot),
+      ).resolves.toMatchObject({ outcome: 'retry' });
+
+      expect(await managed()).toMatchObject({ id: old.id, operationPhase: 'outcome_unknown' });
+      expect(await storage.listExternalTaskLinksForEpic(childId)).toEqual([
+        expect.objectContaining({ remoteTaskId: old.remoteTaskId }),
+      ]);
+      expect(followUps()).toEqual([]);
+    });
+
+    it('removes a projection from legacy credentials without a follow-up event', async () => {
+      const old = await denyRemoval(null);
+      sqlite
+        .prepare('UPDATE integration_connections SET project_id = NULL WHERE id = ?')
+        .run(old.connectionIdSnapshot);
+
+      await expect(
+        subscriber.retryManagedLink(old.id, old.connectionIdSnapshot),
+      ).resolves.toMatchObject({ outcome: 'deleted' });
+
+      expect(await storage.listExternalManagedSubtaskLinksForEpicSnapshot(childId)).toEqual([]);
+      expect(followUps()).toEqual([]);
+    });
   });
 });
 
@@ -2448,6 +3442,26 @@ describe('ExternalSubtaskSyncSubscriber Jira site fence', () => {
     expect(pendingDeliveries()).toBe(0);
   });
 
+  it('leaves a row already stopped for a replacement site unchanged on a later pass', async () => {
+    const child = await epic('Child', parentId);
+    await linkParentOnSiteA();
+    await replaceConnection(jiraCredentials('beta.atlassian.net'));
+    await dispatcher.dispatchAvailable();
+    const [stopped] = await storage.listExternalManagedSubtaskLinksForEpicSnapshot(child.id);
+    expect(stopped).toMatchObject({ safeErrorCode: REMOTE_SCOPE_MISMATCH });
+    const transitions = jest.spyOn(storage, 'transitionExternalManagedSubtaskLink');
+
+    await expect(subscriber.reconcileEpic(child.id)).resolves.toEqual([
+      expect.objectContaining({ outcome: 'needs_attention', reason: REMOTE_SCOPE_MISMATCH }),
+    ]);
+
+    expect(
+      transitions.mock.calls.filter(([, event]) => event.type === 'remote_scope_mismatch'),
+    ).toEqual([]);
+    expect(await storage.getExternalManagedSubtaskLink(stopped.id)).toEqual(stopped);
+    expect(jiraRequests()).toBe(0);
+  });
+
   it('still refuses Retry after an incomplete ownership scan once the site is replaced and restored', async () => {
     const child = await epic('Child', parentId);
     jira.create.mockRejectedValueOnce(
@@ -2494,12 +3508,12 @@ describe('ExternalSubtaskSyncSubscriber Jira site fence', () => {
       if (replaced === 'before the reconcile') {
         await replaceConnection(jiraCredentials('beta.atlassian.net'));
       } else {
-        const update = storage.updateExternalManagedSubtaskLink.bind(storage);
+        const transition = storage.transitionExternalManagedSubtaskLink.bind(storage);
         jest
-          .spyOn(storage, 'updateExternalManagedSubtaskLink')
-          .mockImplementation(async (id, patch) => {
-            const updated = await update(id, patch);
-            if (patch.tombstoneState && patch.tombstoneState !== 'active') {
+          .spyOn(storage, 'transitionExternalManagedSubtaskLink')
+          .mockImplementation(async (id, event, fields) => {
+            const updated = await transition(id, event, fields);
+            if (event.type === 'removal_tombstoned') {
               await replaceConnection(jiraCredentials('beta.atlassian.net'));
             }
             return updated;

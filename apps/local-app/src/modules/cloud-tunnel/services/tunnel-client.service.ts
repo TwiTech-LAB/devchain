@@ -171,8 +171,16 @@ export class TunnelClientService
         headers: { Authorization: `Bearer ${token}` },
       });
 
-      this.ws.on('message', (data) => this.handleMessage(data));
-      this.ws.on('close', (code, reason) => this.handleClose(code, reason.toString()));
+      this.ws.on('message', (data) => {
+        void this.handleMessage(data).catch((err: unknown) => {
+          logger.error({ err }, 'Failed to handle tunnel message');
+        });
+      });
+      this.ws.on('close', (code, reason) => {
+        void this.handleClose(code, reason.toString()).catch((err: unknown) => {
+          logger.error({ err, code }, 'Failed to handle tunnel close');
+        });
+      });
       this.ws.on('error', (err) => {
         logger.error({ err }, 'Tunnel WS error');
         this.handleSocketError();

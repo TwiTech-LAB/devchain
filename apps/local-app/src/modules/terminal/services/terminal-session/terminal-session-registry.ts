@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { OnCatalogEvent } from '../../../events/catalog/on-catalog-event';
 import { TerminalSession, TerminalIORef } from './terminal-session';
 import { HumanPromptStateService } from '../human-prompt-state.service';
 
@@ -16,6 +17,17 @@ export class TerminalSessionRegistry {
     private readonly humanPromptState?: HumanPromptStateService,
   ) {
     this.idleTimeoutResolver = idleTimeoutResolver;
+  }
+
+  @OnCatalogEvent('settings.activity.changed', { async: true })
+  handleActivitySettingsChanged(): void {
+    const idleTimeoutMs = this.idleTimeoutResolver?.();
+    for (const session of this.sessions.values()) session.updateIdleTimeout(idleTimeoutMs);
+  }
+
+  @OnCatalogEvent('remote.project.synced', { async: true })
+  handleRemoteProjectSynced(): void {
+    this.handleActivitySettingsChanged();
   }
 
   create(

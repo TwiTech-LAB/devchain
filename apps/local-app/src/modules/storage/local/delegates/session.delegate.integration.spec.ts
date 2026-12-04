@@ -36,11 +36,16 @@ describe('SessionStorageDelegate (integration)', () => {
   async function seedFullAgent(
     projectId: string,
     agentName = 'Agent-1',
+    familySlug: string | null = null,
   ): Promise<{ agent: Agent; profile: AgentProfile; provider: Provider; configId: string }> {
     const provider = await service.createProvider({
       name: `provider-${agentName}-${randomUUID().slice(0, 6)}`,
     });
-    const profile = await service.createAgentProfile({ projectId, name: `profile-${agentName}` });
+    const profile = await service.createAgentProfile({
+      projectId,
+      name: `profile-${agentName}`,
+      familySlug,
+    });
     const config = await service.createProfileProviderConfig({
       profileId: profile.id,
       providerId: provider.id,
@@ -215,12 +220,23 @@ describe('SessionStorageDelegate (integration)', () => {
   // ==========================================
 
   describe('applySessionPlan', () => {
+    // One facade call checks the empty-plan result without running an import.
+    it('returns zero counts for an empty plan', async () => {
+      await expect(service.applySessionPlan([], [])).resolves.toEqual({
+        byName: 0,
+        byFamily: 0,
+        deleted: 0,
+      });
+    });
+
+    // SQLite exposes actual write counts and transcript cascades.
     it('reassigns sessions and deletes sessions with transcripts and invites', async () => {
       const project = await seedProject();
       const { agent: oldAgent } = await seedFullAgent(project.id, 'OldAgent');
-      const { agent: newAgent } = await seedFullAgent(project.id, 'NewAgent');
+      const { agent: newAgent } = await seedFullAgent(project.id, 'NewAgent', 'équipe');
 
       const keepId = insertSession(oldAgent.id, 'stopped');
+      const familyId = insertSession(oldAgent.id, 'failed');
       const deleteId = insertSession(oldAgent.id, 'failed');
 
       const transcriptId = insertTranscript(deleteId);
@@ -233,11 +249,18 @@ describe('SessionStorageDelegate (integration)', () => {
       // Park first (set agent_id = NULL)
       await service.parkSessionsFromAgents([oldAgent.id]);
 
-      await service.applySessionPlan([{ sessionId: keepId, newAgentId: newAgent.id }], [deleteId]);
+      await expect(
+        service.applySessionPlan(
+          [{ sessionId: keepId, newAgentId: newAgent.id }],
+          [deleteId],
+          [{ projectId: project.id, familySlug: '\tÉQUIPE ', sessionIds: [familyId] }],
+        ),
+      ).resolves.toEqual({ byName: 1, byFamily: 1, deleted: 1 });
 
       // Reassigned session points to new agent
       const keptRow = getSessionRow(keepId);
       expect(keptRow?.agent_id).toBe(newAgent.id);
+      expect(getSessionRow(familyId)?.agent_id).toBe(newAgent.id);
 
       // Deleted session is gone
       expect(getSessionRow(deleteId)).toBeUndefined();
@@ -248,6 +271,73 @@ describe('SessionStorageDelegate (integration)', () => {
       // Invite cleaned up
       expect(getInvitesBySessionId(deleteId)).toHaveLength(0);
     });
+
+    // SQLite is the first layer that can verify the enabled flag and collation in the heir query.
+    it('applies a family-only plan by enabled status, lowercased name, and ID', async () => {
+      const project = await seedProject();
+      const { agent: old } = await seedFullAgent(project.id, 'Old');
+      const {
+        agent: first,
+        profile,
+        configId,
+      } = await seedFullAgent(project.id, 'Alpha', 'family');
+      const createMember = (name: string) =>
+        service.createAgent({
+          projectId: project.id,
+          profileId: profile.id,
+          providerConfigId: configId,
+          name,
+        });
+      const second = await createMember('Second');
+      const [heirId, otherId] = [first.id, second.id].sort();
+      const rename = sqlite.prepare('UPDATE agents SET name = ? WHERE id = ?');
+      rename.run('alpha', heirId);
+      rename.run('ALPHA', otherId);
+      await createMember('Beta');
+      const disabled = await createMember('Aardvark');
+      sqlite.prepare('UPDATE agents SET disabled = 1 WHERE id = ?').run(disabled.id);
+      const sessionId = insertSession(old.id, 'stopped');
+      await service.parkSessionsFromAgents([old.id]);
+      sqlite
+        .prepare('UPDATE sessions SET updated_at = ? WHERE id = ?')
+        .run('2020-01-01T00:00:00.000Z', sessionId);
+
+      await expect(
+        service.applySessionPlan(
+          [],
+          [],
+          [{ projectId: project.id, familySlug: 'family', sessionIds: [sessionId] }],
+        ),
+      ).resolves.toEqual({ byName: 0, byFamily: 1, deleted: 0 });
+      expect(getSessionRow(sessionId)?.agent_id).toBe(heirId);
+      expect(getSessionRow(sessionId)?.updated_at).not.toBe('2020-01-01T00:00:00.000Z');
+    });
+
+    // SQLite is needed to verify project filtering and invite cleanup for a deleted session.
+    it.each<string | null>(['remote-family', ' \t ', null])(
+      'deletes the session and its invites for an unmatched, blank or null slug (%j)',
+      async (familySlug) => {
+        const project = await seedProject();
+        const otherProject = await seedProject('Other Project');
+        const { agent: old } = await seedFullAgent(project.id, 'Old');
+        await seedFullAgent(otherProject.id, 'Other', 'remote-family');
+        const sessionId = insertSession(old.id, 'failed');
+        const threadId = createChatThread(project.id);
+        const messageId = createChatMessage(threadId, old.id);
+        insertSessionInvite(sessionId, old.id, threadId, messageId);
+        await service.parkSessionsFromAgents([old.id]);
+
+        await expect(
+          service.applySessionPlan(
+            [],
+            [],
+            [{ projectId: project.id, familySlug, sessionIds: [sessionId] }],
+          ),
+        ).resolves.toEqual({ byName: 0, byFamily: 0, deleted: 1 });
+        expect(getSessionRow(sessionId)).toBeUndefined();
+        expect(getInvitesBySessionId(sessionId)).toHaveLength(0);
+      },
+    );
 
     it('groups multiple sessions reassigning to same new agent', async () => {
       const project = await seedProject();

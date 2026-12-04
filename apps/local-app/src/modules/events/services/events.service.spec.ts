@@ -1,8 +1,14 @@
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ZodError } from 'zod';
+import { logger } from '../../../common/logging/logger';
 import { EventsService, getEventMetadata } from './events.service';
 import { EventLogService } from './event-log.service';
 import { transientEventNames } from '../catalog';
+
+jest.mock('../../../common/logging/logger', () => {
+  const child = { debug: jest.fn(), error: jest.fn(), warn: jest.fn() };
+  return { createLogger: () => child, logger: child };
+});
 
 // Layer: module unit. Calling EventsService with mocked persistence and emitter
 // edges is the cheapest reliable proof of schema parsing, metadata attachment,
@@ -13,6 +19,7 @@ describe('EventsService', () => {
   let service: EventsService;
 
   beforeEach(() => {
+    jest.clearAllMocks();
     eventEmitter = {
       emit: jest.fn(),
     } as unknown as EventEmitter2;
@@ -24,6 +31,36 @@ describe('EventsService', () => {
     };
 
     service = new EventsService(eventEmitter, eventLogService as unknown as EventLogService);
+  });
+
+  it('logs a failed hint without recording it or throwing to the caller', () => {
+    const emitter = new EventEmitter2();
+    const events = new EventsService(emitter, eventLogService as unknown as EventLogService);
+    const payload = { workspaceId: '11111111-1111-4111-8111-111111111111' };
+    const error = new Error('refresh failed');
+    const listener = jest.fn(() => {
+      throw error;
+    });
+    emitter.on('epic.relations.invalidated', listener);
+
+    events.publishHint('epic.relations.invalidated', payload);
+
+    expect(listener).toHaveBeenCalledWith(payload);
+    expect(logger.warn).toHaveBeenCalledWith(
+      { name: 'epic.relations.invalidated', err: error },
+      'Failed to publish transient hint',
+    );
+    expect(eventLogService.recordPublished).not.toHaveBeenCalled();
+  });
+
+  it('logs a malformed hint and emits nothing', () => {
+    service.publishHint('epic.relations.invalidated', { workspaceId: 'invalid-uuid' });
+
+    expect(eventEmitter.emit).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(
+      { name: 'epic.relations.invalidated', err: expect.any(ZodError) },
+      'Failed to publish transient hint',
+    );
   });
 
   it('publishes known event with valid payload', async () => {
@@ -64,6 +101,7 @@ describe('EventsService', () => {
       'epic.relations.invalidated',
       'epic.time.scope.invalidated',
       'provider-usage.updated',
+      'settings.activity.changed',
       'session.transcript.updated',
     ]);
     expect(eventId).toBeNull();

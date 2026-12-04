@@ -455,8 +455,8 @@ export class MobileChatRpcService {
   /**
    * `chat.createTeamAgent({ projectId, teamId, name, providerConfigId, description? })` — create
    * a TEAM agent. Delegates to the `TeamsService` facade, which asserts the team belongs to the
-   * project (rejects a cross-project / lead-less team), validates profile-linked-to-team +
-   * per-project name-uniqueness, and creates atomically under the member cap (emitting
+   * project (rejects a cross-project / lead-less team), validates the profile's link to the team,
+   * and creates atomically under the member cap with the same storage name check as REST (emitting
    * `agent.created` + `team.member.added`). DEC-2: NOT gated on `allowTeamLeadCreateAgents`.
    */
   async createTeamAgent(params: Record<string, unknown>): Promise<MobileChatCreatedAgent> {
@@ -473,9 +473,8 @@ export class MobileChatRpcService {
 
   /**
    * `chat.createIndependentAgent({ projectId, name, profileId, providerConfigId, description? })`
-   * — create a STANDALONE (team-less) agent. The facade validates config ownership + profile
-   * project scoping, applies the NEW per-project name-uniqueness guard (intentional desktop/mobile
-   * asymmetry — the REST path does not dedupe names), creates the agent, and emits `agent.created`.
+   * — create a standalone agent through the same lifecycle as REST. Storage requires a unique
+   * trimmed, lowercased name key per project. The lifecycle publishes `agent.created` after commit.
    */
   async createIndependentAgent(params: Record<string, unknown>): Promise<MobileChatCreatedAgent> {
     const agent = await this.teamsService.createIndependentAgentForChat({
@@ -489,11 +488,10 @@ export class MobileChatRpcService {
   }
 
   /**
-   * `chat.deleteAgent({ projectId, agentId })` — remove a non-lead agent. Project guard FIRST
-   * (`assertAgentInProject` → `AGENT_PROJECT_MISMATCH`), then the explicit delete contract in the
-   * `TeamsService` facade: all-teams lead guard (`AGENT_IS_TEAM_LEAD`), transactional delete
-   * (running session → `AGENT_HAS_RUNNING_SESSIONS` with count, no deletion), best-effort preset
-   * cleanup, and `agent.deleted` (+ `team.member.removed` when the agent was a team member).
+   * `chat.deleteAgent({ projectId, agentId })` checks project scope before delegating to
+   * `TeamsService`. Storage rejects team leads and agents with running sessions inside the
+   * delete transaction. The agent and its preset entries are removed together. A cleanup
+   * failure rolls back the delete. The lifecycle publishes events after commit.
    */
   async deleteAgent(params: Record<string, unknown>): Promise<{ deleted: true }> {
     const projectId = params['projectId'] as string;

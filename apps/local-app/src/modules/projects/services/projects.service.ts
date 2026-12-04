@@ -2,6 +2,8 @@ import { Injectable, Inject, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ExportSchema, type ExportData, type ManifestData } from '@devchain/shared';
 import { ValidationError } from '../../../common/errors/error-types';
+import { publishAgentsUpdated } from '../../events/catalog/agent.updated';
+import type { SynchronousTransactionCallback } from '../../storage/db/transaction-runner';
 import {
   StorageService,
   STORAGE_SERVICE,
@@ -14,6 +16,7 @@ import {
   type ScheduledEpicStorage,
   type SessionStorage,
   type StatusStorage,
+  type TransactionalStorage,
   type SubscriberStorage,
   type VaultEntryStorage,
   type WatcherStorage,
@@ -25,7 +28,6 @@ import {
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SettingsService } from '../../settings/services/settings.service';
 import { WatchersService } from '../../watchers/services/watchers.service';
-import { WatcherRunnerService } from '../../watchers/services/watcher-runner.service';
 import { UnifiedTemplateService } from '../../registry/services/unified-template.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import {
@@ -38,11 +40,20 @@ import {
   type ProvisioningWarning,
 } from './project-provider-provisioning.service';
 import type { Project, UpdateProject } from '../../storage/models/domain.models';
+import type { SyncCodecRuntime } from '../template-codec/section-program';
 import { TemplatePipeline } from '../template-codec/template-pipeline';
-import { importProjectWithHelper, type ImportProjectInputLike } from '../helpers/project-import';
+import {
+  importProjectWithHelper,
+  preMutationFailure,
+  type ImportProjectInputLike,
+  type ReplaceImportStorage,
+} from '../helpers/project-import';
 import { exportProjectWithHelper, type ExportProjectOptions } from '../helpers/project-export';
 import { captureSnapshotEpicAssignments } from '../helpers/snapshot-epic-assignments';
-import { createFromTemplateWithHelper } from '../helpers/template-loader';
+import {
+  createFromTemplateWithHelper,
+  type AcquiredRegistryTemplate,
+} from '../helpers/template-loader';
 import {
   buildProviderSummary,
   computeFamilyAlternatives,
@@ -52,29 +63,22 @@ import {
   type FamilyAlternativesResult,
 } from '../helpers/profile-mapping.helpers';
 import {
-  applyAgentConfigs,
+  applyAgentConfigsInTransaction,
+  applyPresetInTransaction,
   applyPresetWithHelper,
   doesProjectMatchPresetWithHelper,
-  type ApplyPresetFn,
   type ApplyPresetNameMaps,
   type ApplyPresetResult,
   type PresetAgentConfig,
   type ProjectPreset,
 } from '../helpers/project-presets.helpers';
-import {
-  applyProjectSettingsWithHelper,
-  createSubscribersFromPayloadWithHelper,
-  createWatchersFromPayloadWithHelper,
-  getImportErrorMessage,
-  normalizeProfileOptions,
-} from '../helpers/project-runtime.helpers';
+import { getImportErrorMessage } from '../helpers/project-runtime.helpers';
 import {
   getTemplateManifestForProjectWithHelper,
   getBundledUpgradeVersionWithHelper,
   getBundledUpgradesForProjectsWithHelper,
 } from '../helpers/project-template-manifest.helpers';
 import {
-  deriveSlugFromPath,
   getTemplateContentWithHelper,
   listTemplatesWithHelper,
   slugify,
@@ -141,6 +145,9 @@ export class ProjectsService {
       StatusStorage &
       SubscriberStorage &
       WatcherStorage &
+      SyncCodecRuntime['storage'] &
+      ReplaceImportStorage &
+      Pick<TransactionalStorage, 'createProjectShellInTransaction' | 'updateAgentInTransaction'> &
       Pick<VaultEntryStorage, 'listVaultFamilyAccess' | 'setVaultFamilyAccess'> &
       Pick<
         StorageService,
@@ -149,7 +156,6 @@ export class ProjectsService {
     private readonly sessions: SessionsService,
     private readonly settings: SettingsService,
     private readonly watchersService: WatchersService,
-    private readonly watcherRunner: WatcherRunnerService,
     private readonly unifiedTemplateService: UnifiedTemplateService,
     private readonly teamsService: TeamsService,
     private readonly provisioning: ProjectProviderProvisioningService,
@@ -175,13 +181,15 @@ export class ProjectsService {
     };
   }
 
-  /** The create and import pipelines apply a stored preset through this one entry. */
-  private readonly applyPresetInPipeline: ApplyPresetFn = (
-    projectId,
-    presetName,
-    nameMaps,
-    skipTeamNames,
-  ) => applyPresetWithHelper(projectId, presetName, this.presetDeps, nameMaps, skipTeamNames);
+  /** Commit the agent writes, then publish `agent.updated` for each agent that changed. */
+  private async writeAgentsThenPublish<T extends { updatedAgentIds: Set<string> }>(
+    projectId: string,
+    write: SynchronousTransactionCallback<T>,
+  ): Promise<Omit<T, 'updatedAgentIds'>> {
+    const { updatedAgentIds, ...result } = await this.storage.runInSyncTransaction(write);
+    await publishAgentsUpdated(this.eventsService, projectId, updatedAgentIds);
+    return result;
+  }
 
   async listTemplates(): Promise<TemplateInfo[]> {
     return listTemplatesWithHelper(__dirname);
@@ -191,39 +199,37 @@ export class ProjectsService {
     return getTemplateContentWithHelper(__dirname, templateId);
   }
 
-  async createFromTemplate(input: CreateFromTemplateInput) {
+  async createFromTemplate(input: CreateFromTemplateInput, template?: AcquiredRegistryTemplate) {
     await this.assertSelectedProvidersInstalled(input.selectedProviderNames);
-    const result = await createFromTemplateWithHelper(input, {
-      storage: this.storage,
-      settings: this.settings,
-      unifiedTemplateService: this.unifiedTemplateService,
-      deriveSlugFromPath,
-      computeFamilyAlternatives: (profiles, agents, selectedProviderNames) =>
-        this.computeFamilyAlternatives(profiles, agents, selectedProviderNames),
-      normalizeProfileOptions,
-      applyProjectSettings: (projectId, projectSettings, maps, archiveStatusId) =>
-        applyProjectSettingsWithHelper(
-          projectId,
-          projectSettings,
-          maps,
-          archiveStatusId,
-          this.settings,
-        ),
-      createWatchersFromPayload: (projectId, watchers, maps) =>
-        createWatchersFromPayloadWithHelper(projectId, watchers, maps, this.watchersService),
-      createSubscribersFromPayload: (projectId, subscribers) =>
-        createSubscribersFromPayloadWithHelper(projectId, subscribers, this.storage),
-      // Real watchers service so the create-path watchers codec starts runners for enabled
-      // watchers (the create orchestrator's seam falls back to storage.createWatcher only when
-      // this is absent, e.g. reduced test deps).
-      watchersService: this.watchersService,
-      teamsService: this.teamsService,
-      scheduledEpicsRefresh: this.scheduledEpicRunnerRefresh,
-      computeNextRunAt: getNextRunAt,
-      applyPreset: this.applyPresetInPipeline,
-      applyAgentConfigs: (projectId, agentConfigs, nameMaps) =>
-        applyAgentConfigs(projectId, agentConfigs, this.presetDeps, nameMaps),
-    });
+    const result = await createFromTemplateWithHelper(
+      input,
+      {
+        storage: this.storage,
+        settings: this.settings,
+        unifiedTemplateService: this.unifiedTemplateService,
+        computeFamilyAlternatives: (profiles, agents, selectedProviderNames) =>
+          this.computeFamilyAlternatives(profiles, agents, selectedProviderNames),
+        watchersService: this.watchersService,
+        teamsService: this.teamsService,
+        scheduledEpicsRefresh: this.scheduledEpicRunnerRefresh,
+        computeNextRunAt: getNextRunAt,
+        applyPreset: (projectId, presetName, nameMaps, skipTeamNames) =>
+          this.writeAgentsThenPublish(projectId, () =>
+            applyPresetInTransaction(
+              projectId,
+              presetName,
+              this.presetDeps,
+              nameMaps,
+              skipTeamNames,
+            ),
+          ),
+        applyAgentConfigs: (projectId, agentConfigs, nameMaps) =>
+          this.writeAgentsThenPublish(projectId, () =>
+            applyAgentConfigsInTransaction(projectId, agentConfigs, this.storage, nameMaps),
+          ),
+      },
+      template,
+    );
 
     if (result?.success && result.project && !('providerMappingRequired' in result)) {
       const { warnings } = await this.provisioning.provisionProject(
@@ -276,48 +282,31 @@ export class ProjectsService {
   async importProject(input: ImportProjectInput) {
     if (!input.dryRun) {
       // Admit before the import preflight answers validation errors or readiness failures.
-      this.gate.assertWritable(input.projectId);
+      try {
+        this.gate.assertWritable(input.projectId);
+      } catch (error) {
+        if (input.reportPreMutationFailure) return preMutationFailure(error);
+        throw error;
+      }
     }
-    const result = await importProjectWithHelper(input, {
+    return importProjectWithHelper(input, {
       storage: this.storage,
       snapshotPromptWriter: this.snapshotPromptWriter,
       settings: this.settings,
+      gate: this.gate,
       templatePipeline: this.templatePipeline,
       watchersService: this.watchersService,
       sessions: this.sessions,
       unifiedTemplateService: this.unifiedTemplateService,
-      cleanupTeamsForProject: (projectId) => this.teamsService.deleteTeamsByProject(projectId),
       computeFamilyAlternatives: (templateProfiles, templateAgents, selectedProviderNames) =>
         this.computeFamilyAlternatives(templateProfiles, templateAgents, selectedProviderNames),
-      createWatchersFromPayload: (projectId, watchers, maps) =>
-        createWatchersFromPayloadWithHelper(projectId, watchers, maps, this.watchersService),
-      createSubscribersFromPayload: (projectId, subscribers) =>
-        createSubscribersFromPayloadWithHelper(projectId, subscribers, this.storage),
-      applyProjectSettings: (projectId, projectSettings, maps, archiveStatusId) =>
-        applyProjectSettingsWithHelper(
-          projectId,
-          projectSettings,
-          maps,
-          archiveStatusId,
-          this.settings,
-        ),
       getImportErrorMessage,
-      applyAgentConfigs: (projectId, agentConfigs, nameMaps) =>
-        applyAgentConfigs(projectId, agentConfigs, this.presetDeps, nameMaps),
-      applyPreset: this.applyPresetInPipeline,
       teamsService: this.teamsService,
       scheduledEpicsRefresh: this.scheduledEpicRunnerRefresh,
       computeNextRunAt: getNextRunAt,
+      eventsService: this.eventsService,
+      provisionProject: (projectId) => this.provisioning.provisionProject(projectId),
     });
-
-    if (result && 'success' in result && result.success && !input.dryRun) {
-      const { warnings } = await this.provisioning.provisionProject(input.projectId);
-      if (warnings.length > 0) {
-        (result as Record<string, unknown>).provisioningWarnings = warnings;
-      }
-    }
-
-    return result;
   }
 
   async updateProject(
@@ -357,10 +346,6 @@ export class ProjectsService {
         workspaceId: project.workspaceId,
       });
     }
-
-    await this.settings.clearProjectTemplateMetadata(id);
-    await this.settings.clearProjectPresets(id);
-    await this.settings.setProjectActivePreset(id, null);
   }
 
   async computeFamilyAlternatives(
@@ -375,6 +360,7 @@ export class ProjectsService {
       id?: string;
       name: string;
       profileId?: string;
+      providerConfigName?: string | null;
     }>,
     selectedProviderNames?: string[],
   ): Promise<FamilyAlternativesResult> {

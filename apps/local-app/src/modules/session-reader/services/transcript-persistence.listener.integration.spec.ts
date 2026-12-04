@@ -1,10 +1,10 @@
+import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { Logger } from '@nestjs/common';
 import { Test, type TestingModule } from '@nestjs/testing';
 import type Database from 'better-sqlite3';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { createMockAgent, createMockProject, createMockProvider } from '../../../../test/factories';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
-import { TransactionRunner } from '../../storage/db/transaction-runner';
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { EventsService } from '../../events/services/events.service';
@@ -19,15 +19,7 @@ const TRANSCRIPT_PATH = '/tmp/transcript-contention/opencode.db';
 const PROVIDER_SESSION_ID = 'ses_contention';
 const CREATED_AT = '2026-01-01T00:00:00.000Z';
 
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
-}
-
-// Real SQLite is required to catch competing BEGIN statements; a fake client cannot reproduce it.
+// Real SQLite records the listener's BEGIN and COMMIT after FIFO admission.
 describe('TranscriptPersistenceListener transaction contention', () => {
   let sqlite: Database.Database;
   let module: TestingModule;
@@ -143,16 +135,8 @@ describe('TranscriptPersistenceListener transaction contention', () => {
       const exec = jest.spyOn(sqlite, 'exec');
       const errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation();
       const successLog = jest.spyOn(Logger.prototype, 'log').mockImplementation();
-      const started = deferred();
-      const release = deferred();
-      const holder = new TransactionRunner(sqlite);
-      const held = holder.runImmediateAsync(async () => {
-        started.resolve();
-        await release.promise;
-      });
-      await started.promise;
+      const { held, release } = holdTransactionAdmission(sqlite);
 
-      // Start outside the holder's callback so the listener owns a sibling async context.
       const mutation =
         testCase.operation !== 'backfill'
           ? listener.handleSessionStarted({
@@ -182,7 +166,7 @@ describe('TranscriptPersistenceListener transaction contention', () => {
 
       try {
         await new Promise<void>((resolve) => setImmediate(resolve));
-        expect(sqlite.inTransaction).toBe(true);
+        expect(sqlite.inTransaction).toBe(false);
         expect(settled).toBe(false);
         expect(readSession()).toEqual({
           transcript_path: testCase.initialTranscriptPath,
@@ -192,7 +176,7 @@ describe('TranscriptPersistenceListener transaction contention', () => {
         expect(successLog).not.toHaveBeenCalled();
         expect(errorLog).not.toHaveBeenCalled();
       } finally {
-        release.resolve();
+        release();
         await Promise.all([held, completion]);
       }
 
@@ -203,8 +187,6 @@ describe('TranscriptPersistenceListener transaction contention', () => {
         provider_session_id: PROVIDER_SESSION_ID,
       });
       expect(exec.mock.calls).toEqual([
-        ['BEGIN IMMEDIATE'],
-        ['COMMIT'],
         ['BEGIN IMMEDIATE'],
         ['COMMIT'],
         ...(testCase.operation === 'bindBackfill' ? [['BEGIN IMMEDIATE'], ['COMMIT']] : []),

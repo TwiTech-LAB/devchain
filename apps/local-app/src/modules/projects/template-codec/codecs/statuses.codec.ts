@@ -1,32 +1,34 @@
 /**
  * Statuses codec — owns the `statuses` template section (export build + import apply).
  *
- * Replace-mode apply preserves the legacy semantics EXACTLY (was
- * `recreateStatuses` + `applyStatusMappings` in project-import.ts):
- *  - merge existing statuses BY LABEL (statuses are updated, never dropped, so epic
- *    references survive),
- *  - offset existing positions by a large temp value first to avoid unique-position
- *    collisions while re-inserting,
- *  - then apply `statusMappings`: remap epics off orphaned statuses and delete them.
- *
- * Writes `statusIdMap` and `templateLabelToStatusId` into the ImportContext for
- * downstream codecs (initial-prompt resolution, scheduled epics, etc.).
+ * Bind and persist status rows before resolving references for mappings, schedules, and settings.
  */
 import { createLogger } from '../../../../common/logging/logger';
+import {
+  PlannedTemplateCodec,
+  sectionResult,
+  type CodecPlanRuntime,
+  type CodecProgramRuntime,
+  type SectionProgram,
+} from '../section-program';
 import type { ImportContext } from '../import-context';
+import {
+  bindStatuses,
+  createStatusReferenceResolver,
+  type StatusIdResolver,
+} from '../status-matching';
 import type {
   CodecApplyResult,
-  CodecApplyRuntime,
   ExportBuildContext,
   ParsedTemplatePayload,
   PipelineMode,
-  TemplateSectionCodec,
 } from '../template-section-codec';
 
 const logger = createLogger('StatusesCodec');
 const TEMP_POSITION_OFFSET = 100000;
 
 type StatusesSection = ParsedTemplatePayload['statuses'];
+type StatusesPlan = { statuses: StatusesSection; mappings: CodecPlanRuntime['statusMappings'] };
 
 /** Export builder (moved verbatim from project-export.ts `buildExportStatuses`). */
 export function buildExportStatuses(statusesRes: ExportBuildContext['statusesRes']) {
@@ -39,11 +41,11 @@ export function buildExportStatuses(statusesRes: ExportBuildContext['statusesRes
   }));
 }
 
-class StatusesCodec implements TemplateSectionCodec<StatusesSection> {
+class StatusesCodec extends PlannedTemplateCodec<StatusesSection, StatusesPlan> {
   readonly declaration = {
     section: 'statuses',
     reads: [],
-    writes: ['statusIdMap', 'templateLabelToStatusId'],
+    writes: ['statusIdMap', 'resolveStatusId', 'deletedStatusIds'],
     requiresState: ['existingDataCleared'],
     producesState: ['statusesPersisted'],
     modes: ['replace', 'create'],
@@ -57,82 +59,85 @@ class StatusesCodec implements TemplateSectionCodec<StatusesSection> {
     return buildExportStatuses(ctx.statusesRes);
   }
 
-  async apply(
-    templateStatuses: StatusesSection,
+  protected prepare(
+    section: StatusesSection,
+    _ctx: ImportContext,
+    _mode: PipelineMode,
+    rt: CodecPlanRuntime,
+  ): StatusesPlan {
+    return {
+      statuses: section,
+      mappings: rt.statusMappings,
+    };
+  }
+
+  protected *write(
+    plan: StatusesPlan,
     ctx: ImportContext,
     _mode: PipelineMode,
-    rt: CodecApplyRuntime,
-  ): Promise<CodecApplyResult> {
+    rt: CodecProgramRuntime,
+  ): SectionProgram<CodecApplyResult> {
     const { projectId, storage } = rt;
     const existingStatuses = rt.existingStatuses ?? [];
+    const { bindings, unmatched } = bindStatuses(plan.statuses, existingStatuses);
 
     const statusIdMap: Record<string, string> = {};
-    const existingStatusByLabel = new Map<string, (typeof existingStatuses)[number]>();
-    for (const status of existingStatuses) {
-      existingStatusByLabel.set(status.label.trim().toLowerCase(), status);
-    }
+    const incomingStatuses: Array<{ label: string; position: number; id: string }> = [];
 
     // Unmatched statuses survive replace imports, so some may already occupy a previous
-    // temporary range. Allocate above the live maximum instead of adding a fixed offset to each
-    // current position; otherwise a later import can collide while statuses are moved one by one.
+    // temporary range, and an exported template can carry positions from that range. Allocate
+    // above both the live and the incoming maximum: no temporary position can take an incoming
+    // one, and each retained row sorts after every bound row on the next import's tie-break.
     const temporaryPositionBase =
-      existingStatuses.reduce((max, status) => Math.max(max, status.position), 0) +
-      TEMP_POSITION_OFFSET;
+      [...existingStatuses, ...plan.statuses].reduce(
+        (max, status) => Math.max(max, status.position),
+        0,
+      ) + TEMP_POSITION_OFFSET;
     for (const [index, status] of existingStatuses.entries()) {
-      await storage.updateStatus(status.id, {
-        position: temporaryPositionBase + index,
-      });
+      yield* sectionResult(
+        storage.updateStatus(status.id, {
+          position: temporaryPositionBase + index,
+        }),
+      );
     }
 
-    for (const status of [...templateStatuses].sort((a, b) => a.position - b.position)) {
-      const labelKey = status.label.trim().toLowerCase();
-      const existing = existingStatusByLabel.get(labelKey);
-
-      if (existing) {
-        const updated = await storage.updateStatus(existing.id, {
-          color: status.color,
-          position: status.position,
-          mcpHidden: status.mcpHidden,
-        });
-        if (status.id) statusIdMap[status.id] = updated.id;
-        existingStatusByLabel.delete(labelKey);
-        continue;
-      }
-
-      const created = await storage.createStatus({
-        projectId,
-        label: status.label,
-        color: status.color,
-        position: status.position,
-        mcpHidden: status.mcpHidden,
-      });
-      if (status.id) statusIdMap[status.id] = created.id;
+    for (const { status, existing } of bindings) {
+      const { label, color, position, mcpHidden } = status;
+      const fields = { color, position, mcpHidden };
+      // A label-key match takes the incoming spelling, so the next import binds the same row in
+      // its exact-label pass.
+      const relabel = existing && existing.label.trim() !== label.trim() ? { label } : {};
+      const persisted = existing
+        ? yield* sectionResult(storage.updateStatus(existing.id, { ...fields, ...relabel }))
+        : yield* sectionResult(storage.createStatus({ projectId, label, ...fields }));
+      if (status.id) statusIdMap[status.id] = persisted.id;
+      incomingStatuses.push({ label, position, id: persisted.id });
     }
 
-    const templateLabelToStatusId = new Map<string, string>();
-    const allStatuses = await storage.listStatuses(projectId, { limit: 10000, offset: 0 });
-    for (const status of allStatuses.items) {
-      templateLabelToStatusId.set(status.label.trim().toLowerCase(), status.id);
-    }
-
+    const { resolve, resolveIncoming } = createStatusReferenceResolver(
+      incomingStatuses,
+      unmatched,
+      plan.mappings,
+    );
     ctx.set('statusIdMap', statusIdMap);
-    ctx.set('templateLabelToStatusId', templateLabelToStatusId);
+    ctx.set('resolveStatusId', (label) => resolve(label)?.id);
 
-    const mappingResult = await this.applyStatusMappings(
-      rt.statusMappings,
-      templateLabelToStatusId,
+    const mappingResult = yield* this.applyStatusMappings(
+      plan.mappings,
+      (label) => resolveIncoming(label)?.id,
       storage,
     );
+    // Each mapping source is deleted above (or the section throws).
+    ctx.set('deletedStatusIds', Object.keys(plan.mappings ?? {}));
 
     return { section: 'statuses', log: mappingResult };
   }
 
-  /** statusMappings remap + orphan delete (was `applyStatusMappings`). */
-  private async applyStatusMappings(
-    statusMappings: CodecApplyRuntime['statusMappings'],
-    templateLabelToStatusId: Map<string, string>,
-    storage: CodecApplyRuntime['storage'],
-  ): Promise<Record<string, number>> {
+  private *applyStatusMappings(
+    statusMappings: CodecPlanRuntime['statusMappings'],
+    resolveDestinationId: StatusIdResolver,
+    storage: CodecProgramRuntime['storage'],
+  ): SectionProgram<Record<string, number>> {
     if (!statusMappings || Object.keys(statusMappings).length === 0) {
       return { epicsMapped: 0, statusesDeleted: 0 };
     }
@@ -141,12 +146,14 @@ class StatusesCodec implements TemplateSectionCodec<StatusesSection> {
     let statusesDeleted = 0;
 
     for (const [oldStatusId, targetLabel] of Object.entries(statusMappings)) {
-      const targetStatusId = templateLabelToStatusId.get(targetLabel.trim().toLowerCase());
-      if (!targetStatusId) continue;
+      const targetStatusId = resolveDestinationId(targetLabel);
+      if (!targetStatusId) {
+        throw new Error(`Missing imported destination status ${JSON.stringify(targetLabel)}`);
+      }
 
-      const remapped = await storage.updateEpicsStatus(oldStatusId, targetStatusId);
+      const remapped = yield* sectionResult(storage.updateEpicsStatus(oldStatusId, targetStatusId));
       epicsMapped += remapped;
-      await storage.deleteStatus(oldStatusId);
+      yield* sectionResult(storage.deleteStatus(oldStatusId));
       statusesDeleted++;
     }
 

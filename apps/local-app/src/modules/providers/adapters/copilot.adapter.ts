@@ -128,8 +128,10 @@ export class CopilotAdapter
   //    block, since the server's environment is not a user misconfiguration.
   //  - An EXPLICIT provider/config COPILOT_HOME is a deliberate unsupported
   //    override → hard-REJECTED before process start with a clear error.
+  //  - An EXPLICIT provider/config HOME relocates `~/.copilot` the same way, and the
+  //    user-level hook installer writes under the server's home, so it is rejected too.
   readonly launchUnsetEnv = ['COPILOT_HOME'] as const;
-  readonly launchRejectEnv = ['COPILOT_HOME'] as const;
+  readonly launchRejectEnv = ['COPILOT_HOME', 'HOME'] as const;
 
   constructor(
     private readonly trustedFolders: CopilotTrustedFoldersService,

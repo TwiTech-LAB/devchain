@@ -50,13 +50,10 @@ describe('ProjectTemplateUpgradeService', () => {
     } as unknown as jest.Mocked<UnifiedTemplateService>;
 
     mockSettingsService = {
+      assertProjectMapsReadable: jest.fn(),
       getProjectTemplateMetadata: jest.fn(),
-      setProjectTemplateMetadata: jest.fn(),
-      getProjectPresets: jest.fn().mockReturnValue([]),
-      setProjectPresets: jest.fn().mockResolvedValue(undefined),
+      readStoredProjectPresets: jest.fn().mockReturnValue([]),
       getProjectActivePreset: jest.fn().mockReturnValue(null),
-      setProjectActivePreset: jest.fn().mockResolvedValue(undefined),
-      getRegistryConfig: jest.fn().mockReturnValue({ url: 'https://test.com' }),
     } as unknown as jest.Mocked<SettingsService>;
 
     mockProjectsService = {
@@ -306,7 +303,7 @@ describe('ProjectTemplateUpgradeService', () => {
       expect(mockProjectsService.exportProject).not.toHaveBeenCalled();
     });
 
-    it('should apply template and update metadata', async () => {
+    it('returns the prompt transfer from a successful upgrade', async () => {
       mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
         templateSlug: 'test-template',
         installedVersion: '1.0.0',
@@ -333,13 +330,6 @@ describe('ProjectTemplateUpgradeService', () => {
         preserved: 3,
         skipped: 4,
       });
-      expect(mockProjectsService.importProject).toHaveBeenCalled();
-      expect(mockSettingsService.setProjectTemplateMetadata).toHaveBeenCalledWith(
-        'project-123',
-        expect.objectContaining({
-          installedVersion: '2.0.0',
-        }),
-      );
     });
 
     it('should auto-restore and return restored=true on failure when restore succeeds', async () => {
@@ -353,8 +343,9 @@ describe('ProjectTemplateUpgradeService', () => {
         ...createMockExportData(),
         profiles: [
           {
-            id: 'profile-1',
+            id: '11111111-1111-4111-8111-111111111111',
             name: 'Coder',
+            provider: { name: 'claude' },
             providerConfigs: [
               {
                 name: 'default',
@@ -372,7 +363,10 @@ describe('ProjectTemplateUpgradeService', () => {
       });
       // First import (upgrade) fails, second import (restore) succeeds
       mockProjectsService.importProject
-        .mockRejectedValueOnce(new Error('Import failed'))
+        .mockImplementationOnce(async ({ sidecars }) => {
+          if (sidecars?.kind === 'upgrade') sidecars.onCommitted();
+          throw new Error('Import failed');
+        })
         .mockResolvedValueOnce(createMockImportResult());
 
       const result = await service.upgradeProject({
@@ -407,7 +401,10 @@ describe('ProjectTemplateUpgradeService', () => {
       });
       // Both imports fail
       mockProjectsService.importProject
-        .mockRejectedValueOnce(new Error('Import failed'))
+        .mockImplementationOnce(async ({ sidecars }) => {
+          if (sidecars?.kind === 'upgrade') sidecars.onCommitted();
+          throw new Error('Import failed');
+        })
         .mockRejectedValueOnce(new Error('Restore also failed'));
 
       const result = await service.upgradeProject({
@@ -583,6 +580,8 @@ describe('ProjectTemplateUpgradeService', () => {
         projectId: 'project-123',
         payload: { _manifest: { version: '2.0.0' }, prompts: [] },
         dryRun: false,
+        reportPreMutationFailure: true,
+        sidecars: expect.objectContaining({ kind: 'upgrade' }),
       });
     });
 
@@ -617,6 +616,8 @@ describe('ProjectTemplateUpgradeService', () => {
         projectId: 'project-123',
         payload: content,
         dryRun: false,
+        reportPreMutationFailure: true,
+        sidecars: expect.objectContaining({ kind: 'upgrade' }),
         ...controls,
       });
     });
@@ -732,7 +733,7 @@ describe('ProjectTemplateUpgradeService', () => {
       );
     });
 
-    it('sessions deleted when agent dropped from target template', async () => {
+    it('completes the upgrade when import reports a session with no surviving owner', async () => {
       mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
         templateSlug: 'dev-team',
         installedVersion: '1.0.0',
@@ -761,7 +762,7 @@ describe('ProjectTemplateUpgradeService', () => {
       );
     });
 
-    it('should return error and keep backup when import fails without throwing', async () => {
+    it('discards the backup when the import returns a generic failure before committing', async () => {
       mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
         templateSlug: 'test-template',
         installedVersion: '1.0.0',
@@ -773,7 +774,6 @@ describe('ProjectTemplateUpgradeService', () => {
         content: { _manifest: { version: '2.0.0' }, prompts: [] },
         metadata: { slug: 'test', version: '2.0.0', checksum: 'abc', cachedAt: '', size: 0 },
       });
-      // importProject returns generic failure (success: false without providerMappingRequired)
       mockProjectsService.importProject.mockResolvedValue({ success: false } as never);
 
       const result = await service.upgradeProject({
@@ -781,14 +781,12 @@ describe('ProjectTemplateUpgradeService', () => {
         targetVersion: '2.0.0',
       });
 
-      expect(result.success).toBe(false);
-      expect(result.error).toBe('Template import failed');
-      expect(result.backupId).toBeDefined();
-      // Metadata should NOT be updated
-      expect(mockSettingsService.setProjectTemplateMetadata).not.toHaveBeenCalled();
-      // Backup should be kept for manual recovery
-      const backups = service.getProjectBackups('project-123');
-      expect(backups).toHaveLength(1);
+      expect(result).toEqual({
+        success: false,
+        error: 'Template import failed',
+        mutationStarted: false,
+      });
+      expect(service.getProjectBackups('project-123')).toEqual([]);
     });
 
     it('does not restore or write metadata for a non-mutating prompt preflight rejection', async () => {
@@ -828,7 +826,6 @@ describe('ProjectTemplateUpgradeService', () => {
         },
       });
       expect(mockProjectsService.importProject).toHaveBeenCalledTimes(1);
-      expect(mockSettingsService.setProjectTemplateMetadata).not.toHaveBeenCalled();
       expect(service.getProjectBackups('project-123')).toEqual([]);
     });
 
@@ -909,117 +906,9 @@ describe('ProjectTemplateUpgradeService', () => {
   });
 
   describe('restoreBackup', () => {
-    it('should restore project from backup', async () => {
-      // First create a backup
-      mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
-        templateSlug: 'test-template',
-        installedVersion: '1.0.0',
-        registryUrl: 'https://test.com',
-        installedAt: new Date().toISOString(),
-      });
-      mockProjectsService.exportProject.mockResolvedValue(
-        createMockExportData([{ id: '1', title: 'Test', content: '', version: 1, tags: [] }]),
-      );
-      mockSettingsService.getProjectActivePreset.mockReturnValue('balanced');
-
-      const backupId = await service.createBackup('project-123');
-
-      // Now restore
-      await service.restoreBackup(backupId);
-
-      expect(mockProjectsService.importProject).toHaveBeenCalledWith({
-        projectId: 'project-123',
-        payload: expect.objectContaining({
-          prompts: [{ id: '1', title: 'Test', content: '', version: 1, tags: [] }],
-        }),
-        dryRun: false,
-        promptTransferPolicy: 'snapshot',
-        snapshotEpicAssignments: new Map(),
-      });
-      expect(mockSettingsService.setProjectActivePreset).toHaveBeenCalledWith(
-        'project-123',
-        'balanced',
-      );
-      expect(mockProjectsService.importProject.mock.invocationCallOrder[0]).toBeLessThan(
-        mockSettingsService.setProjectTemplateMetadata.mock.invocationCallOrder[0],
-      );
-      expect(
-        mockSettingsService.setProjectTemplateMetadata.mock.invocationCallOrder[0],
-      ).toBeLessThan(mockSettingsService.setProjectActivePreset.mock.invocationCallOrder[0]);
-    });
-
-    it('should restore an explicitly null active preset sidecar', async () => {
-      mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
-        templateSlug: 'test-template',
-        installedVersion: '1.0.0',
-        registryUrl: 'https://test.com',
-        installedAt: new Date().toISOString(),
-      });
-      mockSettingsService.getProjectActivePreset.mockReturnValue(null);
-      mockProjectsService.exportProject.mockResolvedValue(createMockExportData());
-
-      const backupId = await service.createBackup('project-123');
-      await service.restoreBackup(backupId);
-
-      expect(mockSettingsService.setProjectActivePreset).toHaveBeenCalledWith('project-123', null);
-    });
-
     it('should throw if backup expired or not found', async () => {
       await expect(service.restoreBackup('non-existent-backup')).rejects.toThrow(NotFoundError);
     });
-
-    it('should restore original metadata', async () => {
-      mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
-        templateSlug: 'test-template',
-        installedVersion: '1.0.0',
-        registryUrl: 'https://test.com',
-        installedAt: new Date().toISOString(),
-      });
-      mockProjectsService.exportProject.mockResolvedValue(createMockExportData());
-
-      const backupId = await service.createBackup('project-123');
-
-      await service.restoreBackup(backupId);
-
-      expect(mockSettingsService.setProjectTemplateMetadata).toHaveBeenCalledWith(
-        'project-123',
-        expect.objectContaining({
-          templateSlug: 'test-template',
-          installedVersion: '1.0.0',
-        }),
-      );
-    });
-
-    it.each([
-      { source: 'registry', templateSlug: 'test-template', registryUrl: 'https://test.com' },
-      { source: 'bundled', templateSlug: 'bundled-template', registryUrl: null },
-    ] as const)(
-      'restores $source template metadata',
-      async ({ source, templateSlug, registryUrl }) => {
-        mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
-          templateSlug,
-          source,
-          installedVersion: '1.0.0',
-          registryUrl,
-          installedAt: new Date().toISOString(),
-        });
-        mockProjectsService.exportProject.mockResolvedValue(createMockExportData());
-        mockProjectsService.importProject.mockResolvedValue(createMockImportResult());
-
-        const backupId = await service.createBackup('project-123');
-        await service.restoreBackup(backupId);
-
-        expect(mockSettingsService.setProjectTemplateMetadata).toHaveBeenCalledWith(
-          'project-123',
-          expect.objectContaining({
-            source,
-            templateSlug,
-            installedVersion: '1.0.0',
-            registryUrl,
-          }),
-        );
-      },
-    );
   });
 
   describe('getBackupInfo', () => {
@@ -1151,7 +1040,6 @@ describe('ProjectTemplateUpgradeService', () => {
       }
       await expect(service.restoreBackup(backupId)).rejects.toThrow(error);
       expect(service.getBackupInfo(backupId)).not.toBeNull();
-      expect(mockSettingsService.setProjectTemplateMetadata).not.toHaveBeenCalled();
     });
 
     it('should remove backup after successful restore', async () => {
@@ -1173,26 +1061,6 @@ describe('ProjectTemplateUpgradeService', () => {
 
       // Backup should be removed after restore
       expect(service.getBackupInfo(backupId)).toBeNull();
-    });
-
-    it('should retain the backup when active preset restoration fails', async () => {
-      mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
-        templateSlug: 'test-template',
-        installedVersion: '1.0.0',
-        registryUrl: 'https://test.com',
-        installedAt: new Date().toISOString(),
-      });
-      mockSettingsService.getProjectActivePreset.mockReturnValue('balanced');
-      mockProjectsService.exportProject.mockResolvedValue(createMockExportData());
-      mockSettingsService.setProjectActivePreset.mockRejectedValue(
-        new Error('Active preset restore failed'),
-      );
-
-      const backupId = await service.createBackup('project-123');
-
-      await expect(service.restoreBackup(backupId)).rejects.toThrow('Active preset restore failed');
-      expect(mockSettingsService.setProjectTemplateMetadata).toHaveBeenCalled();
-      expect(service.getBackupInfo(backupId)).not.toBeNull();
     });
   });
 

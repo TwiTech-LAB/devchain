@@ -26,6 +26,7 @@ export async function publishAgentsUpdated(
   events: AgentUpdatedPublisher | null | undefined,
   projectId: string,
   agentIds: Iterable<string>,
+  onFailure?: (error: unknown) => void,
 ): Promise<void> {
   if (!events) return;
   for (const agentId of agentIds) {
@@ -33,6 +34,7 @@ export async function publishAgentsUpdated(
       await events.publish(agentUpdatedEvent.name, { agentId, projectId });
     } catch (error) {
       logger.error({ agentId, projectId, error }, 'Failed to publish agent.updated event');
+      onFailure?.(error);
     }
   }
 }

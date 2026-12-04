@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import { tags } from '../db/schema';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { ConflictError, OptimisticLockError } from '../../../common/errors/error-types';
+import { readSettingValue, writeSettingValue } from '../../settings/local/project-settings-slices';
 import type {
   Epic,
   EpicRecord,
@@ -142,22 +145,47 @@ describe('LocalStorageService versioned mutations (integration)', () => {
     });
   }
 
-  async function seedReviewComment(): Promise<ReviewComment> {
+  async function seedReviewComment(targetAgentIds?: string[]): Promise<ReviewComment> {
     const review = await seedReview();
-    return service.createReviewComment({
-      reviewId: review.id,
-      filePath: null,
-      parentId: null,
-      lineStart: null,
-      lineEnd: null,
-      side: null,
-      content: 'Original comment',
-      commentType: 'comment',
-      status: 'open',
-      authorType: 'user',
-      authorAgentId: null,
-    });
+    return service.createReviewComment(
+      {
+        reviewId: review.id,
+        filePath: null,
+        parentId: null,
+        lineStart: null,
+        lineEnd: null,
+        side: null,
+        content: 'Original comment',
+        commentType: 'comment',
+        status: 'open',
+        authorType: 'user',
+        authorAgentId: null,
+      },
+      targetAgentIds,
+    );
   }
+
+  // SQLite must enforce the target FK after the comment has been inserted.
+  it('rolls back the review comment when a target agent is missing and preserves an independent write', async () => {
+    sqlite.function('schedule_independent_write', () => {
+      queueMicrotask(() => {
+        writeSettingValue(sqlite, 'independent', 'saved');
+      });
+    });
+    sqlite.exec(`
+      CREATE TRIGGER schedule_review_comment_write AFTER INSERT ON review_comments
+      BEGIN
+        SELECT schedule_independent_write();
+      END
+    `);
+
+    await expect(seedReviewComment(['missing-agent'])).rejects.toMatchObject({
+      code: 'SQLITE_CONSTRAINT_FOREIGNKEY',
+      message: 'FOREIGN KEY constraint failed',
+    });
+    expect(sqlite.prepare('SELECT id FROM review_comments').all()).toEqual([]);
+    expect(readSettingValue(sqlite, 'independent')).toBe(JSON.stringify('saved'));
+  });
 
   async function seedScheduledEpic(): Promise<ScheduledEpic> {
     return service.createScheduledEpic({
@@ -425,25 +453,38 @@ describe('LocalStorageService versioned mutations (integration)', () => {
 
   it('uses a savepoint so a caught joined relation failure preserves unrelated outer writes', async () => {
     const epic = await seedEpic();
+    let attempted = false;
+    sqlite.function('observe_joined_relation_insert', () => {
+      attempted = true;
+    });
     sqlite.exec(`
       CREATE TRIGGER fail_joined_epic_tag_insert
       BEFORE INSERT ON epic_tags WHEN NEW.epic_id = '${epic.id}'
-      BEGIN SELECT RAISE(ABORT, 'joined relation failed'); END
+      BEGIN
+        SELECT observe_joined_relation_insert();
+        SELECT RAISE(ABORT, 'joined relation failed');
+      END
     `);
-    let beforeTagId = '';
-    let afterTagId = '';
-
-    await service.runInTransaction(async () => {
-      beforeTagId = (await service.createTag({ projectId: project.id, name: 'outer-before' })).id;
-      await expect(
-        service.updateEpic(
-          epic.id,
-          { title: 'Failed joined update', tags: ['joined-replacement'] },
-          epic.version,
-        ),
-      ).rejects.toThrow('joined relation failed');
-      afterTagId = (await service.createTag({ projectId: project.id, name: 'outer-after' })).id;
+    const seedOuterTag = (name: string) => {
+      const id = randomUUID();
+      const now = new Date().toISOString();
+      db.insert(tags)
+        .values({ id, projectId: project.id, name, createdAt: now, updatedAt: now })
+        .run();
+      return id;
+    };
+    const { beforeTagId, afterTagId, failed } = await service.runInSyncTransaction(() => {
+      const beforeTagId = seedOuterTag('outer-before');
+      const failed = service.updateEpic(
+        epic.id,
+        { title: 'Failed joined update', tags: ['joined-replacement'] },
+        epic.version,
+      );
+      expect(attempted).toBe(true);
+      const afterTagId = seedOuterTag('outer-after');
+      return { beforeTagId, afterTagId, failed };
     });
+    await expect(failed).rejects.toThrow('joined relation failed');
 
     await expect(service.getTag(beforeTagId)).resolves.toMatchObject({ name: 'outer-before' });
     await expect(service.getTag(afterTagId)).resolves.toMatchObject({ name: 'outer-after' });
@@ -458,8 +499,8 @@ describe('LocalStorageService versioned mutations (integration)', () => {
     const epic = await seedEpic();
 
     await expect(
-      service.runInTransaction(async () => {
-        await service.updateEpic(
+      service.runInSyncTransaction(() => {
+        service.updateEpicInTransaction(
           epic.id,
           { title: 'Joined update', tags: ['joined-replacement'] },
           epic.version,
