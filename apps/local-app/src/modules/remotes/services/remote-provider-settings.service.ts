@@ -13,9 +13,8 @@ import { RemoteHostClient } from '../operations/remote-host.client';
 const logger = createLogger('RemoteProviderSettingsService');
 
 /**
- * Home owns provider env, scopes and the two provider scalars; each health poll brings
- * a VM that holds a project up to home's values. Every VM gets every home provider:
- * the VM keeps scoped keys only for its own projects.
+ * Each health poll brings a VM that holds a project up to date with home-owned
+ * provider settings. The VM keeps scoped keys only for its own projects.
  */
 @Injectable()
 export class RemoteProviderSettingsService implements OnModuleDestroy {
@@ -61,7 +60,7 @@ export class RemoteProviderSettingsService implements OnModuleDestroy {
   }
 
   private buildRows(): ReplicaProviderSettingsRow[] {
-    const sources = this.storage.listProviderSettingsSources();
+    const sources = this.storage.listProviderSettingsSources().filter((source) => !source.vmOwned);
     const scopes = this.storage.listEnvScopesByProviderIds(sources.map((source) => source.id));
     const rows: ReplicaProviderSettingsRow[] = [];
     for (const source of sources) {

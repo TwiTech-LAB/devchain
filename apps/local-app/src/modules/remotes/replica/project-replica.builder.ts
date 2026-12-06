@@ -173,9 +173,10 @@ function assembleProjectReplica<S extends ProjectReplicaScope>(
 
   if (includeConfiguration) {
     for (const scope of source.provider_env_scopes) {
-      if (projectIds.has(scope.project_id) && providersById.has(scope.provider_id)) {
-        referencedProviderIds.add(scope.provider_id);
-      }
+      const provider = providersById.get(scope.provider_id);
+      if (!provider || !projectIds.has(scope.project_id)) continue;
+      if (request.scope === 'attach' && provider.vm_owned) continue;
+      referencedProviderIds.add(provider.id);
     }
     for (const watcher of source.terminal_watchers) {
       if (
@@ -460,16 +461,15 @@ function buildProviderInstanceTables(
 > {
   const providerName = (providerId: string): string | undefined =>
     providersById.get(providerId)?.name;
-  /** Rows of the referenced providers, keyed by provider name. */
-  const byProviderName = <T extends { provider_id: string }, R>(
+  const forHomeOwnedProviders = <T extends { provider_id: string }, R>(
     rows: T[],
-    toRow: (row: T, name: string) => R,
+    toRow: (row: T, provider: ProjectReplicaSource['providers'][number]) => R,
   ): R[] => {
     const result: R[] = [];
     for (const row of rows) {
       if (!referencedProviderIds.has(row.provider_id)) continue;
-      const name = providerName(row.provider_id);
-      if (name) result.push(toRow(row, name));
+      const provider = providersById.get(row.provider_id);
+      if (provider && !provider.vm_owned) result.push(toRow(row, provider));
     }
     return result;
   };
@@ -482,8 +482,10 @@ function buildProviderInstanceTables(
     scopes.set(scope.env_key, projects);
     scopesByProvider.set(scope.provider_id, scopes);
   }
-  const provider_settings = byProviderName(source.provider_settings, (row, name) => {
-    const env = tryParseProviderEnv(providersById.get(row.provider_id)!.env);
+  // An omitted provider_settings row leaves provider settings and plugin defaults under VM control.
+  const provider_settings = forHomeOwnedProviders(source.provider_settings, (row, provider) => {
+    const { name } = provider;
+    const env = tryParseProviderEnv(provider.env);
     if (env === undefined) errors.add({ code: 'PROVIDER_ENV_INVALID', providerName: name });
     return {
       providerName: name,
@@ -510,13 +512,16 @@ function buildProviderInstanceTables(
     source.readAt,
   );
 
-  const provider_plugin_defaults = byProviderName(source.provider_plugin_defaults, (row, name) => ({
-    providerName: name,
-    plugin_id: row.plugin_id,
-    enabled: row.enabled,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  }));
+  const provider_plugin_defaults = forHomeOwnedProviders(
+    source.provider_plugin_defaults,
+    (row, { name }) => ({
+      providerName: name,
+      plugin_id: row.plugin_id,
+      enabled: row.enabled,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    }),
+  );
 
   return { provider_settings, provider_models, provider_efforts, provider_plugin_defaults };
 }

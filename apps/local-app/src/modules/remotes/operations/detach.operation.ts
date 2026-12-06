@@ -453,6 +453,7 @@ export class DetachOperation implements RemoteOperationDefinition {
       mode: 'full',
       remoteId: operation.remoteId,
       cursor: replica.generatedAt,
+      createMissingProviders: true,
     });
     (details as DetachDetails).finalCursor = replica.generatedAt;
   }

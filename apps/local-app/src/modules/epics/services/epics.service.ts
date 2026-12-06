@@ -1197,8 +1197,10 @@ export class EpicsService {
         });
       }
       const { agentId } = update;
-      const isAutoClean = autoCleanIds.includes(status.id);
-      const setsAssignee = agentId != null && !isAutoClean;
+      // Auto-clean clears the assignee only when the row moves into such a status, as a
+      // single epic update does. A row that stays in one keeps an explicit assignment.
+      const entersAutoClean = status.id !== current.statusId && autoCleanIds.includes(status.id);
+      const setsAssignee = agentId != null && !entersAutoClean;
       if (setsAssignee) {
         const agent = await this.storage.getAgent(agentId);
         if (agent.projectId !== projectId) {
@@ -1210,7 +1212,7 @@ export class EpicsService {
         }
       }
 
-      const requestedAgentId = agentId !== undefined && isAutoClean ? null : agentId;
+      const requestedAgentId = agentId !== undefined && entersAutoClean ? null : agentId;
       const targetAgentId = requestedAgentId === undefined ? current.agentId : requestedAgentId;
       // An earlier parent cascade can turn a same-assignee request into a write.
       if (status.id === current.statusId && targetAgentId === current.agentId && !setsAssignee) {
@@ -1254,8 +1256,10 @@ export class EpicsService {
         payload.statusId = update.statusId;
       }
       if (update.agentId !== undefined) {
-        // An explicit bulk assignment resolves to null when the effective status is auto-clean.
-        payload.agentId = autoCleanIds.includes(targetStatusId) ? null : update.agentId;
+        // An explicit bulk assignment resolves to null when the row moves into an auto-clean status.
+        const entersAutoClean =
+          targetStatusId !== current.statusId && autoCleanIds.includes(targetStatusId);
+        payload.agentId = entersAutoClean ? null : update.agentId;
       }
       const targetAgentId = payload.agentId === undefined ? current.agentId : payload.agentId;
       if (targetStatusId === current.statusId && targetAgentId === current.agentId) {

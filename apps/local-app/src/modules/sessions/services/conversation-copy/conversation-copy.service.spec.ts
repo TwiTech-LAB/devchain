@@ -424,15 +424,26 @@ describe('ConversationCopyService', () => {
 
   it.each([
     { config: 'current', expectedEnv: 'profile', expectedBin: provider.binPath },
-    { config: 'historical', expectedEnv: 'provider', expectedBin: '/historical/cli' },
+    { config: 'VM-owned historical', expectedEnv: 'provider', expectedBin: '/historical/cli' },
   ])(
     'binds a validated copy made with the launch-time provider ($config config)',
     async ({ config, expectedEnv, expectedBin }) => {
-      if (config === 'historical') {
-        const historical = { ...provider, id: 'previous-provider', binPath: expectedBin };
+      if (config === 'VM-owned historical') {
+        const historical = {
+          ...provider,
+          id: 'previous-provider',
+          binPath: expectedBin,
+          vmOwned: true,
+          env: { SHARED_OPTION: 'provider' },
+        };
         storage.getProvider.mockResolvedValueOnce({ ...provider, name: 'codex' });
-        storage.listProviderSettingsSources.mockReturnValue([historical]);
+        storage.listProviderSettingsSources.mockReturnValue([
+          { ...historical, env: JSON.stringify(historical.env) },
+        ]);
         storage.getProvider.mockResolvedValueOnce(historical);
+        storage.getProviderEnvForProject.mockImplementation((providerId: string) =>
+          providerId === historical.id ? historical.env : {},
+        );
       }
       const validatedCopy = '/transcripts/real-copy.jsonl';
       validator.validateForRead

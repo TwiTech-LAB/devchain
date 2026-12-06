@@ -203,6 +203,7 @@ describe('RemoteLiveSyncService', () => {
       remoteId: REMOTE,
       cursor: '2026-09-22T10:00:05.000Z',
       idSets: undefined,
+      createMissingProviders: true,
     });
     expect(binding.hostCursor).toBe('2026-09-22T10:00:05.000Z');
   });
@@ -340,6 +341,7 @@ describe('RemoteLiveSyncService', () => {
         remoteId: REMOTE,
         cursor: '2026-09-22T10:01:00.000Z',
         keepInstanceConfig: true,
+        createMissingProviders: true,
       },
     );
     expect(binding.state).toBe('remote');

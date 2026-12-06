@@ -1122,7 +1122,7 @@ describe('RemoteOperationsService.claim by address', () => {
   });
 });
 
-// Layer: unit. The registry is fixed in the details when the update starts.
+// Layer: unit. The initial operation details are observable at the runner boundary.
 describe('RemoteOperationsService.updateHost registry', () => {
   const originalEnv = process.env;
 
@@ -1157,9 +1157,11 @@ describe('RemoteOperationsService.updateHost registry', () => {
     return (await service.updateHost('remote-1')).details;
   }
 
-  it('takes the registry from HOST_NPM_REGISTRY', async () => {
-    const details = await startUpdate({ HOST_NPM_REGISTRY: 'http://lan.test:4873/' });
-    expect(details.npmRegistry).toBe('http://lan.test:4873/');
+  it('saves only the origin of HOST_NPM_REGISTRY', async () => {
+    const details = await startUpdate({
+      HOST_NPM_REGISTRY: 'http://user:secret@lan.test:4873/npm/',
+    });
+    expect(details.npmRegistry).toBe('http://lan.test:4873');
   });
 
   it('leaves the registry out when HOST_NPM_REGISTRY is unset', async () => {

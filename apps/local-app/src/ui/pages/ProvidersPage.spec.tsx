@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { ProvidersPage } from './ProvidersPage';
 import { BackendBoundary } from '@/ui/components/BackendBoundary';
+import { buildApiUrl, createApiFetch } from '@/ui/lib/api-transport';
 import { DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON } from '@devchain/shared';
 
 const mockToast = jest.fn();
@@ -2495,12 +2496,20 @@ describe('ProvidersPage - CLI versions section and managed Binary Path', () => {
 
 // Page-level: the routing under test spans two query clients and two
 // backends, which only the mounted page with BackendBoundary wires together.
-describe('ProvidersPage - remote project: home-owned provider settings', () => {
+describe('ProvidersPage - provider settings ownership', () => {
   const remoteId = '33333333-3333-4333-8333-333333333333';
-  // The VM's bound fetch prefixes its requests so the mock tells them apart.
-  const VM = '/vm';
+  // The page runs on the production router with one project bound to the VM, so each
+  // request goes where it goes in the app: the VM's requests carry its proxy prefix,
+  // and a home-always route such as `/api/projects` stays at home.
+  const VM = buildApiUrl(remoteId, '/').replace(/\/$/, '');
+  const routing = {
+    bindings: new Map([['proj-1', remoteId]]),
+    activeProjectId: 'proj-1',
+    authority: 'known' as const,
+  };
 
   const row = (overrides: Record<string, unknown>) => ({
+    vmOwned: false,
     mcpConfigured: false,
     mcpEndpoint: null,
     mcpRegisteredAt: null,
@@ -2537,7 +2546,8 @@ describe('ProvidersPage - remote project: home-owned provider settings', () => {
   });
 
   type Target = 'vm' | 'home';
-  let homeList: 'pending' | 'fail' | unknown[];
+  let homeList: 'pending' | 'fail' | Record<string, unknown>[];
+  let projects: Record<Target, Array<{ id: string; name: string }>>;
   let putFailures: Partial<Record<Target, { message: string; field: string }>>;
   let puts: Array<{ target: Target; url: string; body: Record<string, unknown> }>;
   let posts: Array<Record<string, unknown>>;
@@ -2547,6 +2557,10 @@ describe('ProvidersPage - remote project: home-owned provider settings', () => {
 
   beforeEach(() => {
     homeList = [homeClaude];
+    projects = {
+      home: [{ id: 'proj-1', name: 'Alpha' }],
+      vm: [{ id: 'proj-1', name: 'Alpha' }],
+    };
     putFailures = {};
     puts = [];
     posts = [];
@@ -2560,12 +2574,12 @@ describe('ProvidersPage - remote project: home-owned provider settings', () => {
         version: '1.0.0',
         versionMatches: true,
       },
-      bindings: new Map(),
+      bindings: routing.bindings,
       ready: true,
       bindingsError: null,
       retry: () => {},
-      apiFetch: (input, init) => (global.fetch as typeof fetch)(`${VM}${String(input)}`, init),
-      buildApiUrl: (_backendId, path) => path,
+      apiFetch: createApiFetch(() => routing),
+      buildApiUrl,
     };
     (Element as unknown as { prototype: { scrollIntoView: unknown } }).prototype.scrollIntoView =
       jest.fn();
@@ -2579,9 +2593,15 @@ describe('ProvidersPage - remote project: home-owned provider settings', () => {
           const body = JSON.parse(init!.body as string);
           puts.push({ target, url, body });
           const failure = putFailures[target];
-          return failure
-            ? reply({ message: failure.message, details: { field: failure.field } }, 400)
-            : reply(body);
+          if (failure) {
+            return reply({ message: failure.message, details: { field: failure.field } }, 400);
+          }
+          if (target === 'home' && Array.isArray(homeList)) {
+            homeList = homeList.map((provider) =>
+              `/api/providers/${String(provider.id)}` === url ? { ...provider, ...body } : provider,
+            );
+          }
+          return reply(body);
         }
         if (method === 'POST' && url === '/api/providers') {
           posts.push(JSON.parse(init!.body as string));
@@ -2594,7 +2614,7 @@ describe('ProvidersPage - remote project: home-owned provider settings', () => {
           return reply({ items: homeList });
         }
         if (url.startsWith('/api/projects')) {
-          return reply({ items: [{ id: 'proj-1', name: 'Alpha' }] });
+          return reply({ items: projects[target] });
         }
         if (url.endsWith('/models')) return reply([]);
         if (url.endsWith('/efforts')) {
@@ -2798,6 +2818,127 @@ describe('ProvidersPage - remote project: home-owned provider settings', () => {
         envScopes: {},
       },
     });
+  });
+
+  // The rendered edit form and HTTP requests together verify the source and destination.
+  it('loads and saves all settings on the VM when the matching home row is VM-owned', async () => {
+    homeList = [{ ...homeClaude, vmOwned: true }];
+    renderRemote();
+    const dialog = await openEdit('claude');
+
+    const threshold = within(dialog).getByLabelText('Default Threshold (%)');
+    await waitFor(() => expect(threshold).toHaveValue(50));
+    expect(within(dialog).getByLabelText('Binary Path')).toHaveValue('/vm/claude');
+    expect(within(dialog).getByLabelText('Advanced: Claude Launch Settings JSON')).toHaveValue(
+      '{"vm":true}',
+    );
+    expect(within(dialog).getByDisplayValue('VM_ONLY')).toBeInTheDocument();
+    fireEvent.change(threshold, { target: { value: '55' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Update' }));
+
+    await waitFor(() =>
+      expect(puts).toEqual([
+        {
+          target: 'vm',
+          url: '/api/providers/vm-claude',
+          body: {
+            binPath: '/vm/claude',
+            autoCompactThreshold: 55,
+            claudeLaunchSettingsJson: '{"vm":true}',
+            env: { VM_ONLY: 'v' },
+            envScopes: {},
+          },
+        },
+      ]),
+    );
+  });
+
+  // The machine that saves the env scopes accepts only its own project ids. With a
+  // different project list on each machine, the rendered picker and the saved request
+  // show which list the form used.
+  it.each([
+    {
+      owner: 'the VM for a VM-owned provider',
+      vmOwned: true,
+      envKey: 'VM_ONLY',
+      offered: 'VM project',
+      absent: 'PC project',
+      saved: { target: 'vm', url: '/api/providers/vm-claude', scopes: { VM_ONLY: ['vm-only'] } },
+    },
+    {
+      owner: 'this PC for a provider that this PC manages',
+      vmOwned: false,
+      envKey: 'HOME_KEY',
+      offered: 'PC project',
+      absent: 'VM project',
+      saved: {
+        target: 'home',
+        url: '/api/providers/home-claude',
+        scopes: { HOME_KEY: ['proj-1', 'pc-only'] },
+      },
+    },
+  ])(
+    'offers the projects of $owner in the scope picker',
+    async ({ vmOwned, envKey, offered, absent, saved }) => {
+      projects = {
+        home: [
+          { id: 'proj-1', name: 'Alpha' },
+          { id: 'pc-only', name: 'PC project' },
+        ],
+        vm: [
+          { id: 'proj-1', name: 'Alpha' },
+          { id: 'vm-only', name: 'VM project' },
+        ],
+      };
+      homeList = [{ ...homeClaude, vmOwned }];
+      renderRemote();
+      const user = userEvent.setup();
+      const dialog = await openEdit('claude');
+
+      await user.click(
+        await within(dialog).findByRole('button', { name: `Scope ${envKey} to projects` }),
+      );
+      await user.click(await screen.findByRole('checkbox', { name: offered }));
+      expect(screen.getByRole('checkbox', { name: 'Alpha' })).toBeInTheDocument();
+      expect(screen.queryByRole('checkbox', { name: absent })).not.toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      await user.click(within(dialog).getByRole('button', { name: 'Update' }));
+
+      await waitFor(() => expect(puts).toHaveLength(1));
+      expect(puts[0]).toMatchObject({
+        target: saved.target,
+        url: saved.url,
+        body: { envScopes: saved.scopes },
+      });
+    },
+  );
+
+  // The page test exercises confirmation and the ownership request through the edit dialog.
+  it('switches a VM-owned provider to this PC only after confirmation', async () => {
+    homeList = [{ ...homeClaude, vmOwned: true }];
+    mockBackendContext = undefined;
+    renderWithQuery(<ProvidersPage />);
+
+    const user = userEvent.setup();
+    const dialog = await openEdit('claude');
+    const action = within(dialog).getByRole('button', { name: 'Manage from this PC' });
+    const threshold = within(dialog).getByLabelText('Default Threshold (%)');
+    expect(threshold).toHaveValue(70);
+    fireEvent.change(threshold, { target: { value: '75' } });
+    await user.click(action);
+    const confirmation = await screen.findByRole('dialog', { name: 'Manage from this PC' });
+    await user.click(within(confirmation).getByRole('button', { name: 'Cancel' }));
+    expect(puts).toEqual([]);
+
+    await user.click(action);
+    const reopened = await screen.findByRole('dialog', { name: 'Manage from this PC' });
+    await user.click(within(reopened).getByRole('button', { name: 'Manage from this PC' }));
+
+    await waitFor(() => expect(action).not.toBeInTheDocument());
+    expect(puts).toEqual([
+      { target: 'home', url: '/api/providers/home-claude', body: { vmOwned: false } },
+    ]);
+    expect(threshold).toHaveValue(75);
   });
 
   it('hides the home-owned fields and omits them when adding a provider home has', async () => {

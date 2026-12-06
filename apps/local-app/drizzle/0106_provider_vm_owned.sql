@@ -1,0 +1,1 @@
+ALTER TABLE `providers` ADD `vm_owned` integer DEFAULT false NOT NULL;

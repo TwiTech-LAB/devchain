@@ -747,6 +747,70 @@ describe('ProjectReplicaBuilder (integration)', () => {
     }
   });
 
+  it('carries a VM-owned provider and its catalogs when a project config references it', async () => {
+    sqlite.exec("UPDATE providers SET vm_owned = 1 WHERE id = 'prov-claude'");
+    seed.insert('provider_plugin_defaults', {
+      provider_id: 'prov-claude',
+      plugin_id: 'home-plugin',
+      enabled: 1,
+      ...stamps,
+    });
+    for (const table of ['provider_models', 'provider_efforts']) {
+      seed.insert(table, {
+        id: table,
+        provider_id: 'prov-claude',
+        name: 'custom',
+        position: 0,
+        ...stamps,
+      });
+    }
+
+    const result = await builder.build({ projectIds: ['A'], scope: 'attach' });
+    if (!result.ok) throw new Error(JSON.stringify(result.errors));
+    const { tables } = result.replica;
+
+    expect(tables.providers).toContainEqual({ id: 'prov-claude', name: 'claude' });
+    expect(tables.profile_provider_configs).toContainEqual(
+      expect.objectContaining({ id: 'profile-a-config', provider_id: 'prov-claude' }),
+    );
+    expect(tables.provider_settings.map((row) => row.providerName)).toEqual(['codex']);
+    expect(tables.provider_plugin_defaults).toEqual([]);
+    for (const rows of [tables.provider_models, tables.provider_efforts]) {
+      expect(rows).toContainEqual({ providerName: 'claude', name: 'custom', created_at: T });
+    }
+  });
+
+  it('excludes a VM-owned provider referenced only by an env scope on attach', async () => {
+    seed.insert('providers', {
+      id: 'scope-only',
+      name: 'scope-only',
+      env: JSON.stringify({ TOKEN: 'local-only' }),
+      vm_owned: 1,
+      ...stamps,
+    });
+    seed.insert('provider_env_scopes', {
+      provider_id: 'scope-only',
+      env_key: 'TOKEN',
+      project_id: 'A',
+      created_at: T,
+    });
+
+    const attached = await builder.build({
+      projectIds: ['A'],
+      scope: 'attach',
+      targetProviderNames: ['claude', 'codex'],
+    });
+    if (!attached.ok) throw new Error(JSON.stringify(attached.errors));
+    expect(attached.replica.tables.providers.map((row) => row.name)).toEqual(['claude', 'codex']);
+
+    const detached = await builder.build({ projectIds: ['A'], scope: 'detach' });
+    if (!detached.ok) throw new Error(JSON.stringify(detached.errors));
+    expect(detached.replica.tables.providers).toContainEqual({
+      id: 'scope-only',
+      name: 'scope-only',
+    });
+  });
+
   it.each(['[]', '{"TOKEN":1}', 'null', 'invalid'])(
     'fails preflight for invalid provider env %s even without scope rows',
     async (env) => {

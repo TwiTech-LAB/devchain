@@ -1046,6 +1046,7 @@ export interface Provider {
   autoCompactThreshold: number | null; // CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (1-100), null = don't inject
   claudeLaunchSettingsJson: string | null;
   env: Record<string, string> | null;
+  vmOwned: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1235,7 +1236,11 @@ export type CreateProviderEffort = Omit<
 > & {
   position?: number;
 };
-export type UpdateProvider = Partial<Omit<Provider, 'id' | 'createdAt' | 'updatedAt'>>;
+export type UpdateProvider = Partial<
+  Omit<Provider, 'id' | 'vmOwned' | 'createdAt' | 'updatedAt'>
+> & {
+  vmOwned?: false;
+};
 export type UpdateProviderMcpMetadata = Partial<ProviderMcpMetadata>;
 
 export type CreateAgentProfile = Omit<

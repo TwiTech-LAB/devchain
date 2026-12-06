@@ -166,7 +166,7 @@ export class RemoteLiveSyncService
         await this.pullWithFiles(target);
       } catch (error: unknown) {
         if (!this.stopped) {
-          logger.warn({ error, projectId: target.projectId }, 'Live sync pull failed');
+          logger.warn({ err: error, projectId: target.projectId }, 'Live sync pull failed');
         }
       }
     });
@@ -243,11 +243,12 @@ export class RemoteLiveSyncService
           remoteId,
           cursor: changes.cursor,
           idSets: changes.idSets,
+          createMissingProviders: true,
         });
       } catch (error) {
         if (!(error instanceof ReplicaApplyError)) throw error;
         if (!this.isCurrent(target)) return;
-        logger.warn({ projectId, table: error.table }, 'Live sync apply failed');
+        logger.warn({ err: error, projectId, table: error.table }, 'Live sync apply failed');
         await this.bindings.update(projectId, { syncError: error.message });
         await this.resnapshot(target, binding);
         return;
@@ -309,6 +310,7 @@ export class RemoteLiveSyncService
         remoteId,
         cursor: snapshot.generatedAt,
         keepInstanceConfig: true,
+        createMissingProviders: true,
       });
       if (!this.isCurrent(target)) return;
       target.resnapshotDue = false;
@@ -326,7 +328,7 @@ export class RemoteLiveSyncService
       if (!this.isCurrent(target)) return;
       target.resnapshotDue = true;
       target.resnapshotAt = Date.now() + this.reconcileIntervalMs;
-      logger.warn({ error, projectId }, 'Live sync re-snapshot failed; retrying later');
+      logger.error({ err: error, projectId }, 'Live sync re-snapshot failed; retrying later');
       if (error instanceof ReplicaApplyError) {
         await this.bindings.update(projectId, { syncError: error.message });
       }

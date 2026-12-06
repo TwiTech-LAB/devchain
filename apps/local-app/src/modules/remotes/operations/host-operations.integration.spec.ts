@@ -324,6 +324,7 @@ describe('claim and update_host operations', () => {
     rmSync(secretDir, { recursive: true, force: true });
     delete process.env.HOST_IMAGE_URL;
     delete process.env.HOST_IMAGE_SHA256;
+    delete process.env.HOST_NPM_REGISTRY;
     resetEnvConfig();
   });
 
@@ -1214,6 +1215,8 @@ describe('claim and update_host operations', () => {
   });
 
   describe('update_host', () => {
+    const staleVersion = '0.0.0-stale';
+
     async function claimedRemote(version: string) {
       vm.version = version;
       const remote = await storage.createRemote({
@@ -1289,18 +1292,113 @@ describe('claim and update_host operations', () => {
       expect(failed.steps[0].error).toMatchObject({ code: 'REMOTE_VERSION_CURRENT' });
     });
 
-    it('resumes after a home restart during the wait', async () => {
-      const remote = await claimedRemote('0.0.1');
-      const started = await service.updateHost(remote.id);
-      for (let i = 0; i < 100 && !vm.update; i++) await new Promise((r) => setTimeout(r, 10));
-      runner.onApplicationShutdown();
-      await runner.whenIdle(started.id);
+    async function saveUpdateDuringWait(remoteId: string, version: string) {
+      const startedAt = new Date().toISOString();
+      const frozenProjectIds = ['p-1', 'p-2'];
+      const steps = [
+        { id: 'preflight', state: 'done' },
+        { id: 'freeze_projects', state: 'done' },
+        { id: 'update', state: 'done' },
+        { id: 'wait_healthy', state: 'running' },
+        { id: 'thaw_projects', state: 'pending' },
+      ] as const;
+      vm.frozen = new Set(frozenProjectIds);
+      return storage.createRemoteOperation({
+        kind: 'update_host',
+        remoteId,
+        projectId: null,
+        details: { version, versionChange: true, frozenProjectIds },
+        steps: steps.map(({ id, state }) => ({
+          id,
+          label: id,
+          state,
+          startedAt: state === 'pending' ? null : startedAt,
+          endedAt: state === 'done' ? startedAt : null,
+          error: null,
+        })),
+      });
+    }
 
-      runner = makeRunner();
-      await runner.onApplicationBootstrap();
-      const done = await settle(started.id);
+    // Layer: integration. Retry must reset the saved steps and install against the VM's failed status.
+    // The registry URL holds credentials: the real client sends all of it, and the saved row,
+    // the Retry answer and the published events hold only its origin.
+    it('retries a failed wait by installing the current version and thawing the projects', async () => {
+      const registry = 'https://user:secret@registry.test/npm/';
+      process.env.HOST_NPM_REGISTRY = registry;
+      resetEnvConfig();
+      const remote = await claimedRemote('0.0.1');
+      vm.update = { state: 'failed', version: staleVersion };
+      const saved = await saveUpdateDuringWait(remote.id, staleVersion);
+      await storage.updateRemoteOperation(saved.id, {
+        state: 'failed',
+        steps: saved.steps.map((step) =>
+          step.id === 'wait_healthy'
+            ? {
+                ...step,
+                state: 'failed',
+                endedAt: new Date().toISOString(),
+                error: { code: 'HOST_UPDATE_FAILED', message: 'The install failed.' },
+              }
+            : step,
+        ),
+      });
+
+      jest.mocked(broadcaster.broadcastEvent).mockClear();
+
+      const reopened = await runner.retry(saved.id);
+      const done = await settle(saved.id);
 
       expect(done.state).toBe('done');
+      expect(done.details.version).toBe(getAppVersion());
+      expect(vm.update).toEqual({ state: 'done', version: getAppVersion() });
+      expect(vm.freezeLog).toEqual(['thaw:p-1', 'thaw:p-2']);
+      expect(vm.frozen.size).toBe(0);
+      expect(vm.updateRequests).toEqual([{ version: getAppVersion(), npmRegistry: registry }]);
+      expect(done.details.npmRegistry).toBe('https://registry.test');
+      const published = jest.mocked(broadcaster.broadcastEvent).mock.calls;
+      expect(published.length).toBeGreaterThan(0);
+      expect(JSON.stringify([reopened, done, published])).not.toContain('secret');
+    });
+
+    // Layer: integration. Startup must reset and persist the stale target through the real runner.
+    it('resumes a stale target without installing when the VM already runs the current version', async () => {
+      const remote = await claimedRemote(getAppVersion());
+      const saved = await saveUpdateDuringWait(remote.id, staleVersion);
+
+      await runner.onApplicationBootstrap();
+      const done = await settle(saved.id);
+
+      expect(done.state).toBe('done');
+      expect(done.details.version).toBe(getAppVersion());
+      expect(vm.update).toBeNull();
+      expect(vm.freezeLog).toEqual(['thaw:p-1', 'thaw:p-2']);
+      expect(vm.frozen.size).toBe(0);
+    });
+
+    // Layer: integration. The real runner and HTTPS client must wait through a lost connection.
+    it('resumes waiting when home kept its version and the VM is still restarting', async () => {
+      const version = getAppVersion();
+      const remote = await claimedRemote(version);
+      const saved = await saveUpdateDuringWait(remote.id, version);
+      vm.update = { state: 'installing', version };
+      const requests: string[] = [];
+      vm.server.prependListener('request', (request) => {
+        const route = `${request.method} ${request.url}`;
+        if (route === 'GET /api/runtime' && requests.length === 0) request.socket.destroy();
+        if (route === 'GET /api/host/update') vm.update = { state: 'done', version };
+        requests.push(route);
+      });
+
+      await runner.onApplicationBootstrap();
+      const done = await settle(saved.id);
+
+      expect(done.state).toBe('done');
+      expect(requests.slice(0, 3)).toEqual([
+        'GET /api/runtime',
+        'GET /api/host/update',
+        'GET /api/runtime',
+      ]);
+      expect(requests).not.toContain('POST /api/host/update');
       expect(vm.frozen.size).toBe(0);
       expect(health.getState(remote.id).versionMatches).toBe(true);
     });

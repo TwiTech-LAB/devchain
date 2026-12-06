@@ -41,6 +41,7 @@ describe('AntigravityMcpRegistrationAdapter (HOME-global mcp_config.json)', () =
     mcpRegisteredAt: null,
     autoCompactThreshold: null,
     claudeLaunchSettingsJson: null,
+    vmOwned: false,
     env: null,
     createdAt: '',
     updatedAt: '',

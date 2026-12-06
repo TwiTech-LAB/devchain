@@ -15,6 +15,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { NotFoundError, ProjectRemoteError } from '../../../common/errors/error-types';
+import { createApiTestApp } from '../../../common/test/api-test-app';
 import { disableClaudeAutoCompact, enableClaudeAutoCompact } from '../utils/claude-config';
 
 jest.mock('../utils/claude-config', () => ({
@@ -28,6 +29,52 @@ const mockDisableClaudeAutoCompact = disableClaudeAutoCompact as jest.MockedFunc
 const mockEnableClaudeAutoCompact = enableClaudeAutoCompact as jest.MockedFunction<
   typeof enableClaudeAutoCompact
 >;
+
+describe('Provider ownership API', () => {
+  // HTTP injection with SQLite covers response serialization, request validation, and persistence.
+  it('exposes ownership and only allows providers to become managed by this PC', async () => {
+    const api = await createApiTestApp();
+    try {
+      const replica = await api.storage.createProvider({
+        name: 'replica-provider',
+        env: { EXAMPLE: 'local' },
+      });
+      const home = await api.storage.createProvider({ name: 'home-provider' });
+      api.sqlite.prepare('UPDATE providers SET vm_owned = 1 WHERE id = ?').run(replica.id);
+
+      const list = await api.app.inject({ method: 'GET', url: '/api/providers' });
+      expect(list.statusCode).toBe(200);
+      expect(list.json()).toMatchObject({
+        items: expect.arrayContaining([
+          expect.objectContaining({ id: replica.id, vmOwned: true }),
+          expect.objectContaining({ id: home.id, vmOwned: false }),
+        ]),
+      });
+
+      const update = await api.app.inject({
+        method: 'PUT',
+        url: `/api/providers/${replica.id}`,
+        payload: { vmOwned: false },
+      });
+      expect(update.statusCode).toBe(200);
+      expect(update.json()).toMatchObject({ id: replica.id, vmOwned: false });
+
+      const rejected = await api.app.inject({
+        method: 'PUT',
+        url: `/api/providers/${replica.id}`,
+        payload: { vmOwned: true, env: { EXAMPLE: 'rejected' } },
+      });
+      expect(rejected.statusCode).toBe(400);
+      expect(rejected.json()).toMatchObject({ code: 'validation_error' });
+      await expect(api.storage.getProvider(replica.id)).resolves.toMatchObject({
+        vmOwned: false,
+        env: { EXAMPLE: 'local' },
+      });
+    } finally {
+      await api.close();
+    }
+  });
+});
 
 describe('ProvidersController', () => {
   let controller: ProvidersController;

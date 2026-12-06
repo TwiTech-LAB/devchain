@@ -2,6 +2,13 @@
 
 Release notes for each published `devchain-cli` version, newest first. The `changelog` field in `package.json` keeps the newest 10 versions for the CLI update notice.
 
+## 0.29.2 — 2026-12-06
+
+- Remote VMs: file sync keeps working when a VM has providers that this PC does not have
+- Remote VMs: a stuck VM update finishes with Retry
+- Board: a bulk edit keeps the agent that you assign
+- Mobile app 1.15.2: select chat text in place, and agent replies use the full width
+
 ## 0.29.1 — 2026-12-04
 
 - Terminal: the terminal keeps the right size across windows and screens

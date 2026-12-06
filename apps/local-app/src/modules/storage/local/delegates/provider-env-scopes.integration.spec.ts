@@ -53,6 +53,7 @@ describe('ProviderStorageDelegate — env scopes (integration)', () => {
       mcpRegisteredAt: null,
       autoCompactThreshold: null,
       claudeLaunchSettingsJson,
+      vmOwned: false,
       env: env ?? null,
       createdAt: now,
       updatedAt: now,
@@ -92,6 +93,32 @@ describe('ProviderStorageDelegate — env scopes (integration)', () => {
       sqlite.prepare('SELECT COUNT(*) as cnt FROM provider_env_scopes').get() as { cnt: number }
     ).cnt;
   }
+
+  // The real storage query must include VM-owned rows for consumers such as conversation copy.
+  it('lists provider settings sources for both owners, preserving raw env', () => {
+    const home = seedProvider(undefined, { name: 'home-provider' });
+    const vm = seedProvider({ TOKEN: 'local-only' }, { name: 'vm-provider' });
+    sqlite.prepare('UPDATE providers SET vm_owned = 1 WHERE id = ?').run(vm.id);
+
+    expect(delegate.listProviderSettingsSources()).toEqual([
+      {
+        id: home.id,
+        name: home.name,
+        vmOwned: false,
+        env: null,
+        autoCompactThreshold: null,
+        claudeLaunchSettingsJson: null,
+      },
+      {
+        id: vm.id,
+        name: vm.name,
+        vmOwned: true,
+        env: '{"TOKEN":"local-only"}',
+        autoCompactThreshold: null,
+        claudeLaunchSettingsJson: null,
+      },
+    ]);
+  });
 
   // ─── listEnvScopes ───
 

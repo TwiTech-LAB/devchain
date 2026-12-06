@@ -237,18 +237,38 @@ describe('POST /api/epics/bulk-update', () => {
     expect(getAutoCleanStatusIds).toHaveBeenCalledTimes(1);
   });
 
-  it('clears an explicit assignee on a row whose effective status is already auto-clean', async () => {
-    const doneChild = await storage.updateEpic(child.id, { statusId: doneId }, child.version);
-    const agentId = await deletedAgentId();
+  // Auto-clean acts when a row moves into the status, as a single epic update does. The route
+  // with real storage shows what the board saves for a row that stays there and for one that enters.
+  it.each([
+    ['keeps an explicit assignee on a row that stays in an auto-clean status', true],
+    ['clears an explicit assignee on a row that moves into an auto-clean status', false],
+  ])('%s', async (_label, alreadyDone) => {
+    const unassigned = await storage.updateEpic(
+      child.id,
+      { agentId: null, ...(alreadyDone ? { statusId: doneId } : {}) },
+      child.version,
+    );
+    const agent = await createAgent(parent.projectId, 'Second');
 
-    const response = await post([row(parent, { statusId: activeId }), row(doneChild, { agentId })]);
+    const response = await post([
+      row(unassigned, { agentId: agent.id, ...(alreadyDone ? {} : { statusId: doneId }) }),
+    ]);
 
     expect(response.statusCode).toBe(201);
     expect(await storage.getEpic(child.id)).toMatchObject({
       statusId: doneId,
-      agentId: null,
-      version: doneChild.version + 1,
+      agentId: alreadyDone ? agent.id : null,
+      version: unassigned.version + 1,
     });
+  });
+
+  it('refuses a deleted assignee on a row that stays in an auto-clean status', async () => {
+    const doneChild = await storage.updateEpic(child.id, { statusId: doneId }, child.version);
+
+    const response = await post([row(doneChild, { agentId: await deletedAgentId() })]);
+
+    expect(response.statusCode).toBe(404);
+    expect(await storage.getEpic(child.id)).toEqual(doneChild);
   });
 
   it.each<[string, () => BulkRow | Promise<BulkRow>, number, string]>([

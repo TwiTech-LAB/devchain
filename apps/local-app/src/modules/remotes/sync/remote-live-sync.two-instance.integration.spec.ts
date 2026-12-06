@@ -21,7 +21,12 @@ import {
 import type { Remote, RemoteOperation } from '../../storage/models/domain.models';
 import { RemoteHostClient } from '../operations/remote-host.client';
 import { ProjectReplicaApplier } from '../replica/project-replica.applier';
-import { T, ensureProvider, seedReplicaSource } from '../replica/__fixtures__/replica-seed';
+import {
+  T,
+  ensureProvider,
+  replicaSeeder,
+  seedReplicaSource,
+} from '../replica/__fixtures__/replica-seed';
 import { RemoteLiveSyncService } from './remote-live-sync.service';
 
 const WORKSPACE = '0defa017-0000-4000-8000-0000000000aa';
@@ -270,5 +275,35 @@ describe('live sync between two instances', () => {
     expect(errors[errors.length - 1]).toBeNull();
     expect(bindingEvents.every((event) => event.state === 'remote')).toBe(true);
     home.app.get(EventEmitter2).off('remote.binding.changed', onBinding);
+  });
+
+  // Two started apps prove the host feed names the provider and the live pull opts in.
+  it('mirrors a new VM provider config without a sync error', async () => {
+    const name = 'vm-only-provider';
+    expect(homeRow('SELECT id FROM providers WHERE name = ?', name)).toBeUndefined();
+    const emitter = home.app.get(EventEmitter2);
+    const syncErrors: string[] = [];
+    const onBinding = (event: RemoteBindingChangedEventPayload) => {
+      if (event.projectId === 'A' && event.syncError) syncErrors.push(event.syncError);
+    };
+    emitter.on('remote.binding.changed', onBinding);
+    try {
+      const providerId = ensureProvider(host.sqlite, 'host-vm-only-provider', name, null);
+      replicaSeeder(host.sqlite).seedProfile('vm-provider-profile', 'A', providerId);
+
+      const mirrored = await waitForValue(
+        async () =>
+          homeRow<{ name: string; vm_owned: number }>(
+            `SELECT p.name, p.vm_owned FROM profile_provider_configs c
+             JOIN providers p ON p.id = c.provider_id WHERE c.id = 'vm-provider-profile-config'`,
+          ),
+        TWO_INTERVALS_MS,
+      );
+      expect(mirrored).toEqual({ name, vm_owned: 1 });
+      expect(binding()?.sync_error).toBeNull();
+      expect(syncErrors).toEqual([]);
+    } finally {
+      emitter.off('remote.binding.changed', onBinding);
+    }
   });
 });

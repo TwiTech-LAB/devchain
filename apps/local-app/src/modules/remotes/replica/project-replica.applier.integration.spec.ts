@@ -14,7 +14,11 @@ import { VM_DESTROY_FENCE_PATH } from '../../../common/config/vm-destroy-fence';
 import { HostSharedVmStore } from '../host/host-shared-vm.store';
 import { readAbandonedProjects } from '../../storage/local/helpers/host-abandoned-projects';
 import { randomUUID } from 'node:crypto';
-import type { ProjectReplicaScope, ProjectReplicaV1 } from '@devchain/shared';
+import {
+  DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON,
+  type ProjectReplicaScope,
+  type ProjectReplicaV1,
+} from '@devchain/shared';
 import { ReplicaApplyError } from '../../../common/errors/error-types';
 import { remoteProjectSyncedEvent } from '../../events/catalog/remote.project.synced';
 import type { PreparedEvent } from '../../events/services/durable-event-registry.service';
@@ -1381,6 +1385,51 @@ describe('ProjectReplicaApplier (integration)', () => {
     ]);
   });
 
+  it('preserves VM-owned settings and defaults in a mixed-ownership attach', async () => {
+    home.exec("UPDATE providers SET vm_owned = 1 WHERE id = 'prov-codex'");
+    const vmEnv = (await hostStorage.getProvider('host-codex')).env;
+    for (const providerId of ['host-claude', 'host-codex']) {
+      hostSeed.insert('provider_plugin_defaults', {
+        provider_id: providerId,
+        plugin_id: 'vm-default',
+        enabled: 1,
+        ...stamps,
+      });
+    }
+    homeSeed.insert('provider_plugin_defaults', {
+      provider_id: 'prov-claude',
+      plugin_id: 'home-default',
+      enabled: 0,
+      ...stamps,
+    });
+    const replica = await build('attach');
+    // Even a stray default cannot grant authority without a provider_settings row.
+    replica.tables.provider_plugin_defaults.push({
+      providerName: 'codex',
+      plugin_id: 'vm-default',
+      enabled: 0,
+      ...stamps,
+    });
+
+    await applier.apply(replica, { mode: 'full', remoteId: null, cursor: null });
+
+    expect((await hostStorage.getProvider('host-codex')).env).toEqual(vmEnv);
+    expect((await hostStorage.getProvider('host-claude')).env).toEqual({
+      API_KEY: 'secret-a',
+      UNSCOPED: 'x',
+    });
+    expect(
+      host
+        .prepare(
+          'SELECT provider_id, plugin_id, enabled FROM provider_plugin_defaults ORDER BY provider_id',
+        )
+        .all(),
+    ).toEqual([
+      { provider_id: 'host-claude', plugin_id: 'home-default', enabled: 0 },
+      { provider_id: 'host-codex', plugin_id: 'vm-default', enabled: 1 },
+    ]);
+  });
+
   it('round-trips project plugin overrides, including a reset to inherit', async () => {
     homeSeed.insert('project_provider_plugin_overrides', {
       project_id: 'A',
@@ -1667,6 +1716,8 @@ describe('ProjectReplicaApplier (integration)', () => {
     await applier.apply(await build('attach'), { mode: 'full', remoteId: null, cursor: null });
     const before = snapshot(host);
     const eventCount = syncedEvents(host).length;
+    homeSeed.insert('providers', { id: 'prov-new', name: 'new-provider', ...stamps });
+    homeSeed.seedProfile('profile-new', 'A', 'prov-new');
     const replica = await build('live');
     replica.tables.statuses = replica.tables.statuses.map((status) => ({
       ...status,
@@ -1674,7 +1725,12 @@ describe('ProjectReplicaApplier (integration)', () => {
     }));
     replica.tables.epics.push({ ...replica.tables.epics[0], id: 'epic-bad', status_id: 'no-such' });
 
-    const failure = applier.apply(replica, { mode: 'live', remoteId: 'remote-1', cursor: T });
+    const failure = applier.apply(replica, {
+      mode: 'live',
+      remoteId: 'remote-1',
+      cursor: T,
+      createMissingProviders: true,
+    });
 
     await expect(failure).rejects.toBeInstanceOf(ReplicaApplyError);
     await expect(failure).rejects.toMatchObject({ table: 'epics', rowId: 'epic-bad' });
@@ -1731,6 +1787,73 @@ describe('ProjectReplicaApplier (integration)', () => {
       applier.apply(await build('attach'), { mode: 'full', remoteId: null, cursor: null }),
     ).rejects.toMatchObject({ table: 'providers', rowId: 'prov-codex' });
     expect(count(host, 'SELECT 1 FROM projects')).toBe(0);
+  });
+
+  // The migrated database enforces the foreign key and exposes the stored defaults.
+  it('creates a VM-owned provider for a live config while preserving the existing provider', async () => {
+    host.exec("DELETE FROM providers WHERE id = 'host-claude'");
+    const existing = await hostStorage.getProvider('host-codex');
+
+    await applier.apply(await build('live'), {
+      mode: 'live',
+      remoteId: 'remote-1',
+      cursor: T,
+      createMissingProviders: true,
+    });
+
+    const configs = host
+      .prepare('SELECT id, provider_id FROM profile_provider_configs ORDER BY id')
+      .all() as { id: string; provider_id: string }[];
+    expect(configs).toEqual([
+      { id: 'profile-a-config', provider_id: expect.any(String) },
+      { id: 'profile-global-config', provider_id: 'host-codex' },
+    ]);
+    const created = await hostStorage.getProvider(configs[0].provider_id);
+    expect(created.id).not.toBe('prov-claude');
+    expect(created).toMatchObject({
+      name: 'claude',
+      vmOwned: true,
+      binPath: null,
+      env: null,
+      autoCompactThreshold: 85,
+      claudeLaunchSettingsJson: DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON,
+    });
+    expect(existing.vmOwned).toBe(false);
+    expect(await hostStorage.getProvider(existing.id)).toEqual(existing);
+  });
+
+  // The builder and SQLite together verify the watcher and plugin override IDs are remapped.
+  it('creates a provider referenced only by a detach watcher and project plugin override', async () => {
+    homeSeed.insert('providers', { id: 'prov-watcher', name: 'watcher-provider', ...stamps });
+    home.exec(
+      "UPDATE terminal_watchers SET scope_filter_id = 'prov-watcher' WHERE id = 'watcher-1'",
+    );
+    homeSeed.insert('project_provider_plugin_overrides', {
+      project_id: 'A',
+      provider_id: 'prov-watcher',
+      plugin_id: 'plugin-x',
+      enabled: 1,
+      ...stamps,
+    });
+
+    await applier.apply(await build('detach'), {
+      mode: 'full',
+      remoteId: 'remote-1',
+      cursor: T,
+      createMissingProviders: true,
+    });
+
+    const created = host
+      .prepare("SELECT id, vm_owned FROM providers WHERE name = 'watcher-provider'")
+      .get() as { id: string; vm_owned: number };
+    expect(created).toEqual({ id: expect.any(String), vm_owned: 1 });
+    expect(created.id).not.toBe('prov-watcher');
+    expect(
+      host.prepare("SELECT scope_filter_id FROM terminal_watchers WHERE id = 'watcher-1'").get(),
+    ).toEqual({ scope_filter_id: created.id });
+    expect(host.prepare('SELECT provider_id FROM project_provider_plugin_overrides').all()).toEqual(
+      [{ provider_id: created.id }],
+    );
   });
 
   it('rejects a workspace whose name another workspace already uses', async () => {

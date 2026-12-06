@@ -15,6 +15,7 @@ function makeProvider(overrides: Partial<Provider> = {}): Provider {
     env: null,
     autoCompactThreshold: null,
     claudeLaunchSettingsJson: null,
+    vmOwned: false,
     createdAt: '2024-01-01T00:00:00.000Z',
     updatedAt: '2024-01-01T00:00:00.000Z',
     ...overrides,

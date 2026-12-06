@@ -76,6 +76,7 @@ describe('0011_seed_remove_claude_1m_provider_env', () => {
       mcpEndpoint: null,
       mcpRegisteredAt: null,
       claudeLaunchSettingsJson: null,
+      vmOwned: false,
       autoCompactThreshold: null,
       env,
       createdAt: TS,

@@ -55,6 +55,7 @@ describe('ProviderMcpEnsureService', () => {
     mcpRegisteredAt: null,
     autoCompactThreshold: null,
     claudeLaunchSettingsJson: null,
+    vmOwned: false,
     env: null,
     createdAt: '2024-01-01',
     updatedAt: '2024-01-01',

@@ -15,10 +15,7 @@ import type {
   UpdateProviderMcpMetadata,
 } from '../../models/domain.models';
 import { eq } from 'drizzle-orm';
-import {
-  DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON,
-  validateClaudeLaunchSettingsJson,
-} from '@devchain/shared';
+import { validateClaudeLaunchSettingsJson } from '@devchain/shared';
 import { NotFoundError, ValidationError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import { providers as providersTable } from '../../db/schema';
@@ -32,6 +29,7 @@ import {
   listInstanceProjectIds,
   readProviderSettingsFingerprint,
 } from '../helpers/provider-settings-apply';
+import { getProviderDefaults } from '../helpers/provider-defaults';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 
 const logger = createLogger('ProviderStorageDelegate');
@@ -46,6 +44,7 @@ interface RawProviderRow {
   auto_compact_threshold: number | null;
   claude_launch_settings_json: string | null;
   env: string | null;
+  vm_owned: number;
   created_at: string;
   updated_at: string;
 }
@@ -77,6 +76,7 @@ function mapRawProviderRow(row: RawProviderRow): Provider {
     autoCompactThreshold: row.auto_compact_threshold,
     claudeLaunchSettingsJson: row.claude_launch_settings_json,
     env: parseProviderEnv(row.env, row.id),
+    vmOwned: row.vm_owned !== 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -84,6 +84,23 @@ function mapRawProviderRow(row: RawProviderRow): Provider {
 
 export interface ProviderStorageDelegateDependencies {
   updateProvider: (id: string, data: UpdateProvider) => Promise<Provider>;
+}
+
+/** The columns that an `UpdateProvider` writes; both update paths use this one mapping. */
+function providerUpdateSet(data: UpdateProvider, now: string): Record<string, unknown> {
+  const updateData: Record<string, unknown> = { updatedAt: now };
+  if (data.name !== undefined) updateData.name = data.name;
+  if (data.vmOwned === false) updateData.vmOwned = false;
+  if (data.binPath !== undefined) updateData.binPath = data.binPath;
+  if (data.mcpConfigured !== undefined) updateData.mcpConfigured = data.mcpConfigured;
+  if (data.mcpEndpoint !== undefined) updateData.mcpEndpoint = data.mcpEndpoint;
+  if (data.mcpRegisteredAt !== undefined) updateData.mcpRegisteredAt = data.mcpRegisteredAt;
+  if (data.autoCompactThreshold !== undefined)
+    updateData.autoCompactThreshold = data.autoCompactThreshold;
+  if (data.claudeLaunchSettingsJson !== undefined)
+    updateData.claudeLaunchSettingsJson = data.claudeLaunchSettingsJson;
+  if (data.env !== undefined) updateData.env = normalizeEnvForStorage(data.env);
+  return updateData;
 }
 
 export class ProviderStorageDelegate
@@ -119,22 +136,13 @@ export class ProviderStorageDelegate
     const now = new Date().toISOString();
     const { providers } = await import('../../db/schema');
 
-    // Default autoCompactThreshold to 85 for Claude providers if not explicitly provided
-    const autoCompactThreshold =
-      data.autoCompactThreshold !== undefined
-        ? data.autoCompactThreshold
-        : data.name.toLowerCase() === 'claude'
-          ? 85
-          : null;
-
+    const defaults = getProviderDefaults(data.name);
+    const {
+      autoCompactThreshold = defaults.autoCompactThreshold,
+      claudeLaunchSettingsJson = defaults.claudeLaunchSettingsJson,
+    } = data;
     const env: Record<string, string> | null =
       data.env && Object.keys(data.env).length > 0 ? data.env : null;
-    const isClaude = data.name.toLowerCase() === 'claude';
-    const claudeLaunchSettingsJson = isClaude
-      ? data.claudeLaunchSettingsJson === undefined
-        ? DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON
-        : data.claudeLaunchSettingsJson
-      : (data.claudeLaunchSettingsJson ?? null);
 
     assertClaudeLaunchSettings(data.name, claudeLaunchSettingsJson);
 
@@ -148,6 +156,7 @@ export class ProviderStorageDelegate
       autoCompactThreshold,
       claudeLaunchSettingsJson,
       env,
+      vmOwned: false,
       createdAt: now,
       updatedAt: now,
     };
@@ -162,6 +171,7 @@ export class ProviderStorageDelegate
       autoCompactThreshold: provider.autoCompactThreshold,
       claudeLaunchSettingsJson: provider.claudeLaunchSettingsJson,
       env: normalizeEnvForStorage(provider.env),
+      vmOwned: provider.vmOwned,
       createdAt: provider.createdAt,
       updatedAt: provider.updatedAt,
     });
@@ -269,19 +279,11 @@ export class ProviderStorageDelegate
         : existing.claudeLaunchSettingsJson;
     assertClaudeLaunchSettings(resultingName, resultingClaudeLaunchSettingsJson);
 
-    const updateData: Record<string, unknown> = { updatedAt: now };
-    if (data.name !== undefined) updateData.name = data.name;
-    if (data.binPath !== undefined) updateData.binPath = data.binPath;
-    if (data.mcpConfigured !== undefined) updateData.mcpConfigured = data.mcpConfigured;
-    if (data.mcpEndpoint !== undefined) updateData.mcpEndpoint = data.mcpEndpoint;
-    if (data.mcpRegisteredAt !== undefined) updateData.mcpRegisteredAt = data.mcpRegisteredAt;
-    if (data.autoCompactThreshold !== undefined)
-      updateData.autoCompactThreshold = data.autoCompactThreshold;
-    if (data.claudeLaunchSettingsJson !== undefined)
-      updateData.claudeLaunchSettingsJson = data.claudeLaunchSettingsJson;
-    if (data.env !== undefined) updateData.env = normalizeEnvForStorage(data.env);
-
-    this.db.update(providersTable).set(updateData).where(eq(providersTable.id, id)).run();
+    this.db
+      .update(providersTable)
+      .set(providerUpdateSet(data, now))
+      .where(eq(providersTable.id, id))
+      .run();
 
     logger.info({ providerId: id }, 'Updated provider');
   }
@@ -425,13 +427,18 @@ export class ProviderStorageDelegate
   }
 
   listProviderSettingsSources(): ProviderSettingsSource[] {
-    return this.rawClient
-      .prepare(
-        `SELECT id, name, env, auto_compact_threshold AS autoCompactThreshold,
-                claude_launch_settings_json AS claudeLaunchSettingsJson
-         FROM providers ORDER BY name`,
-      )
-      .all() as ProviderSettingsSource[];
+    return this.db
+      .select({
+        id: providersTable.id,
+        name: providersTable.name,
+        env: providersTable.env,
+        vmOwned: providersTable.vmOwned,
+        autoCompactThreshold: providersTable.autoCompactThreshold,
+        claudeLaunchSettingsJson: providersTable.claudeLaunchSettingsJson,
+      })
+      .from(providersTable)
+      .orderBy(providersTable.name)
+      .all();
   }
 
   readProviderSettingsFingerprint(): string {
@@ -461,19 +468,11 @@ export class ProviderStorageDelegate
           : existing.claude_launch_settings_json;
       assertClaudeLaunchSettings(resultingName, resultingClaudeLaunchSettingsJson);
 
-      const updateData: Record<string, unknown> = { updatedAt: now };
-      if (data.name !== undefined) updateData.name = data.name;
-      if (data.binPath !== undefined) updateData.binPath = data.binPath;
-      if (data.mcpConfigured !== undefined) updateData.mcpConfigured = data.mcpConfigured;
-      if (data.mcpEndpoint !== undefined) updateData.mcpEndpoint = data.mcpEndpoint;
-      if (data.mcpRegisteredAt !== undefined) updateData.mcpRegisteredAt = data.mcpRegisteredAt;
-      if (data.autoCompactThreshold !== undefined)
-        updateData.autoCompactThreshold = data.autoCompactThreshold;
-      if (data.claudeLaunchSettingsJson !== undefined)
-        updateData.claudeLaunchSettingsJson = data.claudeLaunchSettingsJson;
-      if (data.env !== undefined) updateData.env = normalizeEnvForStorage(data.env);
-
-      this.db.update(providersTable).set(updateData).where(eq(providersTable.id, id)).run();
+      this.db
+        .update(providersTable)
+        .set(providerUpdateSet(data, now))
+        .where(eq(providersTable.id, id))
+        .run();
 
       const scopeChanges = readProviderScopeChanges(this.rawClient, id, envScopes, currentEnvKeys);
       const remove = this.rawClient.prepare(

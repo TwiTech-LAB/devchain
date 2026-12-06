@@ -1,6 +1,6 @@
 {
   "name": "devchain-cli",
-  "version": "0.29.1",
+  "version": "0.29.2",
   "description": "AI driven development platform",
   "homepage": "https://devchain.cc/",
   "repository": {
@@ -8,6 +8,12 @@
     "url": "https://github.com/twitech-lab/devchain.git"
   },
   "changelog": {
+    "0.29.2": [
+      "Remote VMs: file sync keeps working when a VM has providers that this PC does not have",
+      "Remote VMs: a stuck VM update finishes with Retry",
+      "Board: a bulk edit keeps the agent that you assign",
+      "Mobile app 1.15.2: select chat text in place, and agent replies use the full width"
+    ],
     "0.29.1": [
       "Terminal: the terminal keeps the right size across windows and screens",
       "Chat: the session list loads more sessions as you scroll",
@@ -68,9 +74,6 @@
     ],
     "0.26.2": [
       "Usage: fixed reading of Claude usage limits"
-    ],
-    "0.26.1": [
-      "Terminal: agent sessions start again on macOS"
     ]
   },
   "publishConfig": {

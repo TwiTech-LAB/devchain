@@ -440,7 +440,7 @@ export interface ProjectReplicaSource {
   authorityKids: string[];
   statuses: ProjectReplicaRow<'statuses'>[];
   tags: ProjectReplicaRow<'tags'>[];
-  providers: Array<{ id: string; name: string; env: string | null }>;
+  providers: Array<{ id: string; name: string; env: string | null; vm_owned: number }>;
   agent_profiles: ProjectReplicaRow<'agent_profiles'>[];
   profile_provider_configs: ProjectReplicaRow<'profile_provider_configs'>[];
   agents: ProjectReplicaRow<'agents'>[];
@@ -559,6 +559,8 @@ export interface ApplyProjectReplicaStorageOptions {
    * them (home re-snapshots and live pulls).
    */
   keepInstanceConfig?: boolean;
+  /** Create missing provider rows as VM-owned while applying a pull at home. */
+  createMissingProviders?: boolean;
   /**
    * Written to `projects.frozen_at` of the payload projects in the apply
    * transaction, so a project created by the apply is never committed writable.
@@ -966,11 +968,12 @@ export interface HomeProviderSettingsApplyResult {
   skippedProviderNames: string[];
 }
 
-/** A provider's home-owned settings as stored: `env` is the raw JSON text, which may not parse. */
+/** Local provider settings and ownership. `env` is the raw JSON text, which may not parse. */
 export interface ProviderSettingsSource {
   id: string;
   name: string;
   env: string | null;
+  vmOwned: boolean;
   autoCompactThreshold: number | null;
   claudeLaunchSettingsJson: string | null;
 }

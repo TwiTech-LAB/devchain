@@ -52,6 +52,7 @@ export class FakeBootstrapServer {
   frozen = new Set<string>();
   freezeLog: string[] = [];
   update: { state: string; version: string } | null = null;
+  updateRequests: Array<Record<string, unknown>> = [];
   /** Holds the claim answer until released, to stop home mid-claim. */
   claimGate: Promise<void> | null = null;
   /** Reports an install in progress on `/api/runtime`, as the bootstrap does after a claim arrived. */
@@ -180,6 +181,7 @@ export class FakeBootstrapServer {
     if (route === 'GET /api/host/docker')
       return { status: 200, body: { status: this.dockerStatus } };
     if (route === 'POST /api/host/update') {
+      this.updateRequests.push(body);
       const version = String(body.version);
       this.update = { state: 'installing', version };
       // The install and restart take a moment; the host is unreachable meanwhile.

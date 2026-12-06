@@ -2,7 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { hostname } from 'node:os';
 import { GitOwnerStore, followsVm, isTransitionVerdict, type GitOwner } from '../git-owner.store';
 import { createLogger } from '../../../common/logging/logger';
-import { ConflictError } from '../../../common/errors/error-types';
+import { AppError, ConflictError } from '../../../common/errors/error-types';
 import { HomeGitGuardService } from '../../file-sync/home-git-guard.service';
 import { FileSyncManagedExclusionsStore } from '../../file-sync/file-sync-managed-exclusions.store';
 import { FileSyncAutoFixStore } from '../../file-sync/file-sync-auto-fix.store';
@@ -61,6 +61,13 @@ const CHECK_INTERVAL_MS = 30_000;
 const OWNERSHIP_SCAN_INTERVAL_MS = 2 * 60_000;
 const PROBLEM_GRACE_MS = 2 * 60_000;
 const STALLED_MS = 10 * 60_000;
+const FILE_SYNC_VM_DEVICE_COUNT = 'FILE_SYNC_VM_DEVICE_COUNT';
+const FILE_SYNC_GIT_NOT_RECEIVING = 'FILE_SYNC_GIT_NOT_RECEIVING';
+/** The errors whose message this service wrote as fixed text. Only these messages are shown. */
+const FIXED_MESSAGE_CODES: ReadonlySet<string> = new Set([
+  FILE_SYNC_VM_DEVICE_COUNT,
+  FILE_SYNC_GIT_NOT_RECEIVING,
+]);
 interface SyncObservation {
   since: number;
   count: number;
@@ -78,6 +85,7 @@ interface ProjectState {
   /** The owner-cache revision that `homeHead` belongs to. */
   homeHeadRevision?: number;
   warning: string | null;
+  retryWarning?: string;
   checkProblem?: FileSyncProblem;
   guardWarning?: string | null;
   laneBranchesWarning?: string | null;
@@ -142,13 +150,15 @@ export class RemoteFileSyncService {
 
   warning(projectId: string): string | null {
     const state = this.projects.get(projectId);
-    return state?.checkWarning ?? state?.warning ?? state?.guardWarning ?? null;
+    return (
+      state?.checkWarning ?? state?.retryWarning ?? state?.warning ?? state?.guardWarning ?? null
+    );
   }
 
   problem(projectId: string): FileSyncProblem | null {
     const state = this.projects.get(projectId);
     if (state?.checkWarning) return state.checkProblem ?? null;
-    if (state?.warning) return 'setup';
+    if (state?.retryWarning || state?.warning) return 'setup';
     return null;
   }
 
@@ -343,7 +353,7 @@ export class RemoteFileSyncService {
       }
       return { ignores, revision, applied: true, message: 'Applied to the VM and this PC.' };
     } catch (error) {
-      logger.warn({ error, projectId }, 'Saved file sync ignores will retry');
+      logger.warn(failureFields(error, { projectId }), 'Saved file sync ignores will retry');
       return deferred(reason);
     }
   }
@@ -362,7 +372,7 @@ export class RemoteFileSyncService {
       await this.restartCode(projectId, side, pair);
     } catch (error) {
       logger.warn(
-        { error, projectId, side },
+        failureFields(error, { projectId, side }),
         'File sync folder restart failed after applying ignores',
       );
     }
@@ -428,7 +438,7 @@ export class RemoteFileSyncService {
       await this.restartCode(projectId, receiver, pair);
       heal.delete(receiver);
     } catch (error) {
-      logger.warn({ error, projectId }, 'File sync code folder restart will retry');
+      logger.warn(failureFields(error, { projectId }), 'File sync code folder restart will retry');
     }
   }
 
@@ -444,7 +454,10 @@ export class RemoteFileSyncService {
         await pair.update(side, codeId, { paused: false });
         state.resume!.delete(side);
       } catch (error) {
-        logger.warn({ error, projectId, side }, 'File sync folder resume will retry');
+        logger.warn(
+          failureFields(error, { projectId, side }),
+          'File sync folder resume will retry',
+        );
       }
     }
   }
@@ -481,93 +494,101 @@ export class RemoteFileSyncService {
       this.projects.set(projectId, state);
     }
     try {
-      const pair = this.folderPairs.for(remoteId);
-      if (state.step === 'create') {
-        state.hasGit = (await this.files.initialFolders(projectId)).some(
-          (folder) => folder.kind === 'git',
-        );
-      }
-      if (!active()) return;
-      const vmBeforeUpkeep = await sharedGitStatus(this.files, this.host, projectId, remoteId);
-      const expectsGitShare = state.hasGit || vmBeforeUpkeep !== undefined;
-      if (vmBeforeUpkeep && (await this.hasOpenHold(projectId, vmBeforeUpkeep))) {
-        await this.checkSync(projectId, state, pair, active, 'observe', expectsGitShare);
-        return;
-      }
-      if (!active()) return;
-      if (state.resume?.size) await this.resumeOwed(projectId, state, pair);
-      if (!active()) return;
-      if (state.step !== 'done') {
-        await this.move(projectId, state, pair, active, state.hasGit ? vmBeforeUpkeep : undefined);
-        // Migration's revert and ordinary upkeep must never run in the same tick.
-        return;
-      }
-      if (!state.dockerExclusionsChecked) {
-        const stateIsActive = () => active() && this.projects.get(projectId) === state;
-        const proceed = await this.removePassedDockerExclusions(
-          projectId,
-          state,
-          stateIsActive,
-          signal,
-        );
-        if (!proceed || !stateIsActive()) return;
-      }
-      const now = Date.now();
-      if (
-        state.hasGit &&
-        (state.ignoresRepairedAt === undefined ||
-          now - state.ignoresRepairedAt >= CHECK_INTERVAL_MS)
-      ) {
-        await this.repairGitIgnores(projectId, remoteId, pair);
-        state.ignoresRepairedAt = now;
-      }
-      if (!active()) return;
-      await this.checkSync(projectId, state, pair, active, 'maintain', expectsGitShare);
-      if (!state.hasGit || !vmBeforeUpkeep || !active()) return;
-      const vm = await this.host.gitCoordinatorStatus(remoteId, projectId);
-      if (!active() || (await this.hasOpenHold(projectId, vm))) return;
-      const owner = this.followVmRecord(projectId, vm, state);
-      if (owner === null || !active()) return;
-      if (owner === 'home') {
-        await this.protectLaneBranches(projectId, remoteId, state, vm.worktreeBranches);
-        if (!active()) return;
-      }
-      await this.healWatches(projectId, pair, state, owner, active);
-      if (!active()) return;
-      // Receiver maintenance only: it never changes the owner's side or the VM index.
-      const id = projectFolderId(projectId, 'git');
-      const receiver = opposite(owner);
-      const config = await pair.configuration(receiver, id);
-      if (!active() || config.type !== 'receiveonly' || config.paused) return;
-      const receiverStatus = await pair.status(receiver, id);
-      if (!active()) return;
-      const result = await pair.revertReceiver(receiver, id, { receiverStatus, stop: active });
-      if (
-        !active() ||
-        result === 'deferred' ||
-        (result === 'clean' && !receiverIdle(receiverStatus))
-      )
-        return;
-      state.warning = null;
-      // While the PC owns Git, the VM index changes only through confirmed checkpoints.
-      if (result !== 'clean' || owner === 'home') return;
-      // Each change of Git control starts a new receiver lifetime, even when Git left and came
-      // back between two ticks, so an earlier rebuild no longer applies.
-      const revision = this.gitOwner.revision(projectId);
-      if (state.homeHeadRevision !== revision) {
-        state.homeHead = undefined;
-        state.homeHeadRevision = revision;
-      }
-      const root = await this.files.folderPath(projectId);
-      const head = await this.git.mirroredHead(projectId, root);
-      if (!active() || head === null || head === state.homeHead) return;
-      await this.git.refreshIndexFromHead(projectId, root);
-      state.homeHead = head;
+      await this.runUpkeep(projectId, state, active, signal);
+      state.retryWarning = undefined;
     } catch (error) {
-      state.warning =
-        'File sync could not finish updating this project. It will retry automatically.';
-      logger.warn({ error, projectId, step: state.step }, 'Remote file sync will retry');
+      const diagnostic = fileSyncFailureDiagnostic(error);
+      const warning = retryWarningMessage(diagnostic.cause);
+      const level = warning === state.retryWarning ? 'warn' : 'error';
+      state.retryWarning = warning;
+      logger[level]({ ...diagnostic, projectId, step: state.step }, 'Remote file sync will retry');
     }
+  }
+
+  private async runUpkeep(
+    projectId: string,
+    state: ProjectState,
+    active: () => boolean,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const { remoteId } = state;
+    const pair = this.folderPairs.for(remoteId);
+    if (state.step === 'create') {
+      state.hasGit = (await this.files.initialFolders(projectId)).some(
+        (folder) => folder.kind === 'git',
+      );
+    }
+    if (!active()) return;
+    const vmBeforeUpkeep = await sharedGitStatus(this.files, this.host, projectId, remoteId);
+    const expectsGitShare = state.hasGit || vmBeforeUpkeep !== undefined;
+    if (vmBeforeUpkeep && (await this.hasOpenHold(projectId, vmBeforeUpkeep))) {
+      await this.checkSync(projectId, state, pair, active, 'observe', expectsGitShare);
+      return;
+    }
+    if (!active()) return;
+    if (state.resume?.size) await this.resumeOwed(projectId, state, pair);
+    if (!active()) return;
+    if (state.step !== 'done') {
+      await this.move(projectId, state, pair, active, state.hasGit ? vmBeforeUpkeep : undefined);
+      // Migration's revert and ordinary upkeep must never run in the same tick.
+      return;
+    }
+    if (!state.dockerExclusionsChecked) {
+      const stateIsActive = () => active() && this.projects.get(projectId) === state;
+      const proceed = await this.removePassedDockerExclusions(
+        projectId,
+        state,
+        stateIsActive,
+        signal,
+      );
+      if (!proceed || !stateIsActive()) return;
+    }
+    const now = Date.now();
+    if (
+      state.hasGit &&
+      (state.ignoresRepairedAt === undefined || now - state.ignoresRepairedAt >= CHECK_INTERVAL_MS)
+    ) {
+      await this.repairGitIgnores(projectId, remoteId, pair);
+      state.ignoresRepairedAt = now;
+    }
+    if (!active()) return;
+    await this.checkSync(projectId, state, pair, active, 'maintain', expectsGitShare);
+    if (!state.hasGit || !vmBeforeUpkeep || !active()) return;
+    const vm = await this.host.gitCoordinatorStatus(remoteId, projectId);
+    if (!active() || (await this.hasOpenHold(projectId, vm))) return;
+    const owner = this.followVmRecord(projectId, vm, state);
+    if (owner === null || !active()) return;
+    if (owner === 'home') {
+      await this.protectLaneBranches(projectId, remoteId, state, vm.worktreeBranches);
+      if (!active()) return;
+    }
+    await this.healWatches(projectId, pair, state, owner, active);
+    if (!active()) return;
+    // Receiver maintenance only: it never changes the owner's side or the VM index.
+    const id = projectFolderId(projectId, 'git');
+    const receiver = opposite(owner);
+    const config = await pair.configuration(receiver, id);
+    if (!active() || config.type !== 'receiveonly' || config.paused) return;
+    const receiverStatus = await pair.status(receiver, id);
+    if (!active()) return;
+    const result = await pair.revertReceiver(receiver, id, { receiverStatus, stop: active });
+    if (!active() || result === 'deferred' || (result === 'clean' && !receiverIdle(receiverStatus)))
+      return;
+    state.warning = null;
+    // While the PC owns Git, the VM index changes only through confirmed checkpoints.
+    if (result !== 'clean' || owner === 'home') return;
+    // Each change of Git control starts a new receiver lifetime, even when Git left and came
+    // back between two ticks, so an earlier rebuild no longer applies.
+    const revision = this.gitOwner.revision(projectId);
+    if (state.homeHeadRevision !== revision) {
+      state.homeHead = undefined;
+      state.homeHeadRevision = revision;
+    }
+    const root = await this.files.folderPath(projectId);
+    const head = await this.git.mirroredHead(projectId, root);
+    if (!active() || head === null || head === state.homeHead) return;
+    await this.git.refreshIndexFromHead(projectId, root);
+    state.homeHead = head;
   }
 
   /** While this PC owns Git, its hooks refuse changes to branches that VM worktrees check out. */
@@ -583,7 +604,10 @@ export class RemoteFileSyncService {
       state.laneBranchesWarning = warning;
     } catch (error) {
       // The previous protection stays installed until a refresh succeeds.
-      logger.warn({ error, projectId }, 'VM worktree branch protection was not refreshed');
+      logger.warn(
+        failureFields(error, { projectId }),
+        'VM worktree branch protection was not refreshed',
+      );
     }
   }
 
@@ -634,7 +658,8 @@ export class RemoteFileSyncService {
       const code = configurations.find((folder) => folder.kind === 'code');
       const homeId = this.files.device().deviceId;
       const peers = code?.config.devices.filter((device) => device.deviceID !== homeId);
-      if (peers && peers.length !== 1) throw new Error('Expected one VM device in the code folder');
+      if (peers && peers.length !== 1)
+        throw new AppError('Expected one VM device in the code folder', FILE_SYNC_VM_DEVICE_COUNT);
       const peerId = peers?.[0]?.deviceID;
       const [connected, statuses, vmStatus] = await Promise.all([
         peerId ? this.files.isConnected(peerId) : null,
@@ -649,7 +674,10 @@ export class RemoteFileSyncService {
         ),
         code
           ? pair.status('vm', code.id).catch((error: unknown) => {
-              logger.warn({ error, projectId }, 'VM file sync status could not be read');
+              logger.warn(
+                failureFields(error, { projectId }),
+                'VM file sync status could not be read',
+              );
               return null;
             })
           : null,
@@ -775,9 +803,15 @@ export class RemoteFileSyncService {
         await this.scanVmOwnership(projectId, state, vmStatus.sequence, now, active);
     } catch (error) {
       if (!active()) return;
-      state.checkProblem = 'error';
-      state.checkWarning = 'DevChain could not read the file sync status. It will try again.';
-      logger.warn({ error, projectId }, 'Remote file sync check failed');
+      const diagnostic = fileSyncFailureDiagnostic(error);
+      if (error instanceof AppError && error.code === FILE_SYNC_VM_DEVICE_COUNT) {
+        state.checkProblem = 'setup';
+        state.checkWarning = retryWarningMessage(diagnostic.cause);
+      } else {
+        state.checkProblem = 'error';
+        state.checkWarning = 'DevChain could not read the file sync status. It will try again.';
+      }
+      logger.warn({ ...diagnostic, projectId }, 'Remote file sync check failed');
     }
   }
 
@@ -804,7 +838,7 @@ export class RemoteFileSyncService {
       if (!active() || !this.autoFix.get(projectId).enabled) return;
       await this.applyAutomaticExclusions(projectId, failed.groups, revision, now, active);
     } catch (error) {
-      logger.warn({ error, projectId }, 'Automatic file sync exclusions will retry');
+      logger.warn(failureFields(error, { projectId }), 'Automatic file sync exclusions will retry');
     }
   }
 
@@ -873,7 +907,7 @@ export class RemoteFileSyncService {
       )
         scan.inspectedSequence = sequence;
     } catch (error) {
-      logger.warn({ error, projectId }, 'VM ownership exclusions will retry');
+      logger.warn(failureFields(error, { projectId }), 'VM ownership exclusions will retry');
     }
   }
 
@@ -994,7 +1028,7 @@ export class RemoteFileSyncService {
       const receiver = opposite(owner);
       const config = await pair.configuration(receiver, gitId);
       if (config.type !== 'receiveonly' || config.paused)
-        throw new Error('Git share is not receiving');
+        throw new AppError('Git share is not receiving', FILE_SYNC_GIT_NOT_RECEIVING);
       const receiverStatus = await pair.status(receiver, gitId);
       if (!active()) return;
       const result = await pair.revertReceiver(receiver, gitId, { receiverStatus, stop: active });
@@ -1041,6 +1075,40 @@ export class RemoteFileSyncService {
       state.warning = null;
     }
   }
+}
+
+function retryWarningMessage(cause: string): string {
+  return `File sync could not finish updating this project: ${cause}. It will retry automatically.`;
+}
+
+const IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+function identifier(value: unknown): string | undefined {
+  return typeof value === 'string' && IDENTIFIER.test(value) ? value : undefined;
+}
+
+/** The log fields of a failure: its path-safe diagnostic and the caller's ids. */
+function failureFields(error: unknown, ids: Record<string, unknown>): Record<string, unknown> {
+  return { ...fileSyncFailureDiagnostic(error), ...ids };
+}
+
+/**
+ * What a file sync failure shows to the user and writes to the log. A runtime
+ * message, a stack and Node's error properties can hold an absolute path
+ * (docs/risks.md — Secrets and PII), also in an `AppError` that wraps such a
+ * message. So only a fixed message of this service or an identifier (an error
+ * code, an error name, a system call) leaves this function.
+ */
+export function fileSyncFailureDiagnostic(error: unknown): { cause: string; syscall?: string } {
+  if (error instanceof AppError) {
+    if (FIXED_MESSAGE_CODES.has(error.code)) return { cause: error.message };
+    return { cause: identifier(error.code) ?? 'AppError' };
+  }
+  if (typeof error !== 'object' || error === null) return { cause: 'Unknown error' };
+  const { code, name, syscall } = error as { code?: unknown; name?: unknown; syscall?: unknown };
+  const cause = identifier(code) ?? identifier(name) ?? 'Unknown error';
+  const call = identifier(syscall);
+  return call ? { cause, syscall: call } : { cause };
 }
 
 /** What is wrong with a home folder, in the order a user should fix it; null when nothing is. */

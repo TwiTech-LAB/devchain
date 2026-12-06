@@ -35,7 +35,7 @@ import {
   DialogDescription,
 } from '@/ui/components/ui/dialog';
 import { getErrorMessage, useToastHelpers } from '@/ui/lib/toast-helpers';
-import { HOME_BACKEND, apiFetch } from '@/ui/lib/api-transport';
+import { HOME_BACKEND } from '@/ui/lib/api-transport';
 import {
   Plus,
   Server,
@@ -73,12 +73,19 @@ import {
   type ProviderCliName,
 } from '@devchain/shared';
 import type { FetchFn } from '@/ui/lib/api-transport';
-import { useAmbientBackend, useFetchFactory, useHomeFetch } from '@/ui/hooks/useFetchFactory';
+import {
+  useAmbientBackend,
+  useBackendFetch,
+  useFetchFactory,
+  useHomeFetch,
+} from '@/ui/hooks/useFetchFactory';
 import { markProviderCliOwnInstall, useProviderClisOverview } from '@/ui/hooks/useProviderClis';
 import { ProviderCliVersionsSection } from '@/ui/components/providers/ProviderCliVersionsSection';
 import { ProviderUsageSettingsCard } from '@/ui/components/providers/ProviderUsageSettingsCard';
 import { CountBadge } from '@/ui/components/shared/CountBadge';
+import { ConfirmDialog } from '@/ui/components/shared/ConfirmDialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/ui/components/ui/tabs';
+import { useConfirmDialog } from '@/ui/hooks/useFormDialog';
 import { useSubNavSearchParam } from '@/ui/hooks/useSubNavSearchParam';
 import { useHomeQueryClient } from '@/ui/components/BackendBoundary';
 import { useOptionalBackend } from '@/ui/lib/backend-context';
@@ -170,7 +177,14 @@ interface HomeOwnedProviderFields {
   envScopes?: Record<string, string[]>;
 }
 
-type ProviderUpdateData = HomeOwnedProviderFields & { binPath?: string | null };
+type ProviderUpdateData = HomeOwnedProviderFields & { binPath?: string | null; vmOwned?: false };
+
+const ALL_PROJECTS_QUERY_KEY = ['projects', 'all'] as const;
+
+async function fetchAllProjects(fetchFn: FetchFn): Promise<ProjectsQueryData> {
+  const res = await fetchFn('/api/projects?limit=10000');
+  return res.json() as Promise<ProjectsQueryData>;
+}
 
 async function updateProvider(fetchFn: FetchFn, id: string, data: ProviderUpdateData) {
   const res = await fetchFn(`/api/providers/${id}`, {
@@ -704,10 +718,10 @@ const HOME_OWNED_SESSION_NOTE = 'A session that runs keeps its values until the 
 
 /**
  * Where a provider's home-owned fields (threshold, launch settings, env, env
- * scopes) live for the selected backend. A VM takes them from home's row of the
- * same name at each health check, so they must be read and saved there.
- * - `own`: the selected backend owns every field (home cards, or home has no
- *   provider of that name).
+ * scopes) live for the selected backend. A VM takes them from a home-managed
+ * row of the same name at each health check, so they must be read and saved there.
+ * - `own`: use the selected backend for every field (home cards, or a VM card
+ *   without a home-managed row).
  * - `pending`: home's list is loading or failed; whether home owns the fields
  *   is unknown, so they are neither shown from the VM nor saved.
  * - `home`: home's row owns them.
@@ -725,7 +739,7 @@ function resolveHomeRow(
 ): HomeRowState {
   if (cardsAreHome) return { kind: 'own' };
   if (!homeProviders) return { kind: 'pending', failed: homeFailed };
-  const row = homeProviders.find((p) => p.name === name);
+  const row = homeProviders.find((p) => p.name === name && !p.vmOwned);
   return row ? { kind: 'home', row } : { kind: 'own' };
 }
 
@@ -782,6 +796,7 @@ export function ProvidersPage() {
   const [showDialog, setShowDialog] = useState(false);
   const [editingProvider, setEditingProvider] = useState<Provider | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<Provider | null>(null);
+  const manageFromHomeDialog = useConfirmDialog<Provider>();
   // Edit mode only: where the home-owned form fields were loaded from. While
   // it is `pending`, the fields stay empty and locked until home's list loads.
   const [editHomeState, setEditHomeState] = useState<HomeRowState>({ kind: 'own' });
@@ -841,22 +856,27 @@ export function ProvidersPage() {
     setEditHomeState(state);
   }, [editingProvider, editHomeState, cardsAreHome, homeProviders, homeProvidersFailed]);
 
-  const { data: allProjectsData } = useQuery({
-    queryKey: ['projects', 'all'],
-    queryFn: () =>
-      apiFetch('/api/projects?limit=10000', undefined, { backend: HOME_BACKEND }).then(
-        (r) => r.json() as Promise<ProjectsQueryData>,
-      ),
+  // The env-scope picker offers the projects of the machine that saves the
+  // scopes, because that machine accepts only its own project ids. Home's list
+  // stays on home's client: the ambient client is the VM's when a remote
+  // project is selected. The ambient fetch sends `/api/projects` to home for
+  // every project (a home-always route), so the VM's list needs a fetch that
+  // names the selected backend.
+  const selectedBackendFetch = useBackendFetch(backend?.activeBackend ?? HOME_BACKEND);
+  const homeProjectsQuery = useQuery(
+    {
+      queryKey: ALL_PROJECTS_QUERY_KEY,
+      queryFn: () => fetchAllProjects(homeFetch),
+      staleTime: 60000,
+    },
+    homeQueryClient,
+  );
+  const vmProjectsQuery = useQuery({
+    queryKey: ALL_PROJECTS_QUERY_KEY,
+    queryFn: () => fetchAllProjects(selectedBackendFetch),
+    enabled: !cardsAreHome,
     staleTime: 60000,
   });
-  const allProjectsForScope: Array<{ id: string; name: string }> = useMemo(
-    () =>
-      (allProjectsData?.items ?? []).map((p: { id: string; name: string }) => ({
-        id: p.id,
-        name: p.name,
-      })),
-    [allProjectsData],
-  );
 
   const {
     data: preflightResult,
@@ -900,6 +920,7 @@ export function ProvidersPage() {
         const optimisticRow = {
           id: 'temp-' + Date.now(),
           ...newProvider,
+          vmOwned: false,
           env: newProvider.env ?? null,
           mcpConfigured: false,
           mcpEndpoint: null,
@@ -979,7 +1000,13 @@ export function ProvidersPage() {
       if (vars.cliProvider) {
         markProviderCliOwnInstall(homeQueryClient, vars.cliProvider);
       }
-      resetDialog();
+      if (vars.data.vmOwned === false) {
+        setEditingProvider((current) =>
+          current?.id === vars.id ? { ...current, vmOwned: false } : current,
+        );
+      } else {
+        resetDialog();
+      }
       showSuccess({
         title: 'Success',
         description: 'Provider updated successfully',
@@ -1144,6 +1171,28 @@ export function ProvidersPage() {
   // the chosen type.
   const homeFieldsMode = editingProvider ? editHomeState.kind : dialogHomeState.kind;
   const hideHomeFields = !editingProvider && homeFieldsMode === 'home';
+  // `own` on a VM card saves the form on that VM; every other mode saves the scopes at home.
+  const savesOnVm = !cardsAreHome && homeFieldsMode === 'own';
+  const scopeProjectsData = savesOnVm ? vmProjectsQuery.data : homeProjectsQuery.data;
+  const allProjectsForScope: Array<{ id: string; name: string }> = useMemo(
+    () =>
+      (scopeProjectsData?.items ?? []).map((p: { id: string; name: string }) => ({
+        id: p.id,
+        name: p.name,
+      })),
+    [scopeProjectsData],
+  );
+  const vmOwnedHomeProvider = cardsAreHome && editingProvider?.vmOwned ? editingProvider : null;
+
+  const openManageFromHomeDialog = () => {
+    if (vmOwnedHomeProvider) manageFromHomeDialog.open(vmOwnedHomeProvider);
+  };
+
+  const confirmManageFromHome = () => {
+    if (cardsAreHome && manageFromHomeDialog.target) {
+      updateMutation.mutate({ id: manageFromHomeDialog.target.id, data: { vmOwned: false } });
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1575,6 +1624,22 @@ export function ProvidersPage() {
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleSubmit} className="space-y-4">
+            {vmOwnedHomeProvider && (
+              <div className="space-y-2">
+                <p className="text-sm text-muted-foreground">
+                  Sync added this provider. Changes here apply to this PC, and VMs keep their own
+                  settings for this provider.
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={openManageFromHomeDialog}
+                  disabled={updateMutation.isPending}
+                >
+                  Manage from this PC
+                </Button>
+              </div>
+            )}
             <div>
               <Label htmlFor="provider-type">Provider Type</Label>
               <Select
@@ -1655,7 +1720,9 @@ export function ProvidersPage() {
               <fieldset
                 disabled={homeFieldsMode === 'pending'}
                 className="min-w-0 space-y-4"
-                aria-label="Settings owned by this PC"
+                aria-label={
+                  editingProvider && savesOnVm ? 'Provider settings' : 'Settings owned by this PC'
+                }
               >
                 {homeFieldsMode === 'pending' && (
                   <p role="status" className="text-xs text-muted-foreground">
@@ -1836,6 +1903,15 @@ export function ProvidersPage() {
           </form>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={manageFromHomeDialog.isOpen}
+        onOpenChange={manageFromHomeDialog.onOpenChange}
+        onConfirm={confirmManageFromHome}
+        title="Manage from this PC"
+        description="This PC’s saved settings for this provider will replace its settings on every connected VM at the next successful health check."
+        confirmText="Manage from this PC"
+      />
 
       {/* Own-install switch confirmation: saving a custom path on a managed provider */}
       <Dialog

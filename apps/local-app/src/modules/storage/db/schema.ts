@@ -391,6 +391,7 @@ export const providers = sqliteTable('providers', {
   autoCompactThreshold: integer('auto_compact_threshold'), // CLAUDE_AUTOCOMPACT_PCT_OVERRIDE value (1-100), null = don't inject
   claudeLaunchSettingsJson: text('claude_launch_settings_json'),
   env: text('env'),
+  vmOwned: integer('vm_owned', { mode: 'boolean' }).notNull().default(false),
   createdAt: text('created_at').notNull(),
   updatedAt: text('updated_at').notNull(),
 });

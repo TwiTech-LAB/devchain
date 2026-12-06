@@ -34,6 +34,7 @@ export type AutoCompactResult = { success: boolean; error?: string; errorType?: 
 
 export type UpdateProviderRequest = {
   name?: string;
+  vmOwned?: false;
   binPath?: string | null;
   mcpConfigured?: boolean;
   mcpEndpoint?: string | null;
@@ -53,7 +54,11 @@ export class ProviderStateManager {
       ProjectStorage &
       Pick<
         StorageService,
-        'createProvider' | 'deleteProvider' | 'getProvider' | 'updateProviderWithScopes'
+        | 'createProvider'
+        | 'deleteProvider'
+        | 'getProvider'
+        | 'updateProvider'
+        | 'updateProviderWithScopes'
       >,
     private readonly providerProjectSync: ProviderProjectSyncService,
     private readonly effortSeeding: ProviderEffortSeedingService,
@@ -69,6 +74,10 @@ export class ProviderStateManager {
 
     if (partial.name !== undefined) {
       payload.name = partial.name.toLowerCase();
+    }
+
+    if (partial.vmOwned === false) {
+      payload.vmOwned = false;
     }
 
     if (partial.binPath !== undefined) {
@@ -109,6 +118,10 @@ export class ProviderStateManager {
     }
 
     const { envScopes } = partial;
+
+    if (payload.vmOwned === false && Object.keys(payload).length === 1 && envScopes === undefined) {
+      return { provider: await this.storage.updateProvider(providerId, payload) };
+    }
 
     const postUpdateEnv = payload.env !== undefined ? (payload.env ?? {}) : (existing.env ?? {});
     const postUpdateEnvKeys = Object.keys(postUpdateEnv);

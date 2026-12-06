@@ -412,8 +412,7 @@ export class ProjectReplicaReadStorageDelegate
         providerIds.add(override.provider_id);
       }
 
-      // The provider closure is complete here: instance-level rows travel for
-      // exactly these providers.
+      // Include the complete scope map and catalog candidates for the builder.
       const instanceProviderIds = [...providerIds];
       source.provider_env_scopes = this.selectIn(
         'SELECT provider_id, env_key, project_id FROM provider_env_scopes WHERE provider_id IN',
@@ -443,7 +442,7 @@ export class ProjectReplicaReadStorageDelegate
     }
 
     source.providers = this.selectIn(
-      'SELECT id, name, env FROM providers WHERE id IN',
+      'SELECT id, name, env, vm_owned FROM providers WHERE id IN',
       [...providerIds],
       'ORDER BY id',
     );

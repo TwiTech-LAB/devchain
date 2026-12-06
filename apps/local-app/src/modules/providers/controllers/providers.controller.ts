@@ -46,6 +46,7 @@ const CreateProviderSchema = z.object({
 
 const UpdateProviderSchema = z.object({
   name: z.string().min(1).max(100).optional(),
+  vmOwned: z.literal(false).optional(),
   binPath: z.string().nullable().optional(),
   mcpConfigured: z.boolean().optional(),
   mcpEndpoint: z.string().nullable().optional(),

@@ -743,6 +743,13 @@
       "when": 1795613701510,
       "tag": "0105_agent_disabled",
       "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "6",
+      "when": 1796519117848,
+      "tag": "0106_provider_vm_owned",
+      "breakpoints": true
     }
   ]
 }

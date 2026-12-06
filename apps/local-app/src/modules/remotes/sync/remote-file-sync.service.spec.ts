@@ -1,5 +1,8 @@
 import type { ExclusionSuggestion } from '../../file-sync/sync-path-inspection.dto';
-import { hostname } from 'node:os';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AppError } from '../../../common/errors/error-types';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { GitOwnerStore } from '../git-owner.store';
 import type { GitOwner } from '../git-owner.store';
@@ -9,10 +12,11 @@ import {
   TRANSIENT_SYNC_ERROR,
   type FolderSyncStatus,
 } from '../../file-sync/file-sync.dto';
+import { FileSyncUnavailableError } from '../../file-sync/file-sync.service';
 import { FakeFileSyncService } from '../../file-sync/testing/fake-file-sync.service';
 import { SyncthingRestError } from '../../file-sync/syncthing-rest.client';
 import { FileSyncStatusService } from './file-sync-status.service';
-import { RemoteFileSyncService } from './remote-file-sync.service';
+import { RemoteFileSyncService, fileSyncFailureDiagnostic } from './remote-file-sync.service';
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import type { ProjectFileSyncFailures } from './remote-file-sync.dto';
 import { FolderPair } from './folder-pair';
@@ -773,6 +777,75 @@ describe('remote file maintenance', () => {
     globalDirectories: 0,
   });
 
+  // Ticking with fake peers covers the public warning and recovery without running Syncthing.
+  it.each([
+    ['code of an AppError', new AppError('Peer unavailable at /srv/peer', 'PEER'), 'PEER'],
+    ['plain error code', Object.assign(new Error('Internal path'), { code: 'ENOENT' }), 'ENOENT'],
+    ['plain error name', new TypeError('Internal path'), 'TypeError'],
+  ])('shows the %s in the retry warning', async (_label, error, cause) => {
+    const s = setup();
+    s.host.syncFolders.mockRejectedValueOnce(error);
+
+    await s.tick();
+
+    expect(s.service.warning('p')).toBe(
+      `File sync could not finish updating this project: ${cause}. It will retry automatically.`,
+    );
+    expect(s.service.problem('p')).toBe('setup');
+  });
+
+  // A real file system error holds the absolute path in its message and in `path`, and
+  // FileSyncService wraps such a message in an AppError. Ticking shows what the user sees;
+  // the diagnostic is the record that the retry log writes.
+  it.each([
+    ['a file system error', (failure: Error) => failure, { cause: 'ENOTDIR', syscall: 'scandir' }],
+    [
+      'an AppError that wraps a file system message',
+      (failure: Error) => new FileSyncUnavailableError(failure.message),
+      { cause: 'FILE_SYNC_UNAVAILABLE' },
+    ],
+  ])(
+    'keeps the local path of %s out of the retry warning and its log record',
+    async (_label, wrap, diagnostic) => {
+      const directory = await mkdtemp(join(tmpdir(), 'devchain-file-sync-'));
+      try {
+        const checkout = join(directory, 'checkout');
+        await writeFile(checkout, '');
+        const failure: Error = await readdir(checkout).then(
+          () => new Error('readdir of a regular file did not fail'),
+          (error: Error) => error,
+        );
+        expect(failure.message).toContain(checkout);
+        const error = wrap(failure);
+        const s = setup();
+        s.host.syncFolders.mockRejectedValueOnce(error);
+
+        await s.tick();
+
+        expect(s.service.warning('p')).toBe(
+          `File sync could not finish updating this project: ${diagnostic.cause}. It will retry automatically.`,
+        );
+        expect(fileSyncFailureDiagnostic(error)).toEqual(diagnostic);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('clears a retry warning after successful upkeep of a project without Git', async () => {
+    const s = setup();
+    s.files.gitProjects.clear();
+    await s.tick();
+    s.host.syncFolderExists.mockRejectedValueOnce(new Error('Offline'));
+
+    await s.tick();
+    expect(s.service.warning('p')).toContain('retry automatically');
+
+    await s.tick();
+    expect(s.service.warning('p')).toBeNull();
+    expect(s.service.problem('p')).toBeNull();
+  });
+
   // The fake peers expose the installed ignores and pause state through the normal tick.
   it('only observes a cold project with a missing PC checkout until its home write is confirmed', async () => {
     const s = setup({ vmGitShare: true });
@@ -990,6 +1063,19 @@ describe('remote file maintenance', () => {
     );
     expect(s.ownerCache.revision('p')).toBe(0);
     expect(s.service.warning('p')).toContain('The VM took Git back');
+
+    s.host.gitCoordinatorStatus.mockRejectedValueOnce(new Error('Offline'));
+    await s.tick();
+    expect(s.service.warning('p')).toContain('retry automatically');
+
+    // An open write lets the tick observe sync without evaluating the handover again.
+    s.host.gitCoordinatorStatus.mockResolvedValue({
+      ...s.vmRecord(),
+      homeWrites: { pending: 1 },
+      worktreeBranches: [],
+    });
+    await s.tick();
+    expect(s.service.warning('p')).toContain('The VM took Git back');
   });
 
   it('fences VM calls with the newer generation despite a stale forced reclaim', async () => {
@@ -1195,12 +1281,19 @@ describe('remote file maintenance', () => {
     await s.tick();
     expect(s.files.folders.get('code:p')?.type).toBe('receiveonly');
     expect(s.service.warning('p')).toContain('settling');
+
+    await s.files.updateFolder('git:p', { paused: true });
+    await s.tick();
+    expect(s.service.warning('p')).toContain('Git share is not receiving');
+
+    await s.files.updateFolder('git:p', { paused: false });
     let active = true;
     s.files.status = async (...args) => {
       active = false;
       return read(...args);
     };
     await s.tick(() => active);
+    expect(s.service.warning('p')).toContain('settling');
     expect(s.guard.install).not.toHaveBeenCalled();
   });
 
@@ -1471,6 +1564,29 @@ describe('connected file sync checks', () => {
     },
   );
 
+  it('shows the invalid VM peer count until a successful status check', async () => {
+    const s = await ready(false);
+    const configuration = await s.files.folderConfiguration('code:p');
+    jest.spyOn(s.files, 'folderConfiguration').mockResolvedValueOnce({
+      ...configuration,
+      devices: [{ deviceID: s.files.device().deviceId }],
+    });
+
+    await s.tick();
+    const warning = s.service.warning('p');
+    expect(warning).toContain('Expected one VM device in the code folder');
+    expect(s.service.problem('p')).toBe('setup');
+
+    at(5);
+    await s.tick();
+    expect(s.service.warning('p')).toBe(warning);
+
+    at(30);
+    await s.tick();
+    expect(s.service.warning('p')).toBeNull();
+    expect(s.service.problem('p')).toBeNull();
+  });
+
   it('reports the VM count of the check in the measured status and keeps it through an answer without a count', async () => {
     const s = await ready(false);
     const status = await s.hostFiles.status('code:p');
@@ -1528,13 +1644,11 @@ describe('connected file sync checks', () => {
       .mockRejectedValueOnce(new Error('unavailable'));
     await s.tick();
     expect(s.service.warning('p')).toContain('could not read');
-    s.files.folders.get('git:p')!.paused = true;
     at(30);
     await s.tick();
     expect(check).toHaveBeenCalledTimes(2);
     expect(s.service.warning('p')).toContain('could not finish updating');
     expect(s.service.problem('p')).toBe('setup');
-    s.files.folders.get('git:p')!.paused = false;
     s.git.mirroredHead.mockResolvedValue('head');
     at(60);
     await s.tick();

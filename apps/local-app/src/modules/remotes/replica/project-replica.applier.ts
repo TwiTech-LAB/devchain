@@ -28,6 +28,8 @@ export interface ApplyProjectReplicaOptions {
    * catalogs, provider scalars and plugin policy (home re-snapshots).
    */
   keepInstanceConfig?: boolean;
+  /** Allow home pulls to create missing providers referenced by the replica. */
+  createMissingProviders?: boolean;
   /** Commit the payload projects frozen at this time (a host importing an attach). */
   frozenAt?: string;
 }
@@ -113,6 +115,7 @@ export class ProjectReplicaApplier {
         requireNewProjects: options.requireNewProjects,
         idSets: options.idSets,
         keepInstanceConfig: options.keepInstanceConfig,
+        createMissingProviders: options.createMissingProviders,
         frozenAt: options.frozenAt,
         lockedProjectionIds,
       },

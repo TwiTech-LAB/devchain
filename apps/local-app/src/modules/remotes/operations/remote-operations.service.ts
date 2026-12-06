@@ -46,7 +46,7 @@ import { RemoteOperationRunner } from './remote-operation.runner';
 import { HOST_LIFECYCLE_KINDS, VM_LIFECYCLE_KINDS } from './remote-operation.types';
 import { requireRemoteAddress, stripIpv6Brackets } from '../remote-address';
 import type { UpdateLoginsDetails } from './update-logins.operation';
-import type { UpdateHostDetails } from './update-host.operation';
+import { resolveHostUpdateTarget, type UpdateHostDetails } from './update-host.operation';
 import { InstallHostOperation, type InstallHostDetails } from './install-host.operation';
 import { SshKeyService } from '../host-install/ssh-key.service';
 import { ConnectChoicesStore } from '../connect-choices.store';
@@ -288,15 +288,15 @@ export class RemoteOperationsService {
     await assertNoOpenShareOperation(this.storage, remoteId);
     const health = await this.health.refresh(remoteId);
     const optedIn = (await this.lastInstallDockerChoice(remoteId)) === true;
-    const npmRegistry = getEnvConfig().HOST_NPM_REGISTRY;
+    const { version, registryOrigin } = resolveHostUpdateTarget();
     const details: UpdateHostDetails = {
-      version: getAppVersion(),
-      versionChange: health.version !== getAppVersion(),
+      version,
+      versionChange: health.version !== version,
       installDocker: installDocker ?? optedIn,
       dockerChange:
         installDocker === true &&
         (!optedIn || !(health.docker?.installed && health.docker.userInGroup)),
-      ...(npmRegistry ? { npmRegistry } : {}),
+      ...(registryOrigin ? { npmRegistry: registryOrigin } : {}),
     };
     return this.runner.start({
       kind: 'update_host',

@@ -1,15 +1,19 @@
-import type { ReplicaProviderSettingsRow } from '../../storage/interfaces/storage.interface';
+import type {
+  ProviderSettingsSource,
+  ReplicaProviderSettingsRow,
+} from '../../storage/interfaces/storage.interface';
 import { providerSettingsRevision } from '../host/host-provider-settings-revision';
 import { RemoteProviderSettingsService } from './remote-provider-settings.service';
 
 // Layer: service unit with storage and the host client mocked. The payload, the push
 // decision and its single flight live in this service; the VM side has its own spec.
 describe('RemoteProviderSettingsService', () => {
-  const sources = [
+  const sources: ProviderSettingsSource[] = [
     {
       id: 'p-codex',
       name: 'codex',
       env: '{"B":"2","A":"1"}',
+      vmOwned: false,
       autoCompactThreshold: null,
       claudeLaunchSettingsJson: null,
     },
@@ -17,6 +21,7 @@ describe('RemoteProviderSettingsService', () => {
       id: 'p-broken',
       name: 'broken',
       env: '{"KEY": not json',
+      vmOwned: false,
       autoCompactThreshold: 5,
       claudeLaunchSettingsJson: null,
     },
@@ -24,10 +29,19 @@ describe('RemoteProviderSettingsService', () => {
       id: 'p-claude',
       name: 'claude',
       env: null,
+      vmOwned: false,
       autoCompactThreshold: 80,
       claudeLaunchSettingsJson: '{}',
     },
   ];
+  const vmProvider: ProviderSettingsSource = {
+    id: 'p-vm',
+    name: 'vm-provider',
+    env: '{"TOKEN":"local-only"}',
+    vmOwned: true,
+    autoCompactThreshold: null,
+    claudeLaunchSettingsJson: null,
+  };
   const expectedProviders: ReplicaProviderSettingsRow[] = [
     {
       providerName: 'claude',
@@ -69,7 +83,7 @@ describe('RemoteProviderSettingsService', () => {
     service = new RemoteProviderSettingsService(storage as never, host as never);
   });
 
-  it("sends every parsable home provider, sorted by name, when the VM's revision differs", async () => {
+  it("sends every parsable home-owned provider, sorted by name, when the VM's revision differs", async () => {
     await service.pushIfChanged('vm');
 
     expect(host.putProviderSettings).toHaveBeenCalledWith('vm', {
@@ -78,12 +92,22 @@ describe('RemoteProviderSettingsService', () => {
     });
   });
 
-  it('sends nothing when the VM already holds the same revision', async () => {
-    host.getProviderSettingsStatus.mockResolvedValue({ appliedRevision: expectedRevision });
+  it('excludes a VM-owned provider from the payload and its revision', async () => {
+    const homeProviders = [expectedProviders[1]];
+    const revision = providerSettingsRevision(homeProviders);
+    storage.listProviderSettingsSources.mockReturnValue([sources[0], vmProvider]);
 
     await service.pushIfChanged('vm');
 
-    expect(host.putProviderSettings).not.toHaveBeenCalled();
+    expect(host.putProviderSettings).toHaveBeenCalledWith('vm', {
+      revision,
+      providers: homeProviders,
+    });
+    host.getProviderSettingsStatus.mockResolvedValue({ appliedRevision: revision });
+
+    await service.pushIfChanged('vm');
+
+    expect(host.putProviderSettings).toHaveBeenCalledTimes(1);
   });
 
   it('makes no host call for a VM without a project in state remote', async () => {

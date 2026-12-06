@@ -9,7 +9,9 @@ function setup(owner: GitOwner = 'vm') {
     update: jest.fn().mockResolvedValue(undefined),
   };
   const liveSync = { start: jest.fn() };
+  const applier = { apply: jest.fn().mockResolvedValue(undefined) };
   const host = {
+    exportReplica: jest.fn(),
     thaw: jest.fn().mockResolvedValue(undefined),
     removeGitGuard: jest.fn().mockResolvedValue({ removed: true }),
     gitCoordinatorReopen: jest.fn().mockResolvedValue(undefined),
@@ -24,7 +26,7 @@ function setup(owner: GitOwner = 'vm') {
   const detach = new DetachOperation(
     unused,
     bindings as never,
-    unused,
+    applier as never,
     host as never,
     unused,
     liveSync as never,
@@ -43,7 +45,7 @@ function setup(owner: GitOwner = 'vm') {
     } as never,
     {} as never,
   );
-  return { detach, fileSync, bindings, liveSync, copyBack, host };
+  return { detach, fileSync, bindings, liveSync, copyBack, host, applier };
 }
 const operation = (
   steps: Array<{ id: string; state: string }>,
@@ -58,6 +60,27 @@ const operation = (
     steps,
     details,
   }) as unknown as RemoteOperation;
+
+describe('DetachOperation final pull', () => {
+  // The step's apply options are its contract with the replica applier.
+  it('allows the Disconnect snapshot to create missing providers', async () => {
+    const { detach, host, applier } = setup();
+    const replica = { scope: 'detach', generatedAt: '2026-09-22T10:00:00.000Z' };
+    host.exportReplica.mockResolvedValue(replica);
+    const details = {};
+    const step = detach.steps.find(({ id }) => id === 'final_pull')!;
+
+    await step.run({ operation: operation([], details), details, progress: jest.fn() });
+
+    expect(host.exportReplica).toHaveBeenCalledWith('remote-1', 'A', 'detach');
+    expect(applier.apply).toHaveBeenCalledWith(replica, {
+      mode: 'full',
+      remoteId: 'remote-1',
+      cursor: replica.generatedAt,
+      createMissingProviders: true,
+    });
+  });
+});
 
 describe('DetachOperation rollback', () => {
   // The removal request must precede the ownership flip; no transport app is needed.

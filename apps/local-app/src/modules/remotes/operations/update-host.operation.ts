@@ -1,5 +1,7 @@
 import { dockerStep } from './docker.step';
 import { Inject, Injectable, Optional } from '@nestjs/common';
+import { getAppVersion } from '../../../common/app-version';
+import { getEnvConfig } from '../../../common/config/env.config';
 import { ConflictError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
 import type { RemoteOperation } from '../../storage/models/domain.models';
@@ -7,6 +9,7 @@ import { REMOTE_HEALTH_PORT, type RemoteHealthPort } from '../ports/remote-healt
 import { RemoteBindingsService } from '../services/remote-bindings.service';
 import { RemoteHostClient } from './remote-host.client';
 import { HOST_API_KEY_REJECTED, HOST_API_KEY_REJECTED_MESSAGE } from '../host-api-key';
+import { RemoteHostRequestError } from '../transport/host-transport';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
 import {
   DEFAULT_REMOTE_OPERATION_TIMING,
@@ -31,10 +34,33 @@ export interface UpdateHostDetails {
   version: string;
   /** Projects the remote owns, frozen on the host for the update. */
   frozenProjectIds?: string[];
-  /** HOST_NPM_REGISTRY when this home set it; fixed at start so a retry uses the same registry. */
+  /** The origin of home's registry, never the full URL: the details are saved and sent to clients. */
   npmRegistry?: string;
-  /** The host answered the update request without applying `npmRegistry`. */
+  /** The host answered the update request without applying the registry. */
   npmRegistryIgnored?: boolean;
+}
+
+/**
+ * The install target: this home's version and registry. `npmRegistry` is the
+ * full URL and can hold credentials, so it goes only into the install request.
+ * The operation details hold `registryOrigin`.
+ */
+export function resolveHostUpdateTarget() {
+  const npmRegistry = getEnvConfig().HOST_NPM_REGISTRY;
+  return {
+    version: getAppVersion(),
+    npmRegistry,
+    registryOrigin: npmRegistry === undefined ? undefined : new URL(npmRegistry).origin,
+  };
+}
+
+/** The host has no row for the project: it was disconnected while the update was open. */
+function isProjectGone(error: unknown): boolean {
+  return (
+    error instanceof RemoteHostRequestError &&
+    error.status === 404 &&
+    error.hostCode === 'not_found'
+  );
 }
 
 /**
@@ -84,6 +110,17 @@ export class UpdateHostOperation implements RemoteOperationDefinition {
         return details.versionChange !== false;
       return true;
     });
+  }
+
+  retryFrom(operation: RemoteOperation): 'update' | null {
+    // A Docker-only update has no `update` step, so it never restarts from one.
+    const healthy = operation.steps.find((step) => step.id === 'wait_healthy');
+    return stepStarted(operation, 'update') && healthy?.state !== 'done' ? 'update' : null;
+  }
+
+  resumeFrom(operation: RemoteOperation): 'update' | null {
+    const from = this.retryFrom(operation);
+    return from && operation.details.version !== getAppVersion() ? from : null;
   }
 
   assertCancellable(operation: RemoteOperation): void {
@@ -136,7 +173,11 @@ export class UpdateHostOperation implements RemoteOperationDefinition {
 
   private async update({ operation, details }: RemoteOperationStepRun): Promise<void> {
     const updateDetails = details as unknown as UpdateHostDetails;
-    const { version, npmRegistry } = updateDetails;
+    const { version, npmRegistry, registryOrigin } = resolveHostUpdateTarget();
+    updateDetails.version = version;
+    if (registryOrigin === undefined) delete updateDetails.npmRegistry;
+    else updateDetails.npmRegistry = registryOrigin;
+    delete updateDetails.npmRegistryIgnored;
     const remote = await this.hostRuntime(operation);
     if (remote === version) return;
     const { outcome, registryIgnored } = await this.host.requestHostUpdate(
@@ -191,7 +232,11 @@ export class UpdateHostOperation implements RemoteOperationDefinition {
   private async thaw(operation: RemoteOperation): Promise<void> {
     const projectIds = (operation.details as unknown as UpdateHostDetails).frozenProjectIds ?? [];
     for (const projectId of projectIds) {
-      await this.host.thaw(operation.remoteId, projectId);
+      try {
+        await this.host.thaw(operation.remoteId, projectId);
+      } catch (error) {
+        if (!isProjectGone(error)) throw error;
+      }
     }
   }
 

@@ -26,6 +26,7 @@ import {
 } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import { applyHomeProviderRow, listInstanceProjectIds } from '../helpers/provider-settings-apply';
+import { getProviderDefaults } from '../helpers/provider-defaults';
 import type { PreparedEvent } from '../../../events/services/durable-event-registry.service';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 import { assertVmImportAllowed } from '../../../../common/config/vm-destroy-fence';
@@ -155,6 +156,7 @@ class ReplicaApplyRun {
   private readonly resolvedTagIds = new Set<string>();
   private readonly idSets: ProjectReplicaIdSets | undefined;
   private readonly keepInstanceConfig: boolean;
+  private readonly createMissingProviders: boolean;
   private readonly frozenAt: string | undefined;
   private readonly lockedProjectionIds: ReadonlySet<string> | undefined;
   private readonly releasedProjectionIds = new Set<string>();
@@ -168,6 +170,7 @@ class ReplicaApplyRun {
   ) {
     this.idSets = options.idSets;
     this.keepInstanceConfig = options.keepInstanceConfig === true;
+    this.createMissingProviders = options.createMissingProviders === true;
     this.frozenAt = options.frozenAt;
     this.lockedProjectionIds = options.lockedProjectionIds && new Set(options.lockedProjectionIds);
     this.tables = replica.tables;
@@ -313,18 +316,39 @@ class ReplicaApplyRun {
 
   private mapProviders(): void {
     for (const provider of this.tables.providers ?? []) {
-      const target = this.get<{ id: string }>(
+      let targetId = this.get<{ id: string }>(
         'SELECT id FROM providers WHERE name = ?',
         provider.name,
-      );
-      if (!target) {
-        throw new ReplicaApplyError(
-          'providers',
-          provider.id,
-          `provider "${provider.name}" is not installed`,
+      )?.id;
+      if (targetId === undefined) {
+        if (!this.createMissingProviders) {
+          throw new ReplicaApplyError(
+            'providers',
+            provider.id,
+            `provider "${provider.name}" is not installed`,
+          );
+        }
+        const id = randomUUID();
+        const { autoCompactThreshold, claudeLaunchSettingsJson } = getProviderDefaults(
+          provider.name,
         );
+        this.write('providers', provider.id, () =>
+          this.run(
+            `INSERT INTO providers
+               (id, name, bin_path, env, vm_owned, auto_compact_threshold,
+                claude_launch_settings_json, created_at, updated_at)
+             VALUES (?, ?, NULL, NULL, 1, ?, ?, ?, ?)`,
+            id,
+            provider.name,
+            autoCompactThreshold,
+            claudeLaunchSettingsJson,
+            this.now,
+            this.now,
+          ),
+        );
+        targetId = id;
       }
-      this.providerIdMap.set(provider.id, target.id);
+      this.providerIdMap.set(provider.id, targetId);
     }
   }
 
@@ -762,10 +786,13 @@ class ReplicaApplyRun {
     }
   }
 
-  /** Full reconcile: for every payload provider, the defaults become the payload's exact set. */
+  /** A provider_settings row authorizes replacing that provider's complete plugin default set. */
   private applyProviderPluginDefaults(
     rows: ProjectReplicaTables['provider_plugin_defaults'],
   ): void {
+    const homeOwnedProviders = new Set(
+      this.tables.provider_settings?.map((row) => row.providerName),
+    );
     const byProvider = new Map<string, { id: string; plugins: Set<string> }>();
     for (const provider of this.tables.providers) {
       const targetId = this.providerIdMap.get(provider.id);
@@ -780,6 +807,7 @@ class ReplicaApplyRun {
           'provider is not in the payload',
         );
       }
+      if (!homeOwnedProviders.has(row.providerName)) continue;
       entry.plugins.add(row.plugin_id);
       this.upsertAll(
         'provider_plugin_defaults',
@@ -797,6 +825,7 @@ class ReplicaApplyRun {
       );
     }
     for (const [providerName, entry] of byProvider) {
+      if (!homeOwnedProviders.has(providerName)) continue;
       for (const { plugin_id } of this.all<{ plugin_id: string }>(
         'SELECT plugin_id FROM provider_plugin_defaults WHERE provider_id = ?',
         entry.id,

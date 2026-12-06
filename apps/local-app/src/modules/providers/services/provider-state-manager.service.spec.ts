@@ -42,6 +42,7 @@ function makeProvider(overrides: Partial<Provider> = {}): Provider {
     mcpRegisteredAt: null,
     autoCompactThreshold: null,
     claudeLaunchSettingsJson: DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON,
+    vmOwned: false,
     env: null,
     createdAt: '2024-01-01T00:00:00Z',
     updatedAt: '2024-01-01T00:00:00Z',
