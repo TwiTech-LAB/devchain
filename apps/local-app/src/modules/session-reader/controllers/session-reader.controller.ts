@@ -9,6 +9,7 @@ import {
   OnModuleInit,
   UseInterceptors,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { SessionReaderService } from '../services/session-reader.service';
 import { encodeParseCursor } from '../services/transcript-cursor';
@@ -134,6 +135,13 @@ export class SessionReaderController implements OnModuleInit {
    * Returns full parsed session (messages + metrics).
    */
   @Get(':id/transcript')
+  @ApiContract({
+    id: 'sessions.get-transcript',
+    summary: 'Read a session transcript with an optional tool result length limit.',
+    effect: 'read',
+    routing: 'project',
+    query: TranscriptQuerySchema,
+  })
   async getTranscript(@Param('id') id: string, @Query('maxToolResultLength') maxLen?: string) {
     logger.info({ sessionId: id, maxToolResultLength: maxLen }, 'GET /api/sessions/:id/transcript');
 
@@ -249,6 +257,12 @@ export class SessionReaderController implements OnModuleInit {
    * Returns metrics only.
    */
   @Get(':id/transcript/summary')
+  @ApiContract({
+    id: 'sessions.get-transcript-summary',
+    summary: 'Get the summary and metrics for a session transcript.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getTranscriptSummary(@Param('id') id: string) {
     logger.info({ sessionId: id }, 'GET /api/sessions/:id/transcript/summary');
 
@@ -266,6 +280,13 @@ export class SessionReaderController implements OnModuleInit {
    * Returns metadata and optional pages from one parsed session.
    */
   @Get(':id/transcript/index')
+  @ApiContract({
+    id: 'sessions.get-transcript-index',
+    summary: 'Get the transcript index or a window of chunk references.',
+    effect: 'read',
+    routing: 'project',
+    query: IndexQuerySchema,
+  })
   @UseInterceptors(TranscriptJsonInterceptor)
   async getTranscriptIndex(
     @Param('id') id: string,
@@ -311,6 +332,13 @@ export class SessionReaderController implements OnModuleInit {
    * Returns paginated UnifiedChunk[] with cursor-stable chunk IDs.
    */
   @Get(':id/transcript/chunks')
+  @ApiContract({
+    id: 'sessions.list-transcript-chunks',
+    summary: 'Read a page of transcript chunks from an optional cursor.',
+    effect: 'read',
+    routing: 'project',
+    query: ChunksQuerySchema,
+  })
   @UseInterceptors(TranscriptJsonInterceptor)
   async getTranscriptChunks(
     @Param('id') id: string,
@@ -351,6 +379,12 @@ export class SessionReaderController implements OnModuleInit {
    * Returns a single UnifiedChunk by chunk ID.
    */
   @Get(':id/transcript/chunks/:chunkId')
+  @ApiContract({
+    id: 'sessions.get-transcript-chunk',
+    summary: 'Read one transcript chunk by ID.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getTranscriptChunk(@Param('id') id: string, @Param('chunkId') chunkId: string) {
     logger.info({ sessionId: id, chunkId }, 'GET /api/sessions/:id/transcript/chunks/:chunkId');
 
@@ -374,6 +408,13 @@ export class SessionReaderController implements OnModuleInit {
    * Used for cursor-mismatch recovery in the WS push-delta protocol.
    */
   @Get(':id/transcript/tail')
+  @ApiContract({
+    id: 'sessions.get-transcript-tail',
+    summary: 'Read transcript changes after a cursor.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({ since: z.string().min(1) }),
+  })
   @UseInterceptors(TranscriptJsonInterceptor)
   async getTranscriptTail(@Param('id') id: string, @Query('since') since?: string) {
     logger.info({ sessionId: id, since }, 'GET /api/sessions/:id/transcript/tail');
@@ -410,6 +451,12 @@ export class SessionReaderController implements OnModuleInit {
    * Returns the full, untruncated tool result for a specific tool call.
    */
   @Get(':id/transcript/tool-result/:toolCallId')
+  @ApiContract({
+    id: 'sessions.get-transcript-tool-result',
+    summary: 'Read the full result of a transcript tool call.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getTranscriptToolResult(@Param('id') id: string, @Param('toolCallId') toolCallId: string) {
     logger.info(
       { sessionId: id, toolCallId },

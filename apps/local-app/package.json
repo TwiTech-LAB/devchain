@@ -5,8 +5,8 @@
   "description": "Devchain Local App - NestJS + Vite SSR + React (internal workspace, not published)",
   "main": "dist/main.js",
   "scripts": {
-    "prebuild": "pnpm check:journal && pnpm --filter @devchain/proxmox-client build && rimraf dist",
-    "build": "nest build && vite build && cp -r templates dist/templates",
+    "prebuild": "pnpm check:journal && pnpm --filter @devchain/proxmox-client build && pnpm --filter devchain-operator-helper build && rimraf dist",
+    "build": "nest build && cp ../../packages/operator-helper/dist/helper-install-pins.json dist/modules/operator-mcp/ && vite build && cp -r templates dist/templates",
     "check:journal": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/validate-journal.ts",
     "pricing:update": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/fetch-pricing-data.ts",
     "madge:check": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/check-cycles.ts",
@@ -14,17 +14,20 @@
     "format": "prettier --write \"src/**/*.ts\" \"src/**/*.tsx\"",
     "start": "node dist/main",
     "dev": "concurrently -n \"api,ui\" -c \"bgBlue.bold,bgMagenta.bold\" \"pnpm dev:api\" \"pnpm dev:ui\"",
+    "predev:api": "pnpm --filter devchain-operator-helper build",
     "dev:api": "nest start --watch",
     "dev:ui": "vite --port 5175 --host 127.0.0.1 --open",
+    "predev:debug": "pnpm predev:api",
     "dev:debug": "nest start --debug --watch",
     "preview:ui": "vite preview --host 127.0.0.1 --port 5176",
     "lint": "eslint \"{src,test}/**/*.{ts,tsx}\" --max-warnings=0",
     "lint:fix": "eslint \"{src,test}/**/*.{ts,tsx}\" --fix",
     "typecheck:test": "cross-env NODE_OPTIONS=--max-old-space-size=4096 tsc --noEmit --incremental false -p tsconfig.eslint.json",
-    "test": "node scripts/test-queue.mjs --selectProjects backend-unit backend-integration ui cli-helpers e2e --maxWorkers=75% --workerIdleMemoryLimit=2GB",
+    "test": "node scripts/test-queue.mjs test",
+    "test:affected": "node scripts/test-queue.mjs test:affected",
     "test:watch": "cross-env NODE_ENV=test jest --watch --maxWorkers=75%",
-    "test:cov": "node scripts/test-queue.mjs --coverage --selectProjects backend-unit backend-integration ui cli-helpers --maxWorkers=75% --workerIdleMemoryLimit=512MB",
-    "test:cov:full": "node scripts/test-queue.mjs --coverage --runInBand",
+    "test:cov": "node scripts/test-queue.mjs test:cov",
+    "test:cov:full": "node scripts/test-queue.mjs test:cov:full",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "test:ui": "playwright test",
@@ -32,12 +35,12 @@
     "test:ui:ci": "playwright test --reporter=github",
     "smoke:xterm6": "node scripts/xterm6-browser-smoke.mjs",
     "test:external": "cross-env NODE_ENV=test jest --selectProjects external-integration --runInBand",
-    "test:full": "node scripts/test-queue.mjs --maxWorkers=50% --workerIdleMemoryLimit=512MB",
-    "test:lowmem": "node scripts/test-queue.mjs --maxWorkers=4",
-    "test:queue": "node --test scripts/test-queue.test.mjs",
+    "test:full": "node scripts/test-queue.mjs test:full",
+    "test:lowmem": "node scripts/test-queue.mjs test:lowmem",
+    "test:queue": "node --test scripts/test-queue.test.mjs scripts/test-affected.test.mjs scripts/test-queue.integration.test.mjs",
     "test:integration": "jest --runInBand --testPathPatterns=storage/local",
     "test:health-report": "pnpm test:health-report:generate && pnpm test:health-report:render",
-    "test:health-report:generate": "node scripts/test-queue.mjs --selectProjects backend-unit backend-integration ui cli-helpers --coverage --json --outputFile=reports/.jest-results.json --coverageReporters=json-summary",
+    "test:health-report:generate": "node scripts/test-queue.mjs test:health-report:generate",
     "test:health-report:render": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/test-health-report.ts --results reports/.jest-results.json --coverage coverage/coverage-summary.json",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
@@ -49,7 +52,8 @@
     "@devchain/shared": "workspace:*",
     "@fastify/http-proxy": "9.5.0",
     "@fastify/send": "2.1.0",
-    "@modelcontextprotocol/sdk": "1.20.1",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
     "@multiavatar/multiavatar": "1.0.7",
     "@napi-rs/keyring": "2.1.2",
     "@nestjs/common": "^10.3.3",
@@ -130,9 +134,11 @@
     "undici": "5.29.0",
     "ws": "8.20.0",
     "yaml": "2.8.4",
-    "zod": "^3.22.4"
+    "zod": "^3.22.4",
+    "zod-to-json-schema": "3.25.2"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
     "@nestjs/cli": "^10.3.2",
     "@nestjs/schematics": "^10.1.1",
     "@nestjs/testing": "^10.3.3",
@@ -234,7 +240,7 @@
           "\\.external\\.",
           "\\.e2e\\."
         ],
-        "testEnvironment": "node",
+        "testEnvironment": "<rootDir>/../test/jest-node-environment.cjs",
         "setupFilesAfterEnv": [
           "<rootDir>/test-setup-node.ts"
         ],
@@ -251,11 +257,12 @@
       {
         "displayName": "backend-integration",
         "rootDir": "src",
+        "sandboxInjectedGlobals": ["Object", "Array", "Number", "String", "Math", "Symbol", "JSON", "Reflect", "Boolean"],
         "testMatch": [
           "<rootDir>/modules/**/*.integration.spec.ts",
           "<rootDir>/common/**/*.integration.spec.ts"
         ],
-        "testEnvironment": "node",
+        "testEnvironment": "<rootDir>/../test/jest-node-environment.cjs",
         "setupFilesAfterEnv": [
           "<rootDir>/test-setup-node.ts"
         ],

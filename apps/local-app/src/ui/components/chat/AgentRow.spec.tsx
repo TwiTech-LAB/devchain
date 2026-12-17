@@ -124,10 +124,9 @@ function renderAgentRow(overrides: Partial<React.ComponentProps<typeof AgentRow>
 describe('AgentRow', () => {
   it.each(['busy', 'idle'] as const)('renders %s online activity', (activityState) => {
     const busy = activityState === 'busy';
-    const { container } = renderAgentRow(
-      busy ? {} : { activityState, currentActivityTitle: null, activityBadge: undefined },
-    );
+    const { container } = renderAgentRow(busy ? {} : { activityState, activityBadge: undefined });
     expect(screen.getByLabelText('Open terminal for Alpha (online)')).toBeInTheDocument();
+    expect(screen.getByText('Reviewing code')).toBeInTheDocument();
     const icon = screen.getByTitle('Provider: Claude (online)');
     if (busy) {
       expect(screen.getByText('Busy 10s')).toBeInTheDocument();
@@ -138,7 +137,6 @@ describe('AgentRow', () => {
         'animate-busy-halo',
       );
       expect(icon.querySelector('img')).not.toHaveClass('grayscale');
-      expect(screen.getByText('Reviewing code')).toBeInTheDocument();
       expect(screen.queryByText('Alpha (Sonnet)')).not.toBeInTheDocument();
       expect(screen.getByText('Sonnet')).toHaveClass('text-muted-foreground');
       expect(container.querySelector('svg.lucide-circle')).toBeNull();

@@ -10,6 +10,7 @@ type SkillsTabValue = 'skills' | 'stats';
 
 export function SkillsPage() {
   const [activeTab, setActiveTab] = useState<SkillsTabValue>('skills');
+  const [toolbarTarget, setToolbarTarget] = useState<HTMLDivElement | null>(null);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -19,43 +20,37 @@ export function SkillsPage() {
   }, [activeTab]);
 
   return (
-    <div className="container py-6 space-y-6">
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold">Skills</h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            Browse skills, enable or disable them per project, and inspect usage trends.
-          </p>
-        </div>
-        <SourcesPopover />
-      </div>
-
+    <>
       <Tabs
         value={activeTab}
         onValueChange={(value) => setActiveTab(value as SkillsTabValue)}
-        className="space-y-4"
+        className="flex h-full min-h-0 flex-col gap-3"
       >
-        <TabsList className="grid w-full max-w-md grid-cols-2">
-          <TabsTrigger value="skills" className="gap-2">
-            <Sparkles className="h-4 w-4" />
-            Skills
-          </TabsTrigger>
-          <TabsTrigger value="stats" className="gap-2">
-            <BarChart3 className="h-4 w-4" />
-            Stats
-          </TabsTrigger>
-        </TabsList>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <TabsList aria-label="Skill views">
+            <TabsTrigger value="skills" className="gap-1 px-1.5 sm:gap-2 sm:px-3">
+              <Sparkles className="h-4 w-4" />
+              Skills
+            </TabsTrigger>
+            <TabsTrigger value="stats" className="gap-1 px-1.5 sm:gap-2 sm:px-3">
+              <BarChart3 className="h-4 w-4" />
+              Stats
+            </TabsTrigger>
+          </TabsList>
+          <SourcesPopover />
+          <div ref={setToolbarTarget} className="contents" />
+        </div>
 
-        <TabsContent value="skills" className="space-y-4">
-          <SkillsListTab onSelectSkill={setSelectedSkillId} />
+        <TabsContent value="skills" className="mt-0 min-h-40 flex-1">
+          <SkillsListTab toolbarTarget={toolbarTarget} onSelectSkill={setSelectedSkillId} />
         </TabsContent>
 
-        <TabsContent value="stats">
+        <TabsContent value="stats" className="mt-0">
           <SkillsStatsTab />
         </TabsContent>
       </Tabs>
 
       <SkillDetailDrawer skillId={selectedSkillId} onClose={() => setSelectedSkillId(null)} />
-    </div>
+    </>
   );
 }

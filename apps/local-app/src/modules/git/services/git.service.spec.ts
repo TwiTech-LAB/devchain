@@ -5,6 +5,11 @@ import { ValidationError, IOError } from '../../../common/errors/error-types';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import {
+  createMockTrack,
+  createMockTrackWorktree,
+  createTrackCheckoutFixture,
+} from '../../../../test/factories/track';
 import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
 import { FakeProcessExecutor } from '../../terminal/services/process-executor/fake-process-executor';
 
@@ -18,11 +23,23 @@ jest.mock('fs', () => ({
 const mockExistsSync = existsSync as jest.MockedFunction<typeof existsSync>;
 const mockStatSync = statSync as jest.MockedFunction<typeof statSync>;
 
+const gitCommand = [
+  'git',
+  '-c',
+  'core.quotePath=false',
+  '-c',
+  'diff.noprefix=false',
+  '-c',
+  'diff.mnemonicPrefix=false',
+];
+
 describe('GitService', () => {
   let service: GitService;
   let fakeExecutor: FakeProcessExecutor;
   let mockStorage: {
     getProject: jest.Mock;
+    getTrack: jest.Mock;
+    listWorktrees: jest.Mock;
   };
 
   const mockProject = {
@@ -34,6 +51,8 @@ describe('GitService', () => {
   beforeEach(async () => {
     mockStorage = {
       getProject: jest.fn().mockResolvedValue(mockProject),
+      getTrack: jest.fn(),
+      listWorktrees: jest.fn(),
     };
 
     fakeExecutor = new FakeProcessExecutor();
@@ -104,45 +123,45 @@ describe('GitService', () => {
     {
       name: 'resolveRef',
       invoke: (ref: string) => service.resolveRef('project-1', ref),
-      argv: (ref: string) => [['git', 'rev-parse', ref]],
+      argv: (ref: string) => [[...gitCommand, 'rev-parse', ref]],
     },
     {
       name: 'listCommits',
       invoke: (ref: string) => service.listCommits('project-1', { ref }),
       argv: (ref: string) => [
-        ['git', 'log', '--format=%H%x00%s%x00%an%x00%ae%x00%aI', '-n50', ref],
+        [...gitCommand, 'log', '--format=%H%x00%s%x00%an%x00%ae%x00%aI', '-n50', ref],
       ],
     },
     {
       name: 'getDiff base',
       invoke: (ref: string) => service.getDiff('project-1', ref, 'HEAD'),
-      argv: (ref: string) => [['git', 'diff', ref, 'HEAD']],
+      argv: (ref: string) => [[...gitCommand, 'diff', ref, 'HEAD']],
     },
     {
       name: 'getDiff head',
       invoke: (ref: string) => service.getDiff('project-1', 'HEAD', ref),
-      argv: (ref: string) => [['git', 'diff', 'HEAD', ref]],
+      argv: (ref: string) => [[...gitCommand, 'diff', 'HEAD', ref]],
     },
     {
       name: 'getChangedFiles base',
       invoke: (ref: string) => service.getChangedFiles('project-1', ref, 'HEAD'),
       argv: (ref: string) => [
-        ['git', 'diff', '--numstat', ref, 'HEAD'],
-        ['git', 'diff', '--name-status', ref, 'HEAD'],
+        [...gitCommand, 'diff', '--numstat', ref, 'HEAD'],
+        [...gitCommand, 'diff', '--name-status', ref, 'HEAD'],
       ],
     },
     {
       name: 'getChangedFiles head',
       invoke: (ref: string) => service.getChangedFiles('project-1', 'HEAD', ref),
       argv: (ref: string) => [
-        ['git', 'diff', '--numstat', 'HEAD', ref],
-        ['git', 'diff', '--name-status', 'HEAD', ref],
+        [...gitCommand, 'diff', '--numstat', 'HEAD', ref],
+        [...gitCommand, 'diff', '--name-status', 'HEAD', ref],
       ],
     },
     {
       name: 'getFileContent',
       invoke: (ref: string) => service.getFileContent('project-1', ref, 'src/index.ts'),
-      argv: (ref: string) => [['git', 'show', `${ref}:src/index.ts`]],
+      argv: (ref: string) => [[...gitCommand, 'show', `${ref}:src/index.ts`]],
     },
   ])('$name ref admission', ({ invoke, argv }) => {
     beforeEach(() => mockExistsSync.mockReturnValue(true));
@@ -169,7 +188,7 @@ describe('GitService', () => {
     mockExistsSync.mockReturnValue(true);
     await service.listCommits('project-1');
     expect(fakeExecutor.calls.map((call) => call.argv)).toEqual([
-      ['git', 'log', '--format=%H%x00%s%x00%an%x00%ae%x00%aI', '-n50', 'HEAD'],
+      [...gitCommand, 'log', '--format=%H%x00%s%x00%an%x00%ae%x00%aI', '-n50', 'HEAD'],
     ]);
   });
 
@@ -259,40 +278,83 @@ describe('GitService', () => {
   });
 
   describe('getWorkingTreeData', () => {
+    const checkout = createTrackCheckoutFixture();
+    const track = createMockTrack({ projectId: mockProject.id });
+    async function registerCheckout() {
+      const path = await checkout.create();
+      mockStorage.getTrack.mockResolvedValue(track);
+      mockStorage.listWorktrees.mockResolvedValue([createMockTrackWorktree(track, path)]);
+      return path;
+    }
+
+    afterEach(() => checkout.cleanup());
+
     beforeEach(() => {
       mockExistsSync.mockReturnValue(true);
       mockStatSync.mockReturnValue({ size: 1000 } as ReturnType<typeof statSync>);
     });
 
-    it('should return combined changes and diff with single git ls-files call', async () => {
-      fakeExecutor.enqueueResponse(
-        { type: 'success', stdout: '10\t5\tsrc/file1.ts\n' }, // staged numstat
-        { type: 'success', stdout: 'M\tsrc/file1.ts\n' }, // staged name-status
-        { type: 'success', stdout: 'diff --git a/staged.ts b/staged.ts\n...\n' }, // staged diff
-        { type: 'success', stdout: '3\t2\tsrc/file2.ts\n' }, // unstaged numstat
-        { type: 'success', stdout: 'M\tsrc/file2.ts\n' }, // unstaged name-status
-        { type: 'success', stdout: 'diff --git a/unstaged.ts b/unstaged.ts\n...\n' }, // unstaged diff
-        { type: 'success', stdout: 'new-file.ts\n' }, // ls-files --others
-        { type: 'success', stdout: '10\t0\tnew-file.ts\n' }, // binary check
-        { type: 'failure', exitCode: 1, stdout: 'diff --git a/new-file.ts b/new-file.ts\n...\n' }, // diff --no-index (exit 1)
+    it.each(['Main', 'track'])(
+      'reads %s with one ls-files call and no optional locks',
+      async (scope) => {
+        const cwd = scope === 'track' ? await registerCheckout() : mockProject.rootPath;
+        fakeExecutor.enqueueResponse(
+          { type: 'success', stdout: '10\t5\tsrc/file1.ts\n' }, // staged numstat
+          { type: 'success', stdout: 'M\tsrc/file1.ts\n' }, // staged name-status
+          { type: 'success', stdout: 'diff --git a/staged.ts b/staged.ts\n...\n' }, // staged diff
+          { type: 'success', stdout: '3\t2\tsrc/file2.ts\n' }, // unstaged numstat
+          { type: 'success', stdout: 'M\tsrc/file2.ts\n' }, // unstaged name-status
+          { type: 'success', stdout: 'diff --git a/unstaged.ts b/unstaged.ts\n...\n' }, // unstaged diff
+          { type: 'success', stdout: 'new-file.ts\n' }, // ls-files --others
+          { type: 'success', stdout: '10\t0\tnew-file.ts\n' }, // binary check
+          { type: 'failure', exitCode: 1, stdout: 'diff --git a/new-file.ts b/new-file.ts\n...\n' }, // diff --no-index (exit 1)
+        );
+
+        const result = await service.getWorkingTreeData(
+          'project-1',
+          'all',
+          scope === 'track' ? track.id : undefined,
+        );
+
+        // Verify changes
+        expect(result.changes.staged).toHaveLength(1);
+        expect(result.changes.staged[0].path).toBe('src/file1.ts');
+        expect(result.changes.unstaged).toHaveLength(1);
+        expect(result.changes.unstaged[0].path).toBe('src/file2.ts');
+        expect(result.changes.untracked).toEqual(['new-file.ts']);
+
+        // Verify diff contains all parts
+        expect(result.diff).toContain('staged.ts');
+        expect(result.diff).toContain('unstaged.ts');
+        expect(result.diff).toContain('new-file.ts');
+        expect(fakeExecutor.calls).toHaveLength(9);
+        for (const call of fakeExecutor.calls) {
+          expect(call.cwd).toBe(cwd);
+          expect(call.env?.GIT_OPTIONAL_LOCKS).toBe('0');
+          expect(call.env?.PATH).toBe(process.env.PATH);
+          expect(call.env?.HOME).toBe(process.env.HOME);
+        }
+
+        // Verify ls-files was called only ONCE
+        const lsFilesCalls = fakeExecutor.calls.filter((call) => call.argv.includes('ls-files'));
+        expect(lsFilesCalls).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      ['unstaged diff', 3],
+      ['untracked list', 6],
+      ['binary check', 7],
+      ['untracked diff', 8],
+    ] as const)('propagates a track Git error during the %s', async (_, failedCall) => {
+      await registerCheckout();
+      for (let i = 0; i < failedCall; i++) {
+        fakeExecutor.enqueueResponse({ type: 'success', stdout: i === 6 ? 'new-file.ts\n' : '' });
+      }
+      fakeExecutor.enqueueResponse({ type: 'failure', exitCode: 128 });
+      await expect(service.getWorkingTreeData(mockProject.id, 'all', track.id)).rejects.toThrow(
+        IOError,
       );
-
-      const result = await service.getWorkingTreeData('project-1');
-
-      // Verify changes
-      expect(result.changes.staged).toHaveLength(1);
-      expect(result.changes.staged[0].path).toBe('src/file1.ts');
-      expect(result.changes.unstaged).toHaveLength(1);
-      expect(result.changes.unstaged[0].path).toBe('src/file2.ts');
-      expect(result.changes.untracked).toEqual(['new-file.ts']);
-
-      // Verify diff contains all parts
-      expect(result.diff).toContain('staged.ts');
-      expect(result.diff).toContain('unstaged.ts');
-
-      // Verify ls-files was called only ONCE
-      const lsFilesCalls = fakeExecutor.calls.filter((call) => call.argv.includes('ls-files'));
-      expect(lsFilesCalls).toHaveLength(1);
     });
 
     it('should handle filter=staged without calling ls-files', async () => {
@@ -455,7 +517,7 @@ describe('GitService', () => {
       const result = await service.getCommitDiff('project-1', 'abc1234');
 
       expect(result).toContain('diff --git');
-      expect(fakeExecutor.calls[0].argv).toEqual(['git', 'show', 'abc1234', '--format=']);
+      expect(fakeExecutor.calls[0].argv).toEqual([...gitCommand, 'show', 'abc1234', '--format=']);
     });
 
     it('should throw ValidationError for invalid SHA format', async () => {
@@ -656,7 +718,7 @@ describe('GitService', () => {
         minor: 43,
         patch: 0,
       });
-      expect(fakeExecutor.calls[0].argv).toEqual(['git', '--version']);
+      expect(fakeExecutor.calls[0].argv).toEqual([...gitCommand, '--version']);
     });
 
     it('throws IOError when the version output cannot be parsed', async () => {
@@ -729,11 +791,10 @@ describe('GitService', () => {
 
       await expect(service.refreshIndexFromHead('project-1')).resolves.toBeUndefined();
 
-      const argvs = fakeExecutor.calls.map((call) => call.argv.join(' '));
-      expect(argvs).toEqual([
-        'git rev-parse --verify --quiet HEAD^{commit}',
-        'git read-tree HEAD',
-        'git update-index --refresh',
+      expect(fakeExecutor.calls.map((call) => call.argv)).toEqual([
+        [...gitCommand, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'],
+        [...gitCommand, 'read-tree', 'HEAD'],
+        [...gitCommand, 'update-index', '--refresh'],
       ]);
     });
 

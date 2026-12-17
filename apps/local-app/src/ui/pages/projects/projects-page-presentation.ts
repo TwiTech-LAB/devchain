@@ -1,3 +1,4 @@
+import type { ProjectCheckoutInspection } from '@/modules/worktrees/worktrees.types';
 import type { RefObject } from 'react';
 import type { ProjectSetupWizardController } from '@/ui/hooks/useProjectSetupWizard';
 import type {
@@ -185,6 +186,7 @@ export interface ProjectsEditDialogModel {
 }
 
 export interface ProjectsDeleteDialogModel {
+  readonly refusal?: ProjectCheckoutInspection;
   readonly open: boolean;
   readonly projectName?: string;
   readonly onOpenChange: (open: boolean) => void;

@@ -20,9 +20,11 @@ import { ActiveSessionLookup } from '../../sessions/services/active-session-look
 import { TerminalKeyInputFacade } from '../../terminal/services/terminal-key-input/terminal-key-input.facade';
 import { MobileChatRpcService } from './mobile-chat-rpc.service';
 import { MobileBoardRpcService } from './mobile-board-rpc.service';
+import { MobileTrackRpcService } from './mobile-track-rpc.service';
 import { ViewportStreamerService } from './viewport-streamer.service';
 import { MobileRpcWorkspaceAccessService } from './mobile-rpc-workspace-access.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { OperatorHelperService } from '../../operator-mcp/operator-helper.service';
 import {
   TunnelHandlerService,
   E2EE_REQUIRE_SIGNED_ENROLLMENT_POLICY,
@@ -99,9 +101,11 @@ describe('E2EE enrollment RPC enforcement', () => {
           STORAGE_SERVICE,
           MobileChatRpcService,
           MobileBoardRpcService,
+          MobileTrackRpcService,
           ViewportStreamerService,
           TerminalKeyInputFacade,
           ActiveSessionLookup,
+          OperatorHelperService,
         ].map((provide) => ({ provide, useValue: {} })),
       ],
     }).compile();

@@ -7,6 +7,10 @@ import { join } from 'node:path';
 import { HostResolver } from '@devchain/shared';
 import { getEnvConfig } from '../../../../common/config/env.config';
 import { PreflightService, type PreflightResult } from '../../../core/services/preflight.service';
+import { AntigravityAdapter } from '../../../providers/adapters/antigravity.adapter';
+import { DevinAdapter } from '../../../providers/adapters/devin.adapter';
+import { ConfigFileMcpRegistrationAdapter } from '../../../providers/services/mcp-registration/config-file-mcp-registration.adapter';
+import { AntigravityMcpRegistrationAdapter } from '../../../providers/services/mcp-registration/antigravity-mcp-registration.adapter';
 import { CodexAdapter } from '../../../providers/adapters/codex.adapter';
 import { CopilotAdapter } from '../../../providers/adapters/copilot.adapter';
 import type { ProviderAdapter } from '../../../providers/adapters/provider-adapter.interface';
@@ -19,6 +23,8 @@ import { FakeProcessExecutor } from '../../../terminal/services/process-executor
 import { createProjectWriteGateStub } from '../../../storage/write-gate/testing/project-write-gate.stub';
 import { createMockProvider } from '../../../../../test/factories/provider';
 import { SessionProviderReadinessService } from './session-provider-readiness.service';
+
+jest.mock('node:os', () => ({ ...jest.requireActual('node:os'), homedir: () => process.env.HOME }));
 
 const logCalls: unknown[][] = [];
 jest.mock('../../../../common/logging/logger', () => ({
@@ -88,7 +94,12 @@ function createMcpStack(name: string, adapter: ProviderAdapter, binPath: string,
   };
   const cli = new CliMcpRegistrationAdapter(factory as never, new ChildProcessExecutor());
   const registration = new McpProviderRegistrationService(
-    new McpRegistrationPort(cli, {} as never, {} as never, factory as never),
+    new McpRegistrationPort(
+      cli,
+      new ConfigFileMcpRegistrationAdapter(factory as never, new FakeProcessExecutor()),
+      new AntigravityMcpRegistrationAdapter(factory as never),
+      factory as never,
+    ),
     cli,
     factory as never,
     storage as never,
@@ -219,6 +230,76 @@ describe('session provider readiness in the destination config environment (Code
         .sort()
         .map(async (name) => [name, await readFile(join(dir, name), 'utf-8')]),
     );
+
+  it('uses the per-launch override instead of repairing an unbound Codex registration on restore', async () => {
+    await stack.readiness.check(
+      {
+        provider: stack.provider,
+        project: { id: 'project-1', rootPath: project },
+        configId: 'config',
+        options: null,
+        configEnv: { CODEX_HOME: configHome },
+        providerEnv: null,
+        forkTrackId: 'fork',
+      },
+      { mode: 'restore', switching: true },
+    );
+    expect(await mcpStatuses(stack, runChecks)).toEqual(['pass']);
+    expect(await snapshot(configHome)).toEqual([]);
+  });
+
+  it.each([
+    ['agy', new AntigravityAdapter(undefined as never)],
+    ['devin', new DevinAdapter()],
+  ] as const)(
+    'repairs stale %s HTTP and damaged relay registrations and keeps ordinary launches usable',
+    async (name, adapter) => {
+      const current = createMcpStack(name, adapter, '/bin/sh', project);
+      const dir =
+        name === 'agy' ? join(root, 'home', '.gemini', 'config') : join(project, '.devin');
+      const config = join(dir, name === 'agy' ? 'mcp_config.json' : 'mcp_config.local.json');
+      await mkdir(dir, { recursive: true });
+      const user = { command: 'other', args: ['--keep'] };
+      const old =
+        name === 'agy' ? { serverUrl: endpoint() } : { url: endpoint(), transport: 'http' };
+      await writeFile(config, JSON.stringify({ mcpServers: { devchain: old, user } }));
+      const target = {
+        provider: current.provider,
+        project: { id: 'project-1', rootPath: project },
+        configId: 'config',
+        options: null,
+        configEnv: { HOME: join(root, 'home') },
+        providerEnv: null,
+        forkTrackId: 'fork',
+      };
+      const checks = jest.spyOn(current.preflight, 'runChecks');
+      const restore = () => current.readiness.check(target, { mode: 'restore', switching: true });
+      await restore();
+      expect(await mcpStatuses(current, checks)).toEqual(['warn', 'pass']);
+      const installed = join(root, 'home', '.devchain', 'mcp', 'session-mcp-relay.js');
+      expect(JSON.parse(await readFile(config, 'utf8'))).toEqual({
+        mcpServers: {
+          user,
+          devchain: {
+            command: process.execPath,
+            args: [installed, endpoint()],
+          },
+        },
+      });
+      await rm(installed);
+      await restore();
+      await readiness(current, project, target.configEnv);
+      expect(await mcpStatuses(current, checks)).toEqual(['warn', 'pass', 'warn', 'pass', 'pass']);
+      expect(
+        await current.registration.listRegistrations(current.provider, {
+          cwd: project,
+          env: target.configEnv,
+        }),
+      ).toMatchObject({
+        entries: [{ alias: 'devchain', endpoint: endpoint(), transport: 'stdio' }],
+      });
+    },
+  );
 
   it("checks, repairs and rechecks in the config's CODEX_HOME and leaves the default home", async () => {
     const defaultBefore = await snapshot(defaultHome);

@@ -1,14 +1,20 @@
 import { Body, Controller, Get, Headers, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
+import { ApiContract } from '../../../common/http/api-contract';
 import { IntegrationAdmissionGuard } from '../../../common/guards/integration-admission.guard';
 import { ValidationError } from '../../../common/errors/error-types';
 import type { IntegrationProvider } from '../../storage/models/domain.models';
-import { parseOrThrow as parseWithFallback } from '../../external-integrations/request-validation';
 import {
-  MAX_TIME_OPERATION_ID_LENGTH,
-  TIME_OPERATION_ID_PATTERN,
-} from '../../external-integrations/models/external-time-mutation.models';
+  connectionEpochHeaderSchema,
+  epochHeaders,
+  idempotencyKeyHeaderSchema,
+  parseOrThrow as parseWithFallback,
+  projectIdSchema,
+  projectQuerySchema,
+  timeMutationHeaders,
+} from '../../external-integrations/request-validation';
+import { MAX_TIME_OPERATION_ID_LENGTH } from '../../external-integrations/models/external-time-mutation.models';
 import {
   INTEGRATION_PROVIDER_IDS,
   MAX_REMOTE_TASK_ID_LENGTH,
@@ -29,7 +35,6 @@ import type {
 import { EpicEstimateLoggingService } from '../services/epic-estimate-logging.service';
 
 const providerSchema = z.enum(INTEGRATION_PROVIDER_IDS);
-const projectIdSchema = z.string().uuid('projectId must be a valid UUID.');
 const scopeKeySchema = z.string().trim().min(1).max(256);
 const remoteTaskIdSchema = z.string().trim().min(1).max(MAX_REMOTE_TASK_ID_LENGTH);
 const stateQuerySchema = z
@@ -38,17 +43,6 @@ const stateQuerySchema = z
     scopeKey: scopeKeySchema,
   })
   .strict();
-/** Connection epoch precondition: the generation the caller acts against. */
-const connectionEpochHeaderSchema = z
-  .string()
-  .trim()
-  .regex(/^\d{1,10}$/, 'Invalid connection epoch')
-  .transform(Number);
-const idempotencyKeyHeaderSchema = z
-  .string()
-  .trim()
-  .regex(TIME_OPERATION_ID_PATTERN, 'Invalid idempotency key')
-  .max(MAX_TIME_OPERATION_ID_LENGTH);
 const operationIdPathSchema = z.string().trim().min(1).max(MAX_TIME_OPERATION_ID_LENGTH);
 const timeZoneSchema = z.string().trim().min(1).max(128);
 const nonnegativeIntegerSchema = z.number().int().min(0);
@@ -146,6 +140,17 @@ export class ExternalEstimateLogController {
   constructor(private readonly estimateLogging: EpicEstimateLoggingService) {}
 
   @Get(':provider/tasks/:taskId/estimate-log-state')
+  @ApiContract({
+    id: 'integrations.check-estimate-state',
+    summary:
+      'Reconcile a settled pending operation of a linked task and return its estimate checkpoint.',
+    effect: 'write',
+    routing: 'home',
+    query: stateQuerySchema,
+    headers: epochHeaders,
+    description:
+      'Send x-devchain-connection-epoch with the connection generation you read. This operation can persist a settled checkpoint.',
+  })
   @ApiOperation({
     summary: 'Read the durable incremental-estimate checkpoint of a linked remote task',
     description:
@@ -181,6 +186,16 @@ export class ExternalEstimateLogController {
   }
 
   @Put(':provider/tasks/:taskId/estimate-log-state')
+  @ApiContract({
+    id: 'integrations.set-estimate-state',
+    summary: 'Set the logged estimate checkpoint for a linked remote task.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: setInputSchema,
+    headers: epochHeaders,
+    description: 'Send x-devchain-connection-epoch with the connection generation you read.',
+  })
   @ApiOperation({
     summary: 'Set the logged estimate checkpoint for bootstrap and correction',
     description:
@@ -215,6 +230,18 @@ export class ExternalEstimateLogController {
   }
 
   @Post(':provider/tasks/:taskId/estimate-time-entries')
+  @ApiContract({
+    id: 'integrations.log-estimate-time',
+    summary:
+      'Log the unlogged dated estimate delta on a linked task via bounded remote time entries.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: createInputSchema,
+    headers: timeMutationHeaders,
+    description:
+      'Send x-devchain-connection-epoch with the connection generation you read. The idempotency-key identifies this write so an exact repeat can return its recorded result. If the answer is lost, resend the same key with the same inputs. Use new keys only for new writes. The key must match the requestKey in the body. Read the checkpoint to reconcile a lost answer.',
+  })
   @ApiOperation({
     summary: 'Log only the unlogged dated estimate delta in bounded sequential entries',
     description:
@@ -277,6 +304,17 @@ export class ExternalEstimateLogController {
   }
 
   @Post(':provider/tasks/:taskId/estimate-time-operations/:operationId/resolve')
+  @ApiContract({
+    id: 'integrations.resolve-estimate-operation',
+    summary: 'Verify or explicitly resolve a pending estimate time operation.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: resolveInputSchema,
+    headers: timeMutationHeaders,
+    description:
+      'Send x-devchain-connection-epoch with the connection generation you read. Send the pending operation ID as idempotency-key. Reuse it if the answer is lost and check the checkpoint for the settled state.',
+  })
   @ApiOperation({
     summary: 'Verify or explicitly resolve the pending estimate operation',
     description:
@@ -332,6 +370,17 @@ export class ExternalEstimateLogController {
   }
 
   @Post(':provider/tasks/:taskId/estimate-log-legacy-assignment')
+  @ApiContract({
+    id: 'integrations.assign-legacy-estimate',
+    summary:
+      'Assign an unowned legacy estimate checkpoint and its dated ledger to the selected project.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: assignLegacyInputSchema,
+    headers: epochHeaders,
+    description: 'Send x-devchain-connection-epoch with the connection generation you read.',
+  })
   @ApiOperation({
     summary: 'Assign previous unassigned logged time to this project',
     description:

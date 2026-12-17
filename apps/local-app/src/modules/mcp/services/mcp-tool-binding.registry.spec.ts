@@ -57,7 +57,7 @@ function minimalRuntime(overrides: Partial<McpBindingRuntime> = {}): McpBindingR
       data: {
         type: 'agent',
         session: { id: SESSION_ID, agentId: AGENT_ID, status: 'running', startedAt: '' },
-        agent: { id: AGENT_ID, name: 'Coder', projectId: PROJECT_ID },
+        agent: { id: AGENT_ID, name: 'Coder', projectId: PROJECT_ID, trackId: null },
         project: { id: PROJECT_ID, name: 'Project', rootPath: '/project' },
       },
     }),
@@ -70,12 +70,12 @@ describe('McpToolBindingRegistry composition', () => {
     jest.restoreAllMocks();
   });
 
-  it('publishes thirteen groups and fifty-three unique executable names with exact metadata parity', () => {
+  it('publishes fourteen groups and fifty-six unique executable names with exact metadata parity', () => {
     const names = allBindingDefinitions.map((definition) => definition.name);
 
-    expect(allBindingGroups).toHaveLength(13);
-    expect(names).toHaveLength(53);
-    expect(new Set(names).size).toBe(53);
+    expect(allBindingGroups).toHaveLength(14);
+    expect(names).toHaveLength(56);
+    expect(new Set(names).size).toBe(56);
     expect(new Set(names)).toEqual(new Set(allMetadata.map((metadata) => metadata.name)));
   });
 

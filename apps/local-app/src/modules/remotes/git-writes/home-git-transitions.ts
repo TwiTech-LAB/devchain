@@ -23,6 +23,7 @@ export interface HomeGitTransitionContext {
 }
 
 export interface HomeGitStepDownContext extends HomeGitTransitionContext {
+  runInTarget?: (work: () => Promise<void>) => Promise<void>;
   preserveSuperseded?: boolean;
   startedAt?: number;
   /** Called after Git settles, while upkeep is still locked out and before caching the owner. */

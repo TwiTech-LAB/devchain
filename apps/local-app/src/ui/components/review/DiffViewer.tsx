@@ -1,6 +1,13 @@
+import { useReviewHold } from './ReviewHold';
 import { useState, useMemo, useCallback, useEffect, useRef, ReactNode, memo } from 'react';
 import { parseDiff, Diff, Hunk, tokenize, markEdits, getChangeKey } from 'react-diff-view';
-import type { ChangeData, HunkData, GutterOptions, ChangeEventArgs } from 'react-diff-view';
+import type {
+  ChangeData,
+  FileData,
+  HunkData,
+  GutterOptions,
+  ChangeEventArgs,
+} from 'react-diff-view';
 // @ts-expect-error refractor has ESM-only exports that don't resolve under moduleResolution: node
 import { refractor } from 'refractor';
 import 'react-diff-view/style/index.css';
@@ -41,6 +48,7 @@ export interface DiffViewerProps {
   onViewTypeChange: (viewType: ViewType) => void;
   // Comment-related props
   projectId?: string;
+  trackId?: string;
   comments?: ReviewComment[];
   onAddComment?: (
     lineStart: number,
@@ -49,7 +57,7 @@ export interface DiffViewerProps {
     content: string,
     commentType: CommentType,
     targetAgentIds?: string[],
-  ) => Promise<void>;
+  ) => Promise<void | 'interrupted'>;
   onReplyToComment?: (commentId: string, content: string) => Promise<void>;
   /** Callback when resolving a comment */
   onResolveComment?: (
@@ -72,7 +80,6 @@ export interface DiffViewerProps {
   getSessionForAgent?: (agentId: string) => ActiveSession | null;
   /** Callback to open terminal for a session */
   onOpenTerminal?: (session: ActiveSession) => void;
-  /** File info for the selected file (used for empty state messaging) */
   fileInfo?: ChangedFile;
   /** Currently selected/highlighted comment ID for navigation */
   selectedCommentId?: string | null;
@@ -166,34 +173,11 @@ function ErrorMessage({ message }: { message: string }) {
   );
 }
 
-interface EmptyDiffMessageProps {
-  fileInfo?: ChangedFile;
-}
-
-function EmptyDiffMessage({ fileInfo }: EmptyDiffMessageProps) {
-  // Detect untracked file: status is 'added' with no additions/deletions in the file info
-  // (meaning the file was added to changedFiles list but has no patch in the diff)
-  const isUntrackedWithoutPatch =
-    fileInfo?.status === 'added' && fileInfo?.additions === 0 && fileInfo?.deletions === 0;
-
-  if (isUntrackedWithoutPatch) {
-    return (
-      <div className="flex flex-col items-center justify-center h-full text-muted-foreground p-8">
-        <FileCode className="h-12 w-12 mb-4" />
-        <p className="text-lg font-medium mb-2">New file</p>
-        <p className="text-sm text-center max-w-md">
-          This is an untracked file. The diff content may not be available if the file is binary,
-          too large, or was skipped during diff generation.
-        </p>
-      </div>
-    );
-  }
-
+function EmptyDiffMessage() {
   return (
     <div className="flex flex-col items-center justify-center h-full text-muted-foreground p-8">
       <FileCode className="h-12 w-12 mb-4" />
-      <p className="text-lg font-medium mb-2">No changes</p>
-      <p className="text-sm text-center">This file has no visible changes.</p>
+      <p className="text-lg font-medium">No diff is available for this file</p>
     </div>
   );
 }
@@ -349,16 +333,68 @@ const LazyHunk = memo(function LazyHunk({
   );
 });
 
-export function DiffViewer({
-  diff,
+// Git ends a header path that holds a space with a tab. Spaces belong to the name.
+const headerPath = (path: string) => path.replace(/\t$/, '');
+
+/**
+ * The side of a patch that names `path`. A rename or a copy names its source on the old side,
+ * but that content now belongs to the destination. Only a deletion owns its old path, so a new
+ * file at the source path never gets the patch of the moved file.
+ */
+function ownerSide(file: FileData, path: string): 'new' | 'old' | null {
+  const newPath = headerPath(file.newPath);
+  if (newPath === path) return 'new';
+  if (newPath === '/dev/null' && headerPath(file.oldPath) === path) return 'old';
+  return null;
+}
+
+/**
+ * The patch of the selected change. A deleted change takes the deletion of its path, any other
+ * change the patch that writes its path. The other side is used only when the preferred side
+ * has no patch, as for a binary deletion, whose header names the path on both sides.
+ */
+function findFilePatch(files: FileData[], path: string, fileInfo?: ChangedFile) {
+  const preferred = fileInfo?.status === 'deleted' ? 'old' : 'new';
+  let other: FileData | undefined;
+  for (const file of files) {
+    const side = ownerSide(file, path);
+    if (side === preferred) return file;
+    if (side) other ??= file;
+  }
+  return other;
+}
+
+export function DiffViewer(props: DiffViewerProps) {
+  const { diff, filePath, isLoading, error } = props;
+  const files = useMemo(() => {
+    if (!diff) return [];
+    try {
+      return parseDiff(diff);
+    } catch {
+      return [];
+    }
+  }, [diff]);
+
+  if (isLoading) return <DiffViewerSkeleton />;
+  if (error) return <ErrorMessage message={error} />;
+
+  const file = findFilePatch(files, filePath, props.fileInfo);
+  if (file?.isBinary) return <BinaryFileMessage filePath={filePath} />;
+  if (!file?.hunks.length) return <EmptyDiffMessage />;
+
+  // A line number can recur in another file. Keep its selection and comment form with this path.
+  return <FilePatch key={filePath} {...props} file={file} />;
+}
+
+function FilePatch({
+  file,
   filePath,
-  isLoading,
-  error,
   viewType,
   onViewTypeChange,
   projectId,
+  trackId,
   comments = [],
-  onAddComment,
+  onAddComment: addComment,
   onReplyToComment,
   onResolveComment,
   onDeleteComment,
@@ -369,10 +405,11 @@ export function DiffViewer({
   isEditingComment = false,
   getSessionForAgent,
   onOpenTerminal,
-  fileInfo,
   selectedCommentId,
   onClearSelectedComment,
-}: DiffViewerProps) {
+}: DiffViewerProps & { file: FileData }) {
+  const hold = useReviewHold();
+  const onAddComment = hold ? undefined : addComment;
   const [lineSelection, setLineSelection] = useState<LineSelection | null>(null);
   const [newCommentLine, setNewCommentLine] = useState<{
     lineStart: number;
@@ -382,11 +419,6 @@ export function DiffViewer({
 
   // Collapsed hunks for large diffs (expanded by default)
   const [collapsedHunks, setCollapsedHunks] = useState<Set<string>>(new Set());
-
-  // Reset collapsed hunks when filePath changes to avoid stale state accumulation
-  useEffect(() => {
-    setCollapsedHunks(new Set());
-  }, [filePath]);
 
   // Drag selection state
   const [isDragging, setIsDragging] = useState(false);
@@ -402,6 +434,7 @@ export function DiffViewer({
 
   // Clear selection on escape or click outside
   useEffect(() => {
+    if (hold) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && (lineSelection || newCommentLine)) {
         setLineSelection(null);
@@ -428,7 +461,7 @@ export function DiffViewer({
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('mousedown', handleClickOutside);
     };
-  }, [lineSelection, newCommentLine]);
+  }, [hold, lineSelection, newCommentLine]);
 
   // Handle drag selection (document-level mousemove and mouseup)
   useEffect(() => {
@@ -473,39 +506,20 @@ export function DiffViewer({
     };
   }, [isDragging]);
 
-  // Parse the diff
-  const files = useMemo(() => {
-    if (!diff) return [];
-    try {
-      return parseDiff(diff);
-    } catch {
-      return [];
-    }
-  }, [diff]);
-
-  // Find the file we're looking for (in case diff contains multiple files)
-  const file = useMemo(() => {
-    if (files.length === 0) return null;
-    // Try to find by path, otherwise use first file
-    return files.find((f) => f.newPath === filePath || f.oldPath === filePath) || files[0];
-  }, [files, filePath]);
-
   // Build changeDataMap for text selection support (maps change key -> ChangeData)
   const changeDataMap = useMemo(() => {
     const map = new Map<string, ChangeData>();
-    if (!file?.hunks) return map;
     file.hunks.forEach((hunk) => {
       hunk.changes.forEach((change) => {
         map.set(getChangeKey(change), change);
       });
     });
     return map;
-  }, [file?.hunks]);
+  }, [file.hunks]);
 
   // Build a map from (side-lineNumber) to hunkKey for navigation
   const lineToHunkKeyMap = useMemo(() => {
     const map = new Map<string, string>();
-    if (!file?.hunks) return map;
 
     file.hunks.forEach((hunk) => {
       const hunkKey = getChangeKey(hunk.changes[0]);
@@ -522,7 +536,7 @@ export function DiffViewer({
       });
     });
     return map;
-  }, [file?.hunks]);
+  }, [file.hunks]);
 
   // Navigation to selected comment: expand hunk, scroll, highlight, then clear
   // Handles collapsed hunks and lazy-loaded content with retry logic
@@ -646,15 +660,12 @@ export function DiffViewer({
     };
   }, [selectedCommentId, comments, onClearSelectedComment, lineToHunkKeyMap, collapsedHunks]);
 
-  // Check if this is a binary file
-  const isBinary = file?.isBinary === true;
-
   // Get language for syntax highlighting
   const language = useMemo(() => getLanguageFromPath(filePath), [filePath]);
 
   // Tokenize hunks for syntax highlighting
   const tokens = useMemo(() => {
-    if (!file?.hunks || !language) return undefined;
+    if (!language) return undefined;
     try {
       // Check if language is registered
       if (!refractor.registered(language)) {
@@ -669,7 +680,7 @@ export function DiffViewer({
     } catch {
       return undefined;
     }
-  }, [file?.hunks, language]);
+  }, [file.hunks, language]);
 
   // Group comments by line
   const commentsByLine = useMemo(() => groupCommentsByLine(comments), [comments]);
@@ -677,8 +688,6 @@ export function DiffViewer({
   // Build widgets for inline comments and new comment forms
   const widgets = useMemo(() => {
     const widgetMap: Record<string, ReactNode> = {};
-
-    if (!file?.hunks) return widgetMap;
 
     // Find all changes and their keys
     file.hunks.forEach((hunk: HunkData) => {
@@ -771,18 +780,18 @@ export function DiffViewer({
               lineEnd={newCommentLine.lineEnd}
               side={newCommentLine.side}
               projectId={projectId ?? ''}
+              trackId={trackId}
               onSubmit={async (content, commentType, targetAgentIds) => {
-                if (onAddComment) {
-                  await onAddComment(
-                    newCommentLine.lineStart,
-                    newCommentLine.lineEnd,
-                    newCommentLine.side,
-                    content,
-                    commentType,
-                    targetAgentIds,
-                  );
-                }
-                setNewCommentLine(null);
+                if (!onAddComment) return;
+                const result = await onAddComment(
+                  newCommentLine.lineStart,
+                  newCommentLine.lineEnd,
+                  newCommentLine.side,
+                  content,
+                  commentType,
+                  targetAgentIds,
+                );
+                if (result !== 'interrupted') setNewCommentLine(null);
               }}
               onCancel={() => setNewCommentLine(null)}
               isSubmitting={isSubmittingComment}
@@ -794,10 +803,11 @@ export function DiffViewer({
 
     return widgetMap;
   }, [
-    file?.hunks,
+    file.hunks,
     commentsByLine,
     newCommentLine,
     projectId,
+    trackId,
     onAddComment,
     onReplyToComment,
     onResolveComment,
@@ -1043,22 +1053,6 @@ export function DiffViewer({
     [lineSelection],
   );
 
-  if (isLoading) {
-    return <DiffViewerSkeleton />;
-  }
-
-  if (error) {
-    return <ErrorMessage message={error} />;
-  }
-
-  if (isBinary) {
-    return <BinaryFileMessage filePath={filePath} />;
-  }
-
-  if (!file || !file.hunks || file.hunks.length === 0) {
-    return <EmptyDiffMessage fileInfo={fileInfo} />;
-  }
-
   const additions = file.hunks.reduce(
     (sum, hunk) => sum + hunk.changes.filter((c) => c.type === 'insert').length,
     0,
@@ -1119,6 +1113,7 @@ export function DiffViewer({
             variant={viewType === 'unified' ? 'selected' : 'ghost'}
             size="sm"
             className="h-7 px-2 text-xs"
+            disabled={!!hold}
             onClick={() => onViewTypeChange('unified')}
             title="Unified view"
             aria-pressed={viewType === 'unified'}
@@ -1130,6 +1125,7 @@ export function DiffViewer({
             variant={viewType === 'split' ? 'selected' : 'ghost'}
             size="sm"
             className="h-7 px-2 text-xs"
+            disabled={!!hold}
             onClick={() => onViewTypeChange('split')}
             title="Side-by-side view"
             aria-pressed={viewType === 'split'}
@@ -1167,6 +1163,7 @@ export function DiffViewer({
                     hunkKey={hunkKey}
                     isExpanded={isExpanded}
                     onToggleExpand={() => {
+                      if (hold) return;
                       setCollapsedHunks((prev) => {
                         const next = new Set(prev);
                         if (next.has(hunkKey)) {

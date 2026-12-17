@@ -10,6 +10,7 @@ import {
   TeamMemberCapReachedError,
 } from '../../../common/errors/error-types';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
+import { trackScopePredicate } from '../../storage/db/track-scope-predicate';
 import {
   agents,
   teams,
@@ -26,6 +27,7 @@ import {
 } from '../../storage/db/transaction-runner';
 import { isSqliteUniqueConstraint } from '../../storage/local/helpers/storage-helpers';
 import type { ListOptions, ListResult } from '../../storage/interfaces/storage.interface';
+import type { TrackScope } from '../../storage/models/track-scope';
 import type {
   Agent,
   Team,
@@ -107,6 +109,7 @@ export class TeamsStore {
         .values({
           id,
           projectId: data.projectId,
+          trackId: data.trackId ?? null,
           name: data.name,
           description: data.description ?? null,
           teamLeadAgentId: data.teamLeadAgentId ?? null,
@@ -151,6 +154,7 @@ export class TeamsStore {
       return {
         id,
         projectId: data.projectId,
+        trackId: data.trackId ?? null,
         name: data.name,
         description: data.description ?? null,
         teamLeadAgentId: data.teamLeadAgentId ?? null,
@@ -212,24 +216,32 @@ export class TeamsStore {
 
   async listTeams(
     projectId: string,
+    scope: TrackScope,
     options: TeamsListOptions = {},
   ): Promise<ListResult<Team & { memberCount: number }>> {
-    return this.listTeamsSync(projectId, options);
+    return this.listTeamsSync(projectId, scope, options);
   }
 
   listTeamsSync(
     projectId: string,
+    scope: TrackScope,
     options: TeamsListOptions = {},
   ): ListResult<Team & { memberCount: number }> {
-    const limit = options.limit || 100;
     const offset = options.offset || 0;
 
-    const whereClause = options.q
-      ? and(
-          eq(teams.projectId, projectId),
-          sql`${teams.name} LIKE ${'%' + options.q + '%'} COLLATE NOCASE`,
-        )
-      : eq(teams.projectId, projectId);
+    const whereClause = and(
+      eq(teams.projectId, projectId),
+      trackScopePredicate(teams.trackId, scope),
+      options.q ? sql`${teams.name} LIKE ${'%' + options.q + '%'} COLLATE NOCASE` : undefined,
+    );
+
+    const total =
+      this.db
+        .select({ count: sql<number>`count(*)` })
+        .from(teams)
+        .where(whereClause)
+        .get()?.count ?? 0;
+    const limit = options.limit || (scope === 'all' ? total : 100);
 
     const rows = this.db
       .select()
@@ -239,13 +251,6 @@ export class TeamsStore {
       .limit(limit)
       .offset(offset)
       .all();
-
-    const countResult = this.db
-      .select({ count: sql<number>`count(*)` })
-      .from(teams)
-      .where(whereClause)
-      .get();
-    const total = Number(countResult?.count ?? 0);
 
     // Get member counts for all returned teams
     const teamIds = rows.map((r) => r.id);
@@ -294,12 +299,13 @@ export class TeamsStore {
    */
   async listTeamsWithMembers(
     projectId: string,
+    scope: TrackScope,
     options: TeamMemberReadOptions = {},
   ): Promise<Array<{ team: Team; memberAgentIds: string[] }>> {
     const teamRows = await this.db
       .select()
       .from(teams)
-      .where(eq(teams.projectId, projectId))
+      .where(and(eq(teams.projectId, projectId), trackScopePredicate(teams.trackId, scope)))
       .orderBy(...TEAM_LIST_ORDER);
     const teamIds = teamRows.map((row) => row.id);
     if (teamIds.length === 0) return [];
@@ -323,13 +329,25 @@ export class TeamsStore {
     }));
   }
 
-  async findTeamByExactName(projectId: string, name: string): Promise<Team | null> {
-    const [row] = await this.db
+  async findTeamByExactName(
+    projectId: string,
+    name: string,
+    scope: TrackScope,
+  ): Promise<Team | null> {
+    const [row, duplicate] = await this.db
       .select()
       .from(teams)
-      .where(and(eq(teams.projectId, projectId), sql`${teams.name} = ${name} COLLATE NOCASE`))
-      .limit(1);
+      .where(
+        and(
+          eq(teams.projectId, projectId),
+          trackScopePredicate(teams.trackId, scope),
+          sql`${teams.name} = ${name} COLLATE NOCASE`,
+        ),
+      )
+      .limit(2);
 
+    if (duplicate)
+      throw new ConflictError(`Team "${name}" matches multiple tracks`, { code: 'AMBIGUOUS_TEAM' });
     return row ? this.toTeam(row) : null;
   }
 
@@ -433,7 +451,7 @@ export class TeamsStore {
         this.writeTeamProfileConfigs(id, data.profileConfigSelections);
       }
 
-      if (current.name !== updated.name) {
+      if (current.trackId === null && current.name !== updated.name) {
         renameTeamInProjectPresets(this.sqlite, current.projectId, current.name, updated.name);
       }
       return this.toTeam(updated);
@@ -468,24 +486,32 @@ export class TeamsStore {
       this.gate?.assertWritable(current.projectId);
 
       const result = this.db.delete(teams).where(eq(teams.id, id)).run();
-      if (result.changes > 0) {
+      if (result.changes > 0 && current.trackId === null) {
         removeTeamFromProjectPresets(this.sqlite, current.projectId, current.name);
       }
     });
   }
 
   async listTeamsByAgent(agentId: string): Promise<Team[]> {
-    const memberRows = await this.db
-      .select({ teamId: teamMembers.teamId })
-      .from(teamMembers)
-      .where(eq(teamMembers.agentId, agentId));
+    return this.listTeamsByAgentSync(agentId);
+  }
 
-    if (memberRows.length === 0) return [];
-
-    const teamIds = memberRows.map((r) => r.teamId);
-    const rows = await this.db.select().from(teams).where(inArray(teams.id, teamIds));
-
-    return rows.map(this.toTeam);
+  listTeamsByAgentSync(agentId: string): Team[] {
+    const rows = this.db
+      .select({ team: teams })
+      .from(teams)
+      .innerJoin(teamMembers, eq(teamMembers.teamId, teams.id))
+      .innerJoin(
+        agents,
+        and(
+          eq(agents.id, teamMembers.agentId),
+          eq(agents.projectId, teams.projectId),
+          sql`${agents.trackId} IS ${teams.trackId}`,
+        ),
+      )
+      .where(eq(teamMembers.agentId, agentId))
+      .all();
+    return rows.map(({ team }) => this.toTeam(team));
   }
 
   async deleteTeamsByProject(projectId: string): Promise<void> {
@@ -526,9 +552,19 @@ export class TeamsStore {
   }
 
   async getTeamLeadTeams(agentId: string): Promise<Team[]> {
-    const rows = await this.db.select().from(teams).where(eq(teams.teamLeadAgentId, agentId));
-
-    return rows.map(this.toTeam);
+    const rows = await this.db
+      .select({ team: teams })
+      .from(teams)
+      .innerJoin(
+        agents,
+        and(
+          eq(agents.id, teams.teamLeadAgentId),
+          eq(agents.projectId, teams.projectId),
+          sql`${agents.trackId} IS ${teams.trackId}`,
+        ),
+      )
+      .where(eq(teams.teamLeadAgentId, agentId));
+    return rows.map(({ team }) => this.toTeam(team));
   }
 
   async listProfilesForTeam(teamId: string): Promise<string[]> {
@@ -558,6 +594,7 @@ export class TeamsStore {
             INNER JOIN teams t ON t.id = tp.team_id
             WHERE tp.profile_id = ${agentProfiles.id}
               AND t.project_id = ${projectId}
+              AND t.track_id IS NULL
           )`,
         ),
       );
@@ -617,12 +654,18 @@ export class TeamsStore {
     teamId: string;
     maxMembers: number;
     teamLeadAgentId: string | null;
-    createAgentFn: () => Agent;
+    createAgentFn: (trackId: string | null) => Agent;
   }): Promise<Agent> {
     return this.txRunner.runImmediateQueued(() => {
       this.assertTeamWritable(opts.teamId);
+      const team = this.db
+        .select({ trackId: teams.trackId })
+        .from(teams)
+        .where(eq(teams.id, opts.teamId))
+        .get();
+      if (!team) throw new NotFoundError('Team', opts.teamId);
       // Name conflicts take precedence over the cap. The outer transaction rolls back either failure.
-      const agent = opts.createAgentFn();
+      const agent = opts.createAgentFn(team.trackId);
       const countResult = this.sqlite
         .prepare(
           `SELECT COUNT(*) as cnt FROM team_members
@@ -759,6 +802,7 @@ export class TeamsStore {
   private toTeam = (row: typeof teams.$inferSelect): Team => ({
     id: row.id,
     projectId: row.projectId,
+    trackId: row.trackId,
     name: row.name,
     description: row.description,
     teamLeadAgentId: row.teamLeadAgentId,

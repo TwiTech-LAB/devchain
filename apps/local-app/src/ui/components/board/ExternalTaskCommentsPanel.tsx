@@ -49,10 +49,13 @@ export function ExternalTaskCommentsPanel({
   const mutation = controller.mutation;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const scrolledToNewest = useRef(false);
-  const [notifyAll, setNotifyAll] = useState(false);
+  const [localNotifyAll, setLocalNotifyAll] = useState(false);
+  const notifyAll = controller.linkedComment?.notifyAll ?? localNotifyAll;
+  const setNotifyAll = controller.linkedComment?.setNotifyAll ?? setLocalNotifyAll;
+  const pending = mutation.isPending || controller.linkedComment?.sending;
 
   useEffect(() => {
-    setNotifyAll(false);
+    setLocalNotifyAll(false);
   }, [taskId]);
 
   useEffect(() => {
@@ -87,14 +90,16 @@ export function ExternalTaskCommentsPanel({
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
-    if (!commentText.trim()) return;
+    if (!canComment || pending || !commentText.trim()) return;
     mutation.mutate(
       { action: 'add_comment', input: { text: commentText.trim(), notifyAll } },
-      { onSuccess: () => setNotifyAll(false) },
+      controller.linkedComment ? undefined : { onSuccess: () => setLocalNotifyAll(false) },
     );
   };
 
-  const creationFailed = mutation.isError && mutation.variables?.action === 'add_comment';
+  const creationFailed =
+    controller.linkedComment?.error ||
+    (mutation.isError && mutation.variables?.action === 'add_comment');
   const creationSucceeded = !mutation.isError && mutation.data?.action === 'add_comment';
 
   return (
@@ -248,8 +253,8 @@ export function ExternalTaskCommentsPanel({
               </Label>
             </div>
           ) : null}
-          <Button type="submit" disabled={mutation.isPending || !commentText.trim()}>
-            {mutation.isPending ? 'Adding…' : 'Add comment'}
+          <Button type="submit" disabled={pending || !commentText.trim()}>
+            {pending ? 'Adding…' : 'Add comment'}
           </Button>
         </form>
       ) : (
@@ -260,7 +265,10 @@ export function ExternalTaskCommentsPanel({
         <Alert variant="destructive">
           <AlertTitle>Comment could not be added</AlertTitle>
           <AlertDescription>
-            {getErrorMessage(mutation.error, 'The comment could not be added.')}
+            {getErrorMessage(
+              controller.linkedComment?.error ?? mutation.error,
+              'The comment could not be added.',
+            )}
           </AlertDescription>
         </Alert>
       ) : null}

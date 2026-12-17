@@ -5,7 +5,7 @@ import type {
   ListReviewsOptions,
 } from '../../interfaces/storage.interface';
 import type { SQL } from 'drizzle-orm';
-import { and as andSync, count as countSync, eq as eqSync } from 'drizzle-orm';
+import { and as andSync, count as countSync, eq as eqSync, isNull, sql } from 'drizzle-orm';
 import type {
   CreateReview,
   CreateReviewComment,
@@ -17,7 +17,7 @@ import type {
   UpdateReview,
   UpdateReviewComment,
 } from '../../models/domain.models';
-import { NotFoundError } from '../../../../common/errors/error-types';
+import { NotFoundError, ValidationError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import { reviewComments as reviewCommentsTable, reviews as reviewsTable } from '../../db/schema';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
@@ -37,6 +37,7 @@ export class ReviewStorageDelegate extends BaseStorageDelegate implements Review
     const review: Review = {
       id: randomUUID(),
       projectId: data.projectId,
+      trackId: data.trackId ?? null,
       epicId: data.epicId,
       title: data.title,
       description: data.description,
@@ -56,6 +57,7 @@ export class ReviewStorageDelegate extends BaseStorageDelegate implements Review
     await this.db.insert(reviews).values({
       id: review.id,
       projectId: review.projectId,
+      trackId: review.trackId,
       epicId: review.epicId,
       title: review.title,
       description: review.description,
@@ -80,21 +82,33 @@ export class ReviewStorageDelegate extends BaseStorageDelegate implements Review
     return this.getReviewSync(id);
   }
 
+  async getActiveReview(projectId: string, trackId: string | null): Promise<Review | null> {
+    return this.findReviewSync(
+      eqSync(reviewsTable.projectId, projectId),
+      trackId === null ? isNull(reviewsTable.trackId) : eqSync(reviewsTable.trackId, trackId),
+      sql`${reviewsTable.status} != 'closed'`,
+    );
+  }
+
   private getReviewSync(id: string): Review {
+    const review = this.findReviewSync(eqSync(reviewsTable.id, id));
+    if (!review) throw new NotFoundError('Review', id);
+    return review;
+  }
+
+  private findReviewSync(...conditions: SQL[]): Review | null {
     const row = this.db
       .select()
       .from(reviewsTable)
-      .where(eqSync(reviewsTable.id, id))
+      .where(andSync(...conditions))
       .limit(1)
       .get();
-    if (!row) {
-      throw new NotFoundError('Review', id);
-    }
+    if (!row) return null;
 
     const countResult = this.db
       .select({ count: countSync() })
       .from(reviewCommentsTable)
-      .where(eqSync(reviewCommentsTable.reviewId, id))
+      .where(eqSync(reviewCommentsTable.reviewId, row.id))
       .get();
 
     return {
@@ -110,7 +124,16 @@ export class ReviewStorageDelegate extends BaseStorageDelegate implements Review
       expectedVersion,
       loadCurrent: () => this.getReviewSync(id),
       versionOf: (current) => current.version,
-      prepare: () => {
+      prepare: (context) => {
+        // Closed is final. Removing a track keeps its review as a closed Main review. If that
+        // review opened again, a Main caller could apply a suggestion written for the track.
+        if (
+          context.current.status === 'closed' &&
+          data.status !== undefined &&
+          data.status !== 'closed'
+        ) {
+          throw new ValidationError('A closed review cannot be opened again', { reviewId: id });
+        }
         const updateData: Record<string, unknown> = {};
         if (data.title !== undefined) updateData.title = data.title;
         if (data.description !== undefined) updateData.description = data.description;

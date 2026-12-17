@@ -1,5 +1,6 @@
 import type { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import type { ActivityState } from '../../terminal/services/terminal-session/terminal-session';
+import type { AgentPresenceDto } from '../dtos/sessions.dto';
 
 export interface PresenceEntry {
   readonly online: boolean;
@@ -8,6 +9,16 @@ export interface PresenceEntry {
   readonly lastActivityAt?: string | null;
   readonly busySince?: string | null;
   readonly idleSince?: string | null;
+}
+
+/**
+ * The provider turn decides busy, as in the Chat status dots: a quiet tool run keeps the turn
+ * busy, and output after Stop does not. Terminal activity counts only without a turn state.
+ */
+export function isTurnBusy(
+  presence: Pick<AgentPresenceDto, 'turnActivityState' | 'activityState'>,
+): boolean {
+  return (presence.turnActivityState ?? presence.activityState) === 'busy';
 }
 
 export interface SessionAgentMapping {

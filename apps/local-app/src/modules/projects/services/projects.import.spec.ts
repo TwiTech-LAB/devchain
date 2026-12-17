@@ -1,6 +1,8 @@
 import { runInNewContext } from 'node:vm';
 import { Test, TestingModule } from '@nestjs/testing';
 import { mockReplaceStorage } from '../testing/mock-replace-storage';
+import { SessionRemovalService } from '../../sessions/services/session-removal.service';
+import { WorktreesService } from '../../worktrees/worktrees.service';
 import { ProjectsService } from './projects.service';
 import { ProjectProviderProvisioningService } from './project-provider-provisioning.service';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
@@ -226,6 +228,8 @@ describe('ProjectsService', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        { provide: WorktreesService, useValue: {} },
+        { provide: SessionRemovalService, useValue: {} },
         {
           provide: STORAGE_SERVICE,
           useValue: mockReplaceStorage(storage),
@@ -294,6 +298,7 @@ describe('ProjectsService', () => {
     it('rejects multiple project owners before replacing any project data', async () => {
       await expect(
         service.importProject({
+          vaultAccess: 'apply',
           projectId: 'project-123',
           payload: {
             agents: [
@@ -361,6 +366,7 @@ describe('ProjectsService', () => {
       });
 
       const result = await service.importProject({
+        vaultAccess: 'apply',
         projectId,
         payload,
         dryRun: true,
@@ -467,6 +473,7 @@ describe('ProjectsService', () => {
       });
 
       const result = await service.importProject({
+        vaultAccess: 'apply',
         projectId,
         payload,
         dryRun: true,
@@ -512,6 +519,7 @@ describe('ProjectsService', () => {
 
       await expect(
         service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -520,6 +528,7 @@ describe('ProjectsService', () => {
 
       await expect(
         service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -569,6 +578,7 @@ describe('ProjectsService', () => {
 
       await expect(
         service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -624,7 +634,7 @@ describe('ProjectsService', () => {
       storage.createAgentProfile.mockReturnValue({ id: 'new-prof-1' });
       storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.createAgent).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -692,7 +702,7 @@ describe('ProjectsService', () => {
       storage.createProfileProviderConfig.mockReturnValue({ id: 'new-cfg-1' });
       storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.createProfileProviderConfig).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -746,7 +756,7 @@ describe('ProjectsService', () => {
 
       storage.createAgentProfile.mockReturnValue({ id: 'new-prof-1' });
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       // Phase 4: providerId and options are no longer on profile
       expect(storage.createAgentProfile).toHaveBeenCalledWith(
@@ -812,6 +822,7 @@ describe('ProjectsService', () => {
         storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
 
         const result = await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: true,
@@ -879,6 +890,7 @@ describe('ProjectsService', () => {
         storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
         await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -977,6 +989,7 @@ describe('ProjectsService', () => {
         storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
         await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -1079,6 +1092,7 @@ describe('ProjectsService', () => {
 
         // Import WITHOUT providing familyProviderMappings (all providers available)
         await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -1171,6 +1185,7 @@ describe('ProjectsService', () => {
 
         // Import with mapping since Codex is unavailable
         await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -1227,6 +1242,7 @@ describe('ProjectsService', () => {
         storage.listStatuses.mockReturnValue({ items: [], total: 0, limit: 10000, offset: 0 });
 
         const result = await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -1303,6 +1319,7 @@ describe('ProjectsService', () => {
 
         // Non-dry-run without mappings should return providerMappingRequired
         const result = await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -1382,6 +1399,7 @@ describe('ProjectsService', () => {
         storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
         await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -1461,6 +1479,7 @@ describe('ProjectsService', () => {
         storage.createAgent.mockReturnValue({ id: 'new-agent-1' });
 
         await service.importProject({
+          vaultAccess: 'apply',
           projectId,
           payload,
           dryRun: false,
@@ -1618,7 +1637,12 @@ describe('ProjectsService', () => {
           }),
         );
 
-        await service.importProject({ projectId, payload: importPayload, dryRun: false });
+        await service.importProject({
+          vaultAccess: 'apply',
+          projectId,
+          payload: importPayload,
+          dryRun: false,
+        });
 
         expect(storage.createAgent).toHaveBeenNthCalledWith(
           1,
@@ -1676,7 +1700,7 @@ describe('ProjectsService', () => {
         sessions.getActiveSessionsForProject.mockReturnValue([]);
         settings.updateSettings.mockReturnValue(undefined);
 
-        await service.importProject({ projectId, payload, dryRun: false });
+        await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
         expect(settings.mergeProjectTemplatePresets).toHaveBeenCalledWith(
           projectId,
@@ -1716,7 +1740,7 @@ describe('ProjectsService', () => {
         sessions.getActiveSessionsForProject.mockReturnValue([]);
         settings.updateSettings.mockReturnValue(undefined);
 
-        await service.importProject({ projectId, payload, dryRun: false });
+        await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
         expect(settings.mergeProjectTemplatePresets).toHaveBeenCalledWith(
           projectId,
@@ -1766,7 +1790,7 @@ describe('ProjectsService', () => {
         offset: 0,
       });
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.mergeProviderSettings).not.toHaveBeenCalled();
 
@@ -1791,7 +1815,7 @@ describe('ProjectsService', () => {
         existing: [],
       });
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.bulkCreateProviderModels).toHaveBeenCalledTimes(1);
       expect(storage.bulkCreateProviderModels).toHaveBeenCalledWith('prov-1', [
@@ -1816,7 +1840,7 @@ describe('ProjectsService', () => {
         offset: 0,
       });
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.bulkCreateProviderModels).not.toHaveBeenCalled();
 
@@ -1841,7 +1865,12 @@ describe('ProjectsService', () => {
         existing: ['anthropic/claude-sonnet-4-5'],
       });
 
-      const result = await service.importProject({ projectId, payload, dryRun: false });
+      const result = await service.importProject({
+        vaultAccess: 'apply',
+        projectId,
+        payload,
+        dryRun: false,
+      });
 
       expect(storage.bulkCreateProviderModels).toHaveBeenCalledTimes(1);
       expect(result.success).toBe(true);
@@ -1861,7 +1890,7 @@ describe('ProjectsService', () => {
         offset: 0,
       });
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.bulkCreateProviderModels).not.toHaveBeenCalled();
       expect(storage.listProviders).toHaveBeenCalledTimes(2);
@@ -1940,7 +1969,12 @@ describe('ProjectsService', () => {
       const importPayload = buildMinimalPayload(undefined, exported.providerModels);
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(importPayload);
 
-      await service.importProject({ projectId, payload: importPayload, dryRun: false });
+      await service.importProject({
+        vaultAccess: 'apply',
+        projectId,
+        payload: importPayload,
+        dryRun: false,
+      });
 
       expect(storage.bulkCreateProviderModels).toHaveBeenCalledTimes(1);
       expect(storage.bulkCreateProviderModels).toHaveBeenCalledWith('prov-1', [
@@ -2022,7 +2056,7 @@ describe('ProjectsService', () => {
     it('should preserve enabled=false state during import', async () => {
       const payload = makePayload([{ ...defaultSchedule, enabled: false }]);
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.createScheduledEpic).toHaveBeenCalledWith(
         expect.objectContaining({ enabled: false }),
@@ -2040,7 +2074,7 @@ describe('ProjectsService', () => {
       });
       const payload = makePayload([defaultSchedule]);
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.deleteScheduledEpic).toHaveBeenCalledWith('old-sched-1');
       expect(storage.deleteScheduledEpic).toHaveBeenCalledWith('old-sched-2');
@@ -2051,7 +2085,7 @@ describe('ProjectsService', () => {
     it('should set templateAgentId to null when agent name not found', async () => {
       const payload = makePayload([{ ...defaultSchedule, templateAgentName: 'NonExistent' }]);
 
-      await service.importProject({ projectId, payload, dryRun: false });
+      await service.importProject({ vaultAccess: 'apply', projectId, payload, dryRun: false });
 
       expect(storage.createScheduledEpic).toHaveBeenCalledWith(
         expect.objectContaining({ templateAgentId: null }),
@@ -2116,7 +2150,12 @@ describe('ProjectsService', () => {
 
       jest.spyOn(devchainShared.ExportSchema, 'parse').mockReturnValue(mockParseResult(payload));
 
-      const result = await service.importProject({ projectId, payload, dryRun: false });
+      const result = await service.importProject({
+        vaultAccess: 'apply',
+        projectId,
+        payload,
+        dryRun: false,
+      });
 
       expect(result).toMatchObject({
         success: true,

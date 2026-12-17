@@ -341,7 +341,7 @@ describe('ExternalBoardMyWorkPage', () => {
     ['jira', 'Jira'],
   ] as const)('renders %s provider heading', (provider, label) => {
     renderMyWork(provider);
-    expect(screen.getByRole('heading', { name: label })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: label, level: 1 })).toBeInTheDocument();
   });
 
   it.each([['clickup' as const, 'ClickUp', 'https://app.clickup.com/']])(
@@ -398,6 +398,8 @@ describe('ExternalBoardMyWorkPage', () => {
 
     renderMyWork('clickup');
 
+    expect(screen.getByRole('heading', { name: 'ClickUp', level: 1 })).toBeInTheDocument();
+    expect(screen.queryByRole('searchbox')).toBeNull();
     expect(screen.getByText('Assigned work unavailable')).toBeInTheDocument();
     expect(screen.getByText('ClickUp is down.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /retry/i }));

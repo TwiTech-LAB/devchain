@@ -1,9 +1,15 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
+import type { Stats } from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as fs from 'node:fs/promises';
 import { ValidationError } from '../../../common/errors/error-types';
 import { DEVIN_TRANSCRIPTS_ROOT } from '../../../common/devin-transcript-paths';
+import {
+  hashFileAnchors,
+  toFreshnessSnapshot,
+  type FileContentAnchors,
+} from './bounded-anchor-proof';
 
 /** Control character regex (C0 controls except tab/newline/carriage-return) */
 const CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
@@ -157,6 +163,15 @@ export class TranscriptPathValidator {
    * @throws ValidationError on invalid/missing file
    */
   async validateForRead(inputPath: string, providerName: string): Promise<string> {
+    return (await this.snapshotForRead(inputPath, providerName)).path;
+  }
+
+  /** An attachment can pin a JSONL prefix only after the actual path passed validation. */
+  async snapshotForRead(
+    inputPath: string,
+    providerName: string,
+    provePrefix = false,
+  ): Promise<{ path: string; stat: Stats; anchors?: FileContentAnchors }> {
     // First pass shape validation
     const normalized = this.validateShape(inputPath, providerName);
 
@@ -206,6 +221,9 @@ export class TranscriptPathValidator {
       });
     }
 
-    return realPath;
+    const anchors = provePrefix
+      ? await hashFileAnchors(realPath, toFreshnessSnapshot(stat), stat.size)
+      : undefined;
+    return { path: realPath, stat, anchors };
   }
 }

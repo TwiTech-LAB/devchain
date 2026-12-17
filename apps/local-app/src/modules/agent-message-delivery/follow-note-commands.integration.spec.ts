@@ -36,6 +36,7 @@ import type { StorageService } from '../storage/interfaces/storage.interface';
 import type { ProviderAdapterFactory } from '../providers/adapters/provider-adapter.factory';
 import type { EventsService } from '../events/services/events.service';
 import type { GuestDeliveryService } from '../terminal/services/guest-delivery.service';
+import { TerminalSessionRegistry } from '../terminal/services/terminal-session/terminal-session-registry';
 import { HumanPromptStateService } from '../terminal/services/human-prompt-state.service';
 import { TerminalIOService } from '../terminal/services/terminal-io/terminal-io.service';
 import { FOLLOW_NOTE } from '../../common/follow-note';
@@ -82,6 +83,8 @@ function buildChain(followNoteEnabled = true) {
     separator: '\n---\n',
   };
 
+  const registry = new TerminalSessionRegistry(undefined, humanPromptState);
+  registry.create(activeSession.id, activeSession.tmuxSessionId!);
   const pool = new SessionsMessagePoolService(
     sessions as unknown as SessionsService,
     {
@@ -114,6 +117,7 @@ function buildChain(followNoteEnabled = true) {
       notifySendersOfFailure: jest.fn().mockResolvedValue(undefined),
     } as unknown as DeliveryFailureNotifierService,
     humanPromptState,
+    registry,
   );
 
   const resolver: DeliveryRecipientResolver = {
@@ -192,8 +196,30 @@ describe('follow note for commands sent through DevChain', () => {
     await chain.pool.onModuleDestroy();
   });
 
+  it('omits the note on an immediate send that submits a guest paste without echo', async () => {
+    const result = await chain.amd.deliver(
+      [AGENT_ID],
+      {
+        kind: 'pooled',
+        projectId: PROJECT_ID,
+        source: 'test',
+        senderType: 'guest',
+        senderName: 'Guest',
+        body: 'Guest prefix',
+      },
+      { deliveryMode: 'immediate', submitKeys: [] },
+    );
+    expect(result.results[0].status).toBe('delivered');
+    expect((await runAutomation(chain.amd, 'Finish this line')).success).toBe(true);
+    expect(noteWrites(chain.executor)).toHaveLength(0);
+    expect((await runAutomation(chain.amd, 'New line')).success).toBe(true);
+    expect(noteWrites(chain.executor)).toHaveLength(1);
+  });
+
   it.each([
     { source: 'automation', text: '/compact', enabled: true, notes: 0 },
+    { source: 'automation', text: '  !git status', enabled: true, notes: 0 },
+    { source: 'automation', text: '  #status', enabled: true, notes: 1 },
     { source: 'automation', text: 'Please re-run the failing tests.', enabled: true, notes: 1 },
     { source: 'phone', text: '/compact', enabled: true, notes: 0 },
     { source: 'phone', text: 'How is the build going?', enabled: true, notes: 1 },
@@ -210,6 +236,9 @@ describe('follow note for commands sent through DevChain', () => {
       expect(paneWrites(chain.executor).map((c) => c.argv[1])).toEqual(
         notes ? ['paste-buffer', 'send-keys', 'send-keys'] : ['paste-buffer', 'send-keys'],
       );
+      for (const { argv } of paneWrites(chain.executor)) {
+        expect(argv[argv.indexOf('-t') + 1]).toBe(source === 'phone' ? '=' + TMUX + ':' : '%42');
+      }
       expect(noteWrites(chain.executor)).toHaveLength(notes);
     },
   );

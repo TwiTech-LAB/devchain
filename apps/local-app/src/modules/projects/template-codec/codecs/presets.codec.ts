@@ -59,8 +59,10 @@ class PresetsCodec extends PlannedTemplateCodec<
     }
 
     const { projectId } = rt;
-    const agents = yield* sectionResult(rt.storage.listAgents(projectId, ALL_PROJECT_ROWS));
-    const teams = yield* sectionResult(rt.teamsService?.listTeams(projectId, ALL_PROJECT_ROWS));
+    const agents = yield* sectionResult(rt.storage.listAgents(projectId, 'main', ALL_PROJECT_ROWS));
+    const teams = yield* sectionResult(
+      rt.teamsService?.listTeams(projectId, 'main', ALL_PROJECT_ROWS),
+    );
     yield* sectionResult(
       rt.settings.mergeProjectTemplatePresets(
         projectId,

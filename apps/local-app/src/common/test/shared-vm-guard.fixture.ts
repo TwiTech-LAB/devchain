@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import { holdTransactionAdmission } from './transaction-admission.helper';
 import type { ProjectReplicaV1 } from '@devchain/shared';
 import { startTwoInstances, type TwoInstances } from './two-instance.fixture';
 import { resetEnvConfig } from '../config/env.config';
@@ -16,6 +16,8 @@ import { HostSharedVmStore } from '../../modules/remotes/host/host-shared-vm.sto
 import { RemoteHealthService } from '../../modules/remotes/services/remote-health.service';
 
 const KEY = `dck_${'s'.repeat(43)}`;
+
+export type ImportOrder = 'at-lock' | 'after-lock' | 'fence-first';
 
 interface ImportResult {
   committed: boolean;
@@ -32,14 +34,11 @@ export class SharedVmGuardFixture {
   aliceRemoteId!: string;
   bobRemoteId!: string;
   fenceFile!: string;
-  onPull?: () => Promise<void>;
-  onFence?: () => Promise<void>;
+  private onPull?: () => Promise<void>;
+  private onFence?: () => Promise<void>;
   readonly deletions: string[] = [];
-  readonly countStatuses: number[] = [];
-  readonly importPhases: Array<{ phase: string; elapsedMs: number }> = [];
   countDb!: Database.Database;
-  private readonly workers: Worker[] = [];
-  private activeGate?: Int32Array;
+  private stopImport?: () => Promise<void>;
 
   async start(): Promise<void> {
     const options = {
@@ -107,39 +106,6 @@ export class SharedVmGuardFixture {
         await this.onFence?.();
         return { fence };
       });
-    this.bob.host.app
-      .getHttpServer()
-      .prependListener('request', (request: IncomingMessage, response: ServerResponse) => {
-        if (request.url === '/api/host/shared-vm/connected-count')
-          response.once('finish', () => this.countStatuses.push(response.statusCode));
-      });
-    const releaseWriter = () => {
-      if (!this.activeGate || Atomics.load(this.activeGate, 0) !== 0) return;
-      if (!fs.existsSync(this.fenceFile))
-        throw new Error('The roster reached an admitted import before the owner fence');
-      Atomics.store(this.activeGate, 0, 1);
-      Atomics.notify(this.activeGate, 0);
-    };
-    const exec = this.countDb.exec;
-    jest.spyOn(this.countDb, 'exec').mockImplementation((sql) => {
-      if (sql === 'BEGIN IMMEDIATE') releaseWriter();
-      return Reflect.apply(exec, this.countDb, [sql]);
-    });
-    const prepare = this.countDb.prepare;
-    jest.spyOn(this.countDb, 'prepare').mockImplementation(((sql: string) => {
-      const statement = Reflect.apply(prepare, this.countDb, [sql]);
-      if (sql === 'SELECT id FROM projects WHERE is_template = 0') {
-        const all = statement.all;
-        statement.all = (...args: unknown[]) => {
-          const rows = Reflect.apply(all, statement, args);
-          // A plain SELECT releases after capturing its WAL snapshot. The
-          // immediate-lock path releases before acquiring the write lock.
-          releaseWriter();
-          return rows;
-        };
-      }
-      return statement;
-    }) as Database.Database['prepare']);
     this.aliceRemoteId = (await this.alice.registerRemote('owner VM')).id;
     this.bobRemoteId = (await this.bob.registerRemote('bob instance')).id;
     const connection = await this.alice.home.storage.createVmProviderConnection({
@@ -203,47 +169,169 @@ export class SharedVmGuardFixture {
       });
   }
 
-  async importOnBob(
-    replica: ProjectReplicaV1,
-    pause = false,
-    commitDelayMs = 0,
-  ): Promise<{ admitted: Promise<void>; done: Promise<ImportResult> }> {
-    const gate = new Int32Array(new SharedArrayBuffer(8));
+  async importOnBob(replica: ProjectReplicaV1, order: ImportOrder) {
     const startedAt = Date.now();
-    let admit!: () => void;
-    const admitted = new Promise<void>((resolve) => {
-      admit = resolve;
-    });
+    const phases: Array<{ phase: string; elapsedMs: number }> = [];
+    const mark = (phase: string) => phases.push({ phase, elapsedMs: Date.now() - startedAt });
+    const gate = this.observeCount(order, mark);
     const worker = new Worker(join(__dirname, 'shared-vm-import.worker.cjs'), {
       workerData: {
         appRoot: resolve(__dirname, '../../..'),
         database: join(this.bob.host.dataDir, 'devchain.db'),
         fenceFile: this.fenceFile,
         replica,
-        pause,
+        pause: order !== 'fence-first',
         gate: gate.buffer,
-        commitDelayMs,
       },
     });
-    this.workers.push(worker);
-    const done = new Promise<ImportResult>((resolve, reject) => {
-      worker.on('message', (message: ImportResult & { phase: string }) => {
-        this.importPhases.push({ phase: message.phase, elapsedMs: Date.now() - startedAt });
-        if (message.phase === 'admitted') {
-          this.activeGate = gate;
-          admit();
-        }
-        if (message.phase === 'done') {
-          admit();
-          resolve(message);
-        }
-      });
-      worker.on('error', (error) => {
-        admit();
-        reject(error);
-      });
+
+    let ready!: (ok: boolean) => void;
+    let admit!: (ok: boolean) => void;
+    const initialized = new Promise<boolean>((resolve) => (ready = resolve));
+    const admitted = new Promise<boolean>((resolve) => (admit = resolve));
+    let background: ReturnType<typeof holdTransactionAdmission> | undefined;
+    let finished = false;
+    const done = new Promise<ImportResult>((resolve) => {
+      const finish = (result: ImportResult) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timeout);
+        mark('done');
+        ready(false);
+        admit(false);
+        resolve(result);
+      };
+      const fail = (code: string, message: string) => finish({ committed: false, code, message });
+      this.stopImport = async () => {
+        fail('WORKER_STOPPED', 'Fixture closed before completion');
+        await done;
+      };
+      const timeout = setTimeout(
+        () => fail('WORKER_TIMEOUT', 'Import worker exceeded its budget'),
+        20_000,
+      );
+      worker.on(
+        'message',
+        (message: { phase: 'ready' | 'admitted' } | ({ phase: 'done' } & ImportResult)) => {
+          if (finished) return;
+          if (message.phase === 'done') return finish(message);
+          mark(message.phase);
+          if (message.phase === 'ready') ready(true);
+          if (message.phase === 'admitted') {
+            gate.hold();
+            admit(true);
+          }
+        },
+      );
+      worker.once('error', (error: NodeJS.ErrnoException) =>
+        fail(error.code ?? 'WORKER_ERROR', 'Import worker crashed'),
+      );
+      worker.once('exit', (code) => fail('WORKER_EXIT', `Worker exited early (${code})`));
+    }).finally(async () => {
+      gate.release();
+      try {
+        await worker.terminate();
+      } finally {
+        background?.release();
+        await background?.held;
+      }
     });
-    return { admitted, done };
+    const report = async () => ({ result: await done, phases, countStatuses: gate.countStatuses });
+    if (!(await initialized)) throw new Error(JSON.stringify(await report()));
+
+    // Background polls on Bob's main client can block the event loop in BEGIN
+    // IMMEDIATE while the worker waits for this same thread to serve the count.
+    // The challenged count has its own connection and admission queue.
+    const start = () => {
+      if (finished) return;
+      background = holdTransactionAdmission(this.bob.host.sqlite);
+      mark('start');
+      worker.postMessage('start');
+    };
+    if (order !== 'fence-first') {
+      this.onPull = async () => {
+        start();
+        if (!(await admitted)) throw new Error(JSON.stringify(await report()));
+      };
+    }
+    this.onFence = async () => {
+      mark('fence');
+      if (order === 'fence-first') {
+        start();
+        await done;
+      }
+    };
+
+    return report;
+  }
+
+  private observeCount(order: ImportOrder, mark: (phase: string) => void) {
+    const gate = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    let holding = false;
+    const release = () => {
+      holding = false;
+      Atomics.store(gate, 0, 1);
+      Atomics.notify(gate, 0);
+    };
+
+    const countStatuses: Array<number | 'fetch failed'> = [];
+    // Record the response received by the roster. A server-side finish alone
+    // can't distinguish a delivered 503 from an expired peer deadline.
+    const fetch = globalThis.fetch;
+    const countUrl = `${this.bob.host.url}/api/host/shared-vm/connected-count`;
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (url !== countUrl || !fs.existsSync(this.fenceFile)) return fetch(url, init);
+      try {
+        const response = await fetch(url, init);
+        countStatuses.push(response.status);
+        return response;
+      } catch (error) {
+        countStatuses.push('fetch failed');
+        throw error;
+      }
+    });
+    const exec = this.countDb.exec;
+    jest.spyOn(this.countDb, 'exec').mockImplementation((sql) => {
+      if (!holding || sql !== 'BEGIN IMMEDIATE') return Reflect.apply(exec, this.countDb, [sql]);
+      try {
+        if (!fs.existsSync(this.fenceFile)) throw new Error('Count attempted before owner fence');
+        mark('lock');
+        if (order === 'at-lock') release();
+        return Reflect.apply(exec, this.countDb, [sql]);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'SQLITE_BUSY') mark('SQLITE_BUSY');
+        throw error;
+      } finally {
+        if (holding) release();
+      }
+    });
+    const prepare = this.countDb.prepare;
+    jest.spyOn(this.countDb, 'prepare').mockImplementation(((sql: string) => {
+      const statement = Reflect.apply(prepare, this.countDb, [sql]);
+      if (sql === 'SELECT id FROM projects WHERE is_template = 0') {
+        const all = statement.all;
+        statement.all = (...args: unknown[]) => {
+          try {
+            return Reflect.apply(all, statement, args);
+          } finally {
+            // A plain SELECT must capture its stale WAL snapshot before release.
+            if (holding) {
+              mark('plain-select');
+              release();
+            }
+          }
+        };
+      }
+      return statement;
+    }) as Database.Database['prepare']);
+    return {
+      buffer: gate.buffer,
+      hold: () => {
+        holding = true;
+      },
+      release,
+      countStatuses,
+    };
   }
 
   async settle(id: string): Promise<void> {
@@ -251,7 +339,7 @@ export class SharedVmGuardFixture {
   }
 
   async close(): Promise<void> {
-    for (const worker of this.workers) await worker.terminate();
+    await this.stopImport?.();
     jest.restoreAllMocks();
     await this.bob?.host.close();
     this.countDb?.close();

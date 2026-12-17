@@ -522,9 +522,30 @@ export function PromptsPage() {
 
   return (
     <div>
-      <div className="flex justify-between items-center mb-6">
-        <h1 className="text-3xl font-bold">Prompts</h1>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Label htmlFor="filter-tag">Filter by tag:</Label>
+          <select
+            id="filter-tag"
+            value={filterTag}
+            onChange={(e) => setFilterTag(e.target.value)}
+            className="h-10 min-w-0 max-w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <option value="">All</option>
+            {allTags.map((tag) => (
+              <option key={tag} value={tag}>
+                {tag}
+              </option>
+            ))}
+          </select>
+          {filterTag && (
+            <Button variant="outline" size="sm" onClick={() => setFilterTag('')}>
+              Clear
+            </Button>
+          )}
+        </div>
         <Button
+          className="ml-auto"
           onClick={() => {
             resetForm();
             setShowDialog(true);
@@ -533,28 +554,6 @@ export function PromptsPage() {
           <Plus className="h-4 w-4 mr-2" />
           Create Prompt
         </Button>
-      </div>
-
-      <div className="mb-6 flex items-center gap-2">
-        <Label htmlFor="filter-tag">Filter by tag:</Label>
-        <select
-          id="filter-tag"
-          value={filterTag}
-          onChange={(e) => setFilterTag(e.target.value)}
-          className="flex h-10 rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <option value="">All</option>
-          {allTags.map((tag) => (
-            <option key={tag} value={tag}>
-              {tag}
-            </option>
-          ))}
-        </select>
-        {filterTag && (
-          <Button variant="outline" size="sm" onClick={() => setFilterTag('')}>
-            Clear
-          </Button>
-        )}
       </div>
 
       {isLoading && <p className="text-muted-foreground">Loading...</p>}

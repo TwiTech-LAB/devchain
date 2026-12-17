@@ -22,6 +22,18 @@ export class AgentHasRunningSessionsError extends ConflictError {
   }
 }
 
+/**
+ * The error for an agent that a request names outside the project of that request. A body field
+ * that refers to an agent of another project, such as a team member, stays a validation error.
+ */
+export function agentProjectMismatch(
+  agentId: string,
+  projectId: string,
+  message = 'Agent does not belong to the requested project',
+): ForbiddenError {
+  return new ForbiddenError(message, { code: 'AGENT_PROJECT_MISMATCH', agentId, projectId });
+}
+
 export function profileProjectMismatch(profileId: string, projectId: string): ForbiddenError {
   return new ForbiddenError('Agent profile does not belong to the project', {
     code: 'PROFILE_PROJECT_MISMATCH',

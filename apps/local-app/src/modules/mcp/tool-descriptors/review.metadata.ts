@@ -12,7 +12,7 @@ export const reviewMetadata: ToolMetadataEntry[] = [
   {
     name: 'devchain_list_reviews',
     description:
-      'List code reviews for the project. Use this to find reviews to work on or check review status.',
+      'List code reviews across the project. Each review includes trackId and trackName, both null for Main.',
     inputSchema: {
       type: 'object',
       required: ['sessionId'],
@@ -37,7 +37,7 @@ export const reviewMetadata: ToolMetadataEntry[] = [
   {
     name: 'devchain_get_review',
     description:
-      'Get a code review by ID, including changed files and comments. Use this to understand the context of a review before replying to comments.',
+      'Get any review in the project by ID, including changed files, comments, trackId and trackName. Both track fields are null for Main.',
     inputSchema: {
       type: 'object',
       required: ['sessionId', 'reviewId'],
@@ -148,7 +148,7 @@ export const reviewMetadata: ToolMetadataEntry[] = [
   {
     name: 'devchain_apply_suggestion',
     description:
-      'Apply a code review suggestion. Writes the suggested change to the file on disk and marks the comment as applied.',
+      'Apply a suggestion in the session working folder and mark the comment as applied. Refuses closed reviews (REVIEW_CLOSED) and reviews outside the session scope (REVIEW_NOT_IN_SCOPE). Guests use Main.',
     inputSchema: {
       type: 'object',
       required: ['sessionId', 'commentId', 'version'],

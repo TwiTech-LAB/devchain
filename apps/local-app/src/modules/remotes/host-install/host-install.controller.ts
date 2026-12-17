@@ -1,4 +1,5 @@
 import { Body, Controller, Get, HttpCode, Inject, Post, Query } from '@nestjs/common';
+import { ApiContract, ApiExcluded } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { getAppVersion } from '../../../common/app-version';
@@ -9,6 +10,11 @@ import { STORAGE_SERVICE, type ProjectStorage } from '../../storage/interfaces/s
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import { MIN_HOST_IMAGE_VERSION } from '../host-image';
 import { InstallHostSchema } from '../operations/remote-operation.dto';
+import {
+  remoteOperationSecretPaths,
+  sshCredentialRequestPaths,
+  vmAccessRequestPaths,
+} from '../operations/remote-operation-api-contract';
 import { RemoteOperationsService } from '../operations/remote-operations.service';
 import { homeIdentity } from '../home-identity';
 import { HostInstallService } from './host-install.service';
@@ -50,6 +56,20 @@ export class HostInstallController {
   ) {}
 
   @Post()
+  @ApiContract({
+    id: 'remotes.install-host',
+    summary: 'Start installing and claiming a DevChain host over SSH and return an operation ID.',
+    effect: 'write',
+    routing: 'home',
+    description:
+      'Use a local SSH key by name on a loopback-bound instance. Supply SSH secrets, provider logins, and SSH access changes through the UI. Poll remotes.get-operation with the returned operation ID.',
+    localOnly: true,
+    body: InstallHostSchema,
+    secrets: {
+      request: [...sshCredentialRequestPaths, ...vmAccessRequestPaths],
+      response: remoteOperationSecretPaths,
+    },
+  })
   @HttpCode(202)
   @ApiOperation({ summary: 'Install and claim a DevChain host over SSH' })
   @ApiResponse({ status: 202, description: 'The resumable host-install operation' })
@@ -63,6 +83,13 @@ export class HostInstallController {
   }
 
   @Get('ssh-keys')
+  @ApiContract({
+    id: 'remotes.list-ssh-keys',
+    summary: 'List the names and encryption status of private SSH keys available on home.',
+    effect: 'read',
+    routing: 'home',
+    localOnly: true,
+  })
   @ApiOperation({ summary: "List private SSH keys in the DevChain user's home" })
   @ApiResponse({ status: 200, description: 'SSH key metadata, never private key content' })
   async listSshKeys(): Promise<
@@ -74,6 +101,13 @@ export class HostInstallController {
   }
 
   @Get('ssh-public-keys')
+  @ApiContract({
+    id: 'remotes.list-ssh-public-keys',
+    summary: 'List public SSH keys on home, including their fingerprints.',
+    effect: 'read',
+    routing: 'home',
+    localOnly: true,
+  })
   @ApiOperation({ summary: "List public SSH keys in the DevChain user's home" })
   async listSshPublicKeys(): Promise<
     | { available: true; keys: AvailableSshPublicKey[] }
@@ -85,6 +119,13 @@ export class HostInstallController {
   }
 
   @Post('estimate')
+  @ApiContract({
+    id: 'remotes.estimate-host-install',
+    summary: 'Estimate project sizes and required disk capacity for a host installation.',
+    effect: 'read',
+    routing: 'home',
+    body: EstimateRequestSchema,
+  })
   @ApiOperation({ summary: 'Estimate the selected projects for host installation' })
   @ApiResponse({ status: 200, description: 'Project sizes and required host disk' })
   async estimate(@Body() body: unknown): Promise<{
@@ -116,6 +157,12 @@ export class HostInstallController {
   }
 
   @Get('identity')
+  @ApiContract({
+    id: 'remotes.get-host-install-identity',
+    summary: 'Read the home OS username and home directory used to install a host.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: "This PC's OS user name and home path used as install defaults" })
   @ApiResponse({
     status: 200,
@@ -126,6 +173,10 @@ export class HostInstallController {
   }
 
   @Get('block')
+  @ApiExcluded({
+    reason: 'secret',
+    note: 'The generated host-install block can include registry credentials.',
+  })
   @ApiOperation({ summary: 'Generate the host-install shell block' })
   @ApiResponse({ status: 200, description: 'One copy-paste host-install shell block' })
   async block(@Query() query: unknown): Promise<{ block: string }> {

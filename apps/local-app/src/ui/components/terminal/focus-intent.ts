@@ -1,7 +1,10 @@
+import { isTerminalControl } from './terminal-controls';
+
 export const FOCUS_INTENT_STALE_MS = 5000;
 
 export interface FocusIntent {
   readonly time: number;
+  readonly sessionId?: string;
 }
 
 export function createFocusIntentTracker(target?: Pick<EventTarget, 'addEventListener'>) {
@@ -10,8 +13,16 @@ export function createFocusIntentTracker(target?: Pick<EventTarget, 'addEventLis
 
   const stamp = (event: Event) => {
     if (!event.isTrusted) return;
+    if (isTerminalControl(event.target)) {
+      lastGesture = null;
+      return;
+    }
     // Distinct gestures can arrive in the same clock tick.
-    lastGesture = { time: Date.now() };
+    const sessionId =
+      event.target instanceof Element
+        ? event.target.closest<HTMLElement>('[data-terminal-session]')?.dataset.terminalSession
+        : undefined;
+    lastGesture = { time: Date.now(), sessionId };
     for (const listener of listeners) listener();
   };
 

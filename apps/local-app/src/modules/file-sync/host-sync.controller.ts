@@ -13,6 +13,7 @@ import {
   Req,
   Res,
 } from '@nestjs/common';
+import { ApiContract, ApiExcluded } from '../../common/http/api-contract';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { requestAbortSignal } from '../../common/http/request-abort-signal';
 import { ApiNoContentResponse, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -41,6 +42,10 @@ const logger = createLogger('HostSyncController');
  * Routes a home instance calls to drive the host's Syncthing. Served by every
  * instance; the host resolves folder paths from its own project rows.
  */
+@ApiExcluded({
+  reason: 'machine',
+  note: 'These sync routes coordinate file replication between DevChain instances.',
+})
 @Controller('api/host/sync')
 @ApiTags('Host sync')
 export class HostSyncController {
@@ -73,6 +78,13 @@ export class HostSyncController {
   }
 
   @Get('device')
+  @ApiContract({
+    id: 'file-sync.get-device',
+    summary: 'Read the selected VM Syncthing device ID and advertised address.',
+    effect: 'read',
+    routing: 'instance',
+    description: 'Set target.remoteId to the VM whose device information you need.',
+  })
   device(): HostHandlerResponse<typeof hostRoutes.syncDevice, 200> {
     return this.fileSync.device();
   }

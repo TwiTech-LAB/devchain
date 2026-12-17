@@ -1,9 +1,6 @@
 import { Test, TestingModule, TestingModuleBuilder } from '@nestjs/testing';
-import Database from 'better-sqlite3';
-import { drizzle } from 'drizzle-orm/better-sqlite3';
+import type Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
-import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
-import { join } from 'path';
 import { AppModule } from '../../app.module';
 import { DB_CONNECTION } from '../../modules/storage/db/db.provider';
 import { STORAGE_SERVICE } from '../../modules/storage/interfaces/storage.interface';
@@ -21,13 +18,19 @@ import {
   SyncthingLauncher,
 } from '../../modules/file-sync/syncthing-launcher';
 import { HomeGitGuardService } from '../../modules/file-sync/home-git-guard.service';
-import { FileSyncService } from '../../modules/file-sync/file-sync.service';
+import {
+  FileSyncService,
+  type WaitForCompleteOptions,
+} from '../../modules/file-sync/file-sync.service';
 import { FakeFileSyncService } from '../../modules/file-sync/testing/fake-file-sync.service';
 import { createTestDatabase } from './test-database.helper';
 
-interface InMemoryBootstrapDb {
-  sqlite: Database.Database;
-  db: BetterSQLite3Database;
+// The two instances run on loopback. Check the real synchronization state
+// more often while retaining the same deadlines and completion criteria.
+class LoopbackFileSyncService extends FileSyncService {
+  override waitForComplete(folderId: string, options: WaitForCompleteOptions) {
+    return super.waitForComplete(folderId, { pollIntervalMs: 75, ...options });
+  }
 }
 
 export interface AppBootstrapFixture {
@@ -42,7 +45,7 @@ export function createAppBootstrapTestingModule(db: BetterSQLite3Database): Test
 }
 
 export async function compileAppBootstrapFixture(): Promise<AppBootstrapFixture> {
-  const { sqlite, db } = createInMemoryBootstrapDb();
+  const { sqlite, db } = createTestDatabase();
   let moduleRef: TestingModule | undefined;
 
   try {
@@ -100,6 +103,8 @@ export function applyExternalBoundaryMocks(
       builder
         .overrideProvider(SyncthingLauncher)
         .useValue(new NodeSyncthingLauncher(new ChildProcessExecutor()))
+        .overrideProvider(FileSyncService)
+        .useClass(LoopbackFileSyncService)
     : builder
         .overrideProvider(SyncthingLauncher)
         .useValue(createSyncthingLauncherMock())
@@ -129,25 +134,6 @@ export function applyExternalBoundaryMocks(
     .useValue(createTunnelClientMock())
     .overrideProvider(TunnelKeypairService)
     .useValue(createTunnelKeypairMock());
-}
-
-function createInMemoryBootstrapDb(): InMemoryBootstrapDb {
-  return createMigratedDatabase(':memory:');
-}
-
-/** Opens (or creates) a SQLite database at `path` with every migration applied. */
-export function createMigratedDatabase(path: string): InMemoryBootstrapDb {
-  if (path === ':memory:') return createTestDatabase();
-
-  const sqlite = new Database(path);
-  sqlite.pragma('journal_mode = WAL');
-  const db = drizzle(sqlite);
-
-  sqlite.pragma('foreign_keys = OFF');
-  migrate(db, { migrationsFolder: join(__dirname, '../../..', 'drizzle') });
-  sqlite.pragma('foreign_keys = ON');
-
-  return { sqlite, db };
 }
 
 function createBootstrapStorageMock(): Record<string, jest.Mock> {
@@ -259,6 +245,7 @@ function createTunnelHandlerMock(): Record<string, jest.Mock> {
 
 function createTunnelKeypairMock(): Record<string, jest.Mock> {
   return {
+    getInstanceId: jest.fn().mockReturnValue('test-instance'),
     getOrCreate: jest.fn().mockResolvedValue({
       publicKey: 'test-public-key',
       privateKey: 'test-private-key',

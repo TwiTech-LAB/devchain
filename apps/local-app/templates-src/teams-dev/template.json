@@ -3,7 +3,7 @@
     "slug": "teams-dev",
     "name": "DevChain Development Flow",
     "description": "A multi-agent development workflow that automates software delivery through three phases:\n\n1. Planning — A Brainstormer agent collaborates with a technical validator to refine user requirements into an approved master plan, then breaks it down into epics and tasks.\n2. Execution — A Coder agent implements tasks while an Epic Manager reviews and controls the flow—approving, revising, or flagging issues until all work is complete.\n3. Code Review — A Code Reviewer audits the completed work against architectural standards, generating findings that feed back into new remediation tasks if needed. Peer Reviewer agents can join its team for independent reviews.\n\nSupported agents: claude, codex, glm, agy, devin",
-    "version": "1.1.84",
+    "version": "1.1.86",
     "category": "development",
     "tags": [
       "development",
@@ -262,7 +262,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "position": 2
         },
@@ -341,7 +341,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "position": 1
         },
@@ -420,7 +420,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "xhigh",
           "position": 1
         },
@@ -612,7 +612,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "xhigh",
           "position": 1
         },
@@ -671,7 +671,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "position": 0
         },
@@ -901,7 +901,7 @@
       "providerName": "codex",
       "models": [
         "gpt-6-luna",
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6.1-terra"
       ]

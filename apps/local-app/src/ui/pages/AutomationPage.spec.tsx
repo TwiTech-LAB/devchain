@@ -16,18 +16,15 @@ jest.mock('@/ui/components/automation/ScheduledEpicsTab', () => ({
 }));
 
 describe('AutomationPage', () => {
-  it('renders Watchers, Subscribers, and Scheduled Epics tab triggers', async () => {
+  it('renders Watchers, Subscribers, and Scheduled Epics tab triggers', () => {
     render(<AutomationPage />);
     expect(screen.getByRole('tab', { name: /watchers/i })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /subscribers/i })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /scheduled epics/i })).toBeInTheDocument();
 
-    {
-      expect(screen.getByText('Watchers Content')).toBeInTheDocument();
-    }
-    {
-      expect(screen.getByRole('heading', { name: 'Automation' })).toBeInTheDocument();
-    }
+    expect(screen.getByRole('tabpanel', { name: 'Watchers' })).toHaveTextContent(
+      'Watchers Content',
+    );
   });
 
   it.each([

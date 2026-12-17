@@ -1,5 +1,6 @@
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { BoardAccessContext } from './BoardVerification';
 import { SavedFiltersSelect } from './SavedFiltersSelect';
 
 // Mock the toast hook
@@ -223,6 +224,47 @@ describe('SavedFiltersSelect', () => {
       }
     });
   });
+
+  it.each(['Rename', 'Delete'])(
+    'keeps storage safe when verification interrupts %s',
+    async (action) => {
+      const original = JSON.stringify([{ id: 'f1', name: 'Old', qs: 'tr=main' }]);
+      window.localStorage.setItem(storageKey, original);
+      const retry = jest.fn();
+      const view = (held: boolean) => (
+        <BoardAccessContext.Provider
+          value={{ canAct: () => !held, verification: held ? { retry } : undefined }}
+        >
+          <SavedFiltersSelect
+            projectId={projectId}
+            currentFilters={{ track: 'main' }}
+            onApply={mockOnApply}
+          />
+        </BoardAccessContext.Provider>
+      );
+      const { rerender } = render(view(false));
+      fireEvent.click(screen.getByRole('button', { name: 'Saved filters' }));
+      fireEvent.click(await screen.findByRole('button', { name: `${action} "Old"` }));
+      await screen.findByText(`${action} Filter`);
+      if (action === 'Rename')
+        fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'New' } });
+      rerender(view(true));
+      if (action === 'Rename') {
+        fireEvent.keyDown(screen.getByLabelText('Name'), { key: 'Enter' });
+        expect(screen.getByRole('button', { name: 'Rename' })).toBeDisabled();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        expect(retry).toHaveBeenCalledTimes(1);
+      }
+      expect(localStorage.getItem(storageKey)).toBe(original);
+      rerender(view(false));
+      if (action === 'Rename') {
+        expect(screen.getByLabelText('Name')).toHaveValue('New');
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      }
+      expect(screen.queryByText(`${action} Filter`)).toBeNull();
+      expect(localStorage.getItem(storageKey)).toBe(original);
+    },
+  );
 
   describe('Deleting filters', () => {
     beforeEach(() => {

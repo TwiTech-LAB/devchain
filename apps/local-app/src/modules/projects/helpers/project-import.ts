@@ -95,7 +95,7 @@ import {
   restoreSnapshotEpicAssignmentsInTransaction,
   type SnapshotEpicAssignments,
 } from './snapshot-epic-assignments';
-import { ImportContext } from '../template-codec/import-context';
+import { ImportContext, type VaultAccessPolicy } from '../template-codec/import-context';
 import { TemplatePipeline, type PlannedSection } from '../template-codec/template-pipeline';
 import type { SyncCodecRuntime } from '../template-codec/section-program';
 import {
@@ -268,6 +268,7 @@ export function importTargetChanged(): PreMutationImportFailure {
 export interface ImportProjectInputLike extends ReviewedScheduleDeletions {
   projectId: string;
   payload: unknown;
+  vaultAccess: VaultAccessPolicy;
   dryRun?: boolean;
   /** Internal upgrade imports use this to discard the backup after a read-only failure. */
   reportPreMutationFailure?: boolean;
@@ -326,7 +327,7 @@ export type ReplaceImportStorage = CodecApplyRuntime['storage'] &
   ProjectTemplatePlanReaderDeps['storage'] &
   SyncCodecRuntime['storage'] &
   Pick<ProjectStorage, 'runInSyncTransaction' | 'runInTransactionSavepoint'> &
-  Pick<TransactionalStorage, 'listWatchersSync'> &
+  Pick<TransactionalStorage, 'listWatchersSync' | 'listTracksSync'> &
   Pick<
     StorageService,
     | 'countEpicsByStatus'
@@ -420,6 +421,15 @@ export function preMutationFailure(error: unknown): PreMutationImportFailure {
   };
 }
 
+export function tracksExistRefusal(): PreMutationImportFailure {
+  return {
+    success: false,
+    mutationStarted: false,
+    code: 'TRACKS_EXIST',
+    error: 'Remove the project tracks before replacing its configuration.',
+  };
+}
+
 function mapImportApplyError(
   error: unknown,
   getImportErrorMessage: ImportProjectDeps['getImportErrorMessage'],
@@ -446,6 +456,7 @@ export async function importProjectWithHelper(
   deps: ImportProjectDeps,
 ) {
   const { projectId } = input;
+  if (deps.storage.listTracksSync(projectId).length > 0) return tracksExistRefusal();
   logger.info(
     { projectId, dryRun: input.dryRun, promptTransferPolicy: input.promptTransferPolicy },
     'importProject',
@@ -554,6 +565,9 @@ export async function importProjectWithHelper(
   try {
     outcome = await deps.storage.runInSyncTransaction(() => {
       deps.gate.assertWritable(projectId);
+      if (deps.storage.listTracksSync(projectId).length > 0) {
+        return { committed: false as const, failure: tracksExistRefusal() };
+      }
       const live = readTarget(preparation.payload.scheduledEpics, plannedEpicIds);
       const matchedSchedules = matchScheduledEpics(preparation.payload.scheduledEpics, live.data);
       const deletedSchedules = schedulesToDelete(live.data.scheduledEpics.items, matchedSchedules);
@@ -733,10 +747,11 @@ function applyReplace(
     onWatcherFailure,
   );
 
-  const context = new ImportContext({ selectedProfilesByFamily }, [
-    'existingDataCleared',
-    'epicsLoaded',
-  ]);
+  const context = new ImportContext(
+    { selectedProfilesByFamily },
+    ['existingDataCleared', 'epicsLoaded'],
+    input.vaultAccess,
+  );
   const runtime: SyncCodecRuntime = {
     projectId,
     storage,
@@ -837,9 +852,11 @@ function applyReplace(
     for (const id of result.updatedAgentIds) updatedAgentIds.add(id);
   }
 
+  let vaultAccessSkipped: 'operator' | undefined;
   if (plans.has('vaultAccess') && payload.vaultAccess) {
     try {
-      storage.runInTransactionSavepoint(() => apply('vaultAccess'));
+      const [vaultResult] = storage.runInTransactionSavepoint(() => apply('vaultAccess'));
+      if (vaultResult?.log?.skipped === 'operator') vaultAccessSkipped = 'operator';
     } catch (error) {
       logger.warn({ projectId, error }, 'Vault access import failed; keeping previous access');
     }
@@ -871,7 +888,11 @@ function applyReplace(
     promptTransfer: { ...getPromptApplyCounts(promptResults), ...clearedPrompts },
   });
   return {
-    result: { ...result, ...(preservationPlan ? { preservationPlan } : {}) },
+    result: {
+      ...result,
+      ...(preservationPlan ? { preservationPlan } : {}),
+      ...(vaultAccessSkipped && { vaultAccessSkipped }),
+    },
     schedulesChanged: live.scheduledEpics.items.length > 0 || schedulesImported > 0,
     updatedAgentIds,
   };
@@ -1176,7 +1197,7 @@ async function preparePreservedRoster(
   }
   const [existing, { items: teamSummaries }] = await Promise.all([
     loadExistingProjectData(projectId, storage),
-    teamsService.listTeams(projectId, { limit: 10000 }),
+    teamsService.listTeams(projectId, 'main', { limit: 10000 }),
   ]);
   const getTeam = teamsService.getTeam.bind(teamsService);
   const teams = (await Promise.all(teamSummaries.map(({ id }) => getTeam(id)))).filter(
@@ -1246,7 +1267,7 @@ async function loadExistingProjectData(
     await Promise.all([
       storage.listPrompts({ projectId, limit: 10000, offset: 0 }),
       storage.listAgentProfiles({ projectId, limit: 10000, offset: 0 }),
-      storage.listAgents(projectId, ALL_PROJECT_ROWS),
+      storage.listAgents(projectId, 'main', ALL_PROJECT_ROWS),
       storage.listStatuses(projectId, ALL_PROJECT_ROWS),
       // The sync read does not rewrite a legacy idle condition: a dry-run changes no row.
       storage.listWatchersSync(projectId),

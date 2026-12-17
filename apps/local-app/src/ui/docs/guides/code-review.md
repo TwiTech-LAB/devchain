@@ -12,6 +12,22 @@ DevChain's Code Review feature helps you review code changes before committing o
 
 Code review is **optional**. The Code Reviewer agent typically handles reviews automatically, identifying issues and suggesting improvements. However, agents aren't perfect. If you spot room for improvement, you can communicate directly with agents (Planner, Coder, etc.) to request changes or fixes during the review process. It's entirely up to you how involved you want to be.
 
+## Review a Track
+
+The **Track** menu appears on **Reviews** only if the project has an active track. To create the first track, select **Create track** in the Chat sidebar.
+
+1. On the **Reviews** landing page, open **Track** beside **Project** in the web header.
+2. Select **Main** or an active track.
+3. Select **Working Changes** to see uncommitted changes in the project root or the selected track’s checkout.
+
+Chat, the built-in Board and Reviews share your choice for each project in the same browser tab. **All tracks** on the Board leaves that choice unchanged.
+
+A direct link to an active track selects it for all three pages. Back and Forward restore the view for each link. If the track is missing or inactive, Reviews shows the project root (**Main**) and keeps your saved choice. To save Main as your choice, select **Main** when the menu is available.
+
+A link to a specific review always opens that review. The review detail page has no **Track** selector.
+
+Main and each track can have their own open review. If you merge and remove a track, DevChain closes its reviews and keeps them with their comments in Main’s review history. Your open Main review stays open.
+
 ## Interface Overview
 
 The code review interface has three main areas:
@@ -43,6 +59,8 @@ The diff viewer shows file changes with inline commenting capabilities:
 - **Click any line** to add a comment at that location
 - **Comment indicators** - lines with comments show a badge with the count
 - **Expand/collapse hunks** - large unchanged sections can be collapsed
+
+Working Changes lists all untracked files but generates patches for only the first 50, so later files show “No diff is available for this file”. If a refresh removes the selected file from the list, the viewer clears the selection and closes any open inline comment form. A file shows only its own patch. After a rename, the old path belongs to the moved file only through the rename, so a new file at the old path shows its own patch or “No diff is available for this file”.
 
 ## Ways to Review
 

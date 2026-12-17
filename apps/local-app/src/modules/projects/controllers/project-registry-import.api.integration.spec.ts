@@ -141,7 +141,7 @@ describe('Template project creation API', () => {
   }
 
   async function expectCoderBinding(projectId: string, profileName: string, providerName: string) {
-    const { items } = await api.storage.listAgents(projectId);
+    const { items } = await api.storage.listAgents(projectId, 'main');
     expect(items.map(({ name }) => name)).toEqual(['Coder']);
     const agent = items[0];
     expect(await api.storage.getAgentProfile(agent.profileId)).toMatchObject({ name: profileName });
@@ -291,7 +291,7 @@ describe('Template project creation API', () => {
       expect(api.sqlite.prepare('SELECT name FROM projects').all()).toEqual([
         { name: 'Import target' },
       ]);
-      expect((await api.storage.listAgents(existing.id)).items).toEqual([]);
+      expect((await api.storage.listAgents(existing.id, 'main')).items).toEqual([]);
     });
 
     it('keeps the referenced variant and its installed Copilot binding', async () => {
@@ -633,9 +633,9 @@ describe('Template project creation API', () => {
         const preview = await importTemplate(existing.id, content, true);
         expect(preview.statusCode).toBe(201);
         expect(preview.json()).toMatchObject({ readiness: { ready: true, issues: [] } });
-        expect((await api.storage.listAgents(existing.id)).items.map(({ name }) => name)).toEqual([
-          'Existing',
-        ]);
+        expect(
+          (await api.storage.listAgents(existing.id, 'main')).items.map(({ name }) => name),
+        ).toEqual(['Existing']);
 
         const replacement = await importTemplate(existing.id, content);
         expect(replacement.statusCode).toBe(201);
@@ -689,9 +689,9 @@ describe('Template project creation API', () => {
         });
       }
       expect(api.sqlite.prepare('SELECT id FROM projects').all()).toEqual([{ id: existing.id }]);
-      expect((await api.storage.listAgents(existing.id)).items.map(({ name }) => name)).toEqual([
-        'Existing',
-      ]);
+      expect(
+        (await api.storage.listAgents(existing.id, 'main')).items.map(({ name }) => name),
+      ).toEqual(['Existing']);
     });
   });
 
@@ -759,7 +759,7 @@ describe('Template project creation API', () => {
           agents: [{ ...worker, name: 'Existing' }],
         });
         expect(seed.json()).toMatchObject({ success: true });
-        const original = (await api.storage.listAgents(existing.id)).items;
+        const original = (await api.storage.listAgents(existing.id, 'main')).items;
         expect(original).toEqual([expect.objectContaining({ name: 'Existing' })]);
         const content = { profiles: [targetProfile], agents: [agent] };
         const create = await createFileProject(content, selectedProviderNames);
@@ -784,7 +784,7 @@ describe('Template project creation API', () => {
           });
         }
         expect(api.sqlite.prepare('SELECT id FROM projects').all()).toEqual([{ id: existing.id }]);
-        expect((await api.storage.listAgents(existing.id)).items).toEqual(original);
+        expect((await api.storage.listAgents(existing.id, 'main')).items).toEqual(original);
       },
     );
 
@@ -866,7 +866,7 @@ describe('Template project creation API', () => {
       const project = await createImportTarget();
       const seed = { profiles: [codex], agents: [{ name: 'Existing', profileId: codex.id }] };
       expect((await importTemplate(project.id, seed)).statusCode).toBe(201);
-      const before = (await api.storage.listAgents(project.id)).items;
+      const before = (await api.storage.listAgents(project.id, 'main')).items;
       for (const dryRun of [true, false]) {
         const response = await importTemplate(project.id, incoming, dryRun);
         expect(response.statusCode).toBe(dryRun ? 201 : 400);
@@ -876,7 +876,7 @@ describe('Template project creation API', () => {
           readiness: { ready: false, issues: [issue] },
         });
       }
-      expect((await api.storage.listAgents(project.id)).items).toEqual(before);
+      expect((await api.storage.listAgents(project.id, 'main')).items).toEqual(before);
     });
 
     it('refuses a collision on a profile that only a team uses', async () => {
@@ -949,7 +949,7 @@ describe('Template project creation API', () => {
       const assertBinding = async () => {
         const {
           items: [agent],
-        } = await api.storage.listAgents(project.id);
+        } = await api.storage.listAgents(project.id, 'main');
         const config = await api.storage.getProfileProviderConfig(agent.providerConfigId);
         expect(config).toMatchObject({ name: 'Standard', profileId: agent.profileId });
         expect(await api.storage.getProvider(config.providerId)).toMatchObject({ name: 'copilot' });
@@ -1012,7 +1012,7 @@ describe('Template project creation API', () => {
     const { project, imported, promptTransfer } = created.json<CreateFromRegistryResult>();
     expect(imported).toEqual({ statuses: 1, prompts: 1, profiles: 0, agents: 0 });
     expect(promptTransfer).toEqual({ imported: 1, deleted: 0, preserved: 0, skipped: 0 });
-    const { items: teams } = await api.app.get(TeamsService).listTeams(project.id);
+    const { items: teams } = await api.app.get(TeamsService).listTeams(project.id, 'main');
     expect(teams).toEqual([]);
     expect(await api.storage.listWatchers(project.id)).toEqual([
       expect.objectContaining({ name: 'Build watcher' }),

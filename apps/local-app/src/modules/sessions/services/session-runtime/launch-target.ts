@@ -4,6 +4,11 @@ import {
   pickAgentProviderConfig,
 } from '../../../profiles/services/profile-config-ownership';
 import type { StorageService } from '../../../storage/interfaces/storage.interface';
+import { agentProjectMismatch } from '../../../storage/models/agent-errors';
+import {
+  resolveAgentWorkingFolder,
+  type WorkingFolderStorage,
+} from '../../../storage/models/agent-working-folder';
 import type { Agent, Epic, Provider } from '../../../storage/models/domain.models';
 
 export type LaunchTargetStorage = Pick<
@@ -14,7 +19,9 @@ export type LaunchTargetStorage = Pick<
   | 'listProfileProviderConfigsByProfile'
   | 'getProvider'
   | 'getProviderEnvForProject'
->;
+  | 'isForkTrack'
+> &
+  WorkingFolderStorage;
 
 export async function getLaunchAgentInProject(
   storage: Pick<StorageService, 'getAgent'>,
@@ -23,10 +30,7 @@ export async function getLaunchAgentInProject(
 ): Promise<Agent> {
   const agent = await storage.getAgent(agentId);
   if (agent.projectId !== projectId) {
-    throw new ValidationError('Agent does not belong to the specified project', {
-      agentId,
-      projectId,
-    });
+    throw agentProjectMismatch(agentId, projectId);
   }
   return agent;
 }
@@ -60,6 +64,9 @@ export async function resolveSessionLaunchTarget(
 ) {
   if (agent.disabled) throw new AgentDisabledError(agent);
   const project = await storage.getProject(agent.projectId);
+  const rootPath = await resolveAgentWorkingFolder(storage, project, agent.trackId);
+  const forkTrackId =
+    agent.trackId && (await storage.isForkTrack(agent.trackId)) ? agent.trackId : undefined;
   const epic = readEpic ? await readEpic() : null;
   const profile = await storage.getAgentProfile(agent.profileId);
   const config =
@@ -81,7 +88,8 @@ export async function resolveSessionLaunchTarget(
     : null;
   return {
     agent,
-    project,
+    ...(forkTrackId && { forkTrackId }),
+    project: { ...project, rootPath },
     epic,
     profile,
     provider: { ...provider, env: provider.env && { ...provider.env } },

@@ -1,3 +1,4 @@
+import { isInTrackScope, trackScopeFor } from '../../storage/models/track-scope';
 import type { Agent } from '../../storage/models/domain.models';
 import type { ActionContext, ActionDefinition, ActionResult } from './action.interface';
 import { resolveFamilyAgentTargets } from './family-agent-targets';
@@ -104,9 +105,15 @@ export const deleteAgentAction: ActionDefinition = {
     const familySlug = typeof inputs.familySlug === 'string' ? inputs.familySlug.trim() : '';
     let resolvedBy: DeleteAgentResultData['resolvedBy'] = 'event';
     let targets: Agent[] = [];
+    const trackScope = trackScopeFor(context.trackId);
 
     try {
-      const guard = await resolveStatusGuard(storage, projectId, inputs[STATUS_GUARD_INPUT_NAME]);
+      const guard = await resolveStatusGuard(
+        storage,
+        projectId,
+        trackScope,
+        inputs[STATUS_GUARD_INPUT_NAME],
+      );
       if (!guard.ok) {
         return failedResult(
           { resolvedBy, matched: [], deleted: [], failed: [] },
@@ -119,7 +126,7 @@ export const deleteAgentAction: ActionDefinition = {
 
       if (agentName) {
         resolvedBy = 'agentName';
-        const target = await storage.getAgentByName(projectId, agentName, {
+        const target = await storage.getAgentByName(projectId, agentName, trackScope, {
           excludeDisabled: true,
         });
         if (target.projectId !== projectId) {
@@ -131,13 +138,19 @@ export const deleteAgentAction: ActionDefinition = {
         targets = [target];
       } else if (familySlug) {
         resolvedBy = 'familySlug';
-        targets = await resolveFamilyAgentTargets(storage, projectId, familySlug);
+        targets = await resolveFamilyAgentTargets(storage, projectId, familySlug, trackScope);
       } else if (agentId) {
         const target = await storage.getAgent(agentId);
         if (target.projectId !== projectId) {
           return failedResult(
             { resolvedBy, matched: [], deleted: [], failed: [] },
             `Refusing to delete event agent from a different project (agentProjectId=${target.projectId}, contextProjectId=${projectId})`,
+          );
+        }
+        if (!isInTrackScope(target.trackId, trackScope)) {
+          return failedResult(
+            { resolvedBy, matched: [], deleted: [], failed: [] },
+            `Refusing to delete event agent from a different track (agentTrackId=${target.trackId ?? 'main'}, contextTrackId=${context.trackId ?? 'main'})`,
           );
         }
         targets = [target];
@@ -167,6 +180,12 @@ export const deleteAgentAction: ActionDefinition = {
         const reasons: string[] = [];
         if (target.isProjectOwner) {
           reasons.push('protected Project Owner');
+        }
+        if (
+          target.trackId != null &&
+          (await storage.getTrack(target.trackId)).ownerAgentId === target.id
+        ) {
+          reasons.push('protected track owner');
         }
         const sortedLedTeams = [...ledTeams].sort((left, right) => compareText(left.id, right.id));
         if (sortedLedTeams.length > 0) {

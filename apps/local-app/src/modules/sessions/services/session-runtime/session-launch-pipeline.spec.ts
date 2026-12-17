@@ -53,6 +53,7 @@ jest.mock('../../utils/tmux-naming.util', () => ({
 // ── Imports ────────────────────────────────────────────────────────────
 
 import { readFileSync } from 'node:fs';
+import { createTrackCheckoutFixture } from '../../../../../test/factories/track';
 import { NotFoundError } from '../../../../common/errors/error-types';
 import {
   createLaunchPipelineHarness,
@@ -62,7 +63,10 @@ import {
   fakeProject,
   fakeProvider,
 } from './__test-utils__/pipeline-harness';
-import { isProjectProvisioningCapable } from '../../../providers/adapters/capabilities';
+import {
+  isHookCapable,
+  isProjectProvisioningCapable,
+} from '../../../providers/adapters/capabilities';
 import type { PreparedForkLaunch } from './prepared-fork-launch';
 import type { SessionDetailDto } from '../../dtos/sessions.dto';
 import { createHash } from 'crypto';
@@ -70,7 +74,14 @@ import { mkdtemp, mkdir, rm, stat, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { ClaudeLaunchSettingsMaterializerService } from '../../../runtime-context-capture/claude-launch-settings-materializer.service';
-import { ShellForegroundError } from '../../../terminal/services/terminal-io/delivery';
+import { CliForegroundExecutor } from '../../../terminal/services/process-executor/fake-process-executor';
+import { HumanPromptStateService } from '../../../terminal/services/human-prompt-state.service';
+import { TerminalIOService } from '../../../terminal/services/terminal-io/terminal-io.service';
+import {
+  ShellForegroundError,
+  InterruptedPasteError,
+  ForegroundUnavailableError,
+} from '../../../terminal/services/terminal-io/delivery';
 import { vaultInstructionBlock } from '../../../vault/vault-instructions';
 
 const SHIPPED_INITIAL_PROMPT = readFileSync(
@@ -100,6 +111,9 @@ async function runWithTimers<T>(promiseFn: () => Promise<T>): Promise<T> {
 // ── Tests ──────────────────────────────────────────────────────────────
 
 describe('SessionLaunchPipeline', () => {
+  const trackCheckout = createTrackCheckoutFixture();
+  afterEach(trackCheckout.cleanup);
+
   const launchDto = {
     projectId: 'project-1',
     agentId: 'agent-1',
@@ -116,6 +130,118 @@ describe('SessionLaunchPipeline', () => {
     jest.useRealTimers();
   });
 
+  it('starts the provider and installs hooks in the track checkout', async () => {
+    const checkout = await trackCheckout.create();
+    const { pipeline, mocks } = createLaunchPipelineHarness();
+    const trackId = 'track-1';
+    mocks.storage.getAgent.mockResolvedValue(fakeAgent({ trackId }));
+    mocks.storage.getTrack.mockResolvedValue({
+      id: trackId,
+      projectId: launchDto.projectId,
+      status: 'active',
+    });
+    mocks.storage.listWorktrees.mockResolvedValue([{ trackId, path: checkout }]);
+    jest.mocked(isHookCapable).mockReturnValueOnce(true);
+    mockIsProjectProvisioningCapable.mockReturnValueOnce(true);
+    const promptReady = new Promise<void>((ready) =>
+      mocks.terminalIO.waitForOutput.mockImplementationOnce(async () => ready()),
+    );
+
+    const launching = pipeline.launch(launchDto, admit);
+    await Promise.race([promptReady, launching]);
+    await jest.advanceTimersByTimeAsync(7000);
+    await expect(launching).resolves.toMatchObject({ project: { rootPath: checkout } });
+    expect(mocks.preflightService.runChecks).toHaveBeenCalledWith(
+      checkout,
+      expect.objectContaining({ session: expect.any(Object) }),
+    );
+    expect(mocks.mcpEnsureService.ensureProjectProvisioning).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'provider-1' }),
+      checkout,
+      expect.objectContaining({ env: expect.any(Object) }),
+    );
+    expect(mocks.hooksConfigService.ensureHooksConfig).toHaveBeenCalledWith(checkout);
+    expect(mocks.terminalIO.createEmptySession).toHaveBeenCalledWith(expect.any(String), {
+      cwd: checkout,
+    });
+    expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
+      expect.objectContaining({ projectRootPath: checkout }),
+    );
+  });
+
+  it('returns the track checkout for a session already running', async () => {
+    const checkout = await trackCheckout.create();
+    const { pipeline, mocks } = createLaunchPipelineHarness();
+    const trackId = 'track-1';
+    mocks.storage.getAgent.mockResolvedValue(fakeAgent({ trackId }));
+    mocks.storage.getTrack.mockResolvedValue({
+      id: trackId,
+      projectId: launchDto.projectId,
+      status: 'active',
+    });
+    mocks.storage.listWorktrees.mockResolvedValue([{ trackId, path: checkout }]);
+    mocks.sqliteMock.defaultStmt.all.mockReturnValue([
+      {
+        id: 'existing',
+        agent_id: launchDto.agentId,
+        tmux_session_id: 'running-tmux',
+        status: 'running',
+      },
+    ]);
+    mocks.terminalIO.sessionExists.mockResolvedValue(true);
+
+    await expect(pipeline.launch(launchDto, admit)).resolves.toMatchObject({
+      id: 'existing',
+      project: { rootPath: checkout },
+    });
+    expect(mocks.terminalIO.createEmptySession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['active', 'TRACK_CHECKOUT_MISSING'],
+    ['removing', 'TRACK_NOT_ACTIVE'],
+  ])('refuses launch for a %s track with no checkout', async (status, code) => {
+    const { pipeline, mocks } = createLaunchPipelineHarness();
+    const trackId = 'track-1';
+    mocks.storage.getAgent.mockResolvedValue(fakeAgent({ trackId }));
+    mocks.storage.getTrack.mockResolvedValue({
+      id: trackId,
+      projectId: launchDto.projectId,
+      status,
+    });
+
+    await expect(pipeline.launch(launchDto, admit)).rejects.toMatchObject({ code });
+    expect(mocks.terminalIO.createEmptySession).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unregistered track folder before writing provider files or hooks', async () => {
+    const checkout = await mkdtemp(join(tmpdir(), 'devchain-stray-track-'));
+    try {
+      const { pipeline, mocks } = createLaunchPipelineHarness();
+      const trackId = 'track-1';
+      mocks.storage.getAgent.mockResolvedValue(fakeAgent({ trackId }));
+      mocks.storage.getTrack.mockResolvedValue({
+        id: trackId,
+        projectId: launchDto.projectId,
+        status: 'active',
+      });
+      mocks.storage.listWorktrees.mockResolvedValue([{ trackId, path: checkout }]);
+      mocks.providerRuntimePreparation.createPlan.mockRejectedValueOnce(
+        new Error('Launch reached runtime preparation with a stray checkout'),
+      );
+
+      await expect(pipeline.launch(launchDto, admit)).rejects.toMatchObject({
+        code: 'TRACK_CHECKOUT_MISSING',
+      });
+      expect(mocks.providerRuntimePreparation.createPlan).not.toHaveBeenCalled();
+      expect(mocks.mcpEnsureService.ensureProjectProvisioning).not.toHaveBeenCalled();
+      expect(mocks.hooksConfigService.ensureHooksConfig).not.toHaveBeenCalled();
+      expect(mocks.terminalIO.createEmptySession).not.toHaveBeenCalled();
+    } finally {
+      await rm(checkout, { recursive: true, force: true });
+    }
+  });
+
   it('rejects an agent from another project before reading the launch target', async () => {
     const { pipeline, mocks } = createLaunchPipelineHarness();
     mocks.storage.getAgent.mockResolvedValue(
@@ -123,9 +249,13 @@ describe('SessionLaunchPipeline', () => {
     );
 
     await expect(pipeline.launch(launchDto, admit)).rejects.toMatchObject({
-      statusCode: 400,
-      code: 'validation_error',
-      details: { agentId: launchDto.agentId, projectId: launchDto.projectId },
+      statusCode: 403,
+      code: 'forbidden',
+      details: {
+        code: 'AGENT_PROJECT_MISMATCH',
+        agentId: launchDto.agentId,
+        projectId: launchDto.projectId,
+      },
     });
     expect(mocks.storage.getProject).not.toHaveBeenCalled();
   });
@@ -833,14 +963,25 @@ describe('SessionLaunchPipeline', () => {
   // adapters (no seed mode) keep the existing paste path unchanged.
   describe('initial-prompt seeding (opt-in initialPromptSeedMode)', () => {
     // The full pipeline is the cheapest layer that can detect rollback and session-status regressions.
-    it.each([undefined, 'stdin'] as const)(
-      'keeps the session and pane when the %s prompt is refused',
-      async (seedMode) => {
+    const shell = new ShellForegroundError('agent-pane');
+    const unavailable = new ForegroundUnavailableError({
+      kind: 'unavailable',
+      step: 'ps',
+      reason: 'timeout',
+      elapsedMs: 2000,
+    });
+    it.each([
+      [undefined, shell],
+      ['stdin', shell],
+      [undefined, unavailable],
+      ['stdin', unavailable],
+    ] as const)(
+      'keeps the session and pane when the %s prompt is refused by %s',
+      async (seedMode, refusal) => {
         const { pipeline, mocks } = createLaunchPipelineHarness();
         (mocks.adapter as { initialPromptSeedMode?: 'stdin' }).initialPromptSeedMode = seedMode;
         mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Hello agent' });
         const { run } = mocks.sqliteMock.defaultStmt;
-        const refusal = new ShellForegroundError('agent-pane');
         mocks.terminalIO.deliver.mockRejectedValue(refusal);
         mocks.terminalIO.deliverImmediate.mockRejectedValue(refusal);
 
@@ -861,6 +1002,52 @@ describe('SessionLaunchPipeline', () => {
           expect.objectContaining({ sessionId: result.id, error: refusal.message }),
           'Initial prompt refused; keeping session running and terminal pane available',
         );
+      },
+    );
+
+    it.each([undefined, 'stdin'] as const)(
+      'leaves interrupted pane input untouched on %s prompt launch',
+      async (seedMode) => {
+        const { pipeline, mocks } = createLaunchPipelineHarness();
+        (mocks.adapter as { initialPromptSeedMode?: 'stdin' }).initialPromptSeedMode = seedMode;
+        mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Initial prompt' });
+        const executor = new CliForegroundExecutor();
+        const terminal = new TerminalIOService(
+          executor,
+          {} as never,
+          new HumanPromptStateService(),
+          {} as never,
+        );
+        mocks.terminalIO.deliver.mockImplementation(terminal.deliver.bind(terminal));
+        mocks.terminalIO.deliverImmediate.mockImplementation(
+          terminal.deliverImmediate.bind(terminal),
+        );
+        mocks.terminalIO.createEmptySession.mockImplementation(async (name: string) => {
+          executor.enqueueResponse({ type: 'success' }, { type: 'failure', exitCode: 1 });
+          await expect(
+            terminal.deliverImmediate({ name }, 'earlier', { postPasteDelayMs: 0 }),
+          ).rejects.toThrow('paste');
+        });
+        try {
+          const launch = pipeline.launch(launchDto, admit);
+          await jest.advanceTimersByTimeAsync(30000);
+          const result = await launch;
+          expect(result.status).toBe('running');
+          expect(mocks.terminalIO.destroyExpectedSession).not.toHaveBeenCalled();
+          expect(mockLogger.warn).toHaveBeenCalledWith(
+            expect.objectContaining({
+              sessionId: result.id,
+              error: new InterruptedPasteError().message,
+            }),
+            'Initial prompt refused; keeping session running and terminal pane available',
+          );
+          expect(
+            executor.calls.filter((c) => c.argv[1] === 'paste-buffer').map((c) => c.argv.at(-1)),
+          ).toEqual(['%42']);
+          expect(executor.calls.some((c) => c.argv[1] === 'send-keys')).toBe(false);
+        } finally {
+          await terminal.beforeApplicationShutdown();
+        }
       },
     );
 

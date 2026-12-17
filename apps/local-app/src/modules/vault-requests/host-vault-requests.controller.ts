@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../common/http/api-contract';
 import {
   BadRequestException,
   Body,
@@ -23,6 +24,10 @@ import { VaultRequestVmAnswerService } from './vault-request-vm-answer.service';
  * body may carry a value: errors and logs never echo it.
  */
 @ApiTags('host')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Forwards pending Vault requests and their home-issued resolutions between instances.',
+})
 @Controller('api/host/vault/requests')
 export class HostVaultRequestsController {
   constructor(

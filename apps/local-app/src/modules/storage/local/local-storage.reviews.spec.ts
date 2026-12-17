@@ -68,6 +68,7 @@ describe('LocalStorageService - Reviews', () => {
 
       expect(result).toMatchObject({
         projectId: createData.projectId,
+        trackId: null,
         epicId: createData.epicId,
         title: createData.title,
         description: createData.description,

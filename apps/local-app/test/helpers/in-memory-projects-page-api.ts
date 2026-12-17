@@ -42,7 +42,7 @@ export interface InMemoryProjectsPageApiOverrides {
   readTemplateManifest?: Override<[string], TemplateManifest | null>;
   createFromTemplate?: Override<[CreateFromTemplateInput], CreateFromTemplateResponse>;
   updateProject?: Override<[string, UpdateProjectInput], UpdateProjectResponse>;
-  deleteProject?: Override<[string], void>;
+  deleteProject?: Override<[string, string?], void>;
   loadSetupPreview?: Override<[SetupPreviewRequest], SetupPreviewResponse>;
   readHomeTemplateContent?: Override<[string, string | null | undefined], Record<string, unknown>>;
   loadUpgradePreview?: Override<[string, string], SetupPreviewResponse>;
@@ -90,7 +90,7 @@ export class InMemoryProjectsPageApi implements ProjectsPageApi {
     readTemplateManifest: [] as Array<readonly [string]>,
     createFromTemplate: [] as Array<readonly [CreateFromTemplateInput]>,
     updateProject: [] as Array<readonly [string, UpdateProjectInput]>,
-    deleteProject: [] as Array<readonly [string]>,
+    deleteProject: [] as Array<readonly [string, string?]>,
     loadSetupPreview: [] as Array<readonly [SetupPreviewRequest]>,
     readHomeTemplateContent: [] as Array<readonly [string, string | null | undefined]>,
     loadUpgradePreview: [] as Array<readonly [string, string]>,
@@ -364,9 +364,11 @@ export class InMemoryProjectsPageApi implements ProjectsPageApi {
     return result;
   }
 
-  async deleteProject(projectId: string): Promise<void> {
-    this.calls.deleteProject.push([projectId]);
-    await this.resolve(this.overrides.deleteProject, [projectId], undefined);
+  async deleteProject(projectId: string, discardToken?: string): Promise<void> {
+    const args: [string, string?] =
+      discardToken === undefined ? [projectId] : [projectId, discardToken];
+    this.calls.deleteProject.push(args);
+    await this.resolve(this.overrides.deleteProject, args, undefined);
     this.projects = {
       ...this.projects,
       items: this.projects.items.filter((item) => item.id !== projectId),

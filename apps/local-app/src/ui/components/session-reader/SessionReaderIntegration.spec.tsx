@@ -3,7 +3,7 @@
  *
  * Real `useSessionTranscript` (summary + WS invalidation) wired to the summary
  * chip and the paged session panel, with the network boundary mocked. The paged
- * body pipeline itself (index extension, chunk paging) is covered by
+ * body pipeline itself (windowed index refreshes) is covered by
  * PagedSessionMessageList.spec.tsx; this file proves the live-metrics contract.
  */
 import React, { useState } from 'react';
@@ -11,6 +11,14 @@ import { render, screen, waitFor, act, fireEvent, within } from '@testing-librar
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Socket } from 'socket.io-client';
 import { useSessionTranscript, type TranscriptSummary } from '@/ui/hooks/useSessionTranscript';
+import { BackendBoundary } from '@/ui/components/BackendBoundary';
+import { BackendContext } from '@/ui/lib/backend-context';
+import { buildApiUrl } from '@/ui/lib/api-transport';
+import { TranscriptProject } from '@/ui/hooks/transcript-lifecycle';
+import { useChatQueries, chatQueryKeys } from '@/ui/hooks/useChatQueries';
+import { useChatSocket } from '@/ui/hooks/useChatSocket';
+import { useAgentSessionMetrics } from '@/ui/hooks/useAgentSessionMetrics';
+import { SessionReadSlideOver } from '@/ui/components/chat/SessionReadSlideOver';
 import { useAppSocket } from '@/ui/hooks/useAppSocket';
 import { fetchTranscriptIndex } from '@/ui/lib/sessions';
 import type { TranscriptIndex } from '@/ui/lib/sessions';
@@ -71,6 +79,14 @@ const fetchTranscriptIndexMock = fetchTranscriptIndex as jest.MockedFunction<
 >;
 
 const fetchMock = jest.fn<Promise<Response>, [string | URL | Request, RequestInit?]>();
+
+function hold() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { gate, release };
+}
 
 function mockResponse(body: unknown, status = 200): Response {
   return {
@@ -339,6 +355,482 @@ describe('Session Reader Integration', () => {
     );
   }
 
+  // Only the mounted hooks exercise identical Query data, pooled socket callbacks and both owners together.
+  describe('same-session restoration', () => {
+    const projectId = 'project';
+    const id = 'session-1';
+    const background = 'session-2';
+    const entries = [
+      { agentId: 'first', sessionId: id },
+      { agentId: 'second', sessionId: background },
+    ];
+    const presence = chatQueryKeys.agentPresence(projectId);
+    const sessions = chatQueryKeys.activeSessions(projectId);
+    const subscriptions = new Set<Parameters<typeof useAppSocket>[0]>();
+    let revision: number;
+    let active: boolean;
+    let online: boolean;
+    let summaries: string[];
+    let windows: number;
+    let probes: number;
+
+    function LiveViews() {
+      const lifecycle = useChatQueries({ projectId });
+      useChatSocket({ projectId });
+      const running = lifecycle.isSessionRunning(id);
+      const selected = useSessionTranscript(id, { isSessionRunning: running });
+      const metrics = useAgentSessionMetrics(
+        entries.filter((entry) => lifecycle.agentPresence[entry.agentId]?.online),
+      );
+      return (
+        <>
+          <output data-testid="sidebar">{metrics.get('second')?.totalContextTokens}</output>
+          <SessionViewerPanel sessionId={id} metrics={selected.metrics} isLive={selected.isLive} />
+          <SessionReadSlideOver
+            sessionId={id}
+            isSessionRunning={running}
+            onClose={() => undefined}
+          />
+        </>
+      );
+    }
+    function mount() {
+      return render(
+        <QueryClientProvider client={queryClient}>
+          <TranscriptProject.Provider value={projectId}>
+            <LiveViews />
+          </TranscriptProject.Provider>
+        </QueryClientProvider>,
+      );
+    }
+    function emit(type: string, session = id) {
+      for (const handlers of subscriptions)
+        handlers.message?.({
+          topic: 'session/' + session + '/transcript',
+          type,
+          ts: '',
+          payload: { sessionId: session },
+        });
+    }
+    async function advance(ms: number) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(ms);
+      });
+    }
+    async function poll(key: readonly string[]) {
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: key, exact: true });
+      });
+      await advance(5);
+    }
+    function checkViews(version: number) {
+      expect(screen.getAllByText('revision ' + version)).toHaveLength(2);
+      const headers = screen.getAllByTestId('metrics-total-tokens');
+      expect(headers).toHaveLength(2);
+      for (const header of headers) expect(header).toHaveTextContent(version + '.0k');
+    }
+    beforeEach(() => {
+      jest.useFakeTimers();
+      revision = 1;
+      active = online = true;
+      summaries = [];
+      windows = probes = 0;
+      const socket = createMockSocket();
+      useAppSocketMock.mockImplementation(function useTestSocket(handlers) {
+        React.useEffect(() => {
+          subscriptions.add(handlers);
+          return () => {
+            subscriptions.delete(handlers);
+          };
+        }, [handlers]);
+        return socket;
+      });
+      fetchMock.mockImplementation(async (url) => {
+        const path = String(url).split('?')[0];
+        if (path === '/api/agents')
+          return mockResponse({
+            items: entries.map(({ agentId }) => ({ id: agentId, name: agentId })),
+          });
+        if (path === '/api/sessions/agents/presence')
+          return mockResponse(
+            online
+              ? {
+                  first: { online: true, sessionId: id },
+                  second: { online: true, sessionId: background },
+                }
+              : {},
+          );
+        if (path === '/api/sessions')
+          return mockResponse(
+            active
+              ? [
+                  { id, status: 'running' },
+                  { id: background, status: 'running' },
+                ]
+              : [],
+          );
+        if (path.endsWith('/transcript/summary')) {
+          const sessionId = path.split('/')[3];
+          summaries.push(sessionId);
+          const version = revision;
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return mockResponse(
+            makeSummary({
+              sessionId,
+              isOngoing: false,
+              metrics: makeMetrics({
+                totalTokens: version * 1000,
+                totalContextTokens: version * 10000,
+              }),
+            }),
+          );
+        }
+        return mockResponse({ items: [] });
+      });
+      fetchTranscriptIndexMock.mockImplementation(async (_id, _fetch, options) => {
+        const index = makePagedIndex();
+        index.cursor = String(revision);
+        index.isOngoing = false;
+        if (options?.pageSize) {
+          windows++;
+          index.pages![0].response.chunks[0].messages[0].content = [
+            { type: 'text', text: 'revision ' + revision },
+          ];
+        } else {
+          probes++;
+          delete index.pages;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return index;
+      });
+    });
+    afterEach(() => {
+      subscriptions.clear();
+      jest.useRealTimers();
+    });
+
+    it('rearms both panels and sidebar-only metrics after reconnect without discovery or a running edge', async () => {
+      mount();
+      await advance(5);
+      await advance(600);
+      checkViews(1);
+      const prior = queryClient.getQueryData(sessions);
+      revision = 2;
+      emit('ended');
+      emit('ended', background);
+      await advance(125);
+      checkViews(2);
+      summaries = [];
+      revision = 3;
+      await act(async () => {
+        for (const handlers of subscriptions) handlers.connect?.();
+      });
+      await advance(150);
+      expect(queryClient.getQueryData(sessions)).toBe(prior);
+      checkViews(3);
+      expect(summaries.sort()).toEqual([id, background]);
+      expect(windows).toBe(3);
+      revision = 4;
+      emit('updated');
+      emit('updated', background);
+      await advance(1900);
+      checkViews(4);
+      expect(screen.getByTestId('sidebar')).toHaveTextContent('40000');
+      revision = 5;
+      await advance(4200);
+      checkViews(5);
+      const current = windows;
+      const checks = probes;
+      await advance(5000);
+      expect(probes).toBe(checks + 1);
+      expect(windows).toBe(current);
+      await advance(90000);
+      expect(screen.getByTestId('sidebar')).toHaveTextContent('50000');
+    });
+
+    it('does not wake a stopped session for a reconnect, cached data, another project or a late update', async () => {
+      const view = mount();
+      await advance(5);
+      await advance(600);
+      revision = 2;
+      for (const entry of entries) emit('ended', entry.sessionId);
+      await advance(125);
+      checkViews(2);
+      const finalReads = fetchTranscriptIndexMock.mock.calls.length;
+      summaries = [];
+      active = online = false;
+      await act(async () => {
+        for (const handlers of subscriptions) handlers.connect?.();
+      });
+      await advance(50);
+      emit('updated');
+      await act(async () => {
+        queryClient.setQueryData(sessions, [{ id, status: 'running' }]);
+        await queryClient.fetchQuery({
+          queryKey: chatQueryKeys.activeSessions('elsewhere'),
+          queryFn: async () => [{ id, status: 'running' }],
+        });
+        await queryClient.fetchQuery({
+          queryKey: sessions,
+          queryFn: async () => [{ id: 'other', status: 'running' }],
+        });
+        await queryClient.fetchQuery({
+          queryKey: presence,
+          queryFn: async () => ({ first: { sessionId: id, online: false } }),
+        });
+      });
+      await advance(91000);
+      expect(summaries).toEqual([]);
+      expect(fetchTranscriptIndexMock).toHaveBeenCalledTimes(finalReads);
+      view.unmount();
+      await queryClient.fetchQuery({
+        queryKey: sessions,
+        queryFn: async () => [{ id, status: 'running' }],
+      });
+      await advance(12000);
+      expect(summaries).toEqual([]);
+      expect(fetchTranscriptIndexMock).toHaveBeenCalledTimes(finalReads);
+    });
+
+    it('supersedes stalled final reads and ignores their completion during the restored reads', async () => {
+      mount();
+      await advance(5);
+      await advance(600);
+      const { gate, release } = hold();
+      let oldSignal: AbortSignal | null | undefined;
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        oldSignal = init?.signal;
+        await gate;
+        return mockResponse(makeSummary({ metrics: makeMetrics({ totalTokens: 2000 }) }));
+      });
+      fetchTranscriptIndexMock.mockImplementationOnce(async () => {
+        await gate;
+        return { ...makePagedIndex(), cursor: '2' };
+      });
+      emit('ended');
+      await advance(5);
+      const finalSignal = fetchTranscriptIndexMock.mock.calls.at(-1)![2]!.signal!;
+      expect(oldSignal?.aborted).toBe(false);
+      revision = 3;
+      await poll(sessions);
+      expect(finalSignal.aborted).toBe(true);
+      expect(oldSignal?.aborted).toBe(true);
+      const currentSignal = fetchTranscriptIndexMock.mock.calls.at(-1)![2]!.signal!;
+      await act(async () => release());
+      expect(currentSignal.aborted).toBe(false);
+      await advance(100);
+      checkViews(3);
+      revision = 4;
+      emit('updated');
+      await advance(1300);
+      checkViews(4);
+      expect(windows).toBe(3);
+    });
+
+    it('clears stopped retries on a silent restore, restarts the watchdog and resets the next backoff', async () => {
+      mount();
+      await advance(5);
+      await advance(600);
+      const fail = () => {
+        fetchTranscriptIndexMock.mockRejectedValueOnce(new Error('offline'));
+        fetchMock.mockResolvedValueOnce(mockResponse({}, 503));
+      };
+      fail();
+      emit('ended');
+      await advance(5);
+      fail();
+      await advance(1000);
+      checkViews(1);
+      const attempts = fetchTranscriptIndexMock.mock.calls.length;
+      revision = 3;
+      summaries = [];
+      await poll(presence);
+      await advance(2000);
+      checkViews(3);
+      expect(summaries).toEqual([id]);
+      expect(fetchTranscriptIndexMock).toHaveBeenCalledTimes(attempts + 2);
+      revision = 4;
+      await advance(3200);
+      checkViews(4);
+      revision = 5;
+      fail();
+      emit('ended');
+      await advance(999);
+      checkViews(4);
+      await advance(100);
+      checkViews(5);
+    });
+    it('restarts a sidebar-only session on a fresh lifecycle result without waking unrelated sessions or loading bodies', async () => {
+      function Sidebar() {
+        useChatQueries({ projectId });
+        const metrics = useAgentSessionMetrics(entries);
+        return <output>{metrics.get('second')?.totalContextTokens}</output>;
+      }
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TranscriptProject.Provider value={projectId}>
+            <Sidebar />
+          </TranscriptProject.Provider>
+        </QueryClientProvider>,
+      );
+      await advance(5);
+      await advance(600);
+      revision = 2;
+      emit('ended', background);
+      await advance(50);
+      expect(screen.getByRole('status')).toHaveTextContent('20000');
+      revision = 3;
+      summaries = [];
+      await poll(presence);
+      await poll(sessions);
+      await advance(115);
+      expect(summaries).toEqual([background]);
+      expect(screen.getByRole('status')).toHaveTextContent('30000');
+      revision = 4;
+      emit('updated', background);
+      await advance(1374);
+      expect(summaries).toHaveLength(1);
+      await advance(50);
+      expect(summaries).toEqual([background, background]);
+      expect(screen.getByRole('status')).toHaveTextContent('40000');
+      expect(fetchTranscriptIndexMock).not.toHaveBeenCalled();
+    });
+
+    it('ignores a retired backend’s late lifecycle result and cleans up ended owners', async () => {
+      function tree(backend: string) {
+        return (
+          <BackendContext.Provider
+            value={{
+              activeBackend: backend,
+              apiFetch: global.fetch,
+              ready: true,
+              activeRemote: null,
+              bindings: new Map(),
+              bindingsError: null,
+              retry: jest.fn(),
+              buildApiUrl,
+            }}
+          >
+            <QueryClientProvider client={queryClient}>
+              <BackendBoundary>
+                <TranscriptProject.Provider value={projectId}>
+                  <LiveViews />
+                </TranscriptProject.Provider>
+              </BackendBoundary>
+            </QueryClientProvider>
+          </BackendContext.Provider>
+        );
+      }
+      const view = render(tree('home'));
+      await advance(5);
+      await advance(600);
+      emit('ended');
+      await advance(125);
+      const { gate, release } = hold();
+      const previous = queryClient.fetchQuery({
+        queryKey: sessions,
+        queryFn: async () => {
+          await gate;
+          return [{ id, status: 'running' }];
+        },
+      });
+      revision = 3;
+      view.rerender(tree('remote'));
+      await advance(5);
+      await advance(600);
+      checkViews(3);
+      emit('ended');
+      await advance(125);
+      const reads = fetchTranscriptIndexMock.mock.calls.length;
+      summaries = [];
+      await act(async () => {
+        release();
+        await previous;
+      });
+      emit('updated');
+      await advance(5500);
+      expect(summaries).toEqual([]);
+      expect(fetchTranscriptIndexMock).toHaveBeenCalledTimes(reads);
+      view.unmount();
+    });
+
+    it('allows discovery after end and reconciles a later explicit stop and restart', async () => {
+      mount();
+      await advance(5);
+      await advance(600);
+      emit('ended');
+      await advance(100);
+      revision = 2;
+      emit('discovered');
+      await advance(100);
+      checkViews(2);
+      active = online = false;
+      await poll(sessions);
+      await poll(presence);
+      await advance(150);
+      revision = 3;
+      active = true;
+      await poll(sessions);
+      await advance(100);
+      checkViews(3);
+      revision = 4;
+      emit('updated');
+      await advance(1200);
+      checkViews(4);
+    });
+
+    it.each(['presence', 'sessions'])(
+      'rejects pre-end %s and a fresh negative then recovers from that source alone',
+      async (source) => {
+        const view = mount();
+        await advance(5);
+        await advance(600);
+        const oldKey = source === 'presence' ? presence : sessions;
+        const other = source === 'presence' ? sessions : presence;
+        const { gate, release } = hold();
+        const original = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementationOnce(async (...args) => {
+          const result = await original(...args);
+          await gate;
+          return result;
+        });
+        const stale = queryClient.invalidateQueries({ queryKey: oldKey });
+        revision = 2;
+        emit('ended');
+        await advance(125);
+        checkViews(2);
+        active = online = false;
+        await poll(other);
+        await act(async () => {
+          release();
+          await stale;
+        });
+        const finalReads = fetchTranscriptIndexMock.mock.calls.length;
+        summaries = [];
+        emit('updated');
+        await advance(5500);
+        expect(summaries).toEqual([]);
+        expect(fetchTranscriptIndexMock).toHaveBeenCalledTimes(finalReads);
+        revision = 3;
+        active = source === 'sessions';
+        online = !active;
+        await poll(oldKey);
+        await advance(150);
+        checkViews(3);
+        await poll(oldKey);
+        await advance(100);
+        expect(summaries).toEqual([id]);
+        expect(windows).toBe(3);
+        revision = 4;
+        await advance(5100);
+        checkViews(4);
+        view.unmount();
+        const last = fetchTranscriptIndexMock.mock.calls.length;
+        await advance(10000);
+        expect(fetchTranscriptIndexMock).toHaveBeenCalledTimes(last);
+      },
+    );
+  });
   // -------------------------------------------------------------------------
   // Full data flow: hook → chip + panel
   // -------------------------------------------------------------------------
@@ -494,15 +986,23 @@ describe('Session Reader Integration', () => {
     // Panel should be hidden (not rendered)
     expect(screen.queryByTestId('session-viewer-panel-paged')).not.toBeInTheDocument();
 
+    const mountedReads = fetchTranscriptIndexMock.mock.calls.length;
+    await act(async () => {
+      captureWsHandler()({
+        topic: 'session/session-1/transcript',
+        type: 'ended',
+        ts: '',
+        payload: {},
+      });
+    });
+    expect(fetchTranscriptIndexMock).toHaveBeenCalledTimes(mountedReads);
+
     // Switch back to session tab
     fireEvent.click(screen.getByTestId('switch-session'));
     expect(screen.getByTestId('active-tab')).toHaveTextContent('session');
 
-    // Panel should be visible again with data preserved
-    await waitFor(() => {
-      expect(screen.getByTestId('session-viewer-panel-paged')).toBeInTheDocument();
-    });
-    expect(screen.getByText('Hello agent')).toBeInTheDocument();
+    expect(await screen.findByText('Hello agent')).toBeInTheDocument();
+    expect(fetchTranscriptIndexMock).toHaveBeenCalledTimes(mountedReads + 1);
   });
 
   it('chip click switches from terminal to session tab', async () => {

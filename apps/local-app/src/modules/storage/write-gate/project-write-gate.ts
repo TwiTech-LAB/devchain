@@ -1,6 +1,9 @@
+import { operatorExecution } from '../../../common/http/operator-request';
 import { Injectable, type OnModuleInit } from '@nestjs/common';
 import {
+  ConflictError,
   NotFoundError,
+  ProjectBeingDeletedError,
   ProjectFrozenError,
   ProjectRemoteError,
 } from '../../../common/errors/error-types';
@@ -30,6 +33,7 @@ type ProjectWriteGateStorage = Pick<RemoteStorage, 'listRemoteProjectBindings' |
 export class ProjectWriteGate implements OnModuleInit {
   private storage: ProjectWriteGateStorage | null = null;
   private remoteOwned = new Map<string, RemoteOwnedProject>();
+  private readonly deleting = new Set<string>();
   private readonly frozen = new Map<string, string>();
 
   // StorageModule binds this before lifecycle hooks. Constructor injection here
@@ -69,15 +73,60 @@ export class ProjectWriteGate implements OnModuleInit {
     this.remoteOwned = next;
   }
 
-  assertWritable(projectId: string | null | undefined): void {
-    if (!projectId) return;
-    // A home project may also be frozen; the ownership error must name its remote.
+  private assertLocallyOwned(projectId: string): void {
     const owned = this.remoteOwned.get(projectId);
     if (owned) {
       throw new ProjectRemoteError(projectId, owned.remoteId, owned.remoteName);
     }
+  }
+
+  assertTrackReleaseAllowed(projectId: string, connectingRemoteId?: string): void {
+    // Connect locks ordinary writes at preflight. Only its own release may run
+    // under that binding, and only before the project freeze.
+    const owner = this.remoteOwned.get(projectId);
+    if (connectingRemoteId !== undefined) {
+      if (!owner)
+        throw new ConflictError('The Connect binding is missing. Cancel and restart Connect.', {
+          projectId,
+        });
+      if (
+        owner.state === 'attaching' &&
+        owner.remoteId === connectingRemoteId &&
+        !this.isFrozen(projectId)
+      )
+        return;
+    }
+    this.assertLocallyOwned(projectId);
+  }
+
+  assertWritable(projectId: string | null | undefined): void {
+    if (!projectId) return;
+    operatorExecution()?.assertWrite(projectId);
+    // A home project may also be frozen; the ownership error must name its remote.
+    this.assertLocallyOwned(projectId);
     if (this.isFrozen(projectId)) {
       throw new ProjectFrozenError(projectId);
+    }
+  }
+
+  // Deletion must still admit its own session stops, Git mutations and storage writes.
+  isDeleting(projectId: string): boolean {
+    return this.deleting.has(projectId);
+  }
+
+  assertNotDeleting(projectId: string): void {
+    if (this.isDeleting(projectId)) {
+      throw new ProjectBeingDeletedError(projectId);
+    }
+  }
+
+  async withProjectDeletion(projectId: string, remove: () => Promise<void>): Promise<void> {
+    this.assertNotDeleting(projectId);
+    this.deleting.add(projectId);
+    try {
+      await remove();
+    } finally {
+      this.deleting.delete(projectId);
     }
   }
 

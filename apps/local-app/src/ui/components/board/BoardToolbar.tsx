@@ -53,7 +53,7 @@ export function BoardToolbar({
   onResetDefaults,
 }: BoardToolbarProps) {
   return (
-    <div className="flex items-center gap-2">
+    <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">
       <div className="flex items-center border rounded-md">
         <Button
           variant={currentViewMode === 'kanban' ? 'default' : 'ghost'}
@@ -102,7 +102,10 @@ export function BoardToolbar({
             )}
           </Button>
         </PopoverTrigger>
-        <PopoverContent className="w-72 p-3" align="end">
+        <PopoverContent
+          className="max-h-[var(--radix-popover-content-available-height)] overflow-y-auto"
+          align="end"
+        >
           <div className="space-y-4">
             <div className="font-semibold text-sm">Filter Board</div>
 
@@ -176,7 +179,10 @@ export function BoardToolbar({
             Columns
           </Button>
         </PopoverTrigger>
-        <PopoverContent className="w-64 p-3" align="end">
+        <PopoverContent
+          className="max-h-[var(--radix-popover-content-available-height)] w-64 overflow-y-auto"
+          align="end"
+        >
           <div className="space-y-3">
             <div className="font-semibold text-sm">Collapse Columns</div>
             <div className="space-y-2 max-h-64 overflow-y-auto">

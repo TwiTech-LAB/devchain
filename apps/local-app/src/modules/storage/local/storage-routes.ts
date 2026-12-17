@@ -29,6 +29,7 @@ import type { RecordStorageDelegate } from './delegates/record.delegate';
 import type { WatcherStorageDelegate } from './delegates/watcher.delegate';
 import type { SubscriberStorageDelegate } from './delegates/subscriber.delegate';
 import type { GuestStorageDelegate } from './delegates/guest.delegate';
+import type { TrackStorageDelegate } from './delegates/track.delegate';
 import type { WorktreeStorageDelegate } from './delegates/worktree.delegate';
 import type { ReviewStorageDelegate } from './delegates/review.delegate';
 import type { ProviderModelStorageDelegate } from './delegates/provider-model.delegate';
@@ -63,6 +64,7 @@ export type LocalStorageDelegates = {
   watcher: WatcherStorageDelegate;
   subscriber: SubscriberStorageDelegate;
   guest: GuestStorageDelegate;
+  track: TrackStorageDelegate;
   worktree: WorktreeStorageDelegate;
   review: ReviewStorageDelegate;
   providerModel: ProviderModelStorageDelegate;
@@ -113,6 +115,8 @@ const STANDARD_STORAGE_ROUTES = {
   getProject: { delegate: 'project', scope: 'read' },
   findProjectByPath: { delegate: 'project', scope: 'read' },
   listProjects: { delegate: 'project', scope: 'read' },
+  listProgressProjects: { delegate: 'project', scope: 'read' },
+  isProjectAbandoned: { delegate: 'project', scope: 'read' },
   getProjectsByIdPrefix: { delegate: 'project', scope: 'read' },
   getProjectWorkspaceSnapshot: { delegate: 'project', scope: 'read' },
   updateProject: { delegate: 'project', scope: projectIds(([id]) => [id]) },
@@ -128,6 +132,10 @@ const STANDARD_STORAGE_ROUTES = {
   createRemote: { delegate: 'remote', scope: 'global' },
   getRemote: { delegate: 'remote', scope: 'read' },
   listRemotes: { delegate: 'remote', scope: 'read' },
+  listRemoteRegistrationIdentities: { delegate: 'remote', scope: 'read' },
+  getOperatorPermissionDirectory: { delegate: 'remote', scope: 'read' },
+  listOperatorProgressBindings: { delegate: 'remote', scope: 'read' },
+  listRemoteOperatorLinkRegistrations: { delegate: 'remote', scope: 'read' },
   updateRemoteName: { delegate: 'remote', scope: 'global' },
   updateRemoteBaseUrl: { delegate: 'remote', scope: 'global' },
   updateRemoteVmIdentity: { delegate: 'remote', scope: 'global' },
@@ -265,6 +273,8 @@ const STANDARD_STORAGE_ROUTES = {
   createStatus: { delegate: 'status', scope: projectIds(([data]) => [data.projectId]) },
   getStatus: { delegate: 'status', scope: 'read' },
   listStatuses: { delegate: 'status', scope: 'read' },
+  listProjectStatusSummaries: { delegate: 'status', scope: 'read' },
+  listProjectStatusProgress: { delegate: 'status', scope: 'read' },
   findStatusByName: { delegate: 'status', scope: 'read' },
   updateStatus: {
     delegate: 'status',
@@ -277,8 +287,11 @@ const STANDARD_STORAGE_ROUTES = {
   createEpic: { delegate: 'epic', scope: projectIds(([data]) => [data.projectId]) },
   getEpic: { delegate: 'epic', scope: 'read' },
   listEpics: { delegate: 'epic', scope: 'read' },
+  listRecentProjectEpics: { delegate: 'epic', scope: 'read' },
+  listAgentCurrentEpics: { delegate: 'epic', scope: 'read' },
   listEpicsByStatus: { delegate: 'epic', scope: 'read' },
   listProjectEpics: { delegate: 'epic', scope: 'read' },
+  listTrackEpicSummaries: { delegate: 'epic', scope: 'read' },
   listAssignedEpics: { delegate: 'epic', scope: 'read' },
   createEpicForProject: { delegate: 'epic', scope: projectIds(([projectId]) => [projectId]) },
   updateEpic: {
@@ -295,12 +308,20 @@ const STANDARD_STORAGE_ROUTES = {
       projectIds(([, data]) => [data.projectId]),
     ),
   },
+  transferEpicGroup: {
+    delegate: 'epic',
+    scope: entityProjects('epic', ([{ parentId, updates }]) => [
+      parentId,
+      ...updates.map(({ id }) => id),
+    ]),
+  },
   deleteEpic: { delegate: 'epic', scope: ownedBy('epic') },
   listSubEpics: { delegate: 'epic', scope: 'read' },
   listDirectChildEpicIds: { delegate: 'epic', scope: 'read' },
   listParentChildren: { delegate: 'epic', scope: 'read' },
   listSubEpicsForParents: { delegate: 'epic', scope: 'read' },
   countSubEpicsByStatus: { delegate: 'epic', scope: 'read' },
+  countSubEpicsByStatusBatch: { delegate: 'epic', scope: 'read' },
   countEpicsByStatus: { delegate: 'epic', scope: 'read' },
   updateEpicsStatus: {
     delegate: 'epic',
@@ -327,6 +348,7 @@ const STANDARD_STORAGE_ROUTES = {
   createPromptFromSnapshot: { delegate: 'prompt', scope: projectIds(([data]) => [data.projectId]) },
   getPrompt: { delegate: 'prompt', scope: 'read' },
   listPrompts: { delegate: 'prompt', scope: 'read' },
+  findFirstTaggedProjectPrompt: { delegate: 'prompt', scope: 'read' },
   updatePrompt: {
     delegate: 'prompt',
     scope: combineScopes(
@@ -454,7 +476,9 @@ const STANDARD_STORAGE_ROUTES = {
   createAgent: { delegate: 'agent', scope: projectIds(([data]) => [data.projectId]) },
   getAgent: { delegate: 'agent', scope: 'read' },
   listAgents: { delegate: 'agent', scope: 'read' },
+  listProjectAgentRoster: { delegate: 'agent', scope: 'read' },
   listProjectOwners: { delegate: 'agent', scope: 'read' },
+  hasAgentName: { delegate: 'agent', scope: 'read' },
   getAgentByName: { delegate: 'agent', scope: 'read' },
   updateAgent: {
     delegate: 'agent',
@@ -493,7 +517,23 @@ const STANDARD_STORAGE_ROUTES = {
   findSubscribersByEventName: { delegate: 'subscriber', scope: 'read' },
   getProjectByRootPath: { delegate: 'project', scope: 'read' },
   findProjectContainingPath: { delegate: 'project', scope: 'read' },
-  createGuest: { delegate: 'guest', scope: projectIds(([data]) => [data.projectId]) },
+  createGuest: {
+    delegate: 'guest',
+    scope: combineScopes(
+      projectIds(([data]) => [data.projectId]),
+      entityProjects('guest', ([, , replace]) => [replace?.guest.id]),
+    ),
+  },
+  createTrack: { delegate: 'track', scope: projectIds(([data]) => [data.projectId]) },
+  reserveTrackFork: { delegate: 'track', scope: projectIds(([request]) => [request.projectId]) },
+  findTrackFork: { delegate: 'track', scope: 'read' },
+  isForkTrack: { delegate: 'track', scope: 'read' },
+  getTrack: { delegate: 'track', scope: 'read' },
+  getTrackBySlug: { delegate: 'track', scope: 'read' },
+  listTracks: { delegate: 'track', scope: 'read' },
+  updateTrack: { delegate: 'track', scope: ownedBy('track') },
+  deleteTrack: { delegate: 'track', scope: ownedBy('track') },
+  listTrackSessions: { delegate: 'track', scope: 'read' },
   createWorktree: { delegate: 'worktree', scope: projectIds(([data]) => [data.projectId]) },
   createWorktreeAtomicCapped: {
     delegate: 'worktree',
@@ -501,9 +541,21 @@ const STANDARD_STORAGE_ROUTES = {
   },
   getWorktree: { delegate: 'worktree', scope: 'read' },
   getWorktreeByName: { delegate: 'worktree', scope: 'read' },
+  findTrackWorktreeByPath: { delegate: 'worktree', scope: 'read' },
   listWorktrees: { delegate: 'worktree', scope: 'read' },
   deleteWorktree: { delegate: 'worktree', scope: ownedBy('worktree') },
+  deleteReleasedTrackWorktree: {
+    delegate: 'worktree',
+    scope: 'exempt',
+    reason:
+      'Handoff releases machine-local track rows during the project freeze. The delegate checks ownership.',
+  },
   getGuest: { delegate: 'guest', scope: 'read' },
+  getGuestRegistration: { delegate: 'guest', scope: 'read' },
+  applyGuestHealth: {
+    delegate: 'guest',
+    scope: entityProjects('guest', ([expected]) => [expected.guest.id]),
+  },
   getGuestByName: { delegate: 'guest', scope: 'read' },
   getGuestByTmuxSessionId: { delegate: 'guest', scope: 'read' },
   getGuestsByIdPrefix: { delegate: 'guest', scope: 'read' },
@@ -513,6 +565,7 @@ const STANDARD_STORAGE_ROUTES = {
   updateGuestLastSeen: { delegate: 'guest', scope: ownedBy('guest') },
   createReview: { delegate: 'review', scope: projectIds(([data]) => [data.projectId]) },
   getReview: { delegate: 'review', scope: 'read' },
+  getActiveReview: { delegate: 'review', scope: 'read' },
   updateReview: { delegate: 'review', scope: ownedBy('review') },
   deleteReview: { delegate: 'review', scope: ownedBy('review') },
   listReviews: { delegate: 'review', scope: 'read' },
@@ -555,6 +608,7 @@ const STANDARD_STORAGE_ROUTES = {
   listScheduledEpicRuns: { delegate: 'scheduledEpic', scope: 'read' },
   updateScheduledEpicRun: { delegate: 'scheduledEpic', scope: ownedBy('scheduledRun') },
   claimScheduledEpicRun: { delegate: 'scheduledEpic', scope: ownedBy('scheduledRun') },
+  getRunningForkTrackSession: { delegate: 'session', scope: 'read' },
   parkSessionsFromAgents: {
     delegate: 'session',
     scope: entityProjects('agent', ([agentIds]) => agentIds),
@@ -865,7 +919,18 @@ export const STORAGE_ROUTES = {
     synchronous: true,
   },
   getAgentSync: { ...STANDARD_STORAGE_ROUTES.getAgent, synchronous: true },
+  getProviderSync: { ...STANDARD_STORAGE_ROUTES.getProvider, synchronous: true },
+  assertProjectDeletable: { delegate: 'project', scope: 'read', synchronous: true },
   listAgentsSync: { ...STANDARD_STORAGE_ROUTES.listAgents, synchronous: true },
+  listTracksSync: { ...STANDARD_STORAGE_ROUTES.listTracks, synchronous: true },
+  updateTrackInTransaction: { ...STANDARD_STORAGE_ROUTES.updateTrack, synchronous: true },
+  activateTrackInTransaction: { delegate: 'track', scope: ownedBy('track'), synchronous: true },
+  bindTrackForkChildInTransaction: {
+    delegate: 'track',
+    scope: ownedBy('track'),
+    synchronous: true,
+  },
+  deleteTrackStackInTransaction: { delegate: 'track', scope: ownedBy('track'), synchronous: true },
   getWatcherSync: { ...STANDARD_STORAGE_ROUTES.getWatcher, synchronous: true },
   listWatchersSync: { ...STANDARD_STORAGE_ROUTES.listWatchers, synchronous: true },
   listSubscribersSync: { ...STANDARD_STORAGE_ROUTES.listSubscribers, synchronous: true },

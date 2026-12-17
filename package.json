@@ -1,6 +1,6 @@
 {
   "name": "devchain-cli",
-  "version": "0.29.2",
+  "version": "0.30.0",
   "description": "AI driven development platform",
   "homepage": "https://devchain.cc/",
   "repository": {
@@ -8,6 +8,16 @@
     "url": "https://github.com/twitech-lab/devchain.git"
   },
   "changelog": {
+    "0.30.0": [
+      "https://devchain.cc/releases/0.30.0/",
+      "Tracks: run teams in parallel on separate Git branches, each with its own agents, board and code review",
+      "Fork into new track: continue a copy of a live conversation in a new track while the original stays open in Main",
+      "Operator MCP: connect Codex, ChatGPT, Dot or another compatible app to check progress and coordinate teams across projects. Verified VMs stay reachable when your PC is offline",
+      "Live agent questions: answer from the terminal or mobile Chat, or let the Operator answer a specific question",
+      "Performance: faster board edits and terminal typing, fewer Chat requests and more responsive VMs during file sync",
+      "Chat: see what busy agents are doing and pick up where you left off in each track",
+      "Mobile app 1.16.0: manage tracks from Chat and Board, open the right screen from a notification and approve encrypted Operator helpers"
+    ],
     "0.29.2": [
       "Remote VMs: file sync keeps working when a VM has providers that this PC does not have",
       "Remote VMs: a stuck VM update finishes with Retry",
@@ -71,9 +81,6 @@
       "Terminal: retry when a message gets stuck in an agent's input box",
       "Dev Template: after planning, the Architect offers to assign the Phase Epic to Epic Manager",
       "Host image 1.5.1: updated Syncthing"
-    ],
-    "0.26.2": [
-      "Usage: fixed reading of Claude usage limits"
     ]
   },
   "publishConfig": {
@@ -128,7 +135,8 @@
   "dependencies": {
     "@fastify/http-proxy": "9.5.0",
     "@fastify/send": "2.1.0",
-    "@modelcontextprotocol/sdk": "1.20.1",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0",
     "@multiavatar/multiavatar": "1.0.7",
     "@napi-rs/keyring": "2.1.2",
     "@nestjs/common": "^10.3.3",
@@ -214,7 +222,8 @@
     "undici": "5.29.0",
     "ws": "8.20.0",
     "yaml": "2.8.4",
-    "zod": "^3.22.4"
+    "zod": "^3.22.4",
+    "zod-to-json-schema": "3.25.2"
   },
   "devDependencies": {
     "@types/react": "^18.2.61",

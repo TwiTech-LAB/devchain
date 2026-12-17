@@ -52,6 +52,16 @@ describe('url-filters utilities', () => {
     expect(buildBoardFiltersUrl('/board', { q: 'hi' })).toBe('/board?q=hi');
   });
 
+  test('parses and merges the track scope in canonical URLs', () => {
+    expect(parseBoardFilters('?tr=main')).toEqual({ track: 'main' });
+    expect(parseBoardFilters('?track=track-1')).toEqual({ track: 'track-1' });
+    expect(parseBoardFilters('?track=all')).toEqual({});
+    expect(mergeBoardFilters('?tr=main&st=review', { track: 'track-1' })).toBe(
+      'tr=track-1&st=review',
+    );
+    expect(mergeBoardFilters('?tr=track-1&st=review', { track: 'all' })).toBe('st=review');
+  });
+
   describe('archived (ar) param', () => {
     test('parses archived param with short key', () => {
       expect(parseBoardFilters('?ar=active')).toEqual({ archived: 'active' });

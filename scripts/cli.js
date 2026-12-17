@@ -25,7 +25,7 @@ const {
   resolveSharedModuleSpecifier,
 } = require('./lib/local-app-process');
 const { runHostApiKeyReset } = require('./lib/host-api-key');
-const { QUEUE_NAME, runExclusive } = require('./lib/exclusive-run');
+const { QUEUE_NAME, runQueue } = require('./lib/exclusive-run');
 const { runVaultExec } = require('./lib/vault-exec');
 const readline = require('readline');
 
@@ -1362,7 +1362,7 @@ async function main(argv) {
   program
     .command('queue <name> [command...]')
     .usage('<name> -- <command> [args…]')
-    .description('Run a command when no other command holds this queue for the OS user')
+    .description('Queue a command for this OS user. Local App tests share full-tests capacity.')
     .action(async (name, commandArgs, _options, queueCommand) => {
       if (!QUEUE_NAME.test(name)) {
         queueCommand.error(`queue name must match ${QUEUE_NAME.source}.`);
@@ -1371,7 +1371,7 @@ async function main(argv) {
       if (input[2] !== '--' || commandArgs.length === 0) {
         queueCommand.error('usage: devchain queue <name> -- <command> [args…]');
       }
-      process.exitCode = await runExclusive({
+      process.exitCode = await runQueue({
         name,
         command: commandArgs[0],
         args: commandArgs.slice(1),

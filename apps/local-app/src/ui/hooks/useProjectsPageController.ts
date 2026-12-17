@@ -1,3 +1,4 @@
+import type { ProjectCheckoutInspection } from '@/modules/worktrees/worktrees.types';
 import { HOME_BACKEND, type BackendId } from '@/ui/lib/api-transport';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -47,7 +48,7 @@ import type {
   UpdateProjectResponse,
   UpgradeProjectResponse,
 } from '@/ui/pages/projects/lib/project-contracts';
-import { projectsHttpApi } from '@/ui/pages/projects/lib/projects-http-api';
+import { projectCheckoutRefusal, projectsHttpApi } from '@/ui/pages/projects/lib/projects-http-api';
 import type { ProjectsPageApi } from '@/ui/pages/projects/lib/projects-page-api';
 import { projectsQueryKeys } from '@/ui/pages/projects/lib/project-query-keys';
 import {
@@ -85,6 +86,11 @@ const emptyPathValidation = (): ProjectPathValidation => ({
   exists: false,
   checked: false,
 });
+
+interface DeleteProjectTarget {
+  project: Project;
+  refusal?: ProjectCheckoutInspection;
+}
 
 interface DeleteProjectMetadata {
   wasSelected: boolean;
@@ -149,7 +155,7 @@ export function useProjectsPageController(
     editValues: projectFormValues,
   });
   const { openEdit, patchValues } = editDialog;
-  const deleteDialog = useConfirmDialog<Project>();
+  const deleteDialog = useConfirmDialog<DeleteProjectTarget>();
   const [showCreateSource, setShowCreateSource] = useState(false);
   const [createWorkspaceOpen, setCreateWorkspaceOpen] = useState(false);
   const [createWorkspaceName, setCreateWorkspaceName] = useState('');
@@ -596,16 +602,17 @@ export function useProjectsPageController(
     });
   }, [moveMutation, projectMoveTarget]);
 
-  const deleteMutation = useCrudMutation<void, string, DeleteProjectMetadata>({
-    mutationFn: (projectId) => api.deleteProject(projectId),
+  const deleteMutation = useCrudMutation<void, DeleteProjectTarget, DeleteProjectMetadata>({
+    mutationFn: ({ project, refusal }) =>
+      api.deleteProject(project.id, refusal?.checkouts.length ? refusal.discardToken : undefined),
     optimistic: {
       queryKey: projectsQueryKeys.list(),
-      project: (previous, projectId) => {
+      project: (previous, { project: { id: projectId } }) => {
         const list = (previous as ProjectsQueryData | undefined) ?? { items: [] };
         return optimisticRemoveById(list, projectId, { trackTotal: false });
       },
     },
-    contextMetadata: (projectId, previous) => {
+    contextMetadata: ({ project: { id: projectId } }, previous) => {
       const list = (previous as ProjectsQueryData | undefined) ?? { items: [] };
       const wasSelected = selectedProjectId === projectId;
       const replacementProjectId = wasSelected
@@ -613,14 +620,19 @@ export function useProjectsPageController(
         : undefined;
       return replacementProjectId ? { wasSelected, replacementProjectId } : { wasSelected };
     },
-    onSuccessSideEffects: async (_data, _projectId, metadata) => {
+    onSuccessSideEffects: async (_data, _target, metadata) => {
       if (metadata.wasSelected) setSelectedProjectId(metadata.replacementProjectId);
       await queryClient.invalidateQueries({ queryKey: projectsQueryKeys.all() });
       await queryClient.invalidateQueries({ queryKey: ['workspaces'] });
       deleteDialog.close();
       showSuccess({ title: 'Success', description: 'Project deleted successfully' });
     },
-    onErrorSideEffects: (error) => {
+    onErrorSideEffects: (error, { project }) => {
+      const refusal = projectCheckoutRefusal(error);
+      if (refusal) {
+        deleteDialog.open({ project, refusal });
+        return;
+      }
       deleteDialog.close();
       showError({
         title: 'Error',
@@ -1021,7 +1033,7 @@ export function useProjectsPageController(
       moveWorkspace,
       openProject,
       editProject,
-      requestDelete: deleteDialog.open,
+      requestDelete: (project) => deleteDialog.open({ project }),
       startImport: openImport,
       exportProject: setExportTarget,
       configureProject: setConfigureTarget,
@@ -1087,10 +1099,11 @@ export function useProjectsPageController(
       },
       delete: {
         open: deleteDialog.isOpen,
-        projectName: deleteDialog.target?.name,
+        projectName: deleteDialog.target?.project.name,
+        refusal: deleteDialog.target?.refusal,
         onOpenChange: deleteDialog.onOpenChange,
         confirm: () => {
-          if (deleteDialog.target) deleteMutation.mutate(deleteDialog.target.id);
+          if (deleteDialog.target) deleteMutation.mutate(deleteDialog.target);
         },
         isDeleting: deleteMutation.isPending,
       },

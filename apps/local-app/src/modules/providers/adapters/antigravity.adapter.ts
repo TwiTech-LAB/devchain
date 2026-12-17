@@ -1,3 +1,12 @@
+import { agyTrackMcp } from './track-mcp';
+import { beforePrompt, forkDestination } from './fork-destination';
+import { pathToFileURL } from 'node:url';
+import {
+  decodeMessage,
+  getMessage,
+  getString,
+  rewriteMessageBytes,
+} from '../../session-reader/readers/protobuf-wire';
 import { randomUUID } from 'node:crypto';
 import { chmod, cp, lstat, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -21,6 +30,7 @@ import type {
   ProjectProvisioningCapability,
   ProvisioningResult,
   CreateSessionSavePointInput,
+  ForkResumeInput,
   PrepareSessionForkLaunchInput,
   SessionSavePointCopy,
   SessionForkCapability,
@@ -73,6 +83,7 @@ export class AntigravityAdapter
     SessionForkCapability
 {
   readonly providerName = 'agy';
+  readonly trackMcp = agyTrackMcp;
   readonly optionalCliVersion = true as const;
   readonly traits = ANTIGRAVITY_TRAITS;
   readonly launchEnv = getProviderCliNoUpdateOptions(this.providerName).env;
@@ -117,32 +128,47 @@ export class AntigravityAdapter
     return this.copyConversation(input);
   }
 
-  async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
-    const child = await this.copyConversation(input);
-    return {
-      ...child,
-      ...this.buildLaunchArgs({
-        mode: 'restore',
-        providerSessionId: child.providerSessionId,
-        projectId: input.projectId,
-        sessionId: input.sessionId,
-        cliVersion: input.cliVersion,
-        // Go's flag parser accepts one or two dashes before the same option name.
-        profileOptionArgs: stripPromptFlags(input.profileOptionArgs, {
+  readonly trackForkConflicts =
+    /^--?(?:c|continue|r|resume|conversation|project|new-project|remote-agent)(?:=|$)/;
+
+  buildForkResumeArgs(
+    input: ForkResumeInput,
+    providerSessionId: string,
+    destination = input.trackCheckoutPath,
+  ) {
+    return this.buildLaunchArgs({
+      mode: 'restore',
+      providerSessionId,
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      cliVersion: input.cliVersion,
+      // Go's flag parser accepts one or two dashes before the same option name.
+      profileOptionArgs: stripPromptFlags(
+        destination ? beforePrompt(input.profileOptionArgs) : input.profileOptionArgs,
+        {
           valueFlags: ['i', 'p', 'prompt-interactive', 'print', 'prompt'].flatMap((name) => [
             `-${name}`,
             `--${name}`,
           ]),
-        }),
-        env: input.env,
-      }),
-    };
+        },
+      ),
+      env: input.env,
+    });
   }
 
-  private async copyConversation({
-    providerSessionId: sourceId,
-    transcriptPath: sourceDbPath,
-  }: CreateSessionSavePointInput) {
+  async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
+    const destination = await forkDestination(input, this.trackForkConflicts);
+    const providerSessionId = randomUUID();
+    const launch = this.buildForkResumeArgs(input, providerSessionId, destination);
+    const child = await this.copyConversation(input, providerSessionId, destination);
+    return { ...child, ...launch };
+  }
+
+  private async copyConversation(
+    { providerSessionId: sourceId, transcriptPath: sourceDbPath }: CreateSessionSavePointInput,
+    providerSessionId = randomUUID(),
+    destination?: string,
+  ) {
     const conversations = dirname(sourceDbPath);
     if (
       !/^[a-z0-9][a-z0-9-]*$/i.test(sourceId) ||
@@ -161,7 +187,6 @@ export class AntigravityAdapter
       throw new IOError('The Antigravity brain path must be a directory');
     }
 
-    const providerSessionId = randomUUID();
     const transcriptPath = join(conversations, `${providerSessionId}.db`);
     const childBrain = join(brain, providerSessionId);
     const staging = await mkdtemp(join(store, '.devchain-copy-'));
@@ -178,6 +203,13 @@ export class AntigravityAdapter
       try {
         // The CLI can open every conversation DB on startup and switch it to WAL mode.
         copy.pragma('journal_mode = WAL');
+        if (destination) {
+          try {
+            retargetWorkspace(copy, sourceId, providerSessionId, destination);
+          } catch {
+            throw new IOError('Antigravity could not establish the destination workspace.');
+          }
+        }
         const result = copy
           .prepare('UPDATE trajectory_meta SET cascade_id = ? WHERE cascade_id = ?')
           .run(providerSessionId, sourceId);
@@ -381,4 +413,40 @@ function forceInlineSettings(args: readonly string[]): string[] {
     if (index === effective.index) return ['--settings', merged];
     return dropped.has(index) ? [] : [arg];
   });
+}
+
+/** agy stores the active workspace separately from the step history in trajectory_metadata_blob.
+ * Fields 1.1 and 1.2 hold the workspace roots, 7 the current folder and 6 the cascade ID.
+ */
+function retargetWorkspace(
+  db: Database.Database,
+  sourceId: string,
+  childId: string,
+  directory: string,
+): void {
+  const blob: unknown = db
+    .prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'")
+    .pluck()
+    .get();
+  if (!Buffer.isBuffer(blob))
+    throw new IOError('Antigravity conversation has no workspace metadata.');
+  const uri = Buffer.from(pathToFileURL(directory).href);
+  const updated = rewriteMessageBytes(blob, (field, bytes) => {
+    if (field === 1)
+      return rewriteMessageBytes(bytes, (key) => (key === 1 || key === 2 ? uri : undefined));
+    if (field === 7) return uri;
+    if (field === 6 && Buffer.from(bytes).toString() === sourceId) return Buffer.from(childId);
+    return undefined;
+  });
+  const metadata = decodeMessage(updated);
+  const workspace = getMessage(metadata, 1);
+  if (
+    !workspace ||
+    getString(workspace, 1) !== uri.toString() ||
+    getString(workspace, 2) !== uri.toString() ||
+    getString(metadata, 7) !== uri.toString()
+  ) {
+    throw new IOError('Incomplete Antigravity workspace metadata.');
+  }
+  db.prepare("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'").run(updated);
 }

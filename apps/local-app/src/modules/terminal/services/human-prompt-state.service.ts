@@ -16,6 +16,8 @@ export interface DraftActiveHumanPromptState extends HumanPromptStateBase {
 
 export interface AwaitingStableIdleHumanPromptState extends HumanPromptStateBase {
   readonly phase: 'awaiting_stable_idle';
+  /** Monotonic deadline, including when there was no queued delivery to arm a timer. */
+  readonly quietUntil: number;
 }
 
 export type HumanPromptState =
@@ -54,6 +56,7 @@ interface DraftTrackingState {
   readonly lastEscapeGeneration: number | null;
 }
 
+export const HUMAN_DRAFT_IDLE_GRACE_MS = 2_000;
 export const HUMAN_DRAFT_MANUAL_RELEASE_DELAY_MS = 30_000;
 export const DOUBLE_ESCAPE_CLEAR_WINDOW_MS = 1_000;
 
@@ -67,12 +70,111 @@ export function sanitizeTmuxSessionName(name: string): string {
   return name.replace(/[^a-zA-Z0-9_.-]/g, '');
 }
 
+type PendingPaste = 'eligible' | 'no-note' | 'interrupted';
+interface GuestLifetime {
+  readonly sessionIdentity: string;
+}
+
+function strongestPaste(a?: PendingPaste, b?: PendingPaste): PendingPaste | undefined {
+  if (a === 'interrupted' || b === 'interrupted') return 'interrupted';
+  if (a === 'no-note' || b === 'no-note') return 'no-note';
+  return a ?? b;
+}
+
+// Draft generations can change while a pane write is in flight. Its effect on
+// automation belongs to the terminal lifetime captured before FIFO admission.
+export class TerminalInputState {
+  private readonly lifetime = new AbortController();
+  readonly signal = this.lifetime.signal;
+  private readonly pendingPastes = new Map<
+    string | undefined,
+    { managed?: PendingPaste; guest?: PendingPaste }
+  >();
+  private guest?: GuestLifetime;
+  private guestSequence = 0;
+  private readonly lastGuestInput = new Map<string, number>();
+
+  // The actual pane is resolved only at the write. Keep one sequence per
+  // pane so a gesture can reserve its place synchronously without tmux I/O.
+  captureComposer(): (paneId?: string) => boolean {
+    const sequence = this.guestSequence;
+    return (paneId) =>
+      !this.signal.aborted &&
+      (paneId === undefined || (this.lastGuestInput.get(paneId) ?? 0) <= sequence);
+  }
+
+  recordGuestInput(paneId: string, lifetime: GuestLifetime): void {
+    if (!this.isCurrentGuest(lifetime)) return;
+    this.guestSequence = nextEpoch(this.guestSequence);
+    this.lastGuestInput.set(paneId, this.guestSequence);
+  }
+
+  // Only an exact observation at the FIFO head can retire a guest. Health
+  // failures and registration changes say nothing about the live terminal.
+  bindGuest(sessionIdentity: string): GuestLifetime {
+    this.signal.throwIfAborted();
+    if (this.guest?.sessionIdentity !== sessionIdentity) {
+      for (const [pane, input] of this.pendingPastes) {
+        if (!input.managed) this.pendingPastes.delete(pane);
+        else delete input.guest;
+      }
+      this.guest = { sessionIdentity };
+    }
+    return this.guest;
+  }
+
+  isCurrentGuest(lifetime: GuestLifetime): boolean {
+    return !this.signal.aborted && this.guest === lifetime;
+  }
+
+  pendingPaste(paneId?: string): PendingPaste | undefined {
+    // When either destination is unknown, it may be the pane with unsent input.
+    let pending: PendingPaste | undefined;
+    for (const [id, input] of this.pendingPastes) {
+      if (paneId !== undefined && id !== undefined && id !== paneId) continue;
+      pending = strongestPaste(pending, strongestPaste(input.managed, input.guest));
+      if (pending === 'interrupted') return pending;
+    }
+    return pending;
+  }
+
+  recordPaste(paneId: string | undefined, kind: PendingPaste, guest?: GuestLifetime): void {
+    if (this.signal.aborted || (guest && !this.isCurrentGuest(guest))) return;
+    const input = this.pendingPastes.get(paneId) ?? {};
+    const owner = guest ? 'guest' : 'managed';
+    input[owner] = strongestPaste(input[owner], kind);
+    this.pendingPastes.set(paneId, input);
+  }
+
+  recordSubmission(paneId: string | undefined, guest?: GuestLifetime): void {
+    if (this.signal.aborted || (guest && !this.isCurrentGuest(guest))) return;
+    if (paneId !== undefined) this.pendingPastes.delete(paneId);
+  }
+
+  dispose(): void {
+    this.lifetime.abort();
+    this.pendingPastes.clear();
+    this.lastGuestInput.clear();
+  }
+}
+
 @Injectable()
 export class HumanPromptStateService {
   private readonly states = new Map<string, HumanPromptState>();
   private readonly draftTracking = new Map<string, DraftTrackingState>();
   private readonly draftTargets = new Map<string, symbol>();
+  private readonly terminalInputs = new Map<string, TerminalInputState>();
   private readonly paneContinuations = new Map<string, symbol>();
+
+  captureTerminalInput(name: string): TerminalInputState {
+    const key = this.keyFor(name);
+    let current = this.terminalInputs.get(key);
+    if (!current) {
+      current = new TerminalInputState();
+      this.terminalInputs.set(key, current);
+    }
+    return current;
+  }
 
   rememberPaneContinuation(name: string): symbol {
     const token = Symbol();
@@ -120,7 +222,7 @@ export class HumanPromptStateService {
       plainTextCharacterCount,
     );
     const next: DraftActiveHumanPromptState = {
-      ...current,
+      executedInputEpoch: current.executedInputEpoch,
       phase: 'draft_active',
       generation: nextEpoch(current.generation),
     };
@@ -133,6 +235,32 @@ export class HumanPromptStateService {
       lastEscapeGeneration: null,
     });
     return next;
+  }
+
+  forgetDraftClearEvidence(tmuxSessionName: string, expectedGeneration: number): void {
+    this.patchLiveDraftTracking(this.keyFor(tmuxSessionName), expectedGeneration, {
+      exactCharacterCount: null,
+      lastEscapeAt: null,
+      lastEscapeGeneration: null,
+    });
+  }
+
+  /** Changes the tracking of a live draft only; a replaced or ended draft keeps its state. */
+  private patchLiveDraftTracking(
+    key: string,
+    expectedGeneration: number,
+    patch: Partial<DraftTrackingState>,
+  ): void {
+    const current = this.states.get(key);
+    const tracking = this.draftTracking.get(key);
+    if (
+      current?.phase !== 'draft_active' ||
+      current.generation !== expectedGeneration ||
+      !tracking
+    ) {
+      return;
+    }
+    this.draftTracking.set(key, { ...tracking, ...patch });
   }
 
   recordControlInput(
@@ -213,17 +341,8 @@ export class HumanPromptStateService {
 
   confirmPromptTextWritten(tmuxSessionName: string, expectedGeneration: number): HumanPromptState {
     const key = this.keyFor(tmuxSessionName);
-    const current = this.states.get(key) ?? INITIAL_STATE;
-    const tracking = this.draftTracking.get(key);
-    if (
-      current.phase !== 'draft_active' ||
-      current.generation !== expectedGeneration ||
-      !tracking
-    ) {
-      return current;
-    }
-    this.draftTracking.set(key, { ...tracking, inputWritePending: false });
-    return current;
+    this.patchLiveDraftTracking(key, expectedGeneration, { inputWritePending: false });
+    return this.states.get(key) ?? INITIAL_STATE;
   }
 
   getManualReleaseEligibleAt(
@@ -242,6 +361,9 @@ export class HumanPromptStateService {
     const current = this.states.get(key) ?? INITIAL_STATE;
     const next = {
       ...current,
+      ...(current.phase === 'awaiting_stable_idle' && {
+        quietUntil: performance.now() + HUMAN_DRAFT_IDLE_GRACE_MS,
+      }),
       executedInputEpoch: nextEpoch(current.executedInputEpoch),
     } satisfies HumanPromptState;
     this.states.set(key, next);
@@ -268,9 +390,7 @@ export class HumanPromptStateService {
       return false;
     }
 
-    const next: InactiveHumanPromptState = { ...current, phase: 'inactive' };
-    this.states.set(key, next);
-    this.draftTracking.delete(key);
+    this.moveToInactive(key, current);
     return true;
   }
 
@@ -296,16 +416,14 @@ export class HumanPromptStateService {
       return false;
     }
 
-    if (current.phase === 'awaiting_stable_idle') {
-      const next: InactiveHumanPromptState = { ...current, phase: 'inactive' };
-      this.states.set(key, next);
-      this.draftTracking.delete(key);
-    }
+    if (current.phase === 'awaiting_stable_idle') this.moveToInactive(key, current);
     return true;
   }
 
   clearSession(tmuxSessionName: string): void {
     const key = this.keyFor(tmuxSessionName);
+    this.terminalInputs.get(key)?.dispose();
+    this.terminalInputs.delete(key);
     this.paneContinuations.delete(key);
     this.draftTargets.delete(key);
     this.states.delete(key);
@@ -313,10 +431,20 @@ export class HumanPromptStateService {
   }
 
   clear(): void {
+    for (const input of this.terminalInputs.values()) input.dispose();
+    this.terminalInputs.clear();
     this.paneContinuations.clear();
     this.draftTargets.clear();
     this.states.clear();
     this.draftTracking.clear();
+  }
+
+  private moveToInactive(
+    key: string,
+    { generation, executedInputEpoch }: AwaitingStableIdleHumanPromptState,
+  ): void {
+    this.states.set(key, { phase: 'inactive', generation, executedInputEpoch });
+    this.draftTracking.delete(key);
   }
 
   private moveToAwaiting(
@@ -328,6 +456,7 @@ export class HumanPromptStateService {
     const next: AwaitingStableIdleHumanPromptState = {
       ...current,
       phase: 'awaiting_stable_idle',
+      quietUntil: performance.now() + HUMAN_DRAFT_IDLE_GRACE_MS,
       generation: nextEpoch(current.generation),
     };
     this.states.set(key, next);

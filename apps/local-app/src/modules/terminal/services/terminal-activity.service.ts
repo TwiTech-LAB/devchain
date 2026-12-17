@@ -396,7 +396,7 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     turn.hold = null;
     // The question belongs to the turn that asked it. If its PostToolUse never arrived, this
     // keeps the entry from holding the next turn open.
-    this.pendingQuestions?.clearBySession(sessionId);
+    this.pendingQuestions?.clearBySession(sessionId, 'turn-ended');
     // A turn's busy time runs to its end: stamp it, so agent time stops exactly there.
     if (busy) this.transitionToIdle(sessionId, heldByTurn);
   }

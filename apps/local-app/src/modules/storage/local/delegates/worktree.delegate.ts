@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, isNotNull, sql } from 'drizzle-orm';
 import {
   ConflictError,
   NotFoundError,
   ValidationError,
   WorktreeCapReachedError,
 } from '../../../../common/errors/error-types';
-import { worktrees } from '../../db/schema';
+import { epics, worktrees } from '../../db/schema';
 import type { WorktreeStorage } from '../../interfaces/storage.interface';
 import type { CreateWorktree, Worktree } from '../../models/domain.models';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
@@ -50,6 +50,16 @@ export class WorktreeStorageDelegate extends BaseStorageDelegate implements Work
     );
   }
 
+  async findTrackWorktreeByPath(path: string): Promise<Worktree | null> {
+    const rows = this.db
+      .select()
+      .from(worktrees)
+      .where(and(eq(worktrees.path, path), isNotNull(worktrees.trackId)))
+      .limit(2)
+      .all();
+    return rows.length === 1 ? rows[0] : null;
+  }
+
   async listWorktrees(projectId: string): Promise<Worktree[]> {
     return this.db
       .select()
@@ -66,6 +76,27 @@ export class WorktreeStorageDelegate extends BaseStorageDelegate implements Work
     });
   }
 
+  async deleteReleasedTrackWorktree(
+    projectId: string,
+    id: string,
+    connectingRemoteId?: string,
+  ): Promise<void> {
+    await this.txRunner.runImmediateQueued(() => {
+      this.writeGate?.assertTrackReleaseAllowed(projectId, connectingRemoteId);
+      const result = this.db
+        .delete(worktrees)
+        .where(
+          and(
+            eq(worktrees.projectId, projectId),
+            eq(worktrees.id, id),
+            isNotNull(worktrees.trackId),
+          ),
+        )
+        .run();
+      if (result.changes === 0) throw new NotFoundError('Track checkout', id);
+    });
+  }
+
   private namePredicate(projectId: string, name: string) {
     return and(eq(worktrees.projectId, projectId), sql`${worktrees.name} = ${name} COLLATE NOCASE`);
   }
@@ -73,6 +104,21 @@ export class WorktreeStorageDelegate extends BaseStorageDelegate implements Work
   private insertWorktree(data: CreateWorktree): Worktree {
     if (!isAbsolute(data.path)) {
       throw new ValidationError('Worktree path must be absolute.');
+    }
+    if (data.epicId != null) {
+      // The epic can move while the service resolves the Git base and checkout path.
+      const epic = this.db
+        .select({ projectId: epics.projectId, trackId: epics.trackId })
+        .from(epics)
+        .where(eq(epics.id, data.epicId))
+        .get();
+      if (!epic || epic.projectId !== data.projectId || epic.trackId !== null) {
+        throw new ValidationError(
+          'A lane can only link to an epic in Main in this project.',
+          { epicId: data.epicId },
+          'WORKTREE_INVALID_EPIC',
+        );
+      }
     }
     const existing = this.db
       .select({ id: worktrees.id })
@@ -90,6 +136,7 @@ export class WorktreeStorageDelegate extends BaseStorageDelegate implements Work
       ...data,
       id: data.id ?? randomUUID(),
       epicId: data.epicId ?? null,
+      trackId: data.trackId ?? null,
       createdByAgentId: data.createdByAgentId ?? null,
       createdAt: now,
       updatedAt: now,

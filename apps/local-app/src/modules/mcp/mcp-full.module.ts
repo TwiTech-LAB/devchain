@@ -1,6 +1,5 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { McpService } from './services/mcp.service';
-import { McpServerService } from './services/mcp-server.service';
 import { McpGateway } from './gateways/mcp.gateway';
 import { StorageModule } from '../storage/storage.module';
 import { EventsCoreModule } from '../events/events-core.module';
@@ -15,7 +14,7 @@ import { TeamsModule } from '../teams/teams.module';
 import { AgentMessageDeliveryModule } from '../agent-message-delivery/agent-message-delivery.module';
 import { McpHttpController } from './controllers/mcp-http.controller';
 import { McpSdkController } from './controllers/mcp-sdk.controller';
-import { McpTestController } from './controllers/mcp-test.controller';
+import { QuestionsModule } from '../questions/questions.module';
 import { ProjectCommunicationModule } from '../project-communication/project-communication.module';
 import { McpToolBindingRegistry } from './services/mcp-tool-binding.registry';
 import { WorktreesModule } from '../worktrees/worktrees.module';
@@ -38,16 +37,16 @@ import { EXTERNAL_TASK_ADMISSION, externalTaskAdmission } from './services/exter
     forwardRef(() => TeamsModule),
     forwardRef(() => AgentMessageDeliveryModule),
     ProjectCommunicationModule,
+    QuestionsModule,
     WorktreesModule,
     VaultModule,
     VaultRequestsModule,
     ExternalIntegrationsModule,
   ],
-  controllers: [McpHttpController, McpSdkController, McpTestController],
+  controllers: [McpHttpController, McpSdkController],
   providers: [
     McpToolBindingRegistry,
     McpService,
-    McpServerService,
     McpGateway,
     { provide: EXTERNAL_TASK_ADMISSION, useValue: () => externalTaskAdmission() },
   ],

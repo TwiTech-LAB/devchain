@@ -6,6 +6,7 @@ import { RemoteApiKeyService } from '../auth/remote-api-key.service';
  * and the error shape without a second instance.
  */
 import { ConflictError } from '../../../common/errors/error-types';
+import { certificateFingerprint } from '../../../common/tls/certificate';
 import { fixtureTls } from '../../../common/test/tls-fixture';
 import type { Remote } from '../../storage/models/domain.models';
 import type { SyncFolderRequest } from '../../file-sync/file-sync.dto';
@@ -661,6 +662,32 @@ describe('RemoteHostClient authorization', () => {
 });
 
 describe('RemoteHostClient VM certificate', () => {
+  it('reports the pin used for the authenticated Operator public settings response', async () => {
+    const status = {
+      appliedRevision: null,
+      version: null,
+      cloudInstanceId: '5ea45260-ea03-4a68-a5aa-1dcfec6724ad',
+      lastConnection: null,
+    };
+    const client = new RemoteHostClient(
+      { getRemote: async () => REMOTE } as never,
+      { get: async () => 'test-vm-key' } as never,
+    );
+    stubHost(200, status);
+
+    await expect(client.getOperatorPublicSettingsStatus(REMOTE.id)).resolves.toEqual({
+      status,
+      certificateFingerprint: certificateFingerprint(fixtureTls.cert),
+    });
+    expect(mockPinnedTo).toEqual([fixtureTls.cert]);
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.stringContaining('/api/host/operator-public-settings/status'),
+      expect.objectContaining({
+        headers: expect.objectContaining({ authorization: 'Bearer test-vm-key' }),
+      }),
+    );
+  });
+
   it('pins each call to the certificate stored for the remote', async () => {
     global.fetch = jest.fn(async () => ({
       status: 200,
@@ -701,6 +728,7 @@ describe('RemoteHostClient settings echoes', () => {
   const methods = [
     'putProviderCliSettings',
     'putProviderUsageSettings',
+    'putOperatorPublicSettings',
     'putSkillSettings',
   ] as const;
 

@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+import { isGuestSessionIdentity } from '../../../../common/guest-session-identity';
+import { TTY_COMMAND_TIMEOUT_MS } from './tmux-control-client';
 import type { ProcessExecutor } from '../process-executor/process-executor.port';
 import {
   tmuxPaneTarget,
@@ -60,13 +63,13 @@ export async function captureHistory(
 
 export async function captureStrict(
   executor: ProcessExecutor,
-  target: SessionTarget,
+  target: SessionTarget | PinnedPane,
   tailLines: number,
 ): Promise<CaptureResult> {
   const start = `-${Math.max(0, Math.floor(tailLines))}`;
 
   const result = await executor.run({
-    argv: ['tmux', 'capture-pane', '-p', '-S', start, '-t', `=${target.name}:`],
+    argv: ['tmux', 'capture-pane', '-p', '-S', start, '-t', tmuxPaneTarget(target)],
     mode: 'pipe',
     outputLimits: { maxBytes: MAX_STRICT_OUTPUT_BYTES },
   });
@@ -135,27 +138,61 @@ export async function composerSnapshot(
   return createHash('sha256').update(result.stdout).digest('hex');
 }
 
+export const GUEST_IDENTITY =
+  '#{pid} #{session_id} #{session_created} #{pane_id} #{pane_pid} #{session_name}';
+
+export function parseGuestPane(line: string, target: SessionTarget | PinnedPane) {
+  const fields = /^(\d+ \$\d+ \d+) (%\d+) ([1-9]\d*) ([a-zA-Z0-9_.-]+)$/.exec(line);
+  if (
+    !fields ||
+    !isGuestSessionIdentity(fields[1]) ||
+    fields[4] !== target.name ||
+    ('paneId' in target && fields[2] !== target.paneId)
+  )
+    return null;
+  return { sessionIdentity: fields[1], paneId: fields[2], panePid: fields[3] };
+}
+
 export async function getSessionCwd(
   executor: ProcessExecutor,
   target: SessionTarget,
+  sessionIdentity: string,
+  signal: AbortSignal,
 ): Promise<string | null> {
-  const paneResult = await executor.run({
-    argv: ['tmux', 'list-panes', '-t', `=${target.name}`, '-F', '#{pane_id}'],
+  // Use the first pane in the current window as before. Read its directory
+  // and identity together so a recycled pane number cannot change projects.
+  const started = performance.now();
+  const result = await executor.run({
+    argv: [
+      'tmux',
+      'list-panes',
+      '-t',
+      tmuxPaneTarget(target),
+      '-F',
+      GUEST_IDENTITY + '\t#{pane_current_path}',
+    ],
     mode: 'pipe',
+    signal,
+    outputLimits: { maxBytes: MAX_STRICT_OUTPUT_BYTES },
   });
-
-  if (!paneResult.success) return null;
-
-  const paneId = paneResult.stdout.trim().split('\n')[0];
-  if (!paneId || !/^%\d+$/.test(paneId)) return null;
-
-  const cwdResult = await executor.run({
-    argv: ['tmux', 'display-message', '-t', paneId, '-p', '#{pane_current_path}'],
-    mode: 'pipe',
-  });
-
-  if (!cwdResult.success) return null;
-
-  const cwd = cwdResult.stdout.trim();
-  return cwd || null;
+  signal.throwIfAborted();
+  if (
+    !result.success ||
+    result.exitCode !== 0 ||
+    result.timedOut ||
+    result.truncated ||
+    performance.now() - started >= TTY_COMMAND_TIMEOUT_MS
+  )
+    return null;
+  let cwd: string | undefined;
+  for (const line of result.stdout.replace(/\n$/, '').split('\n')) {
+    const split = line.indexOf('\t');
+    if (
+      split < 0 ||
+      parseGuestPane(line.slice(0, split), target)?.sessionIdentity !== sessionIdentity
+    )
+      return null;
+    cwd ??= line.slice(split + 1);
+  }
+  return cwd && isAbsolute(cwd) && !/[\r\0]/.test(cwd) ? cwd : null;
 }

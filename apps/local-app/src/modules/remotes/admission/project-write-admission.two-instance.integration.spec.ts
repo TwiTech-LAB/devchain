@@ -861,8 +861,8 @@ describe('project write admission between two instances', () => {
   ): Promise<void> {
     if (tool === 'devchain_register_guest') {
       const terminalIO = instance.app.get(TerminalIOService);
-      jest.spyOn(terminalIO, 'sessionExists').mockResolvedValueOnce(true);
       Object.assign(terminalIO, {
+        getGuestSessionIdentity: jest.fn().mockResolvedValue('123 $0 1700000000'),
         getSessionCwd: jest.fn().mockResolvedValue(`/tmp/${ids.project}`),
       });
     }

@@ -10,8 +10,10 @@ import type {
   RestoreSessionDto,
   RollbackSessionDto,
   SessionDetailDto,
+  SessionDto,
   StartFromSavePointDto,
 } from '../../dtos/sessions.dto';
+import type { TrackForkRequest, TrackForkSource } from '../../../storage/models/domain.models';
 import { ProjectWriteGate } from '../../../storage/write-gate/project-write-gate';
 import { SessionsService } from '../sessions.service';
 import { SessionCoordinatorService } from '../session-coordinator.service';
@@ -40,11 +42,18 @@ export class SessionRuntime {
     private readonly providerReadiness: SessionProviderReadinessService,
   ) {}
 
+  private assertLaunchAllowed(projectId: string): void {
+    this.gate.assertNotDeleting(projectId);
+    this.gate.assertWritable(projectId);
+  }
+
   async launch(
     data: LaunchSessionDto,
     restartProof?: SessionRestartProof,
   ): Promise<SessionDetailDto> {
-    const admit = () => this.gate.assertWritable(data.projectId);
+    // Reject immediately even if deletion already holds this agent's lock.
+    this.gate.assertNotDeleting(data.projectId);
+    const admit = () => this.assertLaunchAllowed(data.projectId);
     return this.launchPipeline.launch(data, admit, restartProof);
   }
 
@@ -54,8 +63,38 @@ export class SessionRuntime {
     projectId: string,
   ): Promise<SessionRestartProof | undefined> {
     // Admit before a possible MCP repair.
-    this.gate.assertWritable(projectId);
+    this.assertLaunchAllowed(projectId);
     return this.providerReadiness.verifyAgentProvider(agentId, projectId);
+  }
+
+  async assertTrackForkSource(source: TrackForkSource): Promise<void> {
+    this.assertLaunchAllowed(source.projectId);
+    await this.conversationCopy.preflightTrackFork(source);
+  }
+
+  /** The caller holds the project track queue. No replacement or stop is part of this launch. */
+  launchTrackFork(
+    request: TrackForkRequest,
+    trackId: string,
+    copiedAgentId: string,
+    childSessionId: string | null,
+  ): Promise<SessionDto> {
+    const admit = () => this.assertLaunchAllowed(request.projectId);
+    admit();
+    return this.coordinator.withAgentLocks([request.expectedAgentId, copiedAgentId], async () => {
+      admit();
+      const checked = await this.conversationCopy.checkTrackFork(
+        request,
+        trackId,
+        copiedAgentId,
+        childSessionId,
+      );
+      if ('replay' in checked) return this.sessions.reconcileForkChild(checked.replay, admit);
+      admit();
+      await this.providerReadiness.verifyCopyProvider(checked);
+      const prepared = await this.conversationCopy.prepareTrackFork(checked, admit);
+      return this.launchPipeline.launchPreparedFork(prepared);
+    });
   }
 
   async startFromSavePoint(
@@ -63,7 +102,7 @@ export class SessionRuntime {
     request: StartFromSavePointDto,
   ): Promise<SessionDetailDto> {
     const { projectId, replaceRunningSessionId, expectedAgentId } = request;
-    const admit = () => this.gate.assertWritable(projectId);
+    const admit = () => this.assertLaunchAllowed(projectId);
     // Admit before provider and MCP preflight.
     admit();
     const { agentId } = await this.sessions.validateSessionInProject(savePointId, projectId);
@@ -96,7 +135,7 @@ export class SessionRuntime {
     projectId: string,
     options: RestoreOptions = {},
   ): Promise<SessionDetailDto> {
-    const admit = () => this.gate.assertWritable(projectId);
+    const admit = () => this.assertLaunchAllowed(projectId);
     // Admit before restoring tmux and provider processes.
     admit();
     return this.restorePipeline.restore({
@@ -110,7 +149,7 @@ export class SessionRuntime {
 
   /** Restarts a session at one of its save points on the same row. */
   async rollback(sessionId: string, input: RollbackSessionDto): Promise<SessionDetailDto> {
-    const admit = () => this.gate.assertWritable(input.projectId);
+    const admit = () => this.assertLaunchAllowed(input.projectId);
     // Admit before provider and MCP preflight.
     admit();
     const request = { ...input, sessionId, admit };
@@ -168,7 +207,7 @@ export class SessionRuntime {
     expectedSessionId: string | undefined,
     assertMayRun: (replacementId: string | null) => void,
   ): Promise<void> {
-    this.gate.assertWritable(projectId);
+    this.assertLaunchAllowed(projectId);
     const sessionId = this.getReplacement(agentId, expectedSessionId);
     assertMayRun(sessionId);
     if (sessionId) await this.stopReplacement(sessionId, agentId);

@@ -1,12 +1,14 @@
 import { Module } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { CloudModule } from '../cloud/cloud.module';
+import { CloudEgressBridgeService } from '../cloud/services/cloud-egress-bridge.service';
 import { StorageModule } from '../storage/storage.module';
 import { SessionsReadModule } from '../sessions/sessions-read.module';
 import { SessionsLifecycleModule } from '../sessions/sessions-lifecycle.module';
 import { SessionReaderModule } from '../session-reader/session-reader.module';
-import { AgentMessageDeliveryModule } from '../agent-message-delivery/agent-message-delivery.module';
+import { UserAgentMessagingModule } from '../agents/user-agent-messaging.module';
 import { SessionsMessageLogReadModule } from '../sessions/sessions-message-log-read.module';
+import { TracksModule } from '../tracks/tracks.module';
 import { TeamsModule } from '../teams/teams.module';
 import { EpicsModule } from '../epics/epics.module';
 import { HooksModule } from '../hooks/hooks.module';
@@ -15,9 +17,10 @@ import { TerminalKeyInputModule } from '../terminal/terminal-key-input.module';
 import { E2eeModule } from '../e2ee/e2ee.module';
 import { WorkspacesModule } from '../workspaces/workspaces.module';
 import { HostHelperModule } from '../remotes/host/host-helper.module';
+import { HostOperatorPublicSettingsModule } from '../remotes/host/host-operator-public-settings.module';
 import { RealtimeBroadcastModule } from '../realtime/realtime-broadcast.module';
 import { ProviderUsageModule } from '../provider-usage/provider-usage.module';
-import { TunnelKeypairService } from './services/tunnel-keypair.service';
+import { TunnelKeypairModule } from './tunnel-keypair.module';
 import {
   TunnelHandlerService,
   E2EE_REQUIRE_SIGNED_ENROLLMENT_POLICY,
@@ -28,17 +31,24 @@ import { TunnelViewportCryptoService } from './services/tunnel-viewport-crypto.s
 import { TunnelClientService } from './services/tunnel-client.service';
 import { TunnelEventForwarderService } from './services/tunnel-event-forwarder.service';
 import { AskUserQuestionPushGateService } from './services/ask-user-question-push-gate.service';
+import { OperatorHelperPushService } from './services/operator-helper-push.service';
 import { MobileVaultRpcService } from './services/mobile-vault-rpc.service';
 import { VaultRequestPushGateService } from './services/vault-request-push-gate.service';
 import { VaultUseOptInRegistry } from './services/vault-use-opt-in';
 import { VaultRequestsModule } from '../vault-requests/vault-requests.module';
 import { VaultVmCacheModule } from '../vault/vault-vm-cache.module';
+import { QuestionsModule } from '../questions/questions.module';
 import { MobileChatRpcService } from './services/mobile-chat-rpc.service';
+import { MobileTrackRpcService } from './services/mobile-track-rpc.service';
 import { MobileBoardRpcService } from './services/mobile-board-rpc.service';
 import { LifecycleOperationTracker } from './services/lifecycle-operation-tracker';
 import { ViewportStreamerService } from './services/viewport-streamer.service';
 import { ViewportFrameSink } from './services/viewport-frame-sink';
 import { MobileRpcWorkspaceAccessService } from './services/mobile-rpc-workspace-access.service';
+import { OperatorMcpModule } from '../operator-mcp/operator-mcp.module';
+import { OperatorPublicLinkModule } from '../operator-mcp/operator-public-link.module';
+import { TunnelProgressReadService } from './services/tunnel-progress-read.service';
+import { TunnelOperatorService } from './services/tunnel-operator.service';
 
 @Module({
   // Mobile chat composes domain services through the *narrowest* facade modules
@@ -46,30 +56,35 @@ import { MobileRpcWorkspaceAccessService } from './services/mobile-rpc-workspace
   //   - SessionsReadModule        → ActiveSessionLookup (presence + ownership)
   //   - SessionReaderModule       → SessionReaderService (transcripts)
   //   - SessionsLifecycleModule   → SessionLifecycleFacade (launch/restart/restore/terminate)
-  //   - AgentMessageDeliveryModule→ AgentMessageDeliveryService (thread-free send)
+  //   - UserAgentMessagingModule  → UserAgentMessagingService (thread-free send)
   imports: [
     CloudModule,
+    TunnelKeypairModule,
+    OperatorMcpModule,
+    OperatorPublicLinkModule,
     RealtimeBroadcastModule,
     StorageModule,
     SessionsReadModule,
     SessionsLifecycleModule,
     SessionReaderModule,
-    AgentMessageDeliveryModule,
+    UserAgentMessagingModule,
     // NARROW message-log read facade (SessionsMessageLogReadFacade only) for
     // chat.getPendingMessages. Imported instead of SessionsModule wholesale so
     // CloudTunnel never depends on SessionsMessagePoolService directly.
     SessionsMessageLogReadModule,
     TeamsModule,
+    TracksModule,
     // Board mutations + comments route through EpicsService (events/invariants).
     // EpicsModule exports EpicsService and pulls Teams + AMD transitively (an SCC
     // CloudTunnel already participates in) — no NEW cycle (madge:check clean).
     EpicsModule,
     // PendingAskUserQuestionService (the in-memory store HooksService writes to on
-    // a PreToolUse(AskUserQuestion) hook) is consumed by chat.listPendingAskQuestions
-    // + cleared on send. Imported (not re-provided) so mobile reads the SAME
+    // a PreToolUse(AskUserQuestion) hook) is consumed by chat.listPendingAskQuestions.
+    // Imported (not re-provided) so mobile reads the SAME
     // singleton the hooks write — re-providing would create a divergent instance.
     // HooksModule only adds StorageModule + EventsCoreModule edges (no new cycle).
     HooksModule,
+    QuestionsModule,
     // Agent Vault requests: the store (workspace scope of a requestId) and the shared
     // fulfill service behind vault.* RPCs.
     VaultRequestsModule,
@@ -87,11 +102,11 @@ import { MobileRpcWorkspaceAccessService } from './services/mobile-rpc-workspace
     E2eeModule,
     WorkspacesModule,
     HostHelperModule,
+    HostOperatorPublicSettingsModule,
     // chat.getProviderUsage reads the same ProviderUsageService singleton the web API uses.
     ProviderUsageModule,
   ],
   providers: [
-    TunnelKeypairService,
     TunnelHandlerService,
     // RPC transport encryption seam (Phase 2): seals params/result around the handler,
     // decrypt-then-auth. Consumes E2eeKeypairService + E2eeDeviceStoreService (E2eeModule).
@@ -109,13 +124,17 @@ import { MobileRpcWorkspaceAccessService } from './services/mobile-rpc-workspace
       useFactory: () => process.env.E2EE_REQUIRE_SIGNED_ENROLLMENT === 'true',
     },
     TunnelClientService,
+    TunnelOperatorService,
+    TunnelProgressReadService,
     TunnelEventForwarderService,
     AskUserQuestionPushGateService,
+    OperatorHelperPushService,
     VaultRequestPushGateService,
     VaultUseOptInRegistry,
     MobileVaultRpcService,
     MobileChatRpcService,
     MobileBoardRpcService,
+    MobileTrackRpcService,
     LifecycleOperationTracker,
     ViewportStreamerService,
     MobileRpcWorkspaceAccessService,
@@ -137,4 +156,8 @@ import { MobileRpcWorkspaceAccessService } from './services/mobile-rpc-workspace
     },
   ],
 })
-export class CloudTunnelModule {}
+export class CloudTunnelModule {
+  constructor(egressBridge: CloudEgressBridgeService, tunnelClient: TunnelClientService) {
+    egressBridge.setInstanceIdReader(() => tunnelClient.getInstanceId());
+  }
+}

@@ -2,7 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Plus } from 'lucide-react';
 import { useHomeQueryClient } from '@/ui/components/BackendBoundary';
-import { ConfirmDialog, PageHeader } from '@/ui/components/shared';
+import { ConfirmDialog } from '@/ui/components/shared';
 import { Button } from '@/ui/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/ui/components/ui/tabs';
 import { useAllProjects } from '@/ui/hooks/useAllProjects';
@@ -162,19 +162,18 @@ export function VaultPage() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
-      <PageHeader
-        title="Vault"
-        description="Encrypted secrets and files for agents. DevChain never shows a saved value."
-        actions={
-          claimed ? undefined : (
-            <Button onClick={() => startCreate()} disabled={!valueWritesEnabled}>
-              <Plus className="mr-2 h-4 w-4" />
-              Add entry
-            </Button>
-          )
-        }
-      />
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="min-w-0 flex-1 basis-64 text-sm text-muted-foreground">
+          Encrypted secrets and files for agents. DevChain never shows a saved value.
+        </p>
+        {!claimed && (
+          <Button className="ml-auto" onClick={() => startCreate()} disabled={!valueWritesEnabled}>
+            <Plus className="mr-2 h-4 w-4" />
+            Add entry
+          </Button>
+        )}
+      </div>
       <VaultSection />
       {!status.isSuccess ? null : (
         <>
@@ -191,7 +190,7 @@ export function VaultPage() {
               <TabsTrigger value="entries">Entries</TabsTrigger>
               <TabsTrigger value="projects">Projects</TabsTrigger>
             </TabsList>
-            <TabsContent value="entries" className="mt-4">
+            <TabsContent value="entries" className="mt-3">
               {entriesNotice ??
                 (list.length === 0 ? (
                   <p className="text-sm text-muted-foreground">
@@ -220,7 +219,7 @@ export function VaultPage() {
                   </>
                 ))}
             </TabsContent>
-            <TabsContent value="projects" className="mt-4">
+            <TabsContent value="projects" className="mt-3">
               {entriesNotice ?? (
                 <VaultProjectsTab
                   projects={projectOptions}

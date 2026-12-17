@@ -157,7 +157,7 @@ export function PluginsPage() {
   const fetchFn = useFetchFactory();
   const queryClient = useQueryClient();
   const { showSuccess, showError } = useToastHelpers();
-  const { selectedProjectId, selectedProject } = useSelectedProject();
+  const { selectedProjectId } = useSelectedProject();
   const [search, setSearch] = useState('');
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>('all');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -292,21 +292,13 @@ export function PluginsPage() {
 
   if (!selectedProjectId) {
     return (
-      <div className="container space-y-6 py-6">
-        <div>
-          <h1 className="text-2xl font-bold text-pretty">Provider Plugins</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Discover provider-native plugins and control their DevChain policy.
-          </p>
-        </div>
-        <div
-          className="flex min-h-[220px] items-center justify-center rounded-md border border-dashed"
-          aria-live="polite"
-        >
-          <p className="text-sm text-muted-foreground">
-            Select a project to manage provider plugins.
-          </p>
-        </div>
+      <div
+        className="flex min-h-[220px] items-center justify-center rounded-md border border-dashed"
+        aria-live="polite"
+      >
+        <p className="text-sm text-muted-foreground">
+          Select a project to manage provider plugins.
+        </p>
       </div>
     );
   }
@@ -325,64 +317,33 @@ export function PluginsPage() {
     };
 
     return (
-      <div className="container space-y-6 py-6">
-        <div>
-          <h1 className="text-2xl font-bold text-pretty">Provider Plugins</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Project: {selectedProject?.name ?? selectedProjectId}
-          </p>
-        </div>
-        <div
-          className="flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-md border border-dashed"
-          role="alert"
-        >
-          <AlertCircle className="h-5 w-5 text-destructive" aria-hidden="true" />
-          <p className="text-sm text-destructive">
-            {error instanceof Error ? error.message : 'Failed to load provider plugins.'}
-          </p>
-          <Button type="button" variant="outline" onClick={retryFailedQueries}>
-            Try Again
-          </Button>
-        </div>
+      <div
+        className="flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-md border border-dashed"
+        role="alert"
+      >
+        <AlertCircle className="h-5 w-5 text-destructive" aria-hidden="true" />
+        <p className="text-sm text-destructive">
+          {getErrorMessage(error, 'Failed to load provider plugins.')}
+        </p>
+        <Button type="button" variant="outline" onClick={retryFailedQueries}>
+          Try Again
+        </Button>
       </div>
     );
   }
 
   const isLoading = pluginsQuery.isLoading || policiesQuery.isLoading;
+  const emptyMessage =
+    search.trim() || providerFilter !== 'all' || statusFilter !== 'all'
+      ? 'No plugins match these filters.'
+      : 'No provider plugins are available.';
 
   return (
-    <div className="container space-y-6 py-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-bold text-pretty">Provider Plugins</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Project: {selectedProject?.name ?? selectedProjectId}. Native installation is separate
-            from DevChain policy.
-          </p>
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => refreshMutation.mutate()}
-          disabled={refreshMutation.isPending}
-          aria-busy={refreshMutation.isPending}
-        >
-          {refreshMutation.isPending ? (
-            <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
-          ) : (
-            <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" />
-          )}
-          {refreshMutation.isPending ? 'Refreshing…' : 'Refresh'}
-        </Button>
-      </div>
-
-      <div className="flex flex-col gap-3 rounded-md border bg-card p-4 sm:flex-row sm:items-end">
-        <div className="relative w-full sm:max-w-sm">
-          <label htmlFor="plugin-search" className="mb-1.5 block text-sm font-medium">
-            Search
-          </label>
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-0 max-w-sm grow basis-48">
           <Search
-            className="absolute left-2.5 top-9 h-4 w-4 text-muted-foreground"
+            className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground"
             aria-hidden="true"
           />
           <Input
@@ -391,50 +352,69 @@ export function PluginsPage() {
             value={search}
             onChange={(event) => setSearch(event.target.value)}
             placeholder="Search plugins…"
-            className="pl-8"
+            className="h-9 pl-8"
             autoComplete="off"
             aria-label="Search plugins"
           />
         </div>
-        <div className="w-full sm:w-44">
-          <label htmlFor="plugin-provider-filter" className="mb-1.5 block text-sm font-medium">
-            Provider
-          </label>
+        <div className="grid grow basis-[18.5rem] grid-cols-2 gap-2 sm:grow-0">
           <Select
             value={providerFilter}
             onValueChange={(value) => setProviderFilter(value as ProviderFilter)}
           >
-            <SelectTrigger id="plugin-provider-filter" aria-label="Filter by provider">
+            <SelectTrigger
+              id="plugin-provider-filter"
+              className="h-9"
+              aria-label="Filter by provider"
+            >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All</SelectItem>
+              <SelectItem value="all">All providers</SelectItem>
               <SelectItem value="claude">Claude</SelectItem>
               <SelectItem value="codex">Codex</SelectItem>
             </SelectContent>
           </Select>
-        </div>
-        <div className="w-full sm:w-44">
-          <label htmlFor="plugin-status-filter" className="mb-1.5 block text-sm font-medium">
-            Status
-          </label>
           <Select
             value={statusFilter}
             onValueChange={(value) => setStatusFilter(value as StatusFilter)}
           >
-            <SelectTrigger id="plugin-status-filter" aria-label="Filter by status">
+            <SelectTrigger id="plugin-status-filter" className="h-9" aria-label="Filter by status">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All</SelectItem>
+              <SelectItem value="all">All statuses</SelectItem>
               <SelectItem value="installed">Installed</SelectItem>
               <SelectItem value="available">Available</SelectItem>
             </SelectContent>
           </Select>
         </div>
-        <p className="pb-2 text-sm text-muted-foreground" aria-live="polite">
-          {isLoading ? 'Loading…' : pluginCountText(filteredPlugins.length)}
-        </p>
+        <div
+          className={cn(
+            'flex min-w-0 grow items-center gap-2',
+            filteredPlugins.length > MAX_VISIBLE_PLUGINS ? 'basis-80' : 'basis-52',
+          )}
+        >
+          <p className="text-sm text-muted-foreground" aria-live="polite">
+            {isLoading ? 'Loading…' : pluginCountText(filteredPlugins.length)}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="ml-auto shrink-0"
+            onClick={() => refreshMutation.mutate()}
+            disabled={refreshMutation.isPending}
+            aria-busy={refreshMutation.isPending}
+          >
+            {refreshMutation.isPending ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="mr-2 h-4 w-4" aria-hidden="true" />
+            )}
+            {refreshMutation.isPending ? 'Refreshing…' : 'Refresh'}
+          </Button>
+        </div>
       </div>
 
       <div className="rounded-md border">
@@ -449,24 +429,7 @@ export function PluginsPage() {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {isLoading ? (
-              <TableRow>
-                <TableCell colSpan={5} className="py-10 text-center text-muted-foreground">
-                  <span className="inline-flex items-center gap-2">
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                    Loading…
-                  </span>
-                </TableCell>
-              </TableRow>
-            ) : filteredPlugins.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="py-10 text-center text-muted-foreground">
-                  {search.trim() || providerFilter !== 'all' || statusFilter !== 'all'
-                    ? 'No plugins match these filters.'
-                    : 'No provider plugins are available.'}
-                </TableCell>
-              </TableRow>
-            ) : (
+            {!isLoading &&
               filteredPlugins.slice(0, MAX_VISIBLE_PLUGINS).map((plugin) => {
                 const defaultPolicy = policyByKey.get(
                   policyKey(plugin.providerId, plugin.pluginId, 'default'),
@@ -585,10 +548,24 @@ export function PluginsPage() {
                     </TableCell>
                   </TableRow>
                 );
-              })
-            )}
+              })}
           </TableBody>
         </Table>
+        {(isLoading || filteredPlugins.length === 0) && (
+          <div
+            role="status"
+            className="flex items-center justify-center gap-2 p-6 text-center text-sm text-muted-foreground"
+          >
+            {isLoading ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                Loading…
+              </>
+            ) : (
+              emptyMessage
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

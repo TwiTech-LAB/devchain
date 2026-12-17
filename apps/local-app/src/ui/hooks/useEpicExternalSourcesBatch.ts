@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { ExternalTaskSourceSummary } from '@/modules/external-integrations/models/external-provider.models';
+import { boardBatchOptions, useBoardBadges, type BoardBatchOptions } from './board/useBoardBadges';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { epicExternalSourceQueryKeys } from '@/ui/lib/external-my-work';
 
@@ -13,13 +14,12 @@ export type EpicExternalSourceMap = ReadonlyMap<string, ExternalTaskSourceSummar
 /**
  * One guarded batch read of stored Epic source snapshots. The caller owns the
  * Epic-ID set (sorted and deduplicated here for a stable query key); items are
- * ordered so the first source per Epic is the earliest-created link. A failed
- * read leaves the map empty — it must never hide or block native Board
- * content.
+ * ordered so the first source per Epic is the earliest-created link. The Board
+ * retains overlapping records during a failed refresh.
  */
 export function useEpicExternalSourcesBatch(
   epicIds: readonly string[],
-  { enabled = true }: { enabled?: boolean } = {},
+  { enabled = true, board }: BoardBatchOptions = {},
 ): { sources: EpicExternalSourceMap | undefined; query: ReturnType<typeof useQuery> } {
   const apiFetch = useFetchFactory();
   // Sort before keying: any arrival order of the same Board context must
@@ -27,7 +27,7 @@ export function useEpicExternalSourcesBatch(
   const sortedIds = useMemo(() => [...new Set(epicIds)].sort(), [epicIds]);
 
   const query = useQuery({
-    queryKey: epicExternalSourceQueryKeys.batch(sortedIds),
+    ...boardBatchOptions(epicExternalSourceQueryKeys.batch(sortedIds), board),
     queryFn: async ({ signal }): Promise<{ items: EpicExternalSourceBatchItem[] }> => {
       const response = await apiFetch('/api/epics/external-sources/batch', {
         method: 'POST',
@@ -54,5 +54,6 @@ export function useEpicExternalSourcesBatch(
 
   // A disabled context (unresolved runtime or admission off) never reads the
   // active scope's cached data.
-  return { sources: enabled ? sources : undefined, query };
+  const badges = useBoardBadges(enabled ? board : undefined, sortedIds, query, sources);
+  return { sources: enabled ? badges : undefined, query };
 }

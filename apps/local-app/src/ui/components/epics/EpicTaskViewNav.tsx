@@ -15,11 +15,7 @@ export interface EpicTaskViewNavProps {
   /** The one linked provider source. Never a list; selection happens in the caller. */
   provider: ExternalBoardProvider;
   activeView: EpicTaskView;
-  /**
-   * The only history state a view switch may forward: a Board return URL
-   * reconstructed through `boardReturnUrlFromState`. Raw location state must
-   * never cross a switch.
-   */
+  /** Only the validated native Board URL and its resolved entry cross a switch. */
   boardReturnState?: ExternalLinkedTaskState;
   className?: string;
 }

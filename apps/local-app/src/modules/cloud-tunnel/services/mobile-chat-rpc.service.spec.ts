@@ -4,7 +4,9 @@ import type { ActiveSessionLookup } from '../../sessions/services/active-session
 import type { SessionReaderService } from '../../session-reader/services/session-reader.service';
 import type { TranscriptWatcherService } from '../../session-reader/services/transcript-watcher.service';
 import type { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
-import type { SessionsMessageLogReadFacade } from '../../sessions/services/sessions-message-log-read.facade';
+import { UserAgentMessagingService } from '../../agents/services/user-agent-messaging.service';
+import { MessageLogService } from '../../sessions/services/message-log.service';
+import { SessionsMessageLogReadFacade } from '../../sessions/services/sessions-message-log-read.facade';
 import type { SessionLifecycleFacade } from '../../sessions/services/session-lifecycle-facade.service';
 import type { TeamsService } from '../../teams/services/teams.service';
 import {
@@ -22,6 +24,7 @@ import {
 } from '../../../common/errors/error-types';
 
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
+const TRACK_ID = '22222222-2222-4222-8222-222222222222';
 const AGENT_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const AGENT_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const SESSION_A = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
@@ -106,6 +109,7 @@ function build(overrides: {
     ...overrides.agentMessageDelivery,
   } as unknown as AgentMessageDeliveryService;
   const messageLogRead = {
+    findSendReceipt: jest.fn().mockReturnValue(null),
     queryPendingMobile: jest.fn().mockReturnValue([]),
     ...overrides.messageLogRead,
   } as unknown as SessionsMessageLogReadFacade;
@@ -122,11 +126,9 @@ function build(overrides: {
     ...overrides.teamsService,
   } as unknown as TeamsService;
   const pendingAskUserQuestion = {
-    // Default: no pending entries; clear is a no-op returning 0. Tests that
-    // exercise listPendingAskQuestions / clear-on-send override these explicitly.
     getBySession: jest.fn().mockReturnValue([]),
     hasPendingQuestion: jest.fn().mockReturnValue(false),
-    clearBySession: jest.fn().mockReturnValue(0),
+    clearByToolUseId: jest.fn().mockReturnValue(false),
     ...overrides.pendingAskUserQuestion,
   } as unknown as PendingAskUserQuestionService;
   const e2eeTrust = {
@@ -143,7 +145,13 @@ function build(overrides: {
     activeSessions,
     sessionReader,
     transcriptWatcher,
-    agentMessageDelivery,
+    new UserAgentMessagingService(
+      storage,
+      activeSessions,
+      agentMessageDelivery,
+      pendingAskUserQuestion,
+      messageLogRead,
+    ),
     messageLogRead,
     sessionLifecycle,
     operationTracker,
@@ -151,6 +159,7 @@ function build(overrides: {
     pendingAskUserQuestion,
     e2eeTrust,
     providerUsage,
+    {} as never,
   );
   return {
     service,
@@ -168,6 +177,85 @@ function build(overrides: {
     providerUsage,
   };
 }
+
+// The RPC layer selects the storage scope and joins project-wide presence to the scoped roster.
+describe('MobileChatRpcService track rosters', () => {
+  it.each(['listAgents', 'listTeams'] as const)(
+    'rejects an unknown track in %s',
+    async (method) => {
+      const { service } = build({
+        storage: { getTrack: jest.fn().mockRejectedValue(new NotFoundError('Track', TRACK_ID)) },
+      });
+      await expect(
+        service[method]({ projectId: PROJECT_ID, trackId: TRACK_ID }),
+      ).rejects.toMatchObject({
+        details: { code: 'TRACK_NOT_FOUND' },
+      });
+    },
+  );
+
+  it('marks only the track owner and joins the running session by agent ID', async () => {
+    const copy = {
+      trackId: TRACK_ID,
+      isProjectOwner: false,
+      profileId: null,
+      providerConfigId: null,
+    };
+    const { service, storage } = build({
+      storage: {
+        getTrack: jest
+          .fn()
+          .mockResolvedValue({ id: TRACK_ID, projectId: PROJECT_ID, ownerAgentId: AGENT_A }),
+        listAgents: jest.fn().mockResolvedValue({
+          items: [
+            agent({ ...copy, id: AGENT_A }),
+            agent({ ...copy, id: AGENT_B, name: 'Reviewer', disabled: true }),
+          ],
+        }),
+      },
+      activeSessions: {
+        listActiveSessions: jest
+          .fn()
+          .mockResolvedValue([
+            activeSession({ agentId: 'main-coder', sessionId: 'main-session' }),
+            activeSession({ agentId: AGENT_A }),
+          ]),
+      },
+    });
+
+    const result = await service.listAgents({
+      projectId: PROJECT_ID,
+      trackId: TRACK_ID,
+      includeDisabled: true,
+    });
+    // The whole copied roster: the default page of 100 would drop a running owner.
+    expect(storage.listAgents).toHaveBeenCalledWith(
+      PROJECT_ID,
+      { trackId: TRACK_ID },
+      { excludeDisabled: false, limit: Number.MAX_SAFE_INTEGER },
+    );
+    expect(result).toStrictEqual([
+      {
+        id: AGENT_A,
+        name: 'Coder',
+        type: 'agent',
+        trackId: TRACK_ID,
+        isTrackOwner: true,
+        online: true,
+        sessionId: SESSION_A,
+        activityState: 'busy',
+      },
+      {
+        id: AGENT_B,
+        name: 'Reviewer',
+        type: 'agent',
+        trackId: TRACK_ID,
+        disabled: true,
+        online: false,
+      },
+    ]);
+  });
+});
 
 describe('MobileChatRpcService.listAgents', () => {
   it('returns agents enriched with provider, profile, and presence in one call', async () => {
@@ -238,7 +326,7 @@ describe('MobileChatRpcService.listAgents', () => {
       },
     ]);
 
-    expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, { excludeDisabled: true });
+    expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, 'main', { excludeDisabled: true });
     expect(activeSessions.listActiveSessions).toHaveBeenCalledWith(PROJECT_ID);
   });
 
@@ -261,10 +349,12 @@ describe('MobileChatRpcService.listAgents', () => {
       }),
     ];
     // Applies the storage filter, so the test fails if the handler drops the opt-in.
-    const listAgents = jest.fn((_projectId: string, options?: { excludeDisabled?: boolean }) => {
-      const items = options?.excludeDisabled ? stored.filter((a) => !a.disabled) : stored;
-      return Promise.resolve({ items, total: items.length, limit: 100, offset: 0 });
-    });
+    const listAgents = jest.fn(
+      (_projectId: string, _scope: unknown, options?: { excludeDisabled?: boolean }) => {
+        const items = options?.excludeDisabled ? stored.filter((a) => !a.disabled) : stored;
+        return Promise.resolve({ items, total: items.length, limit: 100, offset: 0 });
+      },
+    );
     const { service } = build({
       storage: { listAgents: listAgents as unknown as StorageService['listAgents'] },
     });
@@ -618,8 +708,31 @@ describe('MobileChatRpcService transcript RPCs', () => {
         .getTranscriptChunks({ sessionId: SESSION_A, projectId: PROJECT_ID })
         .catch((e) => e);
       expect(err).toBeInstanceOf(ForbiddenError);
-      expect((err as ForbiddenError).details).toMatchObject({ code: 'SESSION_PROJECT_MISMATCH' });
+      expect((err as ForbiddenError).details).toMatchObject({
+        code: 'SESSION_PROJECT_MISMATCH',
+        sessionId: SESSION_A,
+        projectId: PROJECT_ID,
+      });
       expect(sessionReader.getUnifiedTranscriptChunks).not.toHaveBeenCalled();
+    });
+
+    // The RPCs and reader spies verify rejection happens before transcript access.
+    it.each([
+      ['getTranscriptSummary', 'getTranscriptSummaryWithCursor'],
+      ['getTranscriptTail', 'getTranscriptTail'],
+    ] as const)('rejects a cross-project session in %s', async (method, read) => {
+      const { service, sessionReader } = build({
+        activeSessions: {
+          getSessionProjectScope: jest.fn().mockResolvedValue({ ...scopeOk, projectId: 'other' }),
+        },
+      });
+
+      await expect(
+        service[method]({ sessionId: SESSION_A, projectId: PROJECT_ID, since: 'abc' }),
+      ).rejects.toMatchObject({
+        details: { code: 'SESSION_PROJECT_MISMATCH', sessionId: SESSION_A, projectId: PROJECT_ID },
+      });
+      expect(sessionReader[read]).not.toHaveBeenCalled();
     });
 
     it('enforces ownership on the tail path too', async () => {
@@ -874,8 +987,30 @@ describe('MobileChatRpcService custom prompt RPCs', () => {
     expect(err).toBeInstanceOf(ForbiddenError);
     expect((err as ForbiddenError).details).toMatchObject({
       code: 'SESSION_PROJECT_MISMATCH',
+      sessionId: SESSION_A,
+      projectId: PROJECT_ID,
     });
     expect(storage.listPrompts).not.toHaveBeenCalled();
+  });
+
+  // The RPC and storage spy verify the prompt is never read for a foreign session.
+  it('checks session/project ownership before fetching a prompt', async () => {
+    const { service, storage } = build({
+      activeSessions: {
+        getSessionProjectScope: jest.fn().mockResolvedValue({
+          ...scopeOk,
+          projectId: OTHER_PROJECT_ID,
+        }),
+      },
+      storage: { getPrompt: jest.fn() },
+    });
+
+    await expect(
+      service.getCustomPrompt({ sessionId: SESSION_A, projectId: PROJECT_ID, promptId: PROMPT_A }),
+    ).rejects.toMatchObject({
+      details: { code: 'SESSION_PROJECT_MISMATCH', sessionId: SESSION_A, projectId: PROJECT_ID },
+    });
+    expect(storage.getPrompt).not.toHaveBeenCalled();
   });
 
   it('returns full content only after project and Custom type revalidation', async () => {
@@ -945,6 +1080,7 @@ describe('MobileChatRpcService.sendMessage', () => {
     agent?: Record<string, unknown> | null;
     active?: unknown;
     deliver?: unknown;
+    messageLogRead?: Partial<SessionsMessageLogReadFacade>;
     /** Entries returned by pendingAskUserQuestion.getBySession (default: none). */
     pending?: unknown[];
     effectiveSenderName?: string;
@@ -967,6 +1103,7 @@ describe('MobileChatRpcService.sendMessage', () => {
             over.deliver ?? { status: 'queued', results: [{ agentId: AGENT_A, status: 'queued' }] },
           ),
       },
+      messageLogRead: over.messageLogRead,
       ...(over.pending !== undefined
         ? { pendingAskUserQuestion: { getBySession: jest.fn().mockReturnValue(over.pending) } }
         : {}),
@@ -1106,19 +1243,19 @@ describe('MobileChatRpcService.sendMessage', () => {
     expect(agentMessageDelivery.deliver).not.toHaveBeenCalled();
   });
 
-  describe('picker dismissal (preKeys)', () => {
-    const pendingEntry = {
-      projectId: PROJECT_ID,
-      agentId: AGENT_A,
-      sessionId: SESSION_A,
-      claudeSessionId: 'cc-1',
-      toolUseId: 'tu-1',
-      questions: [],
-      createdAt: 0,
-      expiresAt: 0,
-      status: 'pending' as const,
-    };
+  const pendingEntry = {
+    projectId: PROJECT_ID,
+    agentId: AGENT_A,
+    sessionId: SESSION_A,
+    claudeSessionId: 'cc-1',
+    toolUseId: 'tu-1',
+    questions: [],
+    createdAt: 0,
+    expiresAt: 0,
+    status: 'pending' as const,
+  };
 
+  describe('picker dismissal (preKeys)', () => {
     it('sends ESC before the answer paste when a question is pending for the session', async () => {
       const { service, agentMessageDelivery } = buildSend({ pending: [pendingEntry] });
 
@@ -1145,18 +1282,23 @@ describe('MobileChatRpcService.sendMessage', () => {
   });
 
   describe('clear-on-send (pending AskUserQuestion)', () => {
-    it('clears the session pending entry after a successful delivery', async () => {
+    it('clears the observed tool-use ID after a successful delivery', async () => {
       const { service, pendingAskUserQuestion } = buildSend({
+        pending: [pendingEntry],
         deliver: { status: 'delivered', results: [{ agentId: AGENT_A, status: 'delivered' }] },
       });
 
       await service.sendMessage({ agentId: AGENT_A, projectId: PROJECT_ID, text: 'answer' });
 
-      expect(pendingAskUserQuestion.clearBySession).toHaveBeenCalledWith(SESSION_A);
+      expect(pendingAskUserQuestion.clearByToolUseId).toHaveBeenCalledWith(
+        SESSION_A,
+        pendingEntry.toolUseId,
+      );
     });
 
     it('does NOT clear when delivery failed (SESSION_NOT_RUNNING race)', async () => {
       const { service, pendingAskUserQuestion } = buildSend({
+        pending: [pendingEntry],
         deliver: {
           status: 'failed',
           results: [{ agentId: AGENT_A, status: 'failed', error: 'SESSION_NOT_RUNNING' }],
@@ -1166,7 +1308,7 @@ describe('MobileChatRpcService.sendMessage', () => {
       await expect(
         service.sendMessage({ agentId: AGENT_A, projectId: PROJECT_ID, text: 'answer' }),
       ).rejects.toBeInstanceOf(AppError);
-      expect(pendingAskUserQuestion.clearBySession).not.toHaveBeenCalled();
+      expect(pendingAskUserQuestion.clearByToolUseId).not.toHaveBeenCalled();
     });
   });
 
@@ -1196,6 +1338,50 @@ describe('MobileChatRpcService.sendMessage', () => {
       });
       const [, message] = (agentMessageDelivery.deliver as jest.Mock).mock.calls[0];
       expect(message.clientMessageId).toBe(CLIENT_MSG_ID);
+    });
+
+    it('replays the mobile send receipt after the active session stops', async () => {
+      const log = new MessageLogService();
+      const logRead = new SessionsMessageLogReadFacade(log);
+      const { service, activeSessions, agentMessageDelivery } = buildSend({
+        messageLogRead: { findSendReceipt: logRead.findSendReceipt.bind(logRead) },
+      });
+      jest.mocked(agentMessageDelivery.deliver).mockImplementationOnce(async (_agents, message) => {
+        log.addEntry({
+          id: LOG_ENTRY_ID,
+          agentId: AGENT_A,
+          agentName: 'Coder',
+          projectId: message.projectId,
+          text: message.body,
+          source: message.source,
+          clientMessageId: message.clientMessageId,
+          status: 'delivered',
+          timestamp: Date.now(),
+          immediate: true,
+        });
+        return {
+          status: 'delivered',
+          results: [{ agentId: AGENT_A, status: 'delivered', messageId: LOG_ENTRY_ID }],
+        };
+      });
+      const params = {
+        agentId: AGENT_A,
+        projectId: PROJECT_ID,
+        text: 'idempotent hi',
+        clientMessageId: CLIENT_MSG_ID,
+      };
+
+      const first = await service.sendMessage(params);
+      expect(first).toEqual({
+        status: 'delivered',
+        messageId: LOG_ENTRY_ID,
+        clientMessageId: CLIENT_MSG_ID,
+      });
+      jest.mocked(activeSessions.getActiveSession).mockResolvedValue(null);
+
+      await expect(service.sendMessage(params)).resolves.toEqual(first);
+      expect(activeSessions.getActiveSession).toHaveBeenCalledTimes(1);
+      expect(agentMessageDelivery.deliver).toHaveBeenCalledTimes(1);
     });
 
     it('omits messageId/clientMessageId when the caller sends neither (desktop-compatible shape)', async () => {
@@ -1311,7 +1497,11 @@ describe('MobileChatRpcService.listPendingAskQuestions', () => {
       .listPendingAskQuestions({ sessionId: SESSION_A, projectId: PROJECT_ID })
       .catch((e) => e);
     expect(err).toBeInstanceOf(ForbiddenError);
-    expect((err as ForbiddenError).details).toMatchObject({ code: 'SESSION_PROJECT_MISMATCH' });
+    expect((err as ForbiddenError).details).toMatchObject({
+      code: 'SESSION_PROJECT_MISMATCH',
+      sessionId: SESSION_A,
+      projectId: PROJECT_ID,
+    });
     expect(pendingAskUserQuestion.getBySession).not.toHaveBeenCalled();
   });
 
@@ -1664,7 +1854,11 @@ describe('MobileChatRpcService lifecycle RPCs', () => {
         .restoreSession({ sessionId: SESSION_A, projectId: PROJECT_ID })
         .catch((e) => e);
       expect(err).toBeInstanceOf(ForbiddenError);
-      expect((err as ForbiddenError).details).toMatchObject({ code: 'SESSION_PROJECT_MISMATCH' });
+      expect((err as ForbiddenError).details).toMatchObject({
+        code: 'SESSION_PROJECT_MISMATCH',
+        sessionId: SESSION_A,
+        projectId: PROJECT_ID,
+      });
     });
   });
 
@@ -1825,40 +2019,56 @@ describe('MobileChatRpcService.getProviderUsage', () => {
 });
 
 describe('MobileChatRpcService.listTeams', () => {
-  it('keeps a disabled member id and count only with includeDisabled: true', async () => {
-    const DISABLED_MEMBER = 'member-disabled';
-    const stored = {
-      id: 'team-a',
-      name: 'Alpha',
-      teamLeadAgentId: 'lead-1',
-      memberAgentIds: ['lead-1', DISABLED_MEMBER, 'member-3'],
-    };
-    // Applies the store filter, so the test fails if the handler drops the opt-in.
-    const listTeamsWithMemberIds = jest.fn(
-      (_projectId: string, options?: { excludeDisabledMembers?: boolean }) =>
-        Promise.resolve([
-          options?.excludeDisabledMembers
-            ? {
-                ...stored,
-                memberAgentIds: stored.memberAgentIds.filter((id) => id !== DISABLED_MEMBER),
-              }
-            : stored,
-        ]),
-    );
-    const { service } = build({ teamsService: { listTeamsWithMemberIds } });
+  it.each([undefined, TRACK_ID])(
+    'keeps disabled members only with includeDisabled for track %s',
+    async (trackId) => {
+      const DISABLED_MEMBER = 'member-disabled';
+      const stored = {
+        id: 'team-a',
+        trackId: trackId ?? null,
+        name: 'Alpha',
+        teamLeadAgentId: 'lead-1',
+        memberAgentIds: ['lead-1', DISABLED_MEMBER, 'member-3'],
+      };
+      // Applies the store filter, so the test fails if the handler drops the opt-in.
+      const listTeamsWithMemberIds = jest.fn(
+        (_projectId: string, _scope: unknown, options?: { excludeDisabledMembers?: boolean }) =>
+          Promise.resolve([
+            options?.excludeDisabledMembers
+              ? {
+                  ...stored,
+                  memberAgentIds: stored.memberAgentIds.filter((id) => id !== DISABLED_MEMBER),
+                }
+              : stored,
+          ]),
+      );
+      const { service } = build({
+        storage: { getTrack: jest.fn().mockResolvedValue({ id: trackId, projectId: PROJECT_ID }) },
+        teamsService: { listTeamsWithMemberIds },
+      });
 
-    const [byDefault] = await service.listTeams({ projectId: PROJECT_ID });
-    expect(byDefault).toMatchObject({ memberAgentIds: ['lead-1', 'member-3'], memberCount: 2 });
+      const [byDefault] = await service.listTeams({ projectId: PROJECT_ID, trackId });
+      const scope = trackId ? { trackId } : 'main';
+      expect(listTeamsWithMemberIds).toHaveBeenCalledWith(PROJECT_ID, scope, {
+        excludeDisabledMembers: true,
+      });
+      expect(byDefault).toMatchObject({ memberAgentIds: ['lead-1', 'member-3'], memberCount: 2 });
+      expect(byDefault).not.toHaveProperty('trackId');
 
-    const [withDisabled] = await service.listTeams({
-      projectId: PROJECT_ID,
-      includeDisabled: true,
-    });
-    expect(withDisabled).toMatchObject({
-      memberAgentIds: ['lead-1', DISABLED_MEMBER, 'member-3'],
-      memberCount: 3,
-    });
-  });
+      const [withDisabled] = await service.listTeams({
+        projectId: PROJECT_ID,
+        trackId,
+        includeDisabled: true,
+      });
+      expect(listTeamsWithMemberIds).toHaveBeenCalledWith(PROJECT_ID, scope, {
+        excludeDisabledMembers: false,
+      });
+      expect(withDisabled).toMatchObject({
+        memberAgentIds: ['lead-1', DISABLED_MEMBER, 'member-3'],
+        memberCount: 3,
+      });
+    },
+  );
 
   it('returns teams with lead + ordered memberAgentIds + memberCount, scoped by projectId', async () => {
     const { service, teamsService } = build({
@@ -1876,7 +2086,7 @@ describe('MobileChatRpcService.listTeams', () => {
 
     const result = await service.listTeams({ projectId: PROJECT_ID });
 
-    expect(teamsService.listTeamsWithMemberIds).toHaveBeenCalledWith(PROJECT_ID, {
+    expect(teamsService.listTeamsWithMemberIds).toHaveBeenCalledWith(PROJECT_ID, 'main', {
       excludeDisabledMembers: true,
     });
 

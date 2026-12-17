@@ -7,6 +7,7 @@ import { SessionReaderAdapterFactory } from '../adapters/session-reader-adapter.
 import { ClaudeSessionReaderAdapter } from '../adapters/claude-session-reader.adapter';
 import type { EventsService } from '../../events/services/events.service';
 import type { PricingServiceInterface } from '../services/pricing.interface';
+import { activeRefreshOf, advancePollCycle } from './watcher-poll';
 
 /**
  * Pipeline integration test: watcher → cache → parser → event broadcast.
@@ -94,19 +95,6 @@ async function flush(): Promise<void> {
   }
 }
 
-/** Advance the poll and debounce timers, awaiting their real I/O refresh work. */
-async function advancePollCycle(service: TranscriptWatcherService): Promise<void> {
-  const watchers = (
-    service as unknown as { watchers: Map<string, { activeRefresh?: Promise<void> }> }
-  ).watchers;
-  for (let round = 0; round < 2; round++) {
-    jest.advanceTimersByTime(3000);
-    await watchers.get('test-session')?.activeRefresh;
-    jest.advanceTimersByTime(200);
-    await watchers.get('test-session')?.activeRefresh;
-  }
-}
-
 describe('Watcher → Parser → Broadcast pipeline integration', () => {
   let tmpDir: string;
   let filePath: string;
@@ -169,7 +157,7 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
       ].join('\n') + '\n';
     await fsp.appendFile(filePath, newContent, 'utf8');
 
-    await advancePollCycle(service);
+    await advancePollCycle(service, 'test-session');
 
     expect(mockEvents.publish).toHaveBeenCalledWith(
       'session.transcript.updated',
@@ -229,7 +217,7 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
         assistantLine('a-002', 'u-002', '2026-01-15T10:00:35.000Z', 'Sure'),
       ].join('\n') + '\n';
     await fsp.appendFile(filePath, newContent, 'utf8');
-    await advancePollCycle(service);
+    await advancePollCycle(service, 'test-session');
 
     const updates = mockEvents.publish.mock.calls.filter(
       ([name]) => name === 'session.transcript.updated',
@@ -309,7 +297,7 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
     await service.startWatching('test-session', filePath, 'claude');
 
     // Advance one poll cycle without changing the file
-    await advancePollCycle(service);
+    await advancePollCycle(service, 'test-session');
 
     // No transcript.updated events should be published
     expect(mockEvents.publish).not.toHaveBeenCalledWith(
@@ -324,7 +312,7 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
     // Delete the file
     await fsp.unlink(filePath);
 
-    await advancePollCycle(service);
+    await advancePollCycle(service, 'test-session');
 
     expect(service.activeWatcherCount).toBe(0);
     expect(mockEvents.publish).toHaveBeenCalledWith(
@@ -389,7 +377,7 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
         assistantLine('a-002', 'u-002', '2026-01-15T10:00:35.000Z', 'Reply one'),
       ].join('\n') + '\n';
     await fsp.appendFile(filePath, first, 'utf8');
-    await advancePollCycle(service);
+    await advancePollCycle(service, 'test-session');
     expect(service.getLastKnownMessageCount('test-session')).toBe(4);
 
     // Represent the 2 s cooldown window: the next eligible refresh is in the future.
@@ -430,12 +418,17 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
     const gate = new Promise<void>((resolve) => {
       releaseParse = resolve;
     });
+    let markParseStarted: () => void = () => {};
+    const parseStarted = new Promise<void>((resolve) => {
+      markParseStarted = resolve;
+    });
     let concurrent = 0;
     let maxConcurrent = 0;
     const realParseIncremental = adapter.parseIncremental.bind(adapter);
     jest.spyOn(adapter, 'parseIncremental').mockImplementation(async (fp, options) => {
       concurrent += 1;
       maxConcurrent = Math.max(maxConcurrent, concurrent);
+      markParseStarted();
       try {
         await gate;
         return await realParseIncremental(fp, options);
@@ -444,11 +437,12 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
       }
     });
 
-    // Fire poll → debounce → lane pass; it blocks inside parseIncremental.
+    // Either the file notification starts parsing or the poll finishes and schedules a refresh.
     jest.advanceTimersByTime(3000);
-    await flush();
+    const pass = activeRefreshOf(service, 'test-session');
+    if (pass) await Promise.race([pass, parseStarted]);
     jest.advanceTimersByTime(200);
-    await flush();
+    await parseStarted;
     expect(concurrent).toBe(1);
 
     // Stop while that pass runs: stopWatching waits for it instead of racing a second pass.
@@ -606,7 +600,7 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
         assistantLine('a-002', 'u-002', '2026-01-15T10:00:35.000Z', 'Reply'),
       ].join('\n') + '\n';
     await fsp.appendFile(filePath, appended, 'utf8');
-    await advancePollCycle(service); // consume the append; the lane is now fully current
+    await advancePollCycle(service, 'test-session'); // consume the append; the lane is now fully current
 
     const updatesBefore = mockEvents.publish.mock.calls.filter(
       ([name]) => name === 'session.transcript.updated',

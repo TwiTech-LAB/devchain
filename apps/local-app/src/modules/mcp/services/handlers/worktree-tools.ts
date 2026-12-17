@@ -35,6 +35,15 @@ async function runWorktreeOperation(
       error: { code: 'AGENT_REQUIRED', message: 'No agent associated with this session' },
     };
   }
+  if (session.agent.trackId != null) {
+    return {
+      success: false,
+      error: {
+        code: 'TRACK_LANES_UNSUPPORTED',
+        message: 'Track agents cannot use lane tools.',
+      },
+    };
+  }
   if (!session.project) {
     return {
       success: false,

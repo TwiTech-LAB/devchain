@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../common/http/api-contract';
 import { Controller, Get, Inject, Req, Res } from '@nestjs/common';
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { selectUiAsset } from '../../common/http/runtime-route-classification';
@@ -7,6 +8,7 @@ import { UI_ASSET_PATHS, UI_ASSET_SERVING_ENABLED, UI_ROOT } from './ui.tokens';
 
 const SPA_FILE_ALLOWLIST = new Set(['index.html']);
 
+@ApiExcluded({ reason: 'presentation', note: 'Serves the web app for browser navigation.' })
 @Controller()
 export class UiController {
   constructor(

@@ -1,4 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { SessionRemovalService } from '../../sessions/services/session-removal.service';
+import { WorktreesService } from '../../worktrees/worktrees.service';
 import { ProjectsService } from './projects.service';
 import { ProjectProviderProvisioningService } from './project-provider-provisioning.service';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
@@ -188,6 +190,8 @@ describe('ProjectsService', () => {
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         { provide: EventsService, useValue: eventsService },
         ProjectsService,
+        { provide: WorktreesService, useValue: {} },
+        { provide: SessionRemovalService, useValue: {} },
         {
           provide: STORAGE_SERVICE,
           useValue: storage,

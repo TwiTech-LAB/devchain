@@ -29,7 +29,10 @@ import { ProviderAdapterFactory } from '../../../providers/adapters/provider-ada
 import { isAutoCompactCapable } from '../../../providers/adapters/capabilities';
 import type { PreparedForkLaunch } from './prepared-fork-launch';
 import { TerminalIOService } from '../../../terminal/services/terminal-io/terminal-io.service';
-import { ShellForegroundError } from '../../../terminal/services/terminal-io/delivery';
+import {
+  InterruptedPasteError,
+  isForegroundRefusal,
+} from '../../../terminal/services/terminal-io/delivery';
 
 import { EventsService } from '../../../events/services/events.service';
 import { TeamsStore } from '../../../teams/storage/teams.store';
@@ -38,6 +41,10 @@ import { renderTemplate } from '../../../../common/template/handlebars-renderer'
 import { buildPromptRenderContext } from '../../../../common/template/prompt-render-context';
 import { CleanupStack } from './cleanup-stack';
 import { getLaunchAgentInProject, resolveSessionLaunchTarget } from './launch-target';
+import {
+  resolveAgentWorkingFolder,
+  type WorkingFolderStorage,
+} from '../../../storage/models/agent-working-folder';
 import {
   SessionProviderReadinessService,
   type SessionRestartProof,
@@ -67,7 +74,8 @@ export class SessionLaunchPipeline {
       ProfileProviderConfigStorage &
       ProjectStorage &
       PromptStorage &
-      Pick<StorageService, 'getEpic' | 'getProvider' | 'getProviderEnvForProject'>,
+      WorkingFolderStorage &
+      Pick<StorageService, 'getEpic' | 'getProvider' | 'getProviderEnvForProject' | 'isForkTrack'>,
     private readonly sessionCoordinator: SessionCoordinatorService,
     private readonly providerAdapterFactory: ProviderAdapterFactory,
     private readonly terminalIO: TerminalIOService,
@@ -173,6 +181,7 @@ export class SessionLaunchPipeline {
         projectId: project.id,
         projectName: project.name,
         projectRootPath: project.rootPath,
+        ...(target.forkTrackId && { forkTrackId: target.forkTrackId }),
         agentId: agent.id,
         agentModelOverride: agent.modelOverride,
         agentEffortOverride: agent.effortOverride,
@@ -318,6 +327,7 @@ export class SessionLaunchPipeline {
     if (tmuxAlive) {
       const agent = await this.storage.getAgent(agentId);
       const project = await this.storage.getProject(agent.projectId);
+      const rootPath = await resolveAgentWorkingFolder(this.storage, project, agent.trackId);
       const epic = row.epic_id
         ? await this.storage.getEpic(row.epic_id as string).catch(() => null)
         : null;
@@ -335,7 +345,7 @@ export class SessionLaunchPipeline {
         updatedAt: row.updated_at as string,
         epic: epic ? { id: epic.id, title: epic.title, projectId: epic.projectId } : null,
         agent: { id: agent.id, name: agent.name, profileId: agent.profileId },
-        project: { id: project.id, name: project.name, rootPath: project.rootPath },
+        project: { id: project.id, name: project.name, rootPath },
       };
     }
 
@@ -409,7 +419,7 @@ export class SessionLaunchPipeline {
     if (context.seedMode) {
       if (context.seedMode === 'stdin' && context.seededPrompt) {
         const seededPrompt = context.seededPrompt;
-        await this.keepSessionOnShellRefusal(sessionId, tmuxSessionName, () =>
+        await this.keepSessionOnForegroundRefusal(sessionId, () =>
           this.terminalIO.deliverImmediate({ name: tmuxSessionName }, seededPrompt, {
             bracketed: false,
             confirm: false,
@@ -518,7 +528,7 @@ export class SessionLaunchPipeline {
     const behavior = this.providerAdapterFactory.getAdapter(
       params.provider.name,
     ).runtimePromptBehavior;
-    await this.keepSessionOnShellRefusal(params.sessionId, params.tmuxSessionName, () =>
+    await this.keepSessionOnForegroundRefusal(params.sessionId, () =>
       this.terminalIO.deliver({ name: params.tmuxSessionName }, rendered, {
         agentId: params.agentId,
         preKeys: params.launchHandshake?.preKeys,
@@ -533,17 +543,22 @@ export class SessionLaunchPipeline {
    * A refused initial prompt leaves the session running, so the pane keeps the
    * CLI's own startup output instead of a launch rollback destroying it.
    */
-  private async keepSessionOnShellRefusal(
+  private async keepSessionOnForegroundRefusal(
     sessionId: string,
-    tmuxSessionName: string,
     deliverPrompt: () => Promise<unknown>,
   ): Promise<void> {
     try {
       await deliverPrompt();
     } catch (error) {
-      if (!(error instanceof ShellForegroundError)) throw error;
+      if (!isForegroundRefusal(error) && !(error instanceof InterruptedPasteError)) throw error;
       logger.warn(
-        { sessionId, tmuxSessionName, error: error.message },
+        {
+          sessionId,
+          error: error.message,
+          ...(error instanceof InterruptedPasteError
+            ? {}
+            : { stage: error.stage, attempt: error.attempt }),
+        },
         'Initial prompt refused; keeping session running and terminal pane available',
       );
     }

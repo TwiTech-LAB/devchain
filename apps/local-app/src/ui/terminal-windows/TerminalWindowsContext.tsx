@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { TerminalDrafts, useTerminalDraftCache } from '@/ui/components/terminal/useFormImageDraft';
 import type { TerminalHandle } from '@/ui/components/Terminal';
 import { useToastHelpers } from '@/ui/lib/toast-helpers';
 
@@ -45,13 +46,17 @@ export interface TerminalWindowDetail {
   onRenameKeyDown?: (e: React.KeyboardEvent<HTMLInputElement>) => void;
   onRenameBlur?: () => void;
   onCopyId?: () => void;
-  copiedId?: boolean;
+}
+
+export interface AttentionPopup {
+  readonly questionKey: string;
 }
 
 export interface TerminalWindowConfig {
   id: string;
   title: string;
   content: ReactNode;
+  attention?: AttentionPopup;
   sessionId?: string;
   initialBounds?: Partial<WindowBounds>;
   subtitle?: string;
@@ -72,6 +77,7 @@ export interface TerminalWindowState {
   bounds: WindowBounds;
   restoredBounds?: WindowBounds;
   content: ReactNode;
+  attention?: AttentionPopup;
   handle?: TerminalHandle;
   autoMinimizedAt?: number;
 }
@@ -90,6 +96,9 @@ interface TerminalWindowsContextValue {
   lowerWindowLayer: boolean;
   requestLowerWindowLayer: () => () => void;
   focusedWindowId: string | null;
+  foregroundInlineId: string | null;
+  registerInline: (sessionId: string, handle: React.RefObject<TerminalHandle>) => () => void;
+  activateInline: (sessionId: string, target: 'question' | 'input') => boolean;
   openWindow: (config: TerminalWindowConfig) => void;
   closeWindow: (id: string) => void;
   focusWindow: (id: string) => void;
@@ -97,12 +106,10 @@ interface TerminalWindowsContextValue {
   restoreWindow: (id: string) => void;
   toggleMaximizeWindow: (id: string) => void;
   updateWindowBounds: (id: string, bounds: WindowBounds) => void;
-  updateWindowContent: (id: string, content: ReactNode) => void;
+  markWindowUsed: (id: string) => void;
   updateWindowMeta: (
     id: string,
-    meta: Partial<
-      Pick<TerminalWindowState, 'title' | 'subtitle' | 'menuItems' | 'details' | 'sessionId'>
-    >,
+    meta: Partial<Pick<TerminalWindowState, 'title' | 'subtitle' | 'menuItems' | 'details'>>,
   ) => void;
   setWindowHandle: (id: string, handle: TerminalHandle | null) => void;
 }
@@ -146,7 +153,7 @@ function enforceMountedWindowCap(
 
   return windows.map((window) =>
     window.id === leastRecentlyFocused.id
-      ? { ...window, minimized: true, autoMinimizedAt: activationSequence }
+      ? { ...window, minimized: true, attention: undefined, autoMinimizedAt: activationSequence }
       : window,
   );
 }
@@ -225,6 +232,7 @@ function computeInitialBounds(existing?: Partial<WindowBounds>): WindowBounds {
 
 export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
   const { toast } = useToastHelpers();
+  const drafts = useTerminalDraftCache();
   const persisted = useMemo(() => readPersistedState(), []);
   const [zCounter, setZCounter] = useState<number>(persisted?.zCounter ?? 1000);
   const zCounterRef = useRef(zCounter);
@@ -240,6 +248,31 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
     return () => setLowerLayerRequests((count) => count - 1);
   }, []);
   const [focusedWindowId, setFocusedWindowId] = useState<string | null>(null);
+  const [foregroundInlineId, setForegroundInlineId] = useState<string | null>(null);
+  const inline = useRef<{ sessionId: string; handle: React.RefObject<TerminalHandle> } | null>(
+    null,
+  );
+  const registerInline = useCallback(
+    (sessionId: string, handle: React.RefObject<TerminalHandle>) => {
+      const entry = { sessionId, handle };
+      inline.current = entry;
+      return () => {
+        if (inline.current === entry) {
+          inline.current = null;
+          setForegroundInlineId(null);
+        }
+      };
+    },
+    [],
+  );
+  const activateInline = useCallback((sessionId: string, target: 'question' | 'input') => {
+    const view = inline.current;
+    if (!view || view.sessionId !== sessionId) return false;
+    setFocusedWindowId(null);
+    setForegroundInlineId(sessionId);
+    if (target === 'input') view.handle.current?.focus();
+    return true;
+  }, []);
   const lastAutoMinimizeNoticeRef = useRef(0);
 
   useEffect(() => {
@@ -289,6 +322,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
 
   const focusWindow = useCallback(
     (id: string) => {
+      setForegroundInlineId(null);
       setFocusedWindowId(id);
       const nextZ = bumpZCounter();
       setWindows((prev) =>
@@ -341,6 +375,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
               window.id === config.id
                 ? {
                     ...window,
+                    attention: undefined,
                     title: config.title,
                     subtitle: config.subtitle ?? window.subtitle,
                     menuItems: config.menuItems ?? window.menuItems,
@@ -373,6 +408,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
             {
               id: config.id,
               sessionId: config.sessionId,
+              attention: config.attention,
               title: config.title,
               subtitle: config.subtitle,
               menuItems: config.menuItems,
@@ -409,6 +445,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
         maximized: false,
       };
       updateLayoutCache(config.id, layoutToPersist);
+      setForegroundInlineId(null);
       setFocusedWindowId(config.id);
     },
     [bumpZCounter, updateLayoutCache],
@@ -423,7 +460,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
         }
         if (focusedWindowId === id) {
           const nextFocused = filtered.reduce<TerminalWindowState | null>((acc, window) => {
-            if (!acc || window.zIndex > acc.zIndex) {
+            if (!window.minimized && (!acc || window.zIndex > acc.zIndex)) {
               return window;
             }
             return acc;
@@ -443,6 +480,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
           ? {
               ...window,
               minimized: true,
+              attention: undefined,
             }
           : window,
       ),
@@ -468,6 +506,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
           nextZ,
         ),
       );
+      setForegroundInlineId(null);
       setFocusedWindowId(id);
     },
     [bumpZCounter],
@@ -554,27 +593,18 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
     [updateLayoutCache],
   );
 
-  const updateWindowContent = useCallback((id: string, content: ReactNode) => {
+  const markWindowUsed = useCallback((id: string) => {
     setWindows((prev) =>
-      prev.map((window) =>
-        window.id === id
-          ? {
-              ...window,
-              content,
-            }
-          : window,
-      ),
+      prev.map((w) => (w.id === id && w.attention ? { ...w, attention: undefined } : w)),
     );
   }, []);
 
   const updateWindowMeta = useCallback(
     (
       id: string,
-      meta: Partial<
-        Pick<TerminalWindowState, 'title' | 'subtitle' | 'menuItems' | 'details' | 'sessionId'>
-      >,
+      meta: Partial<Pick<TerminalWindowState, 'title' | 'subtitle' | 'menuItems' | 'details'>>,
     ) => {
-      if (!meta.title && !meta.subtitle && !meta.menuItems && !meta.details && !meta.sessionId) {
+      if (!meta.title && !meta.subtitle && !meta.menuItems && !meta.details) {
         return;
       }
       setWindows((prev) => {
@@ -585,13 +615,11 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
         const nextSubtitle = meta.subtitle ?? w.subtitle;
         const nextMenuItems = meta.menuItems ?? w.menuItems;
         const nextDetails = meta.details ?? w.details;
-        const nextSessionId = meta.sessionId ?? w.sessionId;
         if (
           nextTitle === w.title &&
           nextSubtitle === w.subtitle &&
           nextMenuItems === w.menuItems &&
-          nextDetails === w.details &&
-          nextSessionId === w.sessionId
+          nextDetails === w.details
         ) {
           return prev;
         }
@@ -602,7 +630,6 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
           subtitle: nextSubtitle,
           menuItems: nextMenuItems,
           details: nextDetails,
-          sessionId: nextSessionId,
         };
         return next;
       });
@@ -633,6 +660,9 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
       lowerWindowLayer,
       requestLowerWindowLayer,
       focusedWindowId,
+      foregroundInlineId,
+      registerInline,
+      activateInline,
       openWindow,
       closeWindow,
       focusWindow,
@@ -640,7 +670,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
       restoreWindow,
       toggleMaximizeWindow,
       updateWindowBounds,
-      updateWindowContent,
+      markWindowUsed,
       updateWindowMeta,
       setWindowHandle,
     }),
@@ -649,6 +679,9 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
       lowerWindowLayer,
       requestLowerWindowLayer,
       focusedWindowId,
+      foregroundInlineId,
+      registerInline,
+      activateInline,
       openWindow,
       closeWindow,
       focusWindow,
@@ -656,14 +689,16 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
       restoreWindow,
       toggleMaximizeWindow,
       updateWindowBounds,
-      updateWindowContent,
+      markWindowUsed,
       updateWindowMeta,
       setWindowHandle,
     ],
   );
 
   return (
-    <TerminalWindowsContext.Provider value={value}>{children}</TerminalWindowsContext.Provider>
+    <TerminalWindowsContext.Provider value={value}>
+      <TerminalDrafts.Provider value={drafts}>{children}</TerminalDrafts.Provider>
+    </TerminalWindowsContext.Provider>
   );
 }
 

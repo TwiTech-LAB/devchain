@@ -220,6 +220,12 @@ export class FileSyncHandoff {
       const merge = run.details.fileSyncMode === 'merge';
       const devices = await this.pair(remoteId, controller.signal);
       const folders = await this.fileSync.initialFolders(projectId);
+      if (run.details.hasTracks && !folders.some((folder) => folder.kind === 'git')) {
+        throw new RemoteOperationStepRefusedError(
+          'TRACKS_NEED_GIT_SYNC',
+          'The Git folder is no longer available to sync the track branches.',
+        );
+      }
       for (const folder of folders) {
         const request = {
           projectId,
@@ -778,11 +784,20 @@ export class FileSyncHandoff {
   /** Disconnect preserves both code copies; only receive-only git changes may be reverted. */
   async final(run: RemoteOperationStepRun, projectId: string): Promise<void> {
     const { remoteId } = run.operation;
-    const pair = this.folderPairs.for(remoteId);
     const folders = await this.fileSync.projectFolders(projectId);
-    const owner = folders.some((folder) => folder.kind === 'git')
-      ? await this.settleVmGit(run, projectId)
-      : this.gitOwner.get(projectId);
+    const gitFolder = folders.find((folder) => folder.kind === 'git');
+    if (
+      run.details.hasTracks &&
+      (!gitFolder || !(await this.host.syncFolderExists(remoteId, gitFolder.id)))
+    ) {
+      throw new RemoteOperationStepRefusedError(
+        'TRACKS_NEED_GIT_SYNC',
+        'Track branches need Git folder sync. Restore the Git share on this PC and the VM, then retry.',
+        { projectId },
+      );
+    }
+    const pair = this.folderPairs.for(remoteId);
+    const owner = gitFolder ? await this.settleVmGit(run, projectId) : this.gitOwner.get(projectId);
     const ignores = this.syncIgnores(projectId);
     const devices = await this.pair(remoteId);
     // Recorded before any folder is paused, so a cancel knows to unpause them.

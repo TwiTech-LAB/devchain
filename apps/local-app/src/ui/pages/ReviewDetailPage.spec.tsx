@@ -263,6 +263,16 @@ describe('ReviewDetailPage', () => {
     expect(navigateMock).toHaveBeenCalledWith('/reviews');
   });
 
+  it('offers no lines from another file when the review comparison lacks the selected patch', async () => {
+    global.fetch = buildFetchMock();
+    const { Wrapper } = createWrapper();
+    render(<ReviewDetailPage />, { wrapper: Wrapper });
+    await userEvent.click(await screen.findByText('utils.ts'));
+    expect(await screen.findByText('No diff is available for this file')).toBeInTheDocument();
+    expect(screen.queryByText(/Added authentication helper/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Add comment on line/ })).toBeNull();
+  });
+
   it('selects file when clicked', async () => {
     global.fetch = buildFetchMock();
     const { Wrapper } = createWrapper();

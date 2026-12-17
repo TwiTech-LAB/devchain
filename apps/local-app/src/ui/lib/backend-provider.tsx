@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { ROUTED_BINDING_STATES } from '@devchain/shared';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useHomeSocket } from '@/ui/hooks/useHomeSocket';
 import { useSelectedProject } from '@/ui/hooks/useProjectSelection';
@@ -31,10 +32,6 @@ export const remoteStatsHistoryQueryKey = (remoteId: string) =>
 
 /** Envelope type a `project/<id>` broadcast uses to announce a binding row change. */
 export const REMOTE_BINDING_EVENT_TYPE = 'remote_binding';
-
-// A project's requests go to its remote only while the remote owns it; during
-// `attaching` and after `failed` home is still the writer.
-const ROUTED_BINDING_STATES: ReadonlySet<string> = new Set(['remote', 'detaching']);
 
 // Fallback when a socket event is missed; changes normally arrive over the home socket.
 const REMOTES_POLL_MS = 30_000;

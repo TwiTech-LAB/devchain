@@ -86,6 +86,11 @@ export class E2eeKeypairService {
     return generated;
   }
 
+  /** Read the key loaded by local setup or tunnel attestation without initializing key material. */
+  getCached(): E2eeKeyPair | null {
+    return this.cache;
+  }
+
   /** Export the public key + kid for the pairing exchange (never the private key). */
   async exportPublic(): Promise<E2eePublicKeyExport> {
     const kp = await this.getOrCreate();

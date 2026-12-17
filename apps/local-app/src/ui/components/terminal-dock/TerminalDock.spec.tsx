@@ -2,6 +2,8 @@ import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QuestionsContext, questionKey } from '../terminal/questions/context';
+import type { LiveQuestion } from '@devchain/shared';
 import { TerminalDock } from './TerminalDock';
 import type { TerminalWindowState } from '@/ui/terminal-windows';
 import type { ActiveSession } from '@/ui/lib/sessions';
@@ -44,9 +46,15 @@ jest.mock('@/ui/hooks/useProviderUsage', () => ({
   useProviderUsage: () => ({ data: mockProviderUsage, refreshForHover: jest.fn() }),
 }));
 
+const mockApiFetch = jest.fn();
+jest.mock('@/ui/hooks/useFetchFactory', () => ({
+  useFetchFactory: () => mockApiFetch,
+}));
+
 // Mock sessions API to prevent actual network calls
 const mockFetchAgentSummary = jest.fn().mockResolvedValue({ id: 'agent-1', name: 'Test Agent' });
 jest.mock('@/ui/lib/sessions', () => ({
+  ...jest.requireActual('@/ui/lib/sessions'),
   fetchActiveSessions: jest.fn().mockResolvedValue([]),
   fetchAgentSummary: (...args: unknown[]) => mockFetchAgentSummary(...args),
   terminateSession: jest.fn().mockResolvedValue(undefined),
@@ -108,7 +116,8 @@ describe('TerminalDock collapsed bar pills', () => {
   });
 
   describe('Pills render for open windows', () => {
-    it('renders pills for each open terminal window with correct agent names', () => {
+    // The dock renders the published window metadata even while its own roster reads are disabled.
+    it('distinguishes open pills with the same agent name by their track', () => {
       const session1 = createMockSession({ id: 'session-1', status: 'running' });
       const session2 = createMockSession({ id: 'session-2', status: 'running' });
 
@@ -117,13 +126,16 @@ describe('TerminalDock collapsed bar pills', () => {
           id: 'window-1',
           sessionId: 'session-1',
           minimized: false,
-          details: [{ label: 'Agent', value: 'Agent One' }],
+          details: [{ label: 'Agent', value: 'Brainstormer' }],
         }),
         createMockWindow({
           id: 'window-2',
           sessionId: 'session-2',
           minimized: true,
-          details: [{ label: 'Agent', value: 'Agent Two' }],
+          details: [
+            { label: 'Agent', value: 'Brainstormer' },
+            { label: 'Track', value: 'Feature Work' },
+          ],
         }),
       ];
 
@@ -131,9 +143,10 @@ describe('TerminalDock collapsed bar pills', () => {
         <TerminalDock {...defaultProps} expanded={false} sessions={[session1, session2]} />,
       );
 
-      // Both pills should render with agent names
-      expect(screen.getByText('Agent One')).toBeInTheDocument();
-      expect(screen.getByText('Agent Two')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Brainstormer' })).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: 'Brainstormer • Feature Work' }),
+      ).toBeInTheDocument();
     });
 
     it.each([
@@ -279,6 +292,128 @@ describe('TerminalDock collapsed bar pills', () => {
       }
       expect(callbacks[action]).toHaveBeenCalledWith('window-abc');
     });
+  });
+
+  describe('waiting window pill', () => {
+    const question: LiveQuestion = {
+      sessionId: 'session-1',
+      requestId: 'request-1',
+      runId: 'run',
+      revision: 1,
+      projectId: 'test-project-id',
+      agentId: 'agent-1',
+      agentName: 'Coder',
+      projectName: 'Project',
+      trackId: null,
+      trackName: 'Main',
+      text: 'Ready?',
+      state: 'open',
+      source: 'agent',
+      actions: ['answer'],
+      choices: [],
+      recommendedChoiceId: null,
+      createdAt: 1,
+      toolUseId: null,
+      userOnly: false,
+      delegated: false,
+      escalation: 'none',
+      notice: 'none',
+      result: null,
+    };
+    function setup(state: string) {
+      const session = createMockSession({ agentId: question.agentId });
+      const activate = jest.fn();
+      const focused = state !== 'unfocused';
+      const displayed =
+        state === 'different' || state === 'read'
+          ? { ...question, requestId: 'request-2', readAt: 50 }
+          : state === 'revised'
+            ? { ...question, revision: 2 }
+            : question;
+      mockFocusedWindowId = focused ? 'window-1' : null;
+      mockWindows =
+        state === 'windowless' ? [] : [createMockWindow({ minimized: state === 'minimized' })];
+      renderWithQueryClient(
+        <QuestionsContext.Provider
+          value={{
+            items:
+              state === 'read'
+                ? [displayed, question, { ...question, requestId: 'receipt', state: 'answered' }]
+                : [question],
+            selected: new Map([
+              [
+                session.id,
+                {
+                  runId: displayed.runId,
+                  requestId: displayed.requestId,
+                  knownNative: new Set<string>(),
+                },
+              ],
+            ]),
+            focusedTerminal: { current: null },
+            blocked: false,
+            dismissed: new Set(),
+            writes: new Map(),
+            activate,
+            remember: jest.fn(),
+            discuss: jest.fn(),
+            markRead: jest.fn(),
+            show: jest.fn(),
+            dismiss: jest.fn(),
+            submit: jest.fn(),
+          }}
+        >
+          {state === 'inline' && <div data-inline-terminal-input={session.id} />}
+          <div data-floating-terminal={session.id} data-window-focused={focused}>
+            {state !== 'hidden' && (
+              <aside
+                data-question-card={displayed.requestId}
+                data-question-key={questionKey(displayed)}
+              />
+            )}
+          </div>
+          <TerminalDock {...defaultProps} sessions={[session]} />
+        </QuestionsContext.Provider>,
+      );
+      return { pill: screen.getByRole('button', { name: /Coder.*Needs you/i }), activate };
+    }
+
+    // Only the dock sees both window focus and the mounted card at the instant of the click.
+    it.each([
+      'focused',
+      'hidden',
+      'minimized',
+      'unfocused',
+      'different',
+      'read',
+      'revised',
+      'inline',
+      'windowless',
+    ])('dispatches the correct waiting-pill action when %s', (state) => {
+      const { pill, activate } = setup(state);
+      expect(pill).toHaveAccessibleName(/Needs you \(1\)/);
+      fireEvent.click(pill);
+      if (state === 'focused') {
+        expect(mockMinimizeWindow).toHaveBeenCalledWith('window-1');
+        expect(activate).not.toHaveBeenCalled();
+      } else {
+        expect(activate).toHaveBeenCalledWith(question);
+        expect(mockMinimizeWindow).not.toHaveBeenCalled();
+      }
+    });
+
+    it.each(['Restart session', 'Terminate session'])(
+      'keeps %s behind confirmation',
+      async (name) => {
+        const { pill, activate } = setup('focused');
+        fireEvent.contextMenu(pill);
+        fireEvent.click(await screen.findByRole('menuitem', { name }));
+        expect(await screen.findByRole('dialog', { name })).toBeVisible();
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        expect(activate).not.toHaveBeenCalled();
+        expect(mockMinimizeWindow).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe('No pills when no open windows', () => {
@@ -565,6 +700,28 @@ describe('TerminalDock collapsed bar pills', () => {
       expect(screen.getByTestId('right-slot-content')).toBeInTheDocument();
       expect(screen.getByText('Status')).toBeInTheDocument();
     });
+  });
+
+  // The expanded dock resolves each row from the agent summary and project track responses.
+  it('distinguishes Main and track sessions in the same dock', async () => {
+    const main = createMockSession({ id: 'main-session', agentId: 'main-agent' });
+    const tracked = createMockSession({ id: 'track-session', agentId: 'track-agent' });
+    const agent = { projectId: 'test-project-id', name: 'Brainstormer' };
+    mockFetchAgentSummary
+      .mockResolvedValueOnce({ ...agent, id: main.agentId, trackId: null })
+      .mockResolvedValueOnce({ ...agent, id: tracked.agentId, trackId: 'feature-track' });
+    mockApiFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ items: [{ id: 'feature-track', name: 'Feature Work' }], total: 1 }),
+    });
+
+    renderWithQueryClient(<TerminalDock {...defaultProps} expanded sessions={[main, tracked]} />);
+
+    expect(
+      await screen.findByRole('button', { name: 'Brainstormer • Feature Work' }),
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Brainstormer' })).toBeVisible();
+    expect(mockApiFetch).toHaveBeenCalledWith('/api/tracks?projectId=test-project-id&offset=0', {});
   });
 
   describe('Agent summary query optimization', () => {

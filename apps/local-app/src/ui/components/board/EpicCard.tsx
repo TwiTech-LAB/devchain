@@ -13,6 +13,7 @@ import { EpicTooltipWrapper } from '@/ui/components/shared/EpicTooltipWrapper';
 import { EpicExternalSourceNote } from '@/ui/components/board/EpicExternalSourceNote';
 import { EpicRelationBadges } from '@/ui/components/board/EpicRelationBadges';
 import { EpicTimeBadge } from '@/ui/components/board/EpicTimeBadge';
+import { EpicTrackButton } from '@/ui/components/board/EpicTrackButton';
 import { cn } from '@/ui/lib/utils';
 import type { EpicRelationCounts } from '@/ui/hooks/useEpicRelationCountsBatch';
 import type { BoardCardDragBindings } from '@/ui/hooks/useBoardCardDrag';
@@ -36,6 +37,7 @@ export interface EpicCardProps
   statusLabel?: string;
   statusColor?: string;
   agentName?: string | null;
+  trackName?: string;
   onBulkEdit?: (e: React.MouseEvent) => void;
   subEpicCountsByStatus?: Record<string, number>;
   /** Estimated-time total in whole minutes; rendered for root epics only. */
@@ -74,6 +76,7 @@ export const EpicCard = forwardRef<HTMLDivElement, EpicCardProps>(function EpicC
     statusLabel,
     statusColor,
     agentName,
+    trackName,
     onBulkEdit,
     subEpicCountsByStatus,
     timeTotalMinutes,
@@ -107,6 +110,7 @@ export const EpicCard = forwardRef<HTMLDivElement, EpicCardProps>(function EpicC
   const totalSubEpicCount = subEpicSummary.reduce((sum, entry) => sum + entry.count, 0);
   const showTimeBadge =
     epic.parentId === null && timeTotalMinutes !== undefined && timeTotalMinutes > 0;
+  const trackButton = trackName && <EpicTrackButton epic={epic} name={trackName} />;
   const hasRelationBadges =
     relationCounts !== undefined &&
     (relationCounts.related > 0 || relationCounts.blocks > 0 || relationCounts.blockedBy > 0);
@@ -283,7 +287,8 @@ export const EpicCard = forwardRef<HTMLDivElement, EpicCardProps>(function EpicC
                 </div>
               ))}
             </div>
-            <div className="ml-auto shrink-0 flex items-center gap-1">
+            <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
+              {trackButton}
               {hasRelationBadges && relationCounts ? (
                 <EpicRelationBadges
                   counts={relationCounts}
@@ -298,17 +303,20 @@ export const EpicCard = forwardRef<HTMLDivElement, EpicCardProps>(function EpicC
               {showTimeBadge ? <EpicTimeBadge minutes={timeTotalMinutes} /> : null}
             </div>
           </div>
-        ) : hasRelationBadges && relationCounts ? (
-          <div className="pt-1">
-            <EpicRelationBadges
-              counts={relationCounts}
-              epicId={epic.id}
-              epicTitle={epic.title}
-              focalProjectId={epic.projectId}
-              focalIsRoot={epic.parentId === null}
-              dragFenceRef={relationPointerDownRef}
-              isDragging={isBoardDragging}
-            />
+        ) : trackButton || hasRelationBadges ? (
+          <div className="flex flex-wrap items-center gap-1 pt-1">
+            {trackButton}
+            {hasRelationBadges && relationCounts && (
+              <EpicRelationBadges
+                counts={relationCounts}
+                epicId={epic.id}
+                epicTitle={epic.title}
+                focalProjectId={epic.projectId}
+                focalIsRoot={epic.parentId === null}
+                dragFenceRef={relationPointerDownRef}
+                isDragging={isBoardDragging}
+              />
+            )}
           </div>
         ) : null}
       </CardContent>

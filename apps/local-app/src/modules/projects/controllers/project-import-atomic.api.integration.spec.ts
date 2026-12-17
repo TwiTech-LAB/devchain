@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createApiTestApp, type ApiTestApp } from '../../../common/test/api-test-app';
 import { EventsService } from '../../events/services/events.service';
@@ -163,6 +164,36 @@ describe('Atomic project import API', () => {
     return api.app.inject({ method: 'POST', url: `/api/projects/${projectId}/import`, payload });
   }
 
+  async function callOperator<Value = unknown>(
+    tool: 'read' | 'write' | 'destroy',
+    args: object,
+  ): Promise<{ isError?: boolean; value: Value }> {
+    const response = await api.app.inject({
+      method: 'POST',
+      url: '/operator/mcp',
+      headers: { accept: 'application/json, text/event-stream' },
+      payload: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: `devchain_operations_${tool}`, arguments: args },
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    const { result } = response.json<{
+      result: { isError?: boolean; content: [{ text: string }] };
+    }>();
+    return { isError: result.isError, value: JSON.parse(result.content[0].text) as Value };
+  }
+
+  async function cacheTemplate(content: Record<string, unknown>, slug: string, version: string) {
+    await api.app.get(TemplateCacheService).saveTemplate(slug, version, content, {
+      cachedAt: new Date().toISOString(),
+      checksum: 'checksum',
+      size: JSON.stringify(content).length,
+    });
+  }
+
   function previewImport(projectId: string, payload: Record<string, unknown>) {
     return api.app.inject({
       method: 'POST',
@@ -238,11 +269,11 @@ describe('Atomic project import API', () => {
     const initial = await importTemplate(project.id, { ...initialTemplate, presetName: 'Fast' });
     expect(initial.json()).toMatchObject({ success: true });
 
-    const worker = await api.storage.getAgentByName(project.id, 'Worker');
-    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer');
+    const worker = await api.storage.getAgentByName(project.id, 'Worker', 'main');
+    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer', 'main');
     const [watcher] = await api.storage.listWatchers(project.id);
     const [schedule] = (await api.storage.listScheduledEpics(project.id)).items;
-    const [team] = (await api.app.get(TeamsService).listTeams(project.id)).items;
+    const [team] = (await api.app.get(TeamsService).listTeams(project.id, 'main')).items;
     const [prompt] = (await api.storage.listPrompts({ projectId: project.id })).items;
     const tag = await api.storage.createTag({ projectId: project.id, name: 'reviewed' });
     const open = (await api.storage.listStatuses(project.id)).items.find(
@@ -279,6 +310,163 @@ describe('Atomic project import API', () => {
     expect(runner().isWatcherRunning(watcher.id)).toBe(true);
     return { project, worker, reviewer, watcher, schedule, run, team, prompt, tag, open, epic };
   }
+
+  it('refuses inline Vault access and keeps the configured rows', async () => {
+    const { project } = await seed();
+    const before = readRows().vault_family_access;
+    const params = { id: project.id };
+    const target = { projectId: project.id };
+    const vaultAccess = { mode: 'all' };
+    const cases = [
+      [
+        'destroy',
+        { operation: 'projects.import', params, target, body: { vaultAccess } },
+        'vaultAccess',
+      ],
+      [
+        'read',
+        { operation: 'projects.preview-setup', body: { rawContent: { vaultAccess } } },
+        'rawContent.vaultAccess',
+      ],
+      [
+        'write',
+        { operation: 'projects.create-from-template', body: { rawContent: { vaultAccess } } },
+        'rawContent.vaultAccess',
+      ],
+    ] as const;
+
+    for (const [tool, args, path] of cases) {
+      expect(await callOperator(tool, args)).toMatchObject({
+        isError: true,
+        value: { code: 'SECRET_INPUT_REFUSED', details: { path } },
+      });
+      expect(readRows().vault_family_access).toEqual(before);
+    }
+
+    expect(
+      await callOperator('read', { operation: 'projects.export', params, target }),
+    ).toMatchObject({ value: { vaultAccess: template().vaultAccess } });
+    const templatePath = join(api.rootDir, 'access-preview.json');
+    await writeFile(templatePath, JSON.stringify({ _manifest: template()._manifest, vaultAccess }));
+    expect(
+      await callOperator('read', { operation: 'projects.preview-setup', body: { templatePath } }),
+    ).toMatchObject({ value: { payload: { vaultAccess } } });
+  });
+
+  it.each(['operator', 'REST'] as const)(
+    'upgrades a template through %s with its Vault policy',
+    async (transport) => {
+      const { project } = await seed();
+      const incoming = template('2.0.0');
+      const { slug, version } = incoming._manifest;
+      await cacheTemplate(incoming, slug, version);
+      await saveVaultAccess(project.id, { mode: 'all' });
+
+      const before = readRows().vault_family_access;
+      const payload = { targetVersion: version };
+      if (transport === 'operator') {
+        expect(
+          await callOperator('destroy', {
+            operation: 'projects.upgrade-template',
+            params: { id: project.id },
+            target: { projectId: project.id },
+            body: payload,
+          }),
+        ).toMatchObject({
+          value: { success: true, newVersion: version, vaultAccessSkipped: 'operator' },
+        });
+        expect(readRows().vault_family_access).toEqual(before);
+      } else {
+        const response = await api.app.inject({
+          method: 'POST',
+          url: `/api/projects/${project.id}/upgrade-template`,
+          payload,
+        });
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({ success: true, newVersion: version });
+        expect(await api.storage.listVaultFamilyAccess({ projectId: project.id })).toMatchObject([
+          { familySlug: 'builder' },
+        ]);
+      }
+    },
+  );
+
+  it('restores a backup through the operator without applying its Vault access', async () => {
+    const { project } = await seed();
+    const upgrade = api.app.get(ProjectTemplateUpgradeService);
+    const operatorBackup = await upgrade.createBackup(project.id);
+    await saveVaultAccess(project.id, { mode: 'all' });
+    const before = readRows().vault_family_access;
+
+    expect(
+      await callOperator('destroy', {
+        operation: 'projects.restore-backup',
+        params: { id: project.id },
+        target: { projectId: project.id },
+        body: { backupId: operatorBackup },
+      }),
+    ).toMatchObject({ value: { success: true, vaultAccessSkipped: 'operator' } });
+    expect(readRows().vault_family_access).toEqual(before);
+
+    await saveVaultAccess(project.id, { mode: 'families', familySlugs: ['builder'] });
+    const directBackup = await upgrade.createBackup(project.id);
+    await saveVaultAccess(project.id, { mode: 'all' });
+    const response = await api.app.inject({
+      method: 'POST',
+      url: `/api/projects/${project.id}/restore-backup`,
+      payload: { backupId: directBackup },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ success: true });
+    expect(await api.storage.listVaultFamilyAccess({ projectId: project.id })).toMatchObject([
+      { familySlug: 'builder' },
+    ]);
+  });
+
+  it.each(['template', 'registry'] as const)(
+    'creates projects from a %s with the request Vault policy',
+    async (source) => {
+      const slug = 'vault-access-fixture';
+      const version = '1.0.0';
+      const content = {
+        _manifest: { slug, version, name: 'Vault access fixture' },
+        vaultAccess: { mode: 'all' },
+      };
+      const templatePath = join(api.rootDir, 'vault-access-template.json');
+      await writeFile(templatePath, JSON.stringify(content));
+      await cacheTemplate(content, slug, version);
+
+      async function createPayload(name: string) {
+        const rootPath = await mkdtemp(join(api.rootDir, 'project-'));
+        return source === 'registry'
+          ? { projectName: name, rootPath, slug, version }
+          : { name, rootPath, templatePath };
+      }
+
+      type Result = { project: { id: string }; vaultAccessSkipped?: string };
+      const operator = await callOperator<Result>('write', {
+        operation: `projects.create-from-${source}`,
+        body: await createPayload('Operator project'),
+      });
+      expect(operator.value).toMatchObject({
+        project: { id: expect.any(String) },
+        vaultAccessSkipped: 'operator',
+      });
+      expect(
+        await api.storage.listVaultFamilyAccess({ projectId: operator.value.project.id }),
+      ).toEqual([]);
+
+      const direct = await api.app.inject({
+        method: 'POST',
+        url: `/api/projects/from-${source}`,
+        payload: await createPayload('REST project'),
+      });
+      expect(direct.statusCode).toBe(201);
+      expect(
+        await api.storage.listVaultFamilyAccess({ projectId: direct.json<Result>().project.id }),
+      ).toMatchObject([{ familySlug: null }]);
+    },
+  );
 
   it('rolls back a duplicate config position and lets an independent write survive', async () => {
     const { project, watcher } = await seed();
@@ -611,7 +799,7 @@ describe('Atomic project import API', () => {
       success: true,
       counts: { imported: { scheduledEpics: 1 }, deleted: { scheduledEpics: 0 } },
     });
-    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer');
+    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer', 'main');
     expect((await api.storage.listScheduledEpics(project.id)).items).toEqual([
       expect.objectContaining({
         id: schedule.id,
@@ -744,7 +932,7 @@ describe('Atomic project import API', () => {
     expect(current.nextRunAt).not.toBe(due);
     const executed = await api.storage.getScheduledEpicRun(claimedRunId!);
     expect(executed.status).toBe('completed');
-    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer');
+    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer', 'main');
     const scheduled = (await api.storage.listStatuses(project.id)).items.find(
       ({ label }) => label === 'Scheduled',
     );
@@ -797,7 +985,7 @@ describe('Atomic project import API', () => {
 
     const updated = await api.storage.getScheduledEpic(schedule.id);
     expect(updated).toMatchObject({ enabled: false, lastRunStatus: 'completed' });
-    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer');
+    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer', 'main');
     const scheduled = (await api.storage.listStatuses(project.id)).items.find(
       ({ label }) => label === 'Scheduled',
     );
@@ -1284,7 +1472,7 @@ describe('Atomic project import API', () => {
       success: true,
       counts: { epics: { agentRemapped: 1, agentCleared: 0 } },
     });
-    const newWorker = await api.storage.getAgentByName(project.id, 'Worker');
+    const newWorker = await api.storage.getAgentByName(project.id, 'Worker', 'main');
     const statuses = (await api.storage.listStatuses(project.id)).items;
     expect(statuses.some(({ id }) => id === open.id)).toBe(false);
     const [done] = statuses;
@@ -1675,8 +1863,8 @@ describe('Atomic project import API', () => {
     });
     expect(readRows().provider_models).toEqual(beforeModels);
     const [newWatcher] = await api.storage.listWatchers(project.id);
-    const worker = await api.storage.getAgentByName(project.id, 'Worker');
-    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer');
+    const worker = await api.storage.getAgentByName(project.id, 'Worker', 'main');
+    const reviewer = await api.storage.getAgentByName(project.id, 'Reviewer', 'main');
     expect(worker.providerConfigId).toBe(reviewer.providerConfigId);
     expect(runner().isWatcherRunning(watcher.id)).toBe(false);
     expect(runner().isWatcherRunning(newWatcher.id)).toBe(true);
@@ -1848,6 +2036,7 @@ describe('Atomic project import API', () => {
     incoming.scheduledEpics[0].cronExpression = 'not a cron';
 
     const result = await api.app.get(ProjectsService).importProject({
+      vaultAccess: 'apply',
       projectId: project.id,
       payload: incoming,
       reportPreMutationFailure: true,
@@ -1880,7 +2069,7 @@ describe('Atomic project import API', () => {
     expect(response.statusCode).toBe(201);
     expect(response.json()).toMatchObject({ success: true });
     const teams = api.app.get(TeamsService);
-    const { items } = await teams.listTeams(project.id);
+    const { items } = await teams.listTeams(project.id, 'main');
     expect(await teams.getTeam(items[0].id)).toMatchObject({
       name: 'Building',
       profileIds: [],

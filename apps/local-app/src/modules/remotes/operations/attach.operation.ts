@@ -1,3 +1,9 @@
+import {
+  buildTracks,
+  releaseTracks,
+  TrackHandoff,
+  type TrackHandoffDetails,
+} from './track-handoff';
 import { RemoteWorktreeGuard } from './remote-worktree-guard';
 import { SharedFoldersLifecycle } from '../shared-folders/shared-folders.lifecycle';
 import { TranscriptHandoff } from './transcript-handoff';
@@ -45,7 +51,7 @@ const logger = createLogger('AttachOperation');
 type HomeFileCopyOutcome = 'sent' | 'not_set_on_pc' | 'failed';
 
 /** Values the attach steps keep in `operation.details`. */
-interface AttachDetails {
+interface AttachDetails extends TrackHandoffDetails {
   /** The `attaching` binding row belongs to this operation. */
   bindingCreated?: boolean;
   /** Set before the host import is sent; the host may hold a copy from then on. */
@@ -106,6 +112,7 @@ export class AttachOperation implements RemoteOperationDefinition {
     private readonly vaultPush: RemoteVaultPushService,
     private readonly integrationPush: RemoteIntegrationPushService,
     private readonly forcedDetach: RemoteForcedDetachService,
+    private readonly tracks: TrackHandoff,
     @Optional() private readonly sharedFolders?: SharedFoldersLifecycle,
   ) {
     const noDocker = (details: Record<string, unknown>) => !dockerSelection(details);
@@ -131,6 +138,12 @@ export class AttachOperation implements RemoteOperationDefinition {
         id: 'stop_home_sessions',
         label: 'Stop agent sessions on this PC',
         run: (c) => this.stopHomeSessions(c),
+      },
+      {
+        id: 'release_tracks',
+        backfillAfter: 'stop_home_sessions',
+        label: 'Release tracks on this PC',
+        run: (c) => this.releaseHomeTracks(c),
       },
       {
         id: 'docker_stop_home',
@@ -197,6 +210,17 @@ export class AttachOperation implements RemoteOperationDefinition {
         label: 'Allow lane operations on the VM',
         run: ({ operation }) =>
           this.host.setLaneAdmission(operation.remoteId, requireProjectId(operation), false),
+      },
+      {
+        id: 'materialize_tracks',
+        backfillAfter: 'thaw_lanes',
+        label: 'Build tracks on the VM',
+        run: async ({ operation, details }) => {
+          if (details.hasTracks)
+            await buildTracks(details, () =>
+              this.host.materializeTrackCheckouts(operation.remoteId, requireProjectId(operation)),
+            );
+        },
       },
       { id: 'start_live_sync', label: 'Start live sync', run: (c) => this.startLiveSync(c) },
     ];
@@ -291,8 +315,10 @@ export class AttachOperation implements RemoteOperationDefinition {
     if (stepStarted(operation, 'freeze_home')) {
       await this.freeze.thaw(projectId);
     }
+    const trackWarnings = await this.tracks.recover(projectId);
     return {
       ...docker,
+      ...(trackWarnings.length && { trackWarnings }),
       ...(releaseError && { hostReleaseError: releaseError }),
       ...(folderError && { hostFolderRemovalError: folderError }),
       ...(vmGuardWarning && { vmGuardWarning }),
@@ -301,7 +327,7 @@ export class AttachOperation implements RemoteOperationDefinition {
 
   private async preflight({ operation, details, progress }: RemoteOperationStepRun): Promise<void> {
     const projectId = requireProjectId(operation);
-    await this.worktrees.assertLocalEmpty(projectId);
+    details.hasTracks = await this.worktrees.assertLocalHandoff(projectId);
     const { remoteId } = operation;
     assertHostReady(remoteId, this.health.getState(remoteId));
     await this.forcedDetach.prepareConnect(remoteId, projectId);
@@ -415,10 +441,18 @@ export class AttachOperation implements RemoteOperationDefinition {
     );
   }
 
-  private async freezeHome({ operation }: RemoteOperationStepRun): Promise<void> {
-    await this.freeze.freeze(requireProjectId(operation));
-    // Admission is now closed; catch a lane created after preflight.
-    await this.worktrees.assertLocalEmpty(requireProjectId(operation));
+  private async releaseHomeTracks(run: RemoteOperationStepRun): Promise<void> {
+    const { operation, details } = run;
+    const projectId = requireProjectId(operation);
+    details.hasTracks ??= await this.worktrees.assertLocalHandoff(projectId);
+    if (details.hasTracks)
+      await releaseTracks(run, () => this.tracks.releaseHome(projectId, operation.remoteId));
+  }
+
+  private async freezeHome({ operation, details }: RemoteOperationStepRun): Promise<void> {
+    const projectId = requireProjectId(operation);
+    await this.freeze.freeze(projectId);
+    details.hasTracks = await this.worktrees.assertLocalHandoff(projectId, true);
   }
 
   private async buildReplica({ operation }: RemoteOperationStepRun): Promise<void> {

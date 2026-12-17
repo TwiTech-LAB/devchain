@@ -3,11 +3,13 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { buildChunks } from '../builders/chunk-builder';
+import { parseClaudeJsonl } from '../parsers/claude-jsonl.parser';
 import {
   ClaudeSessionReaderAdapter,
   encodeClaudeProjectPath,
 } from './claude-session-reader.adapter';
 import type { PricingServiceInterface } from '../services/pricing.interface';
+import { applyTurnSteps, readTurnSteps } from './utils/turn-steps';
 
 const homeDir = os.homedir();
 const mockPricing: PricingServiceInterface = {
@@ -176,28 +178,28 @@ describe('ClaudeSessionReaderAdapter', () => {
 
   describe('encodeClaudeProjectPath', () => {
     it('replaces every character outside letters and digits, like Claude Code', () => {
-      expect(encodeClaudeProjectPath('/home/ngsupb/repos/rbac2.0')).toBe(
-        '-home-ngsupb-repos-rbac2-0',
+      expect(encodeClaudeProjectPath('/home/user01/repos/rbac2.0')).toBe(
+        '-home-user01-repos-rbac2-0',
       );
-      expect(encodeClaudeProjectPath('/home/ngsupb/repos/devchain_motion')).toBe(
-        '-home-ngsupb-repos-devchain-motion',
+      expect(encodeClaudeProjectPath('/home/user01/repos/devchain_motion')).toBe(
+        '-home-user01-repos-devchain-motion',
       );
-      expect(encodeClaudeProjectPath('/home/ngsupb/repos/my projects/sundermarch v2')).toBe(
-        '-home-ngsupb-repos-my-projects-sundermarch-v2',
+      expect(encodeClaudeProjectPath('/home/user01/repos/my projects/sundermarch v2')).toBe(
+        '-home-user01-repos-my-projects-sundermarch-v2',
       );
-      expect(encodeClaudeProjectPath('/home/ngsupb/repos/twitech/devchain')).toBe(
-        '-home-ngsupb-repos-twitech-devchain',
+      expect(encodeClaudeProjectPath('/home/user01/repos/twitech/devchain')).toBe(
+        '-home-user01-repos-twitech-devchain',
       );
     });
 
     it('truncates a name over 200 characters and appends the base-36 path hash', () => {
-      const projectRoot = `/home/ngsupb/repos/${'deep.workspace/'.repeat(15)}rbac2.0`;
+      const projectRoot = `/home/user01/repos/${'deep.workspace/'.repeat(15)}rbac2.0`;
       const encoded = encodeClaudeProjectPath(projectRoot);
 
       expect(encoded).toBe(
-        '-home-ngsupb-repos-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-d-8ujvg5',
+        '-home-user01-repos-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-deep-workspace-d-d0lf6e',
       );
-      expect(encoded.length).toBe(200 + 1 + '8ujvg5'.length);
+      expect(encoded.length).toBe(200 + 1 + 'd0lf6e'.length);
     });
   });
 
@@ -286,5 +288,92 @@ describe('queued human input across adapter read modes', () => {
     expect(summary.laneSeed.lastMessageTimestamp).toBe(full.messages.at(-1)!.timestamp.getTime());
     expect(summary.laneSeed.lastMessageTimestamp).toBe(Date.parse('2026-01-01T10:00:25.000Z'));
     expect(summary.laneSeed.messageCount).toBe(5);
+  });
+});
+
+// The adapter boundary exercises both raw-entry folding and the summary seed it exposes.
+describe('Claude recent turn steps', () => {
+  function toolEntry(id: string, name: string) {
+    return {
+      ...assistantEntry,
+      uuid: `assistant-${id}`,
+      message: {
+        ...assistantEntry.message,
+        stop_reason: 'tool_use',
+        content: [{ type: 'tool_use', id, name, input: { file_path: `/private/${id}.ts` } }],
+      },
+    };
+  }
+
+  const entries = [
+    userEntry,
+    toolEntry('old', 'Read'),
+    { ...userEntry, uuid: 'current-prompt' },
+    toolEntry('read', 'Read'),
+    {
+      ...userEntry,
+      uuid: 'read-result',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'read', content: 'file contents' }],
+      },
+    },
+    toolEntry('write', 'Write'),
+  ];
+  const expectedSteps = [
+    { toolCallId: 'write', label: 'Write: write.ts' },
+    { toolCallId: 'read', label: 'Read: read.ts' },
+  ];
+
+  it.each([
+    { ending: 'a folded tool call', endsWithPrompt: false },
+    { ending: 'a new user prompt', endsWithPrompt: true },
+  ])('seeds steps when the transcript ends with $ending', async ({ endsWithPrompt }) => {
+    const adapter = new ClaudeSessionReaderAdapter(mockPricing);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-steps-'));
+    try {
+      const transcript = endsWithPrompt
+        ? [...entries, { ...userEntry, uuid: 'next-prompt' }]
+        : entries;
+      const filePath = createTestJsonlFile(dir, 'session.jsonl', transcript);
+      const full = await adapter.parseFullSession(filePath);
+      const summary = await adapter.getSummary({ filePath, providerName: 'claude', kind: 'file' });
+
+      expect(
+        full.messages
+          .find((message) => message.id === 'assistant-read')
+          ?.toolCalls.map((call) => call.id),
+      ).toEqual(['read', 'write']);
+      expect(summary.laneSeed.recentSteps).toEqual(endsWithPrompt ? [] : expectedSteps);
+      expect(summary.laneSeed.recentSteps).toEqual(readTurnSteps(full.messages, 'claude'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps prior steps when a slice starts mid-turn with a tool result', async () => {
+    const adapter = new ClaudeSessionReaderAdapter(mockPricing);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-steps-'));
+    try {
+      const filePath = createTestJsonlFile(dir, 'session.jsonl', entries.slice(0, 4));
+      const summary = await adapter.getSummary({ filePath, providerName: 'claude', kind: 'file' });
+      fs.appendFileSync(
+        filePath,
+        entries
+          .slice(4)
+          .map((entry) => JSON.stringify(entry))
+          .join('\n') + '\n',
+      );
+
+      const slice = await parseClaudeJsonl(filePath, {
+        byteOffset: summary.laneSeed.endOffset,
+      });
+      expect(slice.messages[0]).toMatchObject({ role: 'user', id: 'read-result' });
+      expect(applyTurnSteps(summary.laneSeed.recentSteps ?? [], slice.messages, 'claude')).toEqual(
+        expectedSteps,
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

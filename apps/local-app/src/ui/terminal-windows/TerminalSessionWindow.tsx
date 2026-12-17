@@ -8,6 +8,8 @@ import { TERMINAL_SESSIONS_QUERY_KEY } from '@/ui/components/terminal-dock/Termi
 import {
   type ActiveSession,
   fetchAgentSummary,
+  fetchActiveSessions,
+  formatSessionAgentLabel,
   fetchEpicSummary,
   fetchProfileSummary,
   fetchProjectSummary,
@@ -16,6 +18,7 @@ import {
   terminateSession,
 } from '@/ui/lib/sessions';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
+import { trackQueries } from '@/ui/lib/tracks';
 import { getProviderIconDataUri } from '@/ui/lib/providers';
 import {
   useTerminalWindows,
@@ -30,23 +33,27 @@ function shortSessionId(id: string): string {
 
 interface TerminalSessionWindowContentProps {
   session: ActiveSession;
+  windowId?: string;
   onRequestClose: () => void;
 }
 
 export function TerminalSessionWindowContent({
   session,
+  windowId = session.id,
   onRequestClose,
 }: TerminalSessionWindowContentProps) {
   const handleRef = useRef<TerminalHandle | null>(null);
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const { selectedProjectId } = useSelectedProject();
-  const { updateWindowMeta, setWindowHandle } = useTerminalWindows();
+  const { updateWindowMeta, setWindowHandle, focusedWindowId } = useTerminalWindows();
+  const focused = useRef(false);
+  focused.current = focusedWindowId === windowId;
+  const canAutoFocus = useCallback(() => focused.current, []);
   const apiFetch = useFetchFactory();
   const [confirmTerminate, setConfirmTerminate] = useState(false);
   const [isRenaming, setIsRenaming] = useState(false);
   const [draftName, setDraftName] = useState(session.name ?? '');
-  const [copiedId, setCopiedId] = useState(false);
   const closingRef = useRef(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const terminalSessionsQueryKey = useMemo(
@@ -62,12 +69,12 @@ export function TerminalSessionWindowContent({
 
   const { data: cachedSessionName } = useQuery({
     queryKey: terminalSessionsQueryKey,
-    queryFn: () => queryClient.getQueryData<ActiveSession[]>(terminalSessionsQueryKey) ?? [],
+    queryFn: () => fetchActiveSessions(selectedProjectId ?? undefined, apiFetch),
     select: (data): string | null => {
       const found = data.find((s) => s.id === session.id);
       return found?.name ?? null;
     },
-    enabled: true,
+    enabled: false,
     staleTime: Infinity,
     gcTime: Infinity,
     refetchOnMount: false,
@@ -98,6 +105,11 @@ export function TerminalSessionWindowContent({
     staleTime: 5 * 60 * 1000, // 5 minutes - agent data rarely changes
     gcTime: 10 * 60 * 1000,
   });
+
+  const { data: tracks } = useQuery(
+    trackQueries.list(apiFetch, agent?.trackId ? agent.projectId : null),
+  );
+  const trackName = tracks?.find(({ id }) => id === agent?.trackId)?.name;
 
   // Profile and provider queries only run when agent.providerName is not available (fallback for older servers)
   const needsProviderFetch = Boolean(agent?.profileId && !agent?.providerName);
@@ -190,9 +202,7 @@ export function TerminalSessionWindowContent({
   const handleCopySessionId = useCallback(async () => {
     try {
       await navigator.clipboard.writeText(session.id);
-      setCopiedId(true);
       toast({ description: 'Session ID copied.' });
-      setTimeout(() => setCopiedId(false), 2000);
     } catch {
       toast({ title: 'Copy failed', variant: 'destructive' });
     }
@@ -312,7 +322,6 @@ export function TerminalSessionWindowContent({
           onRenameKeyDown: handleRenameKeyDown,
           onRenameBlur: () => handleRenameSubmit(draftName),
           onCopyId: handleCopySessionId,
-          copiedId,
         },
         project?.name
           ? {
@@ -333,6 +342,13 @@ export function TerminalSessionWindowContent({
           value: agent?.name ?? 'Unassigned',
           title: agent?.name ?? undefined,
         },
+        trackName
+          ? {
+              label: 'Track',
+              value: trackName,
+              title: trackName,
+            }
+          : null,
         providerIconUri
           ? {
               label: 'providerIcon',
@@ -346,8 +362,8 @@ export function TerminalSessionWindowContent({
       displayName,
       isRenaming,
       draftName,
-      copiedId,
       agent?.name,
+      trackName,
       project?.name,
       epic?.title,
       providerIconUri,
@@ -384,13 +400,12 @@ export function TerminalSessionWindowContent({
 
   const publishWindowMeta = useCallback(
     (handle: TerminalHandle | null) => {
-      const title = epic?.title ?? displayName ?? `Session ${shortSessionId(session.id)}`;
-      const subtitleParts: string[] = [];
-      if (agent?.name) {
-        subtitleParts.push(agent.name);
-      } else {
-        subtitleParts.push('Unassigned agent');
-      }
+      const sessionTitle = epic?.title ?? displayName ?? `Session ${shortSessionId(session.id)}`;
+      const title =
+        trackName && agent?.name
+          ? `${sessionTitle} • ${formatSessionAgentLabel(agent.name, trackName)}`
+          : sessionTitle;
+      const subtitleParts = [agent?.name || 'Unassigned agent'];
       if (project?.name) {
         subtitleParts.push(project.name);
       }
@@ -406,7 +421,7 @@ export function TerminalSessionWindowContent({
         },
       ];
 
-      updateWindowMeta(session.id, {
+      updateWindowMeta(windowId, {
         title,
         subtitle: subtitleParts.filter(Boolean).join(' • ') || undefined,
         menuItems: effectiveMenuItems,
@@ -415,10 +430,12 @@ export function TerminalSessionWindowContent({
     },
     [
       agent?.name,
+      trackName,
       displayName,
       epic?.title,
       project?.name,
       session.id,
+      windowId,
       details,
       menuItems,
       updateWindowMeta,
@@ -432,10 +449,10 @@ export function TerminalSessionWindowContent({
   const handleTerminalRef = useCallback(
     (handle: TerminalHandle | null) => {
       handleRef.current = handle;
-      setWindowHandle(session.id, handle);
+      setWindowHandle(windowId, handle);
       publishWindowMeta(handle);
     },
-    [publishWindowMeta, session.id, setWindowHandle],
+    [publishWindowMeta, windowId, setWindowHandle],
   );
 
   const handleSessionEnded = useCallback(() => {
@@ -455,6 +472,8 @@ export function TerminalSessionWindowContent({
       <Terminal
         ref={handleTerminalRef}
         sessionId={session.id}
+        agentId={session.agentId}
+        canAutoFocus={canAutoFocus}
         projectId={selectedProjectId ?? agent?.projectId}
         onSessionEnded={handleSessionEnded}
       />
@@ -473,11 +492,18 @@ export function TerminalSessionWindowContent({
 }
 
 export function useTerminalWindowManager() {
-  const { openWindow, closeWindow, focusWindow } = useTerminalWindows();
+  const { windows, openWindow, closeWindow, focusWindow, restoreWindow } = useTerminalWindows();
 
   return useCallback(
-    (session: ActiveSession) => {
+    (session: ActiveSession, questionKey?: string) => {
+      const existing = windows.find((w) => w.sessionId === session.id);
+      if (existing) {
+        if (existing.minimized) restoreWindow(existing.id);
+        else focusWindow(existing.id);
+        return;
+      }
       openWindow({
+        attention: questionKey ? { questionKey } : undefined,
         id: session.id,
         sessionId: session.id,
         title: session.name ?? `Session ${shortSessionId(session.id)}`,
@@ -498,9 +524,7 @@ export function useTerminalWindowManager() {
           />
         ),
       });
-
-      focusWindow(session.id);
     },
-    [closeWindow, focusWindow, openWindow],
+    [closeWindow, focusWindow, openWindow, restoreWindow, windows],
   );
 }

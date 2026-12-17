@@ -25,8 +25,11 @@ export function launchScriptPath(runtimeRoot: string): string {
 export function renderLaunchScript(
   commandArgs: readonly string[],
   pathPrependDirs: readonly string[] = [],
+  cwd?: string,
 ): string {
   const lines = ['#!/bin/sh', '/bin/rm -f -- "$0"'];
+  // Shell startup files can change the pane directory before the provider runs.
+  if (cwd !== undefined) lines.push(`cd -P ${quoteShellArg(cwd)} || exit 1`);
   if (pathPrependDirs.length > 0) {
     lines.push(`export PATH=${pathPrependDirs.map(quoteShellArg).join(':')}:"$PATH"`);
   }
@@ -38,12 +41,13 @@ export async function writeLaunchScript(
   path: string,
   commandArgs: readonly string[],
   pathPrependDirs: readonly string[] = [],
+  cwd?: string,
 ): Promise<void> {
   for (const directory of [dirname(dirname(path)), dirname(path)]) {
     await mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
     await chmod(directory, PRIVATE_DIRECTORY_MODE);
   }
-  await writeFile(path, renderLaunchScript(commandArgs, pathPrependDirs), {
+  await writeFile(path, renderLaunchScript(commandArgs, pathPrependDirs, cwd), {
     encoding: 'utf8',
     mode: PRIVATE_FILE_MODE,
     flag: 'wx',

@@ -417,7 +417,54 @@ describe('EpicAssignmentNotifierSubscriber', () => {
     );
   });
 
+  it.each(['missing', 'foreign', 'guest', 'manual'])(
+    'omits assignment routing for a %s actor',
+    async (kind) => {
+      if (kind === 'foreign')
+        getAgentMock.mockResolvedValue({
+          id: 'agent-2',
+          name: 'foreign-name',
+          projectId: 'elsewhere',
+        });
+      else getAgentMock.mockRejectedValue(new Error('missing'));
+      settingsService.getEpicAssignedTemplate.mockReturnValue('{assigner_name}');
+      await subscriber.handleEpicUpdated({
+        ...basePayload,
+        actor:
+          kind === 'manual' ? null : { type: kind === 'guest' ? 'guest' : 'agent', id: 'agent-2' },
+      });
+      expect(deliverMock.mock.calls[0][1]).not.toHaveProperty('assignment');
+      expect(deliverMock.mock.calls[0][1].body).not.toContain('foreign-name');
+    },
+  );
+
+  it('excludes self per recipient while retaining other recipients and System formatting', async () => {
+    getAgentMock.mockResolvedValue({ id: 'agent-1', name: 'actor', projectId: 'project-1' });
+    await subscriber.handleEpicUpdated({
+      ...basePayload,
+      actor: { type: 'agent', id: 'agent-1' },
+      recipientIds: ['agent-1', 'other', 'other'],
+    });
+    expect(deliverMock).toHaveBeenCalledWith(
+      ['other'],
+      expect.objectContaining({
+        senderName: 'System',
+        assignment: {
+          projectId: 'project-1',
+          epicId: 'epic-1',
+          assignerAgentId: 'agent-1',
+          eventId: 'event-1',
+        },
+      }),
+      expect.any(Object),
+    );
+    expect(eventLogService.recordHandledOk).toHaveBeenCalledWith(
+      expect.objectContaining({ detail: { poolStatus: 'queued' } }),
+    );
+  });
+
   it('delivers epic.created assignments using enriched assignmentRecipientIds', async () => {
+    getAgentMock.mockResolvedValue({ id: 'agent-2', name: 'actor', projectId: 'project-1' });
     await subscriber.handleEpicCreated({
       epicId: 'epic-1',
       projectId: 'project-1',
@@ -434,6 +481,12 @@ describe('EpicAssignmentNotifierSubscriber', () => {
     expect(deliverMock).toHaveBeenCalledWith(
       ['agent-1'],
       expect.objectContaining({
+        assignment: {
+          projectId: 'project-1',
+          epicId: 'epic-1',
+          assignerAgentId: 'agent-2',
+          eventId: 'event-1',
+        },
         body: '[Epic Assignment]\nNew Epic -> Helper Agent',
         source: 'epic.created',
       }),

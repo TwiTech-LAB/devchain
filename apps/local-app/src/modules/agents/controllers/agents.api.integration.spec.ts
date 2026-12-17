@@ -1,3 +1,4 @@
+import { createTrackInput } from '../../../../test/factories/track';
 import { createApiTestApp, type ApiTestApp } from '../../../common/test/api-test-app';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { EventsService } from '../../events/services/events.service';
@@ -86,6 +87,82 @@ describe('Agent API', () => {
       expect(published).toEqual([['agent.updated', { agentId: loner, projectId }]]);
     },
   );
+
+  // The comment target pickers of a track review read this list and have no second page.
+  it('returns complete track, all and Chat rosters while paging Main by default', async () => {
+    const track = await api.storage.createTrack(createTrackInput(projectId, 'large-roster'));
+    const source = api.sqlite
+      .prepare('SELECT profile_id, provider_config_id FROM agents WHERE id = ?')
+      .get(lead) as { profile_id: string; provider_config_id: string };
+    const insert = api.sqlite.prepare(
+      'INSERT INTO agents (id, project_id, track_id, profile_id, provider_config_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (let i = 0; i < 103; i++) {
+      insert.run(
+        `copy-${i}`,
+        projectId,
+        track.id,
+        source.profile_id,
+        source.provider_config_id,
+        `Developer ${i}`,
+        'created',
+        'updated',
+      );
+    }
+
+    for (const includeGuests of [undefined, 'true']) {
+      const response = await api.app.inject({
+        method: 'GET',
+        url: '/api/agents',
+        query: { projectId, track: track.id, ...(includeGuests && { includeGuests }) },
+      });
+      expect(response.statusCode).toBe(200);
+      const body = response.json();
+      expect(body.total).toBe(103);
+      expect(body.items).toHaveLength(103);
+      expect(body.items.map(({ id }: { id: string }) => id)).toContain('copy-102');
+    }
+
+    const main = await api.app.inject({ method: 'GET', url: '/api/agents', query: { projectId } });
+    expect(
+      main
+        .json()
+        .items.map(({ id }: { id: string }) => id)
+        .sort(),
+    ).toEqual([lead, member, owner, loner].sort());
+    // Reuse 97 copies alongside the four Main agents to exercise the real page boundary.
+    api.sqlite
+      .prepare(
+        'UPDATE agents SET track_id = NULL WHERE id IN (SELECT id FROM agents WHERE track_id = ? LIMIT 97)',
+      )
+      .run(track.id);
+    const all = await api.app.inject({
+      method: 'GET',
+      url: '/api/agents',
+      query: { projectId, track: 'all' },
+    });
+    expect(all.statusCode).toBe(200);
+    expect(all.json().items).toHaveLength(107);
+    for (const complete of [false, true]) {
+      const response = await api.app.inject({
+        method: 'GET',
+        url: '/api/agents',
+        query: {
+          projectId,
+          track: 'main',
+          includeGuests: 'true',
+          ...(complete && { completeRoster: 'true' }),
+        },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().total).toBe(101);
+      expect(response.json().items).toHaveLength(complete ? 101 : 100);
+    }
+    api.sqlite
+      .prepare("DELETE FROM agents WHERE project_id = ? AND id LIKE 'copy-%'")
+      .run(projectId);
+    await api.storage.deleteTrack(track.id);
+  });
 
   it('renames the agent in the project presets that name it', async () => {
     const settings = api.app.get(SettingsService);

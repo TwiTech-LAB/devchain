@@ -245,7 +245,12 @@ describe('PluginsPage', () => {
 
     const claudeRow = (await screen.findByText('Review Tools')).closest('tr');
     expect(claudeRow).not.toBeNull();
-    expect(screen.getByRole('combobox', { name: 'Filter by provider' })).toHaveTextContent('All');
+    expect(screen.getByRole('combobox', { name: 'Filter by provider' })).toHaveTextContent(
+      'All providers',
+    );
+    expect(screen.getByRole('combobox', { name: 'Filter by status' })).toHaveTextContent(
+      'All statuses',
+    );
     expect(screen.getByText('Profile Tools')).toBeInTheDocument();
     expect(
       within(claudeRow as HTMLElement).getByRole('switch', {
@@ -263,6 +268,32 @@ describe('PluginsPage', () => {
       '/api/provider-plugins/policy?projectId=project-1',
       expect.objectContaining({ signal: expect.anything() }),
     );
+  });
+
+  it('keeps the count visible while refreshing and updates it with the returned catalog', async () => {
+    renderPage();
+
+    const count = await screen.findByText('3 plugins');
+    expect(count).toHaveAttribute('aria-live', 'polite');
+    const refresh = createDeferred<Response>();
+    (global.fetch as jest.Mock).mockReturnValueOnce(refresh.promise);
+    const button = screen.getByRole('button', { name: 'Refresh' });
+    fireEvent.click(button);
+
+    await screen.findByRole('button', { name: 'Refreshing…' });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('aria-busy', 'true');
+    expect(count).toHaveTextContent('3 plugins');
+    expect(global.fetch).toHaveBeenCalledWith(
+      '/api/provider-plugins/refresh',
+      expect.objectContaining({ method: 'POST' }),
+    );
+
+    refresh.resolve(jsonResponse({ items: [codexPlugin], total: 1 }));
+    await waitFor(() => expect(count).toHaveTextContent('1 plugin'));
+    expect(button).toBeEnabled();
+    expect(button).toHaveAttribute('aria-busy', 'false');
+    expect(screen.queryByText('Review Tools')).not.toBeInTheDocument();
   });
 
   it('filters rows by provider', async () => {
@@ -420,6 +451,9 @@ describe('PluginsPage', () => {
       ([url]) => typeof url === 'string' && url.startsWith('/api/provider-plugins/policy?'),
     );
     expect(policyCalls).toHaveLength(2);
+    expect(
+      (global.fetch as jest.Mock).mock.calls.filter(([url]) => url === '/api/provider-plugins'),
+    ).toHaveLength(1);
   });
 
   it('saves a project override and resets an explicit default policy', async () => {

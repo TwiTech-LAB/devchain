@@ -2,6 +2,10 @@
 import { STORAGE_ROUTES } from './storage-routes';
 
 describe('Storage route admission classification', () => {
+  it('allows active review lookups as reads', () => {
+    expect(STORAGE_ROUTES.getActiveReview.scope).toBe('read');
+  });
+
   it('classifies every write-named method as a writer', () => {
     const writeName =
       /^(create|update|delete|set|upsert|apply|add|remove|replace|reorder|claim|park|release|mark|record|save|rename|checkout|disconnect|confirm|prepare|clear|store|assign|bulk)/;

@@ -1,3 +1,4 @@
+import { useReviewHold } from './ReviewHold';
 import { useState, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { agentQueries, type Agent } from '@/ui/lib/agents';
@@ -161,6 +162,7 @@ export function InlineCommentWidget({
   isReplying = false,
   className,
 }: InlineCommentWidgetProps) {
+  const hold = useReviewHold();
   const [showReplyInput, setShowReplyInput] = useState(false);
   const [replyContent, setReplyContent] = useState('');
 
@@ -233,7 +235,7 @@ export function InlineCommentWidget({
   };
 
   const handleSubmitReply = async () => {
-    if (!replyContent.trim() || !onReply) return;
+    if (hold || !replyContent.trim() || !onReply) return;
     await onReply(replyContent.trim());
     setReplyContent('');
     setShowReplyInput(false);
@@ -320,7 +322,7 @@ export function InlineCommentWidget({
                 <Button
                   size="sm"
                   onClick={handleSubmitReply}
-                  disabled={!replyContent.trim() || isReplying}
+                  disabled={!!hold || !replyContent.trim() || isReplying}
                 >
                   {isReplying ? 'Posting...' : 'Reply'}
                 </Button>
@@ -441,6 +443,7 @@ export interface NewCommentFormProps {
   lineEnd: number;
   side: 'old' | 'new';
   projectId: string;
+  trackId?: string;
   onSubmit: (content: string, commentType: CommentType, targetAgentIds: string[]) => Promise<void>;
   onCancel: () => void;
   isSubmitting?: boolean;
@@ -455,11 +458,13 @@ export function NewCommentForm({
   lineEnd,
   side,
   projectId,
+  trackId,
   onSubmit,
   onCancel,
   isSubmitting = false,
   className,
 }: NewCommentFormProps) {
+  const hold = useReviewHold();
   const fetchFn = useFetchFactory();
   const [content, setContent] = useState('');
   const [commentType, setCommentType] = useState<CommentType>('comment');
@@ -468,10 +473,9 @@ export function NewCommentForm({
   const [showAllAgents, setShowAllAgents] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  // Fetch agents for the project (always fetch when projectId is available)
   const { data: agentsData, isLoading: agentsLoading } = useQuery({
-    ...agentQueries.list(fetchFn, projectId),
-    enabled: !!projectId,
+    ...agentQueries.list(fetchFn, projectId, trackId),
+    enabled: !hold && !!projectId,
   });
 
   const agents = useMemo(() => agentsData?.items ?? [], [agentsData]);
@@ -526,7 +530,7 @@ export function NewCommentForm({
   const lineRange = lineStart === lineEnd ? `Line ${lineStart}` : `Lines ${lineStart}-${lineEnd}`;
 
   const handleSubmit = async () => {
-    if (!content.trim()) return;
+    if (hold || isSubmitting || !content.trim()) return;
     // Compute target agents as union of pills + mentions in text
     const mentionedIds = parseMentions(content, agents);
     const targetAgentIds = [...new Set([...selectedAgentIds, ...mentionedIds])];
@@ -699,7 +703,11 @@ export function NewCommentForm({
         <Button size="sm" variant="ghost" onClick={onCancel} disabled={isSubmitting}>
           Cancel
         </Button>
-        <Button size="sm" onClick={handleSubmit} disabled={!content.trim() || isSubmitting}>
+        <Button
+          size="sm"
+          onClick={handleSubmit}
+          disabled={!!hold || !content.trim() || isSubmitting}
+        >
           {isSubmitting ? 'Posting...' : 'Comment'}
         </Button>
       </div>

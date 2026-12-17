@@ -402,12 +402,26 @@ describe('OperationDetail notes', () => {
         steps: [],
         details: {
           force: true,
-          forcedLoss: [{ projectId: 'p1', detach: { transcripts: 'remote-changes' } }],
+          forcedLoss: [
+            { projectId: 'p1', detach: { transcripts: 'remote-changes', trackWork: ['Topic'] } },
+          ],
+          detachDetails: { p1: { trackWarnings: ['Topic: Missing branch'] } },
+          attachDetails: {
+            p1: {
+              trackWarnings: ['Fix: VM checkout unavailable', 'Lib: Staged change to lib/part'],
+            },
+          },
         },
       }),
     );
     const note = screen.getByRole('note', { name: 'Forced reset loss note' });
     expect(note).toHaveTextContent(/Project One: Unsynced project changes/);
+    expect(note).toHaveTextContent(/Uncommitted or unsynced work on Topic/);
+    const warnings = screen.getByRole('note', { name: 'Track warnings' });
+    expect(warnings).toHaveTextContent('Project One: Topic: Missing branch');
+    expect(warnings).toHaveTextContent('Project One: Fix: VM checkout unavailable');
+    expect(warnings).toHaveTextContent('Project One: Lib: Staged change to lib/part');
+    expect(warnings).not.toHaveTextContent('Restore');
     expect(note).toHaveTextContent(
       /Claude and Codex transcripts changed on the VM may have been lost/,
     );
@@ -537,6 +551,8 @@ describe('OperationDetail notes', () => {
             mirrorAgeMs: 120_000,
             fileSync: { folders: [{ id: 'code:p1', needItems: 5, needBytes: 1_572_864 }] },
             teamLanes: 'unfinalized',
+            trackWork: ['Topic', 'Fix'],
+            incompleteTracks: [{ name: 'Fix', reason: 'incomplete after a forced Disconnect' }],
             transcripts: 'remote-changes',
           },
         },
@@ -544,6 +560,8 @@ describe('OperationDetail notes', () => {
     );
     const note = screen.getByRole('note', { name: 'Forced disconnect losses' });
     expect(within(note).getByText('Mirror was 2 minutes old.')).toBeInTheDocument();
+    expect(note).toHaveTextContent('Uncommitted or unsynced work on Topic, Fix');
+    expect(note).toHaveTextContent('Fix is incomplete after a forced Disconnect');
     expect(
       within(note).getByText('Claude and Codex transcripts changed on the VM.'),
     ).toBeInTheDocument();
@@ -1005,6 +1023,36 @@ it.each(
         expect(
           screen.getByText('Retry, or force a disconnect from the project row.'),
         ).toBeInTheDocument();
+    }
+  },
+);
+
+it.each([
+  { checkpoint: false, code: 'LANES_EXIST', cancellable: true },
+  { checkpoint: false, code: 'LANES_UNKNOWN', cancellable: true },
+  { checkpoint: true, code: 'LANES_EXIST', cancellable: false },
+  { checkpoint: undefined, code: 'LANES_EXIST', cancellable: false },
+])(
+  'offers Cancel after $code with a copy checkpoint of $checkpoint: $cancellable',
+  async ({ checkpoint, code, cancellable }) => {
+    const handlers = renderDetail(
+      operation({
+        kind: 'force_sync',
+        state: 'failed',
+        details: { forceSyncCopyStarted: checkpoint },
+        steps: [
+          { ...step('force_copy', 'failed'), error: { code, message: 'VM worktree refusal' } },
+        ],
+      }),
+    );
+    if (cancellable) {
+      await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(handlers.cancel).toHaveBeenCalled();
+      expect(
+        screen.queryByText('Retry, or force a disconnect from the project row.'),
+      ).not.toBeInTheDocument();
+    } else {
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
     }
   },
 );

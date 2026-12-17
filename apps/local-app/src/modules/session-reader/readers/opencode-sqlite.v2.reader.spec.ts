@@ -6,6 +6,7 @@ import { OpencodeSqliteV2Reader } from './opencode-sqlite.v2.reader';
 import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import { EXACT_SUMMARY_FIELDS } from '../adapters/session-reader-adapter.interface';
 import type { PricingServiceInterface } from '../services/pricing.interface';
+import { toStepLabel } from '../adapters/utils/turn-steps';
 import {
   V2_FIXTURE_PROJECT,
   createOpencodeV2FixtureDb,
@@ -27,7 +28,7 @@ function makePricing(): PricingServiceInterface {
 }
 
 /** One session that holds every v2 row type the reader maps or skips. */
-function richSession(): V2SeedSession {
+function richSession(fileTool = { name: 'read', input: { path: 'a.txt' } }): V2SeedSession {
   const asst = (seq: number, data: Record<string, unknown>): V2SeedSession['messages'][number] => ({
     id: `msg_${seq}`,
     type: 'assistant',
@@ -62,10 +63,10 @@ function richSession(): V2SeedSession {
           {
             type: 'tool',
             id: 'call_1',
-            name: 'read',
+            name: fileTool.name,
             state: {
               status: 'completed',
-              input: { path: 'a.txt' },
+              input: fileTool.input,
               content: [{ type: 'text', text: '1: hello' }, { type: 'file' }],
             },
           },
@@ -130,9 +131,14 @@ describe('OpencodeSqliteV2Reader', () => {
     });
   }
 
-  it('maps each row type to unified messages and skips rows without transcript content', () => {
-    seed();
+  // The v2 reader takes the recorded MCP name from the embedded tool block.
+  it.each([
+    { name: 'read', input: { path: 'a.txt' }, label: 'read: a.txt' },
+    { name: 'read_file', input: { path: '/work/private.txt' }, label: 'read_file' },
+  ])('maps and labels a v2 $name tool block', ({ name, input, label }) => {
+    seed([richSession({ name, input })]);
     const { session } = new OpencodeSqliteV2Reader().readSession(dbPath, 'ses_rich');
+    expect(toStepLabel(session.messages[1].toolCalls[0], session.providerName)).toBe(label);
 
     expect(
       session.messages.map(({ id, role, isMeta, isCompactSummary, content, stopReason }) => ({
@@ -159,7 +165,7 @@ describe('OpencodeSqliteV2Reader', () => {
         isCompactSummary: undefined,
         content: [
           { type: 'thinking', thinking: 'I should read it.' },
-          { type: 'tool_call', toolCallId: 'call_1', toolName: 'read', input: { path: 'a.txt' } },
+          { type: 'tool_call', toolCallId: 'call_1', toolName: name, input },
           {
             type: 'tool_result',
             toolCallId: 'call_1',
@@ -384,6 +390,7 @@ describe('OpencodeSqliteV2Reader', () => {
       { ...base, id: 'ses_far', directory: '/workspace/demo', timeCreated: 100_000 },
       { ...base, id: 'ses_dir', directory: '/workspace/demo', timeCreated: 10_050 },
       { ...base, id: 'ses_sub', directory: '/workspace/demo/pkg', timeCreated: 10_010 },
+      { ...base, id: 'ses_devchain123', directory: '/workspace/demo', timeCreated: 10_000 },
       { ...base, id: 'ses_fork', directory: '/workspace/demo', timeCreated: 10_000 },
       { ...base, id: 'ses_other', directory: '/elsewhere', projectId: 'p2', timeCreated: 10_000 },
     ]);

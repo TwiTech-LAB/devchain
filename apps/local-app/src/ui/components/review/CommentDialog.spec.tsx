@@ -86,6 +86,25 @@ describe('CommentDialog', () => {
     jest.resetAllMocks();
   });
 
+  // jsdom has no layout. A real browser at 1366x768 reached only 26 of 103 agents while the
+  // body clipped its overflow, so this pins the rows and search inside the scrolling body.
+  it('keeps a long expanded agent list and its search inside the scrolling body', async () => {
+    const items = Array.from({ length: 103 }, (_, i) => ({
+      id: `copy-${i}`,
+      name: `Developer ${i}`,
+    }));
+    global.fetch = jest.fn(
+      async () => ({ ok: true, json: async () => ({ items }) }) as Response,
+    ) as typeof fetch;
+    const { Wrapper } = createWrapper();
+    render(<CommentDialog {...defaultProps} trackId="track-1" />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole('button', { name: '+95 more' }));
+    const body = screen.getByPlaceholderText('Search agents...').closest('.overflow-y-auto');
+    expect(body).not.toBeNull();
+    expect(body).toContainElement(screen.getByRole('button', { name: 'Assign to Developer 102' }));
+    expect(body).not.toContainElement(screen.getByRole('button', { name: /post comment/i }));
+  });
+
   describe('rendering', () => {
     it('shows dialog context and submission controls: renders file path and line range', async () => {
       const { Wrapper } = createWrapper();
@@ -170,9 +189,13 @@ describe('CommentDialog', () => {
   });
 
   describe('agent selection', () => {
-    it('loads and displays agents', async () => {
+    it.each([undefined, 't1'])('loads and displays agents for scope %s', async (trackId) => {
       const { Wrapper } = createWrapper();
-      render(<CommentDialog {...defaultProps} />, { wrapper: Wrapper });
+      render(<CommentDialog {...defaultProps} trackId={trackId} />, { wrapper: Wrapper });
+      expect(global.fetch).toHaveBeenCalledWith(
+        '/api/agents?projectId=project-1' + (trackId ? '&track=t1' : ''),
+        expect.anything(),
+      );
 
       await waitFor(() => {
         expect(screen.getByText('Coder')).toBeInTheDocument();

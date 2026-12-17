@@ -10,8 +10,8 @@ import {
 import { SettingsService } from '../../settings/services/settings.service';
 import { TeamsService } from '../../teams/services/teams.service';
 
-// HTTP injection exercises the request schemas and serialized responses with real preset storage.
-describe('Project preset API', () => {
+// HTTP injection exercises request schemas and serialized project responses with real storage.
+describe('Projects API', () => {
   let api: ApiTestApp;
   let projectId: string;
   let projectUrl: string;
@@ -30,6 +30,63 @@ describe('Project preset API', () => {
 
   afterAll(async () => {
     await api?.close();
+  });
+
+  describe('project and agent totals', () => {
+    let countedProjectId: string;
+
+    beforeAll(async () => {
+      const project = await api.storage.createProject({
+        name: 'Project with multiple pages',
+        description: null,
+        rootPath: join(api.rootDir, 'multiple-pages'),
+        isTemplate: false,
+      });
+      countedProjectId = project.id;
+      const { items: statuses } = await api.storage.listStatuses(countedProjectId);
+      const provider = await api.storage.createProvider({ name: 'stats-provider' });
+      const profile = await api.storage.createAgentProfile({
+        projectId: countedProjectId,
+        name: 'Counted profile',
+      });
+      const config = await api.storage.createProfileProviderConfig({
+        profileId: profile.id,
+        providerId: provider.id,
+        name: 'Default',
+        options: null,
+        env: null,
+      });
+      for (let index = 0; index < 137; index++) {
+        await api.storage.createEpicForProject(countedProjectId, {
+          title: `Epic ${index}`,
+          statusId: statuses[0].id,
+        });
+      }
+      for (let index = 0; index < 103; index++) {
+        await api.storage.createAgent({
+          projectId: countedProjectId,
+          name: `Agent ${index}`,
+          profileId: profile.id,
+          providerConfigId: config.id,
+        });
+      }
+    });
+
+    it('serves project-wide counts above the default storage page size', async () => {
+      const response = await api.app.inject(`/api/projects/${countedProjectId}/stats`);
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ epicsCount: 137, agentsCount: 103 });
+    });
+
+    it('reports the full agent total alongside the default page', async () => {
+      const response = await api.app.inject(`/api/agents?projectId=${countedProjectId}`);
+
+      expect(response.statusCode).toBe(200);
+      const result = response.json<{ items: unknown[] }>();
+      expect(result.items).toHaveLength(100);
+      expect(result).toMatchObject({ total: 103, limit: 100, offset: 0 });
+    });
   });
 
   const teamConfigs = [{ teamName: 'Builders', profileSelections: [] }];
@@ -700,7 +757,7 @@ describe('Project preset API', () => {
 
     const read = await api.app.inject({ method: 'GET', url: `${url}/presets` });
     expect(read.json()).toEqual({ presets: [incoming, kept], activePreset: null });
-    const recreatedAgent = await api.storage.getAgentByName(project.id, 'Coder');
+    const recreatedAgent = await api.storage.getAgentByName(project.id, 'Coder', 'main');
     expect(recreatedAgent.id).not.toBe(originalAgent.id);
   });
 

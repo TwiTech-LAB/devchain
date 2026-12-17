@@ -17,10 +17,16 @@ import type {
   DeliveryOutcome,
   RecipientResult,
 } from './dtos/delivery.types';
-import type { TerminalDeliveryResult } from '../terminal/services/terminal-delivery.types';
+import type {
+  GuestRegistration,
+  TerminalDeliveryResult,
+} from '../terminal/services/terminal-delivery.types';
 import { EventsService } from '../events/services/events.service';
 import { aggregateDeliveryStatus } from './delivery-outcome';
-import { AGENT_DISABLED_DELIVERY_ERROR } from '../sessions/services/message-pool.types';
+import {
+  AGENT_DISABLED_DELIVERY_ERROR,
+  assignmentForRecipient,
+} from '../sessions/services/message-pool.types';
 
 /** A launch that started after the first check can still find the agent disabled. */
 function isAgentDisabledFailure(error: unknown): boolean {
@@ -151,6 +157,10 @@ export class AgentMessageDeliveryService {
           preKeys: policy.preKeys ? [...policy.preKeys] : undefined,
           preDelayMs: policy.preDelayMs,
           senderAgentId: message.senderAgentId,
+          assignment:
+            message.kind === 'pooled'
+              ? assignmentForRecipient(message.assignment, message.projectId, agentId)
+              : undefined,
           deliveryMode: policy.deliveryMode,
           immediate: policy.immediate,
           projectId: message.projectId,
@@ -174,6 +184,7 @@ export class AgentMessageDeliveryService {
         status: poolResult.status,
         ...(poolResult.status === 'failed' && poolResult.error ? { error: poolResult.error } : {}),
         ...(poolResult.logEntryId ? { messageId: poolResult.logEntryId } : {}),
+        ...(poolResult.duplicate ? { duplicate: poolResult.duplicate } : {}),
       };
     } catch (error) {
       if (isAgentDisabledFailure(error)) {
@@ -199,12 +210,12 @@ export class AgentMessageDeliveryService {
   }
 
   async deliverToGuest(
-    tmuxSessionId: string,
+    registration: GuestRegistration,
     text: string,
     submitKeys?: readonly string[],
   ): Promise<TerminalDeliveryResult> {
     return this.guestDelivery.deliverToGuest(
-      { name: tmuxSessionId },
+      { name: registration.tmuxSessionId, registration },
       text,
       submitKeys ? { submitKeys: [...submitKeys] } : undefined,
     );

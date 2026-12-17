@@ -1,5 +1,8 @@
+import { operatorProjectFilter } from '../../../common/http/operator-request';
 import { Controller, Get, Post, Param, Query, Inject } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { ApiTags, ApiOperation, ApiResponse, ApiQuery } from '@nestjs/swagger';
+import { z } from 'zod';
 import { RegistryClientService } from '../services/registry-client.service';
 import { TemplateCacheService } from '../services/template-cache.service';
 import { RegistryOrchestrationService } from '../services/registry-orchestration.service';
@@ -10,6 +13,17 @@ import {
   TemplateDetailResponse,
   ListTemplatesQuery,
 } from '../interfaces/registry.interface';
+
+const registryQueryText = z.union([z.string(), z.array(z.string())]).optional();
+const RegistryTemplatesWireQuerySchema = z.object({
+  search: registryQueryText,
+  category: registryQueryText,
+  tags: z.string().optional(),
+  page: registryQueryText,
+  limit: registryQueryText,
+  sort: registryQueryText,
+  order: registryQueryText,
+});
 
 @ApiTags('registry')
 @Controller('api/registry')
@@ -23,6 +37,13 @@ export class RegistryController {
   ) {}
 
   @Get('status')
+  @ApiContract({
+    id: 'registry.get-status',
+    summary: 'Check whether home can reach the configured template registry.',
+    effect: 'read',
+    routing: 'home',
+    secrets: { response: ['url'] },
+  })
   @ApiOperation({ summary: 'Check registry availability' })
   @ApiResponse({ status: 200, description: 'Registry status' })
   async getStatus(): Promise<{ available: boolean; url: string }> {
@@ -34,6 +55,15 @@ export class RegistryController {
   }
 
   @Get('templates')
+  @ApiContract({
+    id: 'registry.list-templates',
+    summary:
+      'Search and paginate templates in the registry. Send multiple tags as a comma-separated string.',
+    effect: 'read',
+    routing: 'home',
+    query: RegistryTemplatesWireQuerySchema,
+    secrets: { response: ['message'] },
+  })
   @ApiOperation({ summary: 'List templates from registry' })
   @ApiQuery({ name: 'search', required: false })
   @ApiQuery({ name: 'category', required: false })
@@ -66,6 +96,13 @@ export class RegistryController {
   }
 
   @Get('templates/:slug')
+  @ApiContract({
+    id: 'registry.get-template',
+    summary: 'Get registry metadata and published versions for a template slug.',
+    effect: 'read',
+    routing: 'home',
+    secrets: { response: ['message'] },
+  })
   @ApiOperation({ summary: 'Get template details' })
   @ApiResponse({ status: 200, description: 'Template details' })
   @ApiResponse({ status: 404, description: 'Template not found' })
@@ -74,6 +111,12 @@ export class RegistryController {
   }
 
   @Get('cache')
+  @ApiContract({
+    id: 'registry.list-cached-templates',
+    summary: 'List the cached template versions and total cache size on home.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Get cached templates info' })
   @ApiResponse({ status: 200, description: 'Cached templates list' })
   async getCacheInfo() {
@@ -88,6 +131,12 @@ export class RegistryController {
   }
 
   @Get('cache/:slug/:version')
+  @ApiContract({
+    id: 'registry.get-cache-entry',
+    summary: 'Check whether a template version is cached on home and read its cache metadata.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Check if template version is cached' })
   @ApiResponse({ status: 200, description: 'Cache status' })
   async checkCached(@Param('slug') slug: string, @Param('version') version: string) {
@@ -101,6 +150,13 @@ export class RegistryController {
   }
 
   @Post('download/:slug/:version')
+  @ApiContract({
+    id: 'registry.download-template',
+    summary: 'Download a registry template version into the home cache.',
+    effect: 'write',
+    routing: 'home',
+    secrets: { response: ['message', 'details.expected'] },
+  })
   @ApiOperation({ summary: 'Download and cache a template version' })
   @ApiResponse({ status: 200, description: 'Download result' })
   @ApiResponse({ status: 404, description: 'Template not found' })
@@ -120,13 +176,22 @@ export class RegistryController {
   }
 
   @Get('projects/:slug')
+  @ApiContract({
+    id: 'registry.list-template-projects',
+    summary: 'List home projects tracked against a template slug and their installed versions.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Get projects using a template' })
   @ApiResponse({ status: 200, description: 'Projects using template' })
   async getProjectsUsingTemplate(@Param('slug') slug: string) {
     const trackedProjects = this.settingsService.getAllTrackedProjects();
 
     // Filter projects using this template
-    const filteredProjects = trackedProjects.filter((p) => p.metadata.templateSlug === slug);
+    const allowed = operatorProjectFilter('registry.list-template-projects');
+    const filteredProjects = trackedProjects.filter(
+      (p) => p.metadata.templateSlug === slug && (!allowed || allowed.has(p.projectId)),
+    );
 
     // Batch fetch all projects to avoid N+1 queries
     const projectIds = filteredProjects.map((p) => p.projectId);
@@ -134,7 +199,10 @@ export class RegistryController {
 
     if (projectIds.length > 0) {
       // Fetch all projects in one query and build a lookup map
-      const { items: allProjects } = await this.storageService.listProjects({ limit: 1000 });
+      const { items: allProjects } = await this.storageService.listProjects({
+        limit: 1000,
+        ...(allowed && { projectIds }),
+      });
       for (const project of allProjects) {
         if (projectIds.includes(project.id)) {
           projectNameMap.set(project.id, project.name);
@@ -155,6 +223,12 @@ export class RegistryController {
   }
 
   @Get('cache/:slug/versions')
+  @ApiContract({
+    id: 'registry.list-cached-versions',
+    summary: 'List every cached version of one template and identify the latest cached version.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Get all cached versions for a template' })
   @ApiResponse({ status: 200, description: 'Cached versions list' })
   async getCachedVersions(@Param('slug') slug: string) {
@@ -169,6 +243,12 @@ export class RegistryController {
   }
 
   @Post('check-updates/:projectId')
+  @ApiContract({
+    id: 'registry.check-project-updates',
+    summary: 'Check for a newer version of the project template and record the time of the check.',
+    effect: 'write',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Check for available updates for a project' })
   @ApiResponse({ status: 200, description: 'Update check result' })
   async checkForUpdates(@Param('projectId') projectId: string) {
@@ -189,6 +269,12 @@ export class RegistryController {
   }
 
   @Get('update-status')
+  @ApiContract({
+    id: 'registry.get-update-status',
+    summary: 'Read the results of the template update check performed at startup.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Get startup registry update check status' })
   @ApiResponse({ status: 200, description: 'Startup registry update check status' })
   getUpdateStatus() {

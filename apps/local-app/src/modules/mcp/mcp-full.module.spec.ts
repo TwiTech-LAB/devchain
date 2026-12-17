@@ -38,6 +38,7 @@ describe('McpFullModule', () => {
       'TeamsModule',
       'AgentMessageDeliveryModule',
       'ProjectCommunicationModule',
+      'QuestionsModule',
       'WorktreesModule',
       'VaultModule',
       'VaultRequestsModule',

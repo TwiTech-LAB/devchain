@@ -9,6 +9,7 @@ function makeAgent(id: string, name: string, overrides: Partial<Agent> = {}): Ag
   return {
     id,
     projectId: PROJECT_ID,
+    trackId: null,
     isProjectOwner: false,
     disabled: false,
     profileId: 'profile-1',
@@ -27,6 +28,7 @@ function makeTeam(id: string, name: string, teamLeadAgentId: string | null): Tea
   return {
     id,
     projectId: PROJECT_ID,
+    trackId: null,
     name,
     description: null,
     teamLeadAgentId,
@@ -56,6 +58,7 @@ describe('DeleteAgentAction', () => {
   let storage: {
     getAgentByName: jest.Mock;
     getAgent: jest.Mock;
+    getTrack: jest.Mock;
     listAgentProfiles: jest.Mock;
     listAgents: jest.Mock;
     listStatuses: jest.Mock;
@@ -76,6 +79,7 @@ describe('DeleteAgentAction', () => {
     storage = {
       getAgentByName: jest.fn(),
       getAgent: jest.fn(),
+      getTrack: jest.fn(),
       listAgentProfiles: jest.fn().mockResolvedValue({
         items: [],
         total: 0,
@@ -144,6 +148,7 @@ describe('DeleteAgentAction', () => {
         optionsSource: 'project_statuses',
         allowedSources: ['custom'],
         required: false,
+        description: expect.stringContaining('Epics in other tracks do not count.'),
       }),
     ]);
     expect(deleteAgentAction.inputs[0].description).toMatch(/priority over Family Slug/i);
@@ -151,7 +156,7 @@ describe('DeleteAgentAction', () => {
 
   it('does not find a disabled agent by name and deletes nothing', async () => {
     const parked = makeAgent('parked-agent', 'Parked', { disabled: true });
-    storage.getAgentByName.mockImplementation(async (_projectId, _name, options) => {
+    storage.getAgentByName.mockImplementation(async (_projectId, _name, _scope, options) => {
       if (options?.excludeDisabled) throw new Error('Agent not found');
       return parked;
     });
@@ -172,7 +177,7 @@ describe('DeleteAgentAction', () => {
       familySlug: 'ignored-family',
     });
 
-    expect(storage.getAgentByName).toHaveBeenCalledWith(PROJECT_ID, 'Named Agent', {
+    expect(storage.getAgentByName).toHaveBeenCalledWith(PROJECT_ID, 'Named Agent', 'main', {
       excludeDisabled: true,
     });
     expect(storage.listAgentProfiles).not.toHaveBeenCalled();
@@ -217,7 +222,7 @@ describe('DeleteAgentAction', () => {
       limit: 10_000,
       offset: 0,
     });
-    expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, {
+    expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, 'main', {
       limit: 10_000,
       offset: 0,
       excludeDisabled: true,
@@ -332,6 +337,22 @@ describe('DeleteAgentAction', () => {
     expect(teamsService.listTeamsByAgent).not.toHaveBeenCalled();
     expect(sessionsService.listActiveSessions).not.toHaveBeenCalled();
     expect(sessionsService.terminateSession).not.toHaveBeenCalled();
+    expect(teamsService.deleteAgentForAutomation).not.toHaveBeenCalled();
+  });
+
+  it('refuses a track owner before terminating any sessions', async () => {
+    const trackId = 'track-1';
+    const owner = makeAgent('track-owner', 'Owner', { trackId });
+    storage.getAgentByName.mockResolvedValue(owner);
+    storage.getTrack.mockResolvedValue({ ownerAgentId: owner.id });
+
+    await expect(
+      deleteAgentAction.execute({ ...context, trackId }, { agentName: owner.name }),
+    ).resolves.toMatchObject({
+      success: false,
+      error: expect.stringContaining('protected track owner'),
+    });
+    expect(sessionsService.listActiveSessions).not.toHaveBeenCalled();
     expect(teamsService.deleteAgentForAutomation).not.toHaveBeenCalled();
   });
 
@@ -523,6 +544,7 @@ describe('DeleteAgentAction', () => {
 
     expect(result.success).toBe(true);
     expect(result.retryable).toBe(false);
+    expect(result).toMatchObject({ skipReason: 'epic_status', skipCount: 3 });
     expect(result.message).toBe('Skipped: 3 epic(s) still in In Progress, Review');
     expect(result.data).toEqual({
       skipped: true,
@@ -535,6 +557,151 @@ describe('DeleteAgentAction', () => {
     expect(sessionsService.listActiveSessions).not.toHaveBeenCalled();
     expect(sessionsService.terminateSession).not.toHaveBeenCalled();
     expect(teamsService.deleteAgentForAutomation).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    { origin: 'Main', trackId: null, scope: 'main', otherScope: { trackId: 'track-b' } },
+    { origin: 'track A', trackId: 'track-a', scope: { trackId: 'track-a' }, otherScope: 'main' },
+  ])('status guard scope for an event on $origin', ({ trackId, scope, otherScope }) => {
+    beforeEach(() => {
+      context = { ...context, trackId };
+      storage.getTrack.mockResolvedValue({ ownerAgentId: 'track-owner' });
+      storage.listStatuses.mockResolvedValue({
+        items: [makeStatus('status-review', 'Review')],
+        total: 1,
+      });
+    });
+
+    /** Storage holds `count` Review epics in `blockedScope` and none elsewhere. */
+    function blockersIn(blockedScope: unknown, count: number): void {
+      storage.listProjectEpics.mockImplementation(
+        (_projectId: string, options: { trackScope: unknown }) =>
+          Promise.resolve({
+            items: [],
+            total: JSON.stringify(options.trackScope) === JSON.stringify(blockedScope) ? count : 0,
+          }),
+      );
+    }
+
+    it('deletes only the local target when the only blocker is in another scope', async () => {
+      blockersIn(otherScope, 3);
+      storage.getAgentByName.mockResolvedValue(makeAgent('target-id', 'Target Name', { trackId }));
+
+      const result = await deleteAgentAction.execute(context, {
+        agentName: 'Target Name',
+        skipWhileEpicsInStatuses: 'Review',
+      });
+
+      expect(result).toMatchObject({ success: true, retryable: false });
+      expect(result.skipReason).toBeUndefined();
+      expect(storage.listProjectEpics).toHaveBeenCalledTimes(1);
+      expect(storage.listProjectEpics).toHaveBeenCalledWith(
+        PROJECT_ID,
+        expect.objectContaining({ statusId: 'status-review', trackScope: scope }),
+      );
+      expect(storage.getAgentByName).toHaveBeenCalledWith(PROJECT_ID, 'Target Name', scope, {
+        excludeDisabled: true,
+      });
+      expect(teamsService.deleteAgentForAutomation).toHaveBeenCalledTimes(1);
+      expect(teamsService.deleteAgentForAutomation).toHaveBeenCalledWith({
+        projectId: PROJECT_ID,
+        agentId: 'target-id',
+      });
+    });
+
+    it('skips a family batch on a local blocker before resolving targets', async () => {
+      blockersIn(scope, 2);
+
+      const result = await deleteAgentAction.execute(context, {
+        familySlug: 'family',
+        skipWhileEpicsInStatuses: 'Review',
+      });
+
+      expect(result).toMatchObject({
+        success: true,
+        retryable: false,
+        skipReason: 'epic_status',
+        skipCount: 2,
+        message: 'Skipped: 2 epic(s) still in Review',
+      });
+      expect(storage.listAgents).not.toHaveBeenCalled();
+      expect(sessionsService.terminateSession).not.toHaveBeenCalled();
+      expect(teamsService.deleteAgentForAutomation).not.toHaveBeenCalled();
+    });
+
+    it('resolves the family in the scope it counted after a zero-row total', async () => {
+      blockersIn(otherScope, 1);
+      storage.listAgentProfiles.mockResolvedValue({
+        items: [{ id: 'family-profile', familySlug: 'family' }],
+      });
+      storage.listAgents.mockResolvedValue({
+        items: [makeAgent('alpha', 'Alpha', { profileId: 'family-profile', trackId })],
+      });
+
+      const result = await deleteAgentAction.execute(context, {
+        familySlug: 'family',
+        skipWhileEpicsInStatuses: 'Review',
+      });
+
+      expect(result).toMatchObject({ success: true, retryable: false });
+      expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, scope, expect.anything());
+      expect(teamsService.deleteAgentForAutomation).toHaveBeenCalledWith({
+        projectId: PROJECT_ID,
+        agentId: 'alpha',
+      });
+    });
+
+    it('refuses an event agent on another track and changes nothing', async () => {
+      blockersIn(otherScope, 2);
+      const otherTrackId = trackId === null ? 'track-b' : null;
+      storage.getAgent.mockResolvedValue(
+        makeAgent('event-agent', 'Event Agent', { trackId: otherTrackId }),
+      );
+
+      const result = await deleteAgentAction.execute(context, {
+        skipWhileEpicsInStatuses: 'Review',
+      });
+
+      expect(result).toMatchObject({ success: false, retryable: false });
+      expect(result.error).toContain(
+        `Refusing to delete event agent from a different track (agentTrackId=${otherTrackId ?? 'main'}, contextTrackId=${trackId ?? 'main'})`,
+      );
+      expect(storage.getAgent).toHaveBeenCalledWith('event-agent');
+      expect(teamsService.listTeamsLedByAgent).not.toHaveBeenCalled();
+      expect(sessionsService.listActiveSessions).not.toHaveBeenCalled();
+      expect(sessionsService.terminateSession).not.toHaveBeenCalled();
+      expect(teamsService.deleteAgentForAutomation).not.toHaveBeenCalled();
+    });
+
+    it('deletes a same-track event agent', async () => {
+      blockersIn(otherScope, 2);
+      storage.getAgent.mockResolvedValue(makeAgent('event-agent', 'Event Agent', { trackId }));
+
+      const result = await deleteAgentAction.execute(context, {
+        skipWhileEpicsInStatuses: 'Review',
+      });
+
+      expect(result).toMatchObject({ success: true, retryable: false });
+      expect(teamsService.deleteAgentForAutomation).toHaveBeenCalledWith({
+        projectId: PROJECT_ID,
+        agentId: 'event-agent',
+      });
+    });
+
+    it('fails without resolving or changing any target when a count fails', async () => {
+      storage.listProjectEpics.mockRejectedValue(new Error('database is locked'));
+
+      const result = await deleteAgentAction.execute(context, {
+        agentName: 'Target Name',
+        skipWhileEpicsInStatuses: 'Review',
+      });
+
+      expect(result).toMatchObject({ success: false, retryable: false });
+      expect(result.error).toContain('Delete Agent failed: database is locked');
+      expect(storage.getAgentByName).not.toHaveBeenCalled();
+      expect(sessionsService.terminateSession).not.toHaveBeenCalled();
+      expect(teamsService.deleteAgentForAutomation).not.toHaveBeenCalled();
+    });
   });
 
   it('fails closed without mutation when a selected label matches no status', async () => {

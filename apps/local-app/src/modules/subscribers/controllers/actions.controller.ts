@@ -1,3 +1,4 @@
+import { ApiContract } from '../../../common/http/api-contract';
 import { Controller, Get, Param, NotFoundException } from '@nestjs/common';
 import { createLogger } from '../../../common/logging/logger';
 import { getAllActions, getActionMetadata } from '../actions/actions.registry';
@@ -18,6 +19,12 @@ export class ActionsController {
    * Returns action metadata without the execute function for safe serialization.
    */
   @Get()
+  @ApiContract({
+    id: 'actions.list',
+    summary: 'List available automation actions and the inputs each action accepts.',
+    effect: 'read',
+    routing: 'instance',
+  })
   listActions(): ActionMetadataDto[] {
     logger.info('GET /api/actions');
     return getAllActions();
@@ -29,6 +36,12 @@ export class ActionsController {
    * @throws NotFoundException if action type not found
    */
   @Get(':type')
+  @ApiContract({
+    id: 'actions.get',
+    summary: 'Get the input definition for an automation action by type.',
+    effect: 'read',
+    routing: 'instance',
+  })
   getAction(@Param('type') type: string): ActionMetadataDto {
     logger.info({ type }, 'GET /api/actions/:type');
 

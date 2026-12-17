@@ -51,7 +51,7 @@ export function MemoryMetricsCard() {
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <CardTitle>Memory &amp; Caches</CardTitle>
             <CardDescription>Live backend process and retained-cache counters</CardDescription>
@@ -77,7 +77,7 @@ export function MemoryMetricsCard() {
           <Alert variant="destructive">
             <AlertCircle className="h-4 w-4" />
             <AlertTitle>Memory metrics unavailable</AlertTitle>
-            <AlertDescription className="flex items-center justify-between gap-4">
+            <AlertDescription className="flex flex-wrap items-center justify-between gap-4">
               <span>
                 {error instanceof Error
                   ? error.message

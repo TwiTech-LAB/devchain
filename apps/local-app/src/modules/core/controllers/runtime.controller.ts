@@ -1,3 +1,4 @@
+import { ApiContract } from '../../../common/http/api-contract';
 import { PROVIDER_CLI_NAMES } from '@devchain/shared';
 import { ProviderCliInstallStateService } from '../../providers/services/provider-cli-install-state.service';
 import { readDockerRuntime } from './docker-runtime';
@@ -35,6 +36,13 @@ export class RuntimeController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'runtime.get',
+    summary: "Read this PC's DevChain runtime, build, and dependency status.",
+    effect: 'read',
+    routing: 'home',
+    secrets: { response: ['runtimeToken'] },
+  })
   @ApiOperation({ summary: 'Get app runtime metadata' })
   @ApiResponse({ status: 200, description: 'Runtime metadata' })
   async getRuntime(): Promise<HostRuntimeResponse> {

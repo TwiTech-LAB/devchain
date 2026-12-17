@@ -9,6 +9,7 @@ import {
   Query,
   BadRequestException,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { ScheduledEpicsService } from '../services/scheduled-epics.service';
 import {
@@ -36,6 +37,13 @@ export class ScheduledEpicsController {
   constructor(private readonly service: ScheduledEpicsService) {}
 
   @Get()
+  @ApiContract({
+    id: 'scheduled-epics.list',
+    summary: 'List schedules for a project with an optional enabled filter.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({ projectId: z.string().min(1), enabled: z.string().optional() }),
+  })
   async list(
     @Query('projectId') projectId?: string,
     @Query('enabled') enabled?: string,
@@ -51,11 +59,24 @@ export class ScheduledEpicsController {
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'scheduled-epics.get',
+    summary: 'Get a scheduled epic definition.',
+    effect: 'read',
+    routing: 'project',
+  })
   async get(@Param('id') id: string): Promise<ScheduledEpic> {
     return this.service.get(id);
   }
 
   @Post()
+  @ApiContract({
+    id: 'scheduled-epics.create',
+    summary: 'Create a scheduled epic definition.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateScheduledEpicDtoSchema,
+  })
   async create(@Body() body: unknown): Promise<ScheduledEpic> {
     const parseResult = CreateScheduledEpicDtoSchema.safeParse(body);
     if (!parseResult.success) {
@@ -68,6 +89,13 @@ export class ScheduledEpicsController {
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'scheduled-epics.update',
+    summary: 'Update a schedule using its current configuration version.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateScheduledEpicDtoSchema.extend(UpdateWithVersionSchema.shape),
+  })
   async update(@Param('id') id: string, @Body() body: unknown): Promise<ScheduledEpic> {
     const versionParse = UpdateWithVersionSchema.safeParse(body);
     if (!versionParse.success) {
@@ -90,12 +118,25 @@ export class ScheduledEpicsController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'scheduled-epics.delete',
+    summary: 'Delete a schedule and its run history.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async delete(@Param('id') id: string): Promise<{ success: boolean }> {
     await this.service.delete(id);
     return { success: true };
   }
 
   @Post(':id/toggle')
+  @ApiContract({
+    id: 'scheduled-epics.toggle',
+    summary: 'Enable or disable a schedule using its current configuration version.',
+    effect: 'write',
+    routing: 'project',
+    body: ToggleSchema,
+  })
   async toggle(@Param('id') id: string, @Body() body: unknown): Promise<ScheduledEpic> {
     const parseResult = ToggleSchema.safeParse(body);
     if (!parseResult.success) {
@@ -108,11 +149,28 @@ export class ScheduledEpicsController {
   }
 
   @Post(':id/run-now')
+  @ApiContract({
+    id: 'scheduled-epics.run-now',
+    summary: 'Trigger a scheduled epic immediately even if the schedule is disabled.',
+    effect: 'write',
+    routing: 'project',
+  })
   async runNow(@Param('id') id: string): Promise<ClaimRunResult> {
     return this.service.runNow(id);
   }
 
   @Get(':id/runs')
+  @ApiContract({
+    id: 'scheduled-epics.list-runs',
+    summary: 'List a schedule’s run history with optional pagination and status filtering.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({
+      status: z.string().optional(),
+      limit: z.string().optional(),
+      offset: z.string().optional(),
+    }),
+  })
   async listRuns(
     @Param('id') scheduleId: string,
     @Query('status') status?: string,

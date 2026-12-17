@@ -152,8 +152,9 @@ export class CliForegroundExecutor extends FakeProcessExecutor {
   }
 
   private foregroundRead(argv: readonly string[]): string | undefined {
-    if (argv[0] === 'tmux' && argv[1] === 'display-message' && argv.at(-1) === '#{pane_pid}') {
-      return '1234';
+    if (argv[0] === 'tmux' && argv[1] === 'display-message') {
+      if (argv.at(-1) === '#{pane_pid}') return '1234';
+      if (argv.at(-1) === '#{pane_pid} #{pane_id}') return '1234 %42';
     }
     if (argv[0] === 'ps' && argv[2] === 'tpgid=') return this.foregroundGroup;
     if (argv[0] === 'ps' && argv[3] === 'ppid=,stat=') return this.processStates;

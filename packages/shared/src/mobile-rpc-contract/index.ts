@@ -79,6 +79,78 @@ const projectWorkspaceSchema = z
   })
   .passthrough();
 
+const trackSchema = z
+  .object({
+    id: uuidSchema,
+    name: z.string(),
+    slug: z.string(),
+    status: z.enum(['creating', 'active', 'removing', 'failed']),
+    ownerAgentId: uuidSchema.nullable(),
+  })
+  .passthrough();
+
+const trackHeadSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i);
+const trackNameSchema = z.string().regex(/\S/);
+const trackIdentity = { trackId: uuidSchema, name: trackNameSchema, baseBranch: z.string().min(1) };
+const trackOperationParams = z.object({ projectId: uuidSchema, operationId: uuidSchema }).strict();
+const trackActionParams = trackOperationParams.extend({ trackId: uuidSchema });
+const trackHandle = z.object({ operationId: uuidSchema }).passthrough();
+const trackAction = z.enum(['create', 'merge', 'sendConflictBrief', 'remove']);
+const trackErrorCode = z.string().regex(/^[A-Z][A-Z0-9_]{0,79}$/);
+const trackRemoved = z.object({ outcome: z.literal('removed'), trackId: uuidSchema }).passthrough();
+const conflictPath = z
+  .string()
+  .min(1)
+  .refine(
+    (path) =>
+      !/^(?:[\\/]|[A-Za-z]:)/.test(path) &&
+      !path.includes('\0') &&
+      !path.split(/[\\/]/).includes('..'),
+  );
+
+const completedTrackOperation = trackHandle.extend({ status: z.literal('completed') });
+const completedMerge = completedTrackOperation.extend({ action: z.literal('merge') });
+const trackOperationSchema = z.union([
+  trackHandle.extend({ status: z.literal('pending'), action: trackAction }),
+  trackHandle.extend({
+    status: z.literal('failed'),
+    action: trackAction,
+    errorCode: trackErrorCode,
+  }),
+  completedTrackOperation.extend({
+    action: z.literal('create'),
+    outcome: z.literal('created'),
+    ...trackIdentity,
+  }),
+  completedTrackOperation.extend({ action: z.literal('remove'), ...trackRemoved.shape }),
+  completedTrackOperation.extend({
+    action: z.literal('sendConflictBrief'),
+    outcome: z.enum(['queued', 'delivered', 'failed', 'unconfirmed']),
+  }),
+  completedMerge.extend({
+    outcome: z.enum(['merged', 'nothing_to_merge']),
+    removal: z
+      .union([
+        trackRemoved,
+        z.object({ outcome: z.literal('failed'), errorCode: trackErrorCode }).passthrough(),
+      ])
+      .optional(),
+  }),
+  completedMerge.extend({ outcome: z.literal('conflicts'), files: z.array(conflictPath) }),
+  completedMerge.extend({
+    outcome: z.enum([
+      'dirty',
+      'merge_in_progress',
+      'head_mismatch',
+      'target_not_checked_out',
+      'preview_unavailable',
+      'update_failed',
+      'untracked_overwrite',
+      'root_refused',
+    ]),
+  }),
+]);
+
 const statusSchema = z
   .object({
     id: uuidSchema,
@@ -108,6 +180,8 @@ const epicSchema = z
   .object({
     id: uuidSchema,
     projectId: uuidSchema,
+    /** Omit for Main. Never send null. */
+    trackId: uuidSchema.optional(),
     title: z.string(),
     statusId: uuidSchema,
     statusName: z.string().optional(),
@@ -527,6 +601,10 @@ const mobileChatAgentSchema = z
     pendingQuestion: z.boolean().optional(),
     disabled: z.boolean().optional(),
     isProjectOwner: z.boolean().optional(),
+    /** Omit both track fields for Main. Never send null. */
+    trackId: uuidSchema.optional(),
+    /** Omit when false. */
+    isTrackOwner: z.boolean().optional(),
   })
   .passthrough();
 
@@ -730,9 +808,63 @@ const askUserQuestionSchema = z
   })
   .passthrough();
 
+const liveQuestionAction = z.enum(['delegate', 'revoke', 'escalate', 'retryNotice']);
+const liveQuestionKey = z.string().min(1).max(128).regex(/^\S+$/);
+const liveQuestionTarget = {
+  sessionId: uuidSchema,
+  runId: uuidSchema,
+  revision: z.number().int().positive(),
+  actionKey: liveQuestionKey,
+};
+const liveQuestionDelivery = z.enum(['none', 'sending', 'sent', 'failed', 'uncertain']);
+const liveQuestionSchema = z
+  .object({
+    requestId: uuidSchema,
+    projectId: uuidSchema,
+    projectName: z.string(),
+    trackId: uuidSchema.nullable(),
+    trackName: z.string(),
+    agentId: uuidSchema,
+    agentName: z.string(),
+    sessionId: uuidSchema,
+    runId: uuidSchema,
+    revision: liveQuestionTarget.revision,
+    source: z.enum(['agent', 'native']),
+    toolUseId: z.string().nullable(),
+    state: z.enum(['open', 'answered', 'resolved', 'withdrawn']),
+    text: z.string(),
+    choices: z.array(z.object({ id: liveQuestionKey, label: z.string() }).passthrough()),
+    recommendedChoiceId: liveQuestionKey.nullable(),
+    userOnly: z.boolean(),
+    delegated: z.boolean(),
+    actions: z.array(z.union([z.literal('answer'), liveQuestionAction])),
+    escalation: liveQuestionDelivery,
+    result: z
+      .object({
+        responder: z.enum(['User', 'Operator']),
+        choiceId: liveQuestionKey.nullable(),
+        text: z.string(),
+        actionKey: liveQuestionKey,
+      })
+      .passthrough()
+      .nullable(),
+    notice: liveQuestionDelivery,
+    createdAt: z.number(),
+    readAt: z.number().nullable().optional(),
+  })
+  .passthrough();
+
 const pendingAskUserQuestionSchema = z
   .object({
     toolUseId: z.string().min(1),
+    binding: z
+      .object({
+        runId: uuidSchema,
+        requestId: uuidSchema,
+        state: z.enum(['ready', 'sending', 'uncertain']),
+        readAt: z.number().nullable().optional(),
+      })
+      .optional(),
     questions: z.array(askUserQuestionSchema).min(1),
     createdAt: z.number(),
     expiresAt: z.number(),
@@ -802,6 +934,12 @@ const passthrough = MOBILE_RPC_PARAMS_MODES.passthrough;
 const strict = MOBILE_RPC_PARAMS_MODES.strict;
 const facts = MOBILE_RPC_COMPATIBILITY_FACTS;
 
+/** Omitting trackId selects Main. Mobile lists always read a single scope. */
+const projectTrackParams = z
+  .object({ projectId: uuidSchema, trackId: uuidSchema.optional() })
+  .passthrough();
+const rosterParams = projectTrackParams.extend({ includeDisabled: z.boolean().optional() });
+
 const boardCatalog = {
   'board.listWorkspaces': {
     paramsSchema: z.object({}).passthrough(),
@@ -821,22 +959,71 @@ const boardCatalog = {
     paramsMode: passthrough,
     cryptoMode: conditionalSeal,
   },
-  'board.listStatuses': {
+  'board.listTracks': {
     paramsSchema: z.object({ projectId: uuidSchema }).passthrough(),
+    resultSchema: z.array(trackSchema),
+    paramsMode: passthrough,
+    cryptoMode: conditionalSeal,
+  },
+  'board.getTrackDetails': {
+    paramsSchema: z.object({ projectId: uuidSchema, trackId: uuidSchema }).strict(),
+    resultSchema: z
+      .object({
+        ...trackIdentity,
+        headSha: trackHeadSchema.nullable(),
+        checkoutReady: z.boolean(),
+        ownerAvailable: z.boolean(),
+      })
+      .passthrough(),
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'board.createTrack': {
+    paramsSchema: trackOperationParams.extend({ name: trackNameSchema }),
+    resultSchema: trackHandle,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'board.mergeTrack': {
+    paramsSchema: trackActionParams.extend({
+      expectedHead: trackHeadSchema,
+      removeAfterMerge: z.boolean().optional(),
+    }),
+    resultSchema: trackHandle,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'board.sendTrackConflictBrief': {
+    paramsSchema: trackActionParams,
+    resultSchema: trackHandle,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'board.removeTrack': {
+    paramsSchema: trackActionParams,
+    resultSchema: trackHandle,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'board.getTrackOperation': {
+    paramsSchema: trackOperationParams,
+    resultSchema: trackOperationSchema,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'board.listStatuses': {
+    paramsSchema: projectTrackParams,
     resultSchema: z.array(statusWithCountSchema),
     paramsMode: passthrough,
     cryptoMode: conditionalSeal,
   },
   'board.listParentEpics': {
-    paramsSchema: z
-      .object({
-        projectId: uuidSchema,
-        type: z.enum(['active', 'archived', 'all']).optional(),
-        limit: z.number().int().positive().optional(),
-        offset: z.number().int().nonnegative().optional(),
-        limitPerParent: z.number().int().positive().optional(),
-      })
-      .passthrough(),
+    paramsSchema: projectTrackParams.extend({
+      type: z.enum(['active', 'archived', 'all']).optional(),
+      limit: z.number().int().positive().optional(),
+      offset: z.number().int().nonnegative().optional(),
+      limitPerParent: z.number().int().positive().optional(),
+    }),
     resultSchema: parentEpicsResponseSchema,
     paramsMode: passthrough,
     cryptoMode: conditionalSeal,
@@ -859,6 +1046,7 @@ const boardCatalog = {
       .object({
         statusId: uuidSchema,
         projectId: uuidSchema.optional(),
+        trackId: uuidSchema.optional(),
         limit: z.number().int().positive().optional(),
         offset: z.number().int().nonnegative().optional(),
       })
@@ -869,15 +1057,12 @@ const boardCatalog = {
     compatibility: [facts.projectIdDerivedFromStatus],
   },
   'board.listParentEpicsByStatus': {
-    paramsSchema: z
-      .object({
-        projectId: uuidSchema,
-        statusId: uuidSchema,
-        type: z.enum(['active', 'archived', 'all']).optional(),
-        limit: z.number().int().positive().optional(),
-        offset: z.number().int().nonnegative().optional(),
-      })
-      .passthrough(),
+    paramsSchema: projectTrackParams.extend({
+      statusId: uuidSchema,
+      type: z.enum(['active', 'archived', 'all']).optional(),
+      limit: z.number().int().positive().optional(),
+      offset: z.number().int().nonnegative().optional(),
+    }),
     resultSchema: parentEpicsByStatusResponseSchema,
     paramsMode: passthrough,
     cryptoMode: conditionalSeal,
@@ -943,17 +1128,13 @@ const boardCatalog = {
 
 const chatReadCatalog = {
   'chat.listAgents': {
-    paramsSchema: z
-      .object({ projectId: uuidSchema, includeDisabled: z.boolean().optional() })
-      .passthrough(),
+    paramsSchema: rosterParams,
     resultSchema: z.array(mobileChatAgentSchema),
     paramsMode: passthrough,
     cryptoMode: conditionalSeal,
   },
   'chat.listTeams': {
-    paramsSchema: z
-      .object({ projectId: uuidSchema, includeDisabled: z.boolean().optional() })
-      .passthrough(),
+    paramsSchema: rosterParams,
     resultSchema: z.array(mobileChatTeamSchema),
     paramsMode: passthrough,
     cryptoMode: conditionalSeal,
@@ -1179,6 +1360,87 @@ const chatActionCatalog = {
     resultSchema: z.array(pendingAskUserQuestionSchema),
     paramsMode: passthrough,
     cryptoMode: conditionalSeal,
+  },
+  'chat.replyToAskQuestion': {
+    paramsSchema: z
+      .object({
+        projectId: uuidSchema,
+        sessionId: uuidSchema,
+        runId: uuidSchema,
+        requestId: uuidSchema,
+        toolUseId: z.string().min(1),
+        reply: z.discriminatedUnion('action', [
+          z.object({ action: z.literal('skip') }).strict(),
+          z
+            .object({
+              action: z.literal('submit'),
+              selection: z
+                .array(z.array(z.number().int().min(0).max(11)).min(1).max(12))
+                .min(1)
+                .max(4),
+            })
+            .strict(),
+        ]),
+      })
+      .strict(),
+    resultSchema: z.object({ status: z.enum(['sent', 'failed', 'uncertain']) }),
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'chat.listLiveQuestions': {
+    paramsSchema: z.object({ projectId: uuidSchema, sessionId: uuidSchema }).strict(),
+    resultSchema: z.array(liveQuestionSchema),
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'chat.getLiveQuestion': {
+    paramsSchema: z
+      .object({ projectId: uuidSchema, sessionId: uuidSchema, requestId: uuidSchema })
+      .strict(),
+    resultSchema: liveQuestionSchema,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'chat.markQuestionRead': {
+    paramsSchema: z
+      .object({
+        projectId: uuidSchema,
+        sessionId: uuidSchema,
+        runId: uuidSchema,
+        requestId: uuidSchema,
+      })
+      .strict(),
+    resultSchema: z.object({ readAt: z.number() }).passthrough(),
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'chat.applyQuestionAction': {
+    paramsSchema: z
+      .object({
+        projectId: uuidSchema,
+        requestId: uuidSchema,
+        input: z.union([
+          z
+            .object({
+              ...liveQuestionTarget,
+              action: z.literal('answer'),
+              choiceId: liveQuestionKey,
+            })
+            .strict(),
+          z
+            .object({
+              ...liveQuestionTarget,
+              action: z.literal('answer'),
+              text: z.string().max(8000).regex(/\S/),
+            })
+            .strict(),
+          z.object({ ...liveQuestionTarget, action: liveQuestionAction }).strict(),
+        ]),
+      })
+      .strict(),
+    resultSchema: liveQuestionSchema,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
   },
   'chat.listSessions': {
     paramsSchema: z
@@ -1414,18 +1676,87 @@ const vaultCatalog = {
   },
 } as const satisfies Record<string, MobileRpcCatalogEntry>;
 
+const operatorHelperKidSchema = z.string().regex(/^[0-9a-f]{32}$/);
+const operatorHelperIdentitySchema = z
+  .object({
+    kid: operatorHelperKidSchema,
+    publicKey: z.string(),
+    label: z.string(),
+  })
+  .passthrough();
+const operatorHelperDecisionParamsSchema = z.object({ pendingId: uuidSchema }).strict();
+const operatorHelperMutationResultSchema = z.object({ ok: z.literal(true) }).passthrough();
+
+const operatorCatalog = {
+  'operator.createHelperOffer': {
+    paramsSchema: z.object({}).strict(),
+    resultSchema: z
+      .object({ offer: z.string(), expiresAt: z.number(), installBlock: z.string() })
+      .passthrough(),
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'operator.listHelperRequests': {
+    paramsSchema: z.object({}).strict(),
+    resultSchema: z.array(
+      operatorHelperIdentitySchema.extend({
+        pendingId: uuidSchema,
+        clientIp: z.string().ip().nullable(),
+        createdAt: z.number(),
+        expiresAt: z.number(),
+        safetyCode: z.string(),
+      }),
+    ),
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'operator.approveHelper': {
+    paramsSchema: operatorHelperDecisionParamsSchema,
+    resultSchema: operatorHelperMutationResultSchema,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'operator.denyHelper': {
+    paramsSchema: operatorHelperDecisionParamsSchema,
+    resultSchema: operatorHelperMutationResultSchema,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'operator.listHelpers': {
+    paramsSchema: z.object({}).strict(),
+    resultSchema: z.array(
+      operatorHelperIdentitySchema.extend({
+        approvedAt: isoTimestampSchema,
+        lastSeenAt: isoTimestampSchema,
+      }),
+    ),
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+  'operator.revokeHelper': {
+    paramsSchema: z
+      .object({ kid: operatorHelperKidSchema, approvedAt: z.string().datetime() })
+      .strict(),
+    resultSchema: operatorHelperMutationResultSchema,
+    paramsMode: strict,
+    cryptoMode: sealedOnly,
+  },
+} as const satisfies Record<string, MobileRpcCatalogEntry>;
+
 export const MOBILE_RPC_CATALOG: typeof boardCatalog &
   typeof chatReadCatalog &
   typeof chatActionCatalog &
   typeof terminalCatalog &
   typeof e2eeCatalog &
-  typeof vaultCatalog = {
+  typeof vaultCatalog &
+  typeof operatorCatalog = {
   ...boardCatalog,
   ...chatReadCatalog,
   ...chatActionCatalog,
   ...terminalCatalog,
   ...e2eeCatalog,
   ...vaultCatalog,
+  ...operatorCatalog,
 };
 
 export type MobileRpcMethod = keyof typeof MOBILE_RPC_CATALOG;
@@ -1433,6 +1764,13 @@ export type MobileRpcMethod = keyof typeof MOBILE_RPC_CATALOG;
 export const MOBILE_RPC_METHODS = [
   'board.listWorkspaces',
   'board.listProjects',
+  'board.listTracks',
+  'board.getTrackDetails',
+  'board.createTrack',
+  'board.mergeTrack',
+  'board.sendTrackConflictBrief',
+  'board.removeTrack',
+  'board.getTrackOperation',
   'board.listStatuses',
   'board.listParentEpics',
   'board.listParentChildren',
@@ -1468,6 +1806,11 @@ export const MOBILE_RPC_METHODS = [
   'chat.getOperationStatus',
   'chat.getAgentStatus',
   'chat.listPendingAskQuestions',
+  'chat.replyToAskQuestion',
+  'chat.listLiveQuestions',
+  'chat.getLiveQuestion',
+  'chat.markQuestionRead',
+  'chat.applyQuestionAction',
   'chat.listSessions',
   'chat.deleteSessionRecord',
   'chat.renameSession',
@@ -1482,6 +1825,12 @@ export const MOBILE_RPC_METHODS = [
   'vault.fulfillRequest',
   'vault.denyRequest',
   'vault.approveUse',
+  'operator.createHelperOffer',
+  'operator.listHelperRequests',
+  'operator.approveHelper',
+  'operator.denyHelper',
+  'operator.listHelpers',
+  'operator.revokeHelper',
 ] as const satisfies readonly MobileRpcMethod[];
 
 export type MobileRpcParams<M extends MobileRpcMethod> = z.input<

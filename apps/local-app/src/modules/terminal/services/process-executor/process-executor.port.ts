@@ -10,6 +10,8 @@ export interface ProcessExecutorOptions {
   /** Prevents a pending spawn or kills the running command. A dispatched write may have taken effect. */
   readonly signal?: AbortSignal;
   readonly input?: string;
+  /** Pipe mode only. Send binary stdout to this caller-owned descriptor instead of decoding it. */
+  readonly stdoutFd?: number;
   readonly outputLimits?: {
     readonly maxBytes?: number;
   };
@@ -22,6 +24,18 @@ export interface ExecutorResult {
   readonly stderr: string;
   readonly timedOut: boolean;
   readonly truncated: boolean;
+}
+
+/** The result of a command that did not start or ended without an exit code. */
+export function failedStart(): ExecutorResult {
+  return {
+    success: false,
+    exitCode: null,
+    stdout: '',
+    stderr: '',
+    timedOut: false,
+    truncated: false,
+  };
 }
 
 export function validateEnv(env: Readonly<Record<string, string>>): void {

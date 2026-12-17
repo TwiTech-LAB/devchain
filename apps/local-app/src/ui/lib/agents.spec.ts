@@ -24,8 +24,11 @@ describe('agents resource', () => {
     try {
       const list = agentQueries.list(fetchFn, 'project/one');
       const guests = agentQueries.withGuests(fetchFn, 'project/one');
+      const chat = agentQueries.chatRoster(fetchFn, 'project/one', 'main');
       await queryClient.fetchQuery(list);
       await queryClient.fetchQuery(guests);
+      expect(queryClient.getQueryData(chat.queryKey)).toBeUndefined();
+      await queryClient.fetchQuery(chat);
       await queryClient.fetchQuery(agentQueries.list(fetchFn, 'project-two'));
 
       expect(queryClient.getQueryData(list.queryKey)).toEqual(plain);
@@ -39,6 +42,7 @@ describe('agents resource', () => {
       await queryClient.invalidateQueries({ queryKey: agentQueryKeys.project('project/one') });
 
       expect(queryClient.getQueryState(list.queryKey)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(chat.queryKey)?.isInvalidated).toBe(true);
       expect(queryClient.getQueryState(guests.queryKey)?.isInvalidated).toBe(true);
       expect(queryClient.getQueryState(agentQueryKeys.list('project-two'))?.isInvalidated).toBe(
         false,

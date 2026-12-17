@@ -33,8 +33,6 @@ export interface ResolveMemo {
   results: Map<string, ResolvedUsageAccount | null>;
 }
 
-const MAX_PROJECT_AGENTS = 1000;
-
 @Injectable()
 export class ProviderUsageAccountsService {
   constructor(@Inject(STORAGE_SERVICE) private readonly storage: AccountsStorage) {}
@@ -42,9 +40,7 @@ export class ProviderUsageAccountsService {
   /** One entry per distinct account, ordered claude, codex, agy. */
   async listForProject(projectId: string): Promise<ResolvedUsageAccount[]> {
     await this.storage.getProject(projectId);
-    const { items: agents } = await this.storage.listAgents(projectId, {
-      limit: MAX_PROJECT_AGENTS,
-    });
+    const { items: agents } = await this.storage.listAgents(projectId, 'all');
     const memo = createMemo();
     const byKey = new Map<string, ResolvedUsageAccount>();
     for (const agent of agents) {

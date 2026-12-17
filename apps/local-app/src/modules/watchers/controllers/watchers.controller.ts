@@ -1,3 +1,5 @@
+import { ApiContract } from '../../../common/http/api-contract';
+import { z } from 'zod';
 import {
   Controller,
   Get,
@@ -24,6 +26,8 @@ import type { Watcher } from '../../storage/models/domain.models';
 
 const logger = createLogger('WatchersController');
 
+const WatcherListQuerySchema = z.object({ projectId: z.string().min(1) });
+
 @Controller('api/watchers')
 export class WatchersController {
   constructor(private readonly watchersService: WatchersService) {}
@@ -33,6 +37,13 @@ export class WatchersController {
    * List all watchers for a project.
    */
   @Get()
+  @ApiContract({
+    id: 'watchers.list',
+    summary: 'List the terminal watchers configured for a project.',
+    effect: 'read',
+    routing: 'project',
+    query: WatcherListQuerySchema,
+  })
   async listWatchers(@Query('projectId') projectId?: string): Promise<WatcherDto[]> {
     logger.info({ projectId }, 'GET /api/watchers');
 
@@ -49,6 +60,12 @@ export class WatchersController {
    * Get a single watcher by ID.
    */
   @Get(':id')
+  @ApiContract({
+    id: 'watchers.get',
+    summary: "Get a terminal watcher's configuration by ID.",
+    effect: 'read',
+    routing: 'project',
+  })
   async getWatcher(@Param('id') id: string): Promise<WatcherDto> {
     logger.info({ id }, 'GET /api/watchers/:id');
 
@@ -62,6 +79,13 @@ export class WatchersController {
    * Create a new watcher.
    */
   @Post()
+  @ApiContract({
+    id: 'watchers.create',
+    summary: 'Create a terminal watcher that emits an event when its condition matches.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateWatcherSchema,
+  })
   async createWatcher(@Body() body: unknown): Promise<WatcherDto> {
     logger.info('POST /api/watchers');
 
@@ -98,6 +122,13 @@ export class WatchersController {
    * Update an existing watcher.
    */
   @Put(':id')
+  @ApiContract({
+    id: 'watchers.update',
+    summary: "Update a terminal watcher's configuration.",
+    effect: 'write',
+    routing: 'project',
+    body: UpdateWatcherSchema,
+  })
   async updateWatcher(@Param('id') id: string, @Body() body: unknown): Promise<WatcherDto> {
     logger.info({ id }, 'PUT /api/watchers/:id');
 
@@ -121,6 +152,12 @@ export class WatchersController {
    * Delete a watcher.
    */
   @Delete(':id')
+  @ApiContract({
+    id: 'watchers.delete',
+    summary: 'Permanently delete a terminal watcher.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteWatcher(@Param('id') id: string): Promise<{ success: boolean }> {
     logger.info({ id }, 'DELETE /api/watchers/:id');
 
@@ -136,6 +173,13 @@ export class WatchersController {
    * Toggle watcher enabled status.
    */
   @Post(':id/toggle')
+  @ApiContract({
+    id: 'watchers.toggle',
+    summary: 'Enable or disable a terminal watcher.',
+    effect: 'write',
+    routing: 'project',
+    body: ToggleWatcherSchema,
+  })
   async toggleWatcher(@Param('id') id: string, @Body() body: unknown): Promise<WatcherDto> {
     logger.info({ id }, 'POST /api/watchers/:id/toggle');
 
@@ -159,6 +203,13 @@ export class WatchersController {
    * Returns viewport preview and condition match status without triggering events.
    */
   @Post(':id/test')
+  @ApiContract({
+    id: 'watchers.test',
+    summary:
+      'Preview whether a watcher matches current terminal viewports without emitting events.',
+    effect: 'read',
+    routing: 'project',
+  })
   async testWatcher(@Param('id') id: string): Promise<WatcherTestResultDto> {
     logger.info({ id }, 'POST /api/watchers/:id/test');
 

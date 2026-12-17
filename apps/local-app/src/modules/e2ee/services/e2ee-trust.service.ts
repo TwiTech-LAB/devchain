@@ -42,6 +42,7 @@ export interface PairedDeviceSummary {
   kid: string;
   label?: string;
   localAlias?: string;
+  canApproveHelpers?: boolean;
   trust: E2eeTrustStatus;
   adoptedVia?: E2eeAdoptionMethod;
   verifiedVia?: E2eeVerificationMethod;
@@ -91,6 +92,11 @@ export class E2eeTrustService {
     const record = this.deviceStore.setLocalAlias(kid, localAlias);
     if (!record) throw new NotFoundError('E2EE device', kid);
     return this.toSummary(record);
+  }
+
+  setHelperApproval(kid: string, canApproveHelpers: boolean): { canApproveHelpers: boolean } {
+    this.deviceStore.setHelperApproval(kid, canApproveHelpers);
+    return { canApproveHelpers };
   }
 
   /** Compute the safety number for a paired device. Throws if the device is unknown. */
@@ -233,6 +239,7 @@ export class E2eeTrustService {
       addedAt: record.addedAt,
       ...(record.label !== undefined ? { label: record.label } : {}),
       ...(record.localAlias !== undefined ? { localAlias: record.localAlias } : {}),
+      ...(record.canApproveHelpers === true ? { canApproveHelpers: true } : {}),
       ...(record.adoptedVia !== undefined ? { adoptedVia: record.adoptedVia } : {}),
       ...(record.verifiedVia !== undefined ? { verifiedVia: record.verifiedVia } : {}),
       ...(record.verifiedAt !== undefined ? { verifiedAt: record.verifiedAt } : {}),

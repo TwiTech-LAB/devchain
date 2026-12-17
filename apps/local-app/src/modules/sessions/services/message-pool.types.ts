@@ -31,7 +31,35 @@ export interface MessagePoolConfig {
   separator: string;
 }
 
+/** Restore can reuse both names, but never the terminal's disposal signal. */
+export interface ProtectedDeliveryTarget {
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly tmuxSessionName: string;
+  readonly lifetime: AbortSignal;
+  readonly admissionFence: number;
+}
+
+// Internal routing only. The assignment is still rendered as a System message.
+export interface AssignmentIdentity {
+  readonly projectId: string;
+  readonly epicId: string;
+  readonly assignerAgentId: string;
+  readonly eventId?: string;
+}
+
+export function assignmentForRecipient(
+  assignment: AssignmentIdentity | undefined,
+  projectId: string,
+  recipientAgentId: string,
+): AssignmentIdentity | undefined {
+  if (assignment?.projectId !== projectId || assignment.assignerAgentId === recipientAgentId)
+    return undefined;
+  return assignment;
+}
+
 export interface PooledMessage {
+  readonly assignment?: AssignmentIdentity;
   text: string;
   source: string;
   timestamp: number;
@@ -43,6 +71,7 @@ export interface PooledMessage {
   clientMessageId?: string;
   /** Internal policy; never derived from source text. */
   deferWhileHumanTyping?: boolean;
+  protectedTarget?: ProtectedDeliveryTarget;
   /** True when this message also requires provider-idle delivery. */
   requiresProviderIdle?: boolean;
   /** Generation that caused this message to be held; counting/logging metadata only. */
@@ -52,6 +81,7 @@ export interface PooledMessage {
 }
 
 export interface EnqueueOptions {
+  readonly assignment?: AssignmentIdentity;
   source?: string;
   submitKeys?: string[];
   /** Keys sent before the paste (e.g. `['Escape']`). Honored on the immediate path only. */
@@ -100,6 +130,7 @@ export interface EnqueueResult {
   error?: string;
   /** Log-entry id of the enqueued (or deduped) message; the mobile-facing messageId. */
   logEntryId?: string;
+  duplicate?: true;
 }
 
 export interface FlushResult {

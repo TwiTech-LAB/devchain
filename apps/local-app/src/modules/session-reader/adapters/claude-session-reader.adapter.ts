@@ -1,3 +1,4 @@
+import { encodeClaudeProjectPath } from '../../../common/claude-project-path';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -27,16 +28,7 @@ import { isRecord } from '../../providers/adapters/plugin-catalog.utils';
 
 const CLAUDE_ROOT = '.claude/projects/';
 
-/** Claude Code shortens workspace directories over 200 characters with a hash of the original path. */
-export function encodeClaudeProjectPath(projectRoot: string): string {
-  const encoded = projectRoot.replace(/[^a-zA-Z0-9]/g, '-');
-  if (encoded.length <= 200) return encoded;
-  let hash = 0;
-  for (let index = 0; index < projectRoot.length; index += 1) {
-    hash = ((hash << 5) - hash + projectRoot.charCodeAt(index)) | 0;
-  }
-  return `${encoded.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
-}
+export { encodeClaudeProjectPath };
 
 /** Claude's notice in a tool result whose full output it saved to a companion file. */
 const PERSISTED_OUTPUT_NOTICE = /^\s*<persisted-output>\n[^\n]*\bsaved to: ([^\n]+)/;
@@ -296,6 +288,7 @@ export class ClaudeSessionReaderAdapter implements SessionReaderAdapter {
         lastMessageTimestamp: result.lastMessageTimestamp,
         visibleContextTokens: result.visibleContextTokensMerge,
         messageCount: result.metrics.messageCount,
+        recentSteps: result.recentSteps,
         continuationState: { turn: result.turn } satisfies ClaudeContinuationState,
       },
     };

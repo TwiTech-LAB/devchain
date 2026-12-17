@@ -47,6 +47,7 @@ describe('TerminateSessionAction', () => {
     terminateSession: jest.Mock;
   };
   let mockStorage: {
+    getAgent: jest.Mock;
     getAgentByName: jest.Mock;
     listAgentProfiles: jest.Mock;
     listAgents: jest.Mock;
@@ -72,6 +73,9 @@ describe('TerminateSessionAction', () => {
     };
 
     mockStorage = {
+      getAgent: jest
+        .fn()
+        .mockResolvedValue({ id: 'agent-456', projectId: 'project-789', trackId: null }),
       getAgentByName: jest.fn().mockResolvedValue({
         id: 'resolved-agent-id',
         name: 'Test Agent',
@@ -203,6 +207,8 @@ describe('TerminateSessionAction', () => {
       expect(result).toMatchObject({
         success: true,
         retryable: false,
+        skipReason: 'epic_status',
+        skipCount: 3,
         message: 'Skipped: 3 epic(s) still in In Progress, Review',
         data: {
           skipped: true,
@@ -217,6 +223,112 @@ describe('TerminateSessionAction', () => {
       expect(mockStorage.listAgentProfiles).not.toHaveBeenCalled();
       expect(mockStorage.listAgents).not.toHaveBeenCalled();
       expect(mockSessionsService.validateSessionInProject).not.toHaveBeenCalled();
+    });
+
+    describe.each([
+      { origin: 'Main', trackId: null, scope: 'main', otherScope: { trackId: 'track-b' } },
+      {
+        origin: 'track A',
+        trackId: 'track-a',
+        scope: { trackId: 'track-a' },
+        otherScope: 'main',
+      },
+    ])('for an event on $origin', ({ trackId, scope, otherScope }) => {
+      beforeEach(() => {
+        mockContext = { ...mockContext, trackId };
+        mockStorage.listStatuses.mockResolvedValue({
+          items: [makeStatus('status-review', 'Review')],
+          total: 1,
+        });
+      });
+
+      /** Storage holds `count` Review epics in `blockedScope` and none elsewhere. */
+      function blockersIn(blockedScope: unknown, count: number): void {
+        mockStorage.listProjectEpics.mockImplementation(
+          (_projectId: string, options: { trackScope: unknown }) =>
+            Promise.resolve({
+              items: [],
+              total:
+                JSON.stringify(options.trackScope) === JSON.stringify(blockedScope) ? count : 0,
+            }),
+        );
+      }
+
+      it('terminates only the local family when the only blocker is in another scope', async () => {
+        blockersIn(otherScope, 3);
+        mockEngineeringFamily();
+        mockSessionsService.listActiveSessions.mockResolvedValue([
+          makeSession({ id: 'session-b', agentId: 'agent-b' }),
+        ]);
+
+        const result = await terminateSessionAction.execute(mockContext, {
+          familySlug: 'engineering',
+          skipWhileEpicsInStatuses: 'Review',
+        });
+
+        expect(result).toMatchObject({ success: true, retryable: false });
+        expect(result.skipReason).toBeUndefined();
+        expect(mockStorage.listProjectEpics).toHaveBeenCalledWith(
+          PROJECT_ID,
+          expect.objectContaining({ statusId: 'status-review', trackScope: scope }),
+        );
+        expect(mockStorage.listAgents).toHaveBeenCalledWith(PROJECT_ID, scope, expect.anything());
+        expect(mockSessionsService.terminateSession).toHaveBeenCalledTimes(1);
+        expect(mockSessionsService.terminateSession).toHaveBeenCalledWith(
+          'session-b',
+          { source: 'subscriber', reason: 'user-requested' },
+          { expectedAgentId: 'agent-b' },
+        );
+      });
+
+      it('resolves a named agent in the scope it counted', async () => {
+        blockersIn(otherScope, 1);
+
+        const result = await terminateSessionAction.execute(mockContext, {
+          agentName: 'MyAgent',
+          skipWhileEpicsInStatuses: 'Review',
+        });
+
+        expect(result.success).toBe(true);
+        expect(mockStorage.getAgentByName).toHaveBeenCalledWith(PROJECT_ID, 'MyAgent', scope, {
+          excludeDisabled: true,
+        });
+      });
+
+      it('skips on a local blocker before resolving the event session', async () => {
+        blockersIn(scope, 2);
+
+        const result = await terminateSessionAction.execute(mockContext, {
+          skipWhileEpicsInStatuses: 'Review',
+        });
+
+        expect(result).toMatchObject({
+          success: true,
+          retryable: false,
+          skipReason: 'epic_status',
+          skipCount: 2,
+        });
+        expect(mockSessionsService.validateSessionInProject).not.toHaveBeenCalled();
+        expect(mockSessionsService.terminateSession).not.toHaveBeenCalled();
+      });
+
+      it('fails without resolving or terminating any target when a count fails', async () => {
+        mockStorage.listProjectEpics.mockRejectedValue(new Error('database is locked'));
+
+        const result = await terminateSessionAction.execute(mockContext, {
+          familySlug: 'engineering',
+          skipWhileEpicsInStatuses: 'Review',
+        });
+
+        expect(result).toMatchObject({
+          success: false,
+          retryable: false,
+          error: 'Failed to terminate session: database is locked',
+        });
+        expect(mockStorage.listAgents).not.toHaveBeenCalled();
+        expect(mockSessionsService.listActiveSessions).not.toHaveBeenCalled();
+        expect(mockSessionsService.terminateSession).not.toHaveBeenCalled();
+      });
     });
 
     it('fails closed without mutation when a label matches no status', async () => {
@@ -282,6 +394,8 @@ describe('TerminateSessionAction', () => {
             { agentId: 'agent-b', name: 'beta', sessionId: 'session-b', activityState: 'busy' },
           ],
         },
+        skipReason: 'busy',
+        skipCount: 1,
       });
       expect(mockSessionsService.terminateSession).not.toHaveBeenCalled();
     });
@@ -312,7 +426,13 @@ describe('TerminateSessionAction', () => {
 
         const result = await terminateSessionAction.execute(mockContext, inputs);
 
-        expect(result).toMatchObject({ success: true, retryable: false, message });
+        expect(result).toMatchObject({
+          success: true,
+          retryable: false,
+          message,
+          skipReason: 'busy',
+          skipCount: 1,
+        });
         expect(mockSessionsService.terminateSession).not.toHaveBeenCalled();
       },
     );
@@ -349,7 +469,7 @@ describe('TerminateSessionAction', () => {
           source: 'subscriber',
           reason: 'user-requested',
         },
-        { expectedAgentId: undefined },
+        { expectedAgentId: 'agent-456' },
       );
     });
 
@@ -373,7 +493,7 @@ describe('TerminateSessionAction', () => {
 
       const result = await terminateSessionAction.execute(mockContext, inputs);
 
-      expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', {
+      expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', 'main', {
         excludeDisabled: true,
       });
       expect(mockSessionsService.getActiveSessionForAgent).toHaveBeenCalledWith(
@@ -403,7 +523,7 @@ describe('TerminateSessionAction', () => {
 
       await terminateSessionAction.execute(mockContext, inputs);
 
-      expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', {
+      expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', 'main', {
         excludeDisabled: true,
       });
     });
@@ -414,7 +534,7 @@ describe('TerminateSessionAction', () => {
         familySlug: 'engineering',
       });
 
-      expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', {
+      expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', 'main', {
         excludeDisabled: true,
       });
       expect(mockStorage.listAgentProfiles).not.toHaveBeenCalled();
@@ -422,7 +542,12 @@ describe('TerminateSessionAction', () => {
 
     it('does not find a disabled agent by name', async () => {
       mockStorage.getAgentByName.mockImplementation(
-        async (_projectId: string, _name: string, options?: { excludeDisabled?: boolean }) => {
+        async (
+          _projectId: string,
+          _name: string,
+          _scope: unknown,
+          options?: { excludeDisabled?: boolean },
+        ) => {
           if (options?.excludeDisabled) throw new Error('Agent not found');
           return { id: 'parked-agent', name: 'Parked', projectId: 'project-789', disabled: true };
         },
@@ -546,7 +671,7 @@ describe('TerminateSessionAction', () => {
         limit: 10_000,
         offset: 0,
       });
-      expect(mockStorage.listAgents).toHaveBeenCalledWith('project-789', {
+      expect(mockStorage.listAgents).toHaveBeenCalledWith('project-789', 'main', {
         limit: 10_000,
         offset: 0,
         excludeDisabled: true,
@@ -660,7 +785,7 @@ describe('TerminateSessionAction', () => {
           source: 'subscriber',
           reason: 'user-requested',
         },
-        { expectedAgentId: undefined },
+        { expectedAgentId: 'agent-456' },
       );
       expect(result.success).toBe(true);
       const data = result.data as TerminateSessionResultData;
@@ -715,6 +840,55 @@ describe('TerminateSessionAction', () => {
       expect(mockSessionsService.terminateSession).not.toHaveBeenCalled();
     });
 
+    describe.each([
+      { origin: 'Main', trackId: null, otherTrackId: 'track-b' },
+      { origin: 'track A', trackId: 'track-a', otherTrackId: null },
+    ])('for an event on $origin', ({ trackId, otherTrackId }) => {
+      beforeEach(() => {
+        mockContext = { ...mockContext, trackId };
+        mockStorage.listStatuses.mockResolvedValue({
+          items: [makeStatus('status-review', 'Review')],
+          total: 1,
+        });
+      });
+
+      it('refuses an event session whose owner is on another track and stops nothing', async () => {
+        mockStorage.getAgent.mockResolvedValue({
+          id: 'agent-456',
+          projectId: PROJECT_ID,
+          trackId: otherTrackId,
+        });
+
+        const result = await terminateSessionAction.execute(mockContext, {
+          skipWhileEpicsInStatuses: 'Review',
+        });
+
+        expect(result).toEqual({
+          success: false,
+          retryable: false,
+          error: `Refusing to terminate event session of an agent in a different track (agentTrackId=${otherTrackId ?? 'main'}, contextTrackId=${trackId ?? 'main'})`,
+        });
+        expect(mockStorage.listProjectEpics).toHaveBeenCalledTimes(1);
+        expect(mockStorage.getAgent).toHaveBeenCalledWith('agent-456');
+        expect(mockSessionsService.terminateSession).not.toHaveBeenCalled();
+      });
+
+      it('terminates a same-track event session bound to the checked owner', async () => {
+        mockStorage.getAgent.mockResolvedValue({ id: 'agent-456', projectId: PROJECT_ID, trackId });
+
+        const result = await terminateSessionAction.execute(mockContext, {
+          skipWhileEpicsInStatuses: 'Review',
+        });
+
+        expect(result.success).toBe(true);
+        expect(mockSessionsService.terminateSession).toHaveBeenCalledWith(
+          'session-123',
+          { source: 'subscriber', reason: 'user-requested' },
+          { expectedAgentId: 'agent-456' },
+        );
+      });
+    });
+
     it('should reject when the event context has no sessionId', async () => {
       mockContext.sessionId = '';
       const inputs = {};
@@ -741,7 +915,7 @@ describe('TerminateSessionAction', () => {
           source: 'subscriber',
           reason: 'user-requested',
         },
-        { expectedAgentId: undefined },
+        { expectedAgentId: 'agent-456' },
       );
       expect(result.success).toBe(true);
       const data = result.data as TerminateSessionResultData;

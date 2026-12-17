@@ -6,11 +6,13 @@ import type {
   CreateProjectWithTemplateOptions,
   ListResult,
   ProjectListOptions,
+  ProgressProjectList,
+  ProgressProjectListOptions,
 } from '../../interfaces/storage.interface';
 import type { SynchronousTransactionCallback } from '../../db/transaction-runner';
 import type { CreateProject, Project, UpdateProject } from '../../models/domain.models';
-import { randomUUID } from 'node:crypto';
-import { asc, eq, sql } from 'drizzle-orm';
+import { createHash, randomUUID } from 'node:crypto';
+import { and, asc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import {
   ConflictError,
   StorageError,
@@ -19,22 +21,32 @@ import {
 } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import { removeProjectSlices } from '../../../settings/local/project-settings-slices';
-import { dropProviderEnvKeysOfProject } from '../helpers/storage-helpers';
 import {
+  dropProviderEnvKeysOfProject,
+  isSqliteUniqueConstraint,
+  normalizeListOptions,
+} from '../helpers/storage-helpers';
+import {
+  integrationConnections,
+  remoteProjectBindings,
   communitySkillSources,
   DEFAULT_PROJECT_WORKSPACE_ID,
   projects,
   sourceProjectEnabled,
   statuses,
 } from '../../db/schema';
-import { isSqliteUniqueConstraint } from '../helpers/storage-helpers';
+import { readAbandonedProjects } from '../helpers/host-abandoned-projects';
+import { GUEST_SESSION_PREFIX } from '../helpers/guest-session';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 
 const logger = createLogger('ProjectStorageDelegate');
 type ProjectRow = typeof projects.$inferSelect;
 
 export class ProjectStorageDelegate extends BaseStorageDelegate implements ProjectStorage {
-  constructor(context: StorageDelegateContext) {
+  constructor(
+    context: StorageDelegateContext,
+    private readonly notifyDirectory: () => undefined,
+  ) {
     super(context);
   }
 
@@ -291,9 +303,15 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
     const limit = options.limit || 100;
     const offset = options.offset || 0;
 
-    const workspaceFilter = options.workspaceId
-      ? eq(projects.workspaceId, options.workspaceId)
-      : undefined;
+    const workspaceFilter = and(
+      options.workspaceId ? eq(projects.workspaceId, options.workspaceId) : undefined,
+      options.projectIds !== undefined
+        ? inArray(
+            projects.id,
+            sql`(SELECT value FROM json_each(${JSON.stringify(options.projectIds)}))`,
+          )
+        : undefined,
+    );
     const items = await this.db
       .select()
       .from(projects)
@@ -314,6 +332,54 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
       limit,
       offset,
     };
+  }
+
+  async listProgressProjects(options: ProgressProjectListOptions): Promise<ProgressProjectList> {
+    const { workspaceId } = options;
+    const { limit, offset } = normalizeListOptions(options, { maxLimit: 100 });
+    const safeOffset = Math.min(offset, Number.MAX_SAFE_INTEGER);
+    // Only a claimed VM records abandoned projects, so on home this list is empty.
+    const abandoned = readAbandonedProjects(this.rawClient);
+    const filter = and(
+      eq(projects.isTemplate, false),
+      workspaceId ? eq(projects.workspaceId, workspaceId) : undefined,
+      options.projectIds !== undefined
+        ? inArray(
+            projects.id,
+            sql`(SELECT value FROM json_each(${JSON.stringify(options.projectIds)}))`,
+          )
+        : undefined,
+      abandoned.length
+        ? notInArray(projects.id, sql`(SELECT value FROM json_each(${JSON.stringify(abandoned)}))`)
+        : undefined,
+    );
+    const ids = this.db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(filter)
+      .orderBy(asc(projects.id))
+      .all()
+      .map(({ id }) => id);
+    const roster = createHash('sha256').update(JSON.stringify(ids)).digest('hex');
+    const page = {
+      total: ids.length,
+      roster,
+      limit: options.countOnly ? 0 : limit,
+      offset: safeOffset,
+    };
+    const slice = ids.slice(safeOffset, safeOffset + page.limit);
+    if (!slice.length) return { ...page, items: [] };
+    const items = this.db
+      .select({ id: projects.id, name: projects.name })
+      .from(projects)
+      .where(inArray(projects.id, slice))
+      .orderBy(asc(projects.id))
+      .all();
+    return { ...page, items };
+  }
+
+  async isProjectAbandoned(projectId: string): Promise<boolean> {
+    return readAbandonedProjects(this.rawClient).includes(projectId);
   }
 
   async getProjectsByIdPrefix(prefix: string): Promise<Project[]> {
@@ -366,6 +432,7 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
         data.workspaceId === undefined ? undefined : this.resolveWorkspaceIdSync(data.workspaceId);
       if (workspaceId !== undefined && workspaceId !== current.workspaceId) {
         this.ensureWorkspaceMovePreservesRelationsSync(id, workspaceId);
+        this.txRunner.afterCommit(this.notifyDirectory);
       }
 
       this.db
@@ -406,6 +473,7 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
 
   private insertProjectSync(project: Project): void {
     this.db.insert(projects).values(project).run();
+    this.txRunner.afterCommit(this.notifyDirectory);
   }
 
   private mapProject(row: ProjectRow): Project {
@@ -467,6 +535,34 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
     }
   }
 
+  assertProjectDeletable(id: string): void {
+    const projectConnection = this.db
+      .select({ id: integrationConnections.id })
+      .from(integrationConnections)
+      .where(eq(integrationConnections.projectId, id))
+      .limit(1)
+      .get();
+    if (projectConnection) {
+      throw new ConflictError('Cannot delete a project with an integration connection.', {
+        code: 'PROJECT_HAS_INTEGRATION_CONNECTIONS',
+        projectId: id,
+      });
+    }
+
+    const projectBinding = this.db
+      .select({ projectId: remoteProjectBindings.projectId })
+      .from(remoteProjectBindings)
+      .where(eq(remoteProjectBindings.projectId, id))
+      .limit(1)
+      .get();
+    if (projectBinding) {
+      throw new ConflictError('Cannot delete a project with a remote binding.', {
+        code: 'PROJECT_HAS_REMOTE_BINDING',
+        projectId: id,
+      });
+    }
+  }
+
   async deleteProject(id: string): Promise<void> {
     const {
       projects,
@@ -492,39 +588,13 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
       tags,
       statuses,
       guests,
-      integrationConnections,
-      remoteProjectBindings,
       teamMembers,
       teams,
     } = await import('../../db/schema');
     const { eq, inArray } = await import('drizzle-orm');
 
     await this.txRunner.runImmediateQueued(() => {
-      const projectConnection = this.db
-        .select({ id: integrationConnections.id })
-        .from(integrationConnections)
-        .where(eq(integrationConnections.projectId, id))
-        .limit(1)
-        .get();
-      if (projectConnection) {
-        throw new ConflictError('Cannot delete a project with an integration connection.', {
-          code: 'PROJECT_HAS_INTEGRATION_CONNECTIONS',
-          projectId: id,
-        });
-      }
-
-      const projectBinding = this.db
-        .select({ projectId: remoteProjectBindings.projectId })
-        .from(remoteProjectBindings)
-        .where(eq(remoteProjectBindings.projectId, id))
-        .limit(1)
-        .get();
-      if (projectBinding) {
-        throw new ConflictError('Cannot delete a project with a remote binding.', {
-          code: 'PROJECT_HAS_REMOTE_BINDING',
-          projectId: id,
-        });
-      }
+      this.assertProjectDeletable(id);
 
       // Manual cascade delete to handle foreign key constraints properly
       // Order matters: delete children before parents
@@ -708,6 +778,11 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
       this.db.delete(statuses).where(eq(statuses.projectId, id)).run();
 
       // 14. Guests
+      this.rawClient
+        .prepare(
+          'DELETE FROM settings WHERE key IN (SELECT ? || id FROM guests WHERE project_id = ?)',
+        )
+        .run(GUEST_SESSION_PREFIX, id);
       this.db.delete(guests).where(eq(guests.projectId, id)).run();
 
       // The project delete below cascades the provider_env_scopes rows; keys
@@ -717,6 +792,7 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
       // 15. Delete the project and its settings slices
       this.db.delete(projects).where(eq(projects.id, id)).run();
       removeProjectSlices(this.rawClient, id);
+      this.txRunner.afterCommit(this.notifyDirectory);
     });
 
     logger.info({ projectId: id }, 'Deleted project and all related records');

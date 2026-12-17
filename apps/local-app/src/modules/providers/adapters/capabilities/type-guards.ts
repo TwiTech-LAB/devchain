@@ -31,6 +31,7 @@ export type { TranscriptDiscoveryCapability } from './transcript-discovery.capab
 export type { SessionCommandCapability } from './session-command.capability';
 export type {
   CreateSessionSavePointInput,
+  ForkResumeInput,
   PrepareSessionForkLaunchInput,
   ProviderSessionTranscript,
   SessionForkCapability,
@@ -173,6 +174,15 @@ export function isTranscriptDiscoveryCapable(
   adapter: ProviderAdapter,
 ): adapter is ProviderAdapter & TranscriptDiscoveryCapability {
   return 'transcriptDiscoveryStrategy' in adapter;
+}
+
+/** The provider writes its transcript only after a turn ends (for example Devin). */
+export function transcriptAppearsAfterTurn(adapter: ProviderAdapter | undefined): boolean {
+  return (
+    adapter !== undefined &&
+    isTranscriptDiscoveryCapable(adapter) &&
+    adapter.transcriptAppearsAfterTurn === true
+  );
 }
 
 export function isSessionCommandCapable(

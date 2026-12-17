@@ -83,10 +83,20 @@ function EpicStateProbe() {
   );
 }
 
-function renderBoard(path: string) {
+function renderBoard(path: string, board?: 'default' | 'filters') {
+  const entry = board
+    ? {
+        pathname: '/board',
+        search: path.slice('/board'.length),
+        state: {
+          trackEntry: { projectId: 'project-1', board, implicitMain: true },
+          unrelated: true,
+        },
+      }
+    : path;
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(
-    <MemoryRouter initialEntries={[path]}>
+    <MemoryRouter initialEntries={[entry]}>
       <QueryClientProvider client={queryClient}>
         <RuntimeProvider>
           <Routes>
@@ -137,8 +147,8 @@ describe('BoardPage stored source batch read', () => {
       if (url.startsWith('/api/epics?parentId=')) {
         return { ok: true, json: async () => ({ items: [epicFixture('child-1')] }) } as Response;
       }
-      if (url.endsWith('/sub-epics/counts')) {
-        return { ok: true, json: async () => ({}) } as Response;
+      if (url.endsWith('/sub-epics/counts/batch')) {
+        return { ok: true, json: async () => ({ items: [] }) } as Response;
       }
       if (url === '/api/epics/external-sources/batch') {
         return {
@@ -222,7 +232,7 @@ describe('BoardPage stored source batch read', () => {
   });
 
   it('seeds the exact native Board URL as return state when opening epic details', async () => {
-    renderBoard('/board?st=s1&pg=2');
+    renderBoard('/board?st=s1&pg=2', 'default');
 
     // Root-epic titles toggle the parent filter; Enter on the card group is
     // the documented open-details path. Waiting for the sourced note first
@@ -233,18 +243,24 @@ describe('BoardPage stored source batch read', () => {
 
     expect(await screen.findByTestId('epic-probe-path')).toHaveTextContent('/epics/root-1');
     expect(screen.getByTestId('epic-probe-state')).toHaveTextContent(
-      JSON.stringify({ boardReturnUrl: '/board?st=s1&pg=2' }),
+      JSON.stringify({
+        boardReturnUrl: '/board?st=s1&pg=2',
+        boardReturnEntry: { projectId: 'project-1', board: 'default' },
+      }),
     );
   });
 
   it('seeds the same exact Board URL as return state when editing from the list view', async () => {
-    renderBoard('/board?v=list&st=s1');
+    renderBoard('/board?v=list&st=s1', 'filters');
 
     fireEvent.click(await screen.findByRole('button', { name: 'More actions' }));
 
     expect(await screen.findByTestId('epic-probe-path')).toHaveTextContent('/epics/root-1?edit=1');
     expect(screen.getByTestId('epic-probe-state')).toHaveTextContent(
-      JSON.stringify({ boardReturnUrl: '/board?v=list&st=s1' }),
+      JSON.stringify({
+        boardReturnUrl: '/board?v=list&st=s1',
+        boardReturnEntry: { projectId: 'project-1', board: 'filters' },
+      }),
     );
   });
 });

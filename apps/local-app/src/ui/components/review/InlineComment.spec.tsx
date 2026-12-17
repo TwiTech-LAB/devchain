@@ -7,6 +7,7 @@ import {
   InlineCommentWidget,
   NewCommentForm,
 } from './InlineComment';
+import { ReviewHold } from './ReviewHold';
 import type { ReviewComment } from '@/ui/lib/reviews';
 
 // Test wrapper for components that need QueryClient
@@ -170,14 +171,24 @@ describe('InlineCommentWidget', () => {
 
   it('calls onReply when submitting reply', async () => {
     const onReply = jest.fn().mockResolvedValue(undefined);
-    render(<InlineCommentWidget comments={[baseComment]} onReply={onReply} />);
+    const widget = (held: boolean) => (
+      <ReviewHold.Provider value={held ? {} : null}>
+        <InlineCommentWidget comments={[baseComment]} onReply={onReply} />
+      </ReviewHold.Provider>
+    );
+    const { rerender } = render(widget(false));
 
     await userEvent.click(screen.getByRole('button', { name: /reply/i }));
-    await userEvent.type(screen.getByPlaceholderText('Write a reply...'), 'My reply');
-
-    // Find and click the submit Reply button (not the one that opens input)
-    const buttons = screen.getAllByRole('button', { name: /reply/i });
-    await userEvent.click(buttons[buttons.length - 1]);
+    const draft = screen.getByPlaceholderText('Write a reply...');
+    await userEvent.type(draft, 'My ');
+    rerender(widget(true));
+    await userEvent.keyboard('reply');
+    const submit = screen.getByRole('button', { name: 'Reply' });
+    expect(submit).toBeDisabled();
+    expect(draft).toHaveFocus();
+    expect(onReply).not.toHaveBeenCalled();
+    rerender(widget(false));
+    await userEvent.click(submit);
 
     await waitFor(() => {
       expect(onReply).toHaveBeenCalledWith('My reply');
@@ -206,6 +217,34 @@ describe('NewCommentForm', () => {
     onSubmit: jest.fn(),
     onCancel: jest.fn(),
   };
+
+  it.each([undefined, 't1'])(
+    'offers agents for scope %s before a review exists',
+    async (trackId) => {
+      const originalFetch = global.fetch;
+      try {
+        global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+          const id = new URL(String(input), 'http://localhost').searchParams.get('track');
+          return {
+            ok: true,
+            json: async () => ({
+              items: [{ id: 'a1', name: id === 't1' ? 'Track agent' : 'Main agent' }],
+            }),
+          } as Response;
+        });
+        render(<NewCommentForm {...defaultProps} trackId={trackId} />, {
+          wrapper: createWrapper(),
+        });
+        expect(
+          await screen.findByRole('button', {
+            name: trackId ? 'Assign to Track agent' : 'Assign to Main agent',
+          }),
+        ).toBeInTheDocument();
+      } finally {
+        global.fetch = originalFetch;
+      }
+    },
+  );
 
   it('shows comment context and controls: renders form with line info', () => {
     render(<NewCommentForm {...defaultProps} />, { wrapper: createWrapper() });

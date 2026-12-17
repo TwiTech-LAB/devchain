@@ -2,9 +2,10 @@ import type { SessionsController } from '@/modules/sessions/controllers/sessions
 import type { EpicsController } from '@/modules/epics/controllers/epics.controller';
 import type { EpicCommentsController } from '@/modules/epics/controllers/epic-comments.controller';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { statusQueries } from '@/ui/lib/statuses';
+import type { Epic as BoardEpic } from '@/ui/types';
 import { agentQueries } from '@/ui/lib/agents';
 import { useToast } from '../hooks/use-toast';
 import { getErrorMessage } from '@/ui/lib/toast-helpers';
@@ -15,14 +16,14 @@ import { useIntegrationAvailability } from '@/ui/hooks/useIntegrationAvailabilit
 import { useEpicExternalSources } from '@/ui/hooks/useEpicExternalSources';
 import { epicExternalSourceQueryKeys } from '@/ui/lib/external-my-work';
 import type { ExternalTaskSourceSummary } from '@/modules/external-integrations/models/external-provider.models';
-import { epicDetailQueryKey, useEpicDetailSync } from '@/ui/hooks/useEpicDetailSync';
+import {
+  epicDetailQueryKey,
+  subEpicsQueryKey,
+  useEpicDetailSync,
+} from '@/ui/hooks/useEpicDetailSync';
 import { externalBoardProviderLabel } from '@/ui/lib/external-board';
 import { resolveSkillSlugs } from '@/ui/lib/skills';
-import {
-  boardReturnUrlFromState,
-  externalLinkedTaskState,
-  hasInAppHistoryBack,
-} from '@/ui/lib/external-board';
+import { useBoardReturn } from '@/ui/hooks/board/useBoardReturn';
 import { useTerminalWindowManager } from '@/ui/terminal-windows';
 import { useEpicTimeDetail } from '@/ui/hooks/useEpicTimeDetail';
 import { boardCacheKeys } from '@/ui/lib/board-cache';
@@ -84,20 +85,8 @@ import {
 // SessionFreeze: flip to true to re-enable the Launch Session UI on epic detail.
 const EPIC_LAUNCH_ENABLED = false;
 
-interface Epic {
-  id: string;
-  projectId: string;
-  title: string;
-  description: string | null;
-  statusId: string;
-  version: number;
-  parentId: string | null;
-  agentId: string | null;
-  createdBy: string | null;
-  tags: string[];
+interface Epic extends BoardEpic {
   skillsRequired: string[] | null;
-  createdAt: string;
-  updatedAt: string;
 }
 
 interface EpicComment {
@@ -513,11 +502,13 @@ function EpicRouteWindow({
 }
 
 export function EpicDetailPage() {
-  const { id } = useParams<{ id: string }>();
+  const { id: routeId } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const boardReturnUrl = boardReturnUrlFromState(useLocation().state);
   const { toast } = useToast();
-  const { selectedProject } = useSelectedProject();
+  const selection = useSelectedProject();
+  const { selectedProject } = selection;
+  const { boardReturnState, boardUnavailable, close } = useBoardReturn(selection);
+  const id = boardUnavailable ? undefined : routeId;
   const openTerminalWindow = useTerminalWindowManager();
   const queryClient = useQueryClient();
   const apiFetch = useFetchFactory();
@@ -575,7 +566,7 @@ export function EpicDetailPage() {
   const visibleTags = useMemo(() => epic?.tags ?? [], [epic?.tags]);
 
   const { data: agentsData } = useQuery({
-    ...agentQueries.list(apiFetch, epic?.projectId),
+    ...agentQueries.list(apiFetch, epic?.projectId, epic?.trackId ?? 'main'),
     enabled: !!epic?.projectId,
   });
 
@@ -592,7 +583,7 @@ export function EpicDetailPage() {
 
   // SubEpics data for SubEpicsBoard
   const { data: subEpicsData, isLoading: subEpicsLoading } = useQuery({
-    queryKey: ['sub-epics', epic?.id],
+    queryKey: subEpicsQueryKey(epic?.id),
     queryFn: () => fetchSubEpics(epic!.id, apiFetch),
     enabled: !!epic?.id,
   });
@@ -843,7 +834,7 @@ export function EpicDetailPage() {
         apiFetch,
       ),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['sub-epics', epic?.id] });
+      queryClient.invalidateQueries({ queryKey: subEpicsQueryKey(epic?.id) });
       queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
       toast({
         title: 'Sub-epic created',
@@ -862,7 +853,7 @@ export function EpicDetailPage() {
   const deleteSubEpicMutation = useMutation({
     mutationFn: (subEpicId: string) => deleteEpic(subEpicId, apiFetch),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['sub-epics', epic?.id] });
+      queryClient.invalidateQueries({ queryKey: subEpicsQueryKey(epic?.id) });
       queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
       toast({
         title: 'Sub-epic deleted',
@@ -885,7 +876,7 @@ export function EpicDetailPage() {
       return updateEpicRequest(subEpicId, { agentId, version: subEpic.version }, apiFetch);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['sub-epics', epic?.id] });
+      queryClient.invalidateQueries({ queryKey: subEpicsQueryKey(epic?.id) });
       queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
     },
     onError: (error: Error) => {
@@ -997,31 +988,16 @@ export function EpicDetailPage() {
     if (content && event.target instanceof Node && content.contains(event.target)) return;
     event.preventDefault();
   };
-  // Close order: a validated /board return URL with replace, then in-app
-  // history back, then the /board entry itself — a direct or reloaded deep
-  // link has no in-app entry to return to.
-  const closeWindow = () => {
-    if (boardReturnUrl !== null) {
-      navigate(boardReturnUrl, { replace: true });
-      return;
-    }
-    if (hasInAppHistoryBack()) {
-      navigate(-1);
-      return;
-    }
-    navigate('/board', { replace: true });
-  };
   // Storage orders sources by creation time, so items[0] is the canonical
   // link; while unsourced, loading, failed, or integration-denied it is null
   // and no empty switcher renders.
   const firstSource = externalSources.data?.items?.[0] ?? null;
-  const switchState = boardReturnUrl !== null ? externalLinkedTaskState(boardReturnUrl) : undefined;
   const taskViewNav = firstSource ? (
     <EpicTaskViewNav
       epicId={id!}
       provider={firstSource.provider}
       activeView="devchain"
-      boardReturnState={switchState}
+      boardReturnState={boardReturnState}
     />
   ) : null;
   const renderWindow = (title: string, description: string, body: ReactNode) => (
@@ -1030,12 +1006,20 @@ export function EpicDetailPage() {
       description={description}
       contentRef={routeWindowContentRef}
       onEscapeKeyDown={guardRouteWindowEscape}
-      onDismiss={closeWindow}
+      onDismiss={close}
       nav={taskViewNav}
     >
       {body}
     </EpicRouteWindow>
   );
+
+  if (boardUnavailable) {
+    return renderWindow(
+      'Epic unavailable',
+      'The original Board project is unavailable.',
+      <p>This epic is unavailable in the current project. Close it to return to the Board.</p>,
+    );
+  }
 
   if (!id) {
     return renderWindow(
@@ -1309,7 +1293,10 @@ export function EpicDetailPage() {
           {/* Agent Assignment - inline dropdown */}
           {agents.length > 0 && (
             <Select value={epic.agentId ?? 'none'} onValueChange={handleAgentChange}>
-              <SelectTrigger className="h-auto w-auto border-0 p-0 shadow-none focus:ring-0 focus:ring-offset-0 [&>svg:last-child]:hidden">
+              <SelectTrigger
+                aria-label="Assignee"
+                className="h-auto w-auto border-0 p-0 shadow-none focus:ring-0 focus:ring-offset-0 [&>svg:last-child]:hidden"
+              >
                 <span className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors cursor-pointer">
                   <User className="h-4 w-4" />
                   <span>

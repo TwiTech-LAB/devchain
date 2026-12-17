@@ -1,4 +1,5 @@
 import { Controller, Get, Inject, Param, ParseUUIDPipe } from '@nestjs/common';
+import { ApiContract } from '../../common/http/api-contract';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { STORAGE_SERVICE, type ProjectStorage } from '../storage/interfaces/storage.interface';
 import { projectRepository } from '../file-sync/project-repository';
@@ -14,6 +15,12 @@ export class ConnectChoicesController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'projects.get-connect-choices',
+    summary: 'Get the last VM and Docker choices and local Git presence for a project.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Read the project’s last Connect target and Docker toggle' })
   @ApiResponse({ status: 200, description: 'Remembered VM and Docker toggle, or initial defaults' })
   @ApiResponse({ status: 404, description: 'Project not found' })

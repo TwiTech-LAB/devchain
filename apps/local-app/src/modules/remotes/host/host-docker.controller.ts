@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import {
   BadRequestException,
   Body,
@@ -51,6 +52,10 @@ function bodyStream(request: FastifyRequest): Readable {
 
 /** LAN-only host boundary. Settings carry Env; neither payloads nor raw engine failures are logged. */
 @ApiTags('Host Docker')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Coordinates Docker workloads and data transfer between home and a VM.',
+})
 @Controller('api/host/docker')
 export class HostDockerController {
   constructor(private readonly docker: HostDockerService) {}

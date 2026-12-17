@@ -1,5 +1,14 @@
 const fs = require("node:fs");
 
+function waitForGate(path, timeoutMessage) {
+  const deadline = Date.now() + 10000;
+  const signal = new Int32Array(new SharedArrayBuffer(4));
+  while (!fs.existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(timeoutMessage);
+    Atomics.wait(signal, 0, 0, 10);
+  }
+}
+
 const options = JSON.parse(process.argv[2]);
 const clockFile = process.env.QUEUE_TEST_CLOCK_FILE;
 if (clockFile) {
@@ -15,19 +24,32 @@ if (gate) {
     if (!intercepted && file === process.env.QUEUE_TEST_OWNER_FILE) {
       intercepted = true;
       fs.writeFileSync(`${gate}.read`, data);
-      const deadline = Date.now() + 10000;
-      while (!fs.existsSync(gate)) {
-        if (Date.now() > deadline)
-          throw new Error("Timed out waiting for the stale-owner read gate");
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
-      }
+      waitForGate(gate, "Timed out waiting for the stale-owner read gate");
     }
     return data;
   };
 }
 
-const { runExclusive, runCommand } = require("../../lib/exclusive-run");
-const run = options.unlocked ? runCommand : runExclusive;
+const pauseGate = process.env.QUEUE_TEST_PAUSE_GATE;
+if (pauseGate) {
+  const processes = require("node:child_process");
+  const spawn = processes.spawn;
+  processes.spawn = function (...args) {
+    const child = spawn(...args);
+    fs.writeFileSync(pauseGate + ".pid", String(child.pid));
+    waitForGate(pauseGate, "Launch gate timed out");
+    return child;
+  };
+}
+
+const {
+  runExclusive,
+  runCommand,
+  runScheduled,
+} = require("../../lib/exclusive-run");
+let run = runExclusive;
+if (options.mode) run = runScheduled;
+else if (options.unlocked) run = runCommand;
 run(options)
   .then((code) => {
     process.exitCode = code;

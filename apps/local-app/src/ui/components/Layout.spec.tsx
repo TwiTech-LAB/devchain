@@ -1,13 +1,17 @@
 import React from 'react';
-import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { OperatorMcpConfig } from '@/modules/operator-mcp/operator-mcp-access.service';
+import { SettingsPage } from '@/ui/pages/SettingsPage';
 
 const mockSetSelectedWorkspaceId = jest.fn();
 let mockProjectSelection: Record<string, unknown> = {};
 let mockTerminalWindows: Array<{ id: string; sessionId: string }> = [];
 const mockCloseWindow = jest.fn();
+const mockSocketOn = jest.fn<void, [string, (frame: unknown) => void]>();
+const mockToast = jest.fn();
 let mockDockProps: { onSessionsChange: (sessions: unknown[]) => void } | undefined;
 
 // Polyfill window.matchMedia
@@ -32,7 +36,7 @@ jest.mock('../hooks/useAppSocket', () => ({
 jest.mock('../lib/socket', () => ({
   getAppSocket: jest.fn(() => ({
     connected: true,
-    on: jest.fn(),
+    on: mockSocketOn,
     off: jest.fn(),
     emit: jest.fn(),
   })),
@@ -79,7 +83,7 @@ jest.mock('../hooks/useProjectSelection', () => ({
 }));
 
 jest.mock('../hooks/use-toast', () => ({
-  useToast: () => ({ toasts: [], toast: jest.fn(), dismiss: jest.fn() }),
+  useToast: () => ({ toasts: [], toast: mockToast, dismiss: jest.fn() }),
 }));
 
 jest.mock('../lib/preflight', () => ({
@@ -130,25 +134,188 @@ import { holdRollback } from '../lib/rollback-holds';
 // The agent-request modal has its own spec; these suites mock fetch with other shapes.
 jest.mock('@/ui/pages/vault/VaultRequestModal', () => ({ VaultRequestModal: () => null }));
 
-function renderLayout(initialPath: string) {
+const pendingHelpersUrl = '/api/operator-mcp/helpers/pending';
+
+function renderLayout(
+  initialPath: string,
+  fetchOperatorMcp?: typeof fetch,
+  content: React.ReactNode = <div>page content</div>,
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  global.fetch = jest.fn().mockResolvedValue({
-    ok: true,
-    json: async () => ({}),
-  }) as jest.Mock;
+  global.fetch = jest.fn(async (input, init) => {
+    if (String(input).startsWith('/api/operator-mcp/') && fetchOperatorMcp) {
+      return fetchOperatorMcp(input, init);
+    }
+    return {
+      ok: true,
+      json: async () => (input === pendingHelpersUrl ? [] : {}),
+    } as Response;
+  });
 
   const tree = () => (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[initialPath]}>
-        <Layout>
-          <div>page content</div>
-        </Layout>
+        <Layout>{content}</Layout>
       </MemoryRouter>
     </QueryClientProvider>
   );
   const view = render(tree());
   return { ...view, rerenderLayout: () => view.rerender(tree()) };
 }
+
+describe('Operator MCP helper approvals', () => {
+  const pendingId = 'c65e5fe4-a00d-403b-bdad-7a4ec8fe2cb9';
+  const receiveHelperFrame = (type: string) => {
+    act(() => {
+      for (const [event, listener] of mockSocketOn.mock.calls) {
+        if (event === 'message') listener({ topic: 'operator-helpers', type, payload: {} });
+      }
+    });
+  };
+
+  it.each([
+    ['Approve', 'approve', 204],
+    ['Deny', 'deny', 204],
+    ['Approve', 'approve', 409],
+  ] as const)(
+    'handles %s (%s) with HTTP %d after a socket update',
+    async (button, action, status) => {
+      mockSocketOn.mockClear();
+      mockToast.mockClear();
+      const now = Date.now();
+      const request = {
+        pendingId,
+        label: 'Build workstation',
+        clientIp: '192.0.2.42',
+        createdAt: now,
+        expiresAt: now + 60_000,
+        safetyCode: '845 317',
+      };
+      let pending: (typeof request)[] = [];
+      const fetchHelpers = jest.fn(async (_input, init) => {
+        if (init?.method === 'POST') {
+          pending = [];
+          return { ok: status === 204, status, json: async () => ({}) } as Response;
+        }
+        return { ok: true, json: async () => pending } as Response;
+      });
+      renderLayout('/projects', fetchHelpers);
+      await waitFor(() =>
+        expect(fetchHelpers).toHaveBeenCalledWith(pendingHelpersUrl, expect.anything()),
+      );
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+      pending = [request];
+      receiveHelperFrame('pending');
+
+      const dialog = within(
+        await screen.findByRole('dialog', { name: 'Approve Operator MCP helper?' }),
+      );
+      expect(dialog.getByText('Label reported by the machine')).toBeVisible();
+      expect(dialog.getByText(request.label)).toBeVisible();
+      expect(dialog.getByText(request.clientIp)).toBeVisible();
+      expect(dialog.getByText(request.safetyCode)).toBeVisible();
+      expect(dialog.getByText(new Date(now).toLocaleString())).toHaveAttribute(
+        'datetime',
+        new Date(now).toISOString(),
+      );
+      expect(
+        dialog.getByText(
+          'This helper gets Operator MCP access to every project on home and its VMs.',
+        ),
+      ).toBeVisible();
+
+      fireEvent.click(dialog.getByRole('button', { name: button }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+      expect(fetchHelpers).toHaveBeenCalledWith(`${pendingHelpersUrl}/${pendingId}/${action}`, {
+        method: 'POST',
+      });
+      if (status === 409) expect(mockToast).toHaveBeenCalledWith({ title: 'Already decided' });
+    },
+  );
+
+  // Layout owns socket updates and dismissal, while Settings owns the resume switch.
+  it('updates the approved helpers list when another browser resolves or revokes access', async () => {
+    mockSocketOn.mockClear();
+    const config: OperatorMcpConfig = {
+      localEnabled: true,
+      remoteEnabled: false,
+      confirmDestructive: true,
+      hasToken: false,
+      tokenCreatedAt: null,
+      claimedHost: false,
+      publicEnabled: false,
+      tokenAccessEnabled: false,
+      publicStoppedAt: null,
+      publicAllowlist: [],
+      publicLastConnection: null,
+      hasPublicLink: false,
+      hasApprovedHelpers: false,
+      publicEnableBlocker: null,
+      publicStatus: 'off',
+      publicUrlBase: null,
+      publicVersion: null,
+      publicProgressSupported: false,
+      publicFallbackSupported: null,
+      publicPublishState: 'pending',
+      publicVmStatuses: [],
+    };
+    const helper = {
+      kid: '1a2b3c4d'.repeat(4),
+      label: 'Build workstation',
+      approvedAt: '2026-02-01T10:20:30.000Z',
+      lastSeenAt: '2026-02-02T10:20:30.000Z',
+    };
+    let approved: (typeof helper)[] = [];
+    const now = Date.now();
+    const request = {
+      pendingId,
+      label: helper.label,
+      safetyCode: '845 317',
+      createdAt: now,
+      expiresAt: now + 60_000,
+    };
+    let pending = [request];
+    renderLayout(
+      '/settings?section=system&tab=operator-mcp&mcp=public',
+      async (input) =>
+        ({
+          ok: true,
+          json: async () => {
+            if (input === '/api/operator-mcp/config')
+              return { ...config, hasApprovedHelpers: approved.length > 0 };
+            if (input === pendingHelpersUrl) return pending;
+            if (input === '/api/operator-mcp/helpers') return approved;
+            return [];
+          },
+        }) as Response,
+      <SettingsPage />,
+    );
+    fireEvent.keyDown(await screen.findByRole('dialog'), { key: 'Escape' });
+    const disclosure = await screen.findByRole('button', {
+      name: /End-to-end encrypted access.*1 pending request/,
+    });
+    expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+    const toggle = screen.getByRole('switch', { name: 'Public access' });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(disclosure);
+    expect(await screen.findByText(request.safetyCode)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    expect(screen.getByText('No approved helpers.')).toBeVisible();
+    pending = [];
+    approved = [helper];
+    receiveHelperFrame('resolved');
+    expect(await screen.findByText(helper.label)).toBeVisible();
+    await waitFor(() => expect(toggle).toHaveAccessibleDescription(/resume encrypted access only/));
+    expect(disclosure).not.toHaveAccessibleName(/pending request/);
+    expect(screen.queryByText(request.safetyCode)).not.toBeInTheDocument();
+    approved = [];
+    receiveHelperFrame('revoked');
+    await waitFor(() => expect(toggle).toHaveAccessibleDescription(/create a public link/));
+    expect(await screen.findByText('No approved helpers.')).toBeVisible();
+    expect(screen.queryByText(helper.label)).not.toBeInTheDocument();
+  });
+});
 
 describe('Layout nav-item active state', () => {
   beforeEach(() => {

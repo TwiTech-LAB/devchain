@@ -13,12 +13,15 @@ import { AlertTriangle } from 'lucide-react';
 interface ConfirmDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onKeyDown?: React.KeyboardEventHandler<HTMLDivElement>;
   onCloseAutoFocus?: (event: Event) => void;
   onConfirm: () => void;
   title: string;
   description: string | ReactNode;
   confirmText?: string;
-  cancelText?: string;
+  wrapText?: boolean;
+  cancelText?: string | null;
+  closeOnConfirm?: boolean;
   variant?: 'default' | 'destructive';
   loading?: boolean;
   /** Blocks only the confirm action (for example while context loads); Cancel stays available. */
@@ -30,12 +33,15 @@ interface ConfirmDialogProps {
 export function ConfirmDialog({
   open,
   onOpenChange,
+  onKeyDown,
   onCloseAutoFocus,
   onConfirm,
   title,
   description,
   confirmText = 'Confirm',
+  wrapText,
   cancelText = 'Cancel',
+  closeOnConfirm = true,
   variant = 'default',
   loading = false,
   confirmDisabled = false,
@@ -43,14 +49,18 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const handleConfirm = () => {
     onConfirm();
-    if (!loading) {
+    if (closeOnConfirm && !loading) {
       onOpenChange(false);
     }
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
+      <DialogContent
+        onKeyDown={onKeyDown}
+        onCloseAutoFocus={onCloseAutoFocus}
+        className={wrapText ? '[overflow-wrap:anywhere]' : undefined}
+      >
         <DialogHeader>
           <div className="flex items-center gap-3">
             {variant === 'destructive' && (
@@ -64,10 +74,17 @@ export function ConfirmDialog({
         </DialogHeader>
         {children}
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={loading}>
-            {cancelText}
-          </Button>
-          <Button variant={variant} onClick={handleConfirm} disabled={loading || confirmDisabled}>
+          {cancelText !== null && (
+            <Button variant="outline" onClick={() => onOpenChange(false)} disabled={loading}>
+              {cancelText}
+            </Button>
+          )}
+          <Button
+            variant={variant}
+            className={wrapText ? 'h-auto min-h-10 whitespace-normal' : undefined}
+            onClick={handleConfirm}
+            disabled={loading || confirmDisabled}
+          >
             {loading ? 'Processing...' : confirmText}
           </Button>
         </DialogFooter>

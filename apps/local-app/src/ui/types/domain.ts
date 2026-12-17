@@ -9,6 +9,7 @@ export type { Status } from '@/ui/lib/statuses';
 export interface Epic {
   id: string;
   projectId: string;
+  trackId?: string | null;
   title: string;
   description: string | null;
   statusId: string;

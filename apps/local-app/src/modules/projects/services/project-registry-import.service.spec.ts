@@ -4,6 +4,7 @@ import { ProjectRegistryImportService } from './project-registry-import.service'
 import { ProjectsService } from './projects.service';
 
 const input = {
+  vaultAccess: 'apply' as const,
   slug: 'template-1',
   version: '1.0.0',
   projectName: 'Project 1',
@@ -78,6 +79,7 @@ describe('ProjectRegistryImportService', () => {
         description: input.projectDescription,
         rootPath: input.rootPath,
         workspaceId: input.workspaceId,
+        vaultAccess: input.vaultAccess,
       },
       {
         content: cachedTemplate.content,

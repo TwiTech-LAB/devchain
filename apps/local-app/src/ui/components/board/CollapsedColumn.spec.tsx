@@ -154,7 +154,10 @@ describe('CollapsedColumn interaction contract', () => {
   it('expands on Enter and Space and adds on + from the column keyboard target', () => {
     const props = renderColumn([createEpic()]);
     const column = screen.getByRole('button', { name: /Todo column \(1 epic\)/ });
-    expect(column).toHaveAttribute('data-board-drop-status-id', status.id);
+    expect(column.closest('[data-board-drop-status-id]')).toHaveAttribute(
+      'data-board-drop-status-id',
+      status.id,
+    );
     expect(fireEvent.dragOver(column)).toBe(true);
 
     column.focus();

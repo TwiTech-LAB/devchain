@@ -72,7 +72,7 @@ export function TerminalSection() {
                 onValueChange={(value) => setTerminalInputMode((value as 'form' | 'tty') || 'form')}
                 disabled={updateTerminalMutation.isPending}
               >
-                <SelectTrigger id="terminal-input-mode" className="w-72">
+                <SelectTrigger id="terminal-input-mode" className="w-72 max-w-full">
                   <SelectValue placeholder="Select input mode" />
                 </SelectTrigger>
                 <SelectContent>

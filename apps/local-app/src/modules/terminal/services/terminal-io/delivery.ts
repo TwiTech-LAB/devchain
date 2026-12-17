@@ -1,3 +1,6 @@
+import { tmuxPaneTarget } from './types';
+import { TTY_COMMAND_TIMEOUT_MS } from './tmux-control-client';
+import { isAuthoritativeMissingTmuxResponse } from './lifecycle';
 import type { ProcessExecutor } from '../process-executor/process-executor.port';
 import type {
   SessionTarget,
@@ -11,8 +14,8 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { providerTraits } from '../../../providers/adapters/provider-traits';
 import type { ProviderTraits } from '../../../providers/provider-traits.types';
-import { captureHistory, captureStrict } from './capture';
-import { readForegroundState } from './foreground';
+import { captureHistory, captureStrict, GUEST_IDENTITY, parseGuestPane } from './capture';
+import { readForegroundState, type ForegroundFailure, type ForegroundState } from './foreground';
 import { generateDeliveryNonce } from '../../../../common/delivery-nonce';
 import { FOLLOW_NOTE } from '../../../../common/follow-note';
 import { createLogger } from '../../../../common/logging/logger';
@@ -37,7 +40,18 @@ interface PreparedBuffer {
   readonly name: string;
 }
 
-export type ForegroundCheck = () => Promise<void>;
+export type ForegroundStage =
+  | 'entry'
+  | 'pre_keys'
+  | 'paste'
+  | 'follow_note'
+  | 'submit'
+  | 'submit_retry'
+  | 'resubmit'
+  | 'escape'
+  | 'fallback_submit'
+  | 'composer_paste'
+  | 'composer_submit';
 // False when a human gave DevChain input to the pane after the delivery took the pane lock.
 export type SubmitGuard = () => boolean;
 
@@ -116,14 +130,79 @@ async function loadBuffer(
   }
 }
 
+class GuestPane implements PinnedPane {
+  inputPossible = false;
+
+  constructor(
+    readonly name: string,
+    readonly paneId: string,
+    readonly sessionIdentity: string,
+    readonly panePid: string,
+  ) {}
+}
+
+class GuestWriteRefused extends Error {}
+
+function tmuxKeyArgument(value: string): string {
+  // The legacy tmux command parser treats a trailing semicolon as a
+  // command separator even in a quoted argument.
+  if (value.endsWith(';') || value.includes('\0')) throw new Error('Invalid guest key');
+  return "'" + value.replaceAll("'", "'\"'\"'") + "'";
+}
+
+async function writeGuestPane(
+  executor: ProcessExecutor,
+  pane: GuestPane,
+  command: string,
+): Promise<void> {
+  // The comparison and the write run on one server connection. A new
+  // server at the same socket may already have recycled the pane number.
+  const identity = [pane.sessionIdentity, pane.paneId, pane.panePid, pane.name].join(' ');
+  const earlierInput = pane.inputPossible;
+  pane.inputPossible = true;
+  const result = await executor.run({
+    argv: [
+      'tmux',
+      'if-shell',
+      '-F',
+      '-t',
+      pane.paneId,
+      '#{==:' + GUEST_IDENTITY + ',' + identity + '}',
+      command + ' ; display-message -p guest-written',
+      'display-message -p guest-refused',
+    ],
+    mode: 'pipe',
+  });
+  if (result.success && result.exitCode === 0 && !result.timedOut && !result.truncated) {
+    if (result.stdout === 'guest-written\n') return;
+    if (result.stdout === 'guest-refused\n') {
+      // The refusal excludes only this write. A prior paste or pre-key can still be present.
+      pane.inputPossible = earlierInput;
+      throw new GuestWriteRefused('Guest pane changed during delivery');
+    }
+  }
+  throw new Error('Guest pane write was not confirmed');
+}
+
 async function pasteBuffer(
   executor: ProcessExecutor,
   bufferName: string,
-  sessionName: string,
+  target: SessionTarget | PinnedPane,
   signal?: AbortSignal,
+  { deleteAfter = false } = {},
 ): Promise<void> {
+  if (target instanceof GuestPane)
+    return writeGuestPane(executor, target, `paste-buffer -b ${bufferName} -t ${target.paneId}`);
   const result = await executor.run({
-    argv: ['tmux', 'paste-buffer', '-b', bufferName, '-t', sessionName],
+    argv: [
+      'tmux',
+      'paste-buffer',
+      ...(deleteAfter ? ['-d'] : []),
+      '-b',
+      bufferName,
+      '-t',
+      tmuxPaneTarget(target),
+    ],
     mode: 'pipe',
     signal,
   });
@@ -148,11 +227,19 @@ async function sendKeys(
   executor: ProcessExecutor,
   target: SessionTarget,
   keys: readonly string[],
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!keys.length) return;
+  if (target instanceof GuestPane)
+    return writeGuestPane(
+      executor,
+      target,
+      `send-keys -t ${target.paneId} ${keys.map(tmuxKeyArgument).join(' ')}`,
+    );
   const result = await executor.run({
-    argv: ['tmux', 'send-keys', '-t', `=${target.name}:`, ...keys],
+    argv: ['tmux', 'send-keys', '-t', tmuxPaneTarget(target), ...keys],
     mode: 'pipe',
+    signal,
   });
   if (!result.success) {
     throw new Error(`Failed to send keys to "${target.name}": ${result.stderr}`);
@@ -160,6 +247,14 @@ async function sendKeys(
 }
 
 // Provider (`/compact`) and shell (`!git status`) commands would absorb the note.
+export function startsWithCommand(text: string): boolean {
+  return /^\s*[/!]/.test(text);
+}
+
+export function isSubmission(keys: readonly string[]): boolean {
+  return keys.length === 1 && (keys[0] === 'Enter' || keys[0] === 'C-m');
+}
+
 function shouldTypeFollowNote(
   text: string,
   options: { followNote?: boolean; bracketed: boolean; submitKeys: readonly string[] },
@@ -168,7 +263,7 @@ function shouldTypeFollowNote(
     options.followNote === true &&
     options.bracketed &&
     options.submitKeys.length > 0 &&
-    !/^\s*[/!]/.test(text)
+    !startsWithCommand(text)
   );
 }
 
@@ -176,9 +271,10 @@ async function typeFollowNote(
   executor: ProcessExecutor,
   target: SessionTarget,
   postPasteDelayMs: number,
-  foregroundCheck?: ForegroundCheck,
+  guard?: DeliveryGuard,
 ): Promise<void> {
-  await foregroundCheck?.();
+  await guard?.check('follow_note');
+  guard?.authorize('follow_note');
   try {
     await sendKeys(executor, target, ['-l', '--', FOLLOW_NOTE]);
   } catch {
@@ -191,18 +287,22 @@ async function sendSubmitKeysWithRetry(
   executor: ProcessExecutor,
   target: SessionTarget,
   keys: readonly string[],
-  foregroundCheck?: ForegroundCheck,
+  guard?: DeliveryGuard,
   firstWriteChecked = false,
 ): Promise<void> {
   if (keys.length === 0) return;
-  if (!firstWriteChecked) await foregroundCheck?.();
+  if (!firstWriteChecked) await guard?.check('submit');
+  guard?.authorize(firstWriteChecked ? 'resubmit' : 'submit');
   try {
     await sendKeys(executor, target, keys);
-  } catch {
+  } catch (error) {
+    if (guard?.humanPrompt || guard?.guest || guard?.nonReplayable) throw error;
     await new Promise((r) => setTimeout(r, 150));
-    await foregroundCheck?.();
+    await guard?.check('submit_retry');
+    guard?.authorize('submit_retry');
     await sendKeys(executor, target, keys);
   }
+  guard?.recordSubmission(keys);
 }
 
 // The input box is the last line that starts with the marker, through the end of the capture.
@@ -228,7 +328,7 @@ async function resubmitIfStillInInputBox(
   executor: ProcessExecutor,
   target: SessionTarget,
   options: { marker: string; nonce?: string; submitKeys: readonly string[] },
-  foregroundCheck?: ForegroundCheck,
+  guard?: DeliveryGuard,
   submitGuard?: SubmitGuard,
 ): Promise<void> {
   const startedAt = Date.now();
@@ -243,7 +343,7 @@ async function resubmitIfStillInInputBox(
   }
 
   try {
-    await foregroundCheck?.();
+    await guard?.check('resubmit');
     if (submitGuard && !submitGuard()) return;
   } catch {
     return;
@@ -257,7 +357,7 @@ async function resubmitIfStillInInputBox(
   };
   logger.warn(logContext, 'Message still in the input box after submit; submitting once more');
   try {
-    await sendSubmitKeysWithRetry(executor, target, options.submitKeys, foregroundCheck, true);
+    await sendSubmitKeysWithRetry(executor, target, options.submitKeys, guard, true);
   } catch (error) {
     logger.warn(
       { ...logContext, error: error instanceof Error ? error.message : String(error) },
@@ -268,7 +368,7 @@ async function resubmitIfStillInInputBox(
 
 async function pasteAndSubmit(
   executor: ProcessExecutor,
-  target: SessionTarget,
+  target: SessionTarget | PinnedPane,
   text: string,
   options: {
     bracketed: boolean;
@@ -279,44 +379,45 @@ async function pasteAndSubmit(
     confirm: boolean;
     nonce?: string;
     confirmTimeoutMs: number;
-    confirmationBaseline?: ConfirmationBaseline;
-    preparedBuffer?: PreparedBuffer;
     followNote?: boolean;
-    firstWriteChecked?: boolean;
+    baselineAfterPreKeys?: boolean;
     inputPromptMarker?: string;
   },
-  foregroundCheck?: ForegroundCheck,
+  guard?: DeliveryGuard,
   submitGuard?: SubmitGuard,
 ): Promise<{ method?: 'nonce' | 'paste_indicator' | 'paste_changed' }> {
   // Set while a tmux buffer exists that this call must delete on failure.
-  let pendingBuffer = options.preparedBuffer;
-  let firstWriteChecked = options.firstWriteChecked === true;
+  let pendingBuffer: PreparedBuffer | undefined;
+  let baseline: ConfirmationBaseline | undefined;
   try {
     if (options.preKeys?.length) {
-      if (!firstWriteChecked) await foregroundCheck?.();
-      firstWriteChecked = false;
+      if (guard?.prepareBeforeKeys) {
+        if (options.confirm && options.nonce && !options.baselineAfterPreKeys)
+          baseline = await captureConfirmationBaseline(executor, target);
+        pendingBuffer = await prepareBuffer(executor, target, text, options.bracketed);
+      }
+      await guard?.check('pre_keys');
+      guard?.authorize('pre_keys');
       await sendKeys(executor, target, options.preKeys);
       if (options.preDelayMs && options.preDelayMs > 0) {
         await new Promise((r) => setTimeout(r, options.preDelayMs));
       }
     }
 
-    let baseline: string | undefined;
-    if (options.confirm && options.nonce) {
-      if (options.confirmationBaseline) {
-        baseline = options.confirmationBaseline.output;
-      } else {
-        const baselineResult = await captureStrict(executor, target, CONFIRM_TAIL_LINES);
-        if (baselineResult.ok) {
-          baseline = baselineResult.output;
-        }
-      }
-    }
-
+    if (options.confirm && options.nonce)
+      baseline ??= await captureConfirmationBaseline(executor, target);
     pendingBuffer ??= await prepareBuffer(executor, target, text, options.bracketed);
 
-    if (!firstWriteChecked) await foregroundCheck?.();
-    await pasteBuffer(executor, pendingBuffer.name, target.name);
+    await guard?.check('paste');
+    const priorPaste = guard?.pastePossible;
+    guard?.authorize('paste');
+    try {
+      await pasteBuffer(executor, pendingBuffer.name, target);
+    } catch (error) {
+      // Only a definitive refusal proves this attempt could not have pasted.
+      if (guard && !priorPaste && error instanceof GuestWriteRefused) guard.pastePossible = false;
+      throw error;
+    }
     await deleteBuffer(executor, pendingBuffer.name);
     pendingBuffer = undefined;
 
@@ -326,7 +427,7 @@ async function pasteAndSubmit(
         executor,
         target,
         options.nonce,
-        baseline,
+        baseline?.output,
         options.confirmTimeoutMs,
       );
 
@@ -345,15 +446,15 @@ async function pasteAndSubmit(
     }
 
     if (shouldTypeFollowNote(text, options)) {
-      await typeFollowNote(executor, target, options.postPasteDelayMs, foregroundCheck);
+      await typeFollowNote(executor, target, options.postPasteDelayMs, guard);
     }
-    await sendSubmitKeysWithRetry(executor, target, options.submitKeys, foregroundCheck);
-    if (options.inputPromptMarker && options.submitKeys.length > 0) {
+    await sendSubmitKeysWithRetry(executor, target, options.submitKeys, guard);
+    if (!guard?.humanPrompt && options.inputPromptMarker && options.submitKeys.length > 0) {
       await resubmitIfStillInInputBox(
         executor,
         target,
         { marker: options.inputPromptMarker, nonce: options.nonce, submitKeys: options.submitKeys },
-        foregroundCheck,
+        guard,
         submitGuard,
       );
     }
@@ -361,10 +462,33 @@ async function pasteAndSubmit(
     return { method };
   } catch (error) {
     if (pendingBuffer) {
-      await deleteBuffer(executor, pendingBuffer.name);
+      await deleteBuffer(executor, pendingBuffer.name).catch(() => undefined);
     }
     throw error;
   }
+}
+
+function bufferContent(target: SessionTarget, text: string, bracketed: boolean) {
+  const prepared = text.replace(/\r?\n/g, '\r');
+  const payload = bracketed ? `\x1b[200~${prepared}\x1b[201~` : prepared;
+  const safeSession = target.name.replace(/[^a-zA-Z0-9_.-]/g, '');
+  const name = `devchain-${safeSession}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+
+  return { name, payload };
+}
+
+export function ttyPasteCommands(
+  executor: ProcessExecutor,
+  target: SessionTarget,
+  text: string,
+): Record<'load' | 'paste' | 'remove', (signal: AbortSignal) => Promise<void>> {
+  const { name, payload } = bufferContent(target, text, false);
+  return {
+    load: (signal) => loadBuffer(executor, name, payload, signal),
+    // tmux deletes the buffer when it runs the paste, also if DevChain stops before cleanup.
+    paste: (signal) => pasteBuffer(executor, name, target, signal, { deleteAfter: true }),
+    remove: (signal) => deleteBuffer(executor, name, signal).catch(() => undefined),
+  };
 }
 
 async function prepareBuffer(
@@ -374,11 +498,7 @@ async function prepareBuffer(
   bracketed: boolean,
   signal?: AbortSignal,
 ): Promise<PreparedBuffer> {
-  const prepared = text.replace(/\r?\n/g, '\r');
-  const payload = bracketed ? `\x1b[200~${prepared}\x1b[201~` : prepared;
-  const safeSession = target.name.replace(/[^a-zA-Z0-9_.-]/g, '');
-  const name = `devchain-${safeSession}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-
+  const { name, payload } = bufferContent(target, text, bracketed);
   try {
     await loadBuffer(executor, name, payload, signal);
   } catch (error) {
@@ -426,7 +546,51 @@ export function draftChipCount(
 
 export type ComposerGuard = (paneId?: string) => void;
 
-async function resolveComposerPane(
+// tmux may return a successful but empty display for an absent exact target.
+// The server PID distinguishes immediate restarts with recycled session and pane IDs.
+export async function resolveGuestPane(
+  executor: ProcessExecutor,
+  target: SessionTarget | PinnedPane,
+  signal: AbortSignal,
+): Promise<GuestPane> {
+  const pane = await observeGuestPane(executor, target, signal);
+  if (!pane) throw new Error('Guest pane is unavailable');
+  return pane;
+}
+
+// Only health checks may follow an apparent absence with an exact has-session.
+export async function observeGuestPane(
+  executor: ProcessExecutor,
+  target: SessionTarget | PinnedPane,
+  signal: AbortSignal,
+): Promise<GuestPane | null> {
+  const started = performance.now();
+  const result = await executor.run({
+    argv: ['tmux', 'display-message', '-p', '-t', tmuxPaneTarget(target), GUEST_IDENTITY],
+    mode: 'pipe',
+    signal,
+  });
+  signal.throwIfAborted();
+  if (performance.now() - started >= TTY_COMMAND_TIMEOUT_MS || result.timedOut || result.truncated)
+    throw new Error('Guest pane is unavailable');
+  // tmux 3.4 can return only the server PID and five empty fields. Older
+  // versions report a missing session on stderr instead.
+  if (
+    isAuthoritativeMissingTmuxResponse(result, target) ||
+    (result.success &&
+      result.exitCode === 0 &&
+      !result.stderr &&
+      /^[1-9]\d* {5}\n?$/.test(result.stdout))
+  )
+    return null;
+  const pane = parseGuestPane(result.stdout.replace(/\n$/, ''), target);
+  if (!result.success || result.exitCode !== 0 || !pane) {
+    throw new Error('Guest pane is unavailable');
+  }
+  return new GuestPane(target.name, pane.paneId, pane.sessionIdentity, pane.panePid);
+}
+
+export async function resolveInputPane(
   executor: ProcessExecutor,
   target: SessionTarget,
   signal: AbortSignal,
@@ -452,11 +616,11 @@ async function pasteComposerBuffer(
 ): Promise<'delivered' | 'uncertain'> {
   const buffer = await prepareBuffer(executor, pane, text, true, signal);
   try {
-    await requireForegroundProgram(executor, pane, signal);
+    await requireForegroundProgram(executor, pane, signal, 'composer_paste');
     signal.throwIfAborted();
     assertCurrent(pane.paneId);
     try {
-      await pasteBuffer(executor, buffer.name, pane.paneId, signal);
+      await pasteBuffer(executor, buffer.name, pane, signal);
       return 'delivered';
     } catch {
       return 'uncertain';
@@ -473,7 +637,7 @@ export async function pasteDraftText(
   assertCurrent: ComposerGuard,
   signal: AbortSignal,
 ): Promise<'delivered' | 'uncertain'> {
-  const pane = await resolveComposerPane(executor, target, signal);
+  const pane = await resolveInputPane(executor, target, signal);
   const result = await pasteComposerBuffer(executor, pane, text, assertCurrent, signal);
   if (result === 'delivered')
     await delay(DEFAULT_POST_PASTE_DELAY_MS, undefined, { signal }).catch(() => undefined);
@@ -487,8 +651,8 @@ export async function submitDraft(
   invalidate: () => void,
   signal: AbortSignal,
 ): Promise<'submitted' | 'uncertain'> {
-  const pane = await resolveComposerPane(executor, target, signal);
-  await requireForegroundProgram(executor, pane, signal);
+  const pane = await resolveInputPane(executor, target, signal);
+  await requireForegroundProgram(executor, pane, signal, 'composer_submit');
   signal.throwIfAborted();
   assertCurrent(pane.paneId);
   try {
@@ -521,7 +685,7 @@ export async function pasteDraftImage(
     traits.fileUrlForEscapedImagePath && /["\\]/.test(path)
       ? pathToFileURL(path).href.replace(/'/g, '%27')
       : path.replace(/["\\]/g, '\\$&');
-  const pane = await resolveComposerPane(executor, target, signal);
+  const pane = await resolveInputPane(executor, target, signal);
   const capture = (signal: AbortSignal) =>
     captureHistory(executor, pane, 0, false, { joinWrappedLines: true, signal });
   const filename = basename(path);
@@ -564,21 +728,220 @@ export class PasteNotConfirmedError extends Error {
   }
 }
 
+export class InterruptedPasteError extends Error {
+  constructor() {
+    super('No input was sent for this message. Inspect earlier input in the pane before retrying.');
+    this.name = 'InterruptedPasteError';
+  }
+}
+
 export class ShellForegroundError extends Error {
-  constructor(readonly sessionName: string) {
-    super(`The CLI is not running in session "${sessionName}"; automated delivery refused`);
+  constructor(
+    readonly sessionName: string,
+    readonly stage: ForegroundStage = 'entry',
+    readonly attempt = 1,
+    readonly writePossible = false,
+  ) {
+    super('The CLI is not running in the foreground. The original shell is active.');
     this.name = 'ShellForegroundError';
   }
+}
+
+export class ForegroundUnavailableError extends Error {
+  constructor(
+    readonly failure: ForegroundFailure,
+    readonly stage: ForegroundStage = 'entry',
+    readonly attempt = 1,
+    readonly writePossible = false,
+  ) {
+    super('Cannot verify the foreground program. Automated delivery refused.');
+    this.name = 'ForegroundUnavailableError';
+  }
+}
+
+export function isForegroundRefusal(
+  error: unknown,
+): error is ShellForegroundError | ForegroundUnavailableError {
+  return error instanceof ShellForegroundError || error instanceof ForegroundUnavailableError;
 }
 
 export async function requireForegroundProgram(
   executor: ProcessExecutor,
   target: SessionTarget | PinnedPane,
   signal?: AbortSignal,
+  stage: ForegroundStage = 'entry',
+  attempt = 1,
 ): Promise<void> {
   const foreground = await readForegroundState(executor, target, signal);
-  if (!foreground || foreground.shellInFront) {
-    throw new ShellForegroundError(target.name);
+  verifyForeground(target, foreground, stage, attempt, false);
+}
+
+function verifyForeground(
+  target: SessionTarget,
+  foreground: ForegroundState,
+  stage: ForegroundStage,
+  attempt: number,
+  writePossible: boolean,
+): void {
+  if (foreground.kind === 'unavailable') {
+    logger.warn({ ...foreground, stage, attempt, writePossible }, 'Foreground check unavailable');
+    throw new ForegroundUnavailableError(foreground, stage, attempt, writePossible);
+  }
+  if (foreground.kind === 'shell') {
+    logger.warn({ stage, attempt, writePossible }, 'Original shell in foreground');
+    throw new ShellForegroundError(target.name, stage, attempt, writePossible);
+  }
+}
+
+function waitForRecovery(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 150);
+    signal.addEventListener('abort', finish, { once: true });
+    if (signal.aborted) finish();
+  });
+}
+
+/** One instance spans FIFO entry, paste attempts and any later submit checks. */
+export class DeliveryGuard {
+  private observed?: PinnedPane & { pid: number };
+  private retried = false;
+  private attempt = 1;
+  writePossible = false;
+  pastePossible = false;
+  submitted = false;
+  submitKeysSucceeded = false;
+
+  recordSubmission(keys: readonly string[]): void {
+    if (keys.length) this.submitKeysSucceeded = true;
+    if (isSubmission(keys)) this.submitted = true;
+  }
+
+  constructor(
+    private readonly executor: ProcessExecutor,
+    private readonly target: SessionTarget | PinnedPane,
+    private readonly options: Omit<DeliveryOptions, 'agentId'>,
+    private readonly onStart?: () => void,
+    private readonly lifetime?: AbortSignal,
+    private readonly assertPaneAvailable?: (paneId?: string) => void,
+    private readonly verifyGuest?: () => Promise<void>,
+  ) {}
+
+  get guest(): boolean {
+    return this.verifyGuest !== undefined;
+  }
+
+  get nonReplayable(): boolean {
+    return !!this.options.authorizeNonReplayableWrite;
+  }
+
+  get humanPrompt(): boolean {
+    return this.options.humanPrompt === true;
+  }
+
+  get prepareBeforeKeys(): boolean {
+    return Boolean(this.options.firstMutationGuard || this.options.protectedDelivery);
+  }
+
+  // Keep checking the session's active pane, but never let tmux resolve the
+  // session name again when executing an already authorized write.
+  get destination(): SessionTarget | PinnedPane {
+    return this.observed ?? this.target;
+  }
+
+  get paneId(): string | undefined {
+    const pane = this.destination;
+    return 'paneId' in pane ? pane.paneId : undefined;
+  }
+
+  private assertCurrent(stage: ForegroundStage): void {
+    const protection = this.options.protectedDelivery;
+    if (!protection) {
+      this.lifetime?.throwIfAborted();
+      return;
+    }
+    const cancelled = protection.signal.aborted;
+    if (!cancelled && protection.isCurrent(this.writePossible)) return;
+    verifyForeground(
+      this.target,
+      {
+        kind: 'unavailable',
+        step: 'tmux',
+        reason: cancelled ? 'cancelled' : 'target_changed',
+        elapsedMs: 0,
+      },
+      stage,
+      this.attempt,
+      this.writePossible,
+    );
+  }
+
+  async check(stage: ForegroundStage): Promise<void> {
+    if (this.options.requireForegroundProgram === false) {
+      this.assertCurrent(stage);
+      if (stage === 'entry') this.assertPaneAvailable?.(this.paneId);
+      else if (this.verifyGuest) await this.verifyGuest();
+      return;
+    }
+    const protection = this.options.protectedDelivery;
+    const read = () =>
+      readForegroundState(
+        this.executor,
+        this.target,
+        protection?.signal,
+        this.humanPrompt
+          ? undefined
+          : (pid, paneId) => {
+              // Keep the first tmux identity even when the following ps read fails.
+              this.observed ??= { name: this.target.name, paneId, pid };
+              if (this.observed.pid !== pid || this.observed.paneId !== paneId) return false;
+              if (protection && !protection.isCurrent(this.writePossible)) return false;
+              if (stage === 'entry') this.assertPaneAvailable?.(paneId);
+              return true;
+            },
+      );
+    this.attempt = 1;
+    this.assertCurrent(stage);
+    let state = await read();
+    if (
+      protection &&
+      protection.allowRecovery !== false &&
+      !this.retried &&
+      !this.writePossible &&
+      state.kind === 'unavailable' &&
+      (state.reason === 'timeout' || state.reason === 'failed_start')
+    ) {
+      this.assertCurrent(stage);
+      this.retried = true;
+      logger.warn(
+        { ...state, stage, attempt: this.attempt, writePossible: false },
+        'Retrying foreground check',
+      );
+      await waitForRecovery(protection.signal);
+      this.assertCurrent(stage);
+      this.attempt = 2;
+      state = await read();
+    }
+    if (state.kind !== 'unavailable' || state.reason !== 'cancelled') this.assertCurrent(stage);
+    verifyForeground(this.target, state, stage, this.attempt, this.writePossible);
+    if (this.options.authorizeNonReplayableWrite) await this.options.authorizeNonReplayableWrite();
+  }
+
+  /** Call in the same synchronous turn as dispatch, even if the command may fail. */
+  authorize(stage: ForegroundStage): void {
+    this.assertCurrent(stage);
+    if (!this.writePossible) {
+      if (this.options.firstMutationGuard && !this.options.firstMutationGuard()) {
+        throw new DeliveryRefusedError(this.target.name);
+      }
+      this.writePossible = true;
+      this.onStart?.();
+    }
+    if (stage === 'paste') this.pastePossible = true;
   }
 }
 
@@ -608,71 +971,17 @@ async function captureConfirmationBaseline(
   return { output: result.ok ? result.output : undefined };
 }
 
-/**
- * Does every await that a guarded delivery needs before its first pane write. The caller runs
- * the guard right after this resolves and then writes with no await in between. With
- * `baselineAfterPreKeys` and pre-keys, the first write is a pre-key and `pasteAndSubmit` reads
- * the confirmation baseline after them, as an unguarded delivery does.
- */
-async function prepareGuardedFirstWrite(
-  executor: ProcessExecutor,
-  target: SessionTarget,
-  text: string,
-  options: {
-    bracketed: boolean;
-    confirm: boolean;
-    preKeys?: readonly string[];
-    baselineAfterPreKeys: boolean;
-  },
-  foregroundCheck?: ForegroundCheck,
-): Promise<{ preparedBuffer: PreparedBuffer; confirmationBaseline?: ConfirmationBaseline }> {
-  const confirmationBaseline =
-    options.confirm && !(options.baselineAfterPreKeys && options.preKeys?.length)
-      ? await captureConfirmationBaseline(executor, target)
-      : undefined;
-  const preparedBuffer = await prepareBuffer(executor, target, text, options.bracketed);
-  try {
-    await foregroundCheck?.();
-  } catch (error) {
-    await deleteBuffer(executor, preparedBuffer.name);
-    throw error;
-  }
-  return { preparedBuffer, confirmationBaseline };
-}
-
-function deliverWithFirstMutationGuard(
+export async function deliver(
   executor: ProcessExecutor,
   gap: SendGap,
   target: SessionTarget,
   text: string,
   options: DeliveryOptions,
-  firstMutationGuard: undefined,
-  foregroundCheck?: ForegroundCheck,
+  guard: DeliveryGuard,
   submitGuard?: SubmitGuard,
-): Promise<DeliveryResult>;
-function deliverWithFirstMutationGuard(
-  executor: ProcessExecutor,
-  gap: SendGap,
-  target: SessionTarget,
-  text: string,
-  options: DeliveryOptions,
-  firstMutationGuard: () => boolean,
-  foregroundCheck?: ForegroundCheck,
-  submitGuard?: SubmitGuard,
-  baselineAfterPreKeys?: boolean,
-): Promise<GuardedDeliveryResult>;
-async function deliverWithFirstMutationGuard(
-  executor: ProcessExecutor,
-  gap: SendGap,
-  target: SessionTarget,
-  text: string,
-  options: DeliveryOptions,
-  firstMutationGuard: (() => boolean) | undefined,
-  foregroundCheck?: ForegroundCheck,
-  submitGuard?: SubmitGuard,
-  baselineAfterPreKeys = false,
-): Promise<GuardedDeliveryResult> {
-  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+  baselineAfterPreKeys = true,
+): Promise<DeliveryResult> {
+  const maxAttempts = options.failureNotice ? 1 : (options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
   const submitKeys = options.submitKeys ?? ['Enter'];
   const bracketed = options.bracketed ?? true;
   const postPasteDelayMs = clampDelay(options.postPasteDelayMs, DEFAULT_POST_PASTE_DELAY_MS);
@@ -686,22 +995,6 @@ async function deliverWithFirstMutationGuard(
     const textWithNonce = `${text}\n[MsgId:${lastNonce}]`;
 
     await gap.ensureGap(options.agentId);
-
-    let confirmationBaseline: ConfirmationBaseline | undefined;
-    let preparedBuffer: PreparedBuffer | undefined;
-    if (attempt === 0 && firstMutationGuard) {
-      ({ preparedBuffer, confirmationBaseline } = await prepareGuardedFirstWrite(
-        executor,
-        target,
-        textWithNonce,
-        { bracketed, confirm, preKeys: options.preKeys, baselineAfterPreKeys },
-        foregroundCheck,
-      ));
-      if (!firstMutationGuard()) {
-        await deleteBuffer(executor, preparedBuffer.name);
-        return { deferred: 'human_draft' };
-      }
-    }
 
     try {
       const result = await pasteAndSubmit(
@@ -717,21 +1010,22 @@ async function deliverWithFirstMutationGuard(
           confirm,
           nonce: lastNonce,
           confirmTimeoutMs,
-          confirmationBaseline,
-          preparedBuffer,
+          baselineAfterPreKeys,
           followNote: options.followNote,
-          // Prepared input lets the synchronous mutation fence protect the already-checked first write.
-          firstWriteChecked: attempt === 0 && Boolean(firstMutationGuard),
           inputPromptMarker: options.inputPromptMarker,
         },
-        foregroundCheck,
+        guard,
         submitGuard,
       );
 
-      return { confirmed: true, nonce: lastNonce, retryCount: attempt, method: result.method };
+      const confirmed = !options.failureNotice || !confirm || result.method !== undefined;
+      return { confirmed, nonce: lastNonce, retryCount: attempt, method: result.method };
     } catch (error) {
-      if (error instanceof PasteNotConfirmedError && attempt < maxAttempts - 1) {
-        await foregroundCheck?.();
+      if (options.authorizeNonReplayableWrite || !(error instanceof PasteNotConfirmedError))
+        throw error;
+      if (attempt < maxAttempts - 1) {
+        await guard.check('escape');
+        guard.authorize('escape');
         try {
           await sendKeys(executor, target, ['Escape']);
         } catch {}
@@ -739,55 +1033,21 @@ async function deliverWithFirstMutationGuard(
         continue;
       }
 
-      if (error instanceof PasteNotConfirmedError) {
-        if (submitKeys.length > 0) await foregroundCheck?.();
-        try {
-          await sendKeys(executor, target, submitKeys);
-        } catch {}
-        return { confirmed: false, nonce: lastNonce, retryCount: attempt };
+      if (submitKeys.length > 0) {
+        await guard.check('fallback_submit');
+        guard.authorize('fallback_submit');
       }
-
-      throw error;
+      try {
+        await sendKeys(executor, target, submitKeys);
+        guard.recordSubmission(submitKeys);
+      } catch (submitError) {
+        if (options.failureNotice) throw submitError;
+      }
+      return { confirmed: false, nonce: lastNonce, retryCount: attempt };
     }
   }
 
   return { confirmed: false, nonce: lastNonce, retryCount: maxAttempts - 1 };
-}
-
-export async function deliver(
-  executor: ProcessExecutor,
-  gap: SendGap,
-  target: SessionTarget,
-  text: string,
-  options: DeliveryOptions,
-  foregroundCheck?: ForegroundCheck,
-  submitGuard?: SubmitGuard,
-): Promise<DeliveryResult> {
-  if (!options.firstMutationGuard) {
-    return deliverWithFirstMutationGuard(
-      executor,
-      gap,
-      target,
-      text,
-      options,
-      undefined,
-      foregroundCheck,
-      submitGuard,
-    );
-  }
-  const result = await deliverWithFirstMutationGuard(
-    executor,
-    gap,
-    target,
-    text,
-    options,
-    options.firstMutationGuard,
-    foregroundCheck,
-    submitGuard,
-    true,
-  );
-  if ('deferred' in result) throw new DeliveryRefusedError(target.name);
-  return result;
 }
 
 export async function deliverGuarded(
@@ -796,20 +1056,15 @@ export async function deliverGuarded(
   target: SessionTarget,
   text: string,
   options: DeliveryOptions,
-  firstMutationGuard: () => boolean,
-  foregroundCheck?: ForegroundCheck,
+  guard: DeliveryGuard,
   submitGuard?: SubmitGuard,
 ): Promise<GuardedDeliveryResult> {
-  return deliverWithFirstMutationGuard(
-    executor,
-    gap,
-    target,
-    text,
-    options,
-    firstMutationGuard,
-    foregroundCheck,
-    submitGuard,
-  );
+  try {
+    return await deliver(executor, gap, target, text, options, guard, submitGuard, false);
+  } catch (error) {
+    if (error instanceof DeliveryRefusedError) return { deferred: 'human_draft' };
+    throw error;
+  }
 }
 
 export async function deliverImmediate(
@@ -817,7 +1072,7 @@ export async function deliverImmediate(
   target: SessionTarget,
   text: string,
   options: Omit<DeliveryOptions, 'agentId'>,
-  foregroundCheck?: ForegroundCheck,
+  guard?: DeliveryGuard,
   submitGuard?: SubmitGuard,
 ): Promise<DeliveryResult> {
   const submitKeys = options.submitKeys ?? ['Enter'];
@@ -828,21 +1083,6 @@ export async function deliverImmediate(
 
   const nonce = generateDeliveryNonce();
   const textWithNonce = confirm ? `${text}\n[MsgId:${nonce}]` : text;
-
-  let prepared: Awaited<ReturnType<typeof prepareGuardedFirstWrite>> | undefined;
-  if (options.firstMutationGuard) {
-    prepared = await prepareGuardedFirstWrite(
-      executor,
-      target,
-      textWithNonce,
-      { bracketed, confirm, preKeys: options.preKeys, baselineAfterPreKeys: true },
-      foregroundCheck,
-    );
-    if (!options.firstMutationGuard()) {
-      await deleteBuffer(executor, prepared.preparedBuffer.name);
-      throw new DeliveryRefusedError(target.name);
-    }
-  }
 
   const result = await pasteAndSubmit(
     executor,
@@ -859,12 +1099,9 @@ export async function deliverImmediate(
       confirmTimeoutMs,
       followNote: options.followNote,
       inputPromptMarker: options.inputPromptMarker,
-      preparedBuffer: prepared?.preparedBuffer,
-      confirmationBaseline: prepared?.confirmationBaseline,
-      // The guard above already ran the foreground check for the first write.
-      firstWriteChecked: prepared !== undefined,
+      baselineAfterPreKeys: true,
     },
-    foregroundCheck,
+    guard,
     submitGuard,
   );
 
@@ -875,6 +1112,7 @@ export async function sendControl(
   executor: ProcessExecutor,
   target: SessionTarget,
   keys: readonly string[],
+  signal?: AbortSignal,
 ): Promise<void> {
-  await sendKeys(executor, target, keys);
+  await sendKeys(executor, target, keys, signal);
 }

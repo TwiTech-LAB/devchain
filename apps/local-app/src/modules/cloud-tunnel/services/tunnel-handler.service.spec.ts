@@ -72,8 +72,11 @@ describe('TunnelHandlerService', () => {
       deviceStoreStub,
       pairingStub,
       broadcasterStub,
+      {} as never,
     );
   const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
+  const TRACK_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const track = { id: TRACK_ID, projectId: PROJECT_ID };
   const STATUS_ID = '22222222-2222-4222-8222-222222222222';
   const STATUS_ID_2 = '12121212-1212-4212-8212-121212121212';
   const OTHER_PROJECT_ID = '33333333-3333-4333-8333-333333333333';
@@ -210,6 +213,31 @@ describe('TunnelHandlerService', () => {
     additiveChunkField: 'preserved',
   });
 
+  it('lists every track status in one read and omits checkout details', async () => {
+    const tracks = ['creating', 'active', 'removing', 'failed'].map((status, index) => ({
+      id: `00000000-0000-4000-8000-00000000000${index}`,
+      name: `Track ${index}`,
+      slug: `track-${index}`,
+      status,
+      ownerAgentId: status === 'active' ? AGENT_ID : null,
+    }));
+    const listTracks = jest
+      .fn()
+      .mockResolvedValue(
+        tracks.map((track) => ({ ...track, projectId: PROJECT_ID, branch: 'private' })),
+      );
+    const response = await buildHandler({ listTracks }).handle({
+      jsonrpc: '2.0',
+      id: 'tracks',
+      method: 'board.listTracks',
+      params: { projectId: PROJECT_ID },
+    });
+
+    expect(response.result).toEqual(tracks);
+    expect(listTracks).toHaveBeenCalledTimes(1);
+    expect(listTracks).toHaveBeenCalledWith(PROJECT_ID);
+  });
+
   it('returns mobile board DTOs and uses parent-only project counts for status counts', async () => {
     const storage = {
       listProjects: jest.fn().mockResolvedValue({
@@ -253,6 +281,7 @@ describe('TunnelHandlerService', () => {
     });
 
     expect(storage.listProjectEpics).toHaveBeenCalledWith(PROJECT_ID, {
+      trackScope: 'main',
       statusId: STATUS_ID,
       parentOnly: true,
       limit: 1,
@@ -348,7 +377,7 @@ describe('TunnelHandlerService', () => {
         params: { projectId: PROJECT_ID, operationId: OPERATION_ID },
       },
       { method: 'chat.getAgentStatus', seam: 'chat', params: agent },
-      { method: 'chat.listPendingAskQuestions', seam: 'chat', params: session },
+      { method: 'chat.listPendingAskQuestions', seam: 'chat', params: session, context: true },
       { method: 'chat.listSessions', seam: 'chat', params: agent },
       { method: 'chat.deleteSessionRecord', seam: 'chat', params: session },
       { method: 'chat.renameSession', seam: 'chat', params: { ...session, name: 'Renamed' } },
@@ -507,10 +536,13 @@ describe('TunnelHandlerService', () => {
           : null,
     } as unknown as ProjectWriteGate;
 
-    function makeService(storage: Record<string, jest.Mock>): TunnelHandlerService {
+    function makeService(
+      storage: Record<string, jest.Mock>,
+      chat: MobileChatRpcService = mobileChat,
+    ): TunnelHandlerService {
       return new TunnelHandlerService(
         storage,
-        mobileChat,
+        chat,
         mobileBoard,
         mobileViewport,
         {} as E2eeTrustService,
@@ -520,6 +552,7 @@ describe('TunnelHandlerService', () => {
         deviceStoreStub,
         pairingStub,
         broadcasterStub,
+        {} as never,
         undefined,
         admission,
       );
@@ -561,6 +594,12 @@ describe('TunnelHandlerService', () => {
     ];
     const notFoundCases: NotFoundCase[] = [
       [
+        'board.listTracks',
+        { projectId: BOUND_PROJECT_ID },
+        () => ({ listTracks: jest.fn() }),
+        (storage) => expect(storage.listTracks).not.toHaveBeenCalled(),
+      ],
+      [
         'board.listStatuses',
         { projectId: BOUND_PROJECT_ID },
         () => ({ listStatuses: jest.fn() }),
@@ -574,7 +613,7 @@ describe('TunnelHandlerService', () => {
       ],
       [
         'board.listEpicsByStatus',
-        { statusId: STATUS_ID },
+        { statusId: STATUS_ID, trackId: TRACK_ID },
         () => ({
           getStatus: jest.fn().mockResolvedValue({ id: STATUS_ID, projectId: BOUND_PROJECT_ID }),
           listEpicsByStatus: jest.fn(),
@@ -613,6 +652,31 @@ describe('TunnelHandlerService', () => {
           error: { code: -32603, data: { code: 'not_found' } },
         });
         assertNoMirrorRead(storage);
+      },
+    );
+
+    // This PC's mirror of a bound project has no sessions and no team changes from the VM.
+    it.each(['chat.listAgents', 'chat.listTeams'])(
+      '%s refuses a track of a bound project, keeps the Main read and answers on the owner',
+      async (method) => {
+        const roster = jest.fn().mockResolvedValue([]);
+        const chat = { listAgents: roster, listTeams: roster } as unknown as MobileChatRpcService;
+        const service = makeService({}, chat);
+        const call = (params: Record<string, unknown>) =>
+          service.handle({ jsonrpc: '2.0', id: 'roster', method, params });
+
+        await expect(
+          call({ projectId: BOUND_PROJECT_ID, trackId: TRACK_ID }),
+        ).resolves.toMatchObject({ error: { code: -32603, data: { code: 'not_found' } } });
+        expect(roster).not.toHaveBeenCalled();
+
+        await expect(call({ projectId: BOUND_PROJECT_ID })).resolves.toMatchObject({ result: [] });
+        expect(roster).toHaveBeenCalledTimes(1);
+
+        await expect(call({ projectId: PROJECT_ID, trackId: TRACK_ID })).resolves.toMatchObject({
+          result: [],
+        });
+        expect(roster).toHaveBeenLastCalledWith({ projectId: PROJECT_ID, trackId: TRACK_ID });
       },
     );
 
@@ -678,6 +742,103 @@ describe('TunnelHandlerService', () => {
     });
   });
 
+  it.each([
+    ['board.listStatuses', { projectId: PROJECT_ID }],
+    ['board.listParentEpics', { projectId: PROJECT_ID }],
+    ['board.listParentEpicsByStatus', { projectId: PROJECT_ID, statusId: STATUS_ID }],
+    ['board.listEpicsByStatus', { statusId: STATUS_ID }],
+  ] as const)(
+    '%s reports a missing track instead of falling back to Main',
+    async (method, params) => {
+      const service = buildHandler({
+        getStatus: jest.fn().mockResolvedValue({ projectId: PROJECT_ID }),
+        getTrack: jest.fn().mockRejectedValue(new NotFoundError('Track', TRACK_ID)),
+      });
+      await expect(
+        service.handle({
+          jsonrpc: '2.0',
+          id: 'missing',
+          method,
+          params: { ...params, trackId: TRACK_ID },
+        }),
+      ).resolves.toMatchObject({
+        error: { data: { details: { code: 'TRACK_NOT_FOUND' } } },
+      });
+    },
+  );
+
+  it.each([
+    ['board.getEpicDetail', { epicId: EPIC_ID }],
+    ['board.listParentChildren', { parentId: EPIC_ID }],
+  ] as const)('%s refuses a conflicting project ID', async (method, params) => {
+    const service = buildHandler({
+      getEpic: jest
+        .fn()
+        .mockResolvedValue(makeEpic({ projectId: OTHER_PROJECT_ID, trackId: TRACK_ID })),
+    });
+    await expect(
+      service.handle({
+        jsonrpc: '2.0',
+        id: 'foreign',
+        method,
+        params: { ...params, projectId: PROJECT_ID },
+      }),
+    ).resolves.toMatchObject({ error: { data: { code: 'not_found' } } });
+  });
+
+  it('counts parent epics for each status in the requested track', async () => {
+    const service = buildHandler({
+      getTrack: jest.fn().mockResolvedValue(track),
+      listStatuses: jest
+        .fn()
+        .mockResolvedValue([{ id: STATUS_ID, label: 'Todo', color: '#123456', position: 1 }]),
+      listProjectEpics: jest.fn().mockImplementation((_projectId, options) => ({
+        items: [],
+        total:
+          options.trackScope?.trackId === TRACK_ID &&
+          options.parentOnly &&
+          options.statusId === STATUS_ID
+            ? 2
+            : 5,
+      })),
+    });
+    const response = await service.handle({
+      jsonrpc: '2.0',
+      id: 'counts',
+      method: 'board.listStatuses',
+      params: { projectId: PROJECT_ID, trackId: TRACK_ID },
+    });
+    expect(response.result).toMatchObject([{ epicCount: 2 }]);
+  });
+
+  it('uses the status project to list track epics and their assignees', async () => {
+    const storage = {
+      getTrack: jest.fn().mockResolvedValue(track),
+      getStatus: jest.fn().mockResolvedValue({ projectId: PROJECT_ID }),
+      listEpicsByStatus: jest
+        .fn()
+        .mockResolvedValue([makeEpic({ agentId: AGENT_ID, trackId: TRACK_ID })]),
+      listStatuses: jest.fn().mockResolvedValue([]),
+      listAgents: jest.fn().mockResolvedValue([{ id: AGENT_ID, name: 'Track owner' }]),
+    };
+    const response = await buildHandler(storage).handle({
+      jsonrpc: '2.0',
+      id: 'track',
+      method: 'board.listEpicsByStatus',
+      params: { statusId: STATUS_ID, trackId: TRACK_ID },
+    });
+    expect(response.result).toMatchObject([{ trackId: TRACK_ID, agentName: 'Track owner' }]);
+    expect(storage.listEpicsByStatus).toHaveBeenCalledWith(
+      STATUS_ID,
+      expect.objectContaining({ trackScope: { trackId: TRACK_ID } }),
+    );
+    expect(storage.listAgents).toHaveBeenCalledWith(
+      PROJECT_ID,
+      { trackId: TRACK_ID },
+      expect.anything(),
+    );
+  });
+
   it('enriches listEpicsByStatus DTO with agent and status metadata', async () => {
     const storage = {
       getStatus: jest.fn().mockResolvedValue({
@@ -688,7 +849,7 @@ describe('TunnelHandlerService', () => {
         position: 1,
       }),
       listEpicsByStatus: jest.fn().mockResolvedValue({
-        items: [makeEpic({ agentId: AGENT_ID })],
+        items: [makeEpic({ agentId: AGENT_ID, trackId: null })],
         total: 1,
       }),
       listStatuses: jest.fn().mockResolvedValue({
@@ -725,9 +886,14 @@ describe('TunnelHandlerService', () => {
       ],
     });
 
+    expect(storage.listEpicsByStatus).toHaveBeenCalledWith(STATUS_ID, {
+      trackScope: 'main',
+      limit: 100,
+      offset: 0,
+    });
     expect(storage.getStatus).toHaveBeenCalledWith(STATUS_ID);
     expect(storage.listStatuses).toHaveBeenCalledWith(PROJECT_ID, { limit: 1000, offset: 0 });
-    expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, { limit: 1000, offset: 0 });
+    expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, 'main', { limit: 1000, offset: 0 });
   });
 
   it('rejects listEpicsByStatus when provided projectId mismatches status project', async () => {
@@ -756,6 +922,7 @@ describe('TunnelHandlerService', () => {
       getEpic: jest.fn().mockResolvedValue(
         makeEpic({
           agentId: AGENT_ID,
+          trackId: TRACK_ID,
           createdAt: '2026-05-09T12:00:00.000Z',
           tags: ['bridge'],
         }),
@@ -781,6 +948,7 @@ describe('TunnelHandlerService', () => {
     ).resolves.toMatchObject({
       result: {
         id: EPIC_ID,
+        trackId: TRACK_ID,
         statusId: STATUS_ID,
         statusName: 'Todo',
         statusColor: '#123456',
@@ -789,6 +957,11 @@ describe('TunnelHandlerService', () => {
         agentName: 'Brainstormer',
       },
     });
+    expect(storage.listAgents).toHaveBeenCalledWith(
+      PROJECT_ID,
+      { trackId: TRACK_ID },
+      expect.anything(),
+    );
   });
 
   it('returns board.listParentEpics response with statuses, enriched items, and child summaries', async () => {
@@ -866,6 +1039,7 @@ describe('TunnelHandlerService', () => {
     });
 
     expect(storage.listProjectEpics).toHaveBeenCalledWith(PROJECT_ID, {
+      trackScope: 'main',
       parentOnly: true,
       type: 'active',
       limit: 20,
@@ -874,17 +1048,20 @@ describe('TunnelHandlerService', () => {
     expect(storage.listSubEpicsForParents).toHaveBeenCalledWith(
       PROJECT_ID,
       [PARENT_ID, PARENT_ID_2],
-      { type: 'active', limitPerParent: 1000 },
+      { type: 'active', limitPerParent: 1000, trackScope: 'main' },
     );
     expect(storage.countSubEpicsByStatus).not.toHaveBeenCalled();
   });
 
   it('uses count-safe batch path for parent child summaries when listSubEpicsForParents may truncate', async () => {
     const storage = {
+      getTrack: jest.fn().mockResolvedValue(track),
       listProjectEpics: jest
         .fn()
         .mockResolvedValueOnce({
-          items: [makeEpic({ id: PARENT_ID, title: 'Parent one', agentId: AGENT_ID })],
+          items: [
+            makeEpic({ id: PARENT_ID, trackId: TRACK_ID, title: 'Parent one', agentId: AGENT_ID }),
+          ],
           total: 1,
           limit: 20,
           offset: 0,
@@ -919,13 +1096,14 @@ describe('TunnelHandlerService', () => {
         jsonrpc: '2.0',
         id: '7',
         method: 'board.listParentEpics',
-        params: { projectId: PROJECT_ID, limitPerParent: 1 },
+        params: { projectId: PROJECT_ID, trackId: TRACK_ID, limitPerParent: 1 },
       }),
     ).resolves.toMatchObject({
       result: {
         items: [
           {
             id: PARENT_ID,
+            trackId: TRACK_ID,
             childCount: 2,
             childStatusCounts: [{ statusId: STATUS_ID, count: 2 }],
           },
@@ -934,20 +1112,34 @@ describe('TunnelHandlerService', () => {
     });
 
     expect(storage.listProjectEpics).toHaveBeenNthCalledWith(2, PROJECT_ID, {
+      trackScope: { trackId: TRACK_ID },
       type: 'active',
       limit: 500,
       offset: 0,
     });
+    expect(storage.listAgents).toHaveBeenCalledWith(
+      PROJECT_ID,
+      { trackId: TRACK_ID },
+      expect.anything(),
+    );
+    expect(storage.listSubEpicsForParents).toHaveBeenCalledWith(
+      PROJECT_ID,
+      [PARENT_ID],
+      expect.objectContaining({ trackScope: { trackId: TRACK_ID } }),
+    );
   });
 
   it('returns board.listParentEpicsByStatus with paginated enriched parent-only items', async () => {
     const storage = {
+      getTrack: jest.fn().mockResolvedValue(track),
       getStatus: jest.fn().mockResolvedValue({
         id: STATUS_ID,
         projectId: PROJECT_ID,
       }),
       listProjectEpics: jest.fn().mockResolvedValue({
-        items: [makeEpic({ id: PARENT_ID, title: 'Parent one', agentId: AGENT_ID })],
+        items: [
+          makeEpic({ id: PARENT_ID, trackId: TRACK_ID, title: 'Parent one', agentId: AGENT_ID }),
+        ],
         total: 1,
         limit: 10,
         offset: 5,
@@ -972,7 +1164,13 @@ describe('TunnelHandlerService', () => {
       jsonrpc: '2.0',
       id: '7b',
       method: 'board.listParentEpicsByStatus',
-      params: { projectId: PROJECT_ID, statusId: STATUS_ID, limit: 10, offset: 5 },
+      params: {
+        projectId: PROJECT_ID,
+        trackId: TRACK_ID,
+        statusId: STATUS_ID,
+        limit: 10,
+        offset: 5,
+      },
     });
 
     expect(response).toMatchObject({
@@ -980,6 +1178,7 @@ describe('TunnelHandlerService', () => {
         items: [
           {
             id: PARENT_ID,
+            trackId: TRACK_ID,
             statusId: STATUS_ID,
             statusName: 'Todo',
             statusColor: '#123456',
@@ -1000,24 +1199,37 @@ describe('TunnelHandlerService', () => {
 
     expect(storage.getStatus).toHaveBeenCalledWith(STATUS_ID);
     expect(storage.listProjectEpics).toHaveBeenCalledWith(PROJECT_ID, {
+      trackScope: { trackId: TRACK_ID },
       statusId: STATUS_ID,
       parentOnly: true,
       type: 'active',
       limit: 10,
       offset: 5,
     });
+    expect(storage.listAgents).toHaveBeenCalledWith(
+      PROJECT_ID,
+      { trackId: TRACK_ID },
+      expect.anything(),
+    );
+    expect(storage.listSubEpicsForParents).toHaveBeenCalledWith(
+      PROJECT_ID,
+      [PARENT_ID],
+      expect.objectContaining({ trackScope: { trackId: TRACK_ID } }),
+    );
   });
 
   it('lists parent children with enriched metadata and deterministic pagination envelope', async () => {
     const storage = {
       getEpic: jest.fn().mockResolvedValue({
         id: PARENT_ID,
+        trackId: TRACK_ID,
         projectId: PROJECT_ID,
       }),
       listParentChildren: jest.fn().mockResolvedValue({
         items: [
           makeEpic({
             id: CHILD_ID,
+            trackId: TRACK_ID,
             title: 'Child one',
             description: 'A child epic',
             parentId: PARENT_ID,
@@ -1027,6 +1239,7 @@ describe('TunnelHandlerService', () => {
           }),
           makeEpic({
             id: CHILD_ID_2,
+            trackId: TRACK_ID,
             title: 'Child two',
             parentId: PARENT_ID,
             updatedAt: '2026-05-10T23:59:00.000Z',
@@ -1067,6 +1280,7 @@ describe('TunnelHandlerService', () => {
         items: [
           {
             id: CHILD_ID,
+            trackId: TRACK_ID,
             statusId: STATUS_ID,
             statusName: 'Todo',
             statusColor: '#123456',
@@ -1078,6 +1292,7 @@ describe('TunnelHandlerService', () => {
           },
           {
             id: CHILD_ID_2,
+            trackId: TRACK_ID,
             parentId: PARENT_ID,
           },
         ],
@@ -1092,10 +1307,16 @@ describe('TunnelHandlerService', () => {
     });
 
     expect(storage.listParentChildren).toHaveBeenCalledWith(PARENT_ID, {
+      trackScope: { trackId: TRACK_ID },
       statusId: undefined,
       limit: 50,
       offset: 0,
     });
+    expect(storage.listAgents).toHaveBeenCalledWith(
+      PROJECT_ID,
+      { trackId: TRACK_ID },
+      expect.anything(),
+    );
     expect(storage.countSubEpicsByStatus).toHaveBeenCalledWith(PARENT_ID);
   });
 
@@ -1147,6 +1368,7 @@ describe('TunnelHandlerService', () => {
     });
 
     expect(storage.listParentChildren).toHaveBeenCalledWith(PARENT_ID, {
+      trackScope: 'main',
       statusId: STATUS_ID,
       limit: 10,
       offset: 20,
@@ -1412,6 +1634,7 @@ describe('TunnelHandlerService', () => {
         deviceStoreStub,
         pairingStub,
         broadcasterStub,
+        {} as never,
       );
 
     it('delegates a named key to the facade after the scope check passes', async () => {
@@ -1493,11 +1716,17 @@ describe('TunnelHandlerService', () => {
           params: { sessionId: SESSION_ID, projectId: PROJECT_ID, key: 'Up' },
         }),
       ).resolves.toMatchObject({
-        // ForbiddenError code is 'forbidden'; the specific reason rides in data.details.code
-        // (same contract as ViewportStreamerService.assertSessionInProject).
+        // ForbiddenError code is 'forbidden'; the specific reason rides in data.details.code.
         error: {
           code: -32603,
-          data: { code: 'forbidden', details: { code: 'SESSION_PROJECT_MISMATCH' } },
+          data: {
+            code: 'forbidden',
+            details: {
+              code: 'SESSION_PROJECT_MISMATCH',
+              sessionId: SESSION_ID,
+              projectId: PROJECT_ID,
+            },
+          },
         },
       });
       expect(sendKey).not.toHaveBeenCalled();
@@ -1693,6 +1922,7 @@ describe('TunnelHandlerService', () => {
       deviceStoreStub,
       pairingStub,
       broadcasterStub,
+      {} as never,
       {
         authorize: jest.fn().mockResolvedValue(authorization),
       } as unknown as MobileRpcWorkspaceAccessService,

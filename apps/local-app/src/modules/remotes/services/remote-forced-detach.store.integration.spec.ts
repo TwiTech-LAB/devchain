@@ -62,6 +62,7 @@ describe('forced detach durable boundary', () => {
       { clear: () => undefined } as never,
       { freezeRemoteEmpty: async () => null } as never,
       new RemoteForcedDetachService(store, { sharedVmAbandon: async () => undefined } as never),
+      unused,
     );
   });
 

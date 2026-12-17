@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import type { AgentPresenceMap } from '@/ui/lib/sessions';
-import { compareCanonicalAgents } from '@/ui/lib/agent-ordering';
+import { trackAgentOrder } from '@/ui/lib/agent-ordering';
 import type { AgentOrGuest } from './useChatQueries';
 
 export interface InlineTerminalEntry {
@@ -11,9 +11,11 @@ export interface InlineTerminalEntry {
 
 export interface UseAgentConsoleUiStateOptions {
   projectId: string | null;
+  trackId?: string;
   agentPresence: AgentPresenceMap;
   agents: AgentOrGuest[];
-  agentsQuerySuccess: boolean;
+  rosterReady: boolean;
+  ownerAgentId?: string | null;
 }
 
 export interface UseAgentConsoleUiStateResult {
@@ -28,9 +30,11 @@ export interface UseAgentConsoleUiStateResult {
 
 export function useAgentConsoleUiState({
   projectId,
+  trackId = 'main',
   agentPresence,
   agents,
-  agentsQuerySuccess,
+  rosterReady,
+  ownerAgentId,
 }: UseAgentConsoleUiStateOptions): UseAgentConsoleUiStateResult {
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedAgentId = searchParams.get('agent') || null;
@@ -59,52 +63,67 @@ export function useAgentConsoleUiState({
     [searchParams, setSearchParams],
   );
 
-  const canonicalAgents = useMemo(() => [...agents].sort(compareCanonicalAgents), [agents]);
-  /**
-   * Project in which a disabled selection was cleared. While it matches, an
-   * empty selection stays empty: the fallback to the first agent would open
-   * another agent's terminal the user did not choose.
-   */
-  const clearedForDisabledProjectRef = useRef<string | null>(null);
+  const canonicalAgents = useMemo(
+    () => [...agents].sort(trackAgentOrder(ownerAgentId)),
+    [agents, ownerAgentId],
+  );
+  const selectionKey = projectId ? `chat-agent:${projectId}:${trackId}` : null;
+  // Clearing a disabled agent must not open another terminal in that same track.
+  const clearedForDisabledScopeRef = useRef<string | null>(null);
 
   const selectedRosterAgent = useMemo(
     () => agents.find((agent) => agent.id === selectedAgentId) ?? null,
     [agents, selectedAgentId],
   );
   const selectedIsDisabled = selectedRosterAgent?.disabled === true;
+  const selectedAgent = selectedIsDisabled ? null : selectedRosterAgent;
+  const validAgentId = selectedAgent?.id;
 
   useEffect(() => {
-    if (!projectId || !agentsQuerySuccess) {
-      return;
+    if (!selectionKey || !rosterReady || !validAgentId) return;
+    try {
+      localStorage.setItem(selectionKey, validAgentId);
+    } catch {
+      // The URL still keeps the selection when storage is disabled.
     }
+  }, [selectionKey, rosterReady, validAgentId]);
+
+  useEffect(() => {
+    if (!selectionKey || !rosterReady) return;
 
     if (selectedIsDisabled) {
-      clearedForDisabledProjectRef.current = projectId;
+      clearedForDisabledScopeRef.current = selectionKey;
       handleSelectAgent(null, { replace: true });
       return;
     }
-    if (selectedAgentId === null && clearedForDisabledProjectRef.current === projectId) {
+    if (selectedAgentId === null && clearedForDisabledScopeRef.current === selectionKey) {
       return;
     }
-    clearedForDisabledProjectRef.current = null;
+    clearedForDisabledScopeRef.current = null;
 
-    const selectable = canonicalAgents.filter((agent) => !agent.disabled);
-    const validSelection = selectable.some((agent) => agent.id === selectedAgentId);
-    const nextAgentId = validSelection ? selectedAgentId : (selectable[0]?.id ?? null);
-    if (nextAgentId !== selectedAgentId) {
-      handleSelectAgent(nextAgentId, { replace: true });
+    if (!selectedRosterAgent) {
+      let savedId: string | null = null;
+      try {
+        savedId = localStorage.getItem(selectionKey);
+      } catch {
+        // Fall back to the usual owner-first ordering.
+      }
+      const next =
+        canonicalAgents.find((agent) => agent.id === savedId && !agent.disabled) ??
+        canonicalAgents.find((agent) => !agent.disabled);
+      handleSelectAgent(next?.id ?? null, { replace: true });
     }
   }, [
-    agentsQuerySuccess,
+    rosterReady,
     canonicalAgents,
     handleSelectAgent,
-    projectId,
+    selectionKey,
     selectedAgentId,
+    selectedRosterAgent,
     selectedIsDisabled,
   ]);
 
   // A disabled agent gets no terminal or launch content, also before the URL clears.
-  const selectedAgent = selectedIsDisabled ? null : selectedRosterAgent;
   const liveSelectedAgentId = selectedIsDisabled ? null : selectedAgentId;
   const selectedPresence = liveSelectedAgentId ? agentPresence[liveSelectedAgentId] : undefined;
   const inlineTerminalState = liveSelectedAgentId

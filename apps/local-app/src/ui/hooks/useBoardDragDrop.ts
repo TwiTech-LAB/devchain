@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { Epic, EpicsQueryData } from '@/ui/types';
-import { boardCacheKeys } from '@/ui/lib/board-cache';
+import type { Epic } from '@/ui/types';
+import { stageBoardEdit } from './board/usePendingBoardEdits';
+import type { BoardListKey } from '@/ui/lib/board-cache';
 
 export interface UseBoardDragDropArgs {
-  epicsKey: ReturnType<typeof boardCacheKeys.list>;
+  epicsKey: BoardListKey;
   parentFilter: string | undefined;
   onDropStatusChange: (
     epic: Pick<Epic, 'id' | 'parentId' | 'version'>,
     statusId: string,
     options?: { skipSuccessToast?: boolean },
-  ) => void;
+  ) => Promise<unknown> | void;
   debounceMs?: number;
 }
 
@@ -29,15 +30,16 @@ export function useBoardDragDrop({
 }: UseBoardDragDropArgs): UseBoardDragDropResult {
   const queryClient = useQueryClient();
   const [draggedEpic, setDraggedEpic] = useState<Epic | null>(null);
-  const updateTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  // One pending save per epic: a drop debounces only that epic's earlier drop.
+  const pendingSavesRef = useRef(new Map<string, () => void>());
 
   useEffect(() => {
+    const pendingSaves = pendingSavesRef.current;
     return () => {
-      if (updateTimeoutRef.current) {
-        clearTimeout(updateTimeoutRef.current);
-      }
+      pendingSaves.forEach((cancel) => cancel());
+      pendingSaves.clear();
     };
-  }, []);
+  }, [epicsKey, parentFilter]);
 
   const handleDragStart = useCallback((epic: Epic) => {
     setDraggedEpic(epic);
@@ -52,37 +54,24 @@ export function useBoardDragDrop({
       setDraggedEpic(null);
       if (epicToUpdate.statusId === statusId) return;
 
-      // Optimistically update UI for current filter scope.
-      queryClient.setQueryData(epicsKey, (old: EpicsQueryData | undefined) => ({
-        ...old,
-        items: ((old?.items ?? []) as Epic[]).map((e: Epic) =>
-          e.id === epicToUpdate.id ? { ...e, statusId, updatedAt: new Date().toISOString() } : e,
-        ),
-      }));
-
-      if (parentFilter && epicToUpdate.parentId === parentFilter) {
-        queryClient.setQueryData(
-          boardCacheKeys.children(parentFilter),
-          (old: EpicsQueryData | undefined) => ({
-            ...old,
-            items: ((old?.items ?? []) as Epic[]).map((e: Epic) =>
-              e.id === epicToUpdate.id
-                ? { ...e, statusId, updatedAt: new Date().toISOString() }
-                : e,
-            ),
-          }),
-        );
-      }
-
-      if (updateTimeoutRef.current) {
-        clearTimeout(updateTimeoutRef.current);
-      }
-
-      updateTimeoutRef.current = setTimeout(() => {
-        onDropStatusChange(epicToUpdate, statusId, { skipSuccessToast: true });
+      const pendingSaves = pendingSavesRef.current;
+      pendingSaves.get(epicToUpdate.id)?.();
+      const release = stageBoardEdit(queryClient, epicsKey, {
+        kind: 'update',
+        id: epicToUpdate.id,
+        data: { statusId, version: epicToUpdate.version },
+      });
+      const timeout = setTimeout(() => {
+        pendingSaves.delete(epicToUpdate.id);
+        const save = onDropStatusChange(epicToUpdate, statusId, { skipSuccessToast: true });
+        void Promise.resolve(save).then(release, release);
       }, debounceMs);
+      pendingSaves.set(epicToUpdate.id, () => {
+        clearTimeout(timeout);
+        release();
+      });
     },
-    [queryClient, epicsKey, parentFilter, onDropStatusChange, debounceMs],
+    [queryClient, epicsKey, onDropStatusChange, debounceMs],
   );
 
   return {

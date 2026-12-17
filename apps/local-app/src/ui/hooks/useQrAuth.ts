@@ -140,9 +140,8 @@ export function useQrAuth(
     }
   }, []);
 
-  // Verify + trust the device key the relay carried back. Best-effort and additive:
-  // a failure (e.g. MAC mismatch on a key-substituting relay → backend fails closed)
-  // leaves the device un-trusted but never blocks login. Runs at most once.
+  // Store the QR-authenticated device key. Pairing is best-effort so a MAC mismatch
+  // does not block login. Runs at most once.
   const completeE2ee = useCallback(
     async (channelId: string, e2ee: DeviceE2eeExchange) => {
       if (e2eeCompletedRef.current) return;
@@ -165,8 +164,7 @@ export function useQrAuth(
           { backend },
         );
         if (!res.ok) return;
-        // Surface the safety number so the user can compare both screens (Task:8). The QR
-        // path is already auto-verified; this is a reassurance/compare confirmation.
+        // The safety number also supports later local verification after LAN pairing.
         const { kid } = (await res.json()) as { kid?: string };
         if (!kid) return;
         const snRes = await apiFetch(

@@ -209,6 +209,20 @@ describe('LocalStorageService project deletion transactions', () => {
           ? await seedProject('Settings to delete')
           : (await guests.getOrCreateSandboxProject()).id;
       const survivor = await seedProject('Settings to retain');
+      const input = {
+        projectId,
+        name: 'Visitor',
+        tmuxSessionId: 'guest',
+        description: null,
+        lastSeenAt: new Date().toISOString(),
+      };
+      const removed = await service.createGuest(input, '123 $1 1700000000');
+      const kept = await service.createGuest(
+        { ...input, projectId: survivor, tmuxSessionId: 'survivor' },
+        '123 $2 1700000000',
+      );
+      const evidence = await service.getGuestRegistration(kept.id);
+      writeSettingValue(sqlite, '__local.guest-session:' + removed.id + '-extra', { kept: true });
       for (const key of PROJECT_REPLICA_SETTING_KEYS) {
         writeSettingValue(sqlite, key, {
           [projectId]: `deleted ${key}`,
@@ -223,6 +237,9 @@ describe('LocalStorageService project deletion transactions', () => {
       }
 
       expect(sqlite.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)).toBeUndefined();
+      expect(settingValue('__local.guest-session:' + removed.id)).toBeUndefined();
+      expect(settingValue('__local.guest-session:' + removed.id + '-extra')).toBeDefined();
+      expect(await service.getGuestRegistration(kept.id)).toEqual(evidence);
       for (const key of PROJECT_REPLICA_SETTING_KEYS) {
         expect(JSON.parse(settingValue(key) ?? 'null')).toEqual({ [survivor]: `kept ${key}` });
       }
@@ -231,6 +248,16 @@ describe('LocalStorageService project deletion transactions', () => {
 
   it('rolls back project deletion and earlier slice removals when a settings write fails', async () => {
     const projectId = await seedProject('Settings rollback');
+    const guest = await service.createGuest(
+      {
+        projectId,
+        name: 'Visitor',
+        tmuxSessionId: 'guest',
+        description: null,
+        lastSeenAt: new Date().toISOString(),
+      },
+      '123 $0 1700000000',
+    );
     const tag = await service.createTag({ projectId, name: 'child to restore' });
     writeSettingValue(sqlite, 'initialSessionPromptIds', { [projectId]: 'prompt-id' });
     writeSettingValue(sqlite, 'projectActivePresets', { [projectId]: 'Base' });
@@ -249,6 +276,9 @@ describe('LocalStorageService project deletion transactions', () => {
     );
 
     expect(await service.getProject(projectId)).toMatchObject({ id: projectId });
+    expect((await service.getGuestRegistration(guest.id))?.sessionIdentity).toBe(
+      '123 $0 1700000000',
+    );
     expect(sqlite.prepare('SELECT id FROM tags WHERE id = ?').get(tag.id)).toEqual({ id: tag.id });
     expect(settingsRows()).toEqual(before);
   });

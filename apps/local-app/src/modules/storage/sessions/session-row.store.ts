@@ -67,6 +67,17 @@ interface ActiveSessionRow {
   provider_name_at_launch: string | null;
 }
 
+export interface AgentReportOwner {
+  projectId: string;
+  trackId: string | null;
+  agentId: string;
+  sessionId: string;
+  startedAt: string;
+  parentSessionId: string | null;
+  providerSessionId: string | null;
+  transcriptPath: string | null;
+}
+
 export interface RunningSessionIdentity {
   id: string;
   agentId: string | null;
@@ -143,7 +154,7 @@ export function familyKey(familySlug: string | null): string | null {
  * The ids of the agents in the family of `agentId`, that agent included; empty for an unknown
  * agent. Profiles with the same `familyKey` form one family; a profile without a key forms a
  * family of its own agents. Disabled agents stay members: their sessions are family history.
- * Only agents of the same project count. Keys are compared here, not in SQL: SQLite `LOWER` and
+ * Only agents of the same project and track count. Keys are compared here, not in SQL: SQLite `LOWER` and
  * `TRIM` fold only ASCII letters and spaces, so imported slugs such as `\tÉquipe` would split.
  */
 export function resolveFamilyAgentIds(sqlite: Database.Database, agentId: string): string[] {
@@ -151,7 +162,7 @@ export function resolveFamilyAgentIds(sqlite: Database.Database, agentId: string
     .prepare<{ agentId: string }, { id: string; profileId: string; familySlug: string | null }>(
       `SELECT member.id, member.profile_id AS profileId, profile.family_slug AS familySlug
        FROM agents self
-       JOIN agents member ON member.project_id = self.project_id
+       JOIN agents member ON member.project_id = self.project_id AND member.track_id IS self.track_id
        JOIN agent_profiles profile ON profile.id = member.profile_id
        WHERE self.id = @agentId`,
     )
@@ -174,16 +185,20 @@ export function resolveFamilyAgentIds(sqlite: Database.Database, agentId: string
 function findAgentsByFamilyKey(
   sqlite: Database.Database,
   projectId: string,
+  trackId: string | null,
   key: string,
 ): string[] {
   return sqlite
-    .prepare<{ projectId: string }, { id: string; familySlug: string | null }>(
+    .prepare<
+      { projectId: string; trackId: string | null },
+      { id: string; familySlug: string | null }
+    >(
       `SELECT agent.id, profile.family_slug AS familySlug
        FROM agents agent
        JOIN agent_profiles profile ON profile.id = agent.profile_id
-       WHERE agent.project_id = @projectId`,
+       WHERE agent.project_id = @projectId AND agent.track_id IS @trackId`,
     )
-    .all({ projectId })
+    .all({ projectId, trackId })
     .filter(({ familySlug }) => familyKey(familySlug) === key)
     .map(({ id }) => id);
 }
@@ -208,11 +223,12 @@ export function selectSessionHeir(sqlite: Database.Database, members: string[]):
 export function findFamilyHeir(
   sqlite: Database.Database,
   projectId: string,
+  trackId: string | null,
   familySlug: string | null,
 ): string | null {
   const key = familyKey(familySlug);
   if (key === null) return null;
-  return selectSessionHeir(sqlite, findAgentsByFamilyKey(sqlite, projectId, key));
+  return selectSessionHeir(sqlite, findAgentsByFamilyKey(sqlite, projectId, trackId, key));
 }
 
 /** Selects the sessions a list of one agent shows. Queries using `where` must bind `params`. */
@@ -331,6 +347,7 @@ function forkIdentityIds(table: string): string {
 export class SessionRowStore {
   private readonly sqlite: Database.Database;
   private readonly txRunner: TransactionRunner;
+  private reportOwnerQuery?: Database.Statement<[string], AgentReportOwner>;
 
   constructor(@Inject(DB_CONNECTION) db: BetterSQLite3Database) {
     this.sqlite = getRawSqliteClient(db);
@@ -560,22 +577,50 @@ export class SessionRowStore {
     return row ? this.toActiveSessionInfo(row) : null;
   }
 
-  getSessionProjectScope(
-    sessionId: string,
-  ): { sessionId: string; agentId: string | null; projectId: string } | null {
+  getAgentReportOwner(sessionId: string): AgentReportOwner | null {
+    this.reportOwnerQuery ??= this.sqlite.prepare<[string], AgentReportOwner>(
+      `SELECT a.project_id AS projectId, a.track_id AS trackId, a.id AS agentId,
+              s.id AS sessionId, s.started_at AS startedAt, s.parent_session_id AS parentSessionId,
+              s.provider_session_id AS providerSessionId, s.transcript_path AS transcriptPath
+       FROM sessions s
+       JOIN agents a ON a.id = s.agent_id
+       JOIN projects p ON p.id = a.project_id
+       LEFT JOIN tracks t ON t.id = a.track_id AND t.project_id = a.project_id
+       WHERE s.id = ? AND s.kind = 'session' AND a.disabled = 0
+         AND ((a.track_id IS NULL AND a.is_project_owner = 1)
+           OR (t.status = 'active' AND t.owner_agent_id = a.id))`,
+    );
+    return this.reportOwnerQuery.get(sessionId) ?? null;
+  }
+
+  getSessionProjectScope(sessionId: string): {
+    sessionId: string;
+    agentId: string | null;
+    projectId: string;
+    trackId: string | null;
+  } | null {
     const row = this.sqlite
       .prepare(
         `
-        SELECT s.id, s.agent_id, a.project_id
+        SELECT s.id, s.agent_id, a.project_id, a.track_id
         FROM sessions s
         JOIN agents a ON s.agent_id = a.id
         WHERE s.id = ?
         LIMIT 1
       `,
       )
-      .get(sessionId) as { id: string; agent_id: string | null; project_id: string } | undefined;
+      .get(sessionId) as
+      | { id: string; agent_id: string | null; project_id: string; track_id: string | null }
+      | undefined;
 
-    return row ? { sessionId: row.id, agentId: row.agent_id, projectId: row.project_id } : null;
+    return row
+      ? {
+          sessionId: row.id,
+          agentId: row.agent_id,
+          projectId: row.project_id,
+          trackId: row.track_id,
+        }
+      : null;
   }
 
   listActiveSessionInfos(projectId: string): ActiveSessionInfo[] {
@@ -593,6 +638,19 @@ export class SessionRowStore {
       .all(projectId) as ActiveSessionRow[];
 
     return rows.map((row) => this.toActiveSessionInfo(row));
+  }
+
+  listRunningMainSessions(projectIds: readonly string[]) {
+    if (!projectIds.length) return [];
+    return this.sqlite
+      .prepare<[string], { projectId: string; agentId: string; sessionId: string }>(
+        `SELECT s.id AS sessionId, a.id AS agentId, a.project_id AS projectId
+         FROM sessions s JOIN agents a ON a.id = s.agent_id
+         WHERE s.status = 'running' AND a.track_id IS NULL
+           AND a.project_id IN (SELECT value FROM json_each(?))
+         ORDER BY s.started_at DESC`,
+      )
+      .all(JSON.stringify(projectIds));
   }
 
   listRunningProviderSessions(): Pick<ActiveSessionInfo, 'sessionId' | 'providerNameAtLaunch'>[] {
@@ -744,6 +802,87 @@ export class SessionRowStore {
       input.admit();
       return this.writeTranscriptBinding(input);
     });
+  }
+
+  /** The parent is only a tree link. An independent track never inherits Main's caller IDs. */
+  startTrackForkInTransaction(input: {
+    projectId: string;
+    trackId: string;
+    checkoutPath: string;
+    requestId: string;
+    sourceSessionId: string;
+    expectedAgentId: string;
+    agentId: string;
+    sessionId: string;
+    providerName: string;
+    providerSessionId: string;
+    transcriptPath: string;
+    tmuxSessionName: string;
+    now: string;
+    retry: boolean;
+  }): boolean {
+    this.txRunner.assertActiveOwnership();
+    const destination = this.sqlite
+      .prepare(
+        `SELECT 1 FROM tracks t
+       JOIN worktrees w ON w.track_id = t.id AND w.project_id = t.project_id AND w.branch = t.branch
+       JOIN agents a ON a.track_id = t.id AND a.project_id = t.project_id AND a.id = t.fork_copied_agent_id
+       WHERE t.id = ? AND t.project_id = ? AND t.status = 'active' AND w.path = ?
+         AND t.fork_request_id = ? AND t.fork_source_session_id = ? AND t.fork_source_agent_id = ?
+         AND a.id = ? AND a.disabled = 0 AND t.fork_child_session_id IS ?`,
+      )
+      .get(
+        input.trackId,
+        input.projectId,
+        input.checkoutPath,
+        input.requestId,
+        input.sourceSessionId,
+        input.expectedAgentId,
+        input.agentId,
+        input.retry ? input.sessionId : null,
+      );
+    if (!destination || this.getActiveSessionForAgent(input.agentId)) return false;
+    if (input.retry) {
+      if (this.findRunningLineage(input.sessionId)) return false;
+      return (
+        this.sqlite
+          .prepare(
+            `UPDATE sessions SET status = 'running', tmux_session_id = ?, ended_at = NULL, updated_at = ?
+         WHERE id = ? AND kind = 'session' AND status = 'failed' AND agent_id = ?
+           AND provider_session_id = ? AND transcript_path = ? AND provider_name_at_launch = ?`,
+          )
+          .run(
+            input.tmuxSessionName,
+            input.now,
+            input.sessionId,
+            input.agentId,
+            input.providerSessionId,
+            input.transcriptPath,
+            input.providerName.toLowerCase(),
+          ).changes === 1
+      );
+    }
+    return (
+      this.sqlite
+        .prepare(
+          `INSERT INTO sessions (id, parent_session_id, kind, epic_id, agent_id, tmux_session_id,
+                             status, provider_name_at_launch, provider_session_id, transcript_path,
+                             started_at, created_at, updated_at, inherited_session_ids)
+       VALUES (?, ?, 'session', NULL, ?, ?, 'running', ?, ?, ?, ?, ?, ?, NULL)`,
+        )
+        .run(
+          input.sessionId,
+          input.sourceSessionId,
+          input.agentId,
+          input.tmuxSessionName,
+          input.providerName.toLowerCase(),
+          input.providerSessionId,
+          input.transcriptPath,
+          input.now,
+          input.now,
+          input.now,
+        ).changes === 1
+    );
   }
 
   /**

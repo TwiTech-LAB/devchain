@@ -2,7 +2,7 @@ import React from 'react';
 import { Badge, badgeVariants } from '@/ui/components/ui/badge';
 import { User } from 'lucide-react';
 import { cn } from '@/ui/lib/utils';
-import { useToast } from '@/ui/hooks/use-toast';
+import { toast } from '@/ui/hooks/use-toast';
 
 export type EpicPreviewProps = {
   statusLabel?: string;
@@ -25,7 +25,6 @@ export function EpicPreview({
   maxLines = 2,
   metaRight,
 }: EpicPreviewProps) {
-  const { toast } = useToast();
   const showMeta = Boolean(statusLabel) || Boolean(agentName);
   const showSub = typeof subCount === 'number' && subCount > 0;
   const shownTags = tags.slice(0, 3);

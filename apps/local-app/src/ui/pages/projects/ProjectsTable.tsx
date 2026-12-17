@@ -511,24 +511,8 @@ export function ProjectsTable({ model }: ProjectsTableProps) {
       <p role="status" aria-live="polite" className="sr-only">
         {model.statusMessage}
       </p>
-      <div className="mb-6 flex items-center justify-between">
-        <h1 className="text-balance text-3xl font-bold">Projects</h1>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" onClick={model.openCreateWorkspace}>
-            <Plus className="mr-2 h-4 w-4" aria-hidden="true" />
-            Create Workspace
-          </Button>
-          <Button onClick={model.openCreate}>
-            <Plus className="mr-2 h-4 w-4" aria-hidden="true" />
-            Create Project
-          </Button>
-        </div>
-      </div>
-
-      {model.notice && <TemplateUpdateNotice notice={model.notice} />}
-
-      <Card className="mb-4 p-3">
-        <div className="relative">
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <div className="relative min-w-0 flex-1 basis-60">
           <Search
             className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
             aria-hidden="true"
@@ -545,7 +529,19 @@ export function ProjectsTable({ model }: ProjectsTableProps) {
             className="pl-10"
           />
         </div>
-      </Card>
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <Button variant="outline" onClick={model.openCreateWorkspace}>
+            <Plus className="mr-2 h-4 w-4" aria-hidden="true" />
+            Create Workspace
+          </Button>
+          <Button onClick={model.openCreate}>
+            <Plus className="mr-2 h-4 w-4" aria-hidden="true" />
+            Create Project
+          </Button>
+        </div>
+      </div>
+
+      {model.notice && <TemplateUpdateNotice notice={model.notice} />}
 
       {model.content.kind === 'loading' && (
         <div className="flex items-center justify-center py-16" role="status">

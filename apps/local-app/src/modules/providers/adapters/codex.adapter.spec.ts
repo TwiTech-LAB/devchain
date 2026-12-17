@@ -439,6 +439,62 @@ describe('CodexAdapter', () => {
       );
     });
 
+    // The RPC response and resume argv independently control Codex's working directory.
+    it('requires the destination in both the fork reply and the resume command', async () => {
+      const destinationPath = await mkdtemp(join(os.tmpdir(), 'codex checkout-'));
+      try {
+        const input = {
+          ...source,
+          projectPath: os.tmpdir(),
+          destinationPath,
+          profileOptionArgs: [
+            '-C/old',
+            '--cd=/old',
+            '--model',
+            'test',
+            '-i',
+            'old.png',
+            '--',
+            'old prompt',
+          ],
+        };
+        const thread = {
+          id: 'child',
+          path: join(destinationPath, 'child.jsonl'),
+          cwd: destinationPath,
+        };
+        requestFork
+          .mockResolvedValueOnce({ thread })
+          .mockResolvedValueOnce({ thread: { ...thread, cwd: source.projectPath } });
+        const copy = await adapter.prepareForkLaunch(input);
+        expect(requestFork).toHaveBeenCalledWith(
+          expect.objectContaining({
+            method: 'thread/fork',
+            params: {
+              threadId: source.providerSessionId,
+              excludeTurns: true,
+              cwd: destinationPath,
+            },
+          }),
+        );
+        expect(copy.argv).toEqual([
+          'resume',
+          '--cd',
+          destinationPath,
+          '--model',
+          'test',
+          '-c',
+          'check_for_update_on_startup=false',
+          '-c',
+          'tui.alternate_screen="never"',
+          'child',
+        ]);
+        await expect(adapter.prepareForkLaunch(input)).rejects.toThrow(/directory/);
+      } finally {
+        await rm(destinationPath, { recursive: true, force: true });
+      }
+    });
+
     it.each([
       { label: 'no thread', reply: {}, error: 'returned no thread' },
       {

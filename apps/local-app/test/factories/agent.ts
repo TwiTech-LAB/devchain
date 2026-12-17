@@ -4,6 +4,7 @@ export function createMockAgent(overrides: Partial<Agent> = {}): Agent {
   return {
     id: 'agent-test-1',
     projectId: 'project-test-1',
+    trackId: null,
     isProjectOwner: false,
     disabled: false,
     profileId: 'profile-test-1',

@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { createLogger } from '../../../common/logging/logger';
 import type { PromptTransferCounts } from '../../../common/prompt-transfer';
 import { RegistryOrchestrationService } from '../../registry/services/registry-orchestration.service';
+import type { VaultAccessPolicy } from '../template-codec/import-context';
 import { ProjectsService } from './projects.service';
 
 const logger = createLogger('ProjectRegistryImportService');
@@ -13,6 +14,7 @@ export interface CreateFromRegistryInput {
   projectDescription?: string;
   rootPath: string;
   workspaceId?: string;
+  vaultAccess: VaultAccessPolicy;
 }
 
 export interface CreateFromRegistryResult {
@@ -32,6 +34,7 @@ export interface CreateFromRegistryResult {
     statuses: number;
   };
   promptTransfer: PromptTransferCounts;
+  vaultAccessSkipped?: 'operator';
 }
 
 /**
@@ -47,7 +50,8 @@ export class ProjectRegistryImportService {
   async createProjectFromRegistry(
     input: CreateFromRegistryInput,
   ): Promise<CreateFromRegistryResult> {
-    const { slug, version, projectName, projectDescription, rootPath, workspaceId } = input;
+    const { slug, version, projectName, projectDescription, rootPath, workspaceId, vaultAccess } =
+      input;
 
     logger.info({ slug, version, projectName, rootPath }, 'Creating project from registry');
 
@@ -61,7 +65,7 @@ export class ProjectRegistryImportService {
     }
 
     const result = await this.projectsService.createFromTemplate(
-      { name: projectName, description: projectDescription, rootPath, workspaceId },
+      { name: projectName, description: projectDescription, rootPath, workspaceId, vaultAccess },
       { content: cached.content, slug, version, source: 'registry' },
     );
     if (!result.success) {
@@ -87,7 +91,7 @@ export class ProjectRegistryImportService {
       );
     }
 
-    const { project, imported, promptTransfer } = result;
+    const { project, imported, promptTransfer, vaultAccessSkipped } = result;
     logger.info({ projectId: project.id, slug, version }, 'Project created from registry template');
 
     return {
@@ -107,6 +111,7 @@ export class ProjectRegistryImportService {
         statuses: imported.statuses,
       },
       promptTransfer,
+      ...(vaultAccessSkipped && { vaultAccessSkipped }),
     };
   }
 }

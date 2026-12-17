@@ -29,9 +29,11 @@ import { CreateVmOperation } from './create-vm.operation';
 import { ResetVmOperation } from './reset-vm.operation';
 import { DestroyVmOperation } from './destroy-vm.operation';
 import {
+  hasStarted,
   isSupersedableVmKind,
   VM_LIFECYCLE_KINDS,
   type RemoteOperationDefinition,
+  type RemoteOperationStepDefinition,
 } from './remote-operation.types';
 import { UpdateLoginsOperation } from './update-logins.operation';
 import { InstallHostOperation } from './install-host.operation';
@@ -148,14 +150,7 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
     const steps = definition.stepsFor?.(input.details) ?? definition.steps;
     const operation = await this.storage.createRemoteOperation({
       ...input,
-      steps: steps.map((step) => ({
-        id: step.id,
-        label: step.label,
-        state: step.skip?.(input.details) ? 'skipped' : 'pending',
-        startedAt: null,
-        endedAt: null,
-        error: null,
-      })),
+      steps: steps.map((step) => initialStep(step, input.details)),
     });
     if (input.supersedes) {
       const prior = await this.storage.getRemoteOperation(input.supersedes.id);
@@ -390,7 +385,11 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
       return;
     }
 
-    for (const stepDefinition of definition.stepsFor?.(operation.details) ?? definition.steps) {
+    const definitions = definition.stepsFor?.(operation.details) ?? definition.steps;
+    const steps = backfillSteps(operation, definitions);
+    if (steps !== operation.steps) operation = await this.persist(operation, { steps });
+
+    for (const stepDefinition of definitions) {
       if (this.stopped) return;
       if (this.cancelRequested.has(id) || definition.cancellationRequested?.(operation)) {
         await this.rollback(operation, definition);
@@ -573,6 +572,37 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
       },
     };
   }
+}
+
+function initialStep(
+  step: RemoteOperationStepDefinition,
+  details: Record<string, unknown>,
+): RemoteOperationStep {
+  return {
+    id: step.id,
+    label: step.label,
+    state: step.skip?.(details) ? 'skipped' : 'pending',
+    startedAt: null,
+    endedAt: null,
+    error: null,
+  };
+}
+
+function backfillSteps(
+  operation: RemoteOperation,
+  definitions: readonly RemoteOperationStepDefinition[],
+): RemoteOperationStep[] {
+  let steps = operation.steps;
+  for (const step of definitions) {
+    if (!step.backfillAfter || steps.some(({ id }) => id === step.id)) continue;
+    const after = steps.findIndex(({ id }) => id === step.backfillAfter);
+    if (after < 0) continue;
+    // Never replay an effect behind a later step that may already have changed ownership.
+    const rest = steps.slice(after + 1);
+    if (rest.some(hasStarted)) continue;
+    steps = [...steps.slice(0, after + 1), initialStep(step, operation.details), ...rest];
+  }
+  return steps;
 }
 
 function withStep(

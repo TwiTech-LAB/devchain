@@ -415,7 +415,7 @@ export class WatcherRunnerService implements OnModuleInit, OnModuleDestroy {
 
       case 'profile': {
         // Get agents for project and find those with matching profileId
-        const agents = await this.storage.listAgents(watcher.projectId);
+        const agents = await this.storage.listAgents(watcher.projectId, 'all');
         const matchingAgentIds = new Set(
           agents.items
             .filter((agent) => agent.profileId === watcher.scopeFilterId)
@@ -430,7 +430,7 @@ export class WatcherRunnerService implements OnModuleInit, OnModuleDestroy {
 
       case 'provider': {
         // Get agents for project
-        const agents = await this.storage.listAgents(watcher.projectId);
+        const agents = await this.storage.listAgents(watcher.projectId, 'all');
 
         // Find agents whose config's providerId matches scopeFilterId
         // Falls back to profile.providerId for agents without providerConfigId

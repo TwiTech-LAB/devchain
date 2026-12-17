@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type {
   CreateIfMissingInput,
   CreateIfMissingResult,
@@ -374,10 +374,11 @@ export class ProfileProviderConfigStorageDelegate
 
     const agentsByProject = new Map<string, string[]>();
     if (current.projectId !== null) agentsByProject.set(current.projectId, []);
+    // Presets describe Main. A track's copy of an agent never owns a preset entry.
     const profileAgents = this.db
       .select({ projectId: agents.projectId, name: agents.name })
       .from(agents)
-      .where(eq(agents.profileId, current.config.profileId))
+      .where(and(eq(agents.profileId, current.config.profileId), isNull(agents.trackId)))
       .all();
     for (const agent of profileAgents) {
       const names = agentsByProject.get(agent.projectId);

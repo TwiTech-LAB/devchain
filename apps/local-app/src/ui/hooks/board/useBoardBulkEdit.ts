@@ -1,43 +1,59 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { recordBoardTransfer } from '@/ui/lib/board-membership';
+import { useCallback, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useToast } from '@/ui/hooks/use-toast';
-import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
+import { useAmbientBackend, useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import {
   bulkUpdateEpicsApi,
   fetchSubEpics,
   type BulkUpdateEpicsPayload,
 } from '@/ui/pages/board/lib/board-api';
-import type { Epic } from '@/ui/types/domain';
-import type { BoardBulkEditController, BoardBulkEditRow } from '@/ui/types/board-bulk-edit';
-import { boardCacheKeys } from '@/ui/lib/board-cache';
+import { agentsInTrack } from '@/ui/lib/agents';
+import { SessionApiError } from '@/ui/lib/http-json';
+import { trackRosterQueryKeys, type TrackDetails } from '@/ui/lib/tracks';
+import type { Agent, Epic } from '@/ui/types/domain';
+import type {
+  BoardBulkEditController,
+  BoardBulkEditRow,
+  BulkEditTrack,
+} from '@/ui/types/board-bulk-edit';
+import { refreshBoardCache } from '@/ui/lib/board-cache';
 
 interface UseBoardBulkEditOptions {
+  paused?: boolean;
+  canAct?: () => boolean;
   selectedProjectId: string | null | undefined;
+  scopeKey: string;
+  tracks?: readonly Pick<TrackDetails, 'id' | 'name' | 'status' | 'projectId'>[];
+  agents?: readonly Pick<Agent, 'id' | 'name' | 'projectId' | 'trackId'>[];
 }
 
-interface BoardBulkEditBaselineRow {
-  statusId: string;
-  agentId: string | null;
-  version: number;
+interface Transfer {
+  track: BulkEditTrack;
+  assignments: ReadonlyMap<string, Pick<Agent, 'id' | 'name'>>;
 }
-
-type BoardBulkEditBaseline = Record<string, BoardBulkEditBaselineRow>;
 
 interface BoardBulkEditSession {
   generation: number;
+  scopeKey: string;
   projectId: string;
-  parentId: string;
+  parentId?: string;
   rows: readonly BoardBulkEditRow[];
-  baseline: BoardBulkEditBaseline;
+  mixedTracks: boolean;
+  transfer?: Transfer;
+  loadError: string | null;
+  conflict?: boolean;
   error: string | null;
   isLoading: boolean;
 }
 
 interface BulkUpdateMutationVars {
+  backend: string;
   generation: number;
+  scopeKey: string;
   projectId: string;
-  parentId: string;
-  updates: BulkUpdateEpicsPayload['updates'];
+  payload: BulkUpdateEpicsPayload;
+  destination?: string;
 }
 
 function normalizeId(value: string | null | undefined): string | null {
@@ -57,61 +73,93 @@ function createRow(epic: Epic): BoardBulkEditRow {
   };
 }
 
-function createBaseline(rows: readonly BoardBulkEditRow[]): BoardBulkEditBaseline {
-  return Object.fromEntries(
-    rows.map((row) => [
-      row.epic.id,
-      {
-        statusId: row.statusId,
-        agentId: normalizeId(row.agentId),
-        version: row.epic.version,
-      },
-    ]),
-  );
+function hasMixedTracks(rows: readonly BoardBulkEditRow[]): boolean {
+  const trackId = normalizeId(rows[0]?.epic.trackId);
+  return rows.some(({ epic }) => normalizeId(epic.trackId) !== trackId);
 }
 
-function buildUpdates(
+function buildPayload(
+  { parentId, transfer }: BoardBulkEditSession,
   rows: readonly BoardBulkEditRow[],
-  baseline: BoardBulkEditBaseline,
-): BulkUpdateEpicsPayload['updates'] {
-  return rows.flatMap((row) => {
-    const original = baseline[row.epic.id];
-    if (!original) return [];
-
-    const agentId = normalizeId(row.agentId);
-    const update: BulkUpdateEpicsPayload['updates'][number] = {
-      id: row.epic.id,
-      version: original.version,
-    };
-
-    if (row.statusId !== original.statusId) {
-      update.statusId = row.statusId;
-    }
-    if (agentId !== original.agentId) {
-      update.agentId = agentId;
-    }
-
-    return Object.keys(update).length > 2 ? [update] : [];
+): BulkUpdateEpicsPayload | null {
+  const rowUpdate = ({ epic, statusId }: BoardBulkEditRow) => ({
+    id: epic.id,
+    version: epic.version,
+    ...(statusId !== epic.statusId && { statusId }),
   });
+  if (transfer) {
+    if (!parentId) return null;
+    return {
+      parentId,
+      targetTrackId: transfer.track.id,
+      updates: rows.map((row) => ({ ...rowUpdate(row), agentId: row.agentId })),
+    };
+  }
+  const updates = rows.flatMap((row) => {
+    const agentChanged = row.agentId !== normalizeId(row.epic.agentId);
+    if (!agentChanged && row.statusId === row.epic.statusId) return [];
+    return [{ ...rowUpdate(row), ...(agentChanged && { agentId: row.agentId }) }];
+  });
+  return updates.length ? { parentId, updates } : null;
 }
 
-function readChildren(payload: unknown): Epic[] {
-  if (!payload || typeof payload !== 'object' || !('items' in payload)) return [];
-  const { items } = payload as { items?: unknown };
-  return Array.isArray(items) ? (items as Epic[]) : [];
+async function loadChildren(
+  parent: Epic,
+  apiFetch: ReturnType<typeof useFetchFactory>,
+  isCurrent: () => boolean,
+): Promise<BoardBulkEditRow[]> {
+  const children: BoardBulkEditRow[] = [];
+  const seen = new Set([parent.id]);
+  let total: number | undefined;
+  do {
+    const page = await fetchSubEpics(parent.id, apiFetch, children.length);
+    if (!isCurrent()) return [];
+    total ??= page?.total;
+    if (
+      !Number.isSafeInteger(total) ||
+      page.total !== total ||
+      !Array.isArray(page.items) ||
+      (page.offset !== undefined && page.offset !== children.length) ||
+      children.length + page.items.length > total ||
+      (!page.items.length && children.length < total)
+    ) {
+      throw new Error('The sub-epic list changed or is incomplete.');
+    }
+    for (const child of page.items) {
+      if (
+        !child?.id ||
+        seen.has(child.id) ||
+        child.parentId !== parent.id ||
+        child.projectId !== parent.projectId
+      ) {
+        throw new Error('The sub-epic list contains unexpected rows.');
+      }
+      seen.add(child.id);
+      children.push(createRow(child));
+    }
+  } while (children.length < total);
+  return children;
 }
+
+const main: BulkEditTrack = { id: null, name: 'Main' };
 
 export function useBoardBulkEdit({
+  paused = false,
+  canAct,
   selectedProjectId,
+  scopeKey,
+  tracks,
+  agents,
 }: UseBoardBulkEditOptions): BoardBulkEditController {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const apiFetch = useFetchFactory();
+  const backend = useAmbientBackend();
   const [session, setSession] = useState<BoardBulkEditSession | null>(null);
   const generationRef = useRef(0);
   const mountedRef = useRef(true);
   const selectedProjectIdRef = useRef(selectedProjectId);
-  const previousProjectIdRef = useRef(selectedProjectId);
+  const scopeRef = useRef(scopeKey);
   selectedProjectIdRef.current = selectedProjectId;
 
   useEffect(() => {
@@ -122,126 +170,234 @@ export function useBoardBulkEdit({
     };
   }, []);
 
-  useEffect(() => {
-    if (previousProjectIdRef.current === selectedProjectId) return;
-    previousProjectIdRef.current = selectedProjectId;
+  useLayoutEffect(() => {
+    if (scopeRef.current === scopeKey) return;
+    scopeRef.current = scopeKey;
     generationRef.current += 1;
     setSession(null);
-  }, [selectedProjectId]);
+  }, [scopeKey]);
 
   const isCurrentSession = useCallback(
-    (generation: number, projectId: string) =>
-      mountedRef.current &&
-      generationRef.current === generation &&
-      selectedProjectIdRef.current === projectId,
+    (generation: number, scope: string) =>
+      mountedRef.current && generationRef.current === generation && scopeRef.current === scope,
     [],
   );
 
-  const visibleSession = session && session.projectId === selectedProjectId ? session : null;
+  const visibleSession = session && session.scopeKey === scopeKey ? session : null;
 
   const mutation = useMutation({
-    mutationFn: ({ parentId, updates }: BulkUpdateMutationVars) =>
-      bulkUpdateEpicsApi({ parentId, updates }, apiFetch),
-    onSuccess: async (_result, variables) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: boardCacheKeys.all }),
-        queryClient.invalidateQueries({
-          queryKey: boardCacheKeys.subCounts(variables.parentId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: boardCacheKeys.children(variables.parentId),
-        }),
-      ]);
+    // Sent when the user saves, or it fails then. A paused save would be sent on reconnect,
+    // after the dialog closed or the Board changed scope.
+    networkMode: 'always',
+    mutationFn: ({ payload }: BulkUpdateMutationVars) => {
+      if (paused || (canAct && !canAct()))
+        throw new Error('The Board is no longer available for this change.');
+      return bulkUpdateEpicsApi(payload, apiFetch);
+    },
+    onSuccess: async (result, variables) => {
+      recordBoardTransfer(
+        queryClient,
+        variables.projectId,
+        variables.payload,
+        result,
+        variables.backend,
+      );
+      await refreshBoardCache(queryClient, { ...variables, refetch: !canAct || canAct() });
 
-      if (!isCurrentSession(variables.generation, variables.projectId)) {
+      if (!isCurrentSession(variables.generation, variables.scopeKey)) {
         return;
       }
 
-      toast({
-        title: 'Updates applied',
-        description: 'Bulk changes saved successfully.',
-      });
+      toast(
+        variables.destination
+          ? { title: `Moved to ${variables.destination}` }
+          : { title: 'Updates applied', description: 'Bulk changes saved successfully.' },
+      );
       generationRef.current += 1;
       setSession(null);
     },
     onError: (error: unknown, variables) => {
-      if (!isCurrentSession(variables.generation, variables.projectId)) {
-        return;
-      }
-
+      void refreshBoardCache(queryClient, { ...variables, refetch: !canAct || canAct() });
+      if (!mountedRef.current || selectedProjectIdRef.current !== variables.projectId) return;
       const message = error instanceof Error ? error.message : 'Failed to apply bulk updates';
-      setSession((current) =>
-        current?.generation === variables.generation ? { ...current, error: message } : current,
-      );
+      if (isCurrentSession(variables.generation, variables.scopeKey)) {
+        const conflict =
+          error instanceof SessionApiError && error.status === 409 && !!variables.payload.parentId;
+        setSession((current) =>
+          current?.generation === variables.generation
+            ? { ...current, error: message, conflict }
+            : current,
+        );
+      }
       toast({ title: 'Error', description: message, variant: 'destructive' });
     },
   });
 
   const open = useCallback(
-    (epic: Epic) => {
+    (target: Epic | Epic[]) => {
       const projectId = selectedProjectIdRef.current;
-      if (epic.parentId || !projectId || epic.projectId !== projectId) return;
+      const selection = Array.isArray(target);
+      if (!selection && target.parentId) return;
+      const epics = selection ? target : [target];
+      if (
+        paused ||
+        (canAct && !canAct()) ||
+        scopeRef.current !== scopeKey ||
+        !projectId ||
+        !epics.length ||
+        epics.some((epic) => epic.projectId !== projectId)
+      )
+        return;
 
-      const generation = generationRef.current + 1;
-      generationRef.current = generation;
-      const parentRow = createRow(epic);
-      const initialRows = [parentRow];
+      const generation = ++generationRef.current;
+      const initialRows = epics.map(createRow);
+      const parentId = selection ? undefined : target.id;
       setSession({
         generation,
+        scopeKey,
         projectId,
-        parentId: parentRow.epic.id,
+        parentId,
         rows: initialRows,
-        baseline: createBaseline(initialRows),
+        mixedTracks: hasMixedTracks(initialRows),
+        loadError: null,
         error: null,
-        isLoading: true,
+        isLoading: !selection,
       });
-
-      void (async () => {
-        try {
-          const payload: unknown = await fetchSubEpics(parentRow.epic.id, apiFetch);
-          if (!isCurrentSession(generation, projectId)) {
-            return;
-          }
-
-          const rows = [parentRow, ...readChildren(payload).map(createRow)];
-          setSession((current) =>
-            current?.generation === generation
-              ? {
-                  ...current,
-                  rows,
-                  baseline: createBaseline(rows),
-                  error: null,
-                  isLoading: false,
-                }
-              : current,
-          );
-        } catch (error) {
-          if (!isCurrentSession(generation, projectId)) {
-            return;
-          }
-
-          const message = error instanceof Error ? error.message : 'Failed to load sub-epics';
-          setSession((current) =>
-            current?.generation === generation
-              ? { ...current, error: message, isLoading: false }
-              : current,
-          );
-        }
-      })();
     },
-    [apiFetch, isCurrentSession],
+    [canAct, paused, scopeKey],
   );
+
+  // Restart only an unfinished child load. A completed set of rows belongs to the draft.
+  useEffect(() => {
+    if (paused || !visibleSession?.isLoading || !visibleSession.parentId) return;
+    const { generation, rows: initialRows } = visibleSession;
+    let cancelled = false;
+    const live = () =>
+      !cancelled && (!canAct || canAct()) && isCurrentSession(generation, scopeKey);
+    if (!live()) return;
+    void (async () => {
+      try {
+        const parent = initialRows[0].epic;
+        const children = await loadChildren(parent, apiFetch, live);
+        if (!live()) {
+          return;
+        }
+
+        const rows = [...initialRows, ...children];
+        setSession((current) =>
+          current?.generation === generation
+            ? {
+                ...current,
+                rows,
+                mixedTracks: hasMixedTracks(rows),
+                isLoading: false,
+              }
+            : current,
+        );
+      } catch (error) {
+        if (!live()) {
+          return;
+        }
+
+        const message = error instanceof Error ? error.message : 'Failed to load sub-epics';
+        setSession((current) =>
+          current?.generation === generation
+            ? { ...current, loadError: message, isLoading: false }
+            : current,
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [apiFetch, canAct, paused, isCurrentSession, scopeKey, visibleSession]);
 
   const close = useCallback(() => {
     generationRef.current += 1;
     setSession(null);
   }, []);
 
+  const refresh = useCallback(() => {
+    if (
+      paused ||
+      (canAct && !canAct()) ||
+      !visibleSession ||
+      !isCurrentSession(visibleSession.generation, scopeKey)
+    )
+      return;
+    close();
+    void refreshBoardCache(queryClient, { backend, projectId: visibleSession.projectId });
+    for (const queryKey of trackRosterQueryKeys(visibleSession.projectId)) {
+      void queryClient.invalidateQueries({ queryKey });
+    }
+  }, [backend, canAct, paused, close, isCurrentSession, queryClient, scopeKey, visibleSession]);
+
+  const sourceId = normalizeId(visibleSession?.rows[0]?.epic.trackId);
+  const options = useMemo(
+    () => [
+      main,
+      ...(tracks ?? []).filter(
+        (track) => track.projectId === selectedProjectId && track.status === 'active',
+      ),
+    ],
+    [tracks, selectedProjectId],
+  );
+  const transfer = visibleSession?.transfer;
+  const selectedId = transfer ? transfer.track.id : sourceId;
+  const selected = options.find(({ id }) => id === selectedId);
+  const destinationAgents = useMemo(
+    () =>
+      new Map(
+        agentsInTrack(agents ?? [], selectedId)
+          .filter((agent) => agent.projectId === selectedProjectId)
+          .map((agent) => [agent.id, agent]),
+      ),
+    [agents, selectedId, selectedProjectId],
+  );
+
+  const changeTrack = useCallback(
+    (id: string | null) => {
+      if (paused || (canAct && !canAct())) return;
+      const track = options.find((option) => option.id === id);
+      setSession((current) => {
+        if (
+          !current?.parentId ||
+          current.generation !== visibleSession?.generation ||
+          current.isLoading ||
+          current.loadError ||
+          current.mixedTracks ||
+          current.conflict ||
+          id === (current.transfer ? current.transfer.track.id : sourceId) ||
+          (!track && id !== sourceId)
+        )
+          return current;
+        return {
+          ...current,
+          error: null,
+          transfer: track && id !== sourceId ? { track, assignments: new Map() } : undefined,
+        };
+      });
+    },
+    [canAct, paused, options, sourceId, visibleSession?.generation],
+  );
+
   const changeRow = useCallback(
     (epicId: string, field: 'statusId' | 'agentId', value: string | null) => {
+      if (paused || (canAct && !canAct())) return;
       setSession((current) => {
-        if (!current || current.projectId !== selectedProjectIdRef.current) return current;
+        if (!current || current.scopeKey !== scopeRef.current || current.conflict) return current;
         if (field === 'statusId' && value === null) return current;
+        if (field === 'agentId' && current.mixedTracks) return current;
+        if (current.transfer && field === 'agentId') {
+          const assignments = new Map(current.transfer.assignments);
+          if (value === null) assignments.delete(epicId);
+          else {
+            const agent = destinationAgents.get(value);
+            if (!agent) return current;
+            assignments.set(epicId, agent);
+          }
+          return { ...current, error: null, transfer: { ...current.transfer, assignments } };
+        }
         return {
           ...current,
           error: null,
@@ -251,19 +407,56 @@ export function useBoardBulkEdit({
         };
       });
     },
-    [],
+    [canAct, paused, destinationAgents],
   );
 
-  const updates = useMemo(
-    () => (visibleSession ? buildUpdates(visibleSession.rows, visibleSession.baseline) : []),
-    [visibleSession],
+  // Source assignments stay on the rows while status edits apply to every destination.
+  const rows = useMemo(() => {
+    if (!visibleSession) return [];
+    if (!transfer) return visibleSession.rows;
+    return visibleSession.rows.map((row) => {
+      const agent = transfer.assignments.get(row.epic.id);
+      return {
+        ...row,
+        agentId: agent?.id ?? null,
+        unavailableAgent: agent && !destinationAgents.has(agent.id) ? agent.name : undefined,
+      };
+    });
+  }, [visibleSession, transfer, destinationAgents]);
+  let transferError: string | null = null;
+  if (transfer && !selected) {
+    transferError = 'This track is unavailable. Choose another track.';
+  } else if (rows.some((row) => row.unavailableAgent !== undefined)) {
+    transferError = 'Replace unavailable assignees or choose Unassigned before moving.';
+  }
+  const needsRefresh = visibleSession?.loadError || visibleSession?.conflict;
+  const payload = useMemo(
+    () => (visibleSession ? buildPayload(visibleSession, rows) : null),
+    [visibleSession, rows],
   );
   const isSubmitting =
     mutation.isPending && mutation.variables?.generation === visibleSession?.generation;
+  const readySession =
+    paused || needsRefresh || transferError || isSubmitting || visibleSession?.isLoading
+      ? null
+      : visibleSession;
+
+  // A retained click handler must not submit an old draft after roster or track invalidation.
+  const submittable = useRef<BoardBulkEditSession | null>(null);
+  useLayoutEffect(() => {
+    submittable.current = readySession;
+  }, [readySession]);
 
   const submit = useCallback(() => {
-    if (!visibleSession || visibleSession.isLoading || isSubmitting) return;
-    if (updates.length === 0) {
+    if (
+      paused ||
+      (canAct && !canAct()) ||
+      !visibleSession ||
+      submittable.current !== visibleSession ||
+      !isCurrentSession(visibleSession.generation, visibleSession.scopeKey)
+    )
+      return;
+    if (!payload) {
       toast({
         title: 'No changes',
         description: 'Update at least one epic before saving.',
@@ -271,22 +464,52 @@ export function useBoardBulkEdit({
       return;
     }
 
+    submittable.current = null;
     mutation.mutate({
+      backend,
       generation: visibleSession.generation,
+      scopeKey: visibleSession.scopeKey,
       projectId: visibleSession.projectId,
-      parentId: visibleSession.parentId,
-      updates,
+      payload,
+      destination: transfer ? selected?.name : undefined,
     });
-  }, [isSubmitting, mutation, toast, updates, visibleSession]);
+  }, [
+    backend,
+    canAct,
+    paused,
+    isCurrentSession,
+    mutation,
+    selected,
+    toast,
+    transfer,
+    payload,
+    visibleSession,
+  ]);
 
   return {
     isOpen: visibleSession !== null,
-    rows: visibleSession?.rows ?? [],
-    error: visibleSession?.error ?? null,
+    selectionOnly: visibleSession !== null && !visibleSession.parentId,
+    mixedTracks: visibleSession?.mixedTracks ?? false,
+    rows,
+    track:
+      visibleSession?.parentId &&
+      !visibleSession.loadError &&
+      !visibleSession.mixedTracks &&
+      (options.length > 1 || selectedId !== null || transfer)
+        ? {
+            options,
+            selected: selected ?? transfer?.track ?? { id: sourceId, name: sourceId ?? main.name },
+            moving: !!transfer,
+            unavailable: !selected,
+            agents: [...destinationAgents.values()],
+          }
+        : null,
+    changeTrack,
+    refresh: needsRefresh ? refresh : undefined,
+    error: visibleSession?.loadError ?? visibleSession?.error ?? transferError,
     isLoading: visibleSession?.isLoading ?? false,
     isSubmitting,
-    canSubmit:
-      visibleSession !== null && !visibleSession.isLoading && !isSubmitting && updates.length > 0,
+    canSubmit: readySession !== null && payload !== null,
     open,
     close,
     changeRow,

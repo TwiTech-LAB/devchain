@@ -1,3 +1,4 @@
+import { dismissOnEscape } from './TrackOverlays';
 import { Button } from '@/ui/components/ui/button';
 import {
   Dialog,
@@ -9,19 +10,23 @@ import {
 } from '@/ui/components/ui/dialog';
 import { Loader2 } from 'lucide-react';
 import { McpConfigurationModal } from '@/ui/components/shared/McpConfigurationModal';
-import type { AgentOrGuest, PendingLaunchAgent } from '@/ui/hooks/useChatQueries';
+import type { PendingLaunchAgent } from '@/ui/hooks/useChatSessionControls';
 
 interface SessionLifecycleModalsProps {
   terminateConfirm: { agentId: string; sessionId: string } | null;
   setTerminateConfirm: (confirm: { agentId: string; sessionId: string } | null) => void;
   terminateAllConfirm: boolean;
+  onStopCloseAutoFocus: (event: Event) => void;
   setTerminateAllConfirm: (confirm: boolean) => void;
   mcpModalOpen: boolean;
   setMcpModalOpen: (open: boolean) => void;
-  agentsWithSessions: AgentOrGuest[];
+  onlineCount: number;
   pendingLaunchAgent: PendingLaunchAgent | null;
   setPendingLaunchAgent: (agent: PendingLaunchAgent | null) => void;
   projectRootPath?: string;
+  projectName?: string;
+  trackName?: string;
+  mcpEndpoint?: string | null;
   hasSelectedProject: boolean;
   onTerminateSession: (agentId: string, sessionId: string) => Promise<void>;
   onTerminateAllAgents: () => Promise<void>;
@@ -35,13 +40,17 @@ export function SessionLifecycleModals({
   terminateConfirm,
   setTerminateConfirm,
   terminateAllConfirm,
+  onStopCloseAutoFocus,
   setTerminateAllConfirm,
   mcpModalOpen,
   setMcpModalOpen,
-  agentsWithSessions,
+  onlineCount,
   pendingLaunchAgent,
   setPendingLaunchAgent,
   projectRootPath,
+  projectName,
+  trackName,
+  mcpEndpoint,
   hasSelectedProject,
   onTerminateSession,
   onTerminateAllAgents,
@@ -50,6 +59,8 @@ export function SessionLifecycleModals({
   launchingAgentIds,
   terminatingAll,
 }: SessionLifecycleModalsProps) {
+  const singleSession = onlineCount === 1;
+
   return (
     <>
       <Dialog
@@ -95,13 +106,23 @@ export function SessionLifecycleModals({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={terminateAllConfirm} onOpenChange={setTerminateAllConfirm}>
-        <DialogContent>
+      <Dialog
+        open={terminateAllConfirm}
+        onOpenChange={terminatingAll ? undefined : setTerminateAllConfirm}
+      >
+        <DialogContent
+          onKeyDown={terminatingAll ? undefined : dismissOnEscape(setTerminateAllConfirm)}
+          onCloseAutoFocus={onStopCloseAutoFocus}
+        >
           <DialogHeader>
             <DialogTitle>Terminate all sessions?</DialogTitle>
             <DialogDescription>
-              This will stop all {agentsWithSessions.length} running agent session
-              {agentsWithSessions.length !== 1 ? 's' : ''}. You can launch them again afterward.
+              This will stop{' '}
+              {singleSession
+                ? '1 running agent session'
+                : `all ${onlineCount} running agent sessions`}{' '}
+              in <strong className="[overflow-wrap:anywhere]">{trackName ?? 'Main'}</strong>. You
+              can launch {singleSession ? 'it' : 'them'} again afterward.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -115,7 +136,7 @@ export function SessionLifecycleModals({
             <Button
               variant="destructive"
               onClick={onTerminateAllAgents}
-              disabled={terminatingAll || agentsWithSessions.length === 0}
+              disabled={terminatingAll || onlineCount === 0}
             >
               {terminatingAll ? (
                 <>
@@ -142,6 +163,9 @@ export function SessionLifecycleModals({
           providerId={pendingLaunchAgent.providerId}
           providerName={pendingLaunchAgent.providerName}
           projectPath={projectRootPath}
+          projectName={projectName}
+          trackName={trackName}
+          mcpEndpoint={mcpEndpoint}
           onConfigured={onMcpConfigured}
           onVerify={onVerifyMcp}
         />

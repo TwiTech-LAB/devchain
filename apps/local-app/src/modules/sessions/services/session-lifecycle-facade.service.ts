@@ -6,6 +6,7 @@ import { SessionsService } from './sessions.service';
 import { SessionCoordinatorService } from './session-coordinator.service';
 import { SessionsMessagePoolService } from './sessions-message-pool.service';
 import type { SessionDetailDto, SessionDto, SessionHistoryResponseDto } from '../dtos/sessions.dto';
+import type { TrackForkRequest, TrackForkSource } from '../../storage/models/domain.models';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import type { SessionListScope } from '../../storage/sessions/session-row.store';
 import type {
@@ -33,6 +34,19 @@ export class SessionLifecycleFacade {
     private readonly sessionCoordinator: SessionCoordinatorService,
     private readonly messagePool: SessionsMessagePoolService,
   ) {}
+
+  assertTrackForkSource(source: TrackForkSource): Promise<void> {
+    return this.sessionRuntime.assertTrackForkSource(source);
+  }
+
+  launchTrackFork(
+    request: TrackForkRequest,
+    trackId: string,
+    copiedAgentId: string,
+    childSessionId: string | null,
+  ): Promise<SessionDto> {
+    return this.sessionRuntime.launchTrackFork(request, trackId, copiedAgentId, childSessionId);
+  }
 
   /** Launch a new independent session for an agent. */
   async launch(agentId: string, projectId: string): Promise<SessionDetailDto> {

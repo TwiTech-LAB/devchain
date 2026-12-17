@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { LocalStorageService } from '../local-storage.service';
-import { NotFoundError } from '../../../../common/errors/error-types';
+import { NotFoundError, ValidationError } from '../../../../common/errors/error-types';
 import type {
   Project,
   Provider,
@@ -13,6 +13,7 @@ import type {
   ScheduledEpic,
   CreateScheduledEpic,
 } from '../../models/domain.models';
+import { createTrackInput } from '../../../../../test/factories/track';
 
 describe('ScheduledEpicStorageDelegate (integration)', () => {
   let sqlite: Database.Database;
@@ -98,6 +99,47 @@ describe('ScheduledEpicStorageDelegate (integration)', () => {
   // ==========================================
 
   describe('ScheduledEpic CRUD', () => {
+    it('rejects a track parent at create and update while accepting Main parents', async () => {
+      const project = await seedProject();
+      const track = await service.createTrack(
+        createTrackInput(project.id, 'feature', { name: 'Feature' }),
+      );
+      const trackParent = await service.createEpicForProject(project.id, {
+        title: 'Track parent',
+        trackId: track.id,
+      });
+      const mainParent = await service.createEpicForProject(project.id, { title: 'Main parent' });
+      const otherParent = await service.createEpicForProject(project.id, { title: 'Other parent' });
+
+      await expect(
+        service.createScheduledEpic(
+          makeScheduleInput(project.id, { templateParentEpicId: trackParent.id }),
+        ),
+      ).rejects.toBeInstanceOf(ValidationError);
+      expect(await service.listScheduledEpics(project.id)).toMatchObject({ total: 0 });
+
+      const schedule = await service.createScheduledEpic(
+        makeScheduleInput(project.id, { templateParentEpicId: mainParent.id }),
+      );
+      expect(schedule.templateParentEpicId).toBe(mainParent.id);
+      await expect(
+        service.updateScheduledEpic(
+          schedule.id,
+          { templateParentEpicId: trackParent.id },
+          schedule.configVersion,
+        ),
+      ).rejects.toBeInstanceOf(ValidationError);
+      expect(await service.getScheduledEpic(schedule.id)).toEqual(schedule);
+
+      await expect(
+        service.updateScheduledEpic(
+          schedule.id,
+          { templateParentEpicId: otherParent.id },
+          schedule.configVersion,
+        ),
+      ).resolves.toMatchObject({ templateParentEpicId: otherParent.id });
+    });
+
     it('creates a scheduled epic with all fields', async () => {
       const project = await seedProject();
       const schedule = await service.createScheduledEpic(

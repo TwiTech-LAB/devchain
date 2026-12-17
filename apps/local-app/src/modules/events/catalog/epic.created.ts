@@ -14,6 +14,7 @@ export const epicCreatedEvent = {
   schema: z.object({
     epicId: z.string().min(1),
     projectId: z.string().min(1),
+    trackId: z.string().min(1).nullable().optional(),
     title: z.string().min(1),
     statusId: z.string().min(1).nullable(),
     agentId: z.string().min(1).nullable().optional(),

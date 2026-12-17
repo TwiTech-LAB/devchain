@@ -6,6 +6,7 @@ import { skillMetadata } from './skill.metadata';
 import { agentMetadata } from './agent.metadata';
 import { epicMetadata } from './epic.metadata';
 import { recordMetadata } from './record.metadata';
+import { questionMetadata } from './question.metadata';
 import { chatMetadata } from './chat.metadata';
 import { teamMetadata } from './team.metadata';
 import { reviewMetadata } from './review.metadata';
@@ -22,6 +23,7 @@ export const allMetadata: ToolMetadataEntry[] = [
   ...epicMetadata,
   ...recordMetadata,
   ...chatMetadata,
+  ...questionMetadata,
   ...projectMetadata,
   ...teamMetadata,
   ...reviewMetadata,

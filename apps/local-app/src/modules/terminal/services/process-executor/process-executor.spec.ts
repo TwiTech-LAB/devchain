@@ -1,3 +1,6 @@
+import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ChildProcessExecutor } from './child-process-executor';
 import { FakeProcessExecutor } from './fake-process-executor';
 import { validateEnv } from './process-executor.port';
@@ -82,6 +85,29 @@ describe('ChildProcessExecutor', () => {
     });
     expect(result.success).toBe(true);
     expect(result.stdout).toBe('stdin-content');
+  });
+
+  it('streams binary stdout to an open file while retaining stderr and its limit', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'executor-stdout-'));
+    const path = join(dir, 'binary');
+    const output = await open(path, 'wx');
+    try {
+      const result = await executor.run({
+        argv: [
+          'node',
+          '-e',
+          'process.stdout.write(Buffer.from([0,255,128,13,10])); process.stderr.write("warning")',
+        ],
+        mode: 'pipe',
+        stdoutFd: output.fd,
+        outputLimits: { maxBytes: 4 },
+      });
+      expect(result).toMatchObject({ exitCode: 0, stdout: '', stderr: 'warn', truncated: true });
+      expect(await readFile(path)).toEqual(Buffer.from([0, 255, 128, 13, 10]));
+    } finally {
+      await output.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('truncates stdout when output exceeds maxBytes', async () => {

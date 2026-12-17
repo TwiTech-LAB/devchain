@@ -1,12 +1,17 @@
+import { ApiContract } from '../../../common/http/api-contract';
 import { Controller, Get, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { EventLogService } from '../services/event-log.service';
-import type { EventLogListResult, EventHandlerStatus } from '../dtos/event-log.dto';
+import {
+  EVENT_HANDLER_STATUSES,
+  type EventLogListResult,
+  type EventHandlerStatus,
+} from '../dtos/event-log.dto';
 import { createLogger } from '../../../common/logging/logger';
 
 const logger = createLogger('EventLogController');
 
-const StatusSchema = z.enum(['success', 'failure']);
+const StatusSchema = z.enum(EVENT_HANDLER_STATUSES);
 
 function parseOptionalInt(value?: string): number | undefined {
   if (value === undefined) {
@@ -19,11 +24,32 @@ function parseOptionalInt(value?: string): number | undefined {
   return parsed;
 }
 
+const EventLogWireQuerySchema = z.object({
+  name: z.string().optional(),
+  ownerProjectId: z.string().optional(),
+  actorId: z.string().optional(),
+  handler: z.string().optional(),
+  status: StatusSchema.or(z.literal('')).optional(),
+  from: z.string().optional(),
+  to: z.string().optional(),
+  limit: z.union([z.string(), z.number()]).optional(),
+  offset: z.union([z.string(), z.number()]).optional(),
+});
+
 @Controller('api/events')
 export class EventLogController {
   constructor(private readonly eventLogService: EventLogService) {}
 
   @Get()
+  @ApiContract({
+    id: 'events.list',
+    summary:
+      'Poll the selected instance for events and handler outcomes. Operator MCP does not push events.',
+    effect: 'read',
+    routing: 'instance',
+    description: 'The ownerProjectId query field filters events on the selected instance.',
+    query: EventLogWireQuerySchema,
+  })
   async listEvents(
     @Query('name') name?: string,
     @Query('ownerProjectId') ownerProjectId?: string,

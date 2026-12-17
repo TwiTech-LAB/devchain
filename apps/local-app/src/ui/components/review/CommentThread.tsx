@@ -1,3 +1,4 @@
+import { useReviewHold } from './ReviewHold';
 import { useState } from 'react';
 import { Button } from '@/ui/components/ui/button';
 import { Badge, OpaqueBadge } from '@/ui/components/ui/badge';
@@ -380,6 +381,7 @@ export function CommentThread({
   isEditing = false,
   className,
 }: CommentThreadProps) {
+  const hold = useReviewHold();
   const [showReplyInput, setShowReplyInput] = useState(false);
   const [replyContent, setReplyContent] = useState('');
   const [showResolveDialog, setShowResolveDialog] = useState(false);
@@ -394,26 +396,26 @@ export function CommentThread({
   const isUserComment = comment.authorType === 'user';
 
   const handleSubmitReply = async () => {
-    if (!replyContent.trim() || !onReply) return;
+    if (hold || !replyContent.trim() || !onReply) return;
     await onReply(comment.id, replyContent.trim());
     setReplyContent('');
     setShowReplyInput(false);
   };
 
   const handleResolve = async () => {
-    if (!onResolve) return;
+    if (hold || !onResolve) return;
     await onResolve(comment.id, resolveStatus);
     setShowResolveDialog(false);
   };
 
   const handleDelete = async () => {
-    if (!onDelete) return;
+    if (hold || !onDelete) return;
     await onDelete(comment.id);
     setShowDeleteDialog(false);
   };
 
   const handleEdit = async () => {
-    if (!editContent.trim() || !onEdit) return;
+    if (hold || !editContent.trim() || !onEdit) return;
     await onEdit(comment.id, editContent.trim(), comment.version);
     setIsEditMode(false);
   };
@@ -504,7 +506,10 @@ export function CommentThread({
                 size="sm"
                 onClick={handleEdit}
                 disabled={
-                  !editContent.trim() || isEditing || editContent.trim() === comment.content
+                  !!hold ||
+                  !editContent.trim() ||
+                  isEditing ||
+                  editContent.trim() === comment.content
                 }
               >
                 {isEditing ? 'Saving...' : 'Save'}
@@ -569,7 +574,7 @@ export function CommentThread({
             <Button
               size="sm"
               onClick={handleSubmitReply}
-              disabled={!replyContent.trim() || isReplying}
+              disabled={!!hold || !replyContent.trim() || isReplying}
             >
               {isReplying ? 'Posting...' : 'Reply'}
             </Button>
@@ -609,7 +614,7 @@ export function CommentThread({
               variant="ghost"
               className="h-7 text-xs"
               onClick={() => setShowResolveDialog(true)}
-              disabled={isResolving}
+              disabled={!!hold || isResolving}
               aria-label="Resolve this comment"
             >
               <Check className="h-3 w-3 mr-1" aria-hidden="true" />
@@ -668,7 +673,7 @@ export function CommentThread({
             <Button variant="outline" onClick={() => setShowResolveDialog(false)}>
               Cancel
             </Button>
-            <Button onClick={handleResolve} disabled={isResolving}>
+            <Button onClick={handleResolve} disabled={!!hold || isResolving}>
               {isResolving ? 'Resolving...' : 'Confirm'}
             </Button>
           </DialogFooter>
@@ -689,7 +694,7 @@ export function CommentThread({
             <Button variant="outline" onClick={() => setShowDeleteDialog(false)}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={handleDelete} disabled={isDeleting}>
+            <Button variant="destructive" onClick={handleDelete} disabled={!!hold || isDeleting}>
               {isDeleting ? 'Deleting...' : 'Delete'}
             </Button>
           </DialogFooter>

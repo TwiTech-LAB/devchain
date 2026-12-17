@@ -21,6 +21,8 @@ import { CodexSessionReaderAdapter } from '../adapters/codex-session-reader.adap
 import type { EventsService } from '../../events/services/events.service';
 import type { PricingServiceInterface } from '../services/pricing.interface';
 import type { UnifiedMetrics } from '../dtos/unified-session.types';
+import { SessionStepStore } from '../../sessions/services/session-step.store';
+import { advancePollCycle } from './watcher-poll';
 
 const mockPricing: PricingServiceInterface = {
   calculateMessageCost: jest.fn().mockReturnValue(0.002),
@@ -170,10 +172,13 @@ function newCache(): SessionCacheService {
   } as never);
 }
 
-function newWatcher(cache: SessionCacheService): TranscriptWatcherService {
+function newWatcher(
+  cache: SessionCacheService,
+  steps?: SessionStepStore,
+): TranscriptWatcherService {
   const factory = new SessionReaderAdapterFactory();
   factory.registerAdapter(new ClaudeSessionReaderAdapter(mockPricing));
-  return new TranscriptWatcherService(cache, factory, mockEvents);
+  return new TranscriptWatcherService(cache, factory, mockEvents, undefined, steps);
 }
 
 const realSetTimeout = globalThis.setTimeout;
@@ -181,14 +186,6 @@ async function flush(): Promise<void> {
   for (let i = 0; i < 200; i++) await new Promise<void>((r) => setImmediate(r));
   await new Promise<void>((r) => realSetTimeout(r, 5));
   for (let i = 0; i < 50; i++) await new Promise<void>((r) => setImmediate(r));
-}
-async function advancePollCycle(): Promise<void> {
-  for (let round = 0; round < 2; round++) {
-    jest.advanceTimersByTime(3000);
-    await flush();
-    jest.advanceTimersByTime(200);
-    await flush();
-  }
 }
 
 describe('metrics-only lane ↔ body-path parity (Claude)', () => {
@@ -234,7 +231,7 @@ describe('metrics-only lane ↔ body-path parity (Claude)', () => {
       await watcher.startWatching('lane', file, 'claude'); // seeds the lane, no entry
       await flush();
       await fsp.writeFile(file, LINES.join('\n') + '\n', 'utf8');
-      await advancePollCycle();
+      await advancePollCycle(watcher, 'lane');
       const metrics = watcher.getLastKnownSummaryMetrics('lane');
       if (!metrics) throw new Error('lane produced no summary metrics');
       return {
@@ -298,6 +295,67 @@ describe('metrics-only lane ↔ body-path parity (Claude)', () => {
       watcher.onModuleDestroy();
       cache.onModuleDestroy();
     }
+  });
+
+  // Real file boundaries exercise the anchor proof, append parser, and reseed path together.
+  describe('recent turn steps', () => {
+    let cache: SessionCacheService;
+    let watcher: TranscriptWatcherService;
+    let store: SessionStepStore;
+    let file: string;
+    const seedStep = { toolCallId: 'tool-a1', label: 'listFiles' };
+    const nextStep = { toolCallId: 'tool-next', label: 'listFiles' };
+    const nextCall = assistantLine('next', 'tr1', '2026-01-15T10:00:07.000Z', 'Read next', {
+      stopReason: 'tool_use',
+      toolUse: true,
+    });
+
+    beforeEach(async () => {
+      cache = newCache();
+      store = new SessionStepStore();
+      watcher = newWatcher(cache, store);
+      file = path.join(tmpDir, 'steps.jsonl');
+      await fsp.writeFile(file, LINES.slice(0, 2).join('\n') + '\n');
+      await watcher.startWatching('lane', file, 'claude');
+    });
+
+    afterEach(() => {
+      watcher.onModuleDestroy();
+      cache.onModuleDestroy();
+    });
+
+    it('adds calls from an append that begins with a tool result', async () => {
+      expect(store.get('lane')).toEqual([seedStep]);
+      await fsp.appendFile(file, `${LINES[2]}\n${nextCall}\n`);
+      await advancePollCycle(watcher, 'lane');
+
+      expect(store.get('lane')).toEqual([nextStep, seedStep]);
+    });
+
+    it.each([
+      { kind: 'with a tool call', lines: [LINES[0], nextCall], expected: [nextStep] },
+      { kind: 'without tool calls', lines: [LINES[0]], expected: [] },
+    ])('replaces the seed after a transcript replacement $kind', async ({ lines, expected }) => {
+      expect(store.get('lane')).toEqual([seedStep]);
+      const replacement = path.join(tmpDir, 'replacement.jsonl');
+      await fsp.writeFile(replacement, lines.join('\n') + '\n');
+      await fsp.rename(replacement, file);
+      await advancePollCycle(watcher, 'lane');
+
+      expect(store.get('lane')).toEqual(expected);
+    });
+
+    it('clears steps at stop and keeps them clear after the ending pass reads new calls', async () => {
+      expect(store.get('lane')).toEqual([seedStep]);
+      await fsp.appendFile(file, `${LINES[4]}\n${nextCall}\n`);
+      await watcher.stopWatching('lane');
+
+      expect(mockEvents.publish).toHaveBeenCalledWith(
+        'session.transcript.ended',
+        expect.objectContaining({ finalMetrics: expect.objectContaining({ messageCount: 4 }) }),
+      );
+      expect(store.get('lane')).toEqual([]);
+    });
   });
 });
 
@@ -412,6 +470,73 @@ describe('metrics-only lane ↔ body-path parity (Codex)', () => {
   const serialize = (lines: object[]): string =>
     lines.map((l) => JSON.stringify(l)).join('\n') + '\n';
 
+  // The real watcher exercises both the metrics-only seed and the cached transcript,
+  // including updates which have no message for the transcript viewer to render.
+  it.each([false, true])('tracks Codex activity with a cached transcript: %s', async (cached) => {
+    const file = path.join(tmpDir, 'activity.jsonl');
+    const cache = newCache();
+    const factory = new SessionReaderAdapterFactory();
+    const adapter = new CodexSessionReaderAdapter(mockPricing);
+    factory.registerAdapter(adapter);
+    const store = new SessionStepStore();
+    const watcher = new TranscriptWatcherService(cache, factory, mockEvents, undefined, store);
+    const ts = '2026-02-24T10:00:04.000Z';
+    const heading = (text: string) => ({
+      timestamp: ts,
+      type: 'response_item',
+      payload: { type: 'reasoning', summary: [{ type: 'summary_text', text }] },
+    });
+    const exec = {
+      timestamp: ts,
+      type: 'response_item',
+      payload: { type: 'custom_tool_call', name: 'exec', call_id: 'tool', input: 'private' },
+    };
+    const append = async (...lines: object[]) => {
+      await fsp.appendFile(file, serialize(lines));
+      await advancePollCycle(watcher, 'test');
+      return store.getActivityTitle('test');
+    };
+
+    try {
+      await fsp.writeFile(
+        file,
+        serialize([...CODEX_LINES.slice(0, 4), heading('**Checking layout**')]),
+      );
+      if (cached) await cache.getOrParseWithMeta('test', file, adapter);
+      await watcher.startWatching('test', file, 'codex');
+      expect(store.getActivityTitle('test')).toBe('Checking layout');
+      expect(store.get('test')).toEqual([]);
+      expect(await append(exec)).toBe('Checking layout');
+      expect(await append(heading('**Refining timeout-trigger control**\n\nPrivate body'))).toBe(
+        'Refining timeout-trigger control',
+      );
+      expect(await append(codexFnCall('c1', ts))).toBe('Refining timeout-trigger control');
+      expect(store.get('test')).toEqual([{ toolCallId: 'c1', label: 'exec' }]);
+      expect(await append(taskComplete('t1', ts))).toBeNull();
+      expect(await append(taskStarted('t2', ts), codexUser('Continue', ts), exec)).toBe(
+        'Running a command',
+      );
+      expect(
+        await append({
+          timestamp: ts,
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            item: { type: 'CommandExecution', parsed_cmd: [{ type: 'read', path: '/private' }] },
+          },
+        }),
+      ).toBe('Reading files');
+      expect(await append(codexUser('New task', ts))).toBeNull();
+      expect(await append(heading('**Checking tests**'))).toBe('Checking tests');
+      expect(
+        await append({ timestamp: ts, type: 'event_msg', payload: { type: 'turn_aborted' } }),
+      ).toBeNull();
+    } finally {
+      watcher.onModuleDestroy();
+      cache.onModuleDestroy();
+    }
+  });
+
   async function bodyMetrics(cut: number, file: string): Promise<UnifiedMetrics> {
     const cache = newCache();
     try {
@@ -443,7 +568,7 @@ describe('metrics-only lane ↔ body-path parity (Codex)', () => {
       await watcher.startWatching('lane', file, 'codex');
       await flush();
       await fsp.writeFile(file, serialize(CODEX_LINES), 'utf8');
-      await advancePollCycle();
+      await advancePollCycle(watcher, 'lane');
       const metrics = watcher.getLastKnownSummaryMetrics('lane');
       if (!metrics) throw new Error('lane produced no summary metrics');
       return { metrics, cacheEntries: cache.size };
@@ -648,7 +773,7 @@ describe('unterminated last line: metrics-only lane', () => {
       await watcher.startWatching('lane', file, 'claude');
       await flush();
       await fsp.writeFile(file, LINES.slice(0, k + 2).join('\n') + '\n', 'utf8'); // complete + one more
-      await advancePollCycle();
+      await advancePollCycle(watcher, 'lane');
 
       const laneMetrics = watcher.getLastKnownSummaryMetrics('lane');
       if (!laneMetrics) throw new Error('lane produced no summary metrics');

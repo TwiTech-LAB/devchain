@@ -265,10 +265,34 @@ export const ReplicaProjectPluginOverrideRowSchema = z
   })
   .strict();
 
+export const ReplicaTrackRowSchema = z
+  .object({
+    id,
+    project_id: id,
+    name: text,
+    slug: text,
+    branch: text,
+    base_branch: text,
+    base_sha: text,
+    status: z.enum(['creating', 'active', 'removing', 'failed']),
+    owner_agent_id: id.nullable(),
+    fork_request_id: id.nullable().optional(),
+    fork_source_session_id: id.nullable().optional(),
+    fork_source_agent_id: id.nullable().optional(),
+    fork_requested_name: text.nullable().optional(),
+    fork_requested_base_branch: text.nullable().optional(),
+    fork_copied_agent_id: id.nullable().optional(),
+    fork_child_session_id: id.nullable().optional(),
+    created_at: timestamp,
+    updated_at: timestamp,
+  })
+  .strict();
+
 export const ReplicaAgentRowSchema = z
   .object({
     id,
     project_id: id,
+    track_id: id.nullable().optional(),
     is_project_owner: sqliteBool,
     profile_id: id,
     provider_config_id: id,
@@ -287,6 +311,7 @@ export const ReplicaTeamRowSchema = z
   .object({
     id,
     project_id: id,
+    track_id: id.nullable().optional(),
     name: text,
     description: text.nullable(),
     team_lead_agent_id: id.nullable(),
@@ -405,6 +430,7 @@ export const ReplicaEpicRowSchema = z
   .object({
     id,
     project_id: id,
+    track_id: id.nullable().optional(),
     title: text,
     description: text.nullable(),
     status_id: id,
@@ -456,6 +482,7 @@ export const ReplicaReviewRowSchema = z
   .object({
     id,
     project_id: id,
+    track_id: id.nullable().optional(),
     epic_id: id.nullable(),
     title: text,
     description: text.nullable(),
@@ -641,6 +668,8 @@ const liveTablesShape = {
   providers: z.array(ReplicaProviderRefSchema),
   agent_profiles: z.array(ReplicaAgentProfileRowSchema),
   profile_provider_configs: z.array(ReplicaProfileProviderConfigRowSchema),
+  // When present, this is the complete set of tracks even on incremental pulls.
+  tracks: z.array(ReplicaTrackRowSchema).optional(),
   agents: z.array(ReplicaAgentRowSchema),
   epics: z.array(ReplicaEpicRowSchema),
   epic_tags: z.array(ReplicaEpicTagEntrySchema),

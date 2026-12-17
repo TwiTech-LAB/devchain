@@ -118,7 +118,7 @@ describe('RestartAgentAction', () => {
 
         const result = await restartAgentAction.execute(mockContext, inputs);
 
-        expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', {
+        expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', 'main', {
           excludeDisabled: true,
         });
         expect(result.success).toBe(true);
@@ -129,7 +129,12 @@ describe('RestartAgentAction', () => {
 
       it('does not find a disabled agent by name and restarts nothing', async () => {
         mockStorage.getAgentByName.mockImplementation(
-          async (_projectId: string, _name: string, options?: { excludeDisabled?: boolean }) => {
+          async (
+            _projectId: string,
+            _name: string,
+            _scope: unknown,
+            options?: { excludeDisabled?: boolean },
+          ) => {
             if (options?.excludeDisabled) throw new Error('Agent not found');
             return { id: 'parked-agent', name: 'Parked', projectId: 'project-789', disabled: true };
           },
@@ -158,7 +163,7 @@ describe('RestartAgentAction', () => {
 
         await restartAgentAction.execute(mockContext, inputs);
 
-        expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', {
+        expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'MyAgent', 'main', {
           excludeDisabled: true,
         });
       });

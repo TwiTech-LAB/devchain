@@ -11,6 +11,7 @@ jest.mock('../../../common/logging/logger', () => ({
 
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
 import { SessionsService } from './sessions.service';
+import { SessionStepStore } from './session-step.store';
 import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
 import { ForbiddenError, NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
@@ -19,7 +20,9 @@ import type { PtyService } from '../../terminal/services/pty.service';
 import type { PreflightService } from '../../core/services/preflight.service';
 import type { ProviderMcpEnsureService } from '../../providers/services/provider-mcp-ensure.service';
 import type { EventsService } from '../../events/services/events.service';
-import type { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
+import { CliForegroundExecutor } from '../../terminal/services/process-executor/fake-process-executor';
+import { HumanPromptStateService } from '../../terminal/services/human-prompt-state.service';
+import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
 import type { HooksConfigService } from '../../hooks/services/hooks-config.service';
 import type { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
 import { SessionCoordinatorService } from './session-coordinator.service';
@@ -76,6 +79,7 @@ describe('SessionsService', () => {
   let codexPluginProfiles: { cleanupSession: jest.Mock; reconcileStartup: jest.Mock };
   let service: SessionsService;
   let pendingQuestions: PendingAskUserQuestionService;
+  let sessionSteps: SessionStepStore;
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -152,6 +156,7 @@ describe('SessionsService', () => {
     };
 
     pendingQuestions = new PendingAskUserQuestionService();
+    sessionSteps = new SessionStepStore();
     service = new SessionsService(
       dbMock,
       storage as unknown as StorageService,
@@ -184,6 +189,7 @@ describe('SessionsService', () => {
       { listRemoteOwnedProjectIds: () => [] } as never,
       new SessionRowStore(dbMock),
       pendingQuestions,
+      sessionSteps,
     );
   });
 
@@ -582,6 +588,45 @@ describe('SessionsService', () => {
       },
     );
 
+    it.each(['agent-1', null])(
+      'rejects injection into %s after an interrupted paste on its pane',
+      async (agentId) => {
+        sqlitePrepare.mockReturnValue({
+          run: insertRunMock,
+          get: jest.fn().mockReturnValue(mockSessionRow({ agent_id: agentId })),
+        });
+        providerAdapterFactory.getRuntimePromptBehaviorForAgent.mockResolvedValue({
+          postPasteDelayMs: 0,
+        });
+        const executor = new CliForegroundExecutor();
+        const terminal = new TerminalIOService(
+          executor,
+          {} as never,
+          new HumanPromptStateService(),
+          {} as never,
+        );
+        mockTerminalIO.deliver.mockImplementation(terminal.deliver.bind(terminal));
+        mockTerminalIO.deliverImmediate.mockImplementation(
+          terminal.deliverImmediate.bind(terminal),
+        );
+        executor.enqueueResponse({ type: 'success' }, { type: 'failure', exitCode: 1 });
+        try {
+          await expect(
+            terminal.deliverImmediate({ name: 'tmux-1' }, 'earlier', { postPasteDelayMs: 0 }),
+          ).rejects.toThrow('paste');
+          await expect(service.injectTextIntoSession('session-1', 'later')).rejects.toMatchObject({
+            name: 'InterruptedPasteError',
+          });
+          expect(
+            executor.calls.filter((c) => c.argv[1] === 'paste-buffer').map((c) => c.argv.at(-1)),
+          ).toEqual(['%42']);
+          expect(executor.calls.some((c) => c.argv[1] === 'send-keys')).toBe(false);
+        } finally {
+          await terminal.beforeApplicationShutdown();
+        }
+      },
+    );
+
     it.each([1500, undefined])('threads provider post-paste delay %s', async (delay) => {
       providerAdapterFactory.getRuntimePromptBehaviorForAgent.mockResolvedValue({
         postPasteDelayMs: delay,
@@ -678,6 +723,16 @@ describe('SessionsService', () => {
     // one presence entry; mocked values for both show which field reads which source.
     it.each([
       {
+        name: 'a Codex status heading before any ordinary tool call',
+        stored: { activity_state: 'busy', busy_since: '2026-07-18T10:01:00.000Z' },
+        terminal: { busySince: null, idleSince: null },
+        heading: 'Checking the layout',
+        expected: {
+          currentActivityTitle: 'Checking the layout',
+          recentSteps: [],
+        },
+      },
+      {
         name: 'a quiet tool run: the stored turn is busy, the terminal timer says idle',
         stored: { activity_state: 'busy', busy_since: '2026-07-18T10:01:00.000Z' },
         terminal: { busySince: null, idleSince: Date.parse('2026-07-18T10:01:31.000Z') },
@@ -685,6 +740,8 @@ describe('SessionsService', () => {
           activityState: 'idle',
           turnActivityState: 'busy',
           turnBusySince: '2026-07-18T10:01:00.000Z',
+          currentActivityTitle: 'Running a command',
+          recentSteps: ['Bash: Run tests', 'Read: package.json'],
         },
       },
       {
@@ -696,9 +753,23 @@ describe('SessionsService', () => {
           busySince: '2026-07-18T10:02:00.000Z',
           turnActivityState: 'idle',
           turnBusySince: null,
+          currentActivityTitle: null,
+          recentSteps: [],
         },
       },
-    ])('reports the stored turn state beside the terminal state for $name', async (row) => {
+      {
+        name: 'a busy terminal with no stored turn state',
+        stored: { activity_state: null, busy_since: null },
+        terminal: { busySince: Date.parse('2026-07-18T10:02:00.000Z'), idleSince: null },
+        expected: {
+          activityState: 'busy',
+          busySince: '2026-07-18T10:02:00.000Z',
+          turnActivityState: null,
+          currentActivityTitle: 'Running a command',
+          recentSteps: ['Bash: Run tests', 'Read: package.json'],
+        },
+      },
+    ])('reports activity and gates step labels for $name', async (row) => {
       sqlitePrepare.mockReturnValue({
         run: insertRunMock,
         get: jest.fn().mockReturnValue(undefined),
@@ -726,6 +797,14 @@ describe('SessionsService', () => {
           ...row.terminal,
         }),
       });
+      if (row.heading) {
+        sessionSteps.replace('session-1', [], row.heading);
+      } else {
+        sessionSteps.replace('session-1', [
+          { toolCallId: 'run', label: 'Bash: Run tests' },
+          { toolCallId: 'read', label: 'Read: package.json' },
+        ]);
+      }
 
       expect((await service.getAgentPresence()).get('agent-1')).toMatchObject(row.expected);
     });

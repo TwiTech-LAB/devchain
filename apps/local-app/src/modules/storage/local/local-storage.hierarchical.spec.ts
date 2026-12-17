@@ -146,10 +146,65 @@ describe('LocalStorageService - Hierarchical Epic List Integration', () => {
       parentId: parentCId,
     });
     childC1Id = childC1.id;
+
+    const otherProject = await service.createProject({
+      name: 'Other Hierarchical Project',
+      description: null,
+      rootPath: '/test/other-hierarchical',
+      isTemplate: false,
+    });
+    const { items: otherStatuses } = await service.listStatuses(otherProject.id);
+    await service.createEpicForProject(otherProject.id, {
+      title: 'Unrelated epic',
+      statusId: otherStatuses[0].id,
+    });
   });
 
   afterAll(() => {
     sqlite.close();
+  });
+
+  // Real SQLite verifies that each total matches the page predicate even beyond the last row.
+  it.each([
+    ['project', () => service.listEpics(projectId, { limit: 2, offset: 1 }), 10],
+    ['status', () => service.listEpicsByStatus(normalStatusId, { limit: 2, offset: 1 }), 8],
+    ['parent', () => service.listSubEpics(parentAId, { limit: 2, offset: 1 }), 3],
+  ] as const)(
+    'reports all matching epics in the %s pagination total',
+    async (_scope, list, total) => {
+      const result = await list();
+      expect(result.items).toHaveLength(2);
+      expect(result).toMatchObject({ total, limit: 2, offset: 1 });
+    },
+  );
+
+  // SQLite must break creation-time ties consistently at a page boundary.
+  it('pages children by creation time then ID even when SQLite reverses unordered reads', async () => {
+    sqlite.exec('SAVEPOINT child_order');
+    try {
+      const [later, firstId, secondId] = [childA1Id, childA2Id, childA3Id].sort();
+      sqlite
+        .prepare(
+          'UPDATE epics SET created_at = CASE WHEN id = ? THEN ? ELSE ? END WHERE parent_id = ?',
+        )
+        .run(later, '2026-01-02T00:00:00.000Z', '2026-01-01T00:00:00.000Z', parentAId);
+      const first = await service.listSubEpics(parentAId, { limit: 1 });
+      sqlite.pragma('reverse_unordered_selects = ON');
+      const last = await service.listSubEpics(parentAId, { limit: 2, offset: 1 });
+      expect([...first.items, ...last.items].map(({ id }) => id)).toEqual([
+        firstId,
+        secondId,
+        later,
+      ]);
+    } finally {
+      sqlite.pragma('reverse_unordered_selects = OFF');
+      sqlite.exec('ROLLBACK TO child_order; RELEASE child_order');
+    }
+  });
+
+  it('keeps the filtered sub-epic total when the requested page is empty', async () => {
+    const result = await service.listSubEpics(parentAId, { limit: 2, offset: 3 });
+    expect(result).toEqual({ items: [], total: 3, limit: 2, offset: 3 });
   });
 
   describe('listProjectEpics with parentOnly filter', () => {
@@ -503,6 +558,7 @@ describe('LocalStorageService - mcpHidden Filtering Integration', () => {
   describe('listAssignedEpics', () => {
     it('should return all assigned epics when excludeMcpHidden is false', async () => {
       const result = await service.listAssignedEpics(projectId, {
+        agentScope: 'main',
         agentName: 'Test Agent',
         excludeMcpHidden: false,
       });
@@ -517,6 +573,7 @@ describe('LocalStorageService - mcpHidden Filtering Integration', () => {
 
     it('should exclude hidden hierarchy when excludeMcpHidden is true', async () => {
       const result = await service.listAssignedEpics(projectId, {
+        agentScope: 'main',
         agentName: 'Test Agent',
         excludeMcpHidden: true,
       });

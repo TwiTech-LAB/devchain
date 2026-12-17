@@ -479,6 +479,7 @@ describe('VaultPage', () => {
     });
 
     expect(await screen.findByLabelText('Unlock with recovery code')).toBeInTheDocument();
+    expect(screen.getByText(/DevChain never shows a saved value/)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Add entry' })).toBeDisabled();
     const menu = await openRowMenu(user);
     expect(within(menu).getByRole('menuitem', { name: 'Replace value' })).toHaveAttribute(

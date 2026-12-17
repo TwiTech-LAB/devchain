@@ -1,11 +1,16 @@
-import { delimiter } from 'node:path';
+import { delimiter, isAbsolute } from 'node:path';
 import { ValidationError } from '../../../../common/errors/error-types';
+import { TRACK_MCP_ENV, trackMcpPath } from '../../../../common/track-mcp';
+import { assertTrackOptions } from '../../../providers/adapters/fork-destination';
+import { isSessionForkCapable } from '../../../providers/adapters/capabilities/type-guards';
+import { requireTrackLaunch, trackMcpUnavailable } from '../../../providers/adapters/track-mcp';
 import { processIdsEnv } from '../../../../common/process-ids-env';
 import { sessionIdentityEnv, type SessionIdentity } from '../../../../common/session-identity-env';
 import type {
   ProviderAdapter,
   LaunchInitialPromptBehavior,
   BuildLaunchArgsResult,
+  TrackMcpPolicy,
 } from '../../../providers/adapters/provider-adapter.interface';
 import {
   isAutoCompactCapable,
@@ -39,7 +44,8 @@ export interface LaunchConfigInput {
   /** See {@link BuildLaunchArgsInput.projectId}. */
   projectId?: string;
   adapter: ProviderAdapter;
-  profileOptions: string | null | undefined;
+  /** Runtime plans retain the parsed options for later managed overlays. */
+  profileOptions: string | readonly string[] | null | undefined;
   modelOverride: string | null | undefined;
   /**
    * Effective effort value (agent override → config default), precomputed by the
@@ -67,6 +73,8 @@ export interface LaunchConfigInput {
    * config key can make two sessions share one identity.
    */
   sessionIdentity?: SessionIdentity;
+  forkTrackId?: string;
+  projectRootPath?: string;
   /**
    * Pre-rendered initial prompt for opt-in seeding adapters
    * (`adapter.initialPromptSeedMode` set). Threaded into `buildLaunchArgs` so
@@ -93,6 +101,7 @@ export interface LaunchConfig {
 }
 
 interface LaunchOptions {
+  trackMcp?: TrackMcpPolicy;
   profileOptionArgs: string[];
   env: Record<string, string> | null;
   pathPrependDirs: string[];
@@ -106,6 +115,31 @@ export function launchPathPrependDirs(input: Pick<LaunchConfigInput, 'gitShimBin
 
 export function resolve(input: LaunchConfigInput, forkArgs?: BuildLaunchArgsResult): LaunchConfig {
   const options = resolveLaunchOptions(input);
+  // The managed prefix can change on materialization. Run it and the profile through
+  // the same prompt-free builder, using only the already bound conversation ID.
+  if (input.forkTrackId && (input.mode === 'restore' || forkArgs)) {
+    const { adapter, providerSessionId, projectRootPath } = input;
+    if (
+      !providerSessionId?.trim() ||
+      !isSessionForkCapable(adapter) ||
+      !adapter.buildForkResumeArgs
+    ) {
+      throw new ValidationError('A track resume requires a bound provider conversation.');
+    }
+    const resume = adapter.buildForkResumeArgs(
+      {
+        sessionId: input.sessionId,
+        projectId: input.projectId,
+        profileOptionArgs: options.profileOptionArgs,
+        env: forkArgs?.env ? { ...forkArgs.env, ...input.runtimeEnv } : options.env,
+        providerBinPath: input.providerBinPath,
+        cliVersion: input.cliVersion,
+      },
+      providerSessionId,
+      projectRootPath,
+    );
+    return finalizeLaunchConfig(input, options, resume);
+  }
   if (forkArgs) {
     // Managed provider options are global CLI flags. Prepending them preserves the
     // prepared fork command and avoids creating a second provider conversation.
@@ -123,6 +157,7 @@ export function resolve(input: LaunchConfigInput, forkArgs?: BuildLaunchArgsResu
     sessionId: input.sessionId,
     projectId: input.projectId,
     profileOptionArgs: options.profileOptionArgs,
+    ...(input.forkTrackId && { trackCheckoutPath: input.projectRootPath }),
     initialPrompt: input.initialPrompt,
     env: options.env,
     ...((input.adapter.requiresCliVersion || input.cliVersion !== undefined) && {
@@ -134,8 +169,22 @@ export function resolve(input: LaunchConfigInput, forkArgs?: BuildLaunchArgsResu
 }
 
 export function resolveLaunchOptions(input: LaunchConfigInput): LaunchOptions {
-  let optionArgs = parseProfileOptions(input.profileOptions);
+  let optionArgs =
+    typeof input.profileOptions === 'string'
+      ? parseProfileOptions(input.profileOptions)
+      : [...(input.profileOptions ?? [])];
+  const trackMcp = input.forkTrackId ? requireTrackLaunch(input.adapter, optionArgs) : undefined;
+  if (input.forkTrackId) {
+    const { adapter, projectRootPath, providerOptionArgs = [] } = input;
+    if (!projectRootPath || !isAbsolute(projectRootPath) || !isSessionForkCapable(adapter)) {
+      throw new ValidationError('A managed track launch requires a verified checkout.');
+    }
+    if (providerOptionArgs.length) assertTrackOptions(adapter, providerOptionArgs, true);
+  }
 
+  // The text after the separator can mention directory, model or effort flags literally.
+  const separator = input.forkTrackId ? optionArgs.indexOf('--') : -1;
+  const prompt = separator < 0 ? [] : optionArgs.splice(separator);
   if (input.modelOverride) {
     optionArgs = injectModelOverride(optionArgs, input.modelOverride);
   }
@@ -218,7 +267,8 @@ export function resolveLaunchOptions(input: LaunchConfigInput): LaunchOptions {
   }
 
   return {
-    profileOptionArgs: [...(input.providerOptionArgs ?? []), ...optionArgs],
+    trackMcp,
+    profileOptionArgs: [...(input.providerOptionArgs ?? []), ...optionArgs, ...prompt],
     env,
     pathPrependDirs,
     contextWindowOverride,
@@ -244,6 +294,7 @@ export function buildForkHelperEnv(
     ...(managedHookEnvKeys ?? []),
     CONTEXT_WINDOW_ENV_KEY,
     ...HOOK_ENV_KEYS,
+    TRACK_MCP_ENV,
   ]) {
     delete env[key];
   }
@@ -257,7 +308,7 @@ export function finalizeLaunchConfig(
   options: LaunchOptions,
   launchArgs: BuildLaunchArgsResult,
 ): LaunchConfig {
-  const { argv } = launchArgs;
+  let { argv } = launchArgs;
   let env = launchArgs.env ?? options.env;
   if (input.sessionIdentity) {
     env = { ...(env ?? {}), ...sessionIdentityEnv(input.sessionIdentity) };
@@ -287,6 +338,32 @@ export function finalizeLaunchConfig(
     env = Object.keys(finalEnv).length > 0 ? finalEnv : null;
   }
 
+  // The relay must never inherit an opt-in from the pane or a different provider profile.
+  if (input.adapter.trackMcp?.registration === 'relay') {
+    unsetEnv.add(TRACK_MCP_ENV);
+    if (env && TRACK_MCP_ENV in env) {
+      env = { ...env };
+      delete env[TRACK_MCP_ENV];
+    }
+  }
+  if (input.forkTrackId) {
+    const policy = options.trackMcp;
+    if (
+      !policy ||
+      !input.sessionIdentity ||
+      !env ||
+      (policy.supportsVersion && !policy.supportsVersion(input.cliVersion ?? ''))
+    ) {
+      throw trackMcpUnavailable(
+        'Track MCP requires a live session identity and a supported CLI version.',
+      );
+    }
+    const url = input.sessionIdentity.apiUrl + trackMcpPath(input.forkTrackId);
+    const bound = policy.apply(url, { argv, env });
+    argv = bound.argv;
+    env = bound.env ?? env;
+    if (policy.registration === 'relay') env = { ...env, [TRACK_MCP_ENV]: input.forkTrackId };
+  }
   const commandArgs = buildSessionCommand(env, input.providerBinPath, argv, [...unsetEnv]);
 
   return {

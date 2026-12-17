@@ -1,3 +1,4 @@
+import { RemoteRoutineScheduler } from '../sync/remote-routine-scheduler.service';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter } from '@nestjs/platform-fastify';
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
@@ -69,6 +70,7 @@ import { HomeGitRecoveryService } from './home-git-recovery.service';
       controllers: [HomeGitWriteController],
       providers: [
         HomeGitWriteService,
+        RemoteRoutineScheduler,
         FolderPairs,
         HomeGitWriteStore,
         { provide: HomeGitRecoveryService, useValue: { schedule: jest.fn() } },

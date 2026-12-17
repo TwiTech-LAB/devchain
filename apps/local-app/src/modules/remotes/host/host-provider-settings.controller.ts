@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { BadRequestException, Body, Controller, Get, HttpCode, Put } from '@nestjs/common';
 import { HostHelperService } from './host-helper.service';
 import { HostProviderSettingsService } from './host-provider-settings.service';
@@ -6,6 +7,10 @@ import { hostRoutes } from '../contract/host-routes';
 import type { HostHandlerResponse } from '../contract/host-routes';
 
 /** The body carries provider env values: never log it or echo it in an error. */
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Receives provider settings from home and reports their applied revision.',
+})
 @Controller('api/host/provider-settings')
 export class HostProviderSettingsController {
   constructor(

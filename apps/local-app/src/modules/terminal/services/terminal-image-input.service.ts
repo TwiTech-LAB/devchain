@@ -26,6 +26,7 @@ interface Gesture {
   readonly provider: string;
   readonly writer: AbortSignal;
   readonly cancellation: AbortController;
+  readonly isCurrentPane: (paneId?: string) => boolean;
   draft?: symbol;
   expires: number;
   next: number;
@@ -40,6 +41,7 @@ type EnqueueImageBegin = (
 ) => Promise<ImagePasteAck>;
 
 interface FormSend {
+  readonly isCurrentPane: (paneId?: string) => boolean;
   clientId: string;
   fingerprint: string;
   projectId: string;
@@ -98,6 +100,7 @@ export class TerminalImageInputService {
       provider,
       writer: session.writerToken,
       cancellation: new AbortController(),
+      isCurrentPane: this.prompt.captureTerminalInput(session.tmuxSessionName).captureComposer(),
       expires: Date.now() + IMAGE_PASTE_TIMEOUT_MS,
       next: 0,
     };
@@ -106,7 +109,11 @@ export class TerminalImageInputService {
 
     // End or writer loss can revoke the reservation while earlier input changes the draft.
     const admit = (retired: boolean): ImagePasteAck => {
-      if (retired || !this.isCurrentGesture(session, gestureId, gesture)) {
+      if (
+        retired ||
+        !gesture.isCurrentPane() ||
+        !this.isCurrentGesture(session, gestureId, gesture)
+      ) {
         if (entries.get(gestureId) === gesture) entries.delete(gestureId);
         return { ...result, status: 'stale' };
       }
@@ -161,8 +168,9 @@ export class TerminalImageInputService {
         gesture.cancellation.signal,
         AbortSignal.timeout(IMAGE_PASTE_TIMEOUT_MS),
       ]);
-      const assertCurrent = () => {
+      const assertCurrent = (paneId?: string) => {
         if (
+          !gesture.isCurrentPane(paneId) ||
           !this.isCurrentGesture(session, gestureId, gesture) ||
           !this.prompt.isCurrentDraftTarget(session.tmuxSessionName, draft)
         )
@@ -190,6 +198,7 @@ export class TerminalImageInputService {
           ...reply,
           status:
             error instanceof StaleDraft ||
+            !gesture.isCurrentPane() ||
             gesture.writer.aborted ||
             gesture.cancellation.signal.aborted
               ? 'stale'
@@ -257,6 +266,7 @@ export class TerminalImageInputService {
       provider,
       writer: session.writerToken,
       draft: this.prompt.captureDraftTarget(session.tmuxSessionName),
+      isCurrentPane: this.prompt.captureTerminalInput(session.tmuxSessionName).captureComposer(),
       outcome: empty,
       touched: now,
     };
@@ -289,6 +299,7 @@ export class TerminalImageInputService {
     const result = entry.outcome;
     const assertCurrent = (paneId?: string) => {
       if (
+        !entry.isCurrentPane(paneId ?? entry.paneId) ||
         this.registry.get(session.sessionId) !== session ||
         !session.hasSubscriber(entry.clientId) ||
         session.getAuthority() !== entry.clientId ||
@@ -359,6 +370,7 @@ export class TerminalImageInputService {
                 if (!result.confirmedSegments || error instanceof StaleDraft) throw error;
                 // Only the very next operation in this exact pane may continue the confirmed prefix.
                 entry.snapshot = entry.paneId ? await pane.snapshot(entry.paneId) : null;
+                assertCurrent();
                 if (entry.snapshot) entry.continuation = pane.checkpoint();
                 result.status = entry.snapshot ? 'retryable' : 'inspect';
               }
@@ -369,7 +381,7 @@ export class TerminalImageInputService {
     } catch (error) {
       if (result.status !== 'submitted' && result.status !== 'inspect') {
         result.status =
-          error instanceof StaleDraft || entry.writer.aborted
+          error instanceof StaleDraft || entry.writer.aborted || !entry.isCurrentPane(entry.paneId)
             ? result.confirmedSegments
               ? 'inspect'
               : 'rejected'

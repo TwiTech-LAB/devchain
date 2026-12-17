@@ -261,22 +261,29 @@ function transcriptReaders(pid, files) {
   return count;
 }
 
-function validateCanonical(index, pageSize = 10) {
+function validateCanonical(
+  index,
+  pageSize = 10,
+  decodeCursor = require('../dist/modules/session-reader/services/transcript-cursor').decodeCursor,
+) {
   assert(
     index && Array.isArray(index.chunkIds) && Array.isArray(index.pages),
     'Missing combined index/pages',
   );
-  const cursor = Buffer.from(index.cursor, 'base64url').toString().split(':').map(Number);
-  assert.equal(cursor.length, 3);
-  assert(cursor.every(Number.isSafeInteger));
-  assert.equal(cursor[1], index.totals.messageCount);
-  assert.equal(cursor[2], index.chunkIds.length);
+  const cursor = decodeCursor(index.cursor);
+  assert(cursor, 'Invalid transcript cursor');
+  // The decoder uses parseInt, so reject numeric prefixes and unsafe counts independently.
+  const counts = Buffer.from(index.cursor, 'base64url').toString().split(':', 3);
+  assert(counts.every((field) => /^\d+$/.test(field) && Number.isSafeInteger(Number(field))));
+  assert.equal(cursor.messageCount, index.totals.messageCount);
+  assert.equal(cursor.chunkCount, index.chunkIds.length);
   assert.equal(index.totals.chunkCount, index.chunkIds.length);
   const covered = new Set();
   let bodies = 0;
   for (const page of index.pages) {
     const start = index.chunkIds.indexOf(page.cursor);
     assert(start >= 0 && start % pageSize === 0, 'Unaligned or unknown page cursor');
+    assert.equal(page.size, Math.min(pageSize, index.chunkIds.length - start));
     assert.equal(page.response.totalCount, index.chunkIds.length);
     assert.equal(page.response.chunks.length, page.size);
     assert.deepEqual(
@@ -306,7 +313,7 @@ function validateCanonical(index, pageSize = 10) {
 }
 
 async function worker({ config, fixtures }) {
-  require(path.join(APP, 'node_modules/@nestjs/common')).Logger.overrideLogger(false);
+  require('@nestjs/common').Logger.overrideLogger(false);
   // Count every byte the process runs through SHA-256, before requiring the services that hash.
   // The append proof is what changed between BEFORE (whole-file digests) and AFTER (bounded
   // head/tail anchors), so this is the direct cross-version measure of "bytes hashed per append".
@@ -527,7 +534,10 @@ async function worker({ config, fixtures }) {
         // operations payload is large enough that an immediate disconnect drops it, leaving the
         // parent with no `final` (and a spuriously incomplete report).
         await new Promise((resolve) =>
-          process.send({ type: 'final', ...final, operations, errors, accountingFailures }, resolve),
+          process.send(
+            { type: 'final', ...final, operations, errors, accountingFailures },
+            resolve,
+          ),
         );
         process.disconnect();
       }

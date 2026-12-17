@@ -150,13 +150,38 @@ describe('SendMessageAction', () => {
   });
 
   describe('execute', () => {
+    it('passes the triggering session’s track to a named lookup and delivers to that result', async () => {
+      const trackId = 'track-1';
+      mockStorage.getAgentByName.mockImplementation(async (_projectId, _name, scope) => ({
+        id: scope?.trackId === trackId ? 'track-planner' : 'main-planner',
+        name: 'Planner',
+        projectId: 'project-789',
+        trackId,
+      }));
+
+      await expect(
+        sendMessageAction.execute(
+          { ...mockContext, trackId },
+          {
+            agentName: 'Planner',
+            text: 'Ready',
+          },
+        ),
+      ).resolves.toMatchObject({ success: true });
+      expect(mockAmd.deliver).toHaveBeenCalledWith(
+        ['track-planner'],
+        expect.any(Object),
+        expect.any(Object),
+      );
+    });
+
     it('should resolve a named recipient within the event project', async () => {
       const result = await sendMessageAction.execute(mockContext, {
         agentName: '  Planner  ',
         text: 'Epic completed',
       });
 
-      expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'Planner', {
+      expect(mockStorage.getAgentByName).toHaveBeenCalledWith('project-789', 'Planner', 'main', {
         excludeDisabled: true,
       });
       expect(mockAmd.deliver).toHaveBeenCalledWith(
@@ -188,7 +213,12 @@ describe('SendMessageAction', () => {
 
     it('does not find a disabled recipient by name and delivers nothing', async () => {
       mockStorage.getAgentByName.mockImplementation(
-        async (_projectId: string, _name: string, options?: { excludeDisabled?: boolean }) => {
+        async (
+          _projectId: string,
+          _name: string,
+          _scope: unknown,
+          options?: { excludeDisabled?: boolean },
+        ) => {
           if (options?.excludeDisabled) throw new Error('Agent not found');
           return { id: 'parked-agent', name: 'Parked', projectId: 'project-789', disabled: true };
         },

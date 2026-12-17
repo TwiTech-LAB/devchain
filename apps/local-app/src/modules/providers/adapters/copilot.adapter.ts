@@ -1,3 +1,10 @@
+import { copilotTrackMcp } from './track-mcp';
+import {
+  beforePrompt,
+  COPILOT_SHORT_FLAGS,
+  forkDestination,
+  pinTrackCheckout,
+} from './fork-destination';
 import { getProviderCliNoUpdateOptions } from './provider-cli-policy';
 import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -25,6 +32,7 @@ import type {
   HookCapability,
   HookEnvContext,
   CreateSessionSavePointInput,
+  ForkResumeInput,
   PrepareSessionForkLaunchInput,
   ProviderSessionTranscript,
   SessionSavePointCopy,
@@ -41,7 +49,12 @@ import {
   COPILOT_AUTH_REMEDIATION,
 } from '../../core/services/copilot-auth-probe.service';
 
-function rewriteTranscriptSessionId(line: string, sourceId: string, targetId: string): string {
+function rewriteTranscriptSessionId(
+  line: string,
+  sourceId: string,
+  targetId: string,
+  destination?: string,
+): string {
   let record: unknown;
   try {
     record = JSON.parse(line);
@@ -50,14 +63,18 @@ function rewriteTranscriptSessionId(line: string, sourceId: string, targetId: st
   }
   if (!isRecord(record)) throw new IOError('Invalid JSON record in Copilot transcript');
 
-  const { type, data } = record as {
-    type?: string;
-    data?: { input?: unknown; metadata?: unknown; usage?: { accounting?: unknown } };
-  };
+  const { type } = record;
+  const data = isRecord(record.data) ? record.data : undefined;
+  if (destination && type === 'session.start' && isRecord(data?.context)) {
+    data.context.cwd = destination;
+    if ('gitRoot' in data.context) data.context.gitRoot = destination;
+    delete data.context.branch;
+  }
   // Tool arguments can hold the parent DevChain ID, so only rewrite provider metadata.
   const metadata: unknown[] = [record, data];
   if (type === 'hook.start') metadata.push(data?.input);
-  if (type === 'session.usage_record') metadata.push(data?.usage?.accounting);
+  if (type === 'session.usage_record' && isRecord(data?.usage))
+    metadata.push(data.usage.accounting);
   if (type === 'system.message') metadata.push(data?.metadata);
   for (const entry of metadata) {
     if (!isRecord(entry)) continue;
@@ -113,6 +130,7 @@ export class CopilotAdapter
     SessionForkCapability
 {
   readonly providerName = 'copilot';
+  readonly trackMcp = copilotTrackMcp;
   readonly traits = COPILOT_TRAITS;
   readonly launchEnv = getProviderCliNoUpdateOptions(this.providerName).env;
 
@@ -192,11 +210,13 @@ export class CopilotAdapter
     sessionId,
     profileOptionArgs,
     initialPrompt,
+    trackCheckoutPath,
   }: BuildLaunchArgsInput): { argv: string[] } {
+    const options = pinTrackCheckout(profileOptionArgs, trackCheckoutPath, '-C');
     if (mode === 'restore') {
       // Fail-closed restore (S2): `--resume=<id>` errors rather than silently
       // forking a new session; never `--continue`. Profile args follow.
-      return { argv: [`--resume=${providerSessionId!}`, ...profileOptionArgs] };
+      return { argv: [`--resume=${providerSessionId!}`, ...options] };
     }
 
     // New session: ALWAYS bind the transcript by passing devchain's sessions.id
@@ -206,7 +226,7 @@ export class CopilotAdapter
     if (initialPrompt) {
       argv.push('-i', initialPrompt);
     }
-    argv.push(...profileOptionArgs);
+    argv.push(...options);
     return { argv };
   }
 
@@ -219,20 +239,33 @@ export class CopilotAdapter
     };
   }
 
-  async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
-    const child = await this.copySession({ ...input, sessionId: randomUUID() });
-    const launch = this.buildLaunchArgs({
+  readonly trackForkConflicts = /^(?:-r|--(?:resume|continue|session-id|connect|worktree)(?:=|$))/;
+
+  buildForkResumeArgs(
+    input: ForkResumeInput,
+    providerSessionId: string,
+    destination = input.trackCheckoutPath,
+  ) {
+    return this.buildLaunchArgs({
       mode: 'restore',
-      providerSessionId: child.providerSessionId,
-      profileOptionArgs: stripPromptFlags(input.profileOptionArgs, {
-        valueFlags: ['-i', '--interactive', '-p', '--prompt', '--attachment'],
-        shortFlags: {
-          boolean: ['h', 's', 'v'],
-          takesValue: ['C', 'i', 'n', 'p', 'r'],
+      providerSessionId,
+      trackCheckoutPath: destination,
+      profileOptionArgs: stripPromptFlags(
+        destination ? beforePrompt(input.profileOptionArgs) : input.profileOptionArgs,
+        {
+          valueFlags: ['-i', '--interactive', '-p', '--prompt', '--attachment'],
+          shortFlags: COPILOT_SHORT_FLAGS,
         },
-      }),
+      ),
       env: input.env,
     });
+  }
+
+  async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
+    const destination = await forkDestination(input, this.trackForkConflicts);
+    const sessionId = randomUUID();
+    const launch = this.buildForkResumeArgs(input, sessionId, destination);
+    const child = await this.copySession({ ...input, sessionId }, destination);
     return {
       ...child,
       ...launch,
@@ -241,11 +274,14 @@ export class CopilotAdapter
     };
   }
 
-  private async copySession({
-    providerSessionId: sourceId,
-    sessionId: targetId,
-    transcriptPath,
-  }: CreateSessionSavePointInput): Promise<ProviderSessionTranscript> {
+  private async copySession(
+    {
+      providerSessionId: sourceId,
+      sessionId: targetId,
+      transcriptPath,
+    }: CreateSessionSavePointInput,
+    destination?: string,
+  ): Promise<ProviderSessionTranscript> {
     if (sourceId === targetId || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(targetId)) {
       throw new ValidationError('Copilot copy requires a distinct destination session UUID');
     }
@@ -270,6 +306,11 @@ export class CopilotAdapter
       throw new IOError('Copilot workspace does not contain the source session ID');
     }
     workspace.set('id', targetId);
+    if (destination) {
+      workspace.set('cwd', destination);
+      workspace.set('git_root', destination);
+      workspace.delete('branch');
+    }
 
     const lines = transcript
       .slice(0, Math.max(0, transcript.lastIndexOf('\n')))
@@ -278,7 +319,9 @@ export class CopilotAdapter
     if (!lines.length) {
       throw new IOError('Copilot transcript has no complete records to copy');
     }
-    const events = lines.map((line) => rewriteTranscriptSessionId(line, sourceId, targetId));
+    const events = lines.map((line) =>
+      rewriteTranscriptSessionId(line, sourceId, targetId, destination),
+    );
 
     const targetDir = join(stateDir, targetId);
     const tempDir = await mkdtemp(join(stateDir, '.devchain-copy-'));

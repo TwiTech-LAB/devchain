@@ -20,6 +20,7 @@ import {
   type ExternalBoardProvider,
 } from '@/ui/lib/external-board';
 import { useIntegrationConnections } from '@/ui/hooks/useIntegrationConnections';
+import { nativeBoardRoute, useTrackRoutePending } from '@/ui/hooks/useTrackRoute';
 import { useSelectedProject } from '@/ui/hooks/useProjectSelection';
 import { useIntegrationAvailability } from '@/ui/hooks/useIntegrationAvailability';
 
@@ -53,7 +54,7 @@ function boardSourceForPath(pathname: string): BoardSource | null {
 }
 
 function isRouteForSource(route: string, source: BoardSource): boolean {
-  const pathname = route.split('?')[0];
+  const pathname = route.split(/[?#]/)[0];
   // Read-side twin of the write guard: a stored linked route (stale session
   // storage from before the guard existed, or manual tampering) must never be
   // restored as the tab's destination.
@@ -84,7 +85,13 @@ function rememberBoardRoute(projectId: string, source: BoardSource, route: strin
 
 export function ExternalBoardNav({ className }: ExternalBoardNavProps) {
   const { canUseIntegrations } = useIntegrationAvailability();
-  const { selectedProject, selectedProjectId: selectedProjectIdValue } = useSelectedProject();
+  const {
+    selectedProject,
+    projectsLoading,
+    projectsError,
+    projectsRefreshing,
+    selectedProjectId: selectedProjectIdValue,
+  } = useSelectedProject();
   const selectedProjectId = selectedProjectIdValue ?? null;
   const {
     connections,
@@ -96,7 +103,16 @@ export function ExternalBoardNav({ className }: ExternalBoardNavProps) {
     disconnectingProvider,
     updatingSyncProvider,
   } = useIntegrationConnections({ projectId: selectedProjectId, enabled: canUseIntegrations });
-  const { pathname, search } = useLocation();
+  const { pathname, search, hash } = useLocation();
+  const routePending = useTrackRoutePending();
+  const nativeProject =
+    !projectsLoading &&
+    !projectsError &&
+    !projectsRefreshing &&
+    !routePending &&
+    selectedProject?.id === selectedProjectId
+      ? selectedProject
+      : undefined;
   const currentSource = boardSourceForPath(pathname);
   const [settingsProvider, setSettingsProvider] = useState<ExternalBoardProvider | null>(null);
 
@@ -104,10 +120,13 @@ export function ExternalBoardNav({ className }: ExternalBoardNavProps) {
     // Route memory is project-qualified: a remembered work-area URL belongs to
     // the project whose connection produced it, so it is never written or
     // restored while no project is selected.
-    if (currentSource && selectedProjectId !== null) {
+    if (currentSource === 'devchain') {
+      if (nativeProject)
+        rememberBoardRoute(nativeProject.id, currentSource, `${pathname}${search}${hash}`);
+    } else if (currentSource && selectedProjectId !== null) {
       rememberBoardRoute(selectedProjectId, currentSource, `${pathname}${search}`);
     }
-  }, [currentSource, pathname, search, selectedProjectId]);
+  }, [currentSource, pathname, search, hash, selectedProjectId, nativeProject]);
 
   const connectionFor = (provider: ExternalBoardProvider) =>
     connections.find((connection) => connection.provider === provider);
@@ -135,17 +154,20 @@ export function ExternalBoardNav({ className }: ExternalBoardNavProps) {
     <>
       <nav
         aria-label="Board source"
-        className={cn('flex items-center gap-1 border-b border-border px-4 py-2', className)}
+        className={cn('flex max-w-full shrink-0 flex-wrap items-center gap-2', className)}
       >
         <Link
           to={
-            selectedProjectId !== null
-              ? readLastBoardRoute(selectedProjectId, 'devchain', '/board')
+            nativeProject
+              ? nativeBoardRoute(
+                  readLastBoardRoute(nativeProject.id, 'devchain', '/board'),
+                  nativeProject,
+                )
               : '/board'
           }
           aria-current={pathname === '/board' ? 'page' : undefined}
           className={cn(
-            'rounded-md px-3 py-1.5 text-sm font-medium transition-colors',
+            'rounded-md px-3 py-2 text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring',
             pathname === '/board'
               ? 'bg-selected text-selected-foreground'
               : 'text-muted-foreground hover:bg-muted',
@@ -175,7 +197,7 @@ export function ExternalBoardNav({ className }: ExternalBoardNavProps) {
               <Link
                 to={path}
                 aria-current={active ? 'page' : undefined}
-                className="px-3 py-1.5 text-sm font-medium"
+                className="rounded-md px-3 py-2 text-sm font-medium focus-visible:ring-2 focus-visible:ring-ring"
               >
                 {label}
               </Link>

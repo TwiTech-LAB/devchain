@@ -23,7 +23,10 @@ import type {
   PrepareSessionForkLaunchInput,
   SessionForkCapability,
 } from '../../../providers/adapters/capabilities/session-fork.capability';
+import { CodexAdapter } from '../../../providers/adapters/codex.adapter';
 import { ClaudeAdapter } from '../../../providers/adapters/claude.adapter';
+import { DevinAdapter } from '../../../providers/adapters/devin.adapter';
+import { McpRegistrationPort } from '../../../providers/services/mcp-registration/mcp-registration.port';
 import { CopilotAdapter } from '../../../providers/adapters/copilot.adapter';
 import { OpencodeAdapter } from '../../../providers/adapters/opencode.adapter';
 import type { ProviderAdapter } from '../../../providers/adapters/provider-adapter.interface';
@@ -905,6 +908,37 @@ describe('ProviderRuntimePreparationService', () => {
   });
 
   describe('materialize', () => {
+    // Test the last registration check after planning, before the launch script becomes executable.
+    it('refuses a restored HTTP registration in place of the required relay and rolls back capture', async () => {
+      const registration = {
+        list: async () => ({
+          success: true,
+          entries: [
+            { alias: 'devchain', endpoint: 'http://127.0.0.1:3000/mcp', transport: 'HTTP' },
+          ],
+        }),
+      };
+      const compiled = await compileModule([
+        { provide: McpRegistrationPort, useValue: registration },
+      ]);
+      try {
+        const preparation = compiled.get(ProviderRuntimePreparationService);
+        const plan = await preparation.createPlan(
+          makeNewInput(new DevinAdapter(), {
+            provider: { ...provider, name: 'devin' },
+            forkTrackId: 'target-track',
+          }),
+        );
+        await expect(preparation.materialize(plan)).rejects.toMatchObject({
+          details: { code: 'TRACK_MCP_UNAVAILABLE' },
+        });
+        expect(existsSync(join(launchRoot, 'launch'))).toBe(false);
+        expect(capture.clear).toHaveBeenCalledWith('session-1');
+      } finally {
+        await compiled.close();
+      }
+    });
+
     describe('Vault', () => {
       const vaultDir = () => join(launchRoot, 'session-files', 'session-1', 'vault');
 
@@ -1143,6 +1177,69 @@ describe('ProviderRuntimePreparationService', () => {
       expect(codex.cleanupProfile).toHaveBeenNthCalledWith(2, laterProfile);
     });
 
+    // Running the generated script catches a pane that starts outside the requested checkout.
+    it('resumes the Claude copy in the target store and working directory without a prompt', async () => {
+      const projectRootPath = join(tempRoot, "track 'one'");
+      const sourceProjectPath = join(tempRoot, 'main');
+      const projects = join(tempRoot, '.claude', 'projects');
+      const encoded = (folder: string) => folder.replace(/[^a-zA-Z0-9]/g, '-');
+      const transcriptPath = join(projects, encoded(sourceProjectPath), 'source.jsonl');
+      for (const path of [projectRootPath, sourceProjectPath, dirname(transcriptPath)])
+        mkdirSync(path, { recursive: true });
+      const original =
+        JSON.stringify({
+          sessionId: 'source',
+          cwd: sourceProjectPath,
+          message: { text: sourceProjectPath },
+        }) + '\n';
+      writeFileSync(transcriptPath, original);
+      const providerBinPath = join(tempRoot, 'claude');
+      writeFileSync(providerBinPath, '#!/bin/sh\npwd\nprintf "%s\\n" "$@"\n', { mode: 0o700 });
+      const adapter = new ClaudeAdapter();
+      claude.prepare.mockResolvedValue({ optionArgs: [], runtimeEnv: {} });
+      const input = makeNewInput(adapter, {
+        provider: { ...provider, name: 'claude', binPath: providerBinPath },
+        providerBinPath,
+        projectRootPath,
+        profileOptions:
+          '--file abc:test --model demo --tools=Read startup-greeting -p old -- --worktree',
+      });
+      const plan = await service.createPlan({
+        ...input,
+        adapter,
+        mode: 'fork',
+        initialPrompt: undefined,
+        sourceProjectPath,
+        forkTrackId: 'target-track',
+        savePoint: { providerSessionId: 'source', transcriptPath },
+        helperEnv: {},
+      });
+      const child = plan.fork!;
+      await plan.commitBoundTranscript?.();
+      await plan.discardUnboundTranscript?.();
+      expect(child.transcriptPath).toBe(
+        join(projects, encoded(projectRootPath), child.providerSessionId + '.jsonl'),
+      );
+      expect(JSON.parse(readFileSync(child.transcriptPath, 'utf8'))).toEqual({
+        sessionId: child.providerSessionId,
+        cwd: projectRootPath,
+        message: { text: sourceProjectPath },
+      });
+      const prepared = await service.materialize(plan);
+      const [command, ...args] = prepared.typedArgs;
+      const output = execFileSync(command, args, { cwd: sourceProjectPath, encoding: 'utf8' });
+      expect(output.trim().split('\n')).toEqual([
+        projectRootPath,
+        expect.stringContaining('/mcp/track/target-track'),
+        '--resume',
+        child.providerSessionId,
+        '--model',
+        'demo',
+        '--tools=Read',
+      ]);
+      expect(readFileSync(transcriptPath, 'utf8')).toBe(original);
+    });
+
     // A stub executable observes the final command's environment without starting Claude.
     it.each(['new', 'restore', 'fork'] as const)(
       'controls the Claude hook source despite conflicting configuration and inheritance (%s)',
@@ -1203,6 +1300,114 @@ describe('ProviderRuntimePreparationService', () => {
           env: { ...process.env, DEVCHAIN_SESSION_START_SOURCE: 'fork' },
         });
         expect(output).toBe(`${mode === 'fork' ? 'fork' : 'unset'}\nprofile\n`);
+      },
+    );
+
+    it.each([false, true])(
+      'resumes the bound Claude conversation with no startup turn (managed settings %s)',
+      async (managed) => {
+        const adapter = new ClaudeAdapter();
+        const options = {
+          forkTrackId: 'track-1',
+          profileOptions:
+            '--model sonnet --allowedTools=Read startup-greeting --file note:photo.png',
+          provider: { ...provider, name: 'claude' },
+          configEnv: { DEVCHAIN_SESSION_START_SOURCE: 'resume', CUSTOM: 'value' },
+        };
+        if (managed)
+          claude.prepare.mockResolvedValue({
+            optionArgs: ['--settings', '/private/managed.json'],
+            runtimeEnv: { MANAGED: 'yes' },
+          });
+        const prepared = await service.materialize(
+          await service.createPlan(makeRestoreInput(adapter, options)),
+        );
+        const { argv, env } = prepared.config;
+        expect(argv).toEqual([
+          expect.stringContaining('/mcp/track/track-1'),
+          '--resume',
+          'provider-session-1',
+          ...(managed ? ['--settings', '/private/managed.json'] : []),
+          '--model',
+          'sonnet',
+          '--allowedTools=Read',
+        ]);
+        expect(env).toMatchObject({
+          DEVCHAIN_SESSION_START_SOURCE: 'fork',
+          DEVCHAIN_SESSION_ID: 'session-1',
+          CUSTOM: 'value',
+          ...(managed ? { MANAGED: 'yes' } : {}),
+        });
+        expect(readFileSync(prepared.typedArgs[1], 'utf8')).not.toMatch(
+          /startup-greeting|photo.png/,
+        );
+        await prepared.rollback();
+      },
+    );
+
+    it.each(['new', 'restore', 'retry'] as const)(
+      'pins the final managed Codex %s command and refuses a redirecting overlay',
+      async (mode) => {
+        const adapter = new CodexAdapter();
+        const options = {
+          forkTrackId: 'track-1',
+          projectRootPath: '/verified checkout',
+          profileOptions: '-C=/main --model o3 startup-greeting --image startup.png',
+          provider: { ...provider, name: 'codex', binPath: '/usr/bin/codex' },
+          providerBinPath: '/usr/bin/codex',
+        };
+        const input = makeNewInput(adapter, options);
+        const plan = await service.createPlan(
+          mode === 'new'
+            ? input
+            : mode === 'restore'
+              ? makeRestoreInput(adapter, options)
+              : {
+                  ...input,
+                  adapter,
+                  mode: 'fork',
+                  initialPrompt: undefined,
+                  resumeBoundFork: true,
+                  helperEnv: {},
+                  savePoint: {
+                    providerSessionId: 'provider-session-1',
+                    transcriptPath: '/rollouts/child.jsonl',
+                  },
+                },
+        );
+        codex.prepareProfile.mockResolvedValueOnce(
+          makePreparedCodex({
+            providerOptionArgs: ['--profile', 'devchain-profile', '--cd=/main'],
+          }),
+        );
+        await expect(service.materialize(plan)).rejects.toThrow('redirect the track checkout');
+        expect(codex.buildHelperArgv).not.toHaveBeenCalled();
+        expect(codex.cleanupProfile).toHaveBeenCalledTimes(1);
+
+        codex.prepareProfile.mockResolvedValueOnce(makePreparedCodex());
+        const prepared = await service.materialize(plan);
+        const wrapped = prepared.config.commandArgs.slice(
+          prepared.config.commandArgs.indexOf('--') + 1,
+        );
+        expect(wrapped).toEqual(prepared.config.argv);
+        expect(wrapped).toContain('devchain-profile');
+        expect(wrapped).not.toContain('-C=/main');
+        expect(wrapped[wrapped.indexOf('--cd') + 1]).toBe(options.projectRootPath);
+        expect(wrapped.slice(0, mode === 'new' ? 3 : 4)).toEqual([
+          '--no-daemon',
+          ...(mode === 'new' ? [] : ['resume']),
+          '-c',
+          expect.stringContaining('/mcp/track/track-1'),
+        ]);
+        expect(wrapped.join(' ')).toContain('--model o3');
+        if (mode !== 'new') {
+          expect(wrapped.at(-1)).toBe('provider-session-1');
+          expect(wrapped.join(' ')).not.toMatch(/startup-greeting|startup\.png/);
+        } else {
+          expect(wrapped).toContain('startup-greeting');
+          expect(wrapped).toContain('startup.png');
+        }
+        await prepared.rollback();
       },
     );
 

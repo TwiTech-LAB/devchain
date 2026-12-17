@@ -15,7 +15,16 @@ import {
   type MobileRpcResult,
 } from './index.js';
 
+const trackMethods = [
+  'board.getTrackDetails',
+  'board.createTrack',
+  'board.mergeTrack',
+  'board.sendTrackConflictBrief',
+  'board.removeTrack',
+  'board.getTrackOperation',
+] as const;
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
+const TRACK_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 const STATUS_ID = '22222222-2222-4222-8222-222222222222';
 const EPIC_ID = '33333333-3333-4333-8333-333333333333';
 const AGENT_ID = '44444444-4444-4444-8444-444444444444';
@@ -29,6 +38,48 @@ const COMMENT_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const PROMPT_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const CLIENT_MESSAGE_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const ISO = '2026-08-11T08:00:00.000Z';
+const HELPER_PENDING_ID = '12345678-0000-4000-8000-000000000001';
+const helperIdentity = { kid: 'a'.repeat(32), publicKey: 'b'.repeat(43), label: 'Build helper' };
+const questionMethods = [
+  'chat.replyToAskQuestion',
+  'chat.listLiveQuestions',
+  'chat.getLiveQuestion',
+  'chat.markQuestionRead',
+  'chat.applyQuestionAction',
+] as const;
+const liveQuestion = {
+  requestId: OPERATION_ID,
+  projectId: PROJECT_ID,
+  projectName: 'Dev',
+  trackId: null,
+  trackName: 'Main',
+  agentId: AGENT_ID,
+  agentName: 'Agent',
+  sessionId: SESSION_ID,
+  runId: CLIENT_MESSAGE_ID,
+  revision: 1,
+  source: 'agent',
+  toolUseId: null,
+  state: 'open',
+  text: 'Ship?',
+  choices: [{ id: 'yes', label: 'Yes' }],
+  recommendedChoiceId: 'yes',
+  userOnly: false,
+  delegated: false,
+  actions: ['answer', 'escalate', 'delegate'],
+  escalation: 'none',
+  notice: 'none',
+  result: null,
+  createdAt: 1,
+};
+const operatorMethods = [
+  'operator.createHelperOffer',
+  'operator.listHelperRequests',
+  'operator.approveHelper',
+  'operator.denyHelper',
+  'operator.listHelpers',
+  'operator.revokeHelper',
+] as const satisfies readonly MobileRpcMethod[];
 
 const status = {
   id: STATUS_ID,
@@ -140,6 +191,22 @@ const lifecycleOperation = {
 const PARAM_FIXTURES = {
   'board.listWorkspaces': {},
   'board.listProjects': {},
+  'board.listTracks': { projectId: PROJECT_ID },
+  'board.getTrackDetails': { projectId: PROJECT_ID, trackId: TRACK_ID },
+  'board.createTrack': { projectId: PROJECT_ID, operationId: OPERATION_ID, name: 'Fix' },
+  'board.mergeTrack': {
+    projectId: PROJECT_ID,
+    operationId: OPERATION_ID,
+    trackId: TRACK_ID,
+    expectedHead: 'a'.repeat(40),
+  },
+  'board.sendTrackConflictBrief': {
+    projectId: PROJECT_ID,
+    operationId: OPERATION_ID,
+    trackId: TRACK_ID,
+  },
+  'board.removeTrack': { projectId: PROJECT_ID, operationId: OPERATION_ID, trackId: TRACK_ID },
+  'board.getTrackOperation': { projectId: PROJECT_ID, operationId: OPERATION_ID },
   'board.listStatuses': { projectId: PROJECT_ID },
   'board.listParentEpics': { projectId: PROJECT_ID },
   'board.listParentChildren': { parentId: EPIC_ID },
@@ -217,6 +284,34 @@ const PARAM_FIXTURES = {
   'chat.terminateSession': { sessionId: SESSION_ID, projectId: PROJECT_ID },
   'chat.getOperationStatus': { operationId: OPERATION_ID, projectId: PROJECT_ID },
   'chat.getAgentStatus': { agentId: AGENT_ID, projectId: PROJECT_ID },
+  'chat.replyToAskQuestion': {
+    projectId: PROJECT_ID,
+    sessionId: SESSION_ID,
+    runId: CLIENT_MESSAGE_ID,
+    requestId: OPERATION_ID,
+    toolUseId: 'tool-1',
+    reply: { action: 'submit', selection: [[0]] },
+  },
+  'chat.listLiveQuestions': { projectId: PROJECT_ID, sessionId: SESSION_ID },
+  'chat.getLiveQuestion': { projectId: PROJECT_ID, sessionId: SESSION_ID, requestId: OPERATION_ID },
+  'chat.markQuestionRead': {
+    projectId: PROJECT_ID,
+    sessionId: SESSION_ID,
+    runId: CLIENT_MESSAGE_ID,
+    requestId: OPERATION_ID,
+  },
+  'chat.applyQuestionAction': {
+    projectId: PROJECT_ID,
+    requestId: OPERATION_ID,
+    input: {
+      sessionId: SESSION_ID,
+      runId: CLIENT_MESSAGE_ID,
+      revision: 1,
+      actionKey: 'a',
+      action: 'answer',
+      choiceId: 'yes',
+    },
+  },
   'chat.listPendingAskQuestions': { sessionId: SESSION_ID, projectId: PROJECT_ID },
   'chat.listSessions': { agentId: AGENT_ID, projectId: PROJECT_ID },
   'chat.deleteSessionRecord': { sessionId: SESSION_ID, projectId: PROJECT_ID },
@@ -242,6 +337,12 @@ const PARAM_FIXTURES = {
   },
   'vault.denyRequest': { requestId: '00000000-0000-4000-8000-000000000301', reason: 'Not now' },
   'vault.approveUse': { requestId: '00000000-0000-4000-8000-000000000301', decision: 'once' },
+  'operator.createHelperOffer': {},
+  'operator.listHelperRequests': {},
+  'operator.approveHelper': { pendingId: HELPER_PENDING_ID },
+  'operator.denyHelper': { pendingId: HELPER_PENDING_ID },
+  'operator.listHelpers': {},
+  'operator.revokeHelper': { kid: helperIdentity.kid, approvedAt: ISO },
 } satisfies Record<MobileRpcMethod, unknown>;
 
 const comment = {
@@ -286,6 +387,22 @@ const RESULT_FIXTURES = {
     },
   ],
   'board.listProjects': [{ id: PROJECT_ID, name: 'DevChain' }],
+  'board.getTrackDetails': {
+    trackId: TRACK_ID,
+    name: 'Fix',
+    baseBranch: 'main',
+    headSha: null,
+    checkoutReady: false,
+    ownerAvailable: false,
+  },
+  'board.createTrack': { operationId: OPERATION_ID },
+  'board.mergeTrack': { operationId: OPERATION_ID },
+  'board.sendTrackConflictBrief': { operationId: OPERATION_ID },
+  'board.removeTrack': { operationId: OPERATION_ID },
+  'board.getTrackOperation': { operationId: OPERATION_ID, status: 'pending', action: 'create' },
+  'board.listTracks': [
+    { id: TRACK_ID, name: 'Fix', slug: 'fix', status: 'failed', ownerAgentId: null },
+  ],
   'board.listStatuses': [{ status, epicCount: 1 }],
   'board.listParentEpics': {
     statuses: [status],
@@ -450,9 +567,15 @@ const RESULT_FIXTURES = {
   'chat.terminateSession': { status: 'terminated' },
   'chat.getOperationStatus': lifecycleOperation,
   'chat.getAgentStatus': null,
+  'chat.replyToAskQuestion': { status: 'sent' },
+  'chat.listLiveQuestions': [{ ...liveQuestion, readAt: null }],
+  'chat.getLiveQuestion': liveQuestion,
+  'chat.markQuestionRead': { readAt: 2 },
+  'chat.applyQuestionAction': { ...liveQuestion, readAt: 2 },
   'chat.listPendingAskQuestions': [
     {
       toolUseId: 'tool-1',
+      binding: { runId: CLIENT_MESSAGE_ID, requestId: OPERATION_ID, state: 'ready', readAt: null },
       questions: [
         {
           question: 'Continue?',
@@ -538,20 +661,36 @@ const RESULT_FIXTURES = {
     status: 'approved',
     decision: 'once',
   },
+  'operator.createHelperOffer': { offer: 'offer', expiresAt: 2, installBlock: 'install offer' },
+  'operator.listHelperRequests': [
+    {
+      ...helperIdentity,
+      pendingId: HELPER_PENDING_ID,
+      clientIp: null,
+      createdAt: 1,
+      expiresAt: 2,
+      safetyCode: 'code',
+    },
+  ],
+  'operator.approveHelper': { ok: true },
+  'operator.denyHelper': { ok: true },
+  'operator.listHelpers': [{ ...helperIdentity, approvedAt: ISO, lastSeenAt: ISO }],
+  'operator.revokeHelper': { ok: true },
 } satisfies Record<MobileRpcMethod, unknown>;
 
 describe('mobile RPC catalog', () => {
-  it('contains exactly 51 methods with the canonical domain counts', () => {
-    expect(MOBILE_RPC_METHODS).toHaveLength(51);
-    expect(new Set(MOBILE_RPC_METHODS).size).toBe(51);
+  it('contains unique methods with the canonical domain counts', () => {
+    expect(MOBILE_RPC_METHODS).toHaveLength(69);
+    expect(new Set(MOBILE_RPC_METHODS).size).toBe(MOBILE_RPC_METHODS.length);
     expect(Object.keys(MOBILE_RPC_CATALOG)).toEqual(MOBILE_RPC_METHODS);
 
     const counts = Object.groupBy(MOBILE_RPC_METHODS, (method) => method.split('.')[0]);
-    expect(counts.board).toHaveLength(12);
-    expect(counts.chat).toHaveLength(28);
+    expect(counts.board).toHaveLength(19);
+    expect(counts.chat).toHaveLength(33);
     expect(counts.terminal).toHaveLength(3);
     expect(counts.e2ee).toHaveLength(3);
     expect(counts.vault).toHaveLength(5);
+    expect(counts.operator).toEqual(operatorMethods);
   });
 
   it('accepts unknown provider usage values and extra fields in chat.getProviderUsage results', () => {
@@ -583,19 +722,22 @@ describe('mobile RPC catalog', () => {
     expect(getMobileRpcResultSchema('chat.getProviderUsage').safeParse(result).success).toBe(true);
   });
 
-  it('has eight strict params schemas and 43 passthrough schemas', () => {
+  it('rejects additive params for strict methods and permits them for passthrough methods', () => {
     const strictMethods = MOBILE_RPC_METHODS.filter(
       (method) => MOBILE_RPC_CATALOG[method].paramsMode === MOBILE_RPC_PARAMS_MODES.strict,
     );
     expect(strictMethods).toEqual([
+      ...trackMethods,
       'chat.listCustomPrompts',
       'chat.getCustomPrompt',
       'chat.getPendingMessages',
+      ...questionMethods,
       'terminal.sendKey',
       'vault.listRequestCandidates',
       'vault.fulfillRequest',
       'vault.denyRequest',
       'vault.approveUse',
+      ...operatorMethods,
     ]);
 
     for (const method of MOBILE_RPC_METHODS) {
@@ -607,19 +749,52 @@ describe('mobile RPC catalog', () => {
       expect(acceptsAdditiveField, method).toBe(!strictMethods.includes(method));
     }
 
-    expect(MOBILE_RPC_METHODS).toHaveLength(strictMethods.length + 43);
+    expect(MOBILE_RPC_METHODS).toHaveLength(strictMethods.length + 44);
   });
 
-  it('has crypto counts 45/1/5 and the exact exceptional methods', () => {
+  it.each([
+    'board.listStatuses',
+    'board.listParentEpics',
+    'board.listParentEpicsByStatus',
+    'board.listEpicsByStatus',
+    'chat.listAgents',
+    'chat.listTeams',
+  ] as const)('%s accepts a track UUID and rejects an all-tracks scope', (method) => {
+    const schema = getMobileRpcParamsSchema(method);
+    const params = PARAM_FIXTURES[method];
+    expect(schema.safeParse({ ...params, trackId: TRACK_ID }).success).toBe(true);
+    expect(schema.safeParse({ ...params, trackId: 'all' }).success).toBe(false);
+  });
+
+  it.each([
+    { method: 'chat.listAgents', fields: { trackId: TRACK_ID, isTrackOwner: true } },
+    { method: 'board.listEpicsByStatus', fields: { trackId: TRACK_ID } },
+  ] as const)('%s accepts track metadata but rejects a null track ID', ({ method, fields }) => {
+    const schema = getMobileRpcResultSchema(method);
+    const row = RESULT_FIXTURES[method][0];
+    expect(schema.safeParse([{ ...row, ...fields }]).success).toBe(true);
+    expect(schema.safeParse([{ ...row, trackId: null }]).success).toBe(false);
+  });
+
+  it('rejects a null track owner flag on an agent', () => {
+    const agent = RESULT_FIXTURES['chat.listAgents'][0];
+    const result = [{ ...agent, trackId: TRACK_ID, isTrackOwner: null }];
+    expect(getMobileRpcResultSchema('chat.listAgents').safeParse(result).success).toBe(false);
+  });
+
+  it('classifies the plaintext bootstrap and sealed-only methods', () => {
     const byMode = Object.groupBy(MOBILE_RPC_METHODS, getMobileRpcCryptoMode);
-    expect(byMode[MOBILE_RPC_CRYPTO_MODES.conditionalSeal]).toHaveLength(45);
+    expect(byMode[MOBILE_RPC_CRYPTO_MODES.conditionalSeal]).toHaveLength(46);
     expect(byMode[MOBILE_RPC_CRYPTO_MODES.plaintextBootstrap]).toEqual(['e2ee.adoptDeviceKey']);
     expect(byMode[MOBILE_RPC_CRYPTO_MODES.sealedOnly]).toEqual([
+      ...trackMethods,
+      ...questionMethods,
       'e2ee.revokeDeviceKey',
       'e2ee.bindNotificationRoutingIdentity',
       'vault.listRequestCandidates',
       'vault.fulfillRequest',
       'vault.denyRequest',
+      ...operatorMethods,
     ]);
   });
 
@@ -936,4 +1111,87 @@ describe('mobile RPC catalog', () => {
     const sharedBarrel = readFileSync(new URL('../index.ts', import.meta.url), 'utf8');
     expect(sharedBarrel).not.toContain('mobile-rpc-contract');
   });
+});
+
+// The shared schema is the first boundary common to both ends of the relay.
+describe('mobile track wire contract', () => {
+  it.each([
+    ['board.createTrack', { name: '  ' }],
+    ['board.createTrack', { baseBranch: 'custom' }],
+    ['board.createTrack', { launch: true }],
+    ['board.removeTrack', { discard: true }],
+    ['board.sendTrackConflictBrief', { recipient: AGENT_ID }],
+    ['board.sendTrackConflictBrief', { text: 'custom' }],
+    ['board.mergeTrack', { expectedHead: 'a'.repeat(41) }],
+    ['board.mergeTrack', { expectedHead: 'z'.repeat(64) }],
+    ['board.mergeTrack', { force: true }],
+    ['board.getTrackDetails', { checkoutPath: '/tmp' }],
+    ['board.getTrackOperation', { operationId: 'invalid' }],
+  ] as const)('rejects unsupported %s input %j', (method, fields) => {
+    expect(
+      getMobileRpcParamsSchema(method).safeParse({ ...PARAM_FIXTURES[method], ...fields }).success,
+    ).toBe(false);
+  });
+
+  it('accepts a full SHA-256 head', () => {
+    const params = { ...PARAM_FIXTURES['board.mergeTrack'], expectedHead: 'F'.repeat(64) };
+    expect(getMobileRpcParamsSchema('board.mergeTrack').parse(params)).toEqual(params);
+  });
+
+  const operation = getMobileRpcResultSchema('board.getTrackOperation');
+  const removed = { outcome: 'removed', trackId: TRACK_ID };
+  it.each([
+    { action: 'create', outcome: 'created', trackId: TRACK_ID, name: 'Fix', baseBranch: 'main' },
+    { action: 'remove', ...removed },
+    {
+      action: 'merge',
+      outcome: 'merged',
+      removal: { outcome: 'failed', errorCode: 'TRACK_REMOVE_FAILED' },
+    },
+    { action: 'merge', outcome: 'nothing_to_merge', removal: removed },
+    { action: 'merge', outcome: 'conflicts', files: ['src/a file.ts'] },
+    ...[
+      'dirty',
+      'merge_in_progress',
+      'head_mismatch',
+      'target_not_checked_out',
+      'preview_unavailable',
+      'update_failed',
+      'untracked_overwrite',
+      'root_refused',
+    ].map((outcome) => ({ action: 'merge', outcome })),
+    ...['queued', 'delivered', 'failed', 'unconfirmed'].map((outcome) => ({
+      action: 'sendConflictBrief',
+      outcome,
+    })),
+    { action: 'remove', status: 'failed', errorCode: 'TRACK_REMOVE_FAILED' },
+  ])('preserves terminal fields for %j', (fields) => {
+    const result = { operationId: OPERATION_ID, status: 'completed', ...fields, extra: true };
+    expect(operation.parse(result)).toEqual(result);
+  });
+
+  it.each([
+    { action: 'create', outcome: 'removed', trackId: TRACK_ID },
+    { action: 'merge', outcome: 'conflicts' },
+    { action: 'merge', outcome: 'merged', removal: { outcome: 'removed' } },
+    { action: 'remove', status: 'failed', errorCode: 'failed in /home/me' },
+  ])('rejects invalid terminal fields for %j', (fields) => {
+    const result = { operationId: OPERATION_ID, status: 'completed', ...fields };
+    expect(operation.safeParse(result).success).toBe(false);
+  });
+
+  it.each(['/home/me', 'C:/repo', '..\\secret', 'a/../secret', '\\\\server', ''])(
+    'rejects unsafe conflict path %j',
+    (file) => {
+      expect(
+        operation.safeParse({
+          operationId: OPERATION_ID,
+          status: 'completed',
+          action: 'merge',
+          outcome: 'conflicts',
+          files: [file],
+        }).success,
+      ).toBe(false);
+    },
+  );
 });

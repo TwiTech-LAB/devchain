@@ -221,6 +221,7 @@ export class HostService {
         prepared = this.events.prepareCommitted('epic.created', {
           epicId: epic.id,
           projectId: epic.projectId,
+          trackId: epic.trackId,
           title: epic.title,
           epicTitle: epic.title,
           statusId: epic.statusId,
@@ -254,6 +255,7 @@ export class HostService {
         prepared = this.events.prepareCommitted('epic.updated', {
           epicId: current.id,
           projectId: current.projectId,
+          trackId: current.trackId,
           parentId: current.parentId ?? null,
           version: current.version,
           epicTitle: current.title,

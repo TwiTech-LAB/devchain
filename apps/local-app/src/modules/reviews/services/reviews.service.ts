@@ -5,6 +5,7 @@ import {
   type AgentStorage,
   type ProjectStorage,
   type ReviewStorage,
+  type TrackStorage,
 } from '../../storage/interfaces/storage.interface';
 import type {
   Review,
@@ -16,11 +17,17 @@ import type {
 } from '../../storage/models/domain.models';
 import { EventsService } from '../../events/services/events.service';
 import { GitService } from '../../git/services/git.service';
-import { ValidationError, NotFoundError, ForbiddenError } from '../../../common/errors/error-types';
+import {
+  AppError,
+  ValidationError,
+  NotFoundError,
+  ForbiddenError,
+} from '../../../common/errors/error-types';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 
 export interface CreateReviewInput {
   projectId: string;
+  trackId?: string | null;
   epicId?: string | null;
   title: string;
   description?: string | null;
@@ -73,31 +80,13 @@ export interface ListCommentsOptions {
   offset?: number;
 }
 
-/** Mode for auto-creating a review (uses hyphens for API/UI compatibility) */
-export type ServiceReviewMode = 'working-tree' | 'commit';
-
-/** Options for getOrCreateActiveReview */
-export interface GetOrCreateActiveReviewOptions {
-  /** For commit mode: the commit SHA to review */
-  commitSha?: string;
-  /** Base ref (default: 'HEAD' for working-tree, 'HEAD^' for commit) */
-  baseRef?: string;
-  /** Head ref (default: 'HEAD' for working-tree, commit SHA for commit) */
-  headRef?: string;
-}
-
-/** Convert service mode (hyphenated) to storage mode (underscored) */
-function toStorageMode(mode: ServiceReviewMode): ReviewMode {
-  return mode === 'working-tree' ? 'working_tree' : 'commit';
-}
-
 @Injectable()
 export class ReviewsService {
   private readonly logger = new Logger(ReviewsService.name);
 
   constructor(
     @Inject(STORAGE_SERVICE)
-    private readonly storage: AgentStorage & ProjectStorage & ReviewStorage,
+    private readonly storage: AgentStorage & ProjectStorage & ReviewStorage & TrackStorage,
     private readonly eventsService: EventsService,
     private readonly gitService: GitService,
     private readonly gate: ProjectWriteGate,
@@ -113,6 +102,15 @@ export class ReviewsService {
     const project = await this.storage.getProject(input.projectId);
     // Admit before starting Git ref-resolution processes.
     this.gate.assertWritable(project.id);
+
+    const trackId = input.trackId ?? null;
+    if (trackId !== null) {
+      const track = await this.storage.getTrack(trackId);
+      if (track.projectId !== project.id) throw new NotFoundError('Track', trackId);
+      if (track.status !== 'active') {
+        throw new AppError('The track is not active.', 'TRACK_NOT_ACTIVE', 409);
+      }
+    }
 
     const mode = input.mode ?? 'working_tree';
 
@@ -149,6 +147,7 @@ export class ReviewsService {
 
     const review = await this.storage.createReview({
       projectId: input.projectId,
+      trackId,
       epicId: input.epicId ?? null,
       title: input.title,
       description: input.description ?? null,
@@ -311,95 +310,9 @@ export class ReviewsService {
     });
   }
 
-  /**
-   * Get the most recent active (non-closed) review for a project.
-   * Returns null if no active review exists.
-   */
-  async getActiveReview(projectId: string): Promise<Review | null> {
-    // Validate project exists
+  async getActiveReview(projectId: string, trackId: string | null): Promise<Review | null> {
     await this.storage.getProject(projectId);
-
-    // Get all reviews and filter for non-closed (most recent first)
-    // Note: listReviews orders by createdAt DESC by default
-    const result = await this.storage.listReviews(projectId, {
-      limit: 100,
-      offset: 0,
-    });
-
-    // Find first non-closed review
-    const activeReview = result.items.find((r) => r.status !== 'closed');
-    return activeReview ?? null;
-  }
-
-  /**
-   * Get the active review for a project, or create one if none exists.
-   * Enforces single-active-review constraint at service level.
-   *
-   * @param projectId - Project ID
-   * @param mode - 'working-tree' for uncommitted changes, 'commit' for specific commit
-   * @param options - Additional options (commitSha for commit mode)
-   * @returns The active or newly created review
-   */
-  async getOrCreateActiveReview(
-    projectId: string,
-    mode: ServiceReviewMode,
-    options: GetOrCreateActiveReviewOptions = {},
-  ): Promise<Review> {
-    // Check for existing active review
-    const existing = await this.getActiveReview(projectId);
-    if (existing) {
-      return existing;
-    }
-
-    // Determine title and refs based on mode
-    let title: string;
-    let baseRef: string;
-    let headRef: string;
-
-    if (mode === 'commit') {
-      if (!options.commitSha) {
-        throw new ValidationError('commitSha is required for commit mode', { mode });
-      }
-      const shortSha = options.commitSha.substring(0, 7);
-      title = `Review: ${shortSha}`;
-      baseRef = options.baseRef ?? `${options.commitSha}^`;
-      headRef = options.headRef ?? options.commitSha;
-    } else {
-      // working-tree mode
-      title = 'Pre-commit review';
-      baseRef = options.baseRef ?? 'HEAD';
-      headRef = options.headRef ?? 'HEAD';
-    }
-
-    // Create the review
-    // Note: Race condition is minimized but not eliminated.
-    // If two requests arrive simultaneously, one will create and the other will
-    // get the existing review on the next getActiveReview call.
-    try {
-      const review = await this.createReview({
-        projectId,
-        title,
-        mode: toStorageMode(mode),
-        baseRef,
-        headRef,
-        status: 'draft',
-      });
-
-      this.logger.log({ projectId, reviewId: review.id, mode, title }, 'Created new active review');
-
-      return review;
-    } catch (error) {
-      // If creation failed, check if another review was created concurrently
-      const retryExisting = await this.getActiveReview(projectId);
-      if (retryExisting) {
-        this.logger.log(
-          { projectId, reviewId: retryExisting.id },
-          'Found concurrently created review',
-        );
-        return retryExisting;
-      }
-      throw error;
-    }
+    return this.storage.getActiveReview(projectId, trackId);
   }
 
   /**

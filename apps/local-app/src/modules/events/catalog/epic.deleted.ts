@@ -13,6 +13,7 @@ export const epicDeletedEvent = {
   schema: z.object({
     epicId: z.string().min(1),
     projectId: z.string().min(1),
+    trackId: z.string().min(1).nullable().optional(),
     title: z.string().min(1),
     parentId: z.string().min(1).nullable().optional(),
     actor: actorSchema,

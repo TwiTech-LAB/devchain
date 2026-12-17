@@ -7,8 +7,11 @@ import type { SessionCacheService, GetOrParseResult } from './session-cache.serv
 import type { SessionReaderAdapterFactory } from '../adapters/session-reader-adapter.factory';
 import type { EventsService } from '../../events/services/events.service';
 import type { SessionReaderAdapter } from '../adapters/session-reader-adapter.interface';
-import type { UnifiedSession, UnifiedMetrics } from '../dtos/unified-session.types';
+import type { UnifiedMessage, UnifiedSession, UnifiedMetrics } from '../dtos/unified-session.types';
 import { decodeCursor, type TranscriptCursorProof } from './transcript-cursor';
+import { SessionStepStore } from '../../sessions/services/session-step.store';
+import { DevinAdapter } from '../../providers/adapters/devin.adapter';
+import type { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
 
 // ---------------------------------------------------------------------------
 // Mocks
@@ -55,6 +58,20 @@ function makeSession(overrides: Partial<UnifiedSession> = {}): UnifiedSession {
     metrics: makeMetrics(),
     isOngoing: false,
     ...overrides,
+  };
+}
+
+function toolMessage(toolCallId: string): UnifiedMessage {
+  return {
+    id: toolCallId,
+    parentId: null,
+    role: 'assistant',
+    timestamp: new Date('2026-01-01T10:00:05.000Z'),
+    content: [],
+    toolCalls: [{ id: toolCallId, name: 'Read', input: {}, isTask: false }],
+    toolResults: [],
+    isMeta: false,
+    isSidechain: false,
   };
 }
 
@@ -228,6 +245,7 @@ describe('TranscriptWatcherService', () => {
   let mockCacheService: ReturnType<typeof createMocks>['mockCacheService'];
   let mockAdapterFactory: ReturnType<typeof createMocks>['mockAdapterFactory'];
   let mockEvents: ReturnType<typeof createMocks>['mockEvents'];
+  let sessionSteps: SessionStepStore;
 
   const SESSION_ID = 'session-1';
   const FILE_PATH = '/tmp/test.jsonl';
@@ -243,7 +261,14 @@ describe('TranscriptWatcherService', () => {
     mockAdapterFactory = mocks.mockAdapterFactory;
     mockEvents = mocks.mockEvents;
 
-    service = new TranscriptWatcherService(mockCacheService, mockAdapterFactory, mockEvents);
+    sessionSteps = new SessionStepStore();
+    service = new TranscriptWatcherService(
+      mockCacheService,
+      mockAdapterFactory,
+      mockEvents,
+      undefined,
+      sessionSteps,
+    );
 
     mockedFsPromisesStat.mockResolvedValue(makeStat(1000));
     createMockFsWatcher();
@@ -253,6 +278,45 @@ describe('TranscriptWatcherService', () => {
     service.onModuleDestroy();
     jest.useRealTimers();
     jest.restoreAllMocks();
+  });
+
+  // The parsed snapshots are inputs to the watcher; its provider gate needs no live export.
+  it('suppresses labels across two consecutive exports from a late-transcript provider', async () => {
+    const watcher = createMockFsWatcher();
+    const adapter: SessionReaderAdapter = { ...createMockAdapter(), incrementalMode: 'snapshot' };
+    mockAdapterFactory.getAdapter.mockReturnValue(adapter);
+    const providerAdapters = {
+      getAdapter: jest.fn().mockReturnValue(new DevinAdapter()),
+    } as unknown as ProviderAdapterFactory;
+    service = new TranscriptWatcherService(
+      mockCacheService,
+      mockAdapterFactory,
+      mockEvents,
+      undefined,
+      sessionSteps,
+      providerAdapters,
+    );
+    const first = makeSession({
+      messages: [toolMessage('first')],
+      metrics: makeMetrics({ messageCount: 1 }),
+    });
+    const second = makeSession({
+      messages: [toolMessage('first'), toolMessage('second')],
+      metrics: makeMetrics({ messageCount: 2 }),
+    });
+    mockCacheService.getOrParseWithMeta
+      .mockResolvedValueOnce(makeParseResult({ session: first }))
+      .mockResolvedValueOnce(makeParseResult({ session: second }));
+
+    await service.startWatching(SESSION_ID, FILE_PATH, 'after-turn');
+    expect(service.getLastKnownMessageCount(SESSION_ID)).toBe(1);
+    expect(sessionSteps.get(SESSION_ID)).toEqual([]);
+
+    mockedFsPromisesStat.mockResolvedValue(makeStat(2000));
+    watcher.triggerChange('change');
+    await jest.advanceTimersByTimeAsync(100);
+    expect(service.getLastKnownMessageCount(SESSION_ID)).toBe(2);
+    expect(sessionSteps.get(SESSION_ID)).toEqual([]);
   });
 
   // -------------------------------------------------------------------------
@@ -1972,8 +2036,8 @@ describe('TranscriptWatcherService', () => {
       } as unknown as SessionReaderAdapter;
     }
 
-    function dbSession(messageCount: number): UnifiedSession {
-      const messages = [
+    function dbSession(messageCount: number, toolCallId?: string): UnifiedSession {
+      const messages: UnifiedMessage[] = [
         {
           id: 'u1',
           parentId: null,
@@ -1991,17 +2055,17 @@ describe('TranscriptWatcherService', () => {
           role: 'assistant' as const,
           timestamp: new Date('2026-01-01T10:00:05.000Z'),
           content: [{ type: 'text', text: 'response' }],
-          toolCalls: [],
+          toolCalls: toolCallId ? toolMessage(toolCallId).toolCalls : [],
           toolResults: [],
           isMeta: false,
           isSidechain: false,
           usage: { input: 100, output: 50, cacheRead: 0, cacheCreation: 0 },
         },
-      ].slice(0, messageCount);
+      ];
       return makeSession({
         providerName: 'opencode',
         filePath: DB_PATH,
-        messages: messages as never[],
+        messages: messages.slice(0, messageCount),
         metrics: makeMetrics({ messageCount }),
       });
     }
@@ -2040,7 +2104,7 @@ describe('TranscriptWatcherService', () => {
       expect(mockCacheService.getOrParseWithMeta).toHaveBeenCalledTimes(3);
     });
 
-    it.each(['token', 'parse'])(
+    it.each(['token', 'parse', 'publish'])(
       'module-unit: ignores obsolete DB %s results after replacement',
       async (stage) => {
         const watcher = createMockFsWatcher();
@@ -2049,24 +2113,36 @@ describe('TranscriptWatcherService', () => {
         await service.startWatching(SES, DB_PATH, 'opencode', SES);
         const token = deferred<unknown>();
         const parse = deferred<GetOrParseResult>();
+        const publish = deferred<string>();
+        const obsolete = makeParseResult({ session: dbSession(2, 'obsolete') });
         if (stage === 'token') freshness.mockReturnValueOnce(token.promise);
         else {
           freshness.mockResolvedValue({ maxUpdated: 2 });
-          mockCacheService.getOrParseWithMeta.mockReturnValueOnce(parse.promise);
+          if (stage === 'parse')
+            mockCacheService.getOrParseWithMeta.mockReturnValueOnce(parse.promise);
+          else {
+            mockCacheService.getOrParseWithMeta.mockResolvedValueOnce(obsolete);
+            mockEvents.publish.mockReturnValueOnce(publish.promise);
+          }
         }
         watcher.triggerChange('change');
         await jest.advanceTimersByTimeAsync(100);
         await service.stopWatching(SES);
         createMockFsWatcher();
+        mockCacheService.getOrParseWithMeta.mockResolvedValueOnce(
+          makeParseResult({ session: dbSession(2, 'replacement') }),
+        );
         await service.startWatching(SES, DB_PATH, 'opencode', SES);
         mockCacheService.getOrParseWithMeta.mockClear();
         mockEvents.publish.mockClear();
         if (stage === 'token') token.resolve({ maxUpdated: 3 });
-        else parse.resolve(makeParseResult({ session: dbSession(20) }));
+        else if (stage === 'parse') parse.resolve(obsolete);
+        else publish.resolve('event-id');
         await jest.advanceTimersByTimeAsync(200);
         expect(mockCacheService.getOrParseWithMeta).not.toHaveBeenCalled();
         expect(mockEvents.publish).not.toHaveBeenCalled();
-        expect(service.getLastKnownMessageCount(SES)).toBe(3);
+        expect(service.getLastKnownMessageCount(SES)).toBe(2);
+        expect(sessionSteps.get(SES)).toEqual([{ toolCallId: 'replacement', label: 'Read' }]);
       },
     );
 
@@ -2140,7 +2216,7 @@ describe('TranscriptWatcherService', () => {
       expect(service.activeWatcherCount).toBe(1);
     });
 
-    it('emits transcript.updated on in-place revision change (newMessageCount=0)', async () => {
+    it('replaces turn steps and emits transcript.updated on an in-place revision change', async () => {
       // Seed token, then poll token, then confirm token (handler) — all differ from seed.
       const getFreshnessToken = jest
         .fn()
@@ -2151,7 +2227,7 @@ describe('TranscriptWatcherService', () => {
 
       (mockCacheService.getOrParseWithMeta as jest.Mock)
         .mockResolvedValueOnce({
-          session: dbSession(2),
+          session: dbSession(2, 'seed'),
           sourceVersion: 5,
           cacheHit: false,
           lastOffset: 5,
@@ -2159,7 +2235,7 @@ describe('TranscriptWatcherService', () => {
           lastMtime: 0,
         })
         .mockResolvedValue({
-          session: dbSession(2), // SAME message count — only parts changed in place
+          session: dbSession(2, 'reread'), // SAME message count — only parts changed in place
           sourceVersion: 7,
           cacheHit: false,
           lastOffset: 7,
@@ -2168,6 +2244,7 @@ describe('TranscriptWatcherService', () => {
         });
 
       await service.startWatching(SES, DB_PATH, 'opencode', 'ses_abc');
+      expect(sessionSteps.get(SES)).toEqual([{ toolCallId: 'seed', label: 'Read' }]);
 
       await jest.advanceTimersByTimeAsync(3000); // poll → token changed → debounce
       await jest.advanceTimersByTimeAsync(200); // debounce → handleDbChanged
@@ -2179,6 +2256,7 @@ describe('TranscriptWatcherService', () => {
       const payload = call![1] as { newMessageCount: number; deltaChunks: unknown[] };
       expect(payload.newMessageCount).toBe(0); // in-place: no new messages
       expect(payload.deltaChunks.length).toBeGreaterThan(0); // last chunk replaced
+      expect(sessionSteps.get(SES)).toEqual([{ toolCallId: 'reread', label: 'Read' }]);
     });
 
     it('M1: emits a full refresh (replaceFromChunkIndex 0, no negative delta) when messageCount deflates', async () => {

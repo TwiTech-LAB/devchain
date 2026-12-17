@@ -1,24 +1,107 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { STORAGE_SERVICE, type WorktreeStorage } from '../../storage/interfaces/storage.interface';
+import { STORAGE_SERVICE, type TrackStorage } from '../../storage/interfaces/storage.interface';
+import { FileSyncService, projectFolderId } from '../../file-sync/file-sync.service';
+import { WorktreesService } from '../../worktrees/worktrees.service';
 import { REMOTE_HEALTH_PORT, type RemoteHealthPort } from '../ports/remote-health.port';
 import { RemoteHostClient } from './remote-host.client';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
 
 export const UNKNOWN_VM_LANES_WARNING = 'Lanes on the VM are unknown and may be lost.';
 
+type WorktreeListing = Awaited<ReturnType<RemoteHostClient['listWorktrees']>>;
+
 @Injectable()
 export class RemoteWorktreeGuard {
   constructor(
-    @Inject(STORAGE_SERVICE) private readonly storage: WorktreeStorage,
+    @Inject(STORAGE_SERVICE) private readonly storage: TrackStorage,
     private readonly host: RemoteHostClient,
     @Inject(REMOTE_HEALTH_PORT) private readonly health: RemoteHealthPort,
+    private readonly files: FileSyncService,
+    private readonly worktrees: WorktreesService,
   ) {}
 
-  async assertLocalEmpty(projectId: string): Promise<void> {
-    this.assertEmpty(projectId, await this.storage.listWorktrees(projectId));
+  async assertLocalHandoff(projectId: string, released = false): Promise<boolean> {
+    const listing = await this.worktrees.listOnHost(projectId);
+    if (!this.checkLanes(projectId, listing)) return false;
+    if (!(await this.files.initialFolders(projectId)).some((folder) => folder.kind === 'git')) {
+      throw new RemoteOperationStepRefusedError(
+        'TRACKS_NEED_GIT_SYNC',
+        'Track branches need Git folder sync. Connect requires a shareable .git directory in the project root.',
+        { projectId },
+      );
+    }
+    this.assertCleanTracks(projectId, listing, 'this PC', released);
+    return true;
   }
 
-  async assertRemoteEmpty(remoteId: string, projectId: string): Promise<void> {
+  async assertRemoteEmpty(
+    remoteId: string,
+    projectId: string,
+    messages?: { existing: (names: string[]) => string; unknown: string },
+  ): Promise<void> {
+    const { lanes } = await this.remoteWorktrees(remoteId, projectId, messages?.unknown);
+    this.assertEmpty(projectId, lanes, messages?.existing);
+  }
+
+  async assertRemoteHandoff(remoteId: string, projectId: string): Promise<boolean> {
+    const listing = await this.remoteWorktrees(remoteId, projectId);
+    if (!this.checkLanes(projectId, listing)) return false;
+    this.assertCleanTracks(projectId, listing, 'the VM');
+    await this.requireGitShare(projectId, remoteId);
+    return true;
+  }
+
+  private checkLanes(projectId: string, { lanes, hasTracks }: WorktreeListing): boolean {
+    this.assertEmpty(
+      projectId,
+      lanes.filter((row) => row.trackId == null),
+    );
+    return hasTracks === true || lanes.length > 0;
+  }
+
+  private assertCleanTracks(
+    projectId: string,
+    { lanes }: WorktreeListing,
+    source: string,
+    released = false,
+  ): void {
+    const tracks = lanes
+      .filter(
+        ({ inspection }) =>
+          released || inspection?.status !== 'clean' || inspection.reason !== null,
+      )
+      .map(({ name, inspection }) => ({
+        name: inspection?.name ?? name,
+        reason:
+          inspection?.reason ??
+          (inspection?.status === 'clean'
+            ? 'checkout created after release. Cancel and restart Connect'
+            : 'unknown checkout state'),
+      }));
+    if (tracks.length) {
+      throw new RemoteOperationStepRefusedError(
+        'TRACKS_DIRTY',
+        `Cannot move tracks from ${source}. ${tracks.map(({ name, reason }) => `${name}: ${reason}`).join(', ')}.`,
+        { projectId, tracks },
+      );
+    }
+  }
+
+  private async requireGitShare(projectId: string, remoteId?: string): Promise<void> {
+    const folders = await this.files.projectFolders(projectId);
+    if (
+      !folders.some((folder) => folder.kind === 'git') ||
+      (remoteId && !(await this.host.syncFolderExists(remoteId, projectFolderId(projectId, 'git'))))
+    ) {
+      throw new RemoteOperationStepRefusedError(
+        'TRACKS_NEED_GIT_SYNC',
+        'Track branches need Git folder sync. Restore the Git share before moving these tracks.',
+        { projectId },
+      );
+    }
+  }
+
+  private async remoteWorktrees(remoteId: string, projectId: string, unknownMessage?: string) {
     if (!this.health.getState(remoteId).online) {
       throw new RemoteOperationStepRefusedError(
         'REMOTE_OFFLINE',
@@ -26,17 +109,16 @@ export class RemoteWorktreeGuard {
         { remoteId },
       );
     }
-    let lanes;
     try {
-      lanes = (await this.host.listWorktrees(remoteId, projectId)).lanes;
+      return await this.host.listWorktrees(remoteId, projectId);
     } catch {
       throw new RemoteOperationStepRefusedError(
         'LANES_UNKNOWN',
-        'The VM lanes could not be checked. Restore the VM connection and try again.',
+        unknownMessage ??
+          'The VM lanes and tracks could not be checked. Restore the VM connection and try again.',
         { remoteId, projectId },
       );
     }
-    this.assertEmpty(projectId, lanes);
   }
 
   async freezeRemoteEmpty(
@@ -44,16 +126,16 @@ export class RemoteWorktreeGuard {
     projectId: string,
     recordFreeze: () => Promise<void>,
   ): Promise<string | null> {
-    if (!this.health.getState(remoteId).online) return UNKNOWN_VM_LANES_WARNING;
+    if (!this.health.getState(remoteId).online) return this.offlineWarning(projectId);
     await recordFreeze();
     try {
       await this.host.setLaneAdmission(remoteId, projectId, true);
-      await this.assertRemoteEmpty(remoteId, projectId);
+      await this.assertRemoteHandoff(remoteId, projectId);
       return null;
     } catch (error) {
-      if (error instanceof RemoteOperationStepRefusedError && error.code === 'LANES_EXIST')
+      if (error instanceof RemoteOperationStepRefusedError && error.code !== 'LANES_UNKNOWN')
         throw error;
-      if (await this.unreachable(remoteId)) return UNKNOWN_VM_LANES_WARNING;
+      if (await this.unreachable(remoteId)) return this.offlineWarning(projectId);
       if (error instanceof RemoteOperationStepRefusedError) throw error;
       throw new RemoteOperationStepRefusedError(
         'LANES_UNKNOWN',
@@ -61,6 +143,11 @@ export class RemoteWorktreeGuard {
         { remoteId, projectId },
       );
     }
+  }
+
+  private async offlineWarning(projectId: string): Promise<string> {
+    if ((await this.storage.listTracks(projectId)).length) await this.requireGitShare(projectId);
+    return UNKNOWN_VM_LANES_WARNING;
   }
 
   async thawRemoteAdmission(remoteId: string, projectId: string): Promise<boolean> {
@@ -83,14 +170,18 @@ export class RemoteWorktreeGuard {
     }
   }
 
-  private assertEmpty(projectId: string, lanes: { name: string }[]): void {
+  private assertEmpty(
+    projectId: string,
+    lanes: { name: string }[],
+    message = (names: string[]) =>
+      `Remove the project lanes before handing off: ${names.join(', ')}.`,
+  ): void {
     if (lanes.length > 0) {
       const names = lanes.map((lane) => lane.name);
-      throw new RemoteOperationStepRefusedError(
-        'LANES_EXIST',
-        `Remove the project lanes before handing off: ${names.join(', ')}.`,
-        { projectId, names },
-      );
+      throw new RemoteOperationStepRefusedError('LANES_EXIST', message(names), {
+        projectId,
+        names,
+      });
     }
   }
 }

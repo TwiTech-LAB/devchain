@@ -1,13 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DeliveryFormatter } from '../ports/delivery-formatter';
 import type { DeliveryMessage } from '../dtos/delivery.types';
-
-function sanitizeOneLineLabel(value: string): string {
-  return value
-    .replace(/[\u0000-\u001f\u007f]/gu, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
-}
+import { sanitizeOneLineLabel, withSenderFooter } from '../sender-footer';
 
 @Injectable()
 export class LegacyDeliveryFormatterAdapter extends DeliveryFormatter {
@@ -26,10 +20,7 @@ export class LegacyDeliveryFormatterAdapter extends DeliveryFormatter {
           return message.body;
         }
         if (framing === 'sender-footer') {
-          if (message.body.startsWith('/')) return message.body;
-          const senderName = sanitizeOneLineLabel(message.senderName);
-          if (!senderName) return message.body;
-          return `${message.body}\n[SentBy:${JSON.stringify(senderName)}]`;
+          return withSenderFooter(message.body, message.senderName);
         }
         const senderType = message.senderType ?? 'agent';
         return `\n[This message is sent from "${message.senderName}" ${senderType} use devchain_send_message tool for communication]\n${message.body}\n`;

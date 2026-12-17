@@ -6,13 +6,7 @@ import {
   type RunningSessionIdentity,
   type SessionListScope,
 } from '../../storage/sessions/session-row.store';
-import {
-  Injectable,
-  Inject,
-  NotFoundException,
-  ForbiddenException,
-  Optional,
-} from '@nestjs/common';
+import { Injectable, Inject, NotFoundException, Optional } from '@nestjs/common';
 import { stat } from 'fs/promises';
 import {
   ConflictError,
@@ -26,6 +20,7 @@ import { PtyService } from '../../terminal/services/pty.service';
 import { PreflightService } from '../../core/services/preflight.service';
 import { ProviderMcpEnsureService } from '../../providers/services/provider-mcp-ensure.service';
 import { STORAGE_SERVICE, type AgentStorage } from '../../storage/interfaces/storage.interface';
+import { agentProjectMismatch } from '../../storage/models/agent-errors';
 import {
   AgentPresenceDto,
   SessionDto,
@@ -37,7 +32,8 @@ import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
 import { TransactionRunner } from '../../storage/db/transaction-runner';
 import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
-import { aggregatePresence } from './agent-presence-aggregator';
+import { aggregatePresence, isTurnBusy } from './agent-presence-aggregator';
+import { sessionProjectMismatch } from './active-session-lookup.service';
 import { EventsService } from '../../events/services/events.service';
 import { SessionCoordinatorService } from './session-coordinator.service';
 import { HooksConfigService } from '../../hooks/services/hooks-config.service';
@@ -48,6 +44,7 @@ import { EPIC_TIME_DELIVERY_KEY } from '../../epic-time/services/agent-time-acco
 import type { SessionTerminationContext } from '../../events/catalog/session.stopped';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
+import { SessionStepStore } from './session-step.store';
 
 const logger = createLogger('SessionsService');
 
@@ -103,6 +100,7 @@ export class SessionsService {
     private readonly gate: ProjectWriteGate,
     private readonly sessionRows: SessionRowStore,
     @Optional() private readonly pendingQuestions?: PendingAskUserQuestionService,
+    @Optional() private readonly sessionSteps?: SessionStepStore,
   ) {
     this.sqlite = getRawSqliteClient(this.db);
     this.txRunner = new TransactionRunner(this.sqlite);
@@ -318,7 +316,7 @@ export class SessionsService {
   ): Promise<SessionHistoryResponseDto> {
     const agent = await this.storage.getAgent(agentId);
     if (agent.projectId !== projectId) {
-      throw new ForbiddenException('PROJECT_MISMATCH');
+      throw agentProjectMismatch(agentId, projectId, 'PROJECT_MISMATCH');
     }
 
     const clampedLimit = Math.min(Math.max(1, limit), 100);
@@ -448,6 +446,35 @@ export class SessionsService {
       }));
   }
 
+  async hasLiveTerminal(session: SessionDto): Promise<boolean> {
+    return (
+      !!session.tmuxSessionId && this.terminalIO.sessionExists({ name: session.tmuxSessionId })
+    );
+  }
+
+  /** A replay under the agent lock must never restart work whose terminal disappeared. */
+  async reconcileForkChild(child: SessionDto, admit: () => void): Promise<SessionDto> {
+    if (child.status !== 'running' || (await this.hasLiveTerminal(child))) return child;
+    const stopped = await this.txRunner.runImmediateQueued(() => {
+      admit();
+      const current = this.sessionRows.getSession(child.id);
+      if (
+        !current ||
+        current.agentId !== child.agentId ||
+        current.tmuxSessionId !== child.tmuxSessionId
+      ) {
+        throw new ConflictError('The original child session changed.', {
+          code: 'TRACK_FORK_CHILD_MISSING',
+        });
+      }
+      if (current.status !== 'running') return current;
+      this.sessionRows.stopOrphan(child.id, new Date().toISOString());
+      return this.sessionRows.getSession(child.id)!;
+    });
+    await this.sessionTerminalRuntime.releaseProviderArtifacts(child.id);
+    return stopped;
+  }
+
   /**
    * Get session by ID
    */
@@ -469,7 +496,7 @@ export class SessionsService {
     if (projectId) {
       let agentSet = allowedAgentIds;
       if (!agentSet) {
-        const agents = await this.storage.listAgents(projectId);
+        const agents = await this.storage.listAgents(projectId, 'all');
         agentSet = new Set(agents.items.map((agent) => agent.id));
       }
       sessions = sessions.filter((session) => session.agentId && agentSet!.has(session.agentId));
@@ -505,7 +532,7 @@ export class SessionsService {
   async getAgentPresence(projectId?: string): Promise<Map<string, AgentPresenceEntry>> {
     let allowedAgentIds: Set<string> | undefined;
     if (projectId) {
-      const agents = await this.storage.listAgents(projectId);
+      const agents = await this.storage.listAgents(projectId, 'all');
       allowedAgentIds = new Set(agents.items.map((agent) => agent.id));
     }
 
@@ -526,16 +553,25 @@ export class SessionsService {
     for (const session of activeSessions) {
       if (session.agentId) {
         const agg = aggregated.get(session.agentId);
+        const turnActivityState = session.activityState ?? null;
+        const activityState = agg?.activityState ?? turnActivityState;
+        const busy = isTurnBusy({ turnActivityState, activityState });
+        const recentSteps = busy
+          ? (this.sessionSteps?.get(session.id).map((step) => step.label) ?? [])
+          : [];
         presenceMap.set(session.agentId, {
           online: true,
           sessionId: session.id,
-          activityState: agg?.activityState ?? session.activityState ?? null,
+          activityState,
           lastActivityAt: agg?.lastActivityAt ?? session.lastActivityAt ?? null,
           busySince: agg?.busySince ?? session.busySince ?? null,
           idleSince: agg?.idleSince ?? null,
-          currentActivityTitle: null,
+          currentActivityTitle: busy
+            ? (this.sessionSteps?.getActivityTitle(session.id) ?? null)
+            : null,
+          recentSteps,
           pendingQuestion: this.pendingQuestions?.hasPendingQuestion(session.id) ?? false,
-          turnActivityState: session.activityState ?? null,
+          turnActivityState,
           turnBusySince: session.busySince ?? null,
         });
       }
@@ -589,11 +625,7 @@ export class SessionsService {
     const session = this.requireSessionWithAgent(sessionId);
     const agent = await this.storage.getAgent(session.agentId);
     if (agent.projectId !== projectId) {
-      throw new ForbiddenError('PROJECT_MISMATCH', {
-        code: 'SESSION_PROJECT_MISMATCH',
-        sessionId,
-        projectId,
-      });
+      throw sessionProjectMismatch(sessionId, projectId, 'PROJECT_MISMATCH');
     }
     return session;
   }

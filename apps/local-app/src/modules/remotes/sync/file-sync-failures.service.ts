@@ -14,6 +14,7 @@ import type { SyncPathInspection } from '../../file-sync/sync-path-inspection.dt
 import { STORAGE_SERVICE, type ProjectStorage } from '../../storage/interfaces/storage.interface';
 import { RemoteHostClient } from '../operations/remote-host.client';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
+import { directRead, rethrowDeferred, type VmRead } from './remote-routine-scheduler.service';
 import type { FailedSyncSide, ProjectFileSyncFailures } from './remote-file-sync.dto';
 
 const logger = createLogger('FileSyncFailuresService');
@@ -29,7 +30,10 @@ export class FileSyncFailuresService {
     private readonly managed: FileSyncManagedExclusionsStore,
   ) {}
 
-  async failed(projectId: string): Promise<Omit<ProjectFileSyncFailures, 'forceSync'>> {
+  async failed(
+    projectId: string,
+    read: VmRead = directRead,
+  ): Promise<Omit<ProjectFileSyncFailures, 'forceSync'>> {
     const binding = await this.bindings.get(projectId);
     if (binding?.state !== 'remote')
       throw new AppError(
@@ -42,7 +46,7 @@ export class FileSyncFailuresService {
     const managedExclusions = this.managed.get(projectId);
     const reads = await Promise.allSettled([
       this.files.status(codeId, undefined, { allErrors: true }),
-      this.host.syncStatus(binding.remoteId, codeId, undefined, { allErrors: true }),
+      read(() => this.host.syncStatus(binding.remoteId, codeId, undefined, { allErrors: true })),
     ]);
     const sides = ['home', 'vm'] as const;
     const result: Omit<ProjectFileSyncFailures, 'forceSync'> = {
@@ -56,6 +60,7 @@ export class FileSyncFailuresService {
     for (const [index, side] of sides.entries()) {
       const read = reads[index];
       if (read.status === 'rejected') {
+        rethrowDeferred(read.reason);
         result[side].readError =
           side === 'home'
             ? "DevChain could not read this PC's errors."
@@ -79,11 +84,12 @@ export class FileSyncFailuresService {
     if (!paths.length) return result;
     const inspections = await Promise.allSettled([
       this.inspector.inspect(rootPath, false, paths),
-      this.host.syncInspect(binding.remoteId, { path: rootPath, scan: false, paths }),
+      read(() => this.host.syncInspect(binding.remoteId, { path: rootPath, scan: false, paths })),
     ]);
     for (const [index, side] of sides.entries()) {
       const read = inspections[index];
       if (read.status === 'rejected') {
+        rethrowDeferred(read.reason);
         result[side].readError ??=
           side === 'home'
             ? "DevChain could not inspect this PC's failed files."
@@ -100,16 +106,22 @@ export class FileSyncFailuresService {
         userIgnores: this.files.getIgnores(projectId),
         managedExclusions,
       };
-      await attachPatternChecks(input, {
-        home: (patterns) => this.inspector.inspect(rootPath, false, [], patterns),
-        vm: (patterns) =>
-          this.host.syncInspect(binding.remoteId, {
-            path: rootPath,
-            scan: false,
-            paths: [],
-            patterns,
-          }),
-      });
+      await attachPatternChecks(
+        input,
+        {
+          home: (patterns) => this.inspector.inspect(rootPath, false, [], patterns),
+          vm: (patterns) =>
+            read(() =>
+              this.host.syncInspect(binding.remoteId, {
+                path: rootPath,
+                scan: false,
+                paths: [],
+                patterns,
+              }),
+            ),
+        },
+        rethrowDeferred,
+      );
       Object.assign(result, buildExclusionSuggestions(input));
     }
     return result;

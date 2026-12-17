@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Post } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { createLogger } from '../../../common/logging/logger';
 import type { LocalSkillSource } from '../../storage/models/domain.models';
 import {
@@ -16,6 +17,12 @@ export class LocalSourcesController {
   constructor(private readonly skillSourceLifecycle: SkillSourceLifecycleService) {}
 
   @Get()
+  @ApiContract({
+    id: 'skills.list-local-sources',
+    summary: 'List the local folders registered as skill sources on home.',
+    effect: 'read',
+    routing: 'home',
+  })
   async listLocalSources(): Promise<LocalSourceResponseDto[]> {
     logger.info('GET /api/skills/local-sources');
     const sources = await this.skillSourceLifecycle.listLocalSources();
@@ -23,6 +30,14 @@ export class LocalSourcesController {
   }
 
   @Post()
+  @ApiContract({
+    id: 'skills.create-local-source',
+    summary:
+      'Register a local folder as a skill source and choose which existing projects can use it.',
+    effect: 'write',
+    routing: 'home',
+    body: CreateLocalSourceSchema,
+  })
   async createLocalSource(@Body() body: unknown): Promise<LocalSourceResponseDto> {
     logger.info('POST /api/skills/local-sources');
     const parsed = CreateLocalSourceSchema.parse(body);
@@ -31,6 +46,12 @@ export class LocalSourcesController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'skills.delete-local-source',
+    summary: 'Delete a local skill source registration and its materialized skills.',
+    effect: 'destructive',
+    routing: 'home',
+  })
   async deleteLocalSource(@Param() params: unknown): Promise<{ success: true }> {
     logger.info('DELETE /api/skills/local-sources/:id');
     const parsed = LocalSourceDeleteParamsSchema.parse(params);

@@ -8,6 +8,7 @@ import { REALTIME_BROADCASTER } from '../../realtime/ports/realtime-broadcaster.
 import { ProviderAuthWritebackService } from '../../provider-auth/provider-auth-writeback.service';
 import { VmProvidersService } from '../../vm-providers/vm-providers.service';
 import { RemoteHealthService } from './remote-health.service';
+import { RemoteOperatorPublicSettingsService } from './remote-operator-public-settings.service';
 import { RemoteSharedVmService } from './remote-shared-vm.service';
 import { sharedVmGuardStub } from '../../../common/test/shared-vm.stub';
 import { HomeSharedVmNoticesService } from './home-shared-vm-notices.service';
@@ -130,6 +131,14 @@ describe('home skill settings push', () => {
         RemoteHostClient,
         RemoteSkillSettingsService,
         RemoteHealthService,
+        {
+          provide: RemoteOperatorPublicSettingsService,
+          useValue: {
+            useHealth: () => undefined,
+            reconcile: () => undefined,
+            pushIfChanged: async () => undefined,
+          },
+        },
         { provide: RemoteSharedVmService, useValue: sharedVmGuardStub() },
         {
           provide: HomeSharedVmNoticesService,

@@ -1,5 +1,6 @@
 import { Body, Controller, Get, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { IntegrationAdmissionGuard } from '../../common/guards/integration-admission.guard';
+import { ApiContract, ApiExcluded } from '../../common/http/api-contract';
 import { createLogger } from '../../common/logging/logger';
 import { RuntimeDirectoryService } from '../runtime-directory/runtime-directory.service';
 import {
@@ -26,6 +27,13 @@ export class VaultController {
   ) {}
 
   @Get('status')
+  @ApiContract({
+    id: 'vault.get-status',
+    summary: 'Read Vault lock, runtime directory, and store migration status.',
+    effect: 'read',
+    routing: 'home',
+    secrets: { response: ['recoveryCode'] },
+  })
   async status(): Promise<VaultStatusResponseDto> {
     const runtime = await this.runtimeDirectory.getStatus();
     const status = {
@@ -39,6 +47,7 @@ export class VaultController {
   }
 
   @Post('setup')
+  @ApiExcluded({ reason: 'secret', note: 'Vault setup can return a new recovery code.' })
   @HttpCode(200)
   async setup(@Body() body: unknown): Promise<VaultStatusDto> {
     logger.info('POST /api/vault/setup');
@@ -47,6 +56,7 @@ export class VaultController {
   }
 
   @Post('unlock')
+  @ApiExcluded({ reason: 'secret', note: 'Unlocking the Vault requires a recovery code.' })
   @HttpCode(200)
   async unlock(@Body() body: unknown): Promise<VaultStatusDto> {
     logger.info('POST /api/vault/unlock');
@@ -55,6 +65,10 @@ export class VaultController {
   }
 
   @Post('recovery/confirm')
+  @ApiExcluded({
+    reason: 'human-only',
+    note: 'The person saving the recovery code must acknowledge it before the Vault clears it.',
+  })
   @HttpCode(200)
   async confirmRecovery(): Promise<VaultStatusDto> {
     logger.info('POST /api/vault/recovery/confirm');

@@ -1,5 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { requireTrackLaunch, trackMcpUnavailable } from '../../../providers/adapters/track-mcp';
+import { parseProfileOptions } from '../../../providers/utils/profile-options';
 import { delimiter, resolve, sep } from 'node:path';
+import { getEnvConfig } from '../../../../common/config/env.config';
+import { getRuntimeInternalBaseUrl } from '../../../../common/config/host-helpers';
 import { DEVCHAIN_CLI_LAUNCHER_NAME } from '../../../../common/devchain-cli-launcher';
 import { ValidationError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
@@ -60,7 +64,7 @@ type ReadinessMode =
 
 type ReadinessTarget = Pick<
   SessionLaunchTarget,
-  'provider' | 'configId' | 'configEnv' | 'options' | 'providerEnv'
+  'provider' | 'configId' | 'configEnv' | 'options' | 'providerEnv' | 'forkTrackId'
 > & { project: Pick<SessionLaunchTarget['project'], 'id' | 'rootPath'> };
 
 @Injectable()
@@ -112,6 +116,9 @@ export class SessionProviderReadinessService {
     const { project, configId, configEnv, options, providerEnv } = target;
     const { rootPath } = project;
     const adapter = this.adapters.getAdapter(target.provider.name);
+    const trackMcp = target.forkTrackId
+      ? requireTrackLaunch(adapter, parseProfileOptions(options))
+      : undefined;
     const configuredEnv = { ...providerEnv, ...configEnv };
     assertLaunchEnvAccepted(adapter, configuredEnv);
     const previous = request.mode === 'launch' ? request.restartProof : undefined;
@@ -133,13 +140,15 @@ export class SessionProviderReadinessService {
     const { provider, providerBinPath, paneProof } = entry;
     const panePath = paneProof?.path;
     const env = panePath === undefined ? configuredEnv : { ...configuredEnv, PATH: panePath };
-    const requireVersionBeforeRepair = request.mode === 'restart' && adapter.requiresCliVersion;
+    const requireVersionBeforeRepair =
+      (request.mode === 'restart' && adapter.requiresCliVersion) || !!trackMcp?.supportsVersion;
     const runChecks = (recheck = false) =>
       this.preflight.runChecks(rootPath, {
         session: {
           // The provider env keys that this project gets, not every key of the provider.
           providerOverride: { ...provider, env: providerEnv },
           config: { id: configId, env: configEnv, options },
+          ...(target.forkTrackId && { forkTrackId: target.forkTrackId }),
           env,
           recheck,
           ...(requireVersionBeforeRepair && { readOnlyWorkspace: true }),
@@ -165,27 +174,43 @@ export class SessionProviderReadinessService {
           panePath,
         })
       : restartProof?.version;
+    if (
+      trackMcp?.supportsVersion &&
+      (!restartVersion || !trackMcp.supportsVersion(restartVersion.version))
+    ) {
+      throw trackMcpUnavailable('This CLI version cannot bind MCP calls to a track session.');
+    }
     const readiness = { ...entry, adapter, restartVersion };
 
     // The full MCP repair can also write project settings and trust. A provider must pass
     // the read-only checks before it can run, and only a passing recheck permits startup.
     if (check && check.mcpStatus !== 'pass') {
-      await this.mcpEnsure.ensureMcp(provider, rootPath, { env });
+      if (trackMcp?.registration === 'launch') {
+        throw trackMcpUnavailable('The session-specific MCP configuration failed preflight.');
+      }
+      await this.mcpEnsure.ensureMcp(provider, rootPath, {
+        env,
+        ...(trackMcp && { requireSessionRelay: true }),
+      });
       const recheck = await runChecks(true);
       const repaired = recheck.providers.find(({ id }) => id === provider.id);
       if (!repaired) throw preflightFailure([missingProviderCheck(provider)]);
       if (failedOutsideMcp(repaired)) throw preflightFailure([describeCheck(repaired)]);
       if (repaired.mcpStatus !== 'pass') {
-        throw preflightFailure([
-          describeCheck({
+        throw new ValidationError('Preflight checks failed', {
+          code: 'MCP_NOT_CONFIGURED',
+          providerId: provider.id,
+          providerName: provider.name,
+          mcpEndpoint: `${getRuntimeInternalBaseUrl(getEnvConfig())}/mcp`,
+          failedChecks: describeCheck({
             name: provider.name,
             message: repaired.mcpMessage ?? 'MCP did not pass after repair',
             details: repaired.mcpDetails,
           }),
-        ]);
+        });
       }
     } else if (!check && !isPreflightSkipped()) {
-      if (requireCheck) throw preflightFailure([missingProviderCheck(provider)]);
+      if (requireCheck || trackMcp) throw preflightFailure([missingProviderCheck(provider)]);
       logger.warn(
         { providerId: provider.id, providerName: provider.name },
         missingProviderCheck(provider),

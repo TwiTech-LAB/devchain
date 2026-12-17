@@ -286,11 +286,15 @@ type PatternInspect = (batch: string[]) => Promise<SyncPathInspection | null>;
 async function checkExclusionPatterns(
   patterns: readonly string[],
   inspect: PatternInspect,
+  onError?: (error: unknown) => void,
 ): Promise<SyncPatternChecks | 'unavailable'> {
   let combined: SyncPatternChecks | undefined;
   for (let start = 0; start < patterns.length; start += IGNORE_PATTERNS_MAX) {
     const read = await inspect(patterns.slice(start, start + IGNORE_PATTERNS_MAX)).catch(
-      () => null,
+      (error: unknown) => {
+        onError?.(error);
+        return null;
+      },
     );
     if (!read) return 'unavailable';
     const checked = read.patternChecks ?? { state: 'error', results: [] };
@@ -306,12 +310,13 @@ async function checkExclusionPatterns(
 export async function attachPatternChecks(
   input: BuildExclusionSuggestionsInput,
   inspect: Record<Side, PatternInspect>,
+  onError?: (error: unknown) => void,
 ): Promise<void> {
   const patterns = proposeExclusionPatterns(input);
   if (!patterns.length) return;
   const [home, vm] = await Promise.all([
-    checkExclusionPatterns(patterns, inspect.home),
-    checkExclusionPatterns(patterns, inspect.vm),
+    checkExclusionPatterns(patterns, inspect.home, onError),
+    checkExclusionPatterns(patterns, inspect.vm, onError),
   ]);
   input.patternChecks = { home, vm };
 }

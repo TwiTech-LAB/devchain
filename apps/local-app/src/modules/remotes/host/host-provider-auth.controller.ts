@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Body, Controller, Get, HttpCode, Post, Query } from '@nestjs/common';
 import { z } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
@@ -18,6 +19,10 @@ const FamiliesSinceSchema = z.coerce.number().finite().min(0).optional().default
  * Provider logins of a claimed host, called by home's claim operation. Bodies
  * carry credentials: logs name the route and provider only.
  */
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Applies and verifies provider sign-in state sent from home.',
+})
 @Controller('api/host/provider-auth')
 export class HostProviderAuthController {
   constructor(private readonly providerAuth: HostProviderAuthService) {}

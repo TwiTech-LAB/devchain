@@ -18,8 +18,10 @@ export interface McpConfigurationModalProps {
   onOpenChange: (open: boolean) => void;
   providerId: string;
   providerName: string;
-  /** Project root path (used for provider-specific MCP configuration like Claude settings) */
   projectPath?: string;
+  projectName?: string;
+  trackName?: string;
+  mcpEndpoint?: string | null;
   /** Called when configuration succeeds */
   onConfigured?: () => void;
   /** Called to verify configuration (e.g., refetch preflight) */
@@ -61,6 +63,10 @@ export function McpConfigurationModal({
   open,
   onOpenChange,
   providerName,
+  projectPath,
+  projectName,
+  trackName,
+  mcpEndpoint,
   onConfigured,
   onVerify,
 }: McpConfigurationModalProps) {
@@ -68,7 +74,7 @@ export function McpConfigurationModal({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
-  const endpoint = getMcpEndpointUrl();
+  const endpoint = mcpEndpoint || getMcpEndpointUrl();
   const manualCommand = getManualCommand(providerName, endpoint);
 
   const handleVerify = async () => {
@@ -122,6 +128,13 @@ export function McpConfigurationModal({
           </div>
           <DialogDescription className="text-left">
             Auto-configuration failed for <span className="font-medium">{providerName}</span>.
+            {trackName && (
+              <>
+                {' '}
+                Configure MCP for <strong>{projectName}</strong> in track{' '}
+                <strong>{trackName}</strong>.
+              </>
+            )}{' '}
             Please run the command below manually to configure MCP.
           </DialogDescription>
         </DialogHeader>
@@ -140,8 +153,13 @@ export function McpConfigurationModal({
           <div className="rounded-lg border p-4 space-y-3">
             <div className="flex items-center gap-2">
               <Terminal className="h-4 w-4" />
-              <h4 className="font-medium">Run in Terminal</h4>
+              <h4 className="font-medium">
+                {trackName ? 'Run on the project host' : 'Run in Terminal'}
+              </h4>
             </div>
+            {trackName && projectPath && (
+              <p className="break-all text-sm text-muted-foreground">{projectPath}</p>
+            )}
             <div className="relative">
               <pre className="rounded-md bg-muted p-3 text-xs overflow-x-auto">
                 <code>{manualCommand}</code>
@@ -179,16 +197,18 @@ export function McpConfigurationModal({
           </div>
 
           {/* Local-provider hint for remote access */}
-          <div className="flex items-start gap-2 text-xs text-muted-foreground">
-            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span>
-              If your MCP provider runs on the DevChain host, use{' '}
-              <code className="rounded bg-muted px-1 py-0.5">
-                http://127.0.0.1:{new URL(endpoint).port}/mcp
-              </code>{' '}
-              instead.
-            </span>
-          </div>
+          {!mcpEndpoint && (
+            <div className="flex items-start gap-2 text-xs text-muted-foreground">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                If your MCP provider runs on the DevChain host, use{' '}
+                <code className="rounded bg-muted px-1 py-0.5">
+                  http://127.0.0.1:{new URL(endpoint).port}/mcp
+                </code>{' '}
+                instead.
+              </span>
+            </div>
+          )}
 
           {/* Additional info */}
           <Alert variant="default" className="border-muted bg-muted/50">

@@ -1,7 +1,10 @@
 // Four booted graphs and a separate production SQLite importer are the cheapest
 // reliable layer for cross-home delivery, occupancy reconciliation and WAL order.
 import fs from 'node:fs';
-import { SharedVmGuardFixture } from '../../../common/test/shared-vm-guard.fixture';
+import {
+  SharedVmGuardFixture,
+  type ImportOrder,
+} from '../../../common/test/shared-vm-guard.fixture';
 import { ProjectReplicaBuilder } from '../replica/project-replica.builder';
 import { RemoteSharedVmService } from '../services/remote-shared-vm.service';
 import { RemoteHealthService } from '../services/remote-health.service';
@@ -52,26 +55,51 @@ describe('shared VM guard across two homes and two VM instances', () => {
     });
   }
 
-  it('counts a pre-fence admitted import that commits after the final roster request starts', async () => {
+  async function destroyDuringImport(order: ImportOrder) {
     const data = await replica();
-    let importing!: Awaited<ReturnType<SharedVmGuardFixture['importOnBob']>>;
-    fixture.onPull = async () => {
-      importing = await fixture.importOnBob(data, true);
-      await importing.admitted;
-      expect(fixture.importPhases.map(({ phase }) => phase)).toEqual(['ready', 'admitted']);
-    };
+    const report = await fixture.importOnBob(data, order);
     const response = await start('destroy-vm');
     expect(response.statusCode).toBe(202);
     const root = response.json<RemoteOperation>();
     await fixture.settle(root.id);
-    expect(await importing.done).toMatchObject({ committed: true });
-    const last = fixture.alice.home.app
+    const { result, phases, countStatuses } = await report();
+    const expected =
+      order === 'fence-first'
+        ? ['ready', 'fence', 'start', 'done']
+        : [
+            'ready',
+            'start',
+            'admitted',
+            'fence',
+            'lock',
+            ...(order === 'after-lock' ? ['SQLITE_BUSY'] : []),
+            'done',
+          ];
+    expect({ result, phases, countStatuses }).toEqual(
+      expect.objectContaining({
+        result: expect.objectContaining(
+          order === 'fence-first'
+            ? {
+                committed: false,
+                code: 'VM_DESTROY_PENDING',
+                message: expect.stringContaining('alice'),
+              }
+            : { committed: true },
+        ),
+        phases: expected.map((phase) => expect.objectContaining({ phase })),
+        countStatuses: [order === 'after-lock' ? 503 : 200],
+      }),
+    );
+    const bob = fixture.alice.home.app
       .get(RemoteSharedVmService)
-      .lastRoster(fixture.aliceRemoteId)!;
-    expect({
-      phases: fixture.importPhases,
-      projectIds: last.roster.instances.find(({ user }) => user === 'bob')?.connectedProjectIds,
-    }).toMatchObject({ projectIds: [data.tables.projects[0].id] });
+      .lastRoster(fixture.aliceRemoteId)
+      ?.roster.instances.find(({ user }) => user === 'bob');
+    return { root, bob, projectId: data.tables.projects[0].id };
+  }
+
+  it('counts a pre-fence admitted import that commits after the final roster request starts', async () => {
+    const { root, bob, projectId } = await destroyDuringImport('at-lock');
+    expect(bob).toMatchObject({ connectedCount: 1, connectedProjectIds: [projectId] });
     expect(fixture.deletions).toEqual([]);
     const stopped = await fixture.alice.home.storage.getRemoteOperation(root.id);
     expect(stopped.steps.find(({ id }) => id === 'destroy')).toMatchObject({
@@ -82,49 +110,16 @@ describe('shared VM guard across two homes and two VM instances', () => {
   });
 
   it('refuses B import when A sets its fence first, so the empty final roster omits no commit', async () => {
-    const data = await replica();
-    let outcome!: Awaited<ReturnType<SharedVmGuardFixture['importOnBob']>>;
-    fixture.onFence = async () => {
-      outcome = await fixture.importOnBob(data);
-      await outcome.done;
-    };
-    const response = await start('destroy-vm');
-    expect(response.statusCode).toBe(202);
-    await fixture.settle(response.json<RemoteOperation>().id);
-    expect(await outcome.done).toMatchObject({
-      committed: false,
-      code: 'VM_DESTROY_PENDING',
-      message: expect.stringContaining('alice'),
-    });
-    await expect(fixture.bob.host.storage.getProject(data.tables.projects[0].id)).rejects.toThrow();
-    expect(
-      fixture.alice.home.app
-        .get(RemoteSharedVmService)
-        .lastRoster(fixture.aliceRemoteId)
-        ?.roster.instances.find(({ user }) => user === 'bob')?.connectedProjectIds,
-    ).toEqual([]);
+    const { bob, projectId } = await destroyDuringImport('fence-first');
+    await expect(fixture.bob.host.storage.getProject(projectId)).rejects.toThrow();
+    expect(bob).toMatchObject({ connectedCount: 0, connectedProjectIds: [] });
     expect(fixture.deletions).toHaveLength(1);
   });
 
   it('returns a bounded unavailable snapshot instead of zero when the admitted writer outlasts lock acquisition', async () => {
     fixture.countDb.pragma('busy_timeout = 30');
-    const data = await replica();
-    let importing!: Awaited<ReturnType<SharedVmGuardFixture['importOnBob']>>;
-    fixture.onPull = async () => {
-      importing = await fixture.importOnBob(data, true, 250);
-      await importing.admitted;
-    };
-    const response = await start('destroy-vm');
-    expect(response.statusCode).toBe(202);
-    await fixture.settle(response.json<RemoteOperation>().id);
-    expect(await importing.done).toMatchObject({ committed: true });
-    expect(fixture.countStatuses).toContain(503);
-    expect(
-      fixture.alice.home.app
-        .get(RemoteSharedVmService)
-        .lastRoster(fixture.aliceRemoteId)
-        ?.roster.instances.find(({ user }) => user === 'bob'),
-    ).toMatchObject({ connectedCount: 'unknown', connectedProjectIds: 'unknown' });
+    const { bob } = await destroyDuringImport('after-lock');
+    expect(bob).toMatchObject({ connectedCount: 'unknown', connectedProjectIds: 'unknown' });
     expect(fixture.deletions).toEqual([]);
     expect(fs.existsSync(fixture.fenceFile)).toBe(false);
   });

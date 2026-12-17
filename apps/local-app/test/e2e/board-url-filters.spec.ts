@@ -13,8 +13,21 @@ test.describe('Board URL filters — back/forward navigation', () => {
       window.localStorage.setItem('devchain:selectedProjectId', 'test-project-1');
     });
 
+    // A real socket connection independently refreshes counts and can race the URL load.
+    await page.routeWebSocket('**/socket.io/**', () => {});
+    // Project selection waits for workspace and backend routing to resolve.
+    await page.route('**/api/**', (route) => route.fulfill({ json: { items: [], total: 0 } }));
+    await page.route('**/api/vault/requests', (route) => route.fulfill({ json: [] }));
+    await page.route(/\/api\/sessions(?:\?.*)?$/, (route) => route.fulfill({ json: [] }));
+    await page.route('**/api/workspaces', (route) =>
+      route.fulfill({ json: [{ id: 'workspace', name: 'Workspace', isDefault: true }] }),
+    );
+    await page.route('**/api/runtime', (route) =>
+      route.fulfill({ json: { mode: 'main', version: '1.0.0' } }),
+    );
+
     // Projects list returns the selected project
-    await page.route('**/api/projects', async (route) => {
+    await page.route(/\/api\/projects(?:\?.*)?$/, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
@@ -23,6 +36,7 @@ test.describe('Board URL filters — back/forward navigation', () => {
             {
               id: 'test-project-1',
               name: 'Project Alpha',
+              workspaceId: 'workspace',
               description: null,
               rootPath: '/tmp/test',
               createdAt: now,
@@ -92,11 +106,11 @@ test.describe('Board URL filters — back/forward navigation', () => {
     });
 
     // Sub-epics counts
-    await page.route('**/api/epics/root-1/sub-epics/counts', async (route) => {
+    await page.route('**/api/epics/sub-epics/counts/batch', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ s1: 0 }),
+        body: JSON.stringify({ items: [{ parentId: 'root-1', counts: {} }] }),
       });
     });
 
@@ -108,6 +122,10 @@ test.describe('Board URL filters — back/forward navigation', () => {
 
   test('deep link hydration and click/back flow are consistent', async ({ page }) => {
     // Reset counters between phases
+    const batches: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/sub-epics/counts/batch')) batches.push(request.postDataJSON());
+    });
     rootFetchCount = 0;
     parentFetchCount = 0;
 
@@ -118,6 +136,8 @@ test.describe('Board URL filters — back/forward navigation', () => {
     await expect.poll(async () => rootFetchCount, { timeout: 15000 }).toBeGreaterThan(0);
     await expect.poll(async () => await page.getByTestId('parent-banner').count(), { timeout: 15000 }).toBe(1);
 
+    expect(batches).toHaveLength(0);
+
     // 2) Reset to base board then perform click-based push
     await page.goto('/board');
     await expect(page).not.toHaveURL(/\?p=/);
@@ -125,6 +145,10 @@ test.describe('Board URL filters — back/forward navigation', () => {
 
     // ensure initial root fetch happened (poll counter instead of waiting for a specific in-flight response)
     await expect.poll(async () => rootFetchCount, { timeout: 15000 }).toBeGreaterThan(0);
+
+    await expect.poll(() => batches).toEqual([
+      { projectId: 'test-project-1', parentIds: ['root-1'] },
+    ]);
 
     // Toggle parent via deterministic title test id
     await page.getByTestId('epic-title-root-1').click();

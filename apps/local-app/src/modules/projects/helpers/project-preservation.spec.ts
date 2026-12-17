@@ -29,6 +29,7 @@ function team(name: string, lead: string, members: string[]): CurrentTeamSetup['
     id: name,
     name,
     projectId: 'project',
+    trackId: null,
     description: null,
     teamLeadAgentId: lead,
     members: members.map((agentId) => ({ agentId, teamId: name, createdAt: '' })),

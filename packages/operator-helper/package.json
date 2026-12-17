@@ -1,0 +1,38 @@
+{
+  "name": "devchain-operator-helper",
+  "version": "0.2.1",
+  "description": "Stdio and loopback HTTP MCP helper for DevChain Operator access",
+  "license": "Elastic-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "devchain-operator-helper": "./dist/helper.mjs"
+  },
+  "files": [
+    "dist/helper.mjs",
+    "install.sh"
+  ],
+  "scripts": {
+    "prebuild": "pnpm --filter @devchain/shared build",
+    "build": "node scripts/build.mjs",
+    "prepack": "pnpm build",
+    "test": "pnpm build && node --test test/*.test.mjs",
+    "typecheck:test": "tsc --noEmit",
+    "lint": "eslint src --max-warnings=0"
+  },
+  "devDependencies": {
+    "@devchain/shared": "workspace:*",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/node": "^24.13.3",
+    "esbuild": "0.25.10",
+    "eslint": "^9.39.5",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-prettier": "^5.5.6",
+    "globals": "^17.8.0",
+    "prettier": "^3.2.5",
+    "typescript": "^5.3.3",
+    "typescript-eslint": "^8.65.0"
+  }
+}

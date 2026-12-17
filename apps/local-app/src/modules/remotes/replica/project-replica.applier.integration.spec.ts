@@ -1,3 +1,4 @@
+import { createReviewInput } from '../../../../test/factories/review';
 import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
 import { BUILT_IN_SKILL_SOURCE_NAMES } from '../../../common/constants/built-in-skill-sources';
 /**
@@ -23,6 +24,7 @@ import { ReplicaApplyError } from '../../../common/errors/error-types';
 import { remoteProjectSyncedEvent } from '../../events/catalog/remote.project.synced';
 import type { PreparedEvent } from '../../events/services/durable-event-registry.service';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
+import { TeamsStore } from '../../teams/storage/teams.store';
 import { ManagedProjectionLock } from '../../external-integrations/subscribers/managed-projection-lock';
 import { ProjectReplicaApplier } from './project-replica.applier';
 import { ProjectReplicaBuilder } from './project-replica.builder';
@@ -61,6 +63,7 @@ const MIRRORED_TABLES = [
   'project_provider_plugin_overrides',
   'skill_project_disabled',
   'source_project_enabled',
+  'tracks',
   'agents',
   'teams',
   'team_members',
@@ -978,6 +981,314 @@ describe('ProjectReplicaApplier (integration)', () => {
     expect(count(host, "SELECT 1 FROM epic_comments WHERE id = 'comment-1'")).toBe(0);
     expect(count(host, "SELECT 1 FROM epic_time_segments WHERE id = 'segment-settled'")).toBe(0);
     expect(count(host, "SELECT 1 FROM epics WHERE id = 'epic-1'")).toBe(1);
+  });
+
+  describe('tracks', () => {
+    const trackData = {
+      projectId: 'A',
+      name: 'Feature',
+      slug: 'feature',
+      branch: 'track/feature',
+      baseBranch: 'main',
+      baseSha: 'deadbeef',
+      status: 'active' as const,
+    };
+    const full = { mode: 'full', remoteId: null, cursor: null } as const;
+    const live = { mode: 'live', remoteId: 'remote-1', cursor: T } as const;
+    const request = {
+      projectId: 'A',
+      name: 'Feature',
+      requestId: 'request',
+      sourceSessionId: 'session-1',
+      expectedAgentId: 'agent-1',
+      baseBranch: 'main',
+    };
+
+    it('carries fork identity before the child arrives and through both handoff directions', async () => {
+      await applier.apply(await build('attach'), full);
+      const { track } = await hostStorage.reserveTrackFork(request, { ...trackData, id: 'fork' });
+      const copy = await hostStorage.createAgent({
+        projectId: 'A',
+        trackId: track.id,
+        profileId: 'profile-a',
+        providerConfigId: 'profile-a-config',
+        name: 'Copy',
+      });
+      await hostStorage.runInSyncTransaction(() => {
+        hostStorage.activateTrackInTransaction(track.id, {
+          branch: track.branch,
+          baseBranch: track.baseBranch,
+          baseSha: track.baseSha,
+          ownerAgentId: null,
+          disabledAgentIds: [],
+          agentCopies: new Map([[request.expectedAgentId, copy]]),
+        });
+        hostSeed.insert('sessions', {
+          id: 'fork-child',
+          agent_id: copy.id,
+          parent_session_id: request.sourceSessionId,
+          status: 'stopped',
+          started_at: T,
+          ...stamps,
+        });
+        hostStorage.bindTrackForkChildInTransaction(track.id, 'fork-child');
+      });
+      const state = await hostStorage.findTrackFork(request);
+      const pull = await build('live', hostBuilder);
+      expect(pull.tables).not.toHaveProperty('sessions');
+      await homeApplier.apply(pull, live);
+      expect(await homeStorage.isForkTrack(track.id)).toBe(true);
+      expect(await homeStorage.findTrackFork(request)).toEqual(state);
+      expect(count(home, "SELECT 1 FROM sessions WHERE id = 'fork-child'")).toBe(0);
+
+      await homeApplier.apply(await build('detach', hostBuilder), full);
+      expect(count(home, "SELECT 1 FROM sessions WHERE id = 'fork-child'")).toBe(1);
+      await applier.apply(await build('attach'), full);
+      expect(await hostStorage.findTrackFork(request)).toEqual(state);
+    });
+
+    it('allows a new track to reuse a removed fork request between live pulls', async () => {
+      await applier.apply(await build('attach'), full);
+      await hostStorage.reserveTrackFork(request, { ...trackData, id: 'first' });
+      await homeApplier.apply(await build('live', hostBuilder), live);
+      await hostStorage.deleteTrack('first');
+      const replacement = await hostStorage.reserveTrackFork(request, { ...trackData, id: 'next' });
+      await homeApplier.apply(await build('live', hostBuilder), live);
+      expect(await homeStorage.findTrackFork(request)).toEqual(replacement);
+    });
+
+    it('treats a track from a sender without fork columns as ordinary', async () => {
+      const { id } = await homeStorage.createTrack(trackData);
+      const legacy = await build('attach');
+      for (const row of legacy.tables.tracks ?? []) {
+        delete row.fork_request_id;
+        delete row.fork_source_session_id;
+        delete row.fork_source_agent_id;
+        delete row.fork_requested_name;
+        delete row.fork_requested_base_branch;
+        delete row.fork_copied_agent_id;
+        delete row.fork_child_session_id;
+      }
+      await applier.apply(legacy, full);
+      expect(await hostStorage.isForkTrack(id)).toBe(false);
+    });
+
+    it('round-trips track records and their members on attach and detach', async () => {
+      const { id } = await homeStorage.createTrack(trackData);
+      const agent = await homeStorage.createAgent({
+        projectId: 'A',
+        trackId: id,
+        profileId: 'profile-a',
+        providerConfigId: 'profile-a-config',
+        name: 'Track owner',
+      });
+      await homeStorage.updateTrack(id, { ownerAgentId: agent.id });
+      const team = await new TeamsStore(drizzle(home)).createTeam({
+        projectId: 'A',
+        trackId: id,
+        name: 'Builders',
+        teamLeadAgentId: agent.id,
+        memberAgentIds: [agent.id],
+      });
+      const epic = await homeStorage.createEpic({
+        projectId: 'A',
+        trackId: id,
+        title: 'Track issue',
+        statusId: 'A-status',
+        agentId: agent.id,
+        description: null,
+        data: null,
+        tags: [],
+      });
+      await homeStorage.createWorktree({
+        projectId: 'A',
+        trackId: id,
+        name: 'feature',
+        path: '/tmp/track/feature',
+        branch: trackData.branch,
+        baseBranch: trackData.baseBranch,
+        baseSha: trackData.baseSha,
+        createdByType: 'user',
+      });
+
+      const review = await homeStorage.createReview(createReviewInput('A', { trackId: id }));
+      const attach = await build('attach');
+      expect(attach.tables).not.toHaveProperty('worktrees');
+      await applier.apply(attach, full);
+      expect(await hostStorage.getTrackBySlug('A', 'FeAtUrE')).toMatchObject({
+        ...trackData,
+        id,
+        ownerAgentId: agent.id,
+      });
+      expect(await hostStorage.getAgent(agent.id)).toMatchObject({ trackId: id });
+      expect(await new TeamsStore(drizzle(host)).getTeam(team.id)).toMatchObject({
+        trackId: id,
+        members: [expect.objectContaining({ agentId: agent.id })],
+      });
+      expect(await hostStorage.getEpic(epic.id)).toMatchObject({ trackId: id });
+      expect(await hostStorage.listWorktrees('A')).toEqual([]);
+
+      expect(await hostStorage.getActiveReview('A', id)).toMatchObject(review);
+      host.exec("UPDATE reviews SET status = 'closed' WHERE project_id = 'A'");
+      const main = await hostStorage.createReview(createReviewInput('A'));
+      const next = await hostStorage.createReview(createReviewInput('A', { trackId: id }));
+      await hostStorage.updateTrack(id, { baseSha: 'feedbeef' });
+      const detach = await build('detach', hostBuilder);
+      expect(detach.tables.agents).toContainEqual(
+        expect.objectContaining({ id: agent.id, track_id: id }),
+      );
+      expect(detach.tables.teams).toContainEqual(
+        expect.objectContaining({ id: team.id, track_id: id }),
+      );
+      expect(detach.tables.epics).toContainEqual(
+        expect.objectContaining({ id: epic.id, track_id: id }),
+      );
+      await homeApplier.apply(detach, full);
+      expect(await homeStorage.getActiveReview('A', null)).toMatchObject(main);
+      expect(await homeStorage.getActiveReview('A', id)).toMatchObject(next);
+      expect(await homeStorage.listTracks('A')).toMatchObject([
+        { id, ownerAgentId: agent.id, baseSha: 'feedbeef' },
+      ]);
+    });
+
+    it('keeps review history and comments when a live pull prunes a track', async () => {
+      const { id } = await homeStorage.createTrack(trackData);
+      const kept = await homeStorage.createTrack({
+        ...trackData,
+        name: 'Other',
+        slug: 'other',
+        branch: 'track/other',
+      });
+      const other = await homeStorage.createReview(createReviewInput('A', { trackId: kept.id }));
+      home.prepare("UPDATE reviews SET track_id = ? WHERE id = 'review-1'").run(id);
+      const closed = await homeStorage.createReview(
+        createReviewInput('A', { trackId: id, status: 'closed' }),
+      );
+      const main = await homeStorage.createReview(createReviewInput('A'));
+      await applier.apply(await build('attach'), full);
+      await hostStorage.deleteTrack(id);
+
+      const replica = await build('live', hostBuilder);
+      expect(replica.tables).not.toHaveProperty('reviews');
+      await homeApplier.apply(replica, live);
+
+      expect(await homeStorage.listTracks('A')).toEqual([kept]);
+      expect(await homeStorage.getActiveReview('A', kept.id)).toMatchObject(other);
+      for (const reviewId of ['review-1', closed.id]) {
+        expect(await homeStorage.getReview(reviewId)).toMatchObject({
+          status: 'closed',
+          trackId: null,
+        });
+      }
+      expect(await homeStorage.getActiveReview('A', null)).toMatchObject(main);
+      expect(home.prepare('SELECT review_id FROM review_comments').all()).toEqual([
+        { review_id: 'review-1' },
+      ]);
+    });
+
+    it('applies the first live pull of a track and assigns its owner after its agent', async () => {
+      await applier.apply(await build('attach'), full);
+      const { id } = await hostStorage.createTrack(trackData);
+      const owner = await hostStorage.createAgent({
+        projectId: 'A',
+        trackId: id,
+        profileId: 'profile-a',
+        providerConfigId: 'profile-a-config',
+        name: 'Track owner',
+      });
+      await hostStorage.updateTrack(id, { ownerAgentId: owner.id });
+      host.prepare("UPDATE epics SET track_id = ? WHERE id = 'epic-1'").run(id);
+
+      const replica = await build('live', hostBuilder);
+      expect(replica.tables).not.toHaveProperty('teams');
+      await homeApplier.apply(replica, live);
+      expect(await homeStorage.getTrack(id)).toMatchObject({ ownerAgentId: owner.id });
+      expect(await homeStorage.getAgent(owner.id)).toMatchObject({ trackId: id });
+      expect(await homeStorage.getEpic('epic-1')).toMatchObject({ trackId: id });
+    });
+
+    it('replaces a track using the same slug, cascades its teams, and keeps omitted epics', async () => {
+      const { id } = await homeStorage.createTrack(trackData);
+      home.prepare("UPDATE agents SET track_id = ? WHERE id = 'agent-2'").run(id);
+      await homeStorage.updateTrack(id, { ownerAgentId: 'agent-2' });
+      home.prepare("UPDATE teams SET track_id = ? WHERE id = 'team-1'").run(id);
+      home.prepare("UPDATE epics SET track_id = ? WHERE id = 'epic-1'").run(id);
+      await applier.apply(await build('attach'), full);
+
+      await expect(hostStorage.deleteTrack(id)).rejects.toThrow('FOREIGN KEY');
+      host.prepare("DELETE FROM agents WHERE id = 'agent-2'").run();
+      expect(await hostStorage.getTrack(id)).toMatchObject({ ownerAgentId: null });
+      await hostStorage.deleteTrack(id);
+      const replacement = await hostStorage.createTrack({ ...trackData, slug: 'FEATURE' });
+      const feed = await hostBuilder.build({
+        projectIds: ['A'],
+        scope: 'live',
+        changedSince: '9999-12-31T00:00:00.000Z',
+      });
+      if (!feed.ok) throw new Error(JSON.stringify(feed.errors));
+      expect(feed.replica.tables.epics).toEqual([]);
+      await homeApplier.apply(feed.replica, live);
+
+      expect(await homeStorage.listTracks('A')).toEqual([replacement]);
+      expect(count(home, "SELECT 1 FROM agents WHERE id = 'agent-2'")).toBe(0);
+      expect(count(home, "SELECT 1 FROM teams WHERE id = 'team-1'")).toBe(0);
+      expect(await homeStorage.getEpic('epic-1')).toMatchObject({ trackId: null });
+    });
+
+    it('does not reassign history to a Main agent with the same name when pruning a track agent', async () => {
+      const { id } = await homeStorage.createTrack(trackData);
+      home
+        .prepare("UPDATE agents SET track_id = ?, name = 'Agent agent-1' WHERE id = 'agent-2'")
+        .run(id);
+      homeSeed.insert('sessions', {
+        id: 'track-history',
+        agent_id: 'agent-2',
+        status: 'stopped',
+        started_at: T,
+        ended_at: T,
+        ...stamps,
+      });
+      await applier.apply(await build('attach'), full);
+      host.exec(
+        "DELETE FROM sessions WHERE id = 'track-history'; DELETE FROM agents WHERE id = 'agent-2';",
+      );
+
+      await homeApplier.apply(await build('live', hostBuilder), live);
+
+      expect(
+        home.prepare("SELECT agent_id FROM sessions WHERE id = 'track-history'").get(),
+      ).toBeUndefined();
+    });
+
+    it('accepts a legacy replica that omits the track table and columns', async () => {
+      const legacy = await build('attach');
+      delete legacy.tables.tracks;
+      for (const row of [
+        ...legacy.tables.agents,
+        ...legacy.tables.teams,
+        ...legacy.tables.epics,
+        ...legacy.tables.reviews,
+      ]) {
+        delete row.track_id;
+      }
+
+      await applier.apply(legacy, full);
+      expect(await build('attach', hostBuilder)).toMatchObject({
+        tables: {
+          tracks: [],
+          reviews: [expect.objectContaining({ id: 'review-1', track_id: null })],
+          agents: [
+            expect.objectContaining({ id: 'agent-1', track_id: null }),
+            expect.objectContaining({ id: 'agent-2', track_id: null }),
+          ],
+          teams: [expect.objectContaining({ id: 'team-1', track_id: null })],
+          epics: [
+            expect.objectContaining({ id: 'epic-1', track_id: null }),
+            expect.objectContaining({ id: 'epic-2', track_id: null }),
+          ],
+        },
+      });
+    });
   });
 
   describe('project settings slices', () => {

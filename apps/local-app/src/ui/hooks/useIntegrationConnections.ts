@@ -112,9 +112,11 @@ export async function throwIntegrationApiError(response: Response): Promise<neve
 export function useIntegrationConnections({
   projectId,
   enabled = true,
+  verifyOnEntry = false,
 }: {
   projectId: string | null;
   enabled?: boolean;
+  verifyOnEntry?: boolean;
 }) {
   const apiFetch = useFetchFactory();
   const queryClient = useQueryClient();
@@ -133,7 +135,7 @@ export function useIntegrationConnections({
       }
       return response.json() as Promise<IntegrationConnectionList>;
     },
-    staleTime: 30_000,
+    staleTime: verifyOnEntry ? 0 : 30_000,
     enabled: admitted,
   });
 
@@ -250,7 +252,11 @@ export function useIntegrationConnections({
   return {
     connections: admitted ? (query.data?.items ?? []) : [],
     isLoading: admitted && query.isLoading,
+    isFetching: admitted && query.isFetching,
     error: admitted ? query.error : null,
+    refetch: () => {
+      if (admitted) void query.refetch();
+    },
     replaceConnection: (input: ReplaceIntegrationConnectionInput) => {
       const mutationProjectId = requireAdmittedProject();
       return replaceMutation.mutateAsync({

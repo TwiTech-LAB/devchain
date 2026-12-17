@@ -7,9 +7,12 @@ import {
   type ViewportBody,
   type ViewportScreen,
 } from '@devchain/shared';
-import { ActiveSessionLookup } from '../../sessions/services/active-session-lookup.service';
+import {
+  ActiveSessionLookup,
+  assertSessionInProject,
+} from '../../sessions/services/active-session-lookup.service';
 import { TerminalViewportFacade } from '../../terminal/services/terminal-viewport/terminal-viewport.facade';
-import { AppError, ForbiddenError, NotFoundError } from '../../../common/errors/error-types';
+import { AppError, ForbiddenError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
 import { STORAGE_SERVICE, type ProjectStorage } from '../../storage/interfaces/storage.interface';
 import { PairedDeviceWorkspaceAccessService } from '../../e2ee/services/paired-device-workspace-access.service';
@@ -119,7 +122,7 @@ export class ViewportStreamerService implements OnModuleInit, OnModuleDestroy {
     const ownerKid = cryptoCtx?.senderKid ?? null;
 
     // SOURCE-SIDE auth: the session must belong to the requested project BEFORE streaming.
-    await this.assertSessionInProject(sessionId, projectId);
+    await assertSessionInProject(this.activeSessions, sessionId, projectId);
     const project = await this.storage.getProject(projectId);
     const mode = await this.workspaceMode.getSnapshot();
     if ((mode.multiWorkspaceMode || mode.failClosedPending) && !ownerKid) {
@@ -405,25 +408,6 @@ export class ViewportStreamerService implements OnModuleInit, OnModuleDestroy {
     if (!access.workspaceIds.includes(workspaceId)) {
       throw new ForbiddenError('This paired device cannot access the project workspace', {
         code: 'WORKSPACE_ACCESS_DENIED',
-      });
-    }
-  }
-
-  /**
-   * Enforce `session → agent → project` ownership before streaming. Mirrors
-   * `MobileChatRpcService.assertSessionInProject`: unknown → NotFoundError, cross-project →
-   * ForbiddenError (`SESSION_PROJECT_MISMATCH`).
-   */
-  private async assertSessionInProject(sessionId: string, projectId: string): Promise<void> {
-    const scope = await this.activeSessions.getSessionProjectScope(sessionId);
-    if (!scope) {
-      throw new NotFoundError('Session', sessionId);
-    }
-    if (scope.projectId !== projectId) {
-      throw new ForbiddenError('Session does not belong to the requested project', {
-        code: 'SESSION_PROJECT_MISMATCH',
-        sessionId,
-        projectId,
       });
     }
   }

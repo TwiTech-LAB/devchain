@@ -9,6 +9,7 @@ import {
   Post,
   Body,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { StorageService, STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { McpProviderRegistrationService } from '../services/mcp-provider-registration.service';
@@ -85,6 +86,12 @@ export class ProviderModelsController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'providers.list-models',
+    summary: 'List the saved model choices for a provider.',
+    effect: 'read',
+    routing: 'instance',
+  })
   async listProviderModels(@Param('id') providerId: string) {
     logger.info({ providerId }, 'GET /api/providers/:id/models');
     await this.storage.getProvider(providerId);
@@ -92,6 +99,13 @@ export class ProviderModelsController {
   }
 
   @Post()
+  @ApiContract({
+    id: 'providers.add-models',
+    summary: 'Add one model or an ordered batch of models to a provider.',
+    effect: 'write',
+    routing: 'instance',
+    body: ProviderModelCreateRequestSchema,
+  })
   async createProviderModel(@Param('id') providerId: string, @Body() body: unknown) {
     logger.info({ providerId }, 'POST /api/providers/:id/models');
     await this.storage.getProvider(providerId);
@@ -121,6 +135,12 @@ export class ProviderModelsController {
   }
 
   @Delete(':modelId')
+  @ApiContract({
+    id: 'providers.delete-model',
+    summary: 'Delete a saved model choice from a provider.',
+    effect: 'destructive',
+    routing: 'instance',
+  })
   async deleteProviderModel(@Param('id') providerId: string, @Param('modelId') modelId: string) {
     logger.info({ providerId, modelId }, 'DELETE /api/providers/:id/models/:modelId');
     await this.storage.getProvider(providerId);
@@ -135,6 +155,12 @@ export class ProviderModelsController {
   }
 
   @Post('discover')
+  @ApiContract({
+    id: 'providers.discover-models',
+    summary: 'Run the OpenCode, Antigravity, or Devin CLI and save the models it discovers.',
+    effect: 'write',
+    routing: 'instance',
+  })
   async discoverProviderModels(@Param('id') providerId: string) {
     logger.info({ providerId }, 'POST /api/providers/:id/models/discover');
     const provider = await this.storage.getProvider(providerId);

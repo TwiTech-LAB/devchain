@@ -234,6 +234,7 @@ function assembleProjectReplica<S extends ProjectReplicaScope>(
     providers,
     agent_profiles: profiles,
     profile_provider_configs: configs,
+    tracks: source.tracks,
     agents: source.agents,
     epics: source.epics,
     epic_tags: source.epic_tags,

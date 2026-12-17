@@ -65,6 +65,7 @@ describe('ProfilesController', () => {
   const baseAgent: Agent = {
     id: 'agent-1',
     projectId: 'project-1',
+    trackId: null,
     isProjectOwner: false,
     disabled: false,
     profileId: 'profile-1',

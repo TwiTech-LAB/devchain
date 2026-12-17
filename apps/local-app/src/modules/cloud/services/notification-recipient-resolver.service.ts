@@ -4,7 +4,9 @@ import { E2eeDeviceStoreService } from '../../e2ee/services/e2ee-device-store.se
 import {
   PairedDeviceWorkspaceAccessService,
   canAccessWorkspace,
+  canApproveOperatorHelpers,
 } from '../../e2ee/services/paired-device-workspace-access.service';
+import type { WorkspaceModeSnapshot } from '../../workspaces/services/workspace-mode-control';
 
 /**
  * Event-time notification recipient resolution.
@@ -48,6 +50,16 @@ export class NotificationRecipientResolverService {
       if (!device.notificationRoutingKid) continue;
       if (deviceKids && !deviceKids.has(device.kid)) continue;
       if (canAccessWorkspace(this.deviceAccess.getAccess(device.kid), workspaceId)) {
+        routingKids.add(device.notificationRoutingKid);
+      }
+    }
+    return [...routingKids];
+  }
+
+  resolveHelperApproverRoutingKids(mode: WorkspaceModeSnapshot): string[] {
+    const routingKids = new Set<string>();
+    for (const device of this.deviceStore.list()) {
+      if (device.notificationRoutingKid && canApproveOperatorHelpers(device, mode)) {
         routingKids.add(device.notificationRoutingKid);
       }
     }

@@ -1,7 +1,7 @@
 // Unit tests with real temporary files are the cheapest layer that detects symlink and atomic-write failures.
 import { Test } from '@nestjs/testing';
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { Readable, PassThrough } from 'node:stream';
 import { ConflictError, ValidationError } from '../../../common/errors/error-types';
@@ -15,6 +15,7 @@ import {
   seedReplicaSource,
   T,
 } from '../replica/__fixtures__/replica-seed';
+import { encodeClaudeProjectPath } from '../../session-reader/adapters/claude-session-reader.adapter';
 import { TranscriptFilesService } from './transcript-files.service';
 import type { TranscriptFile } from './transcript-transfer.dto';
 
@@ -94,21 +95,43 @@ describe('TranscriptFilesService', () => {
       name: `claude (${shape})`,
       provider: 'claude' as const,
       claudeOutput,
+      inTrack: false,
+    })),
+    ...(['codex', 'claude'] as const).map((provider) => ({
+      name: provider + ' in a released track',
+      provider,
+      inTrack: true,
+      claudeOutput: claudeOutputRecords['structured Bash result'],
     })),
     {
       name: 'codex',
+      inTrack: false,
       provider: 'codex' as const,
       claudeOutput: claudeOutputRecords['structured Bash result'],
     },
   ])(
     'carries $name save-point and child dependencies after the source rows are deleted',
-    async ({ provider, claudeOutput }) => {
+    async ({ provider, claudeOutput, inTrack }) => {
       const { db, sqlite } = createReplicaDb();
       try {
         seedReplicaSource(sqlite);
-        const workspace = '/project';
+        const workspace = inTrack ? join(homedir(), '.devchain/worktrees/A/topic') : '/project';
+        const encoded = encodeClaudeProjectPath(workspace);
+        if (inTrack)
+          replicaSeeder(sqlite).insert('tracks', {
+            id: 'track',
+            project_id: 'A',
+            name: 'Topic',
+            slug: 'topic',
+            branch: 'devchain/topic',
+            base_branch: 'main',
+            base_sha: 'a'.repeat(40),
+            status: 'active',
+            created_at: T,
+            updated_at: T,
+          });
         const otherWorkspace = '/project-other';
-        sqlite.prepare("UPDATE projects SET root_path = ? WHERE id = 'A'").run(workspace);
+        sqlite.prepare("UPDATE projects SET root_path = ? WHERE id = 'A'").run('/project');
         sqlite.prepare("UPDATE projects SET root_path = ? WHERE id = 'B'").run(otherWorkspace);
         const files = new TranscriptFilesService(validator, db);
         const sourceId = uuid;
@@ -121,14 +144,14 @@ describe('TranscriptFilesService', () => {
           path:
             provider === 'codex'
               ? `2026/09/26/rollout-2026-09-26T12-00-00-${id}.jsonl`
-              : `-project/${id}.jsonl`,
+              : `${encoded}/${id}.jsonl`,
         });
         const source = transcript(sourceId);
         const save = transcript(saveId);
         const child = transcript(childId);
         const tool: TranscriptFile = {
           provider: 'claude',
-          path: `-project/${sourceId}/tool-results/output.txt`,
+          path: `${encoded}/${sourceId}/tool-results/output.txt`,
         };
         const codexMeta = (id: string, base?: string, cwd = workspace) => ({
           type: 'session_meta',
@@ -160,7 +183,7 @@ describe('TranscriptFilesService', () => {
         if (provider === 'claude') {
           await put(tool, 'retained tool result');
           await put(
-            { provider, path: `-project/${sourceId}/tool-results/unreferenced.txt` },
+            { provider, path: `${encoded}/${sourceId}/tool-results/unreferenced.txt` },
             'unreferenced tool result',
           );
           await put(source, claudeOutput(files.path(tool)));

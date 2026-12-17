@@ -1,5 +1,6 @@
-import { ForbiddenException, Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { STORAGE_SERVICE, type AgentStorage } from '../../storage/interfaces/storage.interface';
+import { agentProjectMismatch } from '../../storage/models/agent-errors';
 import {
   SessionRowStore,
   type SessionListScope,
@@ -25,7 +26,9 @@ export class SessionTreeService {
     scope: SessionListScope = 'agent',
   ): Promise<SessionTreeResponseDto> {
     const agent = await this.storage.getAgent(agentId);
-    if (agent.projectId !== projectId) throw new ForbiddenException('PROJECT_MISMATCH');
+    if (agent.projectId !== projectId) {
+      throw agentProjectMismatch(agentId, projectId, 'PROJECT_MISMATCH');
+    }
 
     const savePoints = await this.conversationCopy.getAvailability(agent, projectId);
     const { rows, total, next } = this.sessionRows.getSessionTreePage(

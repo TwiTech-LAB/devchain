@@ -2,10 +2,10 @@ import { GuestsService } from './guests.service';
 import { StorageService } from '../../storage/interfaces/storage.interface';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
 import { EventsService } from '../../events/services/events.service';
-import { ValidationError, ConflictError, NotFoundError } from '../../../common/errors/error-types';
+import { ValidationError, ConflictError } from '../../../common/errors/error-types';
 import { GUEST_SANDBOX_PROJECT_NAME, GUEST_SANDBOX_ROOT_PATH } from '../constants';
 import type { Guest } from '../../storage/models/domain.models';
-import { createMockProject, createMockAgent } from '../../../../test/factories';
+import { createMockProject } from '../../../../test/factories';
 
 describe('GuestsService', () => {
   let guestsService: GuestsService;
@@ -20,14 +20,17 @@ describe('GuestsService', () => {
       | 'getGuest'
       | 'getGuestByName'
       | 'getGuestByTmuxSessionId'
+      | 'getGuestRegistration'
       | 'listGuests'
       | 'listAllGuests'
       | 'deleteGuest'
       | 'updateGuestLastSeen'
-      | 'getAgentByName'
+      | 'hasAgentName'
     >
   >;
-  let mockTerminalIO: jest.Mocked<Pick<TerminalIOService, 'sessionExists' | 'getSessionCwd'>>;
+  let mockTerminalIO: jest.Mocked<
+    Pick<TerminalIOService, 'getGuestSessionIdentity' | 'getSessionCwd'>
+  >;
   let mockEventsService: jest.Mocked<Pick<EventsService, 'publish'>>;
 
   beforeEach(() => {
@@ -40,15 +43,16 @@ describe('GuestsService', () => {
       getGuest: jest.fn(),
       getGuestByName: jest.fn(),
       getGuestByTmuxSessionId: jest.fn(),
+      getGuestRegistration: jest.fn(),
       listGuests: jest.fn(),
       listAllGuests: jest.fn(),
       deleteGuest: jest.fn(),
       updateGuestLastSeen: jest.fn(),
-      getAgentByName: jest.fn(),
+      hasAgentName: jest.fn(),
     };
 
     mockTerminalIO = {
-      sessionExists: jest.fn(),
+      getGuestSessionIdentity: jest.fn(),
       getSessionCwd: jest.fn(),
     };
 
@@ -147,39 +151,68 @@ describe('GuestsService', () => {
     };
 
     it('should successfully register a guest with matching project', async () => {
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(true);
+      mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('123 $0 1700000000');
       mockStorage.getGuestByTmuxSessionId!.mockResolvedValueOnce(null);
       mockTerminalIO.getSessionCwd!.mockResolvedValueOnce('/home/user/project/src');
       mockStorage.findProjectContainingPath!.mockResolvedValueOnce(mockProject);
-      mockStorage.getAgentByName!.mockRejectedValueOnce(new NotFoundError('Agent', 'TestGuest'));
+      mockStorage.hasAgentName!.mockResolvedValueOnce(false);
       mockStorage.getGuestByName!.mockResolvedValueOnce(null);
       mockStorage.createGuest!.mockResolvedValueOnce(mockGuest);
       mockEventsService.publish.mockResolvedValueOnce('event-id');
 
-      const result = await guestsService.register(mockRegisterDto);
+      const result = await guestsService.register({
+        ...mockRegisterDto,
+        sessionIdentity: '456 $8 1999999999',
+      } as typeof mockRegisterDto);
 
+      expect(mockStorage.createGuest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: mockProject.id,
+          tmuxSessionId: mockRegisterDto.tmuxSessionId,
+        }),
+        '123 $0 1700000000',
+        undefined,
+      );
+      expect(mockTerminalIO.getSessionCwd).toHaveBeenCalledWith(
+        { name: mockRegisterDto.tmuxSessionId },
+        '123 $0 1700000000',
+      );
       expect(result).toEqual({
         guestId: 'guest-1',
         projectId: 'project-1',
         projectName: mockProject.name,
         isSandbox: false,
       });
-      expect(mockEventsService.publish).toHaveBeenCalledWith(
-        'guest.registered',
-        expect.any(Object),
-      );
+      expect(mockEventsService.publish).toHaveBeenCalledWith('guest.registered', {
+        guestId: mockGuest.id,
+        projectId: mockGuest.projectId,
+        name: mockGuest.name,
+        tmuxSessionId: mockGuest.tmuxSessionId,
+        isSandbox: false,
+      });
+    });
+
+    it('refuses a session replaced during project discovery before creating either record', async () => {
+      mockTerminalIO.getGuestSessionIdentity
+        .mockResolvedValueOnce('123 $0 1700000000')
+        .mockResolvedValueOnce('124 $0 1700000000');
+      mockTerminalIO.getSessionCwd.mockResolvedValueOnce('/tmp/project');
+      mockStorage.findProjectContainingPath.mockResolvedValueOnce(mockProject);
+      await expect(guestsService.register(mockRegisterDto)).rejects.toBeInstanceOf(ValidationError);
+      expect(mockStorage.createGuest).not.toHaveBeenCalled();
+      expect(mockEventsService.publish).not.toHaveBeenCalled();
     });
 
     it('should register guest with sandbox when no matching project', async () => {
       const mockSandbox = createMockProject({ id: 'sandbox-id', name: GUEST_SANDBOX_PROJECT_NAME });
 
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(true);
+      mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('123 $0 1700000000');
       mockStorage.getGuestByTmuxSessionId!.mockResolvedValueOnce(null);
       mockTerminalIO.getSessionCwd!.mockResolvedValueOnce('/tmp/random');
       mockStorage.findProjectContainingPath!.mockResolvedValueOnce(null);
       mockStorage.getProjectByRootPath!.mockResolvedValueOnce(null);
       mockStorage.createProject!.mockResolvedValueOnce(mockSandbox);
-      mockStorage.getAgentByName!.mockRejectedValueOnce(new NotFoundError('Agent', 'TestGuest'));
+      mockStorage.hasAgentName!.mockResolvedValueOnce(false);
       mockStorage.getGuestByName!.mockResolvedValueOnce(null);
       mockStorage.createGuest!.mockResolvedValueOnce({ ...mockGuest, projectId: 'sandbox-id' });
       mockEventsService.publish.mockResolvedValueOnce('event-id');
@@ -191,20 +224,96 @@ describe('GuestsService', () => {
     });
 
     it('should throw ValidationError if tmux session does not exist', async () => {
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(false);
+      mockTerminalIO.getGuestSessionIdentity.mockRejectedValueOnce(new Error('missing'));
 
       await expect(guestsService.register(mockRegisterDto)).rejects.toThrow(ValidationError);
     });
 
     it('should throw ConflictError if tmux session already registered', async () => {
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(true);
+      mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('123 $0 1700000000');
       mockStorage.getGuestByTmuxSessionId!.mockResolvedValueOnce(mockGuest);
+      mockStorage.getGuestRegistration.mockResolvedValue({
+        guest: mockGuest,
+        sessionIdentity: '123 $0 1700000000',
+        revision: 'original',
+      });
 
       await expect(guestsService.register(mockRegisterDto)).rejects.toThrow(ConflictError);
     });
 
+    it.each(['123 $1 1700000000', null])(
+      'replaces only the old guest after a committed explicit registration (%#)',
+      async (sessionIdentity) => {
+        const snapshot = { guest: mockGuest, sessionIdentity, revision: 'old' };
+        const fresh = { ...mockGuest, id: 'fresh' };
+        const monitor = { startMonitoring: jest.fn(), stopMonitoring: jest.fn() };
+        guestsService.setHealthServiceRef(monitor);
+        mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('123 $0 1700000000');
+        mockTerminalIO.getSessionCwd.mockResolvedValue('/tmp/project');
+        mockStorage.getGuestByTmuxSessionId.mockResolvedValue(mockGuest);
+        mockStorage.getGuestRegistration.mockResolvedValue(snapshot);
+        mockStorage.findProjectContainingPath.mockResolvedValue(mockProject);
+        mockStorage.getGuestByName.mockResolvedValue(mockGuest);
+        mockStorage.createGuest
+          .mockRejectedValueOnce(new Error('blocked'))
+          .mockResolvedValueOnce(fresh);
+        await expect(guestsService.register(mockRegisterDto)).rejects.toThrow('blocked');
+        expect(monitor.stopMonitoring).not.toHaveBeenCalled();
+        expect(monitor.startMonitoring).not.toHaveBeenCalled();
+        expect(mockEventsService.publish).not.toHaveBeenCalled();
+        mockEventsService.publish.mockRejectedValueOnce(new Error('unregister event failed'));
+        await expect(guestsService.register(mockRegisterDto)).resolves.toMatchObject({
+          guestId: fresh.id,
+        });
+        expect(mockStorage.createGuest).toHaveBeenLastCalledWith(
+          expect.objectContaining({ name: mockGuest.name }),
+          '123 $0 1700000000',
+          snapshot,
+        );
+        expect(monitor.stopMonitoring).toHaveBeenCalledWith(mockGuest.id);
+        expect(monitor.startMonitoring).toHaveBeenCalledWith(fresh);
+        expect(mockEventsService.publish.mock.calls.map(([event]) => event)).toEqual([
+          'guest.unregistered',
+          'guest.registered',
+        ]);
+      },
+    );
+
+    it.each(['agent', 'another guest'])(
+      'keeps a conflicting %s when replacing a stale registration',
+      async (conflict) => {
+        mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('124 $0 1700000000');
+        mockTerminalIO.getSessionCwd.mockResolvedValue('/tmp/project');
+        mockStorage.findProjectContainingPath.mockResolvedValue(mockProject);
+        mockStorage.getGuestByTmuxSessionId.mockResolvedValue(mockGuest);
+        mockStorage.getGuestRegistration.mockResolvedValue({
+          guest: mockGuest,
+          sessionIdentity: '123 $0 1700000000',
+          revision: 'old',
+        });
+        mockStorage.hasAgentName.mockResolvedValue(conflict === 'agent');
+        mockStorage.getGuestByName.mockResolvedValue({
+          ...mockGuest,
+          id: 'sibling',
+          tmuxSessionId: 'sibling',
+        });
+        await expect(guestsService.register(mockRegisterDto)).rejects.toBeInstanceOf(ConflictError);
+        expect(mockStorage.createGuest).not.toHaveBeenCalled();
+        expect(mockEventsService.publish).not.toHaveBeenCalled();
+      },
+    );
+
+    it('never treats a failed association read as unbound history', async () => {
+      mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('123 $0 1700000000');
+      mockStorage.getGuestByTmuxSessionId.mockResolvedValue(mockGuest);
+      mockStorage.getGuestRegistration.mockRejectedValue(new Error('unavailable'));
+      await expect(guestsService.register(mockRegisterDto)).rejects.toThrow();
+      expect(mockStorage.createGuest).not.toHaveBeenCalled();
+      expect(mockEventsService.publish).not.toHaveBeenCalled();
+    });
+
     it('should throw ValidationError if cannot get tmux cwd', async () => {
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(true);
+      mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('123 $0 1700000000');
       mockStorage.getGuestByTmuxSessionId!.mockResolvedValueOnce(null);
       mockTerminalIO.getSessionCwd!.mockResolvedValueOnce(null);
 
@@ -212,23 +321,22 @@ describe('GuestsService', () => {
     });
 
     it('should throw ConflictError if name already used by agent', async () => {
-      const existingAgent = createMockAgent({ id: 'agent-1', name: 'TestGuest' });
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(true);
+      mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('123 $0 1700000000');
       mockStorage.getGuestByTmuxSessionId!.mockResolvedValueOnce(null);
       mockTerminalIO.getSessionCwd!.mockResolvedValueOnce('/home/user/project/src');
       mockStorage.findProjectContainingPath!.mockResolvedValueOnce(mockProject);
-      mockStorage.getAgentByName!.mockResolvedValueOnce(existingAgent);
+      mockStorage.hasAgentName!.mockResolvedValueOnce(true);
 
       await expect(guestsService.register(mockRegisterDto)).rejects.toThrow(ConflictError);
     });
 
     it('should throw ConflictError if name already used by guest', async () => {
       const existingGuest: Partial<Guest> = { id: 'existing-guest', name: 'TestGuest' };
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(true);
+      mockTerminalIO.getGuestSessionIdentity.mockResolvedValue('123 $0 1700000000');
       mockStorage.getGuestByTmuxSessionId!.mockResolvedValueOnce(null);
       mockTerminalIO.getSessionCwd!.mockResolvedValueOnce('/home/user/project/src');
       mockStorage.findProjectContainingPath!.mockResolvedValueOnce(mockProject);
-      mockStorage.getAgentByName!.mockRejectedValueOnce(new NotFoundError('Agent', 'TestGuest'));
+      mockStorage.hasAgentName!.mockResolvedValueOnce(false);
       mockStorage.getGuestByName!.mockResolvedValueOnce(existingGuest as Guest);
 
       await expect(guestsService.register(mockRegisterDto)).rejects.toThrow(ConflictError);

@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseDevinAtif, extractAtifSessionId } from './devin-atif.parser';
+import { readTurnSteps } from '../adapters/utils/turn-steps';
 import type { PricingServiceInterface } from '../services/pricing.interface';
 import { PricingService } from '../services/pricing.service';
 import {
@@ -111,6 +112,31 @@ describe('parseDevinAtif', () => {
       expect.objectContaining({ toolCallId: 'call_84f5ab3d5bbab351', isError: false }),
     ]);
     expect(r.metrics.modelsUsed).toBeUndefined();
+  });
+
+  // An ATIF export records the combined MCP name in function_name.
+  it('labels an ATIF MCP call using its tool name', async () => {
+    const doc = JSON.stringify({
+      steps: [
+        { source: 'user', message: 'Find the review notes' },
+        {
+          source: 'agent',
+          tool_calls: [
+            {
+              tool_call_id: 'mcp-call',
+              function_name: 'mcp__review__lookup',
+              arguments: { path: '/work/private.txt' },
+            },
+          ],
+        },
+      ],
+    });
+    await withAtifFile(doc, async (filePath) => {
+      const { messages } = await parseDevinAtif(filePath);
+      expect(readTurnSteps(messages, 'devin')).toEqual([
+        { toolCallId: 'mcp-call', label: 'lookup' },
+      ]);
+    });
   });
 
   it('counts compaction markers, model switches and cache creation (synthetic)', async () => {

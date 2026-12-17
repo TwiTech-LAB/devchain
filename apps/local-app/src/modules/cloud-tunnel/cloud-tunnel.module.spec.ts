@@ -1,6 +1,7 @@
 import type { Provider } from '@nestjs/common';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import { Test, type TestingModule } from '@nestjs/testing';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { CloudSessionManagerService } from '../cloud/services/cloud-session-manager.service';
 import { RefreshGateService } from '../cloud/services/refresh-gate.service';
 import { InstanceLabelService } from '../cloud/services/instance-label.service';
@@ -8,9 +9,15 @@ import { E2eeKeypairService } from '../e2ee/services/e2ee-keypair.service';
 import { E2eeDeviceStoreService } from '../e2ee/services/e2ee-device-store.service';
 import { WorkspaceModeCoordinatorService } from '../workspaces/services/workspace-mode-coordinator.service';
 import { HostHelperService } from '../remotes/host/host-helper.service';
+import { HostOperatorPublicSettingsService } from '../remotes/host/host-operator-public-settings.service';
 import { CloudTunnelModule } from './cloud-tunnel.module';
 import { TunnelEventForwarderService } from './services/tunnel-event-forwarder.service';
 import { TunnelClientService } from './services/tunnel-client.service';
+import { TunnelProgressReadService } from './services/tunnel-progress-read.service';
+import { TunnelOperatorService } from './services/tunnel-operator.service';
+import { OperatorMcpAccessService } from '../operator-mcp/operator-mcp-access.service';
+import { OperatorMcpTunnelStatus } from '../operator-mcp/operator-mcp-tunnel-status';
+import { OperatorPublicLinkService } from '../operator-mcp/operator-public-link.service';
 import { TunnelHandlerService } from './services/tunnel-handler.service';
 import { TunnelKeypairService } from './services/tunnel-keypair.service';
 import {
@@ -91,6 +98,27 @@ describe('CloudTunnelModule', () => {
           },
         },
         { provide: TunnelHandlerService, useValue: {} },
+        { provide: TunnelProgressReadService, useValue: {} },
+        { provide: TunnelOperatorService, useValue: {} },
+        { provide: OperatorMcpAccessService, useValue: { isProgressEnabled: () => false } },
+        OperatorMcpTunnelStatus,
+        {
+          provide: OperatorPublicLinkService,
+          useValue: {
+            read: () => ({
+              publicEnabled: false,
+              tokenAccessEnabled: false,
+              linkHash: null,
+              version: 'a'.repeat(64),
+              members: [],
+            }),
+          },
+        },
+        { provide: EventEmitter2, useValue: new EventEmitter2() },
+        {
+          provide: HostOperatorPublicSettingsService,
+          useValue: { getSnapshot: () => null },
+        },
         {
           provide: WorkspaceModeCoordinatorService,
           useValue: {

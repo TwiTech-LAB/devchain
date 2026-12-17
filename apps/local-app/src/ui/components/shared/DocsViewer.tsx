@@ -20,6 +20,8 @@ export interface DocsViewerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   slug: string;
+  onKeyDown?: React.KeyboardEventHandler<HTMLDivElement>;
+  onCloseAutoFocus?: (event: Event) => void;
 }
 
 /**
@@ -41,12 +43,22 @@ function DocNotFound({ slug }: { slug: string }) {
  * Displays documentation content in a full-screen modal dialog.
  * Uses the docs registry to look up content by slug.
  */
-export function DocsViewer({ open, onOpenChange, slug }: DocsViewerProps) {
+export function DocsViewer({
+  open,
+  onOpenChange,
+  slug,
+  onKeyDown,
+  onCloseAutoFocus,
+}: DocsViewerProps) {
   const doc = getDocBySlug(slug);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col">
+      <DialogContent
+        onKeyDown={onKeyDown}
+        onCloseAutoFocus={onCloseAutoFocus}
+        className="max-w-4xl max-h-[90vh] flex flex-col"
+      >
         {doc ? (
           <>
             <DialogHeader className="shrink-0">

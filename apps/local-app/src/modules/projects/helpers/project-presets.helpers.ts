@@ -118,7 +118,9 @@ function* loadPresetTeamLookups(
   projectId: string,
   deps: PresetReader,
 ): SectionProgram<{ teamIds: Map<string, string>; profileIds: Map<string, string> }> {
-  const teams = yield* sectionResult(deps.teamsService.listTeams(projectId, ALL_PROJECT_ROWS));
+  const teams = yield* sectionResult(
+    deps.teamsService.listTeams(projectId, 'main', ALL_PROJECT_ROWS),
+  );
   const profiles = yield* sectionResult(
     deps.storage.listAgentProfiles({ projectId, ...ALL_PROJECT_ROWS }),
   );
@@ -180,7 +182,7 @@ export async function doesProjectMatchPresetWithHelper(
   preset: Pick<ProjectPreset, 'agentConfigs' | 'teamConfigs'>,
   deps: PresetMatchDeps,
 ): Promise<boolean> {
-  const agentsRes = await deps.storage.listAgents(projectId, { limit: 1000, offset: 0 });
+  const agentsRes = await deps.storage.listAgents(projectId, 'main', { limit: 1000, offset: 0 });
   const agentsByName = new Map(agentsRes.items.map((agent) => [presetNameKey(agent.name), agent]));
 
   const uniqueProviderConfigIds = new Set<string>();
@@ -286,7 +288,7 @@ function* planAgentUpdates(
   const warnings: string[] = [];
   const updates: PlannedAgentUpdate[] = [];
 
-  const agentsRes = yield* sectionResult(storage.listAgents(projectId, ALL_PROJECT_ROWS));
+  const agentsRes = yield* sectionResult(storage.listAgents(projectId, 'main', ALL_PROJECT_ROWS));
   const agentNameToId = nameMaps?.agentNameToId ?? buildNameToIdMap(agentsRes.items);
   const configLookupMap =
     nameMaps?.configLookupMap ?? (yield* buildProjectConfigLookupMap(projectId, storage));

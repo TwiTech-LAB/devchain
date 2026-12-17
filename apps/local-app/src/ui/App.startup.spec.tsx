@@ -135,6 +135,16 @@ jest.mock('./lib/preflight', () => ({
   }),
 }));
 
+function renderAt(queryClient: QueryClient, initialEntry: string) {
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <App />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
 describe('App startup routing', () => {
   let queryClient: QueryClient;
   let runtimeMode: 'main' | 'normal';
@@ -217,78 +227,51 @@ describe('App startup routing', () => {
     jest.clearAllMocks();
   });
 
-  it('starts on Projects without first-run or mode-selection prompts', async () => {
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/']}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    {
+  it.each(['/', '/projects/', '/Projects'])(
+    'opens %s on Projects without first-run or mode-selection prompts',
+    async (path) => {
+      renderAt(queryClient, path);
       await waitFor(() => {
-        // App should redirect from '/' to '/projects'
-        // Check for Projects page content (heading or key element)
-        const heading = screen.queryByRole('heading', { name: /projects/i });
-        expect(heading).toBeInTheDocument();
+        expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Projects');
+        expect(screen.getByRole('link', { name: 'Projects', current: 'page' })).toBeInTheDocument();
+        expect(screen.getByRole('textbox', { name: 'Search projects' })).toBeInTheDocument();
       });
       expect(screen.queryByText(/choose your instance mode/i)).not.toBeInTheDocument();
       expect(screen.queryByText(/local mode/i)).not.toBeInTheDocument();
       expect(screen.queryByText(/cloud mode/i)).not.toBeInTheDocument();
-    }
-    {
-      await waitFor(() => {
-        expect(screen.queryByText(/welcome to devchain/i)).not.toBeInTheDocument();
-      });
-    }
-    {
-      await waitFor(() => {
-        // Look for the Projects heading which is rendered by ProjectsPage
-        const projectsHeading = screen.queryByRole('heading', { name: /projects/i });
-        expect(projectsHeading).toBeInTheDocument();
-      });
-    }
+      expect(screen.queryByText(/welcome to devchain/i)).not.toBeInTheDocument();
+    },
+  );
+
+  // App routing owns the runtime gate and the error page shown in the shell.
+  it('keeps the 404 as the only top-level heading when Cloud is disabled', async () => {
+    renderAt(queryClient, '/cloud?section=notifications');
+
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1 })).toHaveAccessibleName('404');
   });
 
   it('should keep /chat accessible in main mode', async () => {
     runtimeMode = 'main';
 
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/chat']}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    renderAt(queryClient, '/Chat/');
 
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: 'Chat Page' })).toBeInTheDocument();
-    });
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Chat Page' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Chat' })).toBeInTheDocument();
   });
 
   it('should keep /reviews and /reviews/:id accessible in main mode', async () => {
     runtimeMode = 'main';
 
-    const reviewsRender = render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/reviews']}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    const reviewsRender = renderAt(queryClient, '/reviews');
 
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: 'Reviews Page' })).toBeInTheDocument();
-    });
+    expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Reviews Page' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Reviews' })).toBeInTheDocument();
 
     reviewsRender.unmount();
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/reviews/review-1']}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    renderAt(queryClient, '/reviews/review-1');
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Review Detail Page' })).toBeInTheDocument();
@@ -296,26 +279,16 @@ describe('App startup routing', () => {
   });
 
   it('should render the not-found page for the retired /overview routes', async () => {
-    const overviewRender = render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/overview']}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    const overviewRender = renderAt(queryClient, '/overview');
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Page Not Found' })).toBeInTheDocument();
     });
 
+    expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('404');
+
     overviewRender.unmount();
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/overview?section=scope']}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    renderAt(queryClient, '/overview?section=scope');
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Page Not Found' })).toBeInTheDocument();
@@ -325,26 +298,14 @@ describe('App startup routing', () => {
   it('should keep /chat and /reviews accessible outside main mode', async () => {
     runtimeMode = 'normal';
 
-    const chatRender = render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/chat']}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    const chatRender = renderAt(queryClient, '/chat');
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Chat Page' })).toBeInTheDocument();
     });
 
     chatRender.unmount();
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={['/reviews']}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    renderAt(queryClient, '/reviews');
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Reviews Page' })).toBeInTheDocument();
@@ -465,18 +426,8 @@ describe('App board routes', () => {
     jest.clearAllMocks();
   });
 
-  function renderAt(initialEntry: string) {
-    return render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={[initialEntry]}>
-          <App />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-  }
-
   it('renders the native Board page on /board', async () => {
-    renderAt('/board');
+    renderAt(queryClient, '/board');
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Native Board Page' })).toBeInTheDocument();
@@ -489,7 +440,7 @@ describe('App board routes', () => {
   ])(
     'renders the external My Work page on %s without mounting the native board',
     async (path, heading) => {
-      renderAt(path);
+      renderAt(queryClient, path);
 
       await waitFor(() => {
         expect(screen.getByRole('heading', { name: heading })).toBeInTheDocument();
@@ -499,7 +450,7 @@ describe('App board routes', () => {
   );
 
   it('renders the external work-area route without mounting the native board', async () => {
-    renderAt('/board/clickup/space-901');
+    renderAt(queryClient, '/board/clickup/space-901');
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'ClickUp board' })).toBeInTheDocument();

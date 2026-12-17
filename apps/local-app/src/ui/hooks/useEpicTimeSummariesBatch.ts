@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { boardBatchOptions, useBoardBadges, type BoardBatchOptions } from './board/useBoardBadges';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { epicTimeQueryKeys, resolveEpicTimeZone } from '@/ui/lib/epic-time';
 
@@ -15,12 +16,11 @@ interface BatchTimeSummaryPayload {
  * rollups, a sub-Epic focal total stays self-only. A disabled caller
  * (passed `enabled: false`) issues no request, keys under the disabled cache
  * scope, and never sees active-scope cached data through any returned field.
- * A failed read leaves the map empty: time badges are decoration, never a
- * Board blocker.
+ * The Board retains overlapping records during a failed refresh.
  */
 export function useEpicTimeSummariesBatch(
   epicIds: readonly string[],
-  { enabled = true }: { enabled?: boolean } = {},
+  { enabled = true, board }: BoardBatchOptions = {},
 ): { totals: EpicTimeTotalsMap | undefined; query: ReturnType<typeof useQuery> } {
   const apiFetch = useFetchFactory();
   const admitted = enabled;
@@ -31,7 +31,7 @@ export function useEpicTimeSummariesBatch(
   const sortedIds = useMemo(() => [...new Set(epicIds)].sort(), [epicIds]);
 
   const query = useQuery({
-    queryKey: epicTimeQueryKeys.batch(sortedIds, timeZone, scope),
+    ...boardBatchOptions(epicTimeQueryKeys.batch(sortedIds, timeZone, scope), board),
     queryFn: async ({ signal }): Promise<EpicTimeTotalsMap> => {
       const response = await apiFetch('/api/epics/time-summary/batch', {
         method: 'POST',
@@ -59,5 +59,6 @@ export function useEpicTimeSummariesBatch(
   );
 
   // A disabled caller never sees an active-scope cache entry's data.
-  return { totals: admitted ? totals : undefined, query };
+  const badges = useBoardBadges(admitted ? board : undefined, sortedIds, query, totals);
+  return { totals: admitted ? badges : undefined, query };
 }

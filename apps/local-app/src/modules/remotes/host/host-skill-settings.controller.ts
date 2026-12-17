@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import {
   BadRequestException,
   Body,
@@ -19,6 +20,10 @@ import { hostRoutes } from '../contract/host-routes';
 import type { HostHandlerResponse } from '../contract/host-routes';
 
 @ApiTags('host')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Synchronizes skill settings and local source content between home and a VM.',
+})
 @Controller('api/host/skill-settings')
 export class HostSkillSettingsController {
   constructor(

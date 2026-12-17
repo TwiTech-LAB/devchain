@@ -1,9 +1,15 @@
-import type { Epic } from '@/ui/types/domain';
+import type { Agent, Epic } from '@/ui/types/domain';
 
 export interface BoardBulkEditRow {
   readonly epic: Epic;
   readonly statusId: string;
   readonly agentId: string | null;
+  readonly unavailableAgent?: string;
+}
+
+export interface BulkEditTrack {
+  readonly id: string | null;
+  readonly name: string;
 }
 
 export interface BoardBulkEditController {
@@ -13,7 +19,18 @@ export interface BoardBulkEditController {
   readonly isLoading: boolean;
   readonly isSubmitting: boolean;
   readonly canSubmit: boolean;
-  open(epic: Epic): void;
+  readonly selectionOnly: boolean;
+  readonly mixedTracks: boolean;
+  readonly track: {
+    options: readonly BulkEditTrack[];
+    selected: BulkEditTrack;
+    moving: boolean;
+    unavailable: boolean;
+    agents: readonly Pick<Agent, 'id' | 'name'>[];
+  } | null;
+  changeTrack(id: string | null): void;
+  refresh?: () => void;
+  open(target: Epic | Epic[]): void;
   close(): void;
   changeRow(epicId: string, field: 'statusId' | 'agentId', value: string | null): void;
   submit(): void;

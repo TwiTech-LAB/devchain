@@ -4,6 +4,7 @@ import { skillBindings } from './skill.bindings';
 import { agentBindings } from './agent.bindings';
 import { epicBindings } from './epic.bindings';
 import { recordBindings } from './record.bindings';
+import { questionBindings } from './question.bindings';
 import { chatBindings } from './chat.bindings';
 import { projectBindings } from './project.bindings';
 import { teamBindings } from './team.bindings';
@@ -20,6 +21,7 @@ export const allBindingGroups = Object.freeze([
   epicBindings,
   recordBindings,
   chatBindings,
+  questionBindings,
   projectBindings,
   teamBindings,
   reviewBindings,

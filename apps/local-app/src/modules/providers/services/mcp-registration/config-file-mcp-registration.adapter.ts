@@ -8,6 +8,7 @@ import { isConfigFileMcpCapable } from '../../adapters/capabilities';
 import type { ConfigFileMcpCapability } from '../../adapters/capabilities';
 import { addToGitExclude } from '../../../../common/git-exclude';
 import { parseJsonc, setJsoncValue } from '../../../../common/jsonc';
+import { installRelay, listWithSessionRelay, shouldUseSessionRelay } from './session-mcp-relay';
 import { ProcessExecutor } from '../../../terminal/services/process-executor/process-executor.port';
 import type {
   McpRegistrationAdapter,
@@ -93,6 +94,17 @@ export class ConfigFileMcpRegistrationAdapter implements McpRegistrationAdapter 
     if (config[rootKey] !== undefined && !isPlainRecord(config[rootKey])) {
       return invalidServerMapResult(provAdapter, rootKey);
     }
+    const current = config[rootKey];
+    if (
+      provAdapter.trackMcp?.registration === 'relay' &&
+      entry.key === 'devchain' &&
+      shouldUseSessionRelay(
+        isPlainRecord(current) ? current.devchain : undefined,
+        execOptions?.requireSessionRelay,
+      )
+    ) {
+      entry.value = await installRelay(options.endpoint);
+    }
     let output: string;
     if (provAdapter.configFileAllowsComments) {
       output = setJsoncValue(content ?? '{}\n', [rootKey, entry.key], entry.value);
@@ -136,7 +148,13 @@ export class ConfigFileMcpRegistrationAdapter implements McpRegistrationAdapter 
 
     try {
       const content = await readFile(configPath, 'utf-8');
-      const entries = provAdapter.parseProjectConfig(content);
+      let entries = provAdapter.parseProjectConfig(content);
+      if (provAdapter.trackMcp?.registration === 'relay') {
+        const config = parseConfigText(provAdapter, content);
+        const servers = isPlainRecord(config) ? config[serverMapKey(provAdapter)] : undefined;
+        const entry = isPlainRecord(servers) ? servers.devchain : undefined;
+        entries = await listWithSessionRelay(entries, entry, execOptions?.requireSessionRelay);
+      }
       return {
         success: true,
         message: `Read ${entries.length} MCP entry(ies) from ${provAdapter.configFileName}`,

@@ -18,6 +18,20 @@ const GUEST_ID = '00000000-0000-0000-0000-000000000006';
 const RECIPIENT_AGENT_ID = '00000000-0000-0000-0000-000000000007';
 const TEAM_ID = '00000000-0000-0000-0000-000000000008';
 const RECIPIENT_GUEST_ID = '00000000-0000-0000-0000-000000000009';
+const sessionIdentity = '100 $0 1700000000';
+const registeredGuest = {
+  id: RECIPIENT_GUEST_ID,
+  name: 'Guest-B',
+  projectId: PROJECT_ID,
+  tmuxSessionId: 'tmux-guest-b',
+};
+const guestTarget = expect.objectContaining({
+  guestId: RECIPIENT_GUEST_ID,
+  sessionIdentity,
+  projectId: PROJECT_ID,
+  tmuxSessionId: 'tmux-guest-b',
+  isCurrent: expect.any(Function),
+});
 
 function makeAgentCtx(): AgentSessionContext {
   return {
@@ -28,7 +42,7 @@ function makeAgentCtx(): AgentSessionContext {
       status: 'active',
       startedAt: '2024-01-01T00:00:00Z',
     },
-    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID },
+    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID, trackId: null },
     project: { id: PROJECT_ID, name: 'Test Project', rootPath: '/tmp/test' },
   };
 }
@@ -61,15 +75,13 @@ function makeCtx(
       }),
       getGuestByName: jest.fn().mockImplementation(async (_projectId: string, name: string) => {
         if (name === 'Guest-B') {
-          return {
-            id: RECIPIENT_GUEST_ID,
-            name: 'Guest-B',
-            projectId: PROJECT_ID,
-            tmuxSessionId: 'tmux-guest-b',
-          };
+          return { ...registeredGuest };
         }
         return null;
       }),
+      getGuestRegistration: jest
+        .fn()
+        .mockResolvedValue({ guest: { ...registeredGuest }, sessionIdentity, revision: 'initial' }),
       listAgents: jest.fn().mockResolvedValue({ items: [], total: 0 }),
       listGuests: jest.fn().mockResolvedValue([]),
     } as never,
@@ -258,6 +270,74 @@ describe('chat-tools handlers', () => {
       );
     });
 
+    it.each(['missing', 'corrupt', 'exception'])(
+      'never falls back to raw guest delivery after %s association evidence',
+      async (mode) => {
+        const deliverToGuest = jest.fn().mockResolvedValue({ delivered: true });
+        const ctx = makeCtx(null, {
+          agentMessageDelivery: {
+            deliverToGuest,
+            formatMessage: jest.fn(),
+          } as unknown as AgentMessageDeliveryService,
+        });
+        const read = ctx.storage.getGuestRegistration as jest.Mock;
+        if (mode === 'exception') read.mockRejectedValueOnce(new Error('private storage sentinel'));
+        else
+          read.mockResolvedValueOnce(
+            mode === 'missing' ? null : { guest: registeredGuest, sessionIdentity: 'bogus' },
+          );
+        const result = await handleSendMessage(ctx, {
+          sessionId: SESSION_ID,
+          recipientAgentNames: ['Guest-B'],
+          message: 'test',
+        });
+        expect(result).toMatchObject({
+          success: true,
+          data: {
+            queued: [
+              { name: 'Guest-B', type: 'guest', status: 'failed', error: 'Guest delivery failed' },
+            ],
+          },
+        });
+        expect(deliverToGuest).not.toHaveBeenCalled();
+        expect(JSON.stringify(result)).not.toContain('sentinel');
+      },
+    );
+
+    it('retains the selected session through last-seen changes but rejects a different association', async () => {
+      const deliverToGuest = jest.fn().mockResolvedValue({ delivered: true });
+      const ctx = makeCtx(null, {
+        agentMessageDelivery: {
+          deliverToGuest,
+          formatMessage: jest.fn(),
+        } as unknown as AgentMessageDeliveryService,
+      });
+      await handleSendMessage(ctx, {
+        sessionId: SESSION_ID,
+        recipientAgentNames: ['Guest-B'],
+        message: 'test',
+      });
+      const [registration] = deliverToGuest.mock.calls[0];
+      expect(Object.isFrozen(registration)).toBe(true);
+      expect(registration.sessionIdentity).toBe(sessionIdentity);
+      const read = ctx.storage.getGuestRegistration as jest.Mock;
+      read.mockResolvedValueOnce({
+        guest: { ...registeredGuest, lastSeenAt: 'later' },
+        revision: 'refreshed',
+        sessionIdentity,
+      });
+      await expect(registration.isCurrent()).resolves.toBe(true);
+      for (const identity of [
+        '200 $0 1700000000',
+        '100 $1 1700000000',
+        '100 $0 1700000001',
+        null,
+      ]) {
+        read.mockResolvedValueOnce({ guest: registeredGuest, sessionIdentity: identity });
+        await expect(registration.isCurrent()).resolves.toBe(false);
+      }
+    });
+
     it('classifies a mixed explicit route as a group while publishing only agent descriptors', async () => {
       const deliverAgentMessage = jest.fn().mockResolvedValue({
         status: 'delivered',
@@ -285,7 +365,7 @@ describe('chat-tools handlers', () => {
         expect.any(Object),
         { submitKeys: ['Enter'] },
       );
-      expect(deliverToGuest).toHaveBeenCalledWith('tmux-guest-b', 'formatted', ['Enter']);
+      expect(deliverToGuest).toHaveBeenCalledWith(guestTarget, 'formatted', ['Enter']);
     });
 
     it('keeps team-to-lead routing as a team group with only the lead descriptor', async () => {
@@ -372,30 +452,37 @@ describe('chat-tools handlers', () => {
       );
     });
 
-    it('makes no agent-message publication attempt for a guest-only route', async () => {
-      const deliverAgentMessage = jest.fn();
-      const deliver = jest.fn();
-      const deliverToGuest = jest.fn().mockResolvedValue({ delivered: true });
-      const ctx = makeCtx(null, {
-        agentMessageDelivery: {
-          deliverAgentMessage,
-          deliver,
-          deliverToGuest,
-          formatMessage: jest.fn().mockReturnValue('formatted'),
-        } as unknown as AgentMessageDeliveryService,
-      });
+    it.each([true, false])(
+      'keeps guest-only dispatch separate with delivered=%s',
+      async (delivered) => {
+        const deliverAgentMessage = jest.fn();
+        const deliver = jest.fn();
+        const deliverToGuest = jest.fn().mockResolvedValue({ delivered });
+        const ctx = makeCtx(null, {
+          agentMessageDelivery: {
+            deliverAgentMessage,
+            deliver,
+            deliverToGuest,
+            formatMessage: jest.fn().mockReturnValue('formatted'),
+          } as unknown as AgentMessageDeliveryService,
+        });
 
-      const result = await handleSendMessage(ctx, {
-        sessionId: SESSION_ID,
-        recipientAgentNames: ['Guest-B'],
-        message: 'hello',
-      });
+        const result = await handleSendMessage(ctx, {
+          sessionId: SESSION_ID,
+          recipientAgentNames: ['Guest-B'],
+          message: 'hello',
+        });
 
-      expect(result.success).toBe(true);
-      expect(deliverAgentMessage).not.toHaveBeenCalled();
-      expect(deliver).not.toHaveBeenCalled();
-      expect(deliverToGuest).toHaveBeenCalledTimes(1);
-    });
+        expect(result.success).toBe(true);
+        expect(deliverAgentMessage).not.toHaveBeenCalled();
+        expect(deliver).not.toHaveBeenCalled();
+        expect(deliverToGuest).toHaveBeenCalledTimes(1);
+        expect(deliverToGuest).toHaveBeenCalledWith(guestTarget, 'formatted', ['Enter']);
+        expect(result).toMatchObject({
+          data: { queued: [{ type: 'guest', status: delivered ? 'delivered' : 'failed' }] },
+        });
+      },
+    );
 
     it('keeps guest-sender delivery on the generic event-free path', async () => {
       const deliverAgentMessage = jest.fn();

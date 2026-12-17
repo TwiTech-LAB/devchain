@@ -51,6 +51,7 @@ export function toEpicDto(
   return {
     id: epic.id,
     projectId: epic.projectId,
+    ...(epic.trackId != null ? { trackId: epic.trackId } : {}),
     title: epic.title,
     statusId,
     statusName: status?.name,

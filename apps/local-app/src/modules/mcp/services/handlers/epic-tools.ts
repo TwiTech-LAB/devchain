@@ -70,7 +70,13 @@ import {
 } from './external-task-resolution';
 import type { ExternalTaskLinkInput } from '../../../storage/models/domain.models';
 import { resolveEpicId } from '../utils/resolve-epic-id';
-import { resolveSessionContext, getActorFromContext } from '../utils/session-context-helpers';
+import {
+  resolveSessionContext,
+  getActorFromContext,
+  getSessionTrackId,
+  getSessionTrackScope,
+  inSessionTrack,
+} from '../utils/session-context-helpers';
 import { resolveAgentNames } from '../utils/agent-name-resolver';
 import { requireProject } from '../utils/require-project';
 import {
@@ -194,29 +200,59 @@ function mapRelationError(error: unknown): McpResponse {
   throw error;
 }
 
-async function resolveFocalRelationEpic(
+function epicNotFound(epicId: string): McpResponse {
+  return {
+    success: false,
+    error: { code: 'EPIC_NOT_FOUND', message: `Epic ${epicId} was not found.` },
+  };
+}
+
+/** Loads the epic at `epicAddress` when it is in the project and in the caller's track. */
+async function loadEpicInSession(
   ctx: EpicToolContext,
   projectId: string,
   epicAddress: string,
-): Promise<McpResponse> {
-  const resolved = await resolveEpicId(ctx.storage, projectId, epicAddress);
+  sessionContext: SessionContext,
+): Promise<{ epic: Epic } | McpResponse> {
+  const resolved = await resolveEpicId(
+    ctx.storage,
+    projectId,
+    epicAddress,
+    getSessionTrackScope(sessionContext),
+  );
   if (!resolved.success) return resolved;
   const epicId = (resolved.data as { epicId: string }).epicId;
   try {
     const epic = await ctx.storage.getEpic(epicId);
-    if (epic.projectId !== projectId) {
+    if (epic.projectId !== projectId || !inSessionTrack(epic, sessionContext)) {
       throw new NotFoundError('Epic');
     }
-    return { success: true, data: { epicId } };
+    return { epic };
   } catch (error) {
-    if (error instanceof NotFoundError) {
-      return {
-        success: false,
-        error: { code: 'EPIC_NOT_FOUND', message: `Epic ${epicId} was not found.` },
-      };
-    }
+    if (error instanceof NotFoundError) return epicNotFound(epicId);
     throw error;
   }
+}
+
+async function resolveEpicInSession(
+  ctx: EpicToolContext,
+  projectId: string,
+  epicAddress: string,
+  sessionContext: SessionContext,
+): Promise<McpResponse> {
+  const found = await loadEpicInSession(ctx, projectId, epicAddress, sessionContext);
+  return 'epic' in found ? { success: true, data: { epicId: found.epic.id } } : found;
+}
+
+/** The actor and the track of the caller, for an epic operation. */
+function epicOperationContext(sessionCtx: SessionContext): EpicOperationContext {
+  const actor =
+    sessionCtx.type === 'agent'
+      ? { type: 'agent' as const, id: (sessionCtx as AgentSessionContext).agent!.id }
+      : sessionCtx.type === 'guest'
+        ? { type: 'guest' as const, id: (sessionCtx as GuestSessionContext).guest!.id }
+        : null;
+  return { actor, trackId: getSessionTrackId(sessionCtx) };
 }
 
 export async function handleListEpics(ctx: EpicToolContext, params: unknown): Promise<McpResponse> {
@@ -225,7 +261,8 @@ export async function handleListEpics(ctx: EpicToolContext, params: unknown): Pr
   const sessionCtxResult = await resolveSessionContext(ctx, validated.sessionId);
   const projectResult = requireProject(sessionCtxResult);
   if (!('project' in projectResult)) return projectResult;
-  const { project } = projectResult;
+  const { project, sessionContext } = projectResult;
+  const trackScope = getSessionTrackScope(sessionContext);
 
   let statusId: string | undefined;
   if (validated.statusName) {
@@ -247,6 +284,7 @@ export async function handleListEpics(ctx: EpicToolContext, params: unknown): Pr
   const query = validated.q?.trim();
 
   const result = await ctx.storage.listProjectEpics(project.id, {
+    trackScope,
     statusId,
     q: query && query.length ? query : undefined,
     limit,
@@ -271,6 +309,7 @@ export async function handleListEpics(ctx: EpicToolContext, params: unknown): Pr
 
   const parentIds = result.items.map((epic) => epic.id);
   const subEpicsMap = await ctx.storage.listSubEpicsForParents(project.id, parentIds, {
+    trackScope,
     excludeMcpHidden: true,
     type: 'active',
     limitPerParent: 50,
@@ -315,7 +354,7 @@ export async function handleListAssignedEpicsTasks(
   const sessionCtxResult = await resolveSessionContext(ctx, validated.sessionId);
   const projectResult = requireProject(sessionCtxResult);
   if (!('project' in projectResult)) return projectResult;
-  const { project } = projectResult;
+  const { project, sessionContext } = projectResult;
 
   const limit = validated.limit ?? 100;
   const offset = validated.offset ?? 0;
@@ -323,6 +362,7 @@ export async function handleListAssignedEpicsTasks(
   try {
     const result = await ctx.storage.listAssignedEpics(project.id, {
       agentName: validated.agentName,
+      agentScope: getSessionTrackScope(sessionContext),
       limit,
       offset,
       excludeMcpHidden: true,
@@ -460,9 +500,14 @@ export async function handleCreateEpic(
     // The name still goes along: an auto-clean status clears agentId and the service then
     // assigns by name.
     const assignee = validated.agentName?.trim()
-      ? await ctx.storage.getAgentByName(project.id, validated.agentName, {
-          excludeDisabled: true,
-        })
+      ? await ctx.storage.getAgentByName(
+          project.id,
+          validated.agentName,
+          getSessionTrackScope(sessionCtx),
+          {
+            excludeDisabled: true,
+          },
+        )
       : null;
 
     const epic = await ctx.epicsService.createEpicForProject(
@@ -470,6 +515,7 @@ export async function handleCreateEpic(
       {
         // The schema requires a title unless externalTask supplied one above.
         title: title!,
+        trackId: getSessionTrackId(sessionCtx),
         description: description ?? null,
         statusId,
         tags: validated.tags ?? [],
@@ -577,44 +623,24 @@ export async function handleGetEpicById(
   const sessionCtxResult = await resolveSessionContext(ctx, validated.sessionId);
   const projectResult = requireProject(sessionCtxResult);
   if (!('project' in projectResult)) return projectResult;
-  const { project } = projectResult;
+  const { project, sessionContext } = projectResult;
+  const trackScope = getSessionTrackScope(sessionContext);
 
-  const resolved = await resolveEpicId(ctx.storage, project.id, validated.id);
-  if (!resolved.success) return resolved;
-  const epicId = (resolved.data as { epicId: string }).epicId;
-
-  let epic: Epic;
-  try {
-    epic = await ctx.storage.getEpic(epicId);
-  } catch (error) {
-    if (error instanceof NotFoundError) {
-      return {
-        success: false,
-        error: {
-          code: 'EPIC_NOT_FOUND',
-          message: `Epic ${epicId} was not found.`,
-        },
-      };
-    }
-    throw error;
-  }
-
-  if (epic.projectId !== project.id) {
-    return {
-      success: false,
-      error: {
-        code: 'EPIC_NOT_FOUND',
-        message: `Epic ${epicId} does not belong to the resolved project.`,
-      },
-    };
-  }
+  const found = await loadEpicInSession(ctx, project.id, validated.id, sessionContext);
+  if (!('epic' in found)) return found;
+  const { epic } = found;
 
   const commentsResult = await ctx.storage.listEpicComments(epic.id, {
     limit: 250,
     offset: 0,
   });
-  const subEpicsResult = await ctx.storage.listSubEpics(epic.id, { limit: 250, offset: 0 });
+  const subEpicsResult = await ctx.storage.listSubEpics(epic.id, {
+    limit: 250,
+    offset: 0,
+    trackScope,
+  });
   const relationsResult = await ctx.storage.listEpicRelations(epic.id, {
+    trackScope,
     excludeMcpHidden: true,
     limit: EPIC_DETAIL_RELATION_LIMIT,
     offset: 0,
@@ -624,7 +650,7 @@ export async function handleGetEpicById(
   if (epic.parentId) {
     try {
       const parent = await ctx.storage.getEpic(epic.parentId);
-      if (parent.projectId === project.id) {
+      if (parent.projectId === project.id && inSessionTrack(parent, sessionContext)) {
         parentEpic = parent;
       }
     } catch (error) {
@@ -729,11 +755,17 @@ export async function handleListEpicRelations(
   const projectResult = requireProject(sessionCtxResult);
   if (!('project' in projectResult)) return projectResult;
 
-  const focal = await resolveFocalRelationEpic(ctx, projectResult.project.id, validated.epicId);
+  const focal = await resolveEpicInSession(
+    ctx,
+    projectResult.project.id,
+    validated.epicId,
+    projectResult.sessionContext,
+  );
   if (!focal.success) return focal;
   const epicId = (focal.data as { epicId: string }).epicId;
   try {
     const result = await ctx.storage.listEpicRelations(epicId, {
+      trackScope: getSessionTrackScope(projectResult.sessionContext),
       excludeMcpHidden: true,
       limit: validated.limit,
       offset: validated.offset,
@@ -746,12 +778,7 @@ export async function handleListEpicRelations(
     };
     return { success: true, data: response };
   } catch (error) {
-    if (error instanceof NotFoundError) {
-      return {
-        success: false,
-        error: { code: 'EPIC_NOT_FOUND', message: `Epic ${epicId} was not found.` },
-      };
-    }
+    if (error instanceof NotFoundError) return epicNotFound(epicId);
     throw error;
   }
 }
@@ -765,11 +792,17 @@ export async function handleListEpicRelationCandidates(
   const projectResult = requireProject(sessionCtxResult);
   if (!('project' in projectResult)) return projectResult;
 
-  const focal = await resolveFocalRelationEpic(ctx, projectResult.project.id, validated.epicId);
+  const focal = await resolveEpicInSession(
+    ctx,
+    projectResult.project.id,
+    validated.epicId,
+    projectResult.sessionContext,
+  );
   if (!focal.success) return focal;
   const epicId = (focal.data as { epicId: string }).epicId;
   try {
     const result = await ctx.storage.listEpicRelationCandidates(epicId, {
+      trackScope: getSessionTrackScope(projectResult.sessionContext),
       q: validated.q,
       excludeMcpHidden: true,
       limit: validated.limit,
@@ -783,12 +816,7 @@ export async function handleListEpicRelationCandidates(
     };
     return { success: true, data: response };
   } catch (error) {
-    if (error instanceof NotFoundError) {
-      return {
-        success: false,
-        error: { code: 'EPIC_NOT_FOUND', message: `Epic ${epicId} was not found.` },
-      };
-    }
+    if (error instanceof NotFoundError) return epicNotFound(epicId);
     throw error;
   }
 }
@@ -803,7 +831,12 @@ export async function handleSetEpicRelation(
   if (!('project' in projectResult)) return projectResult;
   const sessionCtx = sessionCtxResult.data as SessionContext;
 
-  const focal = await resolveFocalRelationEpic(ctx, projectResult.project.id, validated.epicId);
+  const focal = await resolveEpicInSession(
+    ctx,
+    projectResult.project.id,
+    validated.epicId,
+    projectResult.sessionContext,
+  );
   if (!focal.success) return focal;
   const epicId = (focal.data as { epicId: string }).epicId;
   const relationService = ctx.epicRelationsService;
@@ -811,6 +844,7 @@ export async function handleSetEpicRelation(
   try {
     const target = await resolveEpicRelationTarget(ctx.storage, epicId, validated.relatedEpicId, {
       excludeMcpHidden: true,
+      trackScope: getSessionTrackScope(sessionCtx),
     });
     const actor = relationActorFromSession(sessionCtx);
     if (!actor) return relationAgentContextRequired();
@@ -840,7 +874,12 @@ export async function handleDeleteEpicRelation(
   if (!('project' in projectResult)) return projectResult;
   const sessionCtx = sessionCtxResult.data as SessionContext;
 
-  const focal = await resolveFocalRelationEpic(ctx, projectResult.project.id, validated.epicId);
+  const focal = await resolveEpicInSession(
+    ctx,
+    projectResult.project.id,
+    validated.epicId,
+    projectResult.sessionContext,
+  );
   if (!focal.success) return focal;
   const epicId = (focal.data as { epicId: string }).epicId;
   const relationService = ctx.epicRelationsService;
@@ -853,6 +892,7 @@ export async function handleDeleteEpicRelation(
       ctx.storage,
       epicId,
       validated.relatedEpicId,
+      getSessionTrackScope(sessionCtx),
     );
     const actor = relationActorFromSession(sessionCtx);
     if (!actor) return relationAgentContextRequired();
@@ -900,7 +940,7 @@ export async function handleAddEpicComment(
     };
   }
 
-  const resolved = await resolveEpicId(ctx.storage, project.id, validated.epicId);
+  const resolved = await resolveEpicInSession(ctx, project.id, validated.epicId, sessionCtx);
   if (!resolved.success) return resolved;
   const epicId = (resolved.data as { epicId: string }).epicId;
 
@@ -929,15 +969,7 @@ export async function handleAddEpicComment(
         },
       };
     }
-    if (error instanceof NotFoundError) {
-      return {
-        success: false,
-        error: {
-          code: 'EPIC_NOT_FOUND',
-          message: `Epic ${epicId} was not found.`,
-        },
-      };
-    }
+    if (error instanceof NotFoundError) return epicNotFound(epicId);
     if (error instanceof ValidationError) {
       return {
         success: false,
@@ -973,35 +1005,10 @@ export async function handleUpdateEpic(
     };
   }
 
-  const resolved = await resolveEpicId(ctx.storage, project.id, validated.id);
-  if (!resolved.success) return resolved;
-  const epicId = (resolved.data as { epicId: string }).epicId;
-
-  let epic: Epic;
-  try {
-    epic = await ctx.storage.getEpic(epicId);
-  } catch (error) {
-    if (error instanceof NotFoundError) {
-      return {
-        success: false,
-        error: {
-          code: 'EPIC_NOT_FOUND',
-          message: `Epic ${epicId} was not found.`,
-        },
-      };
-    }
-    throw error;
-  }
-
-  if (epic.projectId !== project.id) {
-    return {
-      success: false,
-      error: {
-        code: 'EPIC_NOT_FOUND',
-        message: `Epic ${epicId} does not belong to the resolved project.`,
-      },
-    };
-  }
+  const found = await loadEpicInSession(ctx, project.id, validated.id, sessionCtx);
+  if (!('epic' in found)) return found;
+  const { epic } = found;
+  const epicId = epic.id;
 
   const updateData: UpdateEpicOperationInput = {};
 
@@ -1051,17 +1058,27 @@ export async function handleUpdateEpic(
       updateData.agentId = null;
     } else if ('agentName' in validated.assignment) {
       try {
-        const agent = await ctx.storage.getAgentByName(project.id, validated.assignment.agentName, {
-          excludeDisabled: true,
-        });
+        const scope = getSessionTrackScope(sessionCtx);
+        const agent = await ctx.storage.getAgentByName(
+          project.id,
+          validated.assignment.agentName,
+          scope,
+          {
+            excludeDisabled: true,
+          },
+        );
         updateData.agentId = agent.id;
       } catch (error) {
         if (error instanceof NotFoundError) {
-          const agentsList = await ctx.storage.listAgents(project.id, {
-            limit: 1000,
-            offset: 0,
-            excludeDisabled: true,
-          });
+          const agentsList = await ctx.storage.listAgents(
+            project.id,
+            getSessionTrackScope(sessionCtx),
+            {
+              limit: 1000,
+              offset: 0,
+              excludeDisabled: true,
+            },
+          );
           return {
             success: false,
             error: {
@@ -1107,12 +1124,12 @@ export async function handleUpdateEpic(
       throw error;
     }
 
-    if (parentEpic.projectId !== project.id) {
+    if (parentEpic.projectId !== project.id || !inSessionTrack(parentEpic, sessionCtx)) {
       return {
         success: false,
         error: {
           code: 'PARENT_INVALID',
-          message: 'Parent epic must belong to the same project.',
+          message: 'Parent epic must belong to the same project and track.',
         },
       };
     }
@@ -1161,14 +1178,7 @@ export async function handleUpdateEpic(
   let updatedEpic: Epic;
   let outcome: UpdateEpicOutcome | undefined;
   try {
-    const actor =
-      sessionCtx.type === 'agent'
-        ? { type: 'agent' as const, id: (sessionCtx as AgentSessionContext).agent!.id }
-        : sessionCtx.type === 'guest'
-          ? { type: 'guest' as const, id: (sessionCtx as GuestSessionContext).guest!.id }
-          : null;
-
-    const context: EpicOperationContext = { actor };
+    const context = epicOperationContext(sessionCtx);
 
     const result = await ctx.epicsService.updateEpicWithOutcome(
       epicId,
@@ -1192,8 +1202,10 @@ export async function handleUpdateEpic(
     if (externalTaskError) {
       return externalTaskError;
     }
+    if (error instanceof NotFoundError) return epicNotFound(epicId);
     if (error instanceof OptimisticLockError) {
       const currentEpic = await ctx.storage.getEpic(epicId);
+      if (!inSessionTrack(currentEpic, sessionCtx)) return epicNotFound(epicId);
       return {
         success: false,
         error: {
@@ -1284,44 +1296,13 @@ export async function handleDeleteEpic(
     };
   }
 
-  const resolved = await resolveEpicId(ctx.storage, project.id, validated.id);
-  if (!resolved.success) return resolved;
-  const epicId = (resolved.data as { epicId: string }).epicId;
-
-  let epic: Epic;
-  try {
-    epic = await ctx.storage.getEpic(epicId);
-  } catch (error) {
-    if (error instanceof NotFoundError) {
-      return {
-        success: false,
-        error: {
-          code: 'EPIC_NOT_FOUND',
-          message: `Epic ${epicId} was not found.`,
-        },
-      };
-    }
-    throw error;
-  }
-
-  if (epic.projectId !== project.id) {
-    return {
-      success: false,
-      error: {
-        code: 'EPIC_NOT_FOUND',
-        message: `Epic ${epicId} does not belong to the resolved project.`,
-      },
-    };
-  }
+  const found = await loadEpicInSession(ctx, project.id, validated.id, sessionCtx);
+  if (!('epic' in found)) return found;
+  const { epic } = found;
+  const epicId = epic.id;
 
   try {
-    const actor =
-      sessionCtx.type === 'agent'
-        ? { type: 'agent' as const, id: (sessionCtx as AgentSessionContext).agent!.id }
-        : sessionCtx.type === 'guest'
-          ? { type: 'guest' as const, id: (sessionCtx as GuestSessionContext).guest!.id }
-          : null;
-    const context: EpicOperationContext = { actor };
+    const context = epicOperationContext(sessionCtx);
     await ctx.epicsService.deleteEpic(epicId, context);
   } catch (error) {
     if (error instanceof ServiceUnavailableError) {
@@ -1333,15 +1314,7 @@ export async function handleDeleteEpic(
         },
       };
     }
-    if (error instanceof NotFoundError) {
-      return {
-        success: false,
-        error: {
-          code: 'EPIC_NOT_FOUND',
-          message: `Epic ${epicId} was not found.`,
-        },
-      };
-    }
+    if (error instanceof NotFoundError) return epicNotFound(epicId);
     throw error;
   }
 

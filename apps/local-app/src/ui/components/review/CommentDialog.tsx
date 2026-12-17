@@ -1,3 +1,4 @@
+import { useReviewHold } from './ReviewHold';
 import { useState, useMemo, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import DOMPurify from 'dompurify';
@@ -95,6 +96,7 @@ export interface CommentDialogProps {
   lineEnd: number | null;
   side: 'old' | 'new' | null;
   projectId: string;
+  trackId?: string;
   reviewId: string;
   onSubmit: (data: {
     content: string;
@@ -124,10 +126,12 @@ export function CommentDialog({
   lineEnd,
   side,
   projectId,
+  trackId,
   reviewId: _reviewId,
   onSubmit,
   isSubmitting = false,
 }: CommentDialogProps) {
+  const hold = useReviewHold();
   const fetchFn = useFetchFactory();
   const [content, setContent] = useState('');
   const [commentType, setCommentType] = useState<CommentType>('comment');
@@ -139,8 +143,8 @@ export function CommentDialog({
 
   // Fetch agents for the project
   const { data: agentsData } = useQuery({
-    ...agentQueries.list(fetchFn, projectId),
-    enabled: open && !!projectId,
+    ...agentQueries.list(fetchFn, projectId, trackId),
+    enabled: !hold && open && !!projectId,
   });
 
   const agents = useMemo(() => agentsData?.items ?? [], [agentsData]);
@@ -204,7 +208,7 @@ export function CommentDialog({
 
   // Handle submit
   const handleSubmit = async () => {
-    if (!content.trim()) return;
+    if (hold || isSubmitting || !content.trim()) return;
 
     // Compute target agents as union of pills + parsed mentions
     const mentionedIds = parseMentions(content, agents);
@@ -252,7 +256,8 @@ export function CommentDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex-1 space-y-4 overflow-hidden">
+        {/* The body scrolls so that a long agent list keeps search and the footer reachable. */}
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto">
           {/* Comment Type Selector */}
           <div className="space-y-2">
             <Label>Comment Type</Label>
@@ -438,11 +443,21 @@ export function CommentDialog({
           </div>
         </div>
 
+        {hold && (
+          <div role="status" className="flex items-center gap-2 text-sm">
+            {hold.retry ? 'Could not verify the review scope.' : 'Checking the review scope…'}
+            {hold.retry && (
+              <Button variant="outline" onClick={() => hold.retry?.()}>
+                Retry
+              </Button>
+            )}
+          </div>
+        )}
         <DialogFooter>
           <Button variant="outline" onClick={handleCancel} disabled={isSubmitting}>
             Cancel
           </Button>
-          <Button onClick={handleSubmit} disabled={!content.trim() || isSubmitting}>
+          <Button onClick={handleSubmit} disabled={!!hold || !content.trim() || isSubmitting}>
             {isSubmitting ? 'Posting...' : 'Post Comment'}
           </Button>
         </DialogFooter>

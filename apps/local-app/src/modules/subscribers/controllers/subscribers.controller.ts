@@ -1,3 +1,5 @@
+import { ApiContract, type ApiContractInput } from '../../../common/http/api-contract';
+import { z } from 'zod';
 import {
   Controller,
   Get,
@@ -10,6 +12,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { createLogger } from '../../../common/logging/logger';
+import { deleteAgentAction } from '../actions/delete-agent.action';
 import { SubscribersService } from '../services/subscribers.service';
 import {
   CreateSubscriberSchema,
@@ -27,6 +30,16 @@ import {
 
 const logger = createLogger('SubscribersController');
 
+const SubscriberListQuerySchema = z.object({ projectId: z.string().min(1) });
+
+function subscriberActionEffect({ body }: ApiContractInput) {
+  const actionType =
+    body !== null && typeof body === 'object' && 'actionType' in body ? body.actionType : undefined;
+  return typeof actionType === 'string' && actionType !== deleteAgentAction.type
+    ? 'write'
+    : 'destructive';
+}
+
 @Controller('api/subscribers')
 export class SubscribersController {
   constructor(private readonly subscribersService: SubscribersService) {}
@@ -37,6 +50,12 @@ export class SubscribersController {
    * Returns events grouped for UI display with fields available for input mapping.
    */
   @Get('events')
+  @ApiContract({
+    id: 'subscribers.list-events',
+    summary: 'List available automation events and the fields that subscriber rules can use.',
+    effect: 'read',
+    routing: 'instance',
+  })
   listSubscribableEvents(): { events: SubscribableEventDefinition[] } {
     logger.info('GET /api/subscribers/events');
 
@@ -49,6 +68,13 @@ export class SubscribersController {
    * GET /api/subscribers?projectId=<id>
    */
   @Get()
+  @ApiContract({
+    id: 'subscribers.list',
+    summary: "List a project's event subscribers.",
+    effect: 'read',
+    routing: 'project',
+    query: SubscriberListQuerySchema,
+  })
   async listSubscribers(@Query('projectId') projectId?: string): Promise<SubscriberDto[]> {
     logger.info({ projectId }, 'GET /api/subscribers');
 
@@ -66,6 +92,12 @@ export class SubscribersController {
    * @throws NotFoundException if subscriber not found
    */
   @Get(':id')
+  @ApiContract({
+    id: 'subscribers.get',
+    summary: "Get an event subscriber's configuration by ID.",
+    effect: 'read',
+    routing: 'project',
+  })
   async getSubscriber(@Param('id') id: string): Promise<SubscriberDto> {
     logger.info({ id }, 'GET /api/subscribers/:id');
 
@@ -79,6 +111,14 @@ export class SubscribersController {
    * POST /api/subscribers
    */
   @Post()
+  @ApiContract({
+    id: 'subscribers.create',
+    summary: 'Create a rule that runs an automation action when an event matches.',
+    description: 'Creating a rule with the delete_agent action requires the destructive tool.',
+    effect: subscriberActionEffect,
+    routing: 'project',
+    body: CreateSubscriberSchema,
+  })
   async createSubscriber(@Body() body: unknown): Promise<SubscriberDto> {
     logger.info('POST /api/subscribers');
 
@@ -117,6 +157,15 @@ export class SubscribersController {
    * @throws NotFoundException if subscriber not found
    */
   @Put(':id')
+  @ApiContract({
+    id: 'subscribers.update',
+    summary: "Update an event subscriber's filters, action, or scheduling settings.",
+    description:
+      'Use the destructive tool when setting actionType to delete_agent or omitting actionType, since a partial update can change an existing delete rule.',
+    effect: subscriberActionEffect,
+    routing: 'project',
+    body: UpdateSubscriberSchema,
+  })
   async updateSubscriber(@Param('id') id: string, @Body() body: unknown): Promise<SubscriberDto> {
     logger.info({ id }, 'PUT /api/subscribers/:id');
 
@@ -141,6 +190,12 @@ export class SubscribersController {
    * @throws NotFoundException if subscriber not found
    */
   @Delete(':id')
+  @ApiContract({
+    id: 'subscribers.delete',
+    summary: 'Permanently delete an event subscriber.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteSubscriber(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/subscribers/:id');
 
@@ -154,6 +209,18 @@ export class SubscribersController {
    * @throws NotFoundException if subscriber not found
    */
   @Post(':id/toggle')
+  @ApiContract({
+    id: 'subscribers.toggle',
+    summary: 'Enable or disable an event subscriber.',
+    description:
+      'Enabling requires the destructive tool because the stored action can delete agents. Disabling uses the write tool.',
+    effect: ({ body }) =>
+      body !== null && typeof body === 'object' && 'enabled' in body && body.enabled === false
+        ? 'write'
+        : 'destructive',
+    routing: 'project',
+    body: ToggleSubscriberSchema,
+  })
   async toggleSubscriber(@Param('id') id: string, @Body() body: unknown): Promise<SubscriberDto> {
     logger.info({ id }, 'POST /api/subscribers/:id/toggle');
 

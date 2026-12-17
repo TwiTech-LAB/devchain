@@ -11,13 +11,13 @@ jest.mock('../focus-intent', () => {
   return {
     ...actual,
     terminalFocusIntent,
-    deliverGesture: (type: 'pointerdown' | 'keydown') =>
-      handlers.get(type)?.({ isTrusted: true } as Event),
+    deliverGesture: (type: 'pointerdown' | 'keydown', target?: Element) =>
+      handlers.get(type)?.({ isTrusted: true, target } as unknown as Event),
   };
 });
 
 const { deliverGesture } = jest.requireMock('../focus-intent') as {
-  deliverGesture(type: 'pointerdown' | 'keydown'): void;
+  deliverGesture(type: 'pointerdown' | 'keydown', target?: Element): void;
 };
 
 let now = 0;
@@ -33,6 +33,7 @@ function setup(options?: {
   subscribed?: boolean;
   visible?: boolean;
   owner?: boolean;
+  sessionId?: string;
 }) {
   const host = document.createElement('div');
   let visible = options?.visible ?? true;
@@ -42,7 +43,13 @@ function setup(options?: {
   const isSubscribedRef = { current: options?.subscribed ?? true };
   const isAuthorityRef = { current: options?.owner ?? false };
   const rendered = renderHook(() =>
-    useTerminalFocus(terminalRef, 'session-1', isSubscribedRef, isAuthorityRef, socket as never),
+    useTerminalFocus(
+      terminalRef,
+      options?.sessionId ?? 'session-1',
+      isSubscribedRef,
+      isAuthorityRef,
+      socket as never,
+    ),
   );
   return {
     ...rendered,
@@ -106,3 +113,18 @@ it('stops listening to document gestures on unmount', () => {
   deliverGesture('pointerdown');
   expect(socket.emit).not.toHaveBeenCalled();
 });
+
+// A re-shown or newly seeded terminal checks the same saved gesture as the live listener.
+it.each(['pointerdown', 'keydown'] as const)(
+  'limits %s inside a terminal to its own session',
+  (type) => {
+    const first = setup();
+    const second = setup({ sessionId: 'session-2' });
+    const region = document.createElement('div');
+    region.dataset.terminalSession = 'session-2';
+    deliverGesture(type, region.appendChild(document.createElement('textarea')));
+    first.result.current.claimFromGesture();
+    expect(first.socket.emit).not.toHaveBeenCalled();
+    expect(second.socket.emit).toHaveBeenCalledWith('terminal:focus', { sessionId: 'session-2' });
+  },
+);

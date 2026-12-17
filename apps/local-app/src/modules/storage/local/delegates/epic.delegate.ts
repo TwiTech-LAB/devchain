@@ -1,17 +1,23 @@
+import { operatorExecution } from '../../../../common/http/operator-request';
 import type { SQL } from 'drizzle-orm';
 import {
   and as andSync,
+  count as countSync,
+  desc as descSync,
   eq as eqSync,
   inArray as inArraySync,
+  isNotNull as isNotNullSync,
   isNull as isNullSync,
   or as orSync,
   sql as sqlSync,
 } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import {
+  type AgentCurrentEpic,
   type AgentReadOptions,
   type CreateEpicForProjectInput,
   type ListAssignedEpicsOptions,
+  type EpicListOptions,
   type ListEpicRelationCandidatesOptions,
   type ListEpicRelationsOptions,
   type EpicRelationReadOptions,
@@ -22,8 +28,13 @@ import {
   type ListSubEpicsForParentsOptions,
   type FactualEventFactory,
   type EpicAgentCascadeUpdateResult,
+  type EpicGroupTransfer,
+  type EpicTransferEventFactory,
   type EpicBeforeEventAppend,
   type EpicStorage,
+  type SubEpicStatusCounts,
+  type RecentProjectEpic,
+  type TrackEpicSummary,
 } from '../../interfaces/storage.interface';
 import {
   type Agent,
@@ -50,20 +61,34 @@ import {
   resolveRelationEndpoints,
 } from '../../models/domain.models';
 import {
+  ConflictError,
   ForbiddenError,
   NotFoundError,
+  OptimisticLockError,
   RelationConfirmationRequiredError,
   StorageError,
   ValidationError,
 } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import {
+  agents as agentsTable,
   epicComments as epicCommentsTable,
   epicTags as epicTagsTable,
   epics as epicsTable,
+  projects as projectsTable,
+  scheduledEpics as scheduledEpicsTable,
+  statuses as statusesTable,
   tags as tagsTable,
+  tracks as tracksTable,
+  worktrees as worktreesTable,
 } from '../../db/schema';
-import { parseSkillsRequired, serializeSkillsRequired } from '../helpers/storage-helpers';
+import { trackScopePredicate } from '../../db/track-scope-predicate';
+import { trackScopeFor, type TrackScope } from '../../models/track-scope';
+import {
+  normalizeListOptions,
+  parseSkillsRequired,
+  serializeSkillsRequired,
+} from '../helpers/storage-helpers';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 import type { PreparedEvent } from '../../../events/services/durable-event-registry.service';
 
@@ -71,6 +96,9 @@ const logger = createLogger('EpicStorageDelegate');
 const MAX_RELATION_BATCH_SIZE = 1000;
 const MAX_RELATION_LIST_LIMIT = 100;
 const MAX_RELATION_PREFIX_RESULTS = 100;
+const activeStatusFilter = sqlSync`lower(${statusesTable.label}) NOT LIKE '%archiv%'`;
+const archivedStatusFilter = sqlSync`lower(${statusesTable.label}) LIKE '%archiv%'`;
+const notDoneStatusFilter = sqlSync`trim(lower(${statusesTable.label})) != 'done'`;
 
 interface EpicRelationRow {
   id: string;
@@ -89,12 +117,27 @@ interface EpicRelationContextRow {
   project_id: string;
   workspace_id: string;
   parent_id: string | null;
+  track_id: string | null;
+}
+
+function epicTrackParams(scope?: TrackScope): [number, string | null] {
+  if (scope === undefined || scope === 'all') return [0, null];
+  return [1, scope === 'main' ? null : scope.trackId];
+}
+
+function epicGroupPredicate(parentId: string) {
+  return orSync(eqSync(epicsTable.id, parentId), eqSync(epicsTable.parentId, parentId));
 }
 
 export interface EpicStorageDelegateDependencies {
   createTag: (data: CreateTag) => Tag;
   getAgent: (id: string) => Agent;
-  getAgentByName: (projectId: string, name: string, options?: AgentReadOptions) => Promise<Agent>;
+  getAgentByName: (
+    projectId: string,
+    name: string,
+    scope: TrackScope,
+    options?: AgentReadOptions,
+  ) => Promise<Agent>;
   getStatus: (id: string) => Promise<Status>;
   appendEvent: (event: PreparedEvent) => void;
 }
@@ -131,12 +174,14 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     const now = new Date().toISOString();
 
     const epicId = randomUUID();
-    this.ensureValidEpicParentSync(data.projectId, data.parentId ?? null, epicId);
-    this.ensureValidAgentSync(data.projectId, data.agentId ?? null);
+    const trackId = this.resolveEpicTrackSync(data.projectId, data.parentId, data.trackId);
+    this.assertActiveTrackSync(data.projectId, trackId);
+    this.ensureValidAgentSync(data.projectId, trackId, data.agentId);
 
     const epic: Epic = {
       id: epicId,
       projectId: data.projectId,
+      trackId,
       title: data.title,
       description: data.description ?? null,
       statusId: data.statusId,
@@ -156,6 +201,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       .values({
         id: epic.id,
         projectId: epic.projectId,
+        trackId: epic.trackId,
         title: epic.title,
         description: epic.description,
         statusId: epic.statusId,
@@ -248,69 +294,60 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     return this.listEpicsSync(projectId, options);
   }
 
+  private countEpicsSync(whereClause: SQL | undefined): number {
+    return (
+      this.db.select({ count: countSync() }).from(epicsTable).where(whereClause).get()?.count ?? 0
+    );
+  }
+
   listEpicsSync(projectId: string, options: ListOptions = {}): ListResult<Epic> {
     const limit = options.limit || 100;
     const offset = options.offset || 0;
+    const whereClause = eqSync(epicsTable.projectId, projectId);
 
+    const total = this.countEpicsSync(whereClause);
     const items = this.db
       .select()
       .from(epicsTable)
-      .where(eqSync(epicsTable.projectId, projectId))
+      .where(whereClause)
       .limit(limit)
       .offset(offset)
       .all();
 
-    // Batch fetch tags for all epics in one query (avoids N+1)
-    const epicIds = items.map((item) => item.id);
-    const tagsMap = this.batchFetchTags(epicIds);
-
-    // Combine epics with their tags
-    const itemsWithTags: Epic[] = items.map((item) => ({
-      ...item,
-      data: item.data as Record<string, unknown> | null,
-      skillsRequired: parseSkillsRequired(item.skillsRequired),
-      tags: tagsMap.get(item.id) ?? [],
-    }));
-
-    return {
-      items: itemsWithTags,
-      total: items.length,
-      limit,
-      offset,
-    };
+    return { items: this.hydrateEpics(items), total, limit, offset };
   }
 
-  async listEpicsByStatus(statusId: string, options: ListOptions = {}): Promise<ListResult<Epic>> {
-    const { epics } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
-    const limit = options.limit || 100;
-    const offset = options.offset || 0;
-
-    const items = await this.db
-      .select()
-      .from(epics)
-      .where(eq(epics.statusId, statusId))
-      .limit(limit)
-      .offset(offset);
-
-    // Batch fetch tags for all epics in one query (avoids N+1)
-    const epicIds = items.map((item) => item.id);
-    const tagsMap = this.batchFetchTags(epicIds);
-
-    // Combine epics with their tags
-    const itemsWithTags: Epic[] = items.map((item) => ({
+  private hydrateEpics(items: (typeof epicsTable.$inferSelect)[]): Epic[] {
+    const tagsMap = this.batchFetchTags(items.map((item) => item.id));
+    return items.map((item) => ({
       ...item,
       data: item.data as Record<string, unknown> | null,
       skillsRequired: parseSkillsRequired(item.skillsRequired),
       tags: tagsMap.get(item.id) ?? [],
     }));
+  }
 
-    return {
-      items: itemsWithTags,
-      total: items.length,
-      limit,
-      offset,
-    };
+  async listEpicsByStatus(
+    statusId: string,
+    options: EpicListOptions = {},
+  ): Promise<ListResult<Epic>> {
+    const limit = options.limit || 100;
+    const offset = options.offset || 0;
+    const whereClause = andSync(
+      eqSync(epicsTable.statusId, statusId),
+      trackScopePredicate(epicsTable.trackId, options.trackScope ?? 'all'),
+    );
+
+    const total = this.countEpicsSync(whereClause);
+    const items = this.db
+      .select()
+      .from(epicsTable)
+      .where(whereClause)
+      .limit(limit)
+      .offset(offset)
+      .all();
+
+    return { items: this.hydrateEpics(items), total, limit, offset };
   }
 
   async listProjectEpics(
@@ -323,7 +360,10 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     const limit = options.limit ?? 100;
     const offset = options.offset ?? 0;
 
-    const conditions: SQL<unknown>[] = [eq(epics.projectId, projectId)];
+    const conditions: (SQL<unknown> | undefined)[] = [
+      eq(epics.projectId, projectId),
+      trackScopePredicate(epics.trackId, options.trackScope ?? 'all'),
+    ];
     if (options.q) {
       const search = options.q.trim().toLowerCase();
       if (search.length) {
@@ -363,10 +403,10 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     let archivedFilter: SQL<unknown> | null = null;
     if (listType === 'active') {
       // Exclude statuses whose label contains 'archiv' (matches 'Archive', 'Archived', etc.)
-      archivedFilter = sql`lower(${statuses.label}) NOT LIKE '%archiv%'`;
+      archivedFilter = activeStatusFilter;
     } else if (listType === 'archived') {
       // Include only statuses whose label contains 'archiv'
-      archivedFilter = sql`lower(${statuses.label}) LIKE '%archiv%'`;
+      archivedFilter = archivedStatusFilter;
     } // 'all' => no additional filter
 
     if (archivedFilter) {
@@ -424,6 +464,125 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     };
   }
 
+  async listTrackEpicSummaries(projectId: string): Promise<TrackEpicSummary[]> {
+    const projectStatus = andSync(
+      eqSync(statusesTable.id, epicsTable.statusId),
+      eqSync(statusesTable.projectId, projectId),
+    );
+    const counts = this.db
+      .select({
+        parentId: epicsTable.parentId,
+        done: sqlSync<number>`count(*) filter (where trim(lower(${statusesTable.label})) = 'done')`.as(
+          'done',
+        ),
+        total: countSync().as('total'),
+      })
+      .from(epicsTable)
+      .innerJoin(statusesTable, projectStatus)
+      .where(andSync(eqSync(epicsTable.projectId, projectId), isNotNullSync(epicsTable.parentId)))
+      .groupBy(epicsTable.parentId)
+      .as('child_counts');
+
+    return this.db
+      .select({
+        id: epicsTable.id,
+        trackId: epicsTable.trackId,
+        title: epicsTable.title,
+        statusId: epicsTable.statusId,
+        statusLabel: statusesTable.label,
+        statusColor: statusesTable.color,
+        statusPosition: statusesTable.position,
+        agentId: epicsTable.agentId,
+        doneChildren: sqlSync<number>`coalesce(${counts.done}, 0)`,
+        totalChildren: sqlSync<number>`coalesce(${counts.total}, 0)`,
+      })
+      .from(epicsTable)
+      .innerJoin(statusesTable, projectStatus)
+      .leftJoin(counts, eqSync(counts.parentId, epicsTable.id))
+      .where(
+        andSync(
+          eqSync(epicsTable.projectId, projectId),
+          isNullSync(epicsTable.parentId),
+          activeStatusFilter,
+        ),
+      )
+      .orderBy(descSync(epicsTable.updatedAt), descSync(epicsTable.id))
+      .all();
+  }
+
+  async listRecentProjectEpics(
+    projectId: string,
+    requestedLimit?: number,
+  ): Promise<{ items: RecentProjectEpic[]; total: number }> {
+    const { limit } = normalizeListOptions({ limit: requestedLimit }, { limit: 20, maxLimit: 50 });
+    const filter = andSync(eqSync(epicsTable.projectId, projectId), activeStatusFilter);
+    const total =
+      this.db
+        .select({ total: countSync() })
+        .from(epicsTable)
+        .innerJoin(statusesTable, eqSync(statusesTable.id, epicsTable.statusId))
+        .where(filter)
+        .get()?.total ?? 0;
+    const items = this.db
+      .select({
+        id: epicsTable.id,
+        trackId: epicsTable.trackId,
+        parentId: epicsTable.parentId,
+        title: epicsTable.title,
+        statusId: epicsTable.statusId,
+        statusLabel: statusesTable.label,
+        agentId: epicsTable.agentId,
+        agentName: agentsTable.name,
+        updatedAt: epicsTable.updatedAt,
+      })
+      .from(epicsTable)
+      .innerJoin(statusesTable, eqSync(statusesTable.id, epicsTable.statusId))
+      .leftJoin(agentsTable, eqSync(agentsTable.id, epicsTable.agentId))
+      .where(filter)
+      .orderBy(descSync(epicsTable.updatedAt), descSync(epicsTable.id))
+      .limit(limit)
+      .all();
+    return { items, total };
+  }
+
+  async listAgentCurrentEpics(projectId: string): Promise<AgentCurrentEpic[]> {
+    const ranked = this.db
+      .select({
+        agentId: sqlSync<string>`${epicsTable.agentId}`.as('agent_id'),
+        id: epicsTable.id,
+        title: epicsTable.title,
+        statusLabel: statusesTable.label,
+        updatedAt: epicsTable.updatedAt,
+        rank: sqlSync<number>`ROW_NUMBER() OVER (
+          PARTITION BY ${epicsTable.agentId}
+          ORDER BY ${epicsTable.updatedAt} DESC, ${epicsTable.id} DESC
+        )`.as('epic_rank'),
+      })
+      .from(epicsTable)
+      .innerJoin(statusesTable, eqSync(statusesTable.id, epicsTable.statusId))
+      .where(
+        andSync(
+          eqSync(epicsTable.projectId, projectId),
+          isNotNullSync(epicsTable.agentId),
+          activeStatusFilter,
+          notDoneStatusFilter,
+        ),
+      )
+      .as('ranked_epics');
+
+    return this.db
+      .select({
+        agentId: ranked.agentId,
+        id: ranked.id,
+        title: ranked.title,
+        statusLabel: ranked.statusLabel,
+        updatedAt: ranked.updatedAt,
+      })
+      .from(ranked)
+      .where(eqSync(ranked.rank, 1))
+      .all();
+  }
+
   async listAssignedEpics(
     projectId: string,
     options: ListAssignedEpicsOptions,
@@ -439,13 +598,19 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     const limit = options.limit ?? 100;
     const offset = options.offset ?? 0;
 
-    const agent = await this.dependencies.getAgentByName(projectId, options.agentName, {
-      excludeDisabled: options.excludeDisabledAgent,
-    });
+    const agent = await this.dependencies.getAgentByName(
+      projectId,
+      options.agentName,
+      options.agentScope,
+      {
+        excludeDisabled: options.excludeDisabledAgent,
+      },
+    );
 
-    const conditions: SQL<unknown>[] = [
+    const conditions: (SQL<unknown> | undefined)[] = [
       eq(epics.projectId, projectId),
       eq(epics.agentId, agent.id),
+      trackScopePredicate(epics.trackId, trackScopeFor(agent.trackId)),
     ];
 
     // Optional MCP hidden filtering: exclude epics whose status has mcpHidden=true
@@ -527,16 +692,19 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
 
     let agentId = input.agentId ?? null;
     if (!agentId && input.agentName?.trim()) {
-      const agent = await this.dependencies.getAgentByName(projectId, input.agentName);
+      const trackId = this.resolveEpicTrackSync(projectId, input.parentId, input.trackId);
+      const agent = await this.dependencies.getAgentByName(
+        projectId,
+        input.agentName,
+        trackScopeFor(trackId),
+      );
       agentId = agent.id;
     }
-
-    this.ensureValidAgentSync(projectId, agentId);
-    this.ensureValidEpicParentSync(projectId, input.parentId ?? null);
 
     return this.createEpic(
       {
         projectId,
+        trackId: input.trackId,
         title: input.title,
         description: input.description ?? null,
         statusId,
@@ -645,15 +813,16 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
             // post-change graph must still satisfy ownership and acyclicity.
             this.assertPromotionKeepsEligibleRoutesSync(id, current.projectId);
           }
-          this.ensureValidEpicParentSync(current.projectId, data.parentId ?? null, id);
+          this.resolveEpicTrackSync(current.projectId, data.parentId, current.trackId, id);
         }
         if (data.agentId !== undefined) {
-          this.ensureValidAgentSync(current.projectId, data.agentId ?? null);
+          this.ensureValidAgentSync(current.projectId, current.trackId, data.agentId);
         }
 
         const { tags: requestedTags, ...scalarData } = data;
         const updateData: Record<string, unknown> = { ...scalarData };
         delete updateData.createdBy;
+        delete updateData.trackId;
         if (data.data !== undefined) {
           updateData.data = keepIdempotencyKey(data.data, current.data);
         }
@@ -676,18 +845,12 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
           },
         };
       },
-      write: (context, state) =>
-        this.db
-          .update(epicsTable)
-          .set({
-            ...state.updateData,
-            version: context.nextVersion,
-            updatedAt: state.now,
-          })
-          .where(
-            andSync(eqSync(epicsTable.id, id), eqSync(epicsTable.version, context.actualVersion)),
-          )
-          .run().changes,
+      write: ({ actualVersion, nextVersion }, state) =>
+        this.writeEpicVersionSync(id, actualVersion, {
+          ...state.updateData,
+          version: nextVersion,
+          updatedAt: state.now,
+        }),
       afterWrite: ({ current }, state) => {
         if (state.requestedTags !== undefined) {
           this.setEpicTagsSync(id, state.requestedTags, current.projectId, state.now);
@@ -699,6 +862,193 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       },
       loadResult: () => this.getEpicSync(id),
     });
+  }
+
+  private writeEpicVersionSync(
+    id: string,
+    actualVersion: number,
+    values: Partial<typeof epicsTable.$inferInsert> & { version: number; updatedAt: string },
+  ): number {
+    return this.db
+      .update(epicsTable)
+      .set(values)
+      .where(andSync(eqSync(epicsTable.id, id), eqSync(epicsTable.version, actualVersion)))
+      .run().changes;
+  }
+
+  transferEpicGroup(
+    transfer: EpicGroupTransfer,
+    getAutoCleanStatusIds: (projectId: string) => readonly string[],
+    eventFactory: EpicTransferEventFactory,
+  ): Promise<Epic[]> {
+    return this.txRunner.runImmediateQueued(() => {
+      const { parentId, targetTrackId } = transfer;
+      const group = this.loadTransferGroupSync(transfer);
+      const { projectId, trackId } = group[0].previous;
+      if (targetTrackId === trackId) {
+        throw new ValidationError('Choose a different destination track.', { parentId });
+      }
+      this.assertActiveTrackSync(projectId, trackId);
+      this.assertActiveTrackSync(projectId, targetTrackId);
+      if (trackId === null) this.assertNoMainDependenciesSync(parentId);
+      const project = this.db
+        .select({ name: projectsTable.name })
+        .from(projectsTable)
+        .where(eqSync(projectsTable.id, projectId))
+        .get();
+      if (!project) throw new NotFoundError('Project', projectId);
+
+      const statuses = this.db
+        .select({ id: statusesTable.id, label: statusesTable.label })
+        .from(statusesTable)
+        .where(eqSync(statusesTable.projectId, projectId))
+        .all();
+      const labels = new Map(statuses.map(({ id, label }) => [id, label]));
+      const autoClean = getAutoCleanStatusIds(projectId);
+      const agents = new Map<string, Agent>();
+      const updatedAt = new Date().toISOString();
+      const moves = group.map(({ previous, update }) => {
+        const statusId = update.statusId ?? previous.statusId;
+        const previousName = labels.get(previous.statusId);
+        const currentName = labels.get(statusId);
+        if (previousName === undefined || currentName === undefined) {
+          throw new ValidationError('Status must belong to the target project.', {
+            statusId,
+            projectId,
+          });
+        }
+        const source = this.ensureValidAgentSync(projectId, trackId, previous.agentId, agents);
+        const destination = this.ensureValidAgentSync(
+          projectId,
+          targetTrackId,
+          update.agentId,
+          agents,
+        );
+        const clear = statusId !== previous.statusId && autoClean.includes(statusId);
+        return {
+          update,
+          fields: {
+            trackId: targetTrackId,
+            statusId,
+            agentId: clear ? null : update.agentId,
+            updatedAt,
+          },
+          names: {
+            projectName: project.name,
+            statusId: { previousName, currentName },
+            agentId: {
+              previousName: source?.name,
+              currentName: clear ? undefined : destination?.name,
+            },
+          },
+        };
+      });
+
+      return moves.map(({ update, fields, names }) => {
+        const { id } = update;
+        return this.versionedMutationExecutor.executeInTransaction({
+          resource: 'Epic',
+          id,
+          expectedVersion: update.version,
+          loadCurrent: () => this.getEpicSync(id),
+          versionOf: (epic) => epic.version,
+          prepare: () => ({ kind: 'write', state: fields }),
+          write: ({ actualVersion, nextVersion }, state) =>
+            this.writeEpicVersionSync(id, actualVersion, { ...state, version: nextVersion }),
+          afterWrite: ({ current, nextVersion }, state) => {
+            const moved = { ...current, ...state, version: nextVersion };
+            this.dependencies.appendEvent(eventFactory(moved, current, names));
+          },
+          loadResult: () => this.getEpicSync(id),
+        });
+      });
+    });
+  }
+
+  private assertNoMainDependenciesSync(parentId: string): void {
+    const members = this.db
+      .select({ id: epicsTable.id })
+      .from(epicsTable)
+      .where(epicGroupPredicate(parentId));
+    const schedule = this.db
+      .select({ name: scheduledEpicsTable.name, epicId: scheduledEpicsTable.templateParentEpicId })
+      .from(scheduledEpicsTable)
+      .where(inArraySync(scheduledEpicsTable.templateParentEpicId, members))
+      .get();
+    if (schedule) {
+      throw new ConflictError(
+        `The schedule "${schedule.name}" uses an epic in this group. Change or clear its parent in Main before moving the group.`,
+        { epicId: schedule.epicId },
+      );
+    }
+    const lane = this.db
+      .select({ name: worktreesTable.name, epicId: worktreesTable.epicId })
+      .from(worktreesTable)
+      .where(
+        andSync(isNullSync(worktreesTable.trackId), inArraySync(worktreesTable.epicId, members)),
+      )
+      .get();
+    if (lane) {
+      throw new ConflictError(
+        `The worktree lane "${lane.name}" links to an epic in this group. Finish work in the lane and remove it before moving the group.`,
+        { epicId: lane.epicId },
+      );
+    }
+  }
+
+  private loadTransferGroupSync({ parentId, updates }: EpicGroupTransfer) {
+    const byId = new Map(updates.map((update) => [update.id, update]));
+    const root = byId.get(parentId);
+    if (!root || byId.size !== updates.length) {
+      throw new ValidationError('Include the parent and each child exactly once.', { parentId });
+    }
+    const rows = this.db
+      .select({
+        id: epicsTable.id,
+        parentId: epicsTable.parentId,
+        projectId: epicsTable.projectId,
+        trackId: epicsTable.trackId,
+        version: epicsTable.version,
+        statusId: epicsTable.statusId,
+        agentId: epicsTable.agentId,
+      })
+      .from(epicsTable)
+      .where(epicGroupPredicate(parentId))
+      .all();
+    const stored = new Map(rows.map((epic) => [epic.id, epic]));
+    const parent = stored.get(parentId);
+    if (!parent) throw new NotFoundError('Epic', parentId);
+    const checkedRow = (previous: (typeof rows)[number], update: (typeof updates)[number]) => {
+      if (previous.version !== update.version) {
+        throw new OptimisticLockError('Epic', update.id, {
+          expectedVersion: update.version,
+          actualVersion: previous.version,
+        });
+      }
+      return { previous, update };
+    };
+
+    this.writeGate?.assertWritable(parent.projectId);
+    const group = [checkedRow(parent, root)];
+    if (parent.parentId !== null) {
+      throw new ValidationError('Only a root epic can move its group.', { parentId });
+    }
+    if (stored.size !== byId.size || updates.some(({ id }) => !stored.has(id))) {
+      throw new ConflictError('The child list changed. Reload the epic group and try again.', {
+        parentId,
+      });
+    }
+    for (const update of updates) {
+      if (update.id === parentId) continue;
+      const previous = stored.get(update.id)!;
+      if (previous.projectId !== parent.projectId || previous.trackId !== parent.trackId) {
+        throw new ValidationError('All children must belong to the parent project and track.', {
+          epicId: update.id,
+        });
+      }
+      group.push(checkedRow(previous, update));
+    }
+    return group;
   }
 
   async deleteEpic(
@@ -744,28 +1094,26 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     });
   }
 
-  async listSubEpics(parentId: string, options: ListOptions = {}): Promise<ListResult<Epic>> {
+  async listSubEpics(parentId: string, options: EpicListOptions = {}): Promise<ListResult<Epic>> {
     await this.getEpic(parentId);
-    const { epics } = await import('../../db/schema');
-    const { eq } = await import('drizzle-orm');
     const limit = options.limit || 100;
     const offset = options.offset || 0;
+    const whereClause = andSync(
+      eqSync(epicsTable.parentId, parentId),
+      trackScopePredicate(epicsTable.trackId, options.trackScope ?? 'all'),
+    );
 
-    const items = await this.db
+    const total = this.countEpicsSync(whereClause);
+    const items = this.db
       .select()
-      .from(epics)
-      .where(eq(epics.parentId, parentId))
+      .from(epicsTable)
+      .where(whereClause)
+      .orderBy(epicsTable.createdAt, epicsTable.id)
       .limit(limit)
-      .offset(offset);
+      .offset(offset)
+      .all();
 
-    const itemsWithTags = await Promise.all(items.map((item) => this.getEpic(item.id)));
-
-    return {
-      items: itemsWithTags,
-      total: items.length,
-      limit,
-      offset,
-    };
+    return { items: this.hydrateEpics(items), total, limit, offset };
   }
 
   /**
@@ -794,7 +1142,10 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     const offset = options.offset ?? 0;
     const statusId = options.statusId;
 
-    const conditions = [eq(epics.parentId, parentId)];
+    const conditions = [
+      eq(epics.parentId, parentId),
+      trackScopePredicate(epics.trackId, options.trackScope ?? 'all'),
+    ];
     if (typeof statusId === 'string' && statusId.length > 0) {
       conditions.push(eq(epics.statusId, statusId));
     }
@@ -868,6 +1219,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         SELECT
           e.id,
           e.project_id,
+          e.track_id,
           e.title,
           e.description,
           e.status_id,
@@ -887,6 +1239,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         INNER JOIN statuses s ON s.id = e.status_id
         WHERE e.project_id = ?
           AND e.parent_id IN (${parentIdPlaceholders})
+          AND (? = 0 OR e.track_id IS ?)
           ${archivedCondition}
           ${mcpHiddenCondition}
       )
@@ -899,9 +1252,15 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       throw new StorageError('Unable to access underlying SQLite client for sub-epic batching');
     }
     const stmt = sqlite.prepare(queryStr);
-    const rows = stmt.all(projectId, ...parentIds, limitPerParent) as Array<{
+    const rows = stmt.all(
+      projectId,
+      ...parentIds,
+      ...epicTrackParams(options.trackScope),
+      limitPerParent,
+    ) as Array<{
       id: string;
       project_id: string;
+      track_id: string | null;
       title: string;
       description: string | null;
       status_id: string;
@@ -925,6 +1284,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       const epic: Epic = {
         id: row.id,
         projectId: row.project_id,
+        trackId: row.track_id,
         title: row.title,
         description: row.description,
         statusId: row.status_id,
@@ -957,6 +1317,37 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     }
 
     return result;
+  }
+
+  async countSubEpicsByStatusBatch(
+    projectId: string,
+    parentIds: string[],
+  ): Promise<SubEpicStatusCounts[]> {
+    const rows = this.rawClient
+      .prepare(
+        `SELECT p.id AS parentId, c.status_id AS statusId, COUNT(c.id) AS total
+         FROM epics p
+         LEFT JOIN epics c ON c.parent_id = p.id AND c.project_id = p.project_id
+         WHERE p.project_id = ? AND p.parent_id IS NULL
+           AND p.id IN (SELECT value FROM json_each(?))
+         GROUP BY p.id, c.status_id`,
+      )
+      .all(projectId, JSON.stringify(parentIds)) as Array<{
+      parentId: string;
+      statusId: string | null;
+      total: number;
+    }>;
+
+    const byParent = new Map<string, Record<string, number>>();
+    for (const { parentId, statusId, total } of rows) {
+      let counts = byParent.get(parentId);
+      if (!counts) {
+        counts = Object.create(null) as Record<string, number>;
+        byParent.set(parentId, counts);
+      }
+      if (statusId !== null) counts[statusId] = total;
+    }
+    return Array.from(byParent, ([parentId, counts]) => ({ parentId, counts }));
   }
 
   async countSubEpicsByStatus(parentId: string): Promise<Record<string, number>> {
@@ -1096,6 +1487,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   async getEpicsByIdPrefix(
     projectId: string,
     prefix: string,
+    trackScope: TrackScope = 'all',
   ): Promise<Array<{ id: string; title: string }>> {
     const { epics } = await import('../../db/schema');
     const { eq, and, sql } = await import('drizzle-orm');
@@ -1106,6 +1498,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       .where(
         and(
           eq(epics.projectId, projectId),
+          trackScopePredicate(epics.trackId, trackScope),
           sql`substr(${epics.id}, 1, ${prefix.length}) = ${prefix}`,
         ),
       );
@@ -1202,6 +1595,14 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         existing?.id,
       );
       if (otherRoute) {
+        if (
+          context.actor?.type === 'agent' &&
+          this.getRelationContextSync(otherRoute.targetEpicId).track_id !== focal.track_id
+        ) {
+          throw new ValidationError(
+            'A relation outside this track must be changed from the board.',
+          );
+        }
         displacedEffects.push(otherRoute);
       }
     }
@@ -1287,17 +1688,22 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     options: ListEpicRelationsOptions = {},
   ): Promise<ListResult<EpicRelationListItem>> {
     const focal = this.getRelationContextSync(epicId);
-    this.assertRelationReadWorkspace(focal, options);
+    this.assertRelationReadScope(focal, options);
     const limit = this.normalizeRelationListLimit(options.limit, 'Relation');
     const offset = this.normalizeRelationListOffset(options.offset, 'Relation');
     const relatedEpicId = options.relatedEpicId ?? null;
+    const filter = operatorExecution('epics.list-relations')?.filter;
+    const allowed = filter ? JSON.stringify(filter.projectIds) : null;
     const queryArgs = [
       epicId,
       epicId,
       epicId,
       options.excludeMcpHidden ? 1 : 0,
+      ...epicTrackParams(options.trackScope),
       relatedEpicId,
       relatedEpicId,
+      allowed,
+      allowed,
     ] as const;
     const count = this.rawClient
       .prepare(
@@ -1311,7 +1717,9 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
          INNER JOIN statuses status ON status.id = target.status_id
          WHERE (relation.left_epic_id = ? OR relation.right_epic_id = ?)
            AND (? = 0 OR status.mcp_hidden = 0)
-           AND (? IS NULL OR target.id = ?)`,
+           AND (? = 0 OR target.track_id IS ?)
+           AND (? IS NULL OR target.id = ?)
+           AND (? IS NULL OR target.project_id IN (SELECT value FROM json_each(?)))`,
       )
       .get(...queryArgs) as { total: number };
     const rows = this.rawClient
@@ -1342,7 +1750,9 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
          INNER JOIN statuses status ON status.id = target.status_id
          WHERE (relation.left_epic_id = ? OR relation.right_epic_id = ?)
            AND (? = 0 OR status.mcp_hidden = 0)
+           AND (? = 0 OR target.track_id IS ?)
            AND (? IS NULL OR target.id = ?)
+           AND (? IS NULL OR target.project_id IN (SELECT value FROM json_each(?)))
          ORDER BY lower(project.name), lower(target.title), target.id
          LIMIT ? OFFSET ?`,
       )
@@ -1412,6 +1822,8 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     }
 
     if (uniqueIds.length === 0) return new Map();
+    const filter = operatorExecution('epics.summarize-relations')?.filter;
+    const allowed = filter ? JSON.stringify(filter.projectIds) : null;
 
     const rows = this.rawClient
       .prepare(
@@ -1457,6 +1869,9 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
          INNER JOIN projects focal_project ON focal_project.id = focal_epic.project_id
          WHERE (? = 0 OR target_status.mcp_hidden = 0)
            AND (? IS NULL OR focal_project.workspace_id = ?)
+           AND (? = 0 OR target.track_id IS ?)
+           AND (? = 0 OR focal_epic.track_id IS ?)
+           AND (? IS NULL OR target.project_id IN (SELECT value FROM json_each(?)))
          GROUP BY focal.epic_id`,
       )
       .all(
@@ -1464,6 +1879,10 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         options.excludeMcpHidden ? 1 : 0,
         options.workspaceId ?? null,
         options.workspaceId ?? null,
+        ...epicTrackParams(options.trackScope),
+        ...epicTrackParams(options.trackScope),
+        allowed,
+        allowed,
       ) as Array<{
       epic_id: string;
       related: number;
@@ -1497,7 +1916,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     options: ListEpicRelationCandidatesOptions = {},
   ): Promise<ListResult<EpicRelationCandidate>> {
     const focal = this.getRelationContextSync(epicId);
-    this.assertRelationReadWorkspace(focal, options);
+    this.assertRelationReadScope(focal, options);
     const limit = this.normalizeRelationListLimit(options.limit, 'Relation candidate');
     const offset = this.normalizeRelationListOffset(options.offset, 'Relation candidate');
     const search = typeof options.q === 'string' ? options.q.trim().toLowerCase() : '';
@@ -1509,6 +1928,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       'project.workspace_id = ?',
       'project.is_template = 0',
       '(? = 0 OR status.mcp_hidden = 0)',
+      '(? = 0 OR candidate.track_id IS ?)',
       'candidate.id <> ?',
       '(candidate.parent_id IS NULL OR candidate.parent_id <> ?)',
       '(? IS NULL OR candidate.id <> ?)',
@@ -1521,6 +1941,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     const parameters: Array<string | number | null> = [
       focal.workspace_id,
       options.excludeMcpHidden ? 1 : 0,
+      ...epicTrackParams(options.trackScope),
       focal.id,
       focal.id,
       focal.parent_id,
@@ -1528,6 +1949,11 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       focal.id,
       focal.id,
     ];
+    const filter = operatorExecution('epics.list-relation-candidates')?.filter;
+    if (filter) {
+      conditions.push('candidate.project_id IN (SELECT value FROM json_each(?))');
+      parameters.push(JSON.stringify(filter.projectIds));
+    }
     if (search) {
       const escapedSearch = search.replace(/[\\%_]/g, '\\$&');
       conditions.push(
@@ -1593,7 +2019,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     options: EpicRelationReadOptions = {},
   ): EpicRelationCandidate[] {
     const focal = this.getRelationContextSync(epicId);
-    this.assertRelationReadWorkspace(focal, options);
+    this.assertRelationReadScope(focal, options);
     const normalizedPrefix = typeof prefix === 'string' ? prefix.trim().toLowerCase() : '';
     if (!/^[a-f0-9-]{8,36}$/.test(normalizedPrefix)) {
       return [];
@@ -1610,6 +2036,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
          WHERE project.workspace_id = ?
            AND project.is_template = 0
            AND (? = 0 OR status.mcp_hidden = 0)
+           AND (? = 0 OR candidate.track_id IS ?)
            AND candidate.id <> ?
            AND lower(substr(candidate.id, 1, ?)) = ?
          ORDER BY candidate.id
@@ -1618,6 +2045,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       .all(
         focal.workspace_id,
         options.excludeMcpHidden ? 1 : 0,
+        ...epicTrackParams(options.trackScope),
         focal.id,
         normalizedPrefix.length,
         normalizedPrefix,
@@ -1684,11 +2112,15 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     }
 
     const currentAgent = this.rawClient
-      .prepare('SELECT project_id, is_project_owner FROM agents WHERE id = ?')
-      .get(context.actor.id) as { project_id: string; is_project_owner: number } | undefined;
+      .prepare('SELECT project_id, is_project_owner, track_id FROM agents WHERE id = ?')
+      .get(context.actor.id) as
+      | { project_id: string; is_project_owner: number; track_id: string | null }
+      | undefined;
     if (!currentAgent || currentAgent.project_id !== focal.project_id) {
       throw new ForbiddenError('The caller must currently belong to the focal Epic project.');
     }
+    if (focal.track_id !== currentAgent.track_id) throw new NotFoundError('Epic');
+    if (related.track_id !== currentAgent.track_id) throw new NotFoundError('Related Epic');
     if (related.project_id !== focal.project_id && !Boolean(currentAgent.is_project_owner)) {
       throw new ForbiddenError(
         'Cross-project Epic relations require the focal project current Project Owner.',
@@ -1696,11 +2128,15 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     }
   }
 
-  private assertRelationReadWorkspace(
+  private assertRelationReadScope(
     focal: EpicRelationContextRow,
     options: EpicRelationReadOptions,
   ): void {
-    if (options.workspaceId && focal.workspace_id !== options.workspaceId) {
+    if (
+      (options.workspaceId && focal.workspace_id !== options.workspaceId) ||
+      (options.trackScope !== undefined &&
+        focal.track_id !== epicTrackParams(options.trackScope)[1])
+    ) {
       throw new NotFoundError('Epic');
     }
   }
@@ -1708,7 +2144,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   private getRelationContextSync(epicId: string): EpicRelationContextRow {
     const row = this.rawClient
       .prepare(
-        `SELECT epic.id, epic.project_id, project.workspace_id, epic.parent_id
+        `SELECT epic.id, epic.project_id, project.workspace_id, epic.parent_id, epic.track_id
          FROM epics epic
          INNER JOIN projects project ON project.id = epic.project_id
          WHERE epic.id = ?`,
@@ -2093,13 +2529,14 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     return offset;
   }
 
-  private ensureValidEpicParentSync(
+  private resolveEpicTrackSync(
     projectId: string,
     parentId?: string | null,
+    trackId?: string | null,
     childId?: string,
-  ): void {
+  ): string | null {
     if (!parentId) {
-      return;
+      return trackId ?? null;
     }
 
     if (childId && parentId === childId) {
@@ -2117,6 +2554,10 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         parentProjectId: parent.projectId,
         parentId,
       });
+    }
+
+    if (trackId !== undefined && parent.trackId !== trackId) {
+      throw new ValidationError('Parent epic must belong to the same track.', { parentId });
     }
 
     if (parent.parentId) {
@@ -2154,6 +2595,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         });
       }
     }
+    return parent.trackId;
   }
 
   /**
@@ -2179,12 +2621,28 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     )`;
   }
 
-  private ensureValidAgentSync(projectId: string, agentId?: string | null): void {
+  private assertActiveTrackSync(projectId: string, trackId: string | null): void {
+    if (trackId === null) return;
+    const track = this.db.select().from(tracksTable).where(eqSync(tracksTable.id, trackId)).get();
+    if (!track || track.projectId !== projectId || track.status !== 'active') {
+      throw new ValidationError('Track must be active and belong to the target project.', {
+        projectId,
+        trackId,
+      });
+    }
+  }
+
+  private ensureValidAgentSync(
+    projectId: string,
+    trackId: string | null,
+    agentId?: string | null,
+    cache?: Map<string, Agent>,
+  ): Agent | undefined {
     if (!agentId) {
       return;
     }
 
-    const agent = this.dependencies.getAgent(agentId);
+    const agent = cache?.get(agentId) ?? this.dependencies.getAgent(agentId);
     if (agent.projectId !== projectId) {
       throw new ValidationError('Agent must belong to the same project as the epic.', {
         projectId,
@@ -2192,6 +2650,11 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         agentId,
       });
     }
+    if ((agent.trackId ?? null) !== trackId) {
+      throw new ValidationError('Agent must belong to the same track as the epic.', { agentId });
+    }
+    cache?.set(agentId, agent);
+    return agent;
   }
 
   private setEpicTagsSync(

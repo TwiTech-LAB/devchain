@@ -126,9 +126,7 @@ Antigravity keeps its login in the Secret Service keyring when it finds a
 user-session D-Bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`).
 Without one, it keeps the login in
 `~/.gemini/antigravity-cli/antigravity-oauth-token`, which the provider auth
-vault writes and watches (see
-[`provider-auth.md`](../local-app/scripts/remote-proofs/provider-auth.md#antigravity-agy)).
-So the build purges `dbus-user-session`, and apt pins it, `dbus-x11` and
+vault writes and watches. So the build purges `dbus-user-session`, and apt pins it, `dbus-x11` and
 `gnome-keyring` out. `snapd` requires a session-bus provider, so it is removed
 too. The system bus (`dbus`) stays, because systemd and the guest agent use it.
 

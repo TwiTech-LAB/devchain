@@ -387,7 +387,107 @@ describe('PairedDevicesCard', () => {
 
     expect(await screen.findByText('Pixel')).toBeInTheDocument();
     expect(screen.queryByText('Workspace access')).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Can approve helpers' })).not.toBeInTheDocument();
     expect(global.fetch).not.toHaveBeenCalledWith(expect.stringContaining('/k1/workspaces'));
+  });
+
+  // The card test covers the user confirmation and the hook's real fetch path together.
+  it.each([200, 403])('handles Home verification with HTTP %i', async (status) => {
+    let verified = false;
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/api/e2ee/devices/k1/verify') && init?.method === 'POST') {
+        verified = status === 200;
+        return { ok: verified, status } as Response;
+      }
+      return mockFetch([
+        ['/k1/safety-number', { safetyNumber: '12345 67890' }],
+        [
+          '/api/workspaces',
+          [
+            { id: 'w1', name: 'Default', isDefault: true },
+            { id: 'w2', name: 'Second workspace', isDefault: false },
+          ],
+        ],
+        ['/k1/workspaces', { workspaceIds: ['w1'], explicit: false }],
+        ['/api/e2ee/devices', [device({ trust: verified ? 'verified' : 'unverified' })]],
+      ])(input);
+    });
+    global.fetch = fetchMock;
+
+    render(<PairedDevicesCard />);
+    const row = within(await screen.findByTestId('paired-device-k1'));
+    const grant = row.getByRole('switch', { name: 'Can approve helpers' });
+    expect(grant).toBeDisabled();
+    expect(grant).toHaveAccessibleDescription(
+      'Verify this phone first: show its safety number and confirm that it matches the phone.',
+    );
+    expect(row.queryByRole('button', { name: 'Numbers match' })).not.toBeInTheDocument();
+
+    fireEvent.click(row.getByRole('button', { name: 'Show safety number' }));
+    fireEvent.click(await row.findByRole('button', { name: 'Numbers match' }));
+    const dialog = within(screen.getByRole('dialog', { name: 'Mark this phone as verified?' }));
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/e2ee/devices/k1/verify'),
+      expect.anything(),
+    );
+    expect(
+      dialog.getByText('Confirm only if the safety number on the phone is the same.'),
+    ).toBeVisible();
+    fireEvent.click(dialog.getByRole('button', { name: 'Confirm' }));
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/e2ee/devices/k1/verify'),
+      expect.objectContaining({ method: 'POST' }),
+    );
+
+    if (verified) {
+      expect(await screen.findByText('Verified')).toBeVisible();
+      expect(screen.getByRole('switch', { name: 'Can approve helpers' })).toBeEnabled();
+      expect(screen.queryByRole('button', { name: 'Numbers match' })).not.toBeInTheDocument();
+    } else {
+      expect(await row.findByRole('alert')).toHaveTextContent(
+        'Verify this phone on the computer that runs DevChain.',
+      );
+      expect(grant).toBeDisabled();
+      expect(row.getByText('Trusted on first use')).toBeVisible();
+    }
+  });
+
+  it('lets the PC grant and remove helper approval for a verified phone in multi-workspace mode', async () => {
+    const workspaces = [
+      { id: 'w1', name: 'Default', isDefault: true },
+      { id: 'w2', name: 'Second workspace', isDefault: false },
+    ];
+    const putHelperApproval = jest.fn();
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/k1/helper-approval') && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { canApproveHelpers: boolean };
+        putHelperApproval(body);
+        return { ok: true, status: 200, json: async () => body } as Response;
+      }
+      return mockFetch([
+        ['/api/workspaces', workspaces],
+        ['/workspaces', { workspaceIds: ['w1'], explicit: false }],
+        ['/api/e2ee/devices', [device({ trust: 'verified' }), device({ kid: 'k2' })]],
+      ])(input);
+    });
+
+    render(<PairedDevicesCard />);
+    const pixel = await screen.findByTestId('paired-device-k1');
+    const verifiedSwitch = within(pixel).getByRole('switch', { name: 'Can approve helpers' });
+    const unverifiedSwitch = within(screen.getByTestId('paired-device-k2')).getByRole('switch', {
+      name: 'Can approve helpers',
+    });
+    expect(unverifiedSwitch).toBeDisabled();
+    expect(verifiedSwitch).not.toBeChecked();
+    fireEvent.click(verifiedSwitch);
+    await waitFor(() => expect(verifiedSwitch).toBeChecked());
+    fireEvent.click(verifiedSwitch);
+    await waitFor(() => expect(verifiedSwitch).not.toBeChecked());
+    expect(putHelperApproval.mock.calls).toEqual([
+      [{ canApproveHelpers: true }],
+      [{ canApproveHelpers: false }],
+    ]);
   });
 
   it('renders inverse subsets and lets Default be unchecked after selecting W2', async () => {

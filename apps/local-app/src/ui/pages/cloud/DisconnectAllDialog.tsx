@@ -58,6 +58,25 @@ interface DockerChoice {
   choices: Record<string, DockerCopyBackChoice>;
 }
 
+function handoffProblem(list: RemoteProjectLanes | null | undefined): string | null {
+  const lanes = list?.lanes ?? [];
+  const plain = lanes.filter((row) => row.trackId == null);
+  if (plain.length)
+    return `Remove lanes on the VM first: ${plain.map((row) => row.name).join(', ')}.`;
+  // The server refuses on a reason too: hidden or submodule work leaves the status clean.
+  const unsafe = lanes.filter(
+    ({ inspection }) => inspection?.status !== 'clean' || inspection.reason !== null,
+  );
+  return unsafe.length
+    ? unsafe
+        .map(
+          ({ name, inspection }) =>
+            `${inspection?.name ?? name}: ${inspection?.reason ?? 'unknown track state'}`,
+        )
+        .join(', ')
+    : null;
+}
+
 function useWideLayout(): boolean {
   const [wide, setWide] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -152,10 +171,10 @@ export function DisconnectAllDialog({
           (failedCount > 0
             ? `${failedCount} files can't sync. Fix file sync before disconnecting.`
             : null) ||
-          (data?.lanes?.lanes.length
-            ? `Remove lanes on the VM first: ${data.lanes.lanes.map(({ name }) => name).join(', ')}.`
-            : null) ||
-          (check.isError ? getErrorMessage(check.error, 'Could not check lanes on the VM.') : null)
+          handoffProblem(data?.lanes) ||
+          (check.isError
+            ? getErrorMessage(check.error, 'Could not check lanes and tracks on the VM.')
+            : null)
         : null);
     const checking = !offline && (check.isPending || check.isFetching);
     const label = problem
@@ -204,7 +223,7 @@ export function DisconnectAllDialog({
           Fix file sync
         </Button>
       )}
-      {row.checking && <p>Checking Docker data, file sync and lanes…</p>}
+      {row.checking && <p>Checking Docker data, file sync, lanes and tracks…</p>}
       {offline && (
         <div>
           <p className="font-medium">What may be lost</p>
@@ -220,6 +239,10 @@ export function DisconnectAllDialog({
               folders={row.data?.folders ?? null}
               generic="VM file changes are not synced back."
             />
+            <li>
+              Uncommitted or unsynced track work may be lost. Tracks without teams on this PC will
+              be marked as failed.
+            </li>
             <li>Agent time may include unfinalized work.</li>
             <li>Lanes on the VM are unknown and may be lost.</li>
           </ul>

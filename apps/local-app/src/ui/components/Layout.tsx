@@ -1,11 +1,15 @@
-import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { ReactNode, useContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, matchPath, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useSelectedProject } from '../hooks/useProjectSelection';
 import { useProjectActivityReporter } from '../hooks/useProjectActivityReporter';
 import { preloadReviewsPage } from '../pages/ReviewsPage.lazy';
+import { SettingsSwitcher } from '../pages/settings/SettingsLinks';
+import { resolveSettings, settingsHref } from '../pages/settings/settingsNavigation';
+import { OperatorHelperApprovalModal } from '../pages/settings/operator-mcp/OperatorHelperApprovalModal';
 import { VaultRequestModal } from '../pages/vault/VaultRequestModal';
 import { Button } from './ui/button';
+import { HeaderTrackTarget } from './shared/HeaderTrackSwitcher';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import { GithubStarPrompt } from './GithubStarPrompt';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
@@ -22,7 +26,10 @@ import {
   useTerminalWindows,
 } from '../terminal-windows';
 import { useAppSocket } from '../hooks/useAppSocket';
-import { ProjectGate, RemoteBadge } from './BackendBoundary';
+import { isTerminalControl, terminalBlockedByDialog } from './terminal/terminal-controls';
+import { TerminalDrafts } from './terminal/useFormImageDraft';
+import { TerminalQuestionsProvider } from './terminal/questions/TerminalQuestionsProvider';
+import { ProjectGate, RemoteBadge, unusableRemote } from './BackendBoundary';
 import {
   Dialog,
   DialogContent,
@@ -104,8 +111,9 @@ interface NavItem {
   hidden?: boolean;
   /** Only show this item when gated Cloud UI features are enabled. */
   cloudUiOnly?: boolean;
-  /** Override active-state matching for paths with query strings (e.g. `/cloud?section=notifications`). */
-  activeMatch?: (location: { pathname: string; search: string }) => boolean;
+  matchesSearch?: (search: string) => boolean;
+  waitsForRuntime?: boolean;
+  headingHint?: string;
 }
 
 interface NavSection {
@@ -130,6 +138,10 @@ interface KeyboardShortcut {
   cloudUiOnly?: boolean;
 }
 
+function isNotificationsSection(search: string) {
+  return new URLSearchParams(search).get('section') === 'notifications';
+}
+
 // Grouped navigation sections for collapsible sidebar
 const navSections: NavSection[] = [
   {
@@ -137,28 +149,23 @@ const navSections: NavSection[] = [
     collapsible: false,
     items: [
       { label: 'Projects', path: '/projects', icon: FolderOpen },
-      { label: 'Chat', path: '/chat', icon: MessageSquare },
-      {
-        label: 'Board',
-        path: '/board',
-        icon: LayoutGrid,
-        // Epic detail pages are reached from the board, so they keep it active.
-        activeMatch: (loc) =>
-          loc.pathname === '/board' ||
-          loc.pathname.startsWith('/board/') ||
-          loc.pathname.startsWith('/epics/'),
-      },
-      { label: 'Reviews', path: '/reviews', icon: GitCompareArrows },
+      { label: 'Chat', path: '/chat', icon: MessageSquare, waitsForRuntime: true },
+      { label: 'Board', path: '/board', icon: LayoutGrid },
+      { label: 'Reviews', path: '/reviews', icon: GitCompareArrows, waitsForRuntime: true },
       { label: 'Registry', path: '/registry', icon: Package },
       { label: 'Skills', path: '/skills', icon: Sparkles },
-      { label: 'Plugins', path: '/plugins', icon: Package },
+      {
+        label: 'Plugins',
+        path: '/plugins',
+        icon: Package,
+        headingHint: 'Policy changes don’t install plugins.',
+      },
       {
         label: 'Notifications',
         path: '/cloud?section=notifications',
         icon: Bell,
         cloudUiOnly: true,
-        activeMatch: (loc) =>
-          loc.pathname === '/cloud' && loc.search.includes('section=notifications'),
+        matchesSearch: isNotificationsSection,
       },
     ],
   },
@@ -189,8 +196,7 @@ const navSections: NavSection[] = [
         path: '/cloud',
         icon: Cloud,
         cloudUiOnly: true,
-        activeMatch: (loc) =>
-          loc.pathname === '/cloud' && !loc.search.includes('section=notifications'),
+        matchesSearch: (search) => !isNotificationsSection(search),
       },
       { label: 'Settings', path: '/settings', icon: Settings },
     ],
@@ -272,26 +278,25 @@ function RemoteGateStatusRow({ reason, children }: { reason: string; children: R
 }
 
 export function Layout(props: LayoutProps) {
-  const { cloudUiEnabled, runtimeInfo } = useRuntime();
-
+  const { selectedProjectId } = useSelectedProject();
+  const backend = useOptionalBackend();
+  const ready =
+    !backend || (backend.ready && !(backend.activeRemote && unusableRemote(backend.activeRemote)));
   return (
     <BreadcrumbsProvider>
-      <TerminalWindowsProvider>
-        <LayoutShell {...props} cloudUiEnabled={cloudUiEnabled} runtimeInfo={runtimeInfo} />
-        <TerminalWindowsLayer />
+      <TerminalWindowsProvider key={selectedProjectId}>
+        <TerminalQuestionsProvider projectId={ready ? (selectedProjectId ?? null) : null}>
+          <LayoutShell {...props} />
+          <TerminalWindowsLayer />
+        </TerminalQuestionsProvider>
       </TerminalWindowsProvider>
     </BreadcrumbsProvider>
   );
 }
 
-function LayoutShell({
-  children,
-  cloudUiEnabled,
-  runtimeInfo,
-}: LayoutProps & {
-  cloudUiEnabled: boolean;
-  runtimeInfo: import('@/ui/lib/runtime').RuntimeInfo | undefined;
-}) {
+function LayoutShell({ children }: LayoutProps) {
+  const [trackTarget, setTrackTarget] = useState<HTMLDivElement | null>(null);
+  const { cloudUiEnabled, runtimeInfo, runtimeLoading } = useRuntime();
   const fetchFn = useFetchFactory();
   const queryClient = useQueryClient();
   const location = useLocation();
@@ -407,8 +412,19 @@ function LayoutShell({
     [runtimeInfo?.bootId, selectedProjectId, fetchFn],
   );
 
+  const savedDrafts = useContext(TerminalDrafts);
   useAppSocket({
     message: (envelope: WsEnvelope) => {
+      if (
+        envelope.topic === 'sessions' &&
+        (envelope.type === 'stopped' || envelope.type === 'started')
+      ) {
+        const id = (envelope.payload as { sessionId?: string })?.sessionId;
+        if (id && savedDrafts) {
+          savedDrafts.get(id)?.form.dispose();
+          savedDrafts.delete(id);
+        }
+      }
       if (envelope.topic !== 'system' || envelope.type !== 'session_recommendation') {
         return;
       }
@@ -625,11 +641,14 @@ function LayoutShell({
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) {
+      if (event.defaultPrevented || isTerminalControl(event.target) || terminalBlockedByDialog())
         return;
-      }
-
       const target = event.target as HTMLElement | null;
+      if (
+        event.key === 'Enter' &&
+        target?.closest('button, a, [role="button"], [data-terminal-status]')
+      )
+        return;
       const tagName = target?.tagName ?? '';
       const isEditable =
         target?.isContentEditable ||
@@ -824,10 +843,20 @@ function LayoutShell({
     toggleTerminalDock,
   ]);
 
+  const matchedItem = visibleNavSections
+    .flatMap((section) => section.items)
+    .find(
+      (item) =>
+        matchPath(item.path.split('?')[0], location.pathname) &&
+        (!item.matchesSearch || item.matchesSearch(location.search)),
+    );
+
   const isActive = (item: NavItem) => {
-    if (item.activeMatch)
-      return item.activeMatch({ pathname: location.pathname, search: location.search });
-    return location.pathname === item.path || location.pathname.startsWith(item.path + '/');
+    if (matchedItem) return item === matchedItem;
+    if (item.matchesSearch) return false;
+    // Epic detail pages are reached from the board, so they keep it active.
+    if (item.path === '/board' && matchPath('/epics/:id', location.pathname)) return true;
+    return !!matchPath({ path: item.path, end: false }, location.pathname);
   };
 
   const toggleSidebar = () => setSidebarOpen(!sidebarOpen);
@@ -835,12 +864,24 @@ function LayoutShell({
   const hasProjects = projects.length > 0;
   const projectPath = selectedProject?.rootPath;
   const { items: breadcrumbItems } = useBreadcrumbs();
+  const waitingForRuntime = runtimeLoading && matchedItem?.waitsForRuntime;
+  const primaryItem = breadcrumbItems.length || waitingForRuntime ? undefined : matchedItem;
+  const inSettings = primaryItem?.path === '/settings';
+  const currentSetting = inSettings ? resolveSettings(location).item : null;
+  const settingsIndex = inSettings ? settingsHref(location, null) : '/settings';
+  const checksHref =
+    currentSetting?.key === 'checks'
+      ? location
+      : inSettings
+        ? settingsHref(location, 'checks')
+        : '/settings?section=system';
   const breadcrumbs = useMemo(() => {
-    if (breadcrumbItems.length) {
-      return breadcrumbItems;
-    }
+    if (currentSetting)
+      return [{ label: 'Settings', href: settingsIndex }, { label: currentSetting.label }];
+    if (breadcrumbItems.length) return breadcrumbItems;
+    if (primaryItem) return [{ label: primaryItem.label }];
     return buildFallbackBreadcrumbs(location.pathname);
-  }, [breadcrumbItems, location.pathname]);
+  }, [breadcrumbItems, primaryItem, location.pathname, currentSetting, settingsIndex]);
 
   const {
     data: preflightResult,
@@ -918,40 +959,40 @@ function LayoutShell({
   // `fetchQuery` also runs while the dock query is disabled (collapsed dock).
   const handleDockSessionsChangeRef = useRef(handleDockSessionsChange);
   handleDockSessionsChangeRef.current = handleDockSessionsChange;
-  const dockScopeRef = useRef({ projectId: selectedProjectId, fetchFn });
-  dockScopeRef.current = { projectId: selectedProjectId, fetchFn };
-  useEffect(
-    () =>
-      onRollbackHoldReleased((sessionId) => {
-        const reconciling = reconcilingSessionIdsRef.current;
-        reconciling.set(sessionId, (reconciling.get(sessionId) ?? 0) + 1);
-        const endReconcile = () => {
-          const count = (reconciling.get(sessionId) ?? 1) - 1;
-          if (count > 0) reconciling.set(sessionId, count);
-          else reconciling.delete(sessionId);
-        };
-        const queryKey = [...TERMINAL_SESSIONS_QUERY_KEY, selectedProjectId ?? 'all'] as const;
-        void (async () => {
-          let sessions: ActiveSession[];
-          try {
-            // A poll sent while the row was stopped must not land after this list.
-            await queryClient.cancelQueries({ queryKey });
-            sessions = await queryClient.fetchQuery({
-              queryKey,
-              queryFn: () => fetchActiveSessions(selectedProjectId ?? undefined, fetchFn),
-              staleTime: 0,
-            });
-          } finally {
-            endReconcile();
-          }
-          // A list of the project or backend that the user left must not close current windows.
-          const scope = dockScopeRef.current;
-          if (scope.projectId !== selectedProjectId || scope.fetchFn !== fetchFn) return;
-          handleDockSessionsChangeRef.current(sessions);
-        })().catch(() => undefined);
-      }),
-    [fetchFn, queryClient, selectedProjectId],
-  );
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onRollbackHoldReleased((sessionId) => {
+      const reconciling = reconcilingSessionIdsRef.current;
+      reconciling.set(sessionId, (reconciling.get(sessionId) ?? 0) + 1);
+      const endReconcile = () => {
+        const count = (reconciling.get(sessionId) ?? 1) - 1;
+        if (count > 0) reconciling.set(sessionId, count);
+        else reconciling.delete(sessionId);
+      };
+      const queryKey = [...TERMINAL_SESSIONS_QUERY_KEY, selectedProjectId ?? 'all'] as const;
+      void (async () => {
+        let sessions: ActiveSession[];
+        try {
+          // A poll sent while the row was stopped must not land after this list.
+          await queryClient.cancelQueries({ queryKey });
+          sessions = await queryClient.fetchQuery({
+            queryKey,
+            queryFn: () => fetchActiveSessions(selectedProjectId ?? undefined, fetchFn),
+            staleTime: 0,
+          });
+        } finally {
+          endReconcile();
+        }
+        // A list of the project or backend that the user left must not close current windows.
+        if (!active) return;
+        handleDockSessionsChangeRef.current(sessions);
+      })().catch(() => undefined);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [fetchFn, queryClient, selectedProjectId]);
 
   const handleDockSessionTerminated = useCallback(
     (sessionId: string) => {
@@ -1019,6 +1060,7 @@ function LayoutShell({
   return (
     <ToastHost>
       <VaultRequestModal />
+      <OperatorHelperApprovalModal />
       <GithubStarPrompt />
       <div
         className={cn(
@@ -1038,7 +1080,7 @@ function LayoutShell({
         {/* Sidebar */}
         <aside
           className={cn(
-            'fixed inset-y-0 left-0 z-50 flex flex-col border-r border-border bg-shell transition-all duration-300 lg:relative lg:translate-x-0',
+            'fixed inset-y-0 left-0 z-50 flex flex-col border-r border-border bg-shell transition-all duration-300 lg:relative lg:z-30 lg:translate-x-0',
             sidebarOpen ? 'translate-x-0' : '-translate-x-full',
             sidebarCollapsed ? 'w-20' : 'w-64',
           )}
@@ -1071,9 +1113,9 @@ function LayoutShell({
               </button>
             ) : (
               <div className="flex items-center gap-2">
-                <h1 className="text-xl font-bold">Devchain</h1>
+                <span className="text-xl font-bold">Devchain</span>
                 <Link
-                  to="/settings?section=system"
+                  to={checksHref}
                   onClick={() => setSidebarOpen(false)}
                   className={cn(
                     'relative flex h-7 w-7 items-center justify-center rounded-md border transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2',
@@ -1198,7 +1240,7 @@ function LayoutShell({
                         return (
                           <li key={item.path}>
                             <Link
-                              to={item.path}
+                              to={item.path === '/settings' ? settingsIndex : item.path}
                               onClick={() => setSidebarOpen(false)}
                               {...preloadHandlers}
                               className={cn(
@@ -1244,7 +1286,7 @@ function LayoutShell({
             )}
           >
             <Link
-              to="/settings?section=system"
+              to={checksHref}
               onClick={() => setSidebarOpen(false)}
               className={cn(
                 'flex items-center text-sm',
@@ -1271,34 +1313,35 @@ function LayoutShell({
         {/* Main Content Area */}
         <div className="flex flex-1 flex-col overflow-hidden">
           {/* Header */}
-          <header className="flex h-16 items-center justify-between border-b border-border bg-shell px-4 lg:px-6">
-            <div className="flex items-center gap-4">
+          <header className="flex min-h-16 shrink-0 flex-wrap-reverse items-center gap-2 border-b border-border bg-shell px-4 py-2">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+              <Breadcrumbs
+                items={breadcrumbs}
+                currentAsHeading={!!primaryItem}
+                currentHeading={currentSetting && <SettingsSwitcher current={currentSetting} />}
+                className="min-w-0 text-muted-foreground [overflow-wrap:anywhere] [&_ol]:flex-wrap"
+              />
+              {primaryItem?.headingHint && (
+                <span className="text-sm text-muted-foreground">{primaryItem.headingHint}</span>
+              )}
+            </div>
+
+            <div className="flex min-w-0 grow basis-full flex-wrap items-center justify-end gap-2 lg:basis-auto">
               <Button
                 variant="ghost"
                 size="sm"
-                className="lg:hidden"
+                className="mr-auto lg:hidden"
                 onClick={toggleSidebar}
                 aria-label="Open sidebar"
               >
                 <Menu className="h-5 w-5" />
               </Button>
-              <div className="hidden max-w-[360px] flex-1 truncate md:flex">
-                <Breadcrumbs
-                  items={breadcrumbs}
-                  className="text-muted-foreground [&_a]:text-muted-foreground [&_a:hover]:text-foreground"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
               <RemoteBadge />
               <WorkspaceSwitcher
                 workspaces={workspaces}
                 selectedWorkspaceId={selectedWorkspaceId}
                 onSelect={setSelectedWorkspaceId}
               />
-              {/* Project selector placeholder */}
-              {/* Command menu button placeholder */}
               {projectsError ? (
                 <div className="flex items-center gap-2">
                   <span className="text-sm text-destructive">Failed to load projects</span>
@@ -1312,7 +1355,7 @@ function LayoutShell({
                 <Select value={selectedProjectId} onValueChange={handleProjectChange}>
                   <SelectTrigger
                     data-testid="project-selector-select"
-                    className="w-64"
+                    className="w-40 min-w-0 max-w-64 grow [&>svg]:shrink-0"
                     aria-label={selectedProjectId ? 'Selected project' : 'Select a project'}
                   >
                     <SelectValue placeholder="Select a project" />
@@ -1330,9 +1373,12 @@ function LayoutShell({
                   No projects yet? Create one
                 </Link>
               )}
-              {/* Epic search: available when project selected, hidden on small screens */}
+              <div ref={setTrackTarget} className="contents" />
               {selectedProjectId && (
-                <EpicSearchInput projectId={selectedProjectId} className="hidden lg:block" />
+                <EpicSearchInput
+                  projectId={selectedProjectId}
+                  className="w-40 min-w-0 max-w-64 grow"
+                />
               )}
               {/* Cloud connection indicator moved to TerminalDock right slot */}
               {/* Theme toggle: inline on >=sm, popover on small screens */}
@@ -1367,9 +1413,15 @@ function LayoutShell({
           </header>
 
           {/* Main Content */}
-          <main className="flex-1 overflow-y-auto">
+          <main className="min-h-0 flex-1 overflow-y-auto">
             <div className="flex h-full min-h-0 flex-col px-4 py-3">
-              <ProjectGate scope="page">{children}</ProjectGate>
+              <ProjectGate scope="page">
+                <HeaderTrackTarget.Provider
+                  value={selectedProject && !projectsLoading && !projectsError ? trackTarget : null}
+                >
+                  {children}
+                </HeaderTrackTarget.Provider>
+              </ProjectGate>
             </div>
           </main>
 

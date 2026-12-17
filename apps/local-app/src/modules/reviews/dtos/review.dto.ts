@@ -73,6 +73,7 @@ export function mapSideFromStorage(side: 'left' | 'right' | null): DiffSideDto |
  */
 export const CreateReviewSchema = z.object({
   projectId: z.string().uuid(),
+  trackId: z.string().uuid().nullable().optional(),
   epicId: z.string().uuid().nullable().optional(),
   title: z.string().min(1, 'Title is required'),
   description: z.string().nullable().optional(),
@@ -157,6 +158,7 @@ export type ListCommentsQueryDto = z.infer<typeof ListCommentsQuerySchema>;
 
 export const ActiveReviewQuerySchema = z.object({
   projectId: z.string().uuid(),
+  trackId: z.string().uuid().optional(),
 });
 export type ActiveReviewQueryDto = z.infer<typeof ActiveReviewQuerySchema>;
 

@@ -1,6 +1,7 @@
 import { homedir } from 'node:os';
 import { posix } from 'node:path';
 import type { IntegrationProvider, Project } from '../../storage/models/domain.models';
+import { MANAGED_WORKTREES_DIR, WORKTREE_NAME_SOURCE } from '../../worktrees/worktree-path';
 import type { ExternalSubtaskSnapshot } from '../models/external-provider.models';
 
 export interface ManagedSubtaskContent {
@@ -25,6 +26,24 @@ interface ManagedSubtaskProjectAliasCandidate {
 }
 
 const PATH_CONTINUATION_CLASS = 'A-Za-z0-9._-';
+
+// Quotes, backticks, table pipes and angle brackets end a path or URL token. An opening
+// parenthesis or bracket stays in the token only when it closes before the next slash or
+// delimiter: a JSON field, a table cell or a Markdown link then ends at its own delimiter,
+// and a VM home such as /vm/user(alice)(ops) stays whole. A path segment also keeps a closing
+// one without an opener, as in /vm/a](b). A URL ends there, so a later checkout is still found.
+// A pair never contains a closer, which keeps the match unambiguous and linear.
+const TOKEN_DELIMITERS = '\\s"`|<>';
+function tokenPart(plain: string, excluded: string): string {
+  const pair = `[^${excluded}${TOKEN_DELIMITERS}()\\[\\]]*`;
+  return `(?:${plain}|\\(${pair}\\)|\\[${pair}\\])`;
+}
+const TOKEN_PART = tokenPart(`[^${TOKEN_DELIMITERS}()\\[\\]]`, '');
+const TOKEN_SEGMENT = `${tokenPart(`[^/${TOKEN_DELIMITERS}(\\[]`, '/')}+`;
+// Check after the prefix so even the second slash of a URL scheme is visible.
+// Leave the root alternative free to redact local paths in query parameters.
+const OUTSIDE_URL = `(?<![A-Za-z][A-Za-z0-9+.-]*://${TOKEN_PART}*)`;
+const CHECKOUT_MARKER = `/${MANAGED_WORKTREES_DIR.join('/')}/`;
 
 function normalizeAbsolutePosixPath(candidate: string | null | undefined): string | null {
   if (!candidate || !posix.isAbsolute(candidate)) {
@@ -106,19 +125,39 @@ function projectAliasCandidates(
 function redactProjectPaths(
   value: string,
   candidates: readonly ManagedSubtaskProjectAliasCandidate[],
+  homes: readonly string[],
+  input?: ManagedSubtaskProjectAliasInput,
 ): string {
-  if (candidates.length === 0) {
+  if (!input?.projects.length) {
     return value;
   }
-  const candidatesByRoot = new Map(candidates.map((candidate) => [candidate.rootPath, candidate]));
-  const roots = candidates.map((candidate) => escapeRegExp(candidate.rootPath)).join('|');
+  // Checkout IDs remain unambiguous even when roots are shared or invalid.
+  const byId = new Map(input.projects.map((project) => [project.id, project]));
+  const byRoot = new Map(candidates.map((candidate) => [candidate.rootPath, candidate]));
+  const alternatives: string[] = [];
+  // Without the marker no checkout can match, and the per-path prefix scan is skipped.
+  if (value.includes(CHECKOUT_MARKER)) {
+    const ids = [...byId.keys()].map(escapeRegExp).join('|');
+    const home = homes.map(escapeRegExp).join('|');
+    const prefix = `(?:${home}|~|\\$HOME|\\$\\{HOME\\}|(?:/${TOKEN_SEGMENT})+?)`;
+    alternatives.push(
+      `${prefix}${escapeRegExp(CHECKOUT_MARKER)}(?<id>${ids})/${WORKTREE_NAME_SOURCE}${OUTSIDE_URL}`,
+    );
+  }
+  if (byRoot.size) {
+    alternatives.push(`(?<root>${[...byRoot.keys()].map(escapeRegExp).join('|')})`);
+  }
+  if (!alternatives.length) {
+    return value;
+  }
   const pattern = new RegExp(
-    `(^|[^${PATH_CONTINUATION_CLASS}])(${roots})(?=/|$|[^${PATH_CONTINUATION_CLASS}])`,
+    `(?<boundary>^|[^${PATH_CONTINUATION_CLASS}])(?:${alternatives.join('|')})(?=/|$|[^${PATH_CONTINUATION_CLASS}])`,
     'g',
   );
-  return value.replace(pattern, (_match, boundary: string, rootPath: string) => {
-    const candidate = candidatesByRoot.get(rootPath);
-    return candidate ? `${boundary}{project:${candidate.name}}` : _match;
+  return value.replace(pattern, (match: string, ...args: unknown[]) => {
+    const { boundary, id, root } = args[args.length - 1] as Record<string, string | undefined>;
+    const project = id === undefined ? byRoot.get(root ?? '') : byId.get(id);
+    return project ? `${boundary}{project:${project.name}}` : match;
   });
 }
 
@@ -141,7 +180,10 @@ export function redactManagedSubtaskContent(
   const homeCandidates = managedSubtaskHomeCandidates(projectRoot, sources);
   const projectCandidates = projectAliasCandidates(projectAliases);
   const redact = (value: string): string =>
-    redactHomePaths(redactProjectPaths(value, projectCandidates), homeCandidates);
+    redactHomePaths(
+      redactProjectPaths(value, projectCandidates, homeCandidates, projectAliases),
+      homeCandidates,
+    );
   return {
     title: redact(content.title),
     description: content.description === null ? null : redact(content.description),

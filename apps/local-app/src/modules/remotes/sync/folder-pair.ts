@@ -18,6 +18,7 @@ import type { GitCoordinatorStatus, GitFence } from '../git-coordinator/git-coor
 import { GitOwnerStore } from '../git-owner.store';
 import { RemoteHostClient } from '../operations/remote-host.client';
 import { RemoteHostRequestError } from '../transport/host-transport';
+import { directRead, type VmRead } from './remote-routine-scheduler.service';
 
 export type FolderSide = 'home' | 'vm';
 
@@ -27,12 +28,13 @@ export async function sharedGitStatus(
   host: Pick<RemoteHostClient, 'syncFolderExists' | 'gitCoordinatorStatus'>,
   projectId: string,
   remoteId: string,
+  read: VmRead = directRead,
 ): Promise<GitCoordinatorStatus | undefined> {
   const folders = await files.projectFolders(projectId);
   const shared =
     folders.some(({ kind }) => kind === 'git') ||
-    (await host.syncFolderExists(remoteId, projectFolderId(projectId, 'git')));
-  if (shared) return host.gitCoordinatorStatus(remoteId, projectId);
+    (await read(() => host.syncFolderExists(remoteId, projectFolderId(projectId, 'git'))));
+  if (shared) return read(() => host.gitCoordinatorStatus(remoteId, projectId));
 }
 
 export interface FolderPairSideAdapter {
@@ -198,9 +200,9 @@ export class FolderPairs {
   ) {}
 
   /** Use a new pair for each tick or operation step because resetting a VM changes its device ID. */
-  for(remoteId: string): FolderPair {
+  for(remoteId: string, read: VmRead = directRead): FolderPair {
     return new FolderPair(
-      { home: homeSide(this.files), vm: vmSide(this.host, remoteId) },
+      { home: homeSide(this.files), vm: vmSide(this.host, remoteId, read) },
       this.gitOwner,
     );
   }
@@ -220,21 +222,20 @@ function homeSide(files: FileSyncService): FolderPairSideAdapter {
   };
 }
 
-function vmSide(host: RemoteHostClient, remoteId: string): FolderPairSideAdapter {
+function vmSide(host: RemoteHostClient, remoteId: string, read: VmRead): FolderPairSideAdapter {
   let deviceLookup: Promise<string> | undefined;
   return {
     deviceId: () =>
-      (deviceLookup ??= host
-        .syncDevice(remoteId)
+      (deviceLookup ??= read(() => host.syncDevice(remoteId))
         .then((device) => device.deviceId)
         .catch((error: unknown) => {
           deviceLookup = undefined;
           throw error;
         })),
     status: (folderId, peerDeviceId, options) =>
-      host.syncStatus(remoteId, folderId, peerDeviceId, options),
-    configuration: (folderId) => host.syncFolderConfiguration(remoteId, folderId),
-    localChanges: (folderId) => host.syncLocalChanges(remoteId, folderId),
+      read(() => host.syncStatus(remoteId, folderId, peerDeviceId, options)),
+    configuration: (folderId) => read(() => host.syncFolderConfiguration(remoteId, folderId)),
+    localChanges: (folderId) => read(() => host.syncLocalChanges(remoteId, folderId)),
     scan: (folderId, fence) => host.syncScan(remoteId, folderId, fence),
     override: (folderId, fence) => host.syncOverride(remoteId, folderId, fence),
     update: (folderId, patch, fence) => host.syncFolderType(remoteId, folderId, patch, fence),

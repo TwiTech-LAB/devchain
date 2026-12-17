@@ -40,11 +40,7 @@ export async function handleListSessions(
       ...new Set(activeSessions.map((s) => s.agentId).filter((id): id is string => !!id)),
     ];
     const agentResults = await Promise.all(
-      agentIds.map((id) =>
-        ctx.storage
-          .getAgent(id)
-          .catch(() => null as { id: string; name: string; projectId: string } | null),
-      ),
+      agentIds.map((id) => ctx.storage.getAgent(id).catch(() => null)),
     );
     const agentMap = new Map(
       agentResults.filter((a): a is NonNullable<typeof a> => a !== null).map((a) => [a.id, a]),
@@ -65,15 +61,26 @@ export async function handleListSessions(
     const projectMap = new Map(
       projectResults.filter((p): p is NonNullable<typeof p> => p !== null).map((p) => [p.id, p]),
     );
+    const trackIds = new Set(
+      [...agentMap.values()].flatMap(({ trackId }) => (trackId ? [trackId] : [])),
+    );
+    const tracks = await Promise.all(
+      [...trackIds].map((id) => ctx.storage.getTrack(id).catch(() => null)),
+    );
+    const trackNames = new Map(
+      tracks.flatMap((track) => (track ? [[track.id, track.name] as const] : [])),
+    );
 
     const sessions: SessionSummary[] = activeSessions.map((session) => {
       const agent = session.agentId ? agentMap.get(session.agentId) : undefined;
       const project = agent?.projectId ? projectMap.get(agent.projectId) : undefined;
+      const trackName = agent?.trackId ? trackNames.get(agent.trackId) : undefined;
 
       return {
         sessionIdShort: session.id.slice(0, 8),
         agentName: agent?.name ?? 'Unknown',
         projectName: agent ? (project?.name ?? 'Unknown') : '',
+        ...(trackName !== undefined && { trackName }),
         status: session.status,
         startedAt: session.startedAt,
       };
@@ -113,10 +120,7 @@ export async function handleRegisterGuest(
       guestId: result.guestId,
     };
 
-    logger.info(
-      { guestId: result.guestId, projectId: result.projectId, isSandbox: result.isSandbox },
-      'Guest registered successfully',
-    );
+    logger.info({ isSandbox: result.isSandbox }, 'Guest registered successfully');
 
     return { success: true, data: response };
   } catch (error) {

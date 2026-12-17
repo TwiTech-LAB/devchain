@@ -9,6 +9,8 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
+import { templateSecretPaths } from '../../../common/http/template-secret-paths';
 import { ApiTags, ApiOperation, ApiResponse, ApiParam } from '@nestjs/swagger';
 import { UnifiedTemplateService, UnifiedTemplateInfo } from '../services/unified-template.service';
 import { TemplateCacheService } from '../services/template-cache.service';
@@ -20,6 +22,18 @@ import {
   isValidVersion,
   VALIDATION_MESSAGES,
 } from '../../../common/validation/template-validation';
+
+const PreviewSchema = z
+  .object({
+    slug: z.string().min(1).optional(),
+    version: z.string().optional(),
+    templatePath: z.string().min(1).optional(),
+  })
+  .refine((d) => !!d.slug !== !!d.templatePath, {
+    message: 'Provide either slug OR templatePath, but not both or neither',
+  });
+
+const templateContentSecretPaths = templateSecretPaths.map((path) => `content.${path}`);
 
 /**
  * Response type for template list endpoint
@@ -78,6 +92,12 @@ export class TemplatesController {
    * List all available templates (bundled + downloaded, deduplicated)
    */
   @Get()
+  @ApiContract({
+    id: 'templates.list',
+    summary: 'List bundled and downloaded templates available on home.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'List all available templates' })
   @ApiResponse({
     status: 200,
@@ -92,22 +112,21 @@ export class TemplatesController {
   }
 
   @Post('preview')
+  @ApiContract({
+    id: 'templates.preview',
+    summary:
+      'Read the parsed template selected by slug and optional version, or by an absolute file path on home.',
+    effect: 'read',
+    routing: 'home',
+    body: PreviewSchema,
+    secrets: { response: templateSecretPaths },
+  })
   @ApiOperation({ summary: 'Preview a parsed template without creating a project' })
   @ApiResponse({ status: 200, description: 'Parsed template payload' })
   @ApiResponse({ status: 400, description: 'Invalid template or input' })
   @ApiResponse({ status: 403, description: 'Path traversal rejected' })
   @ApiResponse({ status: 404, description: 'Template not found' })
   async previewTemplate(@Body() body: unknown) {
-    const PreviewSchema = z
-      .object({
-        slug: z.string().min(1).optional(),
-        version: z.string().optional(),
-        templatePath: z.string().min(1).optional(),
-      })
-      .refine((d) => !!d.slug !== !!d.templatePath, {
-        message: 'Provide either slug OR templatePath, but not both or neither',
-      });
-
     try {
       const parsed = PreviewSchema.parse(body);
 
@@ -147,6 +166,13 @@ export class TemplatesController {
    * Get template details with content (latest version or bundled)
    */
   @Get(':slug')
+  @ApiContract({
+    id: 'templates.get',
+    summary: 'Get the metadata and content of a bundled or latest downloaded template.',
+    effect: 'read',
+    routing: 'home',
+    secrets: { response: templateContentSecretPaths },
+  })
   @ApiOperation({ summary: 'Get template details and content' })
   @ApiParam({ name: 'slug', description: 'Template slug (alphanumeric, hyphens, underscores)' })
   @ApiResponse({ status: 200, description: 'Template details with content' })
@@ -185,6 +211,13 @@ export class TemplatesController {
    * Get specific version of a template
    */
   @Get(':slug/versions/:version')
+  @ApiContract({
+    id: 'templates.get-version',
+    summary: 'Get the content of a specific bundled or cached template version.',
+    effect: 'read',
+    routing: 'home',
+    secrets: { response: templateContentSecretPaths },
+  })
   @ApiOperation({ summary: 'Get specific version of a template' })
   @ApiParam({ name: 'slug', description: 'Template slug' })
   @ApiParam({ name: 'version', description: 'Template version (semver format)' })
@@ -221,6 +254,12 @@ export class TemplatesController {
    * Only works for registry (downloaded) templates, not bundled.
    */
   @Delete(':slug/versions/:version')
+  @ApiContract({
+    id: 'templates.delete-version',
+    summary: 'Delete a downloaded template version from the home cache.',
+    effect: 'destructive',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Delete a cached template version' })
   @ApiParam({ name: 'slug', description: 'Template slug' })
   @ApiParam({ name: 'version', description: 'Template version to delete' })

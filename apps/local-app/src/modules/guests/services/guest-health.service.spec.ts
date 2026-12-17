@@ -12,14 +12,13 @@ jest.useFakeTimers();
 describe('GuestHealthService', () => {
   let healthService: GuestHealthService;
   let gate: ProjectWriteGate;
-  let mockStorage: jest.Mocked<Pick<StorageService, 'listAllGuests'>>;
-  let mockTerminalIO: jest.Mocked<Pick<TerminalIOService, 'sessionExists'>>;
+  let mockStorage: jest.Mocked<
+    Pick<StorageService, 'listAllGuests' | 'getGuestRegistration' | 'applyGuestHealth'>
+  >;
+  let mockTerminalIO: jest.Mocked<Pick<TerminalIOService, 'probeGuestSession'>>;
   let mockEventsService: jest.Mocked<Pick<EventsService, 'publish'>>;
   let mockGuestsService: jest.Mocked<
-    Pick<
-      GuestsService,
-      'setHealthServiceRef' | 'initializeAndCleanup' | 'deleteGuest' | 'updateGuestLastSeen'
-    >
+    Pick<GuestsService, 'setHealthServiceRef' | 'initializeAndCleanup'>
   >;
 
   const mockGuest: Guest = {
@@ -33,14 +32,20 @@ describe('GuestHealthService', () => {
     updatedAt: '2024-01-01T00:00:00Z',
   };
 
+  const sessionIdentity = '100 $0 1700000000';
+  const registration = { guest: mockGuest, sessionIdentity, revision: 'initial' };
+  const live = { kind: 'present' as const, sessionIdentity };
+  const absent = { kind: 'absent' as const };
   beforeEach(() => {
     gate = new ProjectWriteGate();
     mockStorage = {
-      listAllGuests: jest.fn(),
+      listAllGuests: jest.fn().mockResolvedValue([]),
+      getGuestRegistration: jest.fn().mockResolvedValue(registration),
+      applyGuestHealth: jest.fn().mockResolvedValue(true),
     };
 
     mockTerminalIO = {
-      sessionExists: jest.fn(),
+      probeGuestSession: jest.fn(),
     };
 
     mockEventsService = {
@@ -50,8 +55,6 @@ describe('GuestHealthService', () => {
     mockGuestsService = {
       setHealthServiceRef: jest.fn(),
       initializeAndCleanup: jest.fn(),
-      deleteGuest: jest.fn(),
-      updateGuestLastSeen: jest.fn(),
     };
 
     healthService = new GuestHealthService(
@@ -64,6 +67,7 @@ describe('GuestHealthService', () => {
   });
 
   afterEach(() => {
+    healthService.onModuleDestroy();
     jest.clearAllTimers();
     jest.clearAllMocks();
   });
@@ -85,14 +89,13 @@ describe('GuestHealthService', () => {
   it('defers remote-owned startup guests and probes them once the project is writable', async () => {
     await markRemoteOwned();
     mockStorage.listAllGuests.mockResolvedValue([mockGuest]);
-    mockTerminalIO.sessionExists.mockResolvedValue(false);
+    mockTerminalIO.probeGuestSession.mockResolvedValue(absent);
 
     await healthService.onModuleInit();
     await jest.advanceTimersByTimeAsync(30000);
 
-    expect(mockTerminalIO.sessionExists).not.toHaveBeenCalled();
-    expect(mockGuestsService.updateGuestLastSeen).not.toHaveBeenCalled();
-    expect(mockGuestsService.deleteGuest).not.toHaveBeenCalled();
+    expect(mockTerminalIO.probeGuestSession).not.toHaveBeenCalled();
+    expect(mockStorage.applyGuestHealth).not.toHaveBeenCalled();
     expect(mockEventsService.publish).not.toHaveBeenCalled();
 
     gate.bindStorage({
@@ -103,8 +106,10 @@ describe('GuestHealthService', () => {
     await gate.refresh();
     await jest.advanceTimersByTimeAsync(30000);
 
-    expect(mockTerminalIO.sessionExists).toHaveBeenCalledWith({ name: mockGuest.tmuxSessionId });
-    expect(mockGuestsService.deleteGuest).toHaveBeenCalledWith(mockGuest.id);
+    expect(mockTerminalIO.probeGuestSession).toHaveBeenCalledWith({
+      name: mockGuest.tmuxSessionId,
+    });
+    expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'retire');
   });
 
   it('skips an interval after its guest project becomes remote-owned', async () => {
@@ -113,23 +118,22 @@ describe('GuestHealthService', () => {
 
     await jest.advanceTimersByTimeAsync(30000);
 
-    expect(mockTerminalIO.sessionExists).not.toHaveBeenCalled();
-    expect(mockGuestsService.updateGuestLastSeen).not.toHaveBeenCalled();
-    expect(mockGuestsService.deleteGuest).not.toHaveBeenCalled();
+    expect(mockTerminalIO.probeGuestSession).not.toHaveBeenCalled();
+    expect(mockStorage.applyGuestHealth).not.toHaveBeenCalled();
     expect(mockEventsService.publish).not.toHaveBeenCalled();
   });
 
   it('skips death handling when ownership changes during the terminal probe', async () => {
     healthService.startMonitoring(mockGuest);
-    mockTerminalIO.sessionExists.mockImplementationOnce(async () => {
+    mockTerminalIO.probeGuestSession.mockImplementationOnce(async () => {
       await markRemoteOwned();
-      return false;
+      return absent;
     });
 
     await jest.advanceTimersByTimeAsync(30000);
 
-    expect(mockTerminalIO.sessionExists).toHaveBeenCalledTimes(1);
-    expect(mockGuestsService.deleteGuest).not.toHaveBeenCalled();
+    expect(mockTerminalIO.probeGuestSession).toHaveBeenCalledTimes(1);
+    expect(mockStorage.applyGuestHealth).not.toHaveBeenCalled();
     expect(mockEventsService.publish).not.toHaveBeenCalled();
   });
 
@@ -156,26 +160,27 @@ describe('GuestHealthService', () => {
 
     it('should resume monitoring for existing guests with alive sessions', async () => {
       mockStorage.listAllGuests!.mockResolvedValueOnce([mockGuest]);
-      mockTerminalIO.sessionExists!.mockResolvedValue(true);
+      mockTerminalIO.probeGuestSession.mockResolvedValue(live);
 
       await healthService.onModuleInit();
-      mockTerminalIO.sessionExists.mockClear();
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'refresh');
+      mockTerminalIO.probeGuestSession.mockClear();
+      mockStorage.applyGuestHealth.mockClear();
       await jest.advanceTimersByTimeAsync(30000);
 
-      expect(mockTerminalIO.sessionExists).toHaveBeenCalledTimes(1);
-      expect(mockTerminalIO.sessionExists).toHaveBeenCalledWith({ name: 'tmux-session-123' });
-      expect(mockGuestsService.updateGuestLastSeen).toHaveBeenCalledWith('guest-1');
+      expect(mockTerminalIO.probeGuestSession).toHaveBeenCalledTimes(1);
+      expect(mockTerminalIO.probeGuestSession).toHaveBeenCalledWith({ name: 'tmux-session-123' });
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'refresh');
     });
 
     it('should clean up guests with dead sessions on startup', async () => {
       mockStorage.listAllGuests!.mockResolvedValueOnce([mockGuest]);
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(false);
-      mockGuestsService.deleteGuest!.mockResolvedValueOnce(undefined);
+      mockTerminalIO.probeGuestSession.mockResolvedValueOnce(absent);
       mockEventsService.publish.mockResolvedValueOnce('event-id');
 
       await healthService.onModuleInit();
 
-      expect(mockGuestsService.deleteGuest).toHaveBeenCalledWith('guest-1');
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'retire');
       expect(mockEventsService.publish).toHaveBeenCalledWith('guest.unregistered', {
         guestId: 'guest-1',
         projectId: 'project-1',
@@ -189,7 +194,7 @@ describe('GuestHealthService', () => {
   describe('onModuleDestroy', () => {
     it('should clear all health check intervals', async () => {
       // Start monitoring for a guest
-      mockTerminalIO.sessionExists!.mockResolvedValue(true);
+      mockTerminalIO.probeGuestSession.mockResolvedValue(live);
       healthService.startMonitoring(mockGuest);
 
       // Destroy module
@@ -197,20 +202,19 @@ describe('GuestHealthService', () => {
 
       // Verify interval was cleared by checking that advancing timers does nothing
       jest.advanceTimersByTime(60000);
-      // hasSession should only have been called during startMonitoring setup, not from interval
-      expect(mockTerminalIO.sessionExists).not.toHaveBeenCalled();
+      expect(mockTerminalIO.probeGuestSession).not.toHaveBeenCalled();
     });
   });
 
   describe('startMonitoring', () => {
     it('should stop existing monitoring before starting new one', async () => {
-      mockTerminalIO.sessionExists.mockResolvedValue(true);
+      mockTerminalIO.probeGuestSession.mockResolvedValue(live);
       healthService.startMonitoring(mockGuest);
       healthService.startMonitoring(mockGuest);
 
       await jest.advanceTimersByTimeAsync(30000);
-      expect(mockTerminalIO.sessionExists).toHaveBeenCalledTimes(1);
-      expect(mockGuestsService.updateGuestLastSeen).toHaveBeenCalledTimes(1);
+      expect(mockTerminalIO.probeGuestSession).toHaveBeenCalledTimes(1);
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledTimes(1);
       healthService.onModuleDestroy();
     });
   });
@@ -222,43 +226,104 @@ describe('GuestHealthService', () => {
 
       // Verify interval was cleared
       jest.advanceTimersByTime(60000);
-      expect(mockTerminalIO.sessionExists).not.toHaveBeenCalled();
+      expect(mockTerminalIO.probeGuestSession).not.toHaveBeenCalled();
     });
   });
 
   describe('health check behavior', () => {
+    it('isolates unavailable registration reads at startup and retries on a later tick', async () => {
+      const sibling = { ...mockGuest, id: 'sibling', tmuxSessionId: 'other' };
+      mockStorage.listAllGuests.mockResolvedValue([mockGuest, sibling]);
+      mockStorage.getGuestRegistration
+        .mockRejectedValueOnce(new Error('sensitive'))
+        .mockResolvedValueOnce({ ...registration, guest: sibling });
+      mockTerminalIO.probeGuestSession.mockResolvedValue(live);
+      await healthService.onModuleInit();
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledTimes(1);
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(
+        { ...registration, guest: sibling },
+        'refresh',
+      );
+      await jest.advanceTimersByTimeAsync(30000);
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'refresh');
+    });
+
+    it('keeps unbound and transient probes under observation without refreshing them', async () => {
+      healthService.startMonitoring(mockGuest);
+      mockStorage.getGuestRegistration.mockResolvedValueOnce({
+        ...registration,
+        sessionIdentity: null,
+      });
+      mockTerminalIO.probeGuestSession
+        .mockResolvedValueOnce(live)
+        .mockResolvedValueOnce({ kind: 'unavailable' })
+        .mockResolvedValue(live);
+      await jest.advanceTimersByTimeAsync(60000);
+      expect(mockStorage.applyGuestHealth).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(30000);
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledTimes(1);
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'refresh');
+    });
+
+    it('retries failed cleanup and stops after one committed retirement even if publication fails', async () => {
+      mockStorage.listAllGuests.mockResolvedValue([mockGuest]);
+      mockTerminalIO.probeGuestSession.mockResolvedValue({
+        ...live,
+        sessionIdentity: '101 $0 1700000000',
+      });
+      mockStorage.applyGuestHealth
+        .mockRejectedValueOnce(new Error('locked'))
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true);
+      mockEventsService.publish.mockRejectedValueOnce(new Error('event failure'));
+      await healthService.onModuleInit();
+      await jest.advanceTimersByTimeAsync(30000);
+      expect(mockEventsService.publish).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(90000);
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledTimes(3);
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'retire');
+      expect(mockEventsService.publish).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops a delayed observation after the original monitor is superseded', async () => {
+      let finish!: (result: typeof absent) => void;
+      mockTerminalIO.probeGuestSession.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      healthService.startMonitoring(mockGuest);
+      await jest.advanceTimersByTimeAsync(60000);
+      expect(mockTerminalIO.probeGuestSession).toHaveBeenCalledTimes(1);
+      healthService.stopMonitoring(mockGuest.id);
+      finish(absent);
+      await jest.advanceTimersByTimeAsync(10);
+      expect(mockStorage.applyGuestHealth).not.toHaveBeenCalled();
+      expect(mockEventsService.publish).not.toHaveBeenCalled();
+    });
     it('should update lastSeen when tmux session is alive', async () => {
-      mockTerminalIO.sessionExists!.mockResolvedValue(true);
-      mockGuestsService.updateGuestLastSeen!.mockResolvedValue(mockGuest);
+      mockTerminalIO.probeGuestSession.mockResolvedValue(live);
 
       healthService.startMonitoring(mockGuest);
 
       // Advance time to trigger health check
-      jest.advanceTimersByTime(30000);
+      await jest.advanceTimersByTimeAsync(30000);
 
-      // Wait for async operations
-      await Promise.resolve();
-      await Promise.resolve();
-
-      expect(mockGuestsService.updateGuestLastSeen).toHaveBeenCalledWith('guest-1');
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'refresh');
     });
 
     it('should clean up guest when tmux session dies', async () => {
-      mockTerminalIO.sessionExists!.mockResolvedValueOnce(false);
-      mockGuestsService.deleteGuest!.mockResolvedValueOnce(undefined);
+      mockTerminalIO.probeGuestSession.mockResolvedValueOnce(absent);
       mockEventsService.publish.mockResolvedValueOnce('event-id');
 
       healthService.startMonitoring(mockGuest);
 
       // Advance time to trigger health check
-      jest.advanceTimersByTime(30000);
+      await jest.advanceTimersByTimeAsync(30000);
 
-      // Wait for async operations
-      await Promise.resolve();
-      await Promise.resolve();
       await Promise.resolve();
 
-      expect(mockGuestsService.deleteGuest).toHaveBeenCalledWith('guest-1');
+      expect(mockStorage.applyGuestHealth).toHaveBeenCalledWith(registration, 'retire');
       expect(mockEventsService.publish).toHaveBeenCalledWith('guest.unregistered', {
         guestId: 'guest-1',
         projectId: 'project-1',

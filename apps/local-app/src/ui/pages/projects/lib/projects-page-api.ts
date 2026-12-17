@@ -36,7 +36,7 @@ export interface ProjectsPageApi {
   readTemplateManifest(projectId: string): Promise<TemplateManifest | null>;
   createFromTemplate(input: CreateFromTemplateInput): Promise<CreateFromTemplateResponse>;
   updateProject(projectId: string, input: UpdateProjectInput): Promise<UpdateProjectResponse>;
-  deleteProject(projectId: string): Promise<void>;
+  deleteProject(projectId: string, discardToken?: string): Promise<void>;
   loadSetupPreview(
     request: SetupPreviewRequest,
     backend?: BackendId,

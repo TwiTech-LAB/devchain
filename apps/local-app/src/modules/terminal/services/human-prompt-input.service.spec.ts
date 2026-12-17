@@ -60,6 +60,75 @@ describe('HumanPromptInputService', () => {
     return { promise, resolve };
   }
 
+  it.each(['paste', 'submit-text'] as const)(
+    'does not finish an old %s against a restored draft',
+    async (kind) => {
+      const gate = deferred();
+      const started = deferred();
+      const old = input.run(session, { kind }, () => {
+        started.resolve();
+        return gate.promise;
+      });
+      await started.promise;
+      state.clearSession(session.tmuxSessionName);
+      const replacement = state.recordPromptText(session.tmuxSessionName, 1, true);
+      gate.resolve();
+      await expect(old).rejects.toThrow();
+      expect(state.getState(session.tmuxSessionName)).toEqual(replacement);
+      expect(
+        state.transitionToAwaiting(session.tmuxSessionName, replacement.generation).accepted,
+      ).toBe(false);
+    },
+  );
+
+  // The replacement deliberately starts at the same generation. A phase check
+  // alone misses an old image acknowledgement that cleared its pending-write flag.
+  it.each([
+    ['form-send', 'submitted', 'both'],
+    ['image-paste', 'acknowledged', 'both'],
+    ['form-send', 'submitted', 'terminal'],
+    ['image-paste', 'acknowledged', 'session'],
+    ['form-send', 'rejected', 'terminal'],
+    ['image-paste', 'rejected', 'terminal'],
+    ['image-paste', 'rejected', 'session'],
+  ] as const)(
+    'ignores a stale %s receipt (%s) after retiring %s',
+    async (kind, outcome, retired) => {
+      const started = deferred();
+      const gate = deferred();
+      const lifetime = new AbortController();
+      const receipt = { status: outcome };
+      const failure = new Error('unwritten');
+      const action: PromptInput = kind === 'form-send' ? { kind, submitted: () => true } : { kind };
+      const previous = input.run(
+        { ...session, disposedSignal: lifetime.signal },
+        action,
+        async () => {
+          started.resolve();
+          await gate.promise;
+          if (outcome === 'rejected') throw failure;
+          return receipt;
+        },
+      );
+      await started.promise;
+      const name = session.tmuxSessionName;
+      const original = state.getState(name);
+      if (retired !== 'terminal') lifetime.abort();
+      if (retired !== 'session') {
+        state.clearSession(name);
+        state.recordPromptText(name, 1, true);
+      }
+      const published = jest.fn();
+      events.on(sessionHumanPromptStateChangedEvent.name, published);
+      gate.resolve();
+      if (outcome === 'rejected') await expect(previous).rejects.toBe(failure);
+      else await expect(previous).resolves.toBe(receipt);
+      expect(published).not.toHaveBeenCalled();
+      expect(state.getState(name)).toEqual(original);
+      expect(state.transitionToAwaiting(name, original.generation).accepted).toBe(false);
+    },
+  );
+
   // Module-unit: the real in-memory state and events expose observation without terminal I/O.
   it.each(['inactive', 'draft_active', 'awaiting_stable_idle'] as const)(
     'observe returns only the draft generation in phase %s',
@@ -164,6 +233,47 @@ describe('HumanPromptInputService', () => {
       },
     ]);
   });
+
+  // A listener that ignores cancellation keeps the barrier open independently of the caller.
+  it.each(['control', 'form-send', 'image-paste'] as const)(
+    '%s can stop waiting after a transition while only session disposal cancels listener work',
+    async (kind) => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      if (kind === 'control') await draft();
+      const started = deferred();
+      const release = deferred();
+      let listenerSignal: AbortSignal | undefined;
+      events.on(
+        sessionHumanPromptStateChangedEvent.name,
+        (event: SessionHumanPromptStateChangedEventPayload, lifetime?: AbortSignal) => {
+          if (event.phase !== 'awaiting_stable_idle') return;
+          listenerSignal = lifetime;
+          started.resolve();
+          return release.promise;
+        },
+      );
+      const action: PromptInput =
+        kind === 'control'
+          ? { ...control('Enter'), signal }
+          : kind === 'form-send'
+            ? { kind, signal, submitted: () => true }
+            : { kind, signal };
+      const result = input.run(session, action, async () => {
+        if (kind === 'image-paste') throw new Error('unwritten');
+        return 'written';
+      });
+      await started.promise;
+      controller.abort();
+      try {
+        if (kind === 'image-paste') await expect(result).rejects.toThrow('unwritten');
+        else await expect(result).resolves.toBe('written');
+        expect(listenerSignal).toBe(kind === 'control' ? signal : undefined);
+      } finally {
+        release.resolve();
+      }
+    },
+  );
 
   // Module-unit: a newer input through the interface proves stale observations cannot publish or transition.
   it.each(['Enter', 'Left'] as const)('%s ignores a stale expected generation', async (key) => {
@@ -299,23 +409,57 @@ describe('HumanPromptInputService', () => {
   );
 
   // Module-unit: failure propagation with the real state proves a failed key never transitions.
-  it.each(['Enter', 'Left'] as const)(
-    '%s propagates a failed write without transition or event',
-    async (key) => {
+  it.each([
+    { key: 'Enter', next: 'BSpace' },
+    { key: 'Left', next: 'Escape' },
+  ])(
+    'a failed TTY $key propagates without a transition or event and breaks $next evidence',
+    async ({ key, next }) => {
       await draft();
+      if (next === 'Escape') await input.run(session, control('Escape'), async () => undefined);
       const before = state.getState(session.tmuxSessionName);
       const published = jest.fn();
       events.on(sessionHumanPromptStateChangedEvent.name, published);
       const error = new Error('terminal write failed');
+      const { signal } = new AbortController();
 
       await expect(
-        input.run(session, control(key), async () => {
+        input.run(session, { ...control(key), signal }, async () => {
           throw error;
         }),
       ).rejects.toBe(error);
 
       expect(state.getState(session.tmuxSessionName)).toEqual(before);
       expect(published).not.toHaveBeenCalled();
+      await input.run(session, control(next), async () => undefined);
+      expect(state.getState(session.tmuxSessionName).phase).toBe('draft_active');
+    },
+  );
+
+  // A single Backspace exposes whether a late rejection erased the replacement's exact count.
+  it.each(['new generation', 'restored session'] as const)(
+    'preserves draft evidence after a late failure against a %s',
+    async (replacement) => {
+      await draft();
+      const lifetime = new AbortController();
+      const error = new Error('lost reply');
+      const failed = input.run(
+        session,
+        { ...control('Left'), signal: lifetime.signal },
+        async () => {
+          if (replacement === 'restored session') {
+            lifetime.abort();
+            state.clearSession(session.tmuxSessionName);
+          } else {
+            await input.run(session, control('Enter'), async () => undefined);
+          }
+          await draft();
+          throw error;
+        },
+      );
+      await expect(failed).rejects.toBe(error);
+      await input.run(session, control('BSpace'), async () => undefined);
+      expect(state.getState(session.tmuxSessionName).phase).toBe('awaiting_stable_idle');
     },
   );
 

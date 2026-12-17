@@ -16,6 +16,8 @@ import type { TailDescriptor } from '../adapters/session-reader-adapter.interfac
 import { classifyClaudeTurnEntry, type ClaudeTurnEvidence } from './claude-turn-evidence';
 import { estimateMessageTokens } from '../adapters/utils/estimate-content-tokens';
 import { isToolResultOnlyMessage } from '../adapters/utils/tool-result-fold';
+import { applyTurnSteps } from '../adapters/utils/turn-steps';
+import type { TurnStep } from '../adapters/utils/turn-steps';
 import { lastCompleteLineEnd, noLines } from './bounded-line-read';
 
 const logger = createLogger('ClaudeJsonlParser');
@@ -111,6 +113,7 @@ export interface ClaudeParseResult {
   firstMessageTimestamp?: number;
   lastMessageTimestamp?: number;
   visibleContextTokensMerge: number;
+  recentSteps?: TurnStep[];
   /** Latest main-thread turn evidence, including the baseline; null when there is none. */
   turn: ClaudeTurnEvidence | null;
 }
@@ -185,6 +188,7 @@ export async function parseClaudeJsonl(
   // (its descriptor + timestamp), tracked even when messages are not retained.
   let firstMessageTimestamp: Date | undefined;
   let lastMessage: UnifiedMessage | undefined;
+  let recentSteps: TurnStep[] | undefined = retainMessages ? undefined : [];
 
   // Ongoing detection: track last assistant stop_reason
   let lastAssistantStopReason: string | null = null;
@@ -374,6 +378,9 @@ export async function parseClaudeJsonl(
         compaction.awaitingPostCompaction = true;
       }
 
+      // Continuation calls still count when their entry folds into an earlier assistant message.
+      if (recentSteps) recentSteps = applyTurnSteps(recentSteps, [unified], 'claude');
+
       // Fold a standalone user(tool_result) entry onto the preceding assistant turn
       // instead of pushing it as its own message. Tool plumbing is not a conversational
       // message the user reads, and counting it inflates metrics.messageCount → the mobile
@@ -552,6 +559,7 @@ export async function parseClaudeJsonl(
     firstMessageTimestamp: firstMessageTimestamp?.getTime(),
     lastMessageTimestamp: lastMessage?.timestamp.getTime(),
     visibleContextTokensMerge,
+    recentSteps,
     turn,
   };
 }

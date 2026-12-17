@@ -5,7 +5,7 @@ export const chatMetadata: ToolMetadataEntry[] = [
   {
     name: 'devchain_send_message',
     description:
-      'Send a terminal-routed message. Sender is derived from session agent. Provide recipientProjectId for Project Owner delivery, recipientAgentNames for one or more explicit recipients, or teamName for team routing. Omit all recipient fields to fan out to your own team (resolved from session).',
+      'Send a terminal message as the session agent. Choose one recipient route or omit all three to notify your whole team. Skip acknowledgments and routine updates by default. Flag blockers and decisions promptly.',
     inputSchema: {
       type: 'object',
       required: ['sessionId', 'message'],
@@ -18,21 +18,24 @@ export const chatMetadata: ToolMetadataEntry[] = [
           type: 'array',
           items: { type: 'string' },
           minItems: 1,
-          description:
-            'Agent names (case-insensitive) for pooled terminal delivery. Accepts one or more recipients.',
+          description: 'One or more agent names, matched case-insensitively.',
         },
         teamName: {
           type: 'string',
           description:
-            'Team name (case-insensitive). Routes to team lead if assigned, otherwise to all members. Mutually exclusive with recipientAgentNames. Omit all recipient fields to fan out to your own team (resolved from session).',
+            'Team name, case-insensitive. Reaches the lead if assigned, otherwise all members.',
         },
         recipientProjectId: {
           type: 'string',
           pattern: PROJECT_ID_PREFIX_PATTERN.source,
           description:
-            'Full project UUID or valid 8+ character UUID prefix. Mutually exclusive with agent and team routing.',
+            'Reach the Project Owner by full project UUID or a valid 8+ character UUID prefix.',
         },
-        message: { type: 'string', description: 'Message content to deliver.' },
+        message: {
+          type: 'string',
+          description:
+            'Lead with the result or what you need. At completion, send one brief report with next steps and an evidence link or epic ID. Expand when needed or requested.',
+        },
       },
       additionalProperties: false,
     },

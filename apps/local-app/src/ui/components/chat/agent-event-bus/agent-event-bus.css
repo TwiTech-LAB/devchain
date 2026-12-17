@@ -171,3 +171,29 @@
   border-radius: calc(var(--radius) / 2);
   box-shadow: inset 0 0 0 1px hsl(var(--ring));
 }
+
+/* The arc fits inside the 16px member button. Only the rim moves. */
+.chat-working-arc {
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: conic-gradient(
+    hsl(var(--status-ok) / 0.25),
+    hsl(var(--status-ok)) 48deg,
+    color-mix(in srgb, hsl(var(--status-ok)) 35%, hsl(var(--foreground))) 74deg,
+    hsl(var(--status-ok) / 0.25) 76deg
+  );
+  mask-image: radial-gradient(closest-side, transparent 70%, black 79% 90%, transparent);
+  animation: chat-working-orbit 4.8s linear infinite;
+}
+
+[data-reduce-motion] .chat-working-arc {
+  display: none;
+}
+
+@keyframes chat-working-orbit {
+  to {
+    transform: rotate(1turn);
+  }
+}

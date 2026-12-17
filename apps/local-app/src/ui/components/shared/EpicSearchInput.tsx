@@ -41,6 +41,7 @@ async function searchEpics(
 export function EpicSearchInput({ projectId, className }: EpicSearchInputProps) {
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -111,13 +112,14 @@ export function EpicSearchInput({ projectId, className }: EpicSearchInputProps) 
 
       switch (e.key) {
         case 'ArrowDown':
+        case 'ArrowUp': {
           e.preventDefault();
-          setSelectedIndex((prev) => Math.min(prev + 1, results.length - 1));
+          const step = e.key === 'ArrowDown' ? 1 : -1;
+          const next = Math.max(0, Math.min(selectedIndex + step, results.length - 1));
+          setSelectedIndex(next);
+          listRef.current?.children[next]?.scrollIntoView({ block: 'nearest' });
           break;
-        case 'ArrowUp':
-          e.preventDefault();
-          setSelectedIndex((prev) => Math.max(prev - 1, 0));
-          break;
+        }
         case 'Enter':
           e.preventDefault();
           if (results.length === 1) {
@@ -160,13 +162,13 @@ export function EpicSearchInput({ projectId, className }: EpicSearchInputProps) 
           <Input
             ref={inputRef}
             type="text"
-            placeholder="Search epics..."
+            placeholder="Project epics"
             value={query}
             onChange={handleChange}
             onFocus={handleFocus}
             onKeyDown={handleKeyDown}
-            className="h-9 w-64 pl-8 pr-8"
-            aria-label="Search epics"
+            className="h-9 pl-8 pr-8"
+            aria-label="Search epics in project"
             aria-expanded={open && showResults}
             aria-haspopup="listbox"
           />
@@ -176,11 +178,11 @@ export function EpicSearchInput({ projectId, className }: EpicSearchInputProps) 
         </div>
       </PopoverTrigger>
       <PopoverContent
-        className="w-80 p-0"
+        className="w-80 max-w-[calc(100vw-2rem)] p-0"
         align="start"
         onOpenAutoFocus={(e) => e.preventDefault()}
       >
-        <ScrollArea className="max-h-64">
+        <ScrollArea viewportClassName="max-h-[min(16rem,var(--radix-popover-content-available-height))]">
           {isError ? (
             <div className="flex items-center justify-center gap-2 px-3 py-6 text-sm text-destructive">
               <AlertCircle className="h-4 w-4" />
@@ -191,7 +193,7 @@ export function EpicSearchInput({ projectId, className }: EpicSearchInputProps) 
               {showLoading ? 'Searching...' : 'No results found'}
             </div>
           ) : (
-            <div className="py-1" role="listbox">
+            <div ref={listRef} className="py-1" role="listbox">
               {results.map((epic, index) => {
                 const status = statusMap.get(epic.statusId);
                 return (
@@ -214,7 +216,7 @@ export function EpicSearchInput({ projectId, className }: EpicSearchInputProps) 
                         setQuery('');
                       }
                     }}
-                    onMouseEnter={() => setSelectedIndex(index)}
+                    onMouseMove={() => setSelectedIndex(index)}
                   >
                     {/* Status color dot */}
                     <span

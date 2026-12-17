@@ -941,7 +941,7 @@ describe('ExternalSubtaskSyncSubscriber', () => {
   it('updates a historical home-redacted fingerprint once and confirms the project alias', async () => {
     const child = await storage.getEpic(childId);
     const rawTitle = 'Open /home/project-owner/subscriber-project/src/main.ts';
-    const rawDescription = 'See /home/project-owner/subscriber-project/README.md';
+    const rawDescription = `See /home/project-owner/.devchain/worktrees/${projectId}/topic/README.md`;
     const updated = await storage.updateEpic(
       childId,
       { title: rawTitle, description: rawDescription },
@@ -950,8 +950,8 @@ describe('ExternalSubtaskSyncSubscriber', () => {
     await subscriber.reconcileEpic(childId);
     const row = await managed();
     const remote = clickup.remotes.get(row.remoteTaskId!)!;
-    const historicalTitle = 'Open {home}/subscriber-project/src/main.ts';
-    const historicalDescription = 'See {home}/subscriber-project/README.md';
+    const historicalTitle = 'Open {project:Subscriber project}/src/main.ts';
+    const historicalDescription = `See {home}/.devchain/worktrees/${projectId}/topic/README.md`;
     clickup.remotes.set(row.remoteTaskId!, {
       ...remote,
       title: historicalTitle,

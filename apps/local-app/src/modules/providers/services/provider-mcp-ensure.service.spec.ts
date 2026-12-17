@@ -12,6 +12,12 @@ import { ProjectRemoteError, ValidationError } from '../../../common/errors/erro
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 import type { Provider } from '../../storage/models/domain.models';
 import * as envConfig from '../../../common/config/env.config';
+import { createMockProject } from '../../../../test/factories';
+import {
+  createMockTrack,
+  createMockTrackWorktree,
+  createTrackCheckoutFixture,
+} from '../../../../test/factories/track';
 
 const baseEnv = envConfig.getEnvConfig();
 const testEnv = (overrides: Partial<envConfig.EnvConfig> = {}): envConfig.EnvConfig => ({
@@ -27,8 +33,21 @@ const testEnv = (overrides: Partial<envConfig.EnvConfig> = {}): envConfig.EnvCon
 jest.spyOn(envConfig, 'getEnvConfig').mockReturnValue(testEnv());
 
 describe('ProviderMcpEnsureService', () => {
+  const trackCheckout = createTrackCheckoutFixture();
+  afterEach(trackCheckout.cleanup);
+
   let service: ProviderMcpEnsureService;
-  let mockStorage: jest.Mocked<Pick<StorageService, 'updateProviderMcpMetadata' | 'listProjects'>>;
+  let mockStorage: jest.Mocked<
+    Pick<
+      StorageService,
+      | 'updateProviderMcpMetadata'
+      | 'listProjects'
+      | 'findTrackWorktreeByPath'
+      | 'getTrack'
+      | 'getProject'
+      | 'listWorktrees'
+    >
+  >;
   let mockMcpRegistration: {
     listRegistrations: jest.Mock;
     registerProvider: jest.Mock;
@@ -65,6 +84,10 @@ describe('ProviderMcpEnsureService', () => {
   beforeEach(async () => {
     mockStorage = {
       updateProviderMcpMetadata: jest.fn().mockResolvedValue(undefined),
+      findTrackWorktreeByPath: jest.fn().mockResolvedValue(null),
+      getTrack: jest.fn(),
+      getProject: jest.fn(),
+      listWorktrees: jest.fn(),
       listProjects: jest.fn().mockResolvedValue({
         items: [
           { id: 'project-1', name: 'Project 1', rootPath: '/home/user/project' },
@@ -790,7 +813,15 @@ describe('ProviderMcpEnsureService', () => {
       expect(callOrder).toEqual(['provision', 'ensure']);
     });
 
-    it('passes the provisioning environment through the full MCP ensure path', async () => {
+    it('provisions trust and MCP in a registered track checkout with the session environment', async () => {
+      const checkout = await trackCheckout.create();
+      const project = createMockProject();
+      const track = createMockTrack({ projectId: project.id });
+      const tree = createMockTrackWorktree(track, checkout);
+      mockStorage.findTrackWorktreeByPath.mockResolvedValue(tree);
+      mockStorage.getProject.mockResolvedValue(project);
+      mockStorage.getTrack.mockResolvedValue(track);
+      mockStorage.listWorktrees.mockResolvedValue([tree]);
       const context = { env: { CODEX_HOME: '/custom/codex-home' } };
       mockMcpRegistration.ensureRegistration.mockResolvedValue({
         success: true,
@@ -799,9 +830,17 @@ describe('ProviderMcpEnsureService', () => {
         alias: 'devchain',
       });
 
-      await service.ensureMcp(agyProvider, projectPath, context);
+      await expect(service.ensureMcp(agyProvider, checkout, context)).resolves.toMatchObject({
+        success: true,
+      });
 
-      expect(mockTrustProvisioner.provisionProjectPath).toHaveBeenCalledWith(projectPath, context);
+      expect(mockTrustProvisioner.provisionProjectPath).toHaveBeenCalledWith(checkout, context);
+      expect(mockMcpRegistration.ensureRegistration).toHaveBeenCalledWith(
+        agyProvider,
+        expect.objectContaining({ alias: 'devchain' }),
+        expect.objectContaining({ cwd: checkout }),
+      );
+      expect(mockAdmission.getRemoteOwner).toHaveBeenCalledWith(project.id);
     });
   });
 

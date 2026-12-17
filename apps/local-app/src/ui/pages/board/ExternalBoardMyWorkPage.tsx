@@ -50,44 +50,33 @@ export function ExternalBoardMyWorkPage({ provider }: ExternalBoardMyWorkPagePro
     navigate(buildExternalWorkAreaPath(provider, card.remoteId, landing.includeCompleted));
   };
 
-  return (
-    <div className="flex h-full flex-col">
-      <ExternalBoardNav />
-      <div className="flex-1 overflow-y-auto px-4 py-6">
-        <div className="flex items-center gap-1">
-          <h1 className="text-2xl font-semibold">{label}</h1>
-          {landing.sourceUrl ? (
-            <Button asChild variant="ghost" size="icon">
-              <a
-                href={landing.sourceUrl}
-                target="_blank"
-                rel="noreferrer"
-                title={`Open ${label}`}
-                aria-label={`Open ${label}`}
-              >
-                <ExternalLink className="h-4 w-4" aria-hidden="true" />
-              </a>
-            </Button>
-          ) : null}
-        </div>
-
-        {landing.status === 'unavailable' ? (
-          <p className="mt-2 text-sm text-muted-foreground">
+  function renderContent() {
+    switch (landing.status) {
+      case 'unavailable':
+        return (
+          <p className="mt-3 text-sm text-muted-foreground">
             {availability.reason === 'resolving'
               ? 'Resolving runtime access…'
               : 'External boards are available only from the main local runtime.'}
           </p>
-        ) : landing.status === 'disconnected' ? (
-          <p className="mt-2 text-sm text-muted-foreground">
+        );
+      case 'disconnected':
+        return (
+          <p className="mt-3 text-sm text-muted-foreground">
             Choose <strong>Add board</strong> above to connect {label} to this project and see your
             assigned work.
           </p>
-        ) : landing.status === 'connections-loading' || landing.status === 'loading' ? (
-          <div className="mt-4">
+        );
+      case 'connections-loading':
+      case 'loading':
+        return (
+          <div className="mt-3">
             <ExternalWorkAreaCardGridSkeleton />
           </div>
-        ) : landing.status === 'error' ? (
-          <div className="mt-4 space-y-4">
+        );
+      case 'error':
+        return (
+          <div className="mt-3 space-y-4">
             <Alert variant="destructive">
               <AlertTitle>Assigned work unavailable</AlertTitle>
               <AlertDescription>
@@ -99,20 +88,76 @@ export function ExternalBoardMyWorkPage({ provider }: ExternalBoardMyWorkPagePro
               Retry
             </Button>
           </div>
-        ) : landing.status === 'unsupported' ? (
-          <p className="mt-2 text-sm text-muted-foreground">
+        );
+      case 'unsupported':
+        return (
+          <p className="mt-3 text-sm text-muted-foreground">
             {label} does not support My Work yet.
           </p>
-        ) : (
-          <div className="mt-4 space-y-4">
-            <div className="flex flex-wrap items-center gap-3">
+        );
+      case 'ready':
+      case 'empty':
+        return (
+          <div className="mt-3 space-y-4">
+            {landing.isStale ? (
+              <Alert variant="warn" className="bg-status-warn/10">
+                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                <AlertTitle>Showing previous data</AlertTitle>
+                <AlertDescription>
+                  The latest refresh failed. {getErrorMessage(landing.error, '')} Retry to load
+                  current work.
+                </AlertDescription>
+              </Alert>
+            ) : null}
+
+            {landing.status === 'empty' ? (
+              <EmptyState
+                title="No assigned work"
+                description={
+                  landing.includeCompleted
+                    ? 'Nothing is assigned to you right now.'
+                    : 'Nothing is assigned to you right now. Include completed work to see more.'
+                }
+              />
+            ) : (
+              <ExternalWorkAreaCardGrid cards={landing.cards} onSelect={openWorkArea} />
+            )}
+          </div>
+        );
+    }
+  }
+
+  return (
+    <div className="flex h-full flex-col gap-3">
+      <ExternalBoardNav />
+      <div className="-m-1 flex-1 overflow-y-auto p-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1">
+            <h1 className="text-lg font-semibold">{label}</h1>
+            {landing.sourceUrl ? (
+              <Button asChild variant="ghost" size="icon">
+                <a
+                  href={landing.sourceUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={`Open ${label}`}
+                  aria-label={`Open ${label}`}
+                >
+                  <ExternalLink className="h-4 w-4" aria-hidden="true" />
+                </a>
+              </Button>
+            ) : null}
+          </div>
+
+          {landing.status === 'ready' || landing.status === 'empty' ? (
+            <div className="flex flex-wrap items-center gap-2">
               <Input
                 type="search"
                 value={landing.search}
                 onChange={(event) => landing.setSearch(event.target.value)}
                 placeholder="Search work areas"
                 aria-label="Search work areas"
-                className="max-w-xs"
+                className="h-9 w-64 min-w-0 max-w-full"
                 data-shortcut="primary-search"
               />
               <div className="flex items-center gap-2">
@@ -148,32 +193,10 @@ export function ExternalBoardMyWorkPage({ provider }: ExternalBoardMyWorkPagePro
                 </span>
               ) : null}
             </div>
+          ) : null}
+        </div>
 
-            {landing.isStale ? (
-              <Alert variant="warn" className="bg-status-warn/10">
-                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
-                <AlertTitle>Showing previous data</AlertTitle>
-                <AlertDescription>
-                  The latest refresh failed. {getErrorMessage(landing.error, '')} Retry to load
-                  current work.
-                </AlertDescription>
-              </Alert>
-            ) : null}
-
-            {landing.status === 'empty' ? (
-              <EmptyState
-                title="No assigned work"
-                description={
-                  landing.includeCompleted
-                    ? 'Nothing is assigned to you right now.'
-                    : 'Nothing is assigned to you right now. Include completed work to see more.'
-                }
-              />
-            ) : (
-              <ExternalWorkAreaCardGrid cards={landing.cards} onSelect={openWorkArea} />
-            )}
-          </div>
-        )}
+        {renderContent()}
       </div>
     </div>
   );

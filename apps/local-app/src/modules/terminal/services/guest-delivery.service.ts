@@ -1,9 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { TerminalIOService } from './terminal-io/terminal-io.service';
-import type {
-  GuestSessionRef,
-  TerminalDeliveryOptions,
-  TerminalDeliveryResult,
+import {
+  GUEST_DELIVERY_ERROR,
+  type GuestSessionRef,
+  type TerminalDeliveryOptions,
+  type TerminalDeliveryResult,
 } from './terminal-delivery.types';
 
 @Injectable()
@@ -25,6 +26,7 @@ export class GuestDeliveryService {
       });
       return { delivered: true };
     } catch (error) {
+      if (sessionRef.registration) return { delivered: false, error: GUEST_DELIVERY_ERROR };
       return { delivered: false, error: error instanceof Error ? error.message : String(error) };
     }
   }

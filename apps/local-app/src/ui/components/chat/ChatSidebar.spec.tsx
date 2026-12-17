@@ -1,14 +1,27 @@
 import React from 'react';
+import userEvent from '@testing-library/user-event';
+import type { TrackDetails, TrackEpicSummary } from '@/ui/lib/tracks';
 import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { ChatSidebar } from './ChatSidebar';
+import { OtherTrackAgents } from './OtherTrackAgents';
 import { TEAM_FOLD_OVERRIDES_KEY } from './team-fold';
-import { packChatSidebarProps, type FlatChatSidebarProps } from './ChatSidebar.test-helpers';
+import {
+  makeFlatChatSidebarProps,
+  openTrackActions,
+  packChatSidebarProps,
+  type FlatChatSidebarProps,
+} from './ChatSidebar.test-helpers';
 import { chatQueryKeys, type AgentOrGuest } from '@/ui/hooks/useChatQueries';
 import { agentQueryKeys } from '@/ui/lib/agents';
 
 const mockToast = jest.fn();
+let mockBootId = 'boot-1';
+
+jest.mock('@/ui/hooks/useRuntime', () => ({
+  useRuntime: () => ({ runtimeInfo: { bootId: mockBootId } }),
+}));
 
 jest.mock('@/ui/hooks/use-toast', () => ({
   useToast: () => ({ toast: mockToast }),
@@ -107,47 +120,11 @@ const agent: AgentOrGuest = {
 
 function renderSidebar(overrides: Partial<FlatChatSidebarProps> = {}) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const defaultProps: FlatChatSidebarProps = {
+  const defaultProps = makeFlatChatSidebarProps({
     projectId: 'project-1',
     agents: [agent],
-    guests: [],
-    agentPresence: {},
-    presenceReady: true,
-    presenceSettled: true,
-    offlineAgents: [agent],
-    agentsWithSessions: [],
-    agentsLoading: false,
-    agentsError: false,
-    launchingAgentIds: {},
-    restartingAgentId: null,
-    startingAll: false,
-    terminatingAll: false,
-    selectedAgentId: null,
-    hasSelectedProject: true,
-    onSelectAgent: jest.fn(),
-    onStartAllAgents: jest.fn(),
-    onTerminateAllConfirm: jest.fn(),
-    onLaunchSession: jest.fn(async () => ({ id: 'session-1' })),
-    onRestartSession: jest.fn(async () => {}),
-    onTerminateConfirm: jest.fn(),
-    onReleaseHeldMessages: jest.fn(),
-    releasingHeldAgentId: null,
-    onForceDelivery: jest.fn(),
-    forcingAgentId: null,
     getProviderForAgent: jest.fn(() => null),
-    pendingRestartAgentIds: new Set<string>(),
-    validatedPresets: [],
-    activePreset: null,
-    onApplyPreset: jest.fn(),
-    applyingPreset: false,
-    onSwitchConfig: jest.fn(),
-    updatingConfigAgentIds: {},
-    onCloneAgent: jest.fn(),
-    onDeleteAgent: jest.fn(),
-    pendingDeleteAgentId: null,
-    onAddTeamAgent: jest.fn(),
-    onEditTeam: jest.fn(),
-  };
+  });
 
   const tree = (next: Partial<FlatChatSidebarProps>) => {
     const props = { ...defaultProps, ...overrides, ...next };
@@ -156,7 +133,7 @@ function renderSidebar(overrides: Partial<FlatChatSidebarProps> = {}) {
     if (props.projectId) {
       const presenceKey = chatQueryKeys.agentPresence(props.projectId);
       queryClient.setQueryData(presenceKey, props.agentPresence);
-      queryClient.setQueryData(agentQueryKeys.withGuests(props.projectId), { items: props.agents });
+      queryClient.setQueryData(agentQueryKeys.chatRoster(props.projectId), { items: props.agents });
       props.agentPresence = queryClient.getQueryData(presenceKey) ?? props.agentPresence;
     }
     return (
@@ -175,6 +152,472 @@ function renderSidebar(overrides: Partial<FlatChatSidebarProps> = {}) {
   };
 }
 
+// A mounted sidebar exercises the cache subscription, keyboard controls and picker focus together.
+describe('ChatSidebar all tracks', () => {
+  const originalFetch = global.fetch;
+  const trackPicker = {
+    trackId: 'main',
+    tracks: [
+      { id: 'one', name: 'Feature', status: 'active' },
+      { id: 'two', name: 'Fix', status: 'active' },
+    ] as TrackDetails[],
+    tracksError: false,
+    onSelect: jest.fn(),
+    onCreate: jest.fn(),
+  };
+
+  const epic: TrackEpicSummary = {
+    id: 'parent',
+    title: 'Search',
+    trackId: 'one',
+    statusId: 'in-progress',
+    statusLabel: 'In progress',
+    statusColor: '#ffffff',
+    statusPosition: 2,
+    agentId: 'worker',
+    doneChildren: 2,
+    totalChildren: 3,
+  };
+  let parents: TrackEpicSummary[];
+
+  beforeEach(() => {
+    parents = [];
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => ({
+      ok: true,
+      json: async () => ({
+        items: String(input).includes('epic-summary')
+          ? parents
+          : String(input).includes('track=all')
+            ? [
+                { id: 'mainWorker', name: 'Owner', trackId: null },
+                { id: 'worker', name: 'Coder', trackId: 'one' },
+                { id: 'fixer', name: 'Fixer', trackId: 'two' },
+                { id: 'paused', name: 'Paused', trackId: 'one', disabled: true },
+                { id: 'idle', trackId: 'one' },
+                { id: 'offline', trackId: 'one' },
+                { id: 'guest', type: 'guest', trackId: 'one' },
+                { id: 'unknown', name: 'Gone', trackId: 'missing' },
+              ]
+            : [],
+      }),
+    })) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    localStorage.clear();
+    mockBootId = 'boot-1';
+  });
+
+  function toggleAllTracks() {
+    fireEvent.click(screen.getByRole('button', { name: /^All tracks \(/ }));
+  }
+
+  it('offers creation in both regions without fetching summaries for Main alone', async () => {
+    const onCreate = jest.fn();
+    renderSidebar({ trackPicker: { ...trackPicker, tracks: [], onCreate } });
+    const controls = within(screen.getByRole('region', { name: 'Track controls' }));
+    const footer = within(screen.getByRole('region', { name: 'All tracks' }));
+    expect(controls.getByText('Main')).toBeVisible();
+    expect(footer.getByRole('heading', { name: 'All tracks (0)' })).toBeVisible();
+    expect(footer.queryByRole('button', { name: /^All tracks/ })).toBeNull();
+    expect(footer.queryByTitle('Agents currently working')).toBeNull();
+    const create = footer.getByRole('button', { name: 'Create track' });
+    expect(create).toHaveTextContent('Create track');
+    fireEvent.click(controls.getByRole('button', { name: 'Create track' }));
+    fireEvent.click(create);
+    expect(onCreate).toHaveBeenCalledTimes(2);
+    await screen.findByText('Launch session');
+    expect(
+      jest
+        .mocked(global.fetch)
+        .mock.calls.map(([url]) => String(url))
+        .join(' '),
+    ).not.toMatch(/epic-summary|track=all/);
+  });
+
+  it('counts only active tracks and keeps create separate from the list toggle', () => {
+    const onCreate = jest.fn();
+    const tracks = [
+      ...trackPicker.tracks,
+      { ...trackPicker.tracks[0], id: 'old', status: 'failed' as const },
+    ];
+    renderSidebar({ trackPicker: { ...trackPicker, tracks, onCreate } });
+    const footer = within(screen.getByRole('region', { name: 'All tracks' }));
+    const toggle = footer.getByRole('button', { name: 'All tracks (2)' });
+    const create = footer.getByRole('button', { name: 'Create track' });
+    expect(create).toHaveTextContent('');
+    fireEvent.click(create);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(footer.getByRole('button', { name: /Current track, Main/ })).toBeVisible();
+    fireEvent.click(create);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(onCreate).toHaveBeenCalledTimes(2);
+  });
+
+  // Remount the sidebar to exercise browser storage independently of React state.
+  it('remembers All tracks per project across reloads until DevChain restarts', () => {
+    const toggle = () => screen.getByRole('button', { name: 'All tracks (2)' });
+    const first = renderSidebar({ trackPicker });
+    toggleAllTracks();
+    first.unmount();
+
+    const second = renderSidebar({ trackPicker });
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    second.rerenderSidebar({ projectId: 'project-2' });
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+    second.rerenderSidebar({ projectId: 'project-1' });
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true');
+    toggleAllTracks();
+    second.unmount();
+
+    const third = renderSidebar({ trackPicker });
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+    toggleAllTracks();
+    mockBootId = 'boot-2';
+    third.rerenderSidebar({});
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('totals Main and all active tracks independently of the current selection', async () => {
+    const user = userEvent.setup();
+    const busy = { online: true, activityState: 'busy' as const };
+    const presence = {
+      worker: busy,
+      fixer: busy,
+      mainWorker: busy,
+      paused: busy,
+      guest: busy,
+      unknown: busy,
+    };
+    parents = [
+      epic,
+      { ...epic, id: 'fix', trackId: 'two' },
+      {
+        ...epic,
+        id: 'main',
+        trackId: null,
+        statusId: 'done',
+        statusLabel: 'Done',
+        statusPosition: 4,
+      },
+      { ...epic, id: 'removed', trackId: 'missing' },
+    ];
+    const { queryClient, rerenderSidebar } = renderSidebar({
+      trackPicker,
+      agentPresence: presence,
+    });
+    const toggle = screen.getByRole('button', { name: 'All tracks (2)', expanded: false });
+    expect(screen.queryByRole('button', { name: /Switch to Feature/ })).toBeNull();
+    await waitFor(() =>
+      expect(toggle).toHaveAccessibleDescription('2 In progress, 1 Done, 3 working'),
+    );
+    expect(within(toggle).getByTitle('In progress · 2 parent epics')).toHaveTextContent('2');
+    const updated = { ...presence, worker: { ...busy, pendingQuestion: true } };
+    act(() => {
+      queryClient.setQueryData(chatQueryKeys.agentPresence('project-1'), updated);
+    });
+    await waitFor(() =>
+      expect(toggle).toHaveAccessibleDescription('2 In progress, 1 Done, 2 working'),
+    );
+
+    toggle.focus();
+    await user.keyboard('{Enter}');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const main = screen.getByRole('button', { name: 'Current track, Main, 1 working' });
+    expect(main).toHaveAttribute('aria-current', 'true');
+    expect(main).toBeDisabled();
+    expect(main).toHaveAccessibleDescription('1 Done');
+    expect(screen.getByRole('button', { name: /Switch to Feature/ })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Epic status key' })).toBeVisible();
+    await user.keyboard(' ');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('button', { name: 'Epic status key' })).toBeNull();
+    expect(trackPicker.onSelect).not.toHaveBeenCalled();
+
+    rerenderSidebar({ trackPicker: { ...trackPicker, trackId: 'one' }, agentPresence: updated });
+    await waitFor(() =>
+      expect(toggle).toHaveAccessibleDescription('2 In progress, 1 Done, 2 working'),
+    );
+    expect(within(toggle).getByTitle('Done · 1 parent epic')).toBeVisible();
+  });
+
+  // The actual row, legend and preview share the project summary and all-track roster.
+  it('orders nonempty statuses and keeps assignees and progress scoped to each parent', async () => {
+    parents = [
+      {
+        ...epic,
+        id: 'late',
+        title: 'Polish',
+        statusId: 'done',
+        statusLabel: 'Done',
+        statusPosition: 4,
+        agentId: null,
+        totalChildren: 0,
+      },
+      epic,
+      { ...epic, id: 'stale-agent', title: 'Update', agentId: 'unknown' },
+      { ...epic, id: 'removed', statusId: 'old', statusLabel: 'Removed', trackId: 'missing' },
+      { ...epic, id: 'invalid', trackId: 'main' },
+      { ...epic, id: 'main-parent', trackId: null },
+    ];
+    const select = jest.fn();
+    const { rerenderSidebar } = renderSidebar({
+      trackPicker: { ...trackPicker, onSelect: select },
+    });
+    toggleAllTracks();
+    const row = screen.getByRole('button', { name: /Switch to Feature/ });
+    await waitFor(() => expect(row).toHaveAccessibleDescription('2 In progress, 1 Done'));
+    expect(within(row).getByTitle('In progress · 2 parent epics')).toHaveTextContent('2');
+    expect(screen.getByRole('button', { name: /Switch to Fix/ })).toHaveAccessibleDescription(
+      'No parent epics',
+    );
+    expect(screen.queryByRole('button', { name: /Show parent epics for Fix/ })).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Epic status key' }));
+    const legend = within(await screen.findByRole('dialog', { name: 'Parent epic statuses' }));
+    expect(legend.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      'In progress',
+      'Done',
+    ]);
+    await user.click(legend.getByRole('button', { name: 'Close' }));
+    await user.click(screen.getByRole('button', { name: 'Show parent epics for Feature' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Feature parent epics' });
+    const items = within(dialog).getAllByRole('listitem');
+    expect(items).toHaveLength(3);
+    expect(items[0]).toHaveTextContent('PolishDoneUnassigned');
+    expect(items[0]).not.toHaveTextContent('tasks done');
+    expect(items[1]).toHaveTextContent('SearchIn progressCoder2/3 tasks done');
+    expect(items[2]).toHaveTextContent('Unknown assignee');
+    expect(select).not.toHaveBeenCalled();
+    rerenderSidebar({ trackPicker: { ...trackPicker, trackId: 'two' } });
+    expect(dialog).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Switch to Main/ })).toHaveAccessibleDescription(
+      '1 In progress',
+    );
+    await user.click(screen.getByRole('button', { name: 'Show parent epics for Feature' }));
+    rerenderSidebar({ trackPicker: { ...trackPicker, tracks: [trackPicker.tracks[1]] } });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('keeps every parent available when the status counts overflow', async () => {
+    parents = Array.from({ length: 8 }, (_, index) => ({
+      ...epic,
+      id: 'p' + index,
+      title: 'Work ' + index,
+      statusId: 's' + index,
+      statusLabel: 'Status ' + index,
+      statusPosition: index,
+    }));
+    renderSidebar({ trackPicker });
+    const toggle = screen.getByRole('button', { name: 'All tracks (2)' });
+    await waitFor(() => expect(toggle).toHaveAccessibleDescription(/1 Status 0.*1 Status 7/));
+    expect(within(toggle).getByText(/^\+\d+$/)).toHaveAttribute(
+      'title',
+      expect.stringContaining('1 Status 0'),
+    );
+    toggleAllTracks();
+    const row = screen.getByRole('button', { name: /Switch to Feature/ });
+    await waitFor(() => expect(row).toHaveAccessibleDescription(/1 Status 0.*1 Status 7/));
+    const overflow = within(row).getByText(/^\+\d+$/);
+    expect(Number(overflow.textContent) + within(row).getAllByText('1').length).toBe(8);
+    fireEvent.click(screen.getByRole('button', { name: 'Show parent epics for Feature' }));
+    expect(within(await screen.findByRole('dialog')).getAllByRole('listitem')).toHaveLength(8);
+  });
+
+  function renderAllTracks(
+    client: QueryClient,
+    projectId: string,
+    onSelect: (scope: string) => void,
+  ) {
+    return render(
+      <QueryClientProvider client={client}>
+        <OtherTrackAgents
+          projectId={projectId}
+          tracks={trackPicker.tracks}
+          selectedId="main"
+          onSelect={onSelect}
+          onCreate={trackPicker.onCreate}
+        />
+      </QueryClientProvider>,
+    );
+  }
+
+  // Real query observers exercise focus and interval retries without a live backend.
+  it('allows switching through loading and failure and refreshes only while mounted', async () => {
+    jest.useFakeTimers();
+    const original = global.fetch;
+    const select = jest.fn();
+    const visibility = jest.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const changeVisibility = (state: DocumentVisibilityState) => {
+      visibility.mockReturnValue(state);
+      fireEvent(document, new Event('visibilitychange', { bubbles: true }));
+    };
+    const read = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ ok: true, json: async () => ({ items: parents }) });
+    global.fetch = (input, init) =>
+      String(input).includes('epic-summary') ? read() : original(input, init);
+    try {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { unmount } = renderAllTracks(queryClient, 'p1', select);
+      toggleAllTracks();
+      const row = screen.getByRole('button', { name: /Switch to Feature/ });
+      expect(row).toHaveAccessibleDescription('Loading epics');
+      fireEvent.click(row);
+      expect(select).toHaveBeenCalledWith('one');
+      await waitFor(() => expect(row).toHaveAccessibleDescription('Epic counts unavailable'));
+      expect(row).toBeEnabled();
+      fireEvent(window, new Event('focus'));
+      await waitFor(() => expect(row).toHaveAccessibleDescription('No parent epics'));
+      expect(read).toHaveBeenCalledTimes(2);
+
+      parents = [epic];
+      changeVisibility('hidden');
+      fireEvent(window, new Event('focus'));
+      expect(read).toHaveBeenCalledTimes(2);
+      changeVisibility('visible');
+      await waitFor(() => expect(row).toHaveAccessibleDescription('1 In progress'));
+      // A fast visibility read can finish before the browser delivers focus.
+      fireEvent(window, new Event('focus'));
+      await act(() => jest.advanceTimersByTimeAsync(500));
+      expect(read).toHaveBeenCalledTimes(3);
+
+      parents = [];
+      fireEvent(window, new Event('focus'));
+      await waitFor(() => expect(row).toHaveAccessibleDescription('No parent epics'));
+      // The opposite order can also arrive after the first response has rendered.
+      changeVisibility('visible');
+      await act(() => jest.advanceTimersByTimeAsync(500));
+      expect(read).toHaveBeenCalledTimes(4);
+      parents = [epic];
+      await act(() => jest.advanceTimersByTimeAsync(60_000));
+      await waitFor(() => expect(row).toHaveAccessibleDescription('1 In progress'));
+      expect(read).toHaveBeenCalledTimes(5);
+      unmount();
+      changeVisibility('visible');
+      fireEvent(window, new Event('focus'));
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(read).toHaveBeenCalledTimes(5);
+    } finally {
+      visibility.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
+  // The mounted observer must join an in-flight read and follow the current project.
+  it('keeps a late focus refresh separate from the next project', async () => {
+    const original = global.fetch;
+    const reads: string[] = [];
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    global.fetch = async (input, init) => {
+      const url = new URL(String(input), location.origin);
+      if (url.pathname !== '/api/tracks/epic-summary') return original(input, init);
+      const project = url.searchParams.get('projectId')!;
+      reads.push(project);
+      if (reads.length === 2) await pending;
+      const items = project === 'project-1' ? [epic] : parents;
+      return { ok: true, json: async () => ({ items }) } as Response;
+    };
+    const { rerenderSidebar } = renderSidebar({ trackPicker });
+    const toggle = screen.getByRole('button', { name: 'All tracks (2)' });
+    await waitFor(() => expect(toggle).toHaveAccessibleDescription('1 In progress, 0 working'));
+    toggleAllTracks();
+    fireEvent(window, new Event('focus'));
+    fireEvent(window, new Event('focus'));
+    expect(reads).toEqual(['project-1', 'project-1']);
+    rerenderSidebar({ projectId: 'project-2' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await waitFor(() => expect(toggle).toHaveAccessibleDescription('No parent epics, 0 working'));
+    await act(async () => release());
+    expect(toggle).toHaveAccessibleDescription('No parent epics, 0 working');
+    parents = [epic, { ...epic, id: 'second' }];
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(toggle).toHaveAccessibleDescription('2 In progress, 0 working'));
+    expect(reads).toEqual(['project-1', 'project-1', 'project-2', 'project-2']);
+  });
+
+  it('counts only working agents from the raw presence cache without another read', async () => {
+    const { queryClient, rerenderSidebar } = renderSidebar({ trackPicker });
+    const section = within(screen.getByRole('region', { name: 'All tracks' }));
+    toggleAllTracks();
+    await section.findByRole('button', { name: 'Switch to Fix, 0 working' });
+    const busy = { online: true, activityState: 'busy' };
+    for (const pendingQuestion of [false, true]) {
+      act(() => {
+        queryClient.setQueryData(chatQueryKeys.agentPresence('project-1'), {
+          worker: { ...busy, pendingQuestion },
+          paused: busy,
+          idle: { online: true, activityState: 'idle' },
+          offline: { ...busy, online: false },
+          guest: busy,
+          unknown: busy,
+        });
+      });
+      await section.findByRole('button', {
+        name: `Switch to Feature, ${pendingQuestion ? 0 : 1} working`,
+      });
+    }
+    expect(
+      jest.mocked(global.fetch).mock.calls.filter(([url]) => String(url).includes('/presence')),
+    ).toHaveLength(0);
+
+    const row = section.getByRole('button', { name: /Switch to Feature/ });
+    row.focus();
+    await userEvent.setup().keyboard('{Enter}');
+    expect(trackPicker.onSelect).toHaveBeenCalledWith('one');
+    rerenderSidebar({ trackPicker: { ...trackPicker, trackId: 'one' } });
+    expect(row).toHaveAttribute('aria-current', 'true');
+    expect(row).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: 'Track' })).toHaveFocus();
+  });
+
+  // Independent cache entries can fail before the page receives its first snapshot.
+  it.each(['presence', 'agents'])('keeps switching available without %s data', async (missing) => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const presenceKey = chatQueryKeys.agentPresence('project-1');
+    const agentsKey = agentQueryKeys.list('project-1', 'all');
+    if (missing === 'agents') {
+      queryClient.setQueryData(presenceKey, {});
+      jest.mocked(global.fetch).mockRejectedValueOnce(new Error('down'));
+    }
+    const select = jest.fn();
+    renderAllTracks(queryClient, 'project-1', select);
+    expect(screen.getByRole('button', { name: 'All tracks (2)' })).toHaveAccessibleDescription(
+      /working count unavailable/,
+    );
+    toggleAllTracks();
+    const row = screen.getByRole('button', {
+      name: 'Switch to Feature, working count unavailable',
+    });
+    if (missing === 'presence') {
+      await waitFor(() => expect(queryClient.getQueryState(agentsKey)?.status).toBe('success'));
+      await act(() =>
+        queryClient
+          .fetchQuery({
+            queryKey: presenceKey,
+            queryFn: () => Promise.reject(new Error('down')),
+          })
+          .catch(() => undefined),
+      );
+    }
+    const key = missing === 'agents' ? agentsKey : presenceKey;
+    await waitFor(() => expect(queryClient.getQueryState(key)?.status).toBe('error'));
+    expect(row).toHaveAccessibleName('Switch to Feature, working count unavailable');
+    fireEvent.click(row);
+    expect(select).toHaveBeenCalledWith('one');
+    act(() => {
+      queryClient.setQueryData(key, missing === 'agents' ? { items: [] } : {});
+    });
+    await screen.findByRole('button', { name: 'Switch to Feature, 0 working' });
+  });
+});
+
 describe('ChatSidebar header controls', () => {
   const originalFetch = global.fetch;
 
@@ -191,6 +634,23 @@ describe('ChatSidebar header controls', () => {
       global.fetch = originalFetch;
     }
   });
+
+  it.each([
+    { trackId: 'main', isProjectOwner: true, available: true },
+    { trackId: 'main', isProjectOwner: false, available: false },
+    { trackId: 'track-1', isProjectOwner: true, available: false },
+  ])(
+    'limits the offline track creation shortcut to Main owners ($trackId, owner=$isProjectOwner)',
+    async ({ trackId, isProjectOwner, available }) => {
+      const rowAgent = { ...agent, isProjectOwner };
+      renderSidebar({
+        agents: [rowAgent],
+        trackPicker: { trackId, tracksError: false, onSelect: jest.fn(), onCreate: jest.fn() },
+      });
+      await screen.findByText('Launch session');
+      expect(Boolean(screen.queryByText('Create track', { selector: 'button' }))).toBe(available);
+    },
+  );
 
   // Layer: UI component (jsdom). Rendering ChatSidebar is the cheapest reliable
   // proof of React ownership and main-row-only registration; browser pixel geometry
@@ -215,72 +675,68 @@ describe('ChatSidebar header controls', () => {
     expect(wrapper.querySelectorAll('[data-agent-event-bus-agent-id]')).toHaveLength(1);
   });
 
-  it('renders the agents panel actions with theme-safe bulk control styles and preset options', async () => {
-    const onStartAllAgents = jest.fn();
-    const onTerminateAllConfirm = jest.fn();
+  const mainPicker = {
+    mainProjectId: 'project-1',
+    trackId: 'main',
+    tracksError: false,
+    onSelect: jest.fn(),
+    onCreate: jest.fn(),
+  };
 
+  // Only the composed sidebar binds the badge, ordered menu and preset dialog to the same props.
+  it('offers Main actions in order and explains presets even when all are invalid', async () => {
     renderSidebar({
-      offlineAgents: [agent],
-      agentsWithSessions: [agent],
-      onStartAllAgents,
-      onTerminateAllConfirm,
+      trackPicker: mainPicker,
+      onlineCount: 1,
       validatedPresets: [
         {
           preset: { name: 'Tier A', agentConfigs: [] },
-          available: true,
-          missingConfigs: [],
+          available: false,
+          missingConfigs: [
+            { agentName: agent.name, configName: 'fast', reason: 'config_not_found' },
+          ],
         },
       ],
     });
-
-    expect(screen.getByRole('heading', { name: 'Agents' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Select preset' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^MAIN$/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
-
-    const startButton = screen.getByRole('button', { name: /Start \(1\)/i });
-    const stopButton = screen.getByRole('button', { name: /Stop \(1\)/i });
-
     await screen.findByRole('list', { name: 'Agents' });
-
-    expect(startButton).toHaveAttribute('title', 'Launch sessions for all offline agents');
-    expect(stopButton).toHaveAttribute('title', 'Terminate all running sessions');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Select preset' }));
-    expect(await screen.findByText('Presets')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Tier A/i })).toBeEnabled();
-
-    fireEvent.click(startButton);
-    fireEvent.click(stopButton);
-
-    expect(onStartAllAgents).toHaveBeenCalledTimes(1);
-    expect(onTerminateAllConfirm).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('heading', { name: 'Agents' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /^Start/ })).toBeNull();
+    expect(screen.getByText('1 online')).toBeVisible();
+    openTrackActions();
+    const items = await screen.findAllByRole('menuitem');
+    expect(items.map((item) => item.textContent)).toEqual([
+      'Agent presets',
+      'Stop 1 session…',
+      'Chat help',
+    ]);
+    fireEvent.click(items[0]);
+    const dialog = within(await screen.findByRole('dialog', { name: 'Agent presets' }));
+    expect(dialog.getByRole('button', { name: /Tier A.*Alpha → fast/ })).toBeDisabled();
   });
 
-  it.each(['actions running', 'presence unresolved'])(
-    'disables bulk controls for %s',
-    async (reason) => {
-      renderSidebar({
-        offlineAgents: [agent],
-        agentsWithSessions: [agent],
-        startingAll: reason === 'actions running',
-        terminatingAll: reason === 'actions running',
-        presenceReady: reason !== 'presence unresolved',
-      });
-
-      await screen.findByRole('list', { name: 'Agents' });
-
-      const startButton = screen.getByRole('button', { name: /Start \(1\)/i });
-      const stopButton = screen.getByRole('button', { name: /Stop \(1\)/i });
-
-      expect(startButton).toBeDisabled();
-      expect(stopButton).toBeDisabled();
-      if (reason === 'actions running') {
-        expect(startButton.querySelector('.animate-spin')).not.toBeNull();
-        expect(stopButton.querySelector('.animate-spin')).not.toBeNull();
-      }
-    },
-  );
+  // Exercise Radix disabled selection with both operations pending.
+  it('blocks duplicate Stop and apply requests', async () => {
+    const onTerminateAllConfirm = jest.fn();
+    renderSidebar({
+      trackPicker: mainPicker,
+      onlineCount: 1,
+      terminatingAll: true,
+      onTerminateAllConfirm,
+      applyingPreset: true,
+      validatedPresets: [
+        { preset: { name: 'Tier A', agentConfigs: [] }, available: true, missingConfigs: [] },
+      ],
+    });
+    await screen.findByRole('list', { name: 'Agents' });
+    openTrackActions();
+    for (const name of ['Agent presets', 'Stop 1 session…']) {
+      const item = screen.getByRole('menuitem', { name });
+      expect(item).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(item);
+    }
+    expect(onTerminateAllConfirm).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
 });
 
 describe('ChatSidebar team view selection', () => {
@@ -389,7 +845,7 @@ describe('ChatSidebar team view selection', () => {
 
   it('shows the agents load error in a project with teams', async () => {
     global.fetch = teamsFetch(1);
-    renderSidebar({ agents: [], offlineAgents: [], agentsError: true });
+    renderSidebar({ agents: [], agentsError: true });
 
     expect(await screen.findByText('Failed to load agents. Please try again.')).toBeInTheDocument();
   });
@@ -405,7 +861,7 @@ describe('ChatSidebar team view selection', () => {
       }
       return listFetch(input);
     }) as unknown as typeof fetch;
-    renderSidebar({ agents: [], offlineAgents: [], agentsError: true });
+    renderSidebar({ agents: [], agentsError: true });
 
     await waitFor(() => expect(detailRequested).toHaveBeenCalled());
     expect(screen.getByText('Failed to load agents. Please try again.')).toBeInTheDocument();
@@ -463,7 +919,6 @@ describe('ChatSidebar canonical agent rendering', () => {
 
     renderSidebar({
       agents: unorderedAgents,
-      offlineAgents: unorderedAgents,
       selectedAgentId: 'agent-a',
       onSelectAgent,
     });
@@ -489,7 +944,6 @@ describe('ChatSidebar canonical agent rendering', () => {
   it('keeps the existing agents load-error state visible', async () => {
     renderSidebar({
       agents: [],
-      offlineAgents: [],
       agentsError: true,
       agentsLoading: false,
     });
@@ -524,8 +978,7 @@ describe('ChatSidebar activity badges', () => {
           busySince: new Date(Date.now()).toISOString(),
         },
       } as unknown as FlatChatSidebarProps['agentPresence'],
-      agentsWithSessions: [agent],
-      offlineAgents: [],
+      onlineCount: 1,
     });
 
     await screen.findByRole('list', { name: 'Agents' });
@@ -545,8 +998,7 @@ describe('ChatSidebar activity badges', () => {
           busySince: new Date(Date.now() - 90_000).toISOString(),
         },
       } as unknown as FlatChatSidebarProps['agentPresence'],
-      agentsWithSessions: [agent],
-      offlineAgents: [],
+      onlineCount: 1,
     });
 
     await screen.findByRole('list', { name: 'Agents' });
@@ -566,8 +1018,7 @@ describe('ChatSidebar activity badges', () => {
           activityState: 'idle',
         },
       } as unknown as FlatChatSidebarProps['agentPresence'],
-      agentsWithSessions: [agent],
-      offlineAgents: [],
+      onlineCount: 1,
     });
 
     await screen.findByRole('list', { name: 'Agents' });
@@ -724,7 +1175,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
 
     renderSidebar({
       agents: [agentLead, agentMember],
-      offlineAgents: [agentLead],
       agentPresence: online('agent-member'),
       onAddTeamAgent: jest.fn(),
     });
@@ -829,13 +1279,12 @@ describe('ChatSidebar team lead-as-header rendering', () => {
       expect(
         screen.getByRole('group', { name: 'Alpha Team: 1 working, 1 idle, 1 offline' }),
       ).toBeInTheDocument();
-      // A working dot pulses like the live dot in the terminal header; an idle dot does not.
-      expect(screen.getByRole('button', { name: 'Member Agent, working' }).firstChild).toHaveClass(
-        'animate-activity-pulse',
-      );
-      expect(screen.getByRole('button', { name: 'Zed Agent, idle' }).firstChild).not.toHaveClass(
-        'animate-activity-pulse',
-      );
+      // A working dot is a steady bright green, so it reads at a glance; the idle dot is the dim one.
+      const workingDot = screen.getByRole('button', { name: 'Member Agent, working' }).firstChild;
+      const idleDot = screen.getByRole('button', { name: 'Zed Agent, idle' }).firstChild;
+      expect(workingDot).not.toHaveClass('animate-activity-pulse');
+      expect(workingDot).not.toHaveClass('brightness-[0.6]');
+      expect(idleDot).toHaveClass('brightness-[0.6]');
     });
 
     it('selects the agent of a clicked dot without changing the fold', async () => {
@@ -959,7 +1408,7 @@ describe('ChatSidebar team lead-as-header rendering', () => {
                 ok: true,
                 json: async () => ({ items: [], total: 0, limit: 50, offset: 0 }),
               })) as unknown as typeof fetch);
-          const { rerenderSidebar } = renderSidebar({ agents: parked, offlineAgents: [] });
+          const { rerenderSidebar } = renderSidebar({ agents: parked });
           await screen.findByLabelText(`${name} (disabled)`);
 
           rerenderSidebar({ agents: enabled, agentPresence: online(id) });
@@ -1163,7 +1612,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
     renderSidebar({
       agents: [agentLead, agentMember, agentIndependent],
       guests: [guestAgent],
-      offlineAgents: [agentLead, agentMember, agentIndependent],
     });
 
     await screen.findByText(/Alpha Team/);
@@ -1185,7 +1633,7 @@ describe('ChatSidebar team lead-as-header rendering', () => {
       members: [{ agentId: 'agent-lead', agentName: 'Lead Agent' }],
     });
 
-    renderSidebar({ agents: [agentLead], offlineAgents: [agentLead] });
+    renderSidebar({ agents: [agentLead] });
 
     await screen.findByText(/Alpha Team/);
 
@@ -1204,7 +1652,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
 
     const { container } = renderSidebar({
       agents: [agentLead, agentMember],
-      offlineAgents: [agentLead, agentMember],
     });
 
     await waitFor(() => {
@@ -1267,7 +1714,7 @@ describe('ChatSidebar team lead-as-header rendering', () => {
       ],
     }) as unknown as typeof fetch;
 
-    renderSidebar({ agents: teamAgents, offlineAgents: [], agentPresence: online('agent-a') });
+    renderSidebar({ agents: teamAgents, agentPresence: online('agent-a') });
 
     const rows = within(
       await screen.findByRole('list', { name: 'Alpha Team agents' }),
@@ -1293,7 +1740,7 @@ describe('ChatSidebar team lead-as-header rendering', () => {
     { state: 'only the lead online', presence: online('agent-lead'), expanded: false },
   ])('sets the team open=$expanded with $state', async ({ presence, expanded }) => {
     global.fetch = mockTeamFetch(leadTeam);
-    renderSidebar({ agents: [agentLead, agentMember], offlineAgents: [], agentPresence: presence });
+    renderSidebar({ agents: [agentLead, agentMember], agentPresence: presence });
 
     await screen.findByText(/Alpha Team/);
     expect(memberToggle()).toHaveAttribute('aria-expanded', String(expanded));
@@ -1304,7 +1751,7 @@ describe('ChatSidebar team lead-as-header rendering', () => {
   it('keeps a fold of an active team until all members go offline', async () => {
     window.localStorage.setItem(LEGACY_TEAM_GROUPS_KEY, JSON.stringify({ 'team-1': false }));
     global.fetch = mockTeamFetch(leadTeam);
-    const props = { agents: [agentLead, agentMember], offlineAgents: [] };
+    const props = { agents: [agentLead, agentMember] };
     const first = renderSidebar({ ...props, agentPresence: online('agent-member') });
 
     await screen.findByText(/Alpha Team/);
@@ -1398,13 +1845,11 @@ describe('ChatSidebar team lead-as-header rendering', () => {
       global.fetch = mockTwoProjectTeamFetch();
       const alpha = renderSidebar({
         agents: [agentLead, agentMember],
-        offlineAgents: [],
         agentPresence: online(agentMember.id),
       });
       const beta = renderSidebar({
         projectId: 'project-2',
         agents: [betaLead, betaMember],
-        offlineAgents: [],
         agentPresence: online(betaMember.id),
       });
       await screen.findByLabelText('Toggle Alpha Team members');
@@ -1441,7 +1886,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
     global.fetch = mockTeamFetch(leadTeam);
     const { rerenderSidebar } = renderSidebar({
       agents: [agentLead, agentMember],
-      offlineAgents: [],
       agentPresence: online(),
     });
 
@@ -1464,7 +1908,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
     global.fetch = mockTeamFetch(leadTeam);
     const { rerenderSidebar } = renderSidebar({
       agents: [agentLead, agentMember],
-      offlineAgents: [],
       agentPresence: online(),
       presenceReady: false,
     });
@@ -1489,10 +1932,9 @@ describe('ChatSidebar team lead-as-header rendering', () => {
     global.fetch = mockTeamFetch(leadTeam);
     const { rerenderSidebar } = renderSidebar({
       agents: [agentLead, agentMember],
-      offlineAgents: [],
       agentPresence: online(),
       presenceReady: true,
-      presenceSettled: false,
+      hasPresenceSnapshot: false,
     });
 
     await screen.findByText(/Alpha Team/);
@@ -1500,7 +1942,7 @@ describe('ChatSidebar team lead-as-header rendering', () => {
     expect(memberToggle()).toHaveAttribute('aria-expanded', 'false');
     expect(storedOverrides()).toEqual(override);
 
-    rerenderSidebar({ presenceSettled: true, agentPresence: online('agent-member') });
+    rerenderSidebar({ hasPresenceSnapshot: true, agentPresence: online('agent-member') });
     expect(memberToggle()).toHaveAttribute('aria-expanded', 'false');
     expect(storedOverrides()).toEqual(override);
   });
@@ -1511,7 +1953,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
     global.fetch = mockTeamFetch(leadTeam);
     const { queryClient, rerenderSidebar } = renderSidebar({
       agents: [agentLead, agentMember],
-      offlineAgents: [],
       agentPresence: online('agent-member'),
     });
     await screen.findByText(/Alpha Team/);
@@ -1542,7 +1983,7 @@ describe('ChatSidebar team lead-as-header rendering', () => {
     } as unknown as typeof IntersectionObserver;
     try {
       global.fetch = mockTeamFetch(leadTeam);
-      const props = { agents: [agentLead, agentMember], offlineAgents: [] };
+      const props = { agents: [agentLead, agentMember] };
       const { rerenderSidebar } = renderSidebar({
         ...props,
         agentPresence: online('agent-member'),
@@ -1583,7 +2024,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
       global.fetch = mockTeamFetch(leadTeam);
       const { queryClient } = renderSidebar({
         agents: [agentLead, agentMember],
-        offlineAgents: [],
         agentPresence: online('agent-lead', 'agent-member'),
       });
       await screen.findByLabelText(/Open terminal for Member Agent/i);
@@ -1624,7 +2064,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
 
     const { rerenderSidebar } = renderSidebar({
       agents: [agentLead, agentMember],
-      offlineAgents: [],
       agentPresence: online('agent-lead', 'agent-member'),
     });
 
@@ -1661,7 +2100,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
       const onEditTeam = jest.fn();
       renderSidebar({
         agents: [agentLead],
-        offlineAgents: [agentLead],
         onEditTeam,
       });
 
@@ -1748,7 +2186,6 @@ describe('ChatSidebar team lead-as-header rendering', () => {
 
     const { container } = renderSidebar({
       agents: [sharedAgent],
-      offlineAgents: [],
       agentPresence: online(sharedAgent.id),
     });
 
@@ -1800,7 +2237,6 @@ describe('ChatSidebar human-held message badges', () => {
     const onReleaseHeldMessages = jest.fn();
     renderSidebar({
       agents: [mainAgent],
-      offlineAgents: [mainAgent],
       humanHeldMessageCounts: { [mainAgent.id]: 2 },
       humanHeldReleaseEligibleAgentIds: { [mainAgent.id]: true },
       onReleaseHeldMessages,
@@ -1852,7 +2288,6 @@ describe('ChatSidebar guest compatibility', () => {
     const onSelectAgent = jest.fn();
     renderSidebar({
       agents: [],
-      offlineAgents: [],
       guests: [guestAgent],
       onSelectAgent,
     });

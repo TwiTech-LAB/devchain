@@ -51,6 +51,7 @@ export class TranscriptWatcherRehydrator implements OnApplicationBootstrap {
           session.transcriptPath,
           session.providerName,
           session.providerSessionId ?? undefined,
+          true,
         );
         attached += 1;
       } catch (error) {

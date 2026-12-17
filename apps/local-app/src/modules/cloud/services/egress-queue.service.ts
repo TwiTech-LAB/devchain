@@ -86,6 +86,18 @@ export class EgressQueueService implements OnModuleDestroy {
     const token = this.cloudSession.getAccessToken();
     if (!token) return;
 
+    // An entry belongs to the account that enqueued it. Each attempt, a retry included,
+    // reads the signed-in account with the token; after an account switch, the intake
+    // would attribute this entry (its Home and recipients) to the other account.
+    if (this.cloudSession.getStatus().userId !== entry.payload.forwardingUserId) {
+      this.remove(entry);
+      logger.info(
+        { sourceEventId: entry.payload.sourceEventId },
+        'Dropped an event queued under another cloud account',
+      );
+      return;
+    }
+
     if (entry.firstAttemptAt === 0) entry.firstAttemptAt = now;
 
     this.draining = true;

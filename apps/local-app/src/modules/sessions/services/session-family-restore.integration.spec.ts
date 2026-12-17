@@ -274,7 +274,7 @@ describe('restore of a family session into another agent', () => {
     const agent = (id: string) => {
       const row = sqlite
         .prepare(
-          `SELECT id, project_id AS projectId, profile_id AS profileId,
+          `SELECT id, project_id AS projectId, track_id AS trackId, profile_id AS profileId,
                   provider_config_id AS providerConfigId, model_override AS modelOverride,
                   effort_override AS effortOverride, name, disabled
            FROM agents WHERE id = ?`,
@@ -1272,6 +1272,7 @@ describe('restore of a family session into another agent', () => {
         coordinator,
         runtime,
         createProjectWriteGateStub() as never,
+        {} as never,
         {} as never,
         {} as never,
       );

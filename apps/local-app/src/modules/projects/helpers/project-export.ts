@@ -1,3 +1,4 @@
+import type { TrackScope } from '../../storage/models/track-scope';
 import type { ManifestData } from '@devchain/shared';
 import { createLogger } from '../../../common/logging/logger';
 import type { SettingsService } from '../../settings/services/settings.service';
@@ -67,6 +68,7 @@ interface ExportProjectDeps {
   teamsService?: {
     listTeams: (
       projectId: string,
+      scope: TrackScope,
       options?: { limit?: number },
     ) => Promise<{
       items: Array<{
@@ -198,7 +200,7 @@ async function loadExportState(projectId: string, deps: ExportProjectDeps) {
     deps.storage.getProject(projectId),
     deps.storage.listPrompts({ projectId, ...listOptions }),
     deps.storage.listAgentProfiles({ projectId, ...listOptions }),
-    deps.storage.listAgents(projectId, listOptions),
+    deps.storage.listAgents(projectId, 'main', listOptions),
     deps.storage.listStatuses(projectId, listOptions),
     deps.storage.getInitialSessionPrompt(projectId),
     Promise.resolve(deps.settings.getSettings()),

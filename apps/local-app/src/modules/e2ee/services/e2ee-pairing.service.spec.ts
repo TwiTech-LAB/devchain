@@ -14,7 +14,7 @@ import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { ForbiddenError, NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import { E2eeDeviceStoreService } from './e2ee-device-store.service';
 import { E2eeKeypairService } from './e2ee-keypair.service';
-import { E2eePairingService } from './e2ee-pairing.service';
+import { E2eePairingService, type CompleteQrPairingInput } from './e2ee-pairing.service';
 
 // Test layer: module-unit. Real :memory: SQLite proves the VERIFIED peer record is
 // actually persisted; the keypair service is faked to a fixed PC key so the test owns
@@ -76,6 +76,8 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
 
   afterEach(() => sqlite.close());
 
+  const completeLocally = (input: CompleteQrPairingInput) => service.completeQrPairing(input, true);
+
   /** Simulate the phone: read the QR, build the transcript, return key + honest MAC. */
   function mobileResponds(
     channelId: string,
@@ -131,7 +133,7 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
     const begin = await service.beginQrPairing('chan-2');
     const reply = mobileResponds('chan-2', begin.pairingSecret, mobile);
 
-    const result = await service.completeQrPairing(reply);
+    const result = await completeLocally(reply);
 
     expect(result.kid).toBe(mobile.kid);
     expect(result.trust).toBe('verified');
@@ -145,7 +147,7 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
   it('trims the reported label and rejects labels over 120 characters', async () => {
     const mobile = fromX25519PrivateKey(bytes(0xb0c));
     const begin = await service.beginQrPairing('chan-label');
-    await service.completeQrPairing({
+    await completeLocally({
       ...mobileResponds('chan-label', begin.pairingSecret, mobile),
       label: '  Pixel  ',
     });
@@ -154,7 +156,7 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
     const next = fromX25519PrivateKey(bytes(0xb0d));
     const nextBegin = await service.beginQrPairing('chan-long-label');
     await expect(
-      service.completeQrPairing({
+      completeLocally({
         ...mobileResponds('chan-long-label', nextBegin.pairingSecret, next),
         label: 'x'.repeat(121),
       }),
@@ -185,7 +187,7 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
       installId: INSTALL,
     };
 
-    const result = await service.completeQrPairing(reply);
+    const result = await completeLocally(reply);
 
     // Both stale rows are gone; only the freshly-verified re-pair remains for this phone.
     expect(deviceStore.list().map((d) => d.kid)).toEqual([result.kid]);
@@ -212,7 +214,7 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
       deviceEncKid: attacker.kid,
     };
 
-    await expect(service.completeQrPairing(tampered)).rejects.toBeInstanceOf(ForbiddenError);
+    await expect(completeLocally(tampered)).rejects.toBeInstanceOf(ForbiddenError);
     // Nothing trusted — neither the real nor the substituted key was stored.
     expect(deviceStore.get(mobile.kid)).toBeNull();
     expect(deviceStore.get(attacker.kid)).toBeNull();
@@ -227,7 +229,7 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
     const honest = mobileResponds('chan-kid', begin.pairingSecret, mobile);
     const forgedKid = { ...honest, deviceEncKid: 'f'.repeat(32) };
 
-    await expect(service.completeQrPairing(forgedKid)).rejects.toBeInstanceOf(ForbiddenError);
+    await expect(completeLocally(forgedKid)).rejects.toBeInstanceOf(ForbiddenError);
     expect(deviceStore.list()).toHaveLength(0);
   });
 
@@ -237,7 +239,7 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
     // Attacker guesses a secret instead of reading it off the screen.
     const forged = mobileResponds('chan-4', bytesToBase64(bytes(0x9999)), mobile);
 
-    await expect(service.completeQrPairing(forged)).rejects.toBeInstanceOf(ForbiddenError);
+    await expect(completeLocally(forged)).rejects.toBeInstanceOf(ForbiddenError);
     expect(deviceStore.list()).toHaveLength(0);
   });
 
@@ -245,23 +247,23 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
     const mobile = fromX25519PrivateKey(bytes(0xb0b));
     const begin = await service.beginQrPairing('chan-5');
     const bad = mobileResponds('chan-5', bytesToBase64(bytes(0x1234)), mobile);
-    await expect(service.completeQrPairing(bad)).rejects.toBeInstanceOf(ForbiddenError);
+    await expect(completeLocally(bad)).rejects.toBeInstanceOf(ForbiddenError);
 
     // A subsequent correct attempt on the same channel is rejected — secret is gone.
     const good = mobileResponds('chan-5', begin.pairingSecret, mobile);
-    await expect(service.completeQrPairing(good)).rejects.toBeInstanceOf(NotFoundError);
+    await expect(completeLocally(good)).rejects.toBeInstanceOf(NotFoundError);
   });
 
   it('rejects completion for an unknown / never-started channel', async () => {
     const mobile = fromX25519PrivateKey(bytes(0xb0b));
     const reply = mobileResponds('never', 'AAAA', mobile);
-    await expect(service.completeQrPairing(reply)).rejects.toBeInstanceOf(NotFoundError);
+    await expect(completeLocally(reply)).rejects.toBeInstanceOf(NotFoundError);
   });
 
   it('rejects a device public key that is not 32 bytes', async () => {
     await service.beginQrPairing('chan-6');
     await expect(
-      service.completeQrPairing({
+      completeLocally({
         channelId: 'chan-6',
         deviceEncPubKey: bytesToBase64(new Uint8Array(16)),
         deviceEncKid: 'short',
@@ -273,11 +275,11 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
   it('does not retain the secret after a successful completion (single-use)', async () => {
     const mobile = fromX25519PrivateKey(bytes(0xb0b));
     const begin = await service.beginQrPairing('chan-7');
-    await service.completeQrPairing(mobileResponds('chan-7', begin.pairingSecret, mobile));
+    await completeLocally(mobileResponds('chan-7', begin.pairingSecret, mobile));
     expect(service.hasPendingPairing()).toBe(false);
     // Re-completing the same channel fails — the pending secret was consumed.
     await expect(
-      service.completeQrPairing(mobileResponds('chan-7', begin.pairingSecret, mobile)),
+      completeLocally(mobileResponds('chan-7', begin.pairingSecret, mobile)),
     ).rejects.toBeInstanceOf(NotFoundError);
   });
 });

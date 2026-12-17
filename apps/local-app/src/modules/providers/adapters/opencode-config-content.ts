@@ -64,6 +64,11 @@ export function mergeOpencodeConfigContent(
   }
 
   // Compact serialization only — env-builder rejects newlines/control chars.
+  // A managed remote server replaces the whole alias. Deep merging a previous local
+  // command or authorization header into that entry would mix two transports.
+  if (isPlainObject(overlay.mcp) && 'devchain' in overlay.mcp && isPlainObject(base.mcp)) {
+    delete base.mcp.devchain;
+  }
   const serialized = JSON.stringify(deepMergePlainObjects(base, overlay));
   if (serialized.length > MAX_CONFIG_CONTENT_BYTES) {
     throw new EnvBuilderError(

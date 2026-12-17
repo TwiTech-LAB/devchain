@@ -8,6 +8,7 @@ import {
   Post,
   Body,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { StorageService, STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { ProviderAdapterFactory } from '../adapters';
@@ -68,6 +69,12 @@ export class ProviderEffortsController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'providers.list-efforts',
+    summary: 'List saved effort choices and effort capabilities for a provider.',
+    effect: 'read',
+    routing: 'instance',
+  })
   async listProviderEfforts(@Param('id') providerId: string): Promise<ProviderEffortsResponse> {
     logger.info({ providerId }, 'GET /api/providers/:id/efforts');
     const provider = await this.storage.getProvider(providerId);
@@ -82,6 +89,13 @@ export class ProviderEffortsController {
   }
 
   @Post()
+  @ApiContract({
+    id: 'providers.add-efforts',
+    summary: 'Add one effort choice or an ordered batch of choices to a provider.',
+    effect: 'write',
+    routing: 'instance',
+    body: ProviderEffortCreateRequestSchema,
+  })
   async createProviderEffort(@Param('id') providerId: string, @Body() body: unknown) {
     logger.info({ providerId }, 'POST /api/providers/:id/efforts');
     await this.storage.getProvider(providerId);
@@ -111,6 +125,12 @@ export class ProviderEffortsController {
   }
 
   @Delete(':effortId')
+  @ApiContract({
+    id: 'providers.delete-effort',
+    summary: 'Delete a saved effort choice from a provider.',
+    effect: 'destructive',
+    routing: 'instance',
+  })
   async deleteProviderEffort(@Param('id') providerId: string, @Param('effortId') effortId: string) {
     logger.info({ providerId, effortId }, 'DELETE /api/providers/:id/efforts/:effortId');
     await this.storage.getProvider(providerId);

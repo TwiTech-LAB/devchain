@@ -1,9 +1,16 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import type { FastifyRequest } from 'fastify';
 import { ValidationError } from '../../../common/errors/error-types';
 import { E2eePairingService } from '../services/e2ee-pairing.service';
 import { E2eePairingController } from './e2ee-pairing.controller';
 
 describe('E2eePairingController', () => {
+  const localhost = {
+    headers: { host: 'localhost' },
+    raw: { socket: { remoteAddress: '127.0.0.1' } },
+    url: '/api/e2ee/pairing/complete',
+    method: 'POST',
+  } as FastifyRequest;
   let controller: E2eePairingController;
   let service: { beginQrPairing: jest.Mock; completeQrPairing: jest.Mock };
 
@@ -22,20 +29,23 @@ describe('E2eePairingController', () => {
   });
 
   it('complete forwards the device key + MAC to the service', async () => {
-    const res = await controller.complete({
+    const res = await controller.complete(localhost, {
       channelId: 'chan-1',
       deviceEncPubKey: 'dpub',
       deviceEncKid: 'dkid',
       pairingMac: 'mac',
       label: '  Pixel  ',
     });
-    expect(service.completeQrPairing).toHaveBeenCalledWith({
-      channelId: 'chan-1',
-      deviceEncPubKey: 'dpub',
-      deviceEncKid: 'dkid',
-      pairingMac: 'mac',
-      label: 'Pixel',
-    });
+    expect(service.completeQrPairing).toHaveBeenCalledWith(
+      {
+        channelId: 'chan-1',
+        deviceEncPubKey: 'dpub',
+        deviceEncKid: 'dkid',
+        pairingMac: 'mac',
+        label: 'Pixel',
+      },
+      true,
+    );
     expect(res.trust).toBe('verified');
   });
 
@@ -46,12 +56,12 @@ describe('E2eePairingController', () => {
       deviceEncKid: 'dkid',
       pairingMac: 'mac',
     };
-    await controller.complete({ ...input, label: '   ' });
-    expect(service.completeQrPairing).toHaveBeenLastCalledWith(input);
+    await controller.complete(localhost, { ...input, label: '   ' });
+    expect(service.completeQrPairing).toHaveBeenLastCalledWith(input, true);
 
-    await expect(controller.complete({ ...input, label: 'x'.repeat(121) })).rejects.toBeInstanceOf(
-      ValidationError,
-    );
+    await expect(
+      controller.complete(localhost, { ...input, label: 'x'.repeat(121) }),
+    ).rejects.toBeInstanceOf(ValidationError);
   });
 
   it.each([
@@ -65,8 +75,8 @@ describe('E2eePairingController', () => {
       pairingMac: 'mac',
       ...extra,
     };
-    await controller.complete(input);
-    expect(service.completeQrPairing).toHaveBeenCalledWith(input);
+    await controller.complete(localhost, input);
+    expect(service.completeQrPairing).toHaveBeenCalledWith(input, true);
     expect('installId' in service.completeQrPairing.mock.calls[0][0]).toBe('installId' in extra);
   });
 });

@@ -1,3 +1,4 @@
+import { fireEvent, screen, within } from '@testing-library/react';
 import type {
   ChatSidebarAdminActions,
   ChatSidebarData,
@@ -21,7 +22,7 @@ export function packChatSidebarProps(flat: FlatChatSidebarProps): ChatSidebarPro
   return { data: flat, sessionController: flat, adminActions: flat };
 }
 
-/** A fully-populated flat fixture (one online agent) for stability/re-render specs. */
+/** Default sidebar data and controllers with one offline agent. */
 export function makeFlatChatSidebarProps(
   overrides: Partial<FlatChatSidebarProps> = {},
 ): FlatChatSidebarProps {
@@ -37,9 +38,8 @@ export function makeFlatChatSidebarProps(
     guests: [],
     agentPresence: {},
     presenceReady: true,
-    presenceSettled: true,
-    offlineAgents: [agent],
-    agentsWithSessions: [],
+    hasPresenceSnapshot: true,
+    onlineCount: 0,
     agentsLoading: false,
     agentsError: false,
     selectedAgentId: null,
@@ -52,10 +52,8 @@ export function makeFlatChatSidebarProps(
     humanHeldReleaseEligibleAgentIds: {},
     launchingAgentIds: {},
     restartingAgentId: null,
-    startingAll: false,
     terminatingAll: false,
     onSelectAgent: jest.fn(),
-    onStartAllAgents: jest.fn(),
     onTerminateAllConfirm: jest.fn(),
     onLaunchSession: jest.fn(async () => ({ id: 'session-1' })),
     onRestartSession: jest.fn(async () => {}),
@@ -76,4 +74,25 @@ export function makeFlatChatSidebarProps(
     onEditTeam: jest.fn(),
     ...overrides,
   };
+}
+
+export function emptyTrackActions() {
+  return {
+    onlineCount: 0,
+    onStop: jest.fn(),
+    terminatingAll: false,
+    presets: [],
+    activePreset: null,
+    applying: false,
+    onApply: jest.fn(),
+  };
+}
+
+export function openTrackActions() {
+  fireEvent.keyDown(screen.getByRole('button', { name: 'More actions' }), { key: 'Enter' });
+  return screen.getByRole('menu');
+}
+
+export function selectTrackAction(name: string) {
+  fireEvent.click(within(openTrackActions()).getByRole('menuitem', { name }));
 }

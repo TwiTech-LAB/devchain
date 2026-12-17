@@ -42,7 +42,14 @@ export interface SessionTreeNode extends Omit<SessionHistoryItem, 'status'> {
 
 export type SavePointAvailability =
   | { available: true }
-  | { available: false; reason: 'PROVIDER_UNSUPPORTED' | 'TEAM_MEMBER' };
+  | {
+      available: false;
+      reason:
+        | 'PROVIDER_UNSUPPORTED'
+        | 'TEAM_MEMBER'
+        | 'TRACK_CHECKOUT_MISSING'
+        | 'TRACK_NOT_ACTIVE';
+    };
 
 export interface SessionTreePage {
   items: SessionTreeNode[];
@@ -85,6 +92,7 @@ export interface EpicSummary {
 export interface AgentSummary {
   id: string;
   projectId: string;
+  trackId?: string | null;
   profileId: string;
   name: string;
   createdAt: string;
@@ -93,6 +101,10 @@ export interface AgentSummary {
   providerId?: string;
   /** Provider name (enriched by backend to eliminate fetch chain) */
   providerName?: string;
+}
+
+export function formatSessionAgentLabel(agentName: string, trackName?: string): string {
+  return trackName ? `${agentName} • ${trackName}` : agentName;
 }
 
 export interface ProjectSummary {

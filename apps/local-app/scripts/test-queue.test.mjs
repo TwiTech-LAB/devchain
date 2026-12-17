@@ -1,46 +1,101 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { buildArgv } from "jest";
-import {
-  FULL_TEST_QUEUE,
-  classifyJestArgs,
-  limitJestWorkers,
-  runQueuedJest,
-} from "./test-queue.mjs";
+import { prepareJest, runQueuedJest } from "./test-queue.mjs";
+import { scripts } from "./test-args.mjs";
 
-// The queue decision is pure argv classification over jest's own parser, so a
-// node --test spec against the real buildArgv is the cheapest reliable layer;
-// no test suite has to run here.
-const jestBin = fileURLToPath(
-  new URL("../../../node_modules/jest/bin/jest.js", import.meta.url),
-);
+const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const file = "test/helpers/fixture-pid.spec.ts";
+const roomy = { cpus: 100, freeBytes: 300 * 1024 ** 3 };
+const prepare = (args, kind = "test") => prepareJest(kind, args, [], roomy);
 
-const defaultScriptArgs = [
-  "--selectProjects",
-  "backend-unit",
-  "backend-integration",
-  "ui",
-  "cli-helpers",
-  "--maxWorkers=75%",
-  "--workerIdleMemoryLimit=2GB",
-];
-
-const classificationCases = [
-  [defaultScriptArgs, "full"],
-  [["--maxWorkers", "2"], "full"],
-  [["-t", "foo"], "full"],
-  [["--runTestsByPath", "src/a.spec.ts"], "targeted"],
-  [["--", "--runTestsByPath", "src/a.spec.ts"], "targeted"],
-  [["-t", "foo", "src/a.spec.ts"], "targeted"],
-];
-
-for (const [args, expected] of classificationCases) {
-  test(`classifies ${JSON.stringify(args)} as ${expected}`, async () => {
-    assert.equal(classifyJestArgs(await buildArgv(args)), expected);
+// Only Jest's parser can tell whether a value was consumed by an option.
+for (const args of [
+  ["--maxWorkers", "3"],
+  ["--max-workers=3"],
+  ["-w3"],
+  ["-w=3"],
+  ["-w", "3"],
+  ["--maxWorkers=75%", "-w4", "--max-workers", "3"],
+]) {
+  test(`last caller limit wins for ${args.join(" ")}`, async () => {
+    const plan = await prepare(["--", ...args, "-t", "name", "--", "-w9", "--maxWorkers=8"]);
+    assert.equal(plan.explicitWorkers, 3);
+    const argv = await buildArgv(plan.args);
+    assert.equal(argv.maxWorkers, "3");
+    assert.equal(argv.testNamePattern, "name");
+    assert.deepEqual(argv._, ["-w9", "--maxWorkers=8"]);
+    assert.deepEqual(argv.selectProjects, [
+      "backend-unit",
+      "backend-integration",
+      "ui",
+      "cli-helpers",
+      "e2e",
+    ]);
   });
 }
+
+test("worker flags separate multiple variadic options from positional patterns", async () => {
+  const raw = [
+    "--listTests",
+    "--json",
+    "--selectProjects",
+    "ui",
+    "-w3",
+    "Button",
+    "--reporters",
+    "default",
+    "-w4",
+    "Dialog",
+  ];
+  const plan = await prepare(raw);
+  const argv = await buildArgv(plan.args);
+  assert.deepEqual(argv._, ["Button", "Dialog"]);
+  assert.deepEqual(argv.reporters, ["default"]);
+  assert.deepEqual(argv.selectProjects, [
+    "backend-unit",
+    "backend-integration",
+    "ui",
+    "cli-helpers",
+    "e2e",
+    "ui",
+  ]);
+  assert.equal(argv.maxWorkers, "4");
+  assert.equal(plan.mode, "utility");
+});
+
+test("CPU and memory bounds apply without turning defaults into caller limits", async () => {
+  const plan = await prepareJest("test", [], [], { cpus: 16, freeBytes: 9.9 * 1024 ** 3 });
+  assert.equal((await buildArgv(plan.args)).maxWorkers, "3");
+  assert.equal(plan.explicitWorkers, undefined);
+  const explicit = await prepare(["-w120"]);
+  assert.equal((await buildArgv(explicit.args)).maxWorkers, "100");
+  assert.equal(explicit.explicitWorkers, 120);
+});
+
+test("percentages use Jest's integer parsing and division before flooring", async () => {
+  assert.equal((await prepare(["-w29%"])).explicitWorkers, 28);
+  // On 16 CPUs, Jest truncates 12.5% to 12% before multiplying, yielding one worker.
+  const plan = await prepareJest("test", ["--maxWorkers=12.5%"], [], { ...roomy, cpus: 16 });
+  assert.equal(plan.explicitWorkers, 1);
+  assert.equal((await buildArgv(plan.args)).maxWorkers, "1");
+  await assert.rejects(prepare(["--maxWorkers=12.5"]), /count or percentage/);
+});
+
+test("a second separator keeps worker-like paths literal", async () => {
+  const plan = await prepare(["--", "--", "-w4", "--listTests"]);
+  assert.equal(plan.explicitWorkers, undefined);
+  assert.equal(plan.mode, "shared");
+  assert.deepEqual((await buildArgv(plan.args))._, ["-w4", "--listTests"]);
+});
+
+test("rejects unknown options and keeps flag-like filter text", async () => {
+  await assert.rejects(prepare(["--maxWorkersExtra"]), /Unrecognized/);
+  const plan = await prepare(["--testNamePattern=-w3", "--maxWorkers=5"]);
+  assert.equal((await buildArgv(plan.args)).testNamePattern, "-w3");
+});
 
 for (const flag of [
   "--listTests",
@@ -48,135 +103,141 @@ for (const flag of [
   "--clearCache",
   "--watch",
   "--watchAll",
+  "--collectTests",
 ]) {
-  test(`classifies ${flag} as utility`, async () => {
-    assert.equal(classifyJestArgs(await buildArgv([flag])), "utility");
+  test(`${flag} bypasses admission even with a path`, async () => {
+    assert.equal((await prepare(["--", flag, file])).mode, "utility");
   });
 }
 
-test("classifies --watch with a path as utility because watch never terminates", async () => {
-  assert.equal(
-    classifyJestArgs(await buildArgv(["--watch", "src/a.spec.ts"])),
-    "utility",
-  );
+for (const flag of ["--runInBand", "-i"]) {
+  test(`${flag} suppresses the package worker default`, async () => {
+    const plan = await prepare([flag]);
+    assert.equal(plan.mode, "exclusive");
+    assert.equal((await buildArgv(plan.args)).maxWorkers, undefined);
+  });
+}
+
+test("open-handle detection preserves patterns separated from project names by a limit", async () => {
+  const plan = await prepare(["--detectOpenHandles", "--selectProjects", "ui", "-w1", "Button"]);
+  const argv = await buildArgv(plan.args);
+  assert.equal(argv.detectOpenHandles, true);
+  assert.equal(argv.maxWorkers, "1");
+  assert.deepEqual(argv._, ["Button"]);
 });
 
-const GIB = 1024 ** 3;
-const roomy = { cpus: 16, freeBytes: 64 * GIB };
+test("exact files cap the pool and only one existing file bypasses it", async () => {
+  const one = await prepare(["--", "--runTestsByPath", file, "-t", "signals"]);
+  assert.equal(one.mode, "single");
+  assert.equal((await buildArgv(one.args)).maxWorkers, "1");
+  const many = await prepare(["--runTestsByPath", file, "test/app.e2e-spec.ts"]);
+  assert.equal(many.fileCount, 2);
+  assert.equal(many.mode, "shared");
+  assert.equal((await buildArgv(many.args)).maxWorkers, "2");
+  assert.equal((await prepare(["--runTestsByPath", "missing"])).mode, "shared");
+});
 
-const workerCases = [
-  [["--maxWorkers=75%"], roomy, ["--maxWorkers=75%"]],
-  [["--maxWorkers=50%"], { cpus: 4, freeBytes: 7 * GIB }, ["--maxWorkers=50%"]],
-  [["--maxWorkers=4"], { cpus: 16, freeBytes: 1 * GIB }, ["--maxWorkers=4"]],
-  [["--runInBand"], { cpus: 16, freeBytes: 1 * GIB }, ["--runInBand"]],
-  [
-    ["--ci", "--maxWorkers=75%"],
-    { cpus: 16, freeBytes: 9.9 * GIB },
-    ["--maxWorkers=3", "--ci"],
-  ],
-  [["--maxWorkers=75%"], { cpus: 16, freeBytes: 1 * GIB }, ["--maxWorkers=1"]],
-  [["--maxWorkers=32"], { cpus: 4, freeBytes: 64 * GIB }, ["--maxWorkers=4"]],
-  [
-    ["--maxWorkers=75%", "--workerIdleMemoryLimit=2GB", "--maxWorkers=2"],
-    roomy,
-    ["--maxWorkers=2", "--workerIdleMemoryLimit=2GB"],
-  ],
-  [
-    ["--maxWorkers=75%", "-w", "3", "--max-workers=5", "--", "src/a.spec.ts"],
-    roomy,
-    ["--maxWorkers=5", "--", "src/a.spec.ts"],
-  ],
-];
-
-for (const [args, system, expected] of workerCases) {
-  test(`limits ${JSON.stringify(args)} to ${JSON.stringify(expected)} with ${system.freeBytes / GIB} GB free on ${system.cpus} CPUs`, async () => {
-    assert.deepEqual(
-      limitJestWorkers(args, await buildArgv(args), system),
-      expected,
-    );
-  });
-}
-
-function fakeRunners() {
-  const calls = { exclusive: [], command: [] };
-  return {
-    calls,
-    runners: {
-      runExclusive(options) {
-        calls.exclusive.push(options);
-        return 3;
-      },
-      runCommand(options) {
-        calls.command.push(options);
-        return 5;
-      },
-    },
-  };
-}
-
-test("a full run locks the shared full-tests queue and spawns the repo jest with --expose-gc", async () => {
-  const { calls, runners } = fakeRunners();
-  const code = await runQueuedJest(defaultScriptArgs, runners, roomy);
-  assert.equal(code, 3);
-  assert.equal(calls.command.length, 0);
-  assert.deepEqual(calls.exclusive, [
-    {
-      name: FULL_TEST_QUEUE,
-      command: process.execPath,
-      args: ["--expose-gc", jestBin, ...defaultScriptArgs],
-      env: testChildEnv(),
-    },
+// Use Jest normalization here because a positional pattern can clear onlyChanged.
+test("changed selection takes precedence only when it remains enabled", async () => {
+  // An invalid pattern leaves onlyChanged active even with a positional path.
+  const changed = await prepare([
+    "--onlyChanged",
+    "--runTestsByPath",
+    file,
+    "--testPathPatterns=[",
   ]);
-  assert.equal(existsSync(jestBin), true);
-});
-
-test("a targeted run spawns immediately without a lock and passes a literal -- unchanged", async () => {
-  const { calls, runners } = fakeRunners();
-  const rawArgs = ["--", "--runTestsByPath", "src/a.spec.ts"];
-  const code = await runQueuedJest(rawArgs, runners, roomy);
-  assert.equal(code, 5);
-  assert.equal(calls.exclusive.length, 0);
-  assert.deepEqual(calls.command, [
-    {
-      command: process.execPath,
-      args: ["--expose-gc", jestBin, ...rawArgs],
-      env: testChildEnv(),
-    },
+  assert.equal(changed.mode, "shared");
+  assert.equal(changed.fileCount, undefined);
+  const exact = await prepare(["--changedSince=HEAD", "--runTestsByPath", file]);
+  assert.equal(exact.mode, "single");
+  const many = await prepare([
+    "--runTestsByPath",
+    file,
+    "test/app.e2e-spec.ts",
+    "--findRelatedTests",
+    "--testPathPatterns=never",
   ]);
+  assert.equal(many.fileCount, 2);
+  assert.equal((await buildArgv(many.args)).maxWorkers, "2");
 });
 
-function testChildEnv() {
-  return { ...process.env, NODE_ENV: "test" };
-}
+// A bare path is a regular expression. Exercise real Jest discovery.
+test("only a verified bare file bypasses the pool", async () => {
+  assert.equal((await prepare([file])).mode, "single");
+  assert.equal((await prepare(["src/modules"])).mode, "shared");
+  assert.equal((await prepare(["-t", "signals"])).mode, "shared");
+});
 
-const packageJson = JSON.parse(
-  readFileSync(
-    fileURLToPath(new URL("../package.json", import.meta.url)),
-    "utf8",
-  ),
-);
+test("a Jest pattern longer than a filename keeps its selection", async () => {
+  const pattern = `fixture-pid|${"x".repeat(256)}`;
+  const plan = await prepare([pattern]);
+  assert.equal(plan.mode, "shared");
+  assert.deepEqual((await buildArgv(plan.args))._, [pattern]);
+});
 
-const queuedScripts = {
-  test: "node scripts/test-queue.mjs --selectProjects backend-unit backend-integration ui cli-helpers e2e --maxWorkers=75% --workerIdleMemoryLimit=2GB",
-  "test:cov":
-    "node scripts/test-queue.mjs --coverage --selectProjects backend-unit backend-integration ui cli-helpers --maxWorkers=75% --workerIdleMemoryLimit=512MB",
-  "test:cov:full": "node scripts/test-queue.mjs --coverage --runInBand",
-  "test:full":
-    "node scripts/test-queue.mjs --maxWorkers=50% --workerIdleMemoryLimit=512MB",
-  "test:lowmem": "node scripts/test-queue.mjs --maxWorkers=4",
-  "test:health-report:generate":
-    "node scripts/test-queue.mjs --selectProjects backend-unit backend-integration ui cli-helpers --coverage --json --outputFile=reports/.jest-results.json --coverageReporters=json-summary",
-};
+test("the launcher applies exactly one granted count at the parsed boundary", async () => {
+  const status = await runQueuedJest("test", ["--selectProjects", "ui", "-w10", "Button"], [], {
+    async runScheduled({ mode, command, args: buildArgs, env, explicitWorkers }) {
+      assert.equal(mode, "shared");
+      assert.equal(explicitWorkers, 10);
+      const args = buildArgs({ workers: 4 });
+      assert.equal(command, process.execPath);
+      assert.equal(args[0], "--expose-gc");
+      assert.match(args[1], /node_modules\/jest\/bin\/jest.js$/);
+      assert.equal(env.NODE_ENV, "test");
+      const argv = await buildArgv(args.slice(2));
+      assert.equal(argv.maxWorkers, "4");
+      assert.deepEqual(argv._, ["Button"]);
+      return 3;
+    },
+  });
+  assert.equal(status, 3);
+});
 
-for (const [name, script] of Object.entries(queuedScripts)) {
-  test(`package script ${name} goes through the queue wrapper`, () => {
-    assert.equal(packageJson.scripts[name], script);
+for (const [kind, flags, ceiling, serial] of [
+  ["test:lowmem", [], 4, false],
+  ["test:full", [], Math.max(1, Math.floor(availableParallelism() / 2)), false],
+  ["test:cov:full", [], 1, true],
+  ["test", ["-i"], 1, true],
+  ["test", ["--detectOpenHandles", "-w1"], 1, true],
+  ["test:health-report:generate", [], undefined, false],
+  ["test", ["--coverage"], undefined, false],
+  ["test", ['--config={"detectOpenHandles":true}', "-w1"], 1, true],
+  ["test", ['--config={"reporters":["summary"]}'], undefined, false],
+  [
+    "test",
+    ["--config=" + JSON.stringify({ testResultsProcessor: import.meta.filename })],
+    undefined,
+    false,
+  ],
+  ["test", ["--outputFile=out.json"], undefined, false],
+  ["test", ["--reporters=default"], undefined, false],
+  ["test", ["-u"], undefined, false],
+  ["test", ["--testResultsProcessor=" + import.meta.filename], undefined, false],
+]) {
+  test(`${kind} ${flags} keeps exclusive access and respects serial runs`, async () => {
+    await runQueuedJest(kind, flags, [], {
+      async runScheduled(request) {
+        assert.equal(request.mode, "exclusive");
+        assert.equal(request.explicitWorkers, undefined);
+        assert.equal(
+          request.automaticCeiling,
+          ceiling ?? Math.max(1, Math.floor(availableParallelism() * 0.75)),
+        );
+        assert.equal(request.allowLowWorkers, true);
+        assert.equal(request.onComplete, undefined);
+        const argv = await buildArgv(request.args({ workers: 2 }).slice(2));
+        assert.equal(argv.maxWorkers, serial ? (argv.runInBand ? undefined : "1") : "2");
+      },
+    });
   });
 }
 
-for (const name of ["test:watch", "test:debug", "test:external"]) {
-  test(`package script ${name} still calls jest directly`, () => {
-    assert.doesNotMatch(packageJson.scripts[name], /test-queue/);
-    assert.match(packageJson.scripts[name], /jest/);
+for (const kind of Object.keys(scripts)) {
+  test(`package script ${kind} identifies its defaults separately`, async () => {
+    assert.equal(packageJson.scripts[kind], "node scripts/test-queue.mjs " + kind);
+    const plan = await prepare([], kind);
+    assert.equal(plan.explicitWorkers, undefined);
+    assert.equal(plan.mode, ["test", "test:affected"].includes(kind) ? "shared" : "exclusive");
   });
 }

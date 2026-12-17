@@ -8,15 +8,25 @@ import {
   type GetOrParseResult,
   type SourceChangeKind,
 } from './session-cache.service';
+import {
+  TranscriptReportCapture,
+  type ReportWatch,
+  type ReportPass,
+} from './transcript-report-capture';
 import { SessionReaderAdapterFactory } from '../adapters/session-reader-adapter.factory';
 import type {
   IncrementalResult,
+  LaneSeed,
   SessionReaderAdapter,
   SessionSourceRef,
   TailDescriptor,
 } from '../adapters/session-reader-adapter.interface';
 import type { UnifiedMessage, UnifiedMetrics } from '../dtos/unified-session.types';
 import { EventsService } from '../../events/services/events.service';
+import { SessionStepStore } from '../../sessions/services/session-step.store';
+import { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
+import type { ProviderAdapter } from '../../providers/adapters/provider-adapter.interface';
+import { transcriptAppearsAfterTurn } from '../../providers/adapters/capabilities/type-guards';
 import { buildChunks } from '../builders/chunk-builder';
 import {
   anchorsEqual,
@@ -30,6 +40,8 @@ import {
   estimateMessageTokens,
   estimateVisibleFromMessages,
 } from '../adapters/utils/estimate-content-tokens';
+import { applyTurnSteps, readTurnSteps } from '../adapters/utils/turn-steps';
+import type { TurnStep } from '../adapters/utils/turn-steps';
 import { encodeCursor, type TranscriptCursorProof } from './transcript-cursor';
 import { truncateMessages, truncateChunks } from './transcript-truncation';
 import {
@@ -119,6 +131,8 @@ interface LaneState {
 }
 
 interface WatcherState {
+  reports?: ReportWatch;
+  providerSessionId?: string;
   sessionId: string;
   filePath: string;
   /** Path handed to fs.watch (file: the transcript; DB: the `-wal` sidecar hint). */
@@ -141,6 +155,7 @@ interface WatcherState {
   replacementPending: boolean;
   /** File providers may announce a transcript path before creating the file. */
   pendingCreation: boolean;
+  seedPending?: boolean;
   lastMessageCount: number;
   lastChunkCount: number;
   lastMetrics: MetricsSnapshot;
@@ -188,6 +203,9 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     private readonly adapterFactory: SessionReaderAdapterFactory,
     private readonly events: EventsService,
     @Optional() private readonly eventEmitter?: EventEmitter2,
+    @Optional() private readonly sessionSteps?: SessionStepStore,
+    @Optional() private readonly providerAdapters?: ProviderAdapterFactory,
+    @Optional() private readonly reportCapture?: TranscriptReportCapture,
   ) {}
 
   onModuleDestroy(): void {
@@ -212,6 +230,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         payload.transcriptPath,
         payload.providerName,
         payload.providerSessionId,
+        payload.restored,
       );
     } catch (error) {
       this.logger.error(
@@ -240,14 +259,17 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     filePath: string,
     providerName: string,
     providerSessionId?: string,
+    history = false,
   ): Promise<void> {
     const adapter = this.adapterFactory.getAdapter(providerName);
     const sourceKind = adapter?.sourceKind ?? 'file';
     const existing = this.watchers.get(sessionId);
     if (
       existing &&
+      !history &&
       existing.filePath === filePath &&
-      (sourceKind !== 'db' || existing.sourceRef?.providerSessionId === providerSessionId)
+      existing.providerName === providerName &&
+      existing.providerSessionId === providerSessionId
     ) {
       this.logger.debug({ sessionId }, 'Watcher already active — skipping');
       return;
@@ -269,9 +291,20 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       );
       this.cleanupResources(sessionId);
     }
-    const sourceRef: SessionSourceRef | undefined =
-      sourceKind === 'db' ? { filePath, providerName, providerSessionId, kind: 'db' } : undefined;
+    const source: SessionSourceRef = {
+      filePath,
+      providerName,
+      providerSessionId,
+      kind: sourceKind,
+    };
+    const sourceRef = sourceKind === 'db' ? source : undefined;
     const state: WatcherState = {
+      providerSessionId,
+      reports: this.reportCapture?.begin(
+        sessionId,
+        source,
+        history || !!existing || this.endingWatchers.has(sessionId),
+      ),
       sessionId,
       filePath,
       providerName,
@@ -307,7 +340,11 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     } catch (error) {
       if (!this.isCurrent(state)) return;
       const fsCode = (error as NodeJS.ErrnoException).code;
-      if (sourceKind !== 'file' || fsCode !== 'ENOENT') {
+      const missing = sourceKind === 'file' && fsCode === 'ENOENT';
+      const transient =
+        state.reports?.owner &&
+        ['EIO', 'EBUSY', 'EMFILE', 'ENFILE', 'ESTALE'].includes(fsCode ?? '');
+      if (!missing && !transient) {
         this.logger.warn(
           { sessionId, filePath, fsCode },
           'Cannot stat transcript file — skipping watcher',
@@ -315,7 +352,8 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         this.cleanupResources(sessionId);
         return;
       }
-      // Providers can announce a transcript before creating it; poll until it exists.
+      // A late file and a transient stat failure both need the first successful
+      // observation before a source can be read or its history can be fenced.
       state.pendingCreation = true;
     }
     if (!this.isCurrent(state)) return;
@@ -334,16 +372,35 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       }
     }
 
+    if (state.reports && stat) {
+      await this.captureReports(state, stat, 'attach');
+      if (!this.isCurrent(state)) return;
+    }
+
     try {
-      if (adapter && (sourceKind === 'db' || (stat && stat.size > 0))) {
+      if (adapter && stat && (sourceKind === 'db' || stat.size > 0)) {
+        let seedFreshnessToken: unknown;
+        if (sourceRef && adapter.getFreshnessToken) {
+          // A revision read after the snapshot could acknowledge a write the snapshot missed.
+          try {
+            seedFreshnessToken = await adapter.getFreshnessToken(sourceRef);
+          } catch (error) {
+            this.logger.debug(
+              { error, sessionId },
+              'DB seed freshness read failed — retry on poll',
+            );
+          }
+          if (!this.isCurrent(state)) return;
+        }
+
         // File+delta sessions without a cache entry seed the metrics-only lane (no retained
         // parse). DB/snapshot sources, and any session a reader already cached, take the body path.
-        const seeded =
+        const seed =
           this.isLaneEligible(adapter) && !this.cacheService.getEntry(sessionId)
             ? await this.buildLaneFromSummary(state, adapter)
-            : false;
+            : undefined;
         if (!this.isCurrent(state)) return;
-        if (!seeded) {
+        if (!seed) {
           const result = await this.cacheService.getOrParseWithMeta(
             sessionId,
             sourceRef ?? filePath,
@@ -358,23 +415,31 @@ export class TranscriptWatcherService implements OnModuleDestroy {
             result.continuationState,
             false,
           );
-        } else if (state.lane) {
-          this.emitTranscriptTurn(
+          this.recordSteps(
             state,
-            adapter,
-            state.lane.metrics,
-            state.lane.continuationState,
-            false,
+            () => readTurnSteps(result.session.messages, adapter.providerName),
+            result.session.activityTitle,
           );
+        } else {
+          if (state.lane) {
+            this.emitTranscriptTurn(
+              state,
+              adapter,
+              state.lane.metrics,
+              state.lane.continuationState,
+              false,
+            );
+          }
+          this.recordSteps(state, () => seed.recentSteps ?? [], seed.activityTitle);
         }
-        if (sourceRef && adapter.getFreshnessToken) {
-          const token = await adapter.getFreshnessToken(sourceRef);
-          if (!this.isCurrent(state)) return;
-          state.lastFreshnessToken = token;
+        if (seedFreshnessToken !== undefined && this.isCurrent(state)) {
+          state.lastFreshnessToken = seedFreshnessToken;
         }
       }
+      if (adapter && stat && this.isCurrent(state)) await this.captureReports(state, stat);
     } catch (error) {
       if (!this.isCurrent(state)) return;
+      state.seedPending = !!state.reports?.owner;
       this.logger.warn({ error, sessionId }, 'Failed to seed watcher state — starting from zero');
     }
     if (!this.isCurrent(state)) return;
@@ -443,6 +508,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
           const session = await this.cacheService.getOrParse(sessionId, source, adapter);
           finalMetrics = this.toMetricsSnapshot(session.metrics);
         }
+        await this.captureReports(state, undefined, 'stop');
       }
     } catch (error) {
       this.logger.warn({ error, sessionId }, 'Final parse failed — using last known metrics');
@@ -497,6 +563,24 @@ export class TranscriptWatcherService implements OnModuleDestroy {
   // Private: Debounce & Change Detection
   // ---------------------------------------------------------------------------
 
+  private async captureReports(
+    state: WatcherState,
+    stat?: fs.Stats,
+    mode: ReportPass = 'change',
+  ): Promise<void> {
+    if (state.reports) {
+      await this.reportCapture?.capture(
+        state.reports,
+        // The ending watcher inherits the in-flight attachment's history boundary only.
+        () =>
+          this.laneOwned(state, mode === 'stop') ||
+          (mode === 'attach' && this.laneOwned(state, true)),
+        stat,
+        mode,
+      );
+    }
+  }
+
   private isCurrent(state: WatcherState): boolean {
     return this.watchers.get(state.sessionId) === state;
   }
@@ -510,6 +594,25 @@ export class TranscriptWatcherService implements OnModuleDestroy {
   private laneOwned(state: WatcherState, ending: boolean): boolean {
     const map = ending ? this.endingWatchers : this.watchers;
     return map.get(state.sessionId) === state;
+  }
+
+  private recordSteps(
+    state: WatcherState,
+    derive: () => readonly TurnStep[],
+    activityTitle?: string | null,
+  ): void {
+    if (!this.sessionSteps || !this.isCurrent(state)) return;
+    // A post-turn export would leave the previous turn's steps visible throughout the next turn.
+    if (transcriptAppearsAfterTurn(this.providerAdapter(state.providerName))) return;
+    this.sessionSteps.replace(state.sessionId, derive(), activityTitle);
+  }
+
+  private providerAdapter(providerName: string): ProviderAdapter | undefined {
+    try {
+      return this.providerAdapters?.getAdapter(providerName);
+    } catch {
+      return undefined;
+    }
   }
 
   private requestRefresh(state: WatcherState, poll = false): void {
@@ -549,7 +652,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     const startedAt = performance.now();
     try {
       if (poll) {
-        if (state.sourceKind === 'db') await this.checkDbPoll(state);
+        if (state.sourceKind === 'db' && !state.pendingCreation) await this.checkDbPoll(state);
         else await this.checkStatPoll(state);
       } else if (state.sourceKind === 'db') {
         await this.handleDbChanged(state);
@@ -593,8 +696,10 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     }
     if (!this.isCurrent(state)) return;
 
-    if (JSON.stringify(token) !== JSON.stringify(state.lastFreshnessToken)) {
+    if (state.seedPending || JSON.stringify(token) !== JSON.stringify(state.lastFreshnessToken)) {
       this.requestRefresh(state);
+    } else {
+      await this.captureReports(state, undefined, 'poll');
     }
   }
 
@@ -626,6 +731,10 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       state.lastSize = 0;
       state.replacementPending = true;
       this.reopenFsWatcher(state);
+      if (state.reports) {
+        await this.captureReports(state, stat, 'attach');
+        if (!this.isCurrent(state)) return;
+      }
       this.requestRefresh(state);
       this.logger.log(
         { sessionId, filePath: state.filePath },
@@ -645,8 +754,15 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       state.replacementPending = true;
     }
 
-    if (identityChanged || state.replacementPending || stat.size !== state.lastSize) {
+    if (
+      state.seedPending ||
+      identityChanged ||
+      state.replacementPending ||
+      stat.size !== state.lastSize
+    ) {
       this.requestRefresh(state);
+    } else {
+      await this.captureReports(state, stat, 'poll');
     }
   }
 
@@ -786,27 +902,22 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     }
   }
 
-  /**
-   * Seed (or reseed) the lane from the adapter's metrics-only scan. Returns false when the
-   * adapter yields no lane seed (the caller then falls back to the body path); true otherwise,
-   * including when ownership was lost mid-scan.
-   */
+  /** Seed the lane from the adapter's metrics-only scan while the caller owns the session. */
   private async buildLaneFromSummary(
     state: WatcherState,
     adapter: SessionReaderAdapter,
     ending = false,
-  ): Promise<boolean> {
-    if (!adapter.getSummary) return false;
+  ): Promise<LaneSeed | undefined> {
+    if (!adapter.getSummary) return undefined;
     const summary = await adapter.getSummary(this.laneRef(state));
-    if (!this.laneOwned(state, ending)) return true;
-    if (!summary?.laneSeed) return false;
+    if (!this.laneOwned(state, ending) || !summary?.laneSeed) return undefined;
     const seed = summary.laneSeed;
     const fresh = await this.laneFreshness(state.filePath);
-    if (!this.laneOwned(state, ending)) return true;
+    if (!this.laneOwned(state, ending)) return undefined;
     const anchors = fresh
       ? await this.tryHashAnchors(state.filePath, fresh, seed.endOffset)
       : undefined;
-    if (!this.laneOwned(state, ending)) return true;
+    if (!this.laneOwned(state, ending)) return undefined;
     state.lane = {
       offset: seed.endOffset,
       anchors,
@@ -826,11 +937,12 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     };
     state.inLane = true;
     this.applyLaneToState(state);
-    return true;
+    return seed;
   }
 
   /** Record that `stat` was fully handled: later polls compare against it and no replacement is pending. */
   private markStatConsumed(state: WatcherState, stat: fs.Stats): void {
+    state.seedPending = false;
     state.lastSize = stat.size;
     state.lastDev = stat.dev;
     state.lastIno = stat.ino;
@@ -974,6 +1086,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       fresh.size === lane.offset
     ) {
       this.markStatConsumed(state, stat);
+      if (!ending) await this.captureReports(state, stat);
       return;
     }
 
@@ -985,6 +1098,9 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       fresh.size > lane.offset;
 
     let advanced = false;
+    // Derived where the slice is proven, so its message bodies are not kept across the publish.
+    let nextSteps: readonly TurnStep[] | undefined;
+    let activityTitle: string | null | undefined;
     let changed = false;
     if (canAppend && lane) {
       const preAnchors = await this.tryHashAnchors(state.filePath, fresh, lane.offset);
@@ -1012,14 +1128,24 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         if (proofAnchors) {
           changed = this.advanceLaneWithSlice(lane, slice, proofAnchors, fresh);
           advanced = true;
+          if (!ending) {
+            activityTitle = slice.activityTitle;
+            nextSteps = applyTurnSteps(
+              this.sessionSteps?.get(state.sessionId) ?? [],
+              slice.entries as UnifiedMessage[],
+              adapter.providerName,
+            );
+          }
         }
       }
     }
 
     if (!advanced) {
-      const reseeded = await this.buildLaneFromSummary(state, adapter, ending);
+      const seed = await this.buildLaneFromSummary(state, adapter, ending);
       if (!this.laneOwned(state, ending)) return;
-      if (!reseeded) return; // adapter yielded no seed — keep prior lane state
+      if (!seed) return; // adapter yielded no seed — keep prior lane state
+      nextSteps = seed.recentSteps ?? [];
+      activityTitle = seed.activityTitle;
       changed = true; // an unsafe change / rescan invalidates the client's view
     }
 
@@ -1048,6 +1174,11 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         sourceChangeKind: 'unknown-full-parse',
       });
     }
+    if (!ending && nextSteps) {
+      const steps = nextSteps;
+      this.recordSteps(state, () => steps, activityTitle);
+    }
+    if (!ending) await this.captureReports(state, stat);
   }
 
   /**
@@ -1193,6 +1324,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     state.lastSummaryMetrics = session.metrics;
     if (this.isLaneEligible(adapter)) this.refreshLaneFromResult(state, result, stat);
 
+    const isInPlaceTailFold = boundaryFold && newMessageCount === 0 && !isFullRefresh;
     if (isReplacement || changedCacheHit || requiresCanonicalRefetch(sourceChangeKind)) {
       await this.events.publish('session.transcript.updated', {
         kind: 'full-refetch-required',
@@ -1200,12 +1332,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         transcriptPath: state.filePath,
         sourceChangeKind,
       });
-      return;
-    }
-
-    const isInPlaceTailFold = boundaryFold && newMessageCount === 0 && !isFullRefresh;
-
-    if (newMessageCount > 0 || isFullRefresh || isInPlaceTailFold) {
+    } else if (newMessageCount > 0 || isFullRefresh || isInPlaceTailFold) {
       await this.events.publish('session.transcript.updated', {
         kind: 'delta',
         sessionId,
@@ -1221,6 +1348,12 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         deltaMessages,
       });
     }
+    this.recordSteps(
+      state,
+      () => readTurnSteps(session.messages, adapter.providerName),
+      session.activityTitle,
+    );
+    await this.captureReports(state, stat);
   }
 
   /**
@@ -1254,7 +1387,10 @@ export class TranscriptWatcherService implements OnModuleDestroy {
           return;
         }
         if (!this.isCurrent(state)) return;
-        if (JSON.stringify(token) === JSON.stringify(state.lastFreshnessToken)) {
+        if (
+          !state.seedPending &&
+          JSON.stringify(token) === JSON.stringify(state.lastFreshnessToken)
+        ) {
           return; // spurious wake (e.g. WAL checkpoint with no content change)
         }
       }
@@ -1307,6 +1443,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       const deltaMessages = truncatedDeltaMessages.map(serializeMessageToWire);
 
       state.lastFreshnessToken = token;
+      state.seedPending = false;
       state.lastSourceVersion = sourceVersion;
       state.lastMessageCount = session.metrics.messageCount;
       state.lastChunkCount = chunks.length;
@@ -1328,6 +1465,12 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         deltaChunks,
         deltaMessages,
       });
+      this.recordSteps(
+        state,
+        () => readTurnSteps(session.messages, adapter.providerName),
+        session.activityTitle,
+      );
+      await this.captureReports(state);
     } catch (error) {
       this.logger.error({ error, sessionId }, 'DB change handler failed — watcher continues');
     }
@@ -1383,6 +1526,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     if (!state) return;
 
     this.watchers.delete(sessionId);
+    this.sessionSteps?.clear(sessionId);
     if (state.debounceTimer) clearTimeout(state.debounceTimer);
     state.debounceTimer = null;
     state.pending = false;

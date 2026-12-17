@@ -21,6 +21,19 @@ describe('CatalogBroadcasterService', () => {
     service.onModuleInit();
   });
 
+  it.each(['pending', 'resolved', 'revoked'])(
+    'broadcasts a detail-free helper hint when a request is %s',
+    (event) => {
+      emitter.emit(`operator.helper.${event}`, {
+        kid: 'helper-key-id',
+        label: 'Build workstation',
+        safetyCode: '845 317',
+      });
+
+      expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledWith('operator-helpers', event, {});
+    },
+  );
+
   // ── Activity ──
   it('broadcasts session.activity.changed to session/{sessionId}', () => {
     emitter.emit('session.activity.changed', {
@@ -450,69 +463,136 @@ describe('CatalogBroadcasterService', () => {
   });
 
   // ── Transcript ──
-  it('broadcasts session.transcript.updated with delta payload (preserves truncated content)', () => {
-    const deltaChunks = [{ id: 'chunk-1', messages: ['truncated...'] }];
-    const deltaMessages = [{ role: 'assistant', content: 'truncated...' }];
+  describe('web transcript notices', () => {
+    const metrics = {
+      totalTokens: 100,
+      inputTokens: 50,
+      outputTokens: 50,
+      costUsd: 0.01,
+      messageCount: 5,
+    };
 
-    emitter.emit('session.transcript.updated', {
-      kind: 'delta',
-      sessionId: 's1',
-      transcriptPath: '/path/to/transcript',
-      newMessageCount: 2,
-      metrics: {
-        totalTokens: 100,
-        inputTokens: 50,
-        outputTokens: 50,
-        costUsd: 0.01,
-        messageCount: 5,
-      },
-      cursor: 'c2',
-      prevCursor: 'c1',
-      replaceFromChunkIndex: 0,
-      newChunkIds: ['chunk-1'],
-      totalChunkCount: 3,
-      deltaChunks,
-      deltaMessages,
-    });
-
-    expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledWith(
-      'session/s1/transcript',
-      'updated',
-      expect.objectContaining({
+    function delta(sessionId: string) {
+      emitter.emit('session.transcript.updated', {
         kind: 'delta',
-        sessionId: 's1',
-        deltaChunks,
-        deltaMessages,
+        sessionId,
+        transcriptPath: '/path/to/transcript',
+        newMessageCount: 2,
+        metrics,
+        cursor: 'c2',
+        prevCursor: 'c1',
+        replaceFromChunkIndex: 0,
         newChunkIds: ['chunk-1'],
-      }),
-    );
+        totalChunkCount: 3,
+        deltaChunks: [{ id: 'chunk-1', messages: ['truncated...'] }],
+        deltaMessages: [{ role: 'assistant', content: 'truncated...' }],
+      });
+    }
 
-    const projected = mockBroadcaster.broadcastEvent.mock.calls[0][2];
-    expect(projected).not.toHaveProperty('transcriptPath');
-  });
+    function refetch(sessionId: string) {
+      emitter.emit('session.transcript.updated', {
+        kind: 'full-refetch-required',
+        sessionId,
+        transcriptPath: '/path/to/replacement',
+        sourceChangeKind: 'file-replacement',
+      });
+    }
 
-  it('broadcasts unsafe transcript generations as a cursor-free refetch action', () => {
-    emitter.emit('session.transcript.updated', {
-      kind: 'full-refetch-required',
-      sessionId: 's1',
-      transcriptPath: '/path/to/replacement',
-      sourceChangeKind: 'file-replacement',
+    function notice(sessionId: string, sourceChangeKind = 'unknown-full-parse') {
+      return [
+        `session/${sessionId}/transcript`,
+        'updated',
+        { kind: 'full-refetch-required', sessionId, sourceChangeKind },
+      ];
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers();
     });
 
-    expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledWith(
-      'session/s1/transcript',
-      'updated',
-      {
-        kind: 'full-refetch-required',
-        sessionId: 's1',
-        sourceChangeKind: 'file-replacement',
-      },
-    );
-    const projected = mockBroadcaster.broadcastEvent.mock.calls[0][2];
-    expect(projected).not.toHaveProperty('cursor');
-    expect(projected).not.toHaveProperty('deltaChunks');
-    expect(projected).not.toHaveProperty('deltaMessages');
-    expect(projected).not.toHaveProperty('transcriptPath');
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('sends compact first notices immediately and drains each session independently', () => {
+      delta('s1');
+      jest.advanceTimersByTime(600);
+      refetch('s2');
+      refetch('s1');
+      delta('s2');
+      jest.advanceTimersByTime(399);
+      expect(mockBroadcaster.broadcastEvent.mock.calls).toStrictEqual([
+        notice('s1'),
+        notice('s2', 'file-replacement'),
+      ]);
+
+      jest.advanceTimersByTime(1);
+      expect(mockBroadcaster.broadcastEvent.mock.calls[2]).toStrictEqual(
+        notice('s1', 'file-replacement'),
+      );
+      jest.advanceTimersByTime(599);
+      expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledTimes(3);
+      jest.advanceTimersByTime(1);
+      expect(mockBroadcaster.broadcastEvent.mock.calls[3]).toStrictEqual(notice('s2'));
+    });
+
+    it('sends the latest change each second during sustained updates and once after quiet', () => {
+      delta('s1');
+      for (let second = 1; second <= 2; second++) {
+        jest.advanceTimersByTime(400);
+        delta('s1');
+        jest.advanceTimersByTime(599);
+        delta('s1');
+        expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledTimes(second);
+        jest.advanceTimersByTime(1);
+        expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledTimes(second + 1);
+      }
+      jest.advanceTimersByTime(250);
+      delta('s1');
+      refetch('s1');
+      jest.advanceTimersByTime(749);
+      expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledTimes(3);
+      jest.advanceTimersByTime(1);
+      expect(mockBroadcaster.broadcastEvent.mock.calls[3]).toStrictEqual(
+        notice('s1', 'file-replacement'),
+      );
+      jest.advanceTimersByTime(3000);
+      expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledTimes(4);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('flushes before ended, clears the timer and lets a same-ID restart send immediately', () => {
+      delta('s1');
+      refetch('s1');
+      emitter.emit('session.runtime-context.updated', { sessionId: 's1' });
+      const ended = { sessionId: 's1', finalMetrics: metrics, endReason: 'session.stopped' };
+      emitter.emit('session.transcript.ended', { ...ended, transcriptPath: '/path' });
+
+      expect(jest.getTimerCount()).toBe(0);
+      delta('s1');
+      expect(mockBroadcaster.broadcastEvent.mock.calls).toStrictEqual([
+        notice('s1'),
+        ['session/s1/runtime-context', 'updated', { sessionId: 's1' }],
+        notice('s1', 'file-replacement'),
+        ['session/s1/transcript', 'ended', ended],
+        notice('s1'),
+      ]);
+      jest.advanceTimersByTime(2000);
+      expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledTimes(5);
+    });
+
+    it('discards pending notices and stops listening on module teardown', () => {
+      delta('s1');
+      delta('s1');
+      delta('s2');
+      refetch('s2');
+      service.onModuleDestroy();
+
+      expect(jest.getTimerCount()).toBe(0);
+      delta('s3');
+      jest.advanceTimersByTime(2000);
+      expect(mockBroadcaster.broadcastEvent).toHaveBeenCalledTimes(2);
+    });
   });
 
   it('broadcasts session.transcript.discovered stripping internal fields', () => {

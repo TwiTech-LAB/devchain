@@ -2,6 +2,7 @@
 import { FileSyncService } from '../file-sync/file-sync.service';
 import { FakeFileSyncService } from '../file-sync/testing/fake-file-sync.service';
 import type { GitCoordinatorService } from '../remotes/git-coordinator/git-coordinator.service';
+import type { RemoteStorage } from '../storage/interfaces/storage.interface';
 import { ProjectGitMutex } from './project-git-mutex';
 import { WorktreeAdmissionService } from './worktree-admission.service';
 
@@ -9,21 +10,66 @@ describe('WorktreeAdmissionService', () => {
   let files: FakeFileSyncService;
   let mutex: ProjectGitMutex;
   let admission: WorktreeAdmissionService;
+  let binding: jest.MockedFunction<RemoteStorage['getRemoteProjectBinding']>;
+  let withVmPermit: jest.Mock;
+  let onVm: jest.Mock<boolean, []>;
 
   beforeEach(() => {
     files = new FakeFileSyncService();
     mutex = new ProjectGitMutex();
-    // A permit that never opens shows which mutations bypass the coordinator.
-    const closed = { withVmPermit: () => new Promise<never>(() => undefined) };
+    onVm = jest.fn().mockReturnValue(true);
+    binding = jest.fn().mockResolvedValue(null);
+    withVmPermit = jest.fn(async (_id: string, operation: () => Promise<unknown>) => operation());
     admission = new WorktreeAdmissionService(
       files as unknown as FileSyncService,
       mutex,
-      closed as unknown as GitCoordinatorService,
+      { withVmPermit } as unknown as GitCoordinatorService,
+      { getRemoteProjectBinding: binding },
+      onVm,
     );
   });
 
+  afterEach(() => jest.restoreAllMocks());
+
   it('runs local project mutations without a coordinator permit', async () => {
     await expect(admission.withPermit('p', async () => 'ran')).resolves.toBe('ran');
+    expect(withVmPermit).not.toHaveBeenCalled();
+  });
+
+  it('ignores a paused Git folder left on home after Disconnect', async () => {
+    onVm.mockReturnValue(false);
+    await files.ensureFolder({
+      projectId: 'p',
+      kind: 'git',
+      type: 'sendreceive',
+      paused: true,
+      peerDeviceId: 'peer',
+      ignores: [],
+    });
+    await expect(
+      admission.withPermit('p', async () => {
+        await admission.assertOwned('p', true);
+        return 'ran';
+      }),
+    ).resolves.toBe('ran');
+    expect(withVmPermit).not.toHaveBeenCalled();
+  });
+
+  it('still takes a permit and checks paused ownership on a claimed VM without a binding', async () => {
+    await files.ensureFolder({
+      projectId: 'p',
+      kind: 'git',
+      type: 'sendonly',
+      paused: true,
+      peerDeviceId: 'peer',
+      ignores: ['/worktrees'],
+    });
+    await expect(
+      admission.withPermit('p', () => admission.assertOwned('p', true)),
+    ).rejects.toMatchObject({
+      code: 'GIT_NOT_OWNED',
+    });
+    expect(withVmPermit).toHaveBeenCalledWith('p', expect.any(Function));
   });
 
   it('allows local projects with a confirmed absent folder, including create', async () => {

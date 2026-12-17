@@ -1,4 +1,5 @@
 import type { ProjectWriteGate } from '../../../storage/write-gate/project-write-gate';
+import { GUEST_SESSION_PREFIX } from '../../../storage/local/helpers/guest-session';
 import { TransactionRunner } from '../../../storage/db/transaction-runner';
 import type Database from 'better-sqlite3';
 import type { EventEmitter2 } from '@nestjs/event-emitter';
@@ -204,6 +205,7 @@ export class CoreSettingsDelegate {
   }
 
   getSetting(key: string): string | undefined {
+    if (key.startsWith(GUEST_SESSION_PREFIX)) return undefined;
     return decodeStoredString(readSettingValue(this.sqlite, key));
   }
 

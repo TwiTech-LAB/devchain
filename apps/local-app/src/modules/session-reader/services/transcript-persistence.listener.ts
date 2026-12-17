@@ -20,9 +20,14 @@ import {
   type ProjectStorage,
 } from '../../storage/interfaces/storage.interface';
 import {
+  resolveAgentWorkingFolder,
+  type WorkingFolderStorage,
+} from '../../storage/models/agent-working-folder';
+import {
   ProviderAdapterFactory,
   isHookCapable,
   isTranscriptDiscoveryCapable,
+  transcriptAppearsAfterTurn,
 } from '../../providers/adapters';
 import { readFileHead } from '../adapters/utils/file-search.util';
 import type {
@@ -110,6 +115,7 @@ export class TranscriptPersistenceListener {
     private readonly storage: AgentStorage &
       ProfileProviderConfigStorage &
       ProjectStorage &
+      WorkingFolderStorage &
       Pick<StorageService, 'getProvider'>,
     private readonly providerAdapterFactory: ProviderAdapterFactory,
     private readonly sessionRows: SessionRowStore,
@@ -674,7 +680,7 @@ export class TranscriptPersistenceListener {
 
       return {
         providerName: provider.name,
-        projectRoot: project.rootPath,
+        projectRoot: await resolveAgentWorkingFolder(this.storage, project, agent.trackId),
         projectId: project.id,
       };
     } catch (error) {
@@ -1000,12 +1006,7 @@ export class TranscriptPersistenceListener {
   }
 
   private transcriptAppearsAfterTurn(providerName: string): boolean {
-    const provAdapter = this.resolveProviderAdapter(providerName.toLowerCase());
-    return (
-      !!provAdapter &&
-      isTranscriptDiscoveryCapable(provAdapter) &&
-      provAdapter.transcriptAppearsAfterTurn === true
-    );
+    return transcriptAppearsAfterTurn(this.resolveProviderAdapter(providerName.toLowerCase()));
   }
 
   private requiresProviderSessionIdForRestore(providerName: string): boolean {

@@ -70,7 +70,7 @@ function fixture() {
   const session: AgentSessionContext = {
     type: 'agent',
     session: { id: sessionId, agentId, status: 'running', startedAt: '' },
-    agent: { id: agentId, name: 'Lead', projectId },
+    agent: { id: agentId, name: 'Lead', projectId, trackId: null },
     project: { id: projectId, name: 'Project', rootPath: '/root' },
   };
   const service = {
@@ -98,6 +98,22 @@ describe('worktree MCP handlers', () => {
       service[method].mockResolvedValue(result);
       await expect(handler(ctx, params)).resolves.toEqual({ success: true, data: result });
       expect(service[method]).toHaveBeenCalledWith(...args);
+    },
+  );
+
+  it.each(operations)(
+    '$method refuses track agents before dispatch',
+    async ({ method, handler, params }) => {
+      const { ctx, service, session, resolve } = fixture();
+      resolve.mockResolvedValue({
+        success: true,
+        data: { ...session, agent: { ...session.agent!, trackId: epicId } },
+      });
+      await expect(handler(ctx, params)).resolves.toMatchObject({
+        success: false,
+        error: { code: 'TRACK_LANES_UNSUPPORTED' },
+      });
+      expect(service[method]).not.toHaveBeenCalled();
     },
   );
 

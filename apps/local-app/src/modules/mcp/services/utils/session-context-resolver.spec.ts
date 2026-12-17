@@ -3,6 +3,12 @@ import type { SessionsService } from '../../../sessions/services/sessions.servic
 import type { StorageService } from '../../../storage/interfaces/storage.interface';
 import type { TerminalIOService } from '../../../terminal/services/terminal-io/terminal-io.service';
 import { SessionContextResolver } from './session-context-resolver';
+import { createMockAgent } from '../../../../../test/factories';
+import {
+  createMockTrack,
+  createMockTrackWorktree,
+  createTrackCheckoutFixture,
+} from '../../../../../test/factories/track';
 
 const SESSION_ID = 'a1b2c3d4-e5f6-7890-abcd-ef1234567890';
 const INHERITED_ID = 'deadbeef-1111-4111-8111-111111111111';
@@ -35,6 +41,8 @@ function createStorage(): jest.Mocked<StorageService> {
     }),
     getGuest: jest.fn(),
     getGuestsByIdPrefix: jest.fn().mockResolvedValue([]),
+    getTrack: jest.fn(),
+    listWorktrees: jest.fn(),
   } as unknown as jest.Mocked<StorageService>;
 }
 
@@ -45,6 +53,9 @@ function createSessions(active = [session()]) {
 }
 
 describe('SessionContextResolver', () => {
+  const trackCheckout = createTrackCheckoutFixture();
+  afterEach(trackCheckout.cleanup);
+
   it('returns SERVICE_UNAVAILABLE without the full sessions service', async () => {
     const resolver = new SessionContextResolver(createStorage());
 
@@ -74,6 +85,23 @@ describe('SessionContextResolver', () => {
         agent: { id: AGENT_ID, name: 'Coder' },
         project: { id: PROJECT_ID, name: 'Project' },
       },
+    });
+  });
+
+  it('reports the track checkout in the running session context', async () => {
+    const checkout = await trackCheckout.create();
+    const storage = createStorage();
+    const track = createMockTrack({ projectId: PROJECT_ID });
+    storage.getAgent.mockResolvedValue(
+      createMockAgent({ id: AGENT_ID, projectId: PROJECT_ID, trackId: track.id }),
+    );
+    storage.getTrack.mockResolvedValue(track);
+    storage.listWorktrees.mockResolvedValue([createMockTrackWorktree(track, checkout)]);
+    const resolver = new SessionContextResolver(storage, createSessions());
+
+    await expect(resolver.resolve(SESSION_ID)).resolves.toMatchObject({
+      success: true,
+      data: { agent: { trackId: track.id }, project: { id: PROJECT_ID, rootPath: checkout } },
     });
   });
 

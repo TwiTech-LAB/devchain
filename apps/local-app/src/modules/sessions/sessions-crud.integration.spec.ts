@@ -246,6 +246,10 @@ describe('PATCH /api/sessions/:id (rename)', () => {
       });
 
     expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({
+      message: 'PROJECT_MISMATCH',
+      details: { code: 'SESSION_PROJECT_MISMATCH', sessionId, projectId: otherProjectId },
+    });
   });
 
   // HTTP and SQLite show that only a save point with the derived ID of its parent keeps no name.

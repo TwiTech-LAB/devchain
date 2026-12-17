@@ -7,7 +7,6 @@ import {
   AgentSummary,
   GetAgentByNameResponse,
   ListStatusesResponse,
-  SessionContext,
   type ListAgentsParams,
   type GetAgentByNameParams,
   type ListStatusesParams,
@@ -16,7 +15,7 @@ import { mapStatusSummary } from '../mappers/dto-mappers';
 import type { AgentToolContext } from './agent-context';
 import { ServiceUnavailableError } from '../../../../common/errors/service-unavailable.error';
 import type { InstructionsResolver } from '../instructions-resolver';
-import { resolveSessionContext } from '../utils/session-context-helpers';
+import { getSessionTrackScope, resolveSessionContext } from '../utils/session-context-helpers';
 import { requireProject } from '../utils/require-project';
 import { extractPromptReferenceTitles } from '../../../../common/prompt-references';
 
@@ -31,7 +30,8 @@ export async function handleListAgents(
   const sessionCtxResult = await resolveSessionContext(ctx, validated.sessionId);
   const projectResult = requireProject(sessionCtxResult);
   if (!('project' in projectResult)) return projectResult;
-  const { project } = projectResult;
+  const { project, sessionContext } = projectResult;
+  const scope = getSessionTrackScope(sessionContext);
 
   const limit = validated.limit ?? 100;
   const offset = validated.offset ?? 0;
@@ -39,12 +39,12 @@ export async function handleListAgents(
 
   const MAX_COMBINED_FETCH = 1000;
   const [agentsResult, guests] = await Promise.all([
-    ctx.storage.listAgents(project.id, {
+    ctx.storage.listAgents(project.id, scope, {
       limit: MAX_COMBINED_FETCH,
       offset: 0,
       excludeDisabled: true,
     }),
-    ctx.storage.listGuests(project.id),
+    scope === 'main' ? ctx.storage.listGuests(project.id) : [],
   ]);
 
   let agentPresence = new Map<string, { online: boolean }>();
@@ -108,10 +108,11 @@ export async function handleGetAgentByName(
   const sessionCtxResult = await resolveSessionContext(ctx, validated.sessionId);
   const projectResult = requireProject(sessionCtxResult);
   if (!('project' in projectResult)) return projectResult;
-  const { project } = projectResult;
+  const { project, sessionContext } = projectResult;
+  const scope = getSessionTrackScope(sessionContext);
 
   const normalizedName = validated.name.trim().toLowerCase();
-  const agentsList = await ctx.storage.listAgents(project.id, {
+  const agentsList = await ctx.storage.listAgents(project.id, scope, {
     limit: 1000,
     offset: 0,
     excludeDisabled: true,
@@ -134,7 +135,7 @@ export async function handleGetAgentByName(
 
   let agentWithProfile;
   try {
-    agentWithProfile = await ctx.storage.getAgentByName(project.id, candidate.name, {
+    agentWithProfile = await ctx.storage.getAgentByName(project.id, candidate.name, scope, {
       excludeDisabled: true,
     });
   } catch (error) {
@@ -158,7 +159,6 @@ export async function handleGetAgentByName(
   }
 
   const profile = agentWithProfile.profile;
-  const sessionContext = sessionCtxResult.data as SessionContext;
   const callerAgentId = sessionContext.type === 'agent' ? sessionContext.agent?.id : undefined;
   const isSelfLookup = callerAgentId === agentWithProfile.id;
 
@@ -185,7 +185,11 @@ export async function handleGetAgentByName(
   try {
     const targetTeams = await ctx.teamsService.listTeamsByAgent(agentWithProfile.id);
     teams = targetTeams
-      .filter((team) => team.projectId === project.id)
+      .filter(
+        (team) =>
+          team.projectId === project.id &&
+          (team.trackId ?? null) === (agentWithProfile.trackId ?? null),
+      )
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((team) => ({
         teamId: team.id,
@@ -222,6 +226,7 @@ export async function handleGetAgentByName(
     const [assignedResult, statusesResult] = await Promise.all([
       ctx.storage.listAssignedEpics(project.id, {
         agentName: agentWithProfile.name,
+        agentScope: scope,
         excludeMcpHidden: true,
         limit: 100,
         offset: 0,
@@ -289,7 +294,7 @@ export async function handleGetAgentByName(
 
   // The raw text is redundant when the resolution carries it unchanged: no
   // [[prompt:…]] reference dropped surrounding prose (see
-  // docs/profiles-prompt-assignments.md) and nothing was truncated.
+  // docs/provider-standards.md#instruction-references-and-suggestions) and nothing was truncated.
   // Otherwise the raw instructions stay so the caller can still see them.
   const rawInstructionsRedundant =
     profile !== undefined &&

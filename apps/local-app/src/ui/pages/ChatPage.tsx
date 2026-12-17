@@ -1,4 +1,5 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { cn } from '@/ui/lib/utils';
+import { startTransition, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useQueryClient, useQuery } from '@tanstack/react-query';
 import { Loader2, AlertCircle, Terminal as TerminalIcon } from 'lucide-react';
 import { providerConfigQueries } from '@/ui/lib/provider-configs';
@@ -10,6 +11,7 @@ import {
   useTerminalWindows,
 } from '@/ui/terminal-windows';
 import { useToastHelpers } from '@/ui/lib/toast-helpers';
+import { TranscriptProject } from '@/ui/hooks/transcript-lifecycle';
 import { useSelectedProject } from '@/ui/hooks/useProjectSelection';
 import { useActiveSessionConfirm } from '@/ui/hooks/useActiveSessionConfirm';
 import { ConfirmDialog } from '@/ui/components/shared/ConfirmDialog';
@@ -31,6 +33,7 @@ import {
 
 // Inline terminal components
 import { InlineTerminalPanel } from '@/ui/components/chat/InlineTerminalPanel';
+import { MainForkMenu } from '@/ui/components/chat/MainForkMenu';
 import { SessionBar, SessionBarActions, SessionForkAction } from '@/ui/components/chat/SessionBar';
 import { SessionSwitcher } from '@/ui/components/chat/SessionSwitcher';
 import { showSavePointControls } from '@/ui/components/chat/SessionTree';
@@ -60,6 +63,10 @@ import { SessionViewerPanel } from '@/ui/components/session-reader/SessionViewer
 
 // Extracted hooks
 import { useChatQueries } from '@/ui/hooks/useChatQueries';
+import { dismissOnEscape } from '@/ui/components/chat/TrackOverlays';
+import { CreateTrackDialog, useCreateTrackDialog } from '@/ui/components/chat/ChatTrackPicker';
+import { useChatTrack } from '@/ui/hooks/chat/useChatTrack';
+import type { Preset } from '@/ui/lib/preset-types';
 import { Checkbox } from '@/ui/components/ui/checkbox';
 import { Slider } from '@/ui/components/ui/slider';
 import { Label } from '@/ui/components/ui/label';
@@ -76,6 +83,10 @@ import { useChatSessionControls } from '@/ui/hooks/useChatSessionControls';
 import { useAgentConsoleUiState } from '@/ui/hooks/useAgentConsoleUiState';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import type { TerminalHandle } from '@/ui/components/Terminal';
+import {
+  isTerminalControl,
+  terminalBlockedByDialog,
+} from '@/ui/components/terminal/terminal-controls';
 import { useInlineTerminalPromptShortcut } from '@/ui/hooks/chat/useInlineTerminalPromptShortcut';
 
 // Extracted components
@@ -89,6 +100,9 @@ import { SessionLifecycleModals } from '@/ui/components/chat/SessionLifecycleMod
 import { useProfileConfigsForSwitch } from '@/ui/hooks/useProfileConfigsForSwitch';
 import { PreviousSessionsTable } from '@/ui/components/chat/PreviousSessionsTable';
 import { SessionReadSlideOver } from '@/ui/components/chat/SessionReadSlideOver';
+
+const EMPTY_PRESETS: Preset[] = [];
+const EMPTY_CONFIGS = new Map<string, never[]>();
 
 interface HumanReleaseTarget {
   agentId: string;
@@ -109,20 +123,34 @@ function describeHumanRelease(target: HumanReleaseTarget | null): string {
 }
 
 export function ChatPage() {
+  const selection = useSelectedProject();
+  return (
+    <TranscriptProject.Provider value={selection.selectedProjectId ?? null}>
+      <ChatContent selection={selection} />
+    </TranscriptProject.Provider>
+  );
+}
+
+function ChatContent({ selection }: { selection: ReturnType<typeof useSelectedProject> }) {
+  const { selectedProjectId, selectedProject, projectsLoading } = selection;
   const queryClient = useQueryClient();
   const { toast } = useToastHelpers();
   const { confirmIfActiveSessions, dialogProps: activeSessionDialogProps } =
     useActiveSessionConfirm();
-  const { selectedProjectId, selectedProject, projectsLoading } = useSelectedProject();
   const projectId = selectedProjectId ?? null;
   const hasSelectedProject = Boolean(projectId);
   const openTerminalWindow = useTerminalWindowManager();
   const apiFetch = useFetchFactory();
-  const { windows: terminalWindows, focusedWindowId } = useTerminalWindows();
+  const { windows: terminalWindows, focusedWindowId, foregroundInlineId } = useTerminalWindows();
+  // The navigation link stays mounted. Only the link that opened Chat may yield focus on entry.
+  const inlineFocusSource = useRef<Element | null>(
+    document.activeElement?.closest('a[href="/chat"]') ?? null,
+  );
   const [mainTerminalHandle, setMainTerminalHandle] = useState<TerminalHandle | null>(null);
   const [customPromptPickerOpen, setCustomPromptPickerOpen] = useState(false);
   const [sessionsModalOpen, setSessionsModalOpen] = useState(false);
   const [sessionBarDialogOpen, setSessionBarDialogOpen] = useState(false);
+  const forkTrigger = useRef<HTMLButtonElement | null>(null);
   /** The live session that the open Fork confirmation forks, captured when it opened. */
   const [liveForkRequest, setLiveForkRequest] = useState<{
     agentId: string;
@@ -141,9 +169,16 @@ export function ChatPage() {
   // Initialize Hooks
   // ============================================
 
+  const { tracks, tracksError, restoringTrack, trackResolved, selectedTrack, selectTrack } =
+    useChatTrack(projectId);
+  const trackDialog = useCreateTrackDialog(projectId);
+  const openCreateTrack = trackDialog.openCreate;
+  const trackId = selectedTrack?.id;
+  const ownerAgentId = selectedTrack?.ownerAgentId;
   const queries = useChatQueries({
     projectId,
-    projectRootPath: selectedProject?.rootPath,
+    trackId,
+    ownerAgentId,
   });
   const { refetchPreflight } = queries;
 
@@ -224,10 +259,14 @@ export function ChatPage() {
 
   const agentUiState = useAgentConsoleUiState({
     projectId,
+    trackId,
     agentPresence: queries.agentPresence,
     agents: queries.agents,
-    agentsQuerySuccess: queries.agentsQuerySuccess,
+    rosterReady: trackResolved && queries.agentsQuerySuccess,
+    ownerAgentId,
   });
+
+  const { attachInlineTerminalForAgent, handleSelectAgent } = agentUiState;
 
   // One project-wide admitted read of claimable agent time; feeds every
   // main-agent row dot and the selected inline-terminal header action.
@@ -242,17 +281,31 @@ export function ChatPage() {
   // Inline terminal attach handler
   const handleInlineTerminalAttach = useCallback(
     (agentId: string, sessionId: string | null) => {
-      agentUiState.attachInlineTerminalForAgent(agentId, sessionId);
+      attachInlineTerminalForAgent(agentId, sessionId);
     },
-    [agentUiState],
+    [attachInlineTerminalForAgent],
   );
+
+  const moreActionsRef = useRef<HTMLButtonElement>(null);
+  const returnToActions = useCallback((event: Event) => {
+    event.preventDefault();
+    // A replacement dialog or the empty All tracks footer may have taken focus.
+    if (
+      document.activeElement === document.body ||
+      (event.target instanceof Node && event.target.contains(document.activeElement))
+    ) {
+      moreActionsRef.current?.focus();
+    }
+  }, []);
+  const snapshotReady = trackResolved && queries.agentsQuerySuccess && queries.hasPresenceSnapshot;
 
   // Session controls
   const sessionControls = useChatSessionControls({
     projectId,
+    trackId,
     selectedAgentId: agentUiState.selectedAgentId,
     agentPresence: queries.agentPresence,
-    agents: queries.agents,
+    agents: snapshotReady ? queries.agents : undefined,
     presenceReady: queries.presenceReady,
     onInlineTerminalAttach: handleInlineTerminalAttach,
   });
@@ -263,6 +316,24 @@ export function ChatPage() {
     setTerminateAllConfirm,
     setTerminateConfirm,
   } = sessionControls;
+
+  const { pendingLaunchAgent, setPendingLaunchAgent, setMcpModalOpen } = sessionControls;
+  const closePresetConfirm = activeSessionDialogProps.onOpenChange;
+  useEffect(() => {
+    closePresetConfirm(false);
+    setTerminateAllConfirm(false);
+    setTerminateConfirm(null);
+    setMcpModalOpen(false);
+    setPendingLaunchAgent(null);
+  }, [
+    projectId,
+    trackId,
+    closePresetConfirm,
+    setMcpModalOpen,
+    setPendingLaunchAgent,
+    setTerminateAllConfirm,
+    setTerminateConfirm,
+  ]);
 
   // ============================================
   // Pending Restart State Management
@@ -279,52 +350,44 @@ export function ChatPage() {
     });
   }, []);
 
-  // Helper to clear a single composite restart key from pending set
-  const clearPendingRestart = useCallback((key: string) => {
+  const clearPendingRestarts = useCallback((agentIds: string[]) => {
+    if (!agentIds.length) return;
     setPendingRestartAgentIds((prev) => {
       const next = new Set(prev);
-      next.delete(key);
-      return next;
+      for (const id of agentIds) next.delete(restartKeyForMain(id));
+      return next.size === prev.size ? prev : next;
     });
   }, []);
 
-  // Helper to clear all pending restart state
-  const clearAllPendingRestarts = useCallback(() => {
-    setPendingRestartAgentIds(new Set());
-  }, []);
-
-  // Wrapped session handlers that clear pending restart state
   const handleRestartSessionWithClear = useCallback(
     async (agentId: string) => {
-      await handleRestartSession(agentId);
-      clearPendingRestart(restartKeyForMain(agentId));
+      if (await handleRestartSession(agentId)) clearPendingRestarts([agentId]);
     },
-    [handleRestartSession, clearPendingRestart],
+    [handleRestartSession, clearPendingRestarts],
   );
 
   const handleTerminateSessionWithClear = useCallback(
     async (agentId: string, sessionId: string) => {
-      await handleTerminateSession(agentId, sessionId);
-      clearPendingRestart(restartKeyForMain(agentId));
+      if (await handleTerminateSession(agentId, sessionId)) clearPendingRestarts([agentId]);
     },
-    [handleTerminateSession, clearPendingRestart],
+    [handleTerminateSession, clearPendingRestarts],
   );
 
   const handleTerminateAllAgentsWithClear = useCallback(async () => {
-    await handleTerminateAllAgents();
-    clearAllPendingRestarts();
-  }, [handleTerminateAllAgents, clearAllPendingRestarts]);
+    const stoppedAgentIds = await handleTerminateAllAgents();
+    clearPendingRestarts(stoppedAgentIds);
+  }, [handleTerminateAllAgents, clearPendingRestarts]);
 
   // ============================================
   // Preset Query & Mutation
   // ============================================
 
-  // Fetch presets for this project
-  const { data: presetsData } = useQuery({
+  const mainProjectId = trackResolved && !trackId ? projectId : null;
+  const { data: presetsData, isSuccess: presetsReady } = useQuery({
     ...projectPresetQueries.list(apiFetch, projectId),
-    enabled: hasSelectedProject,
+    enabled: !!mainProjectId,
   });
-  const presets = presetsData?.presets ?? [];
+  const presets = presetsData?.presets ?? EMPTY_PRESETS;
   const activePreset = presetsData?.activePreset ?? null;
 
   // Filter agents with valid profileIds for preset validation
@@ -337,21 +400,26 @@ export function ChatPage() {
   );
 
   // Fetch provider configs for all agent profiles (for preset validation)
-  const { data: configsMap } = useQuery({
+  const { data: configsMap, isSuccess: configsReady } = useQuery({
     ...providerConfigQueries.byProfiles(
       apiFetch,
       projectId,
       agentsWithProfiles.map((agent) => agent.profileId),
     ),
-    enabled: hasSelectedProject && agentsWithProfiles.length > 0,
+    enabled: !!mainProjectId && agentsWithProfiles.length > 0,
   });
 
+  const canChoosePreset =
+    !!mainProjectId &&
+    snapshotReady &&
+    presetsReady &&
+    (agentsWithProfiles.length === 0 || configsReady);
   const { validatedPresets, handleApplyPreset, applyingPreset } = usePresetApply({
-    projectId,
+    projectId: mainProjectId,
     apiFetch,
-    presets,
+    presets: canChoosePreset ? presets : EMPTY_PRESETS,
     agentsWithProfiles,
-    configsMap,
+    configsMap: agentsWithProfiles.length ? configsMap : EMPTY_CONFIGS,
     agents: queries.agents,
     agentPresence: queries.agentPresence,
     markAgentsForRestart,
@@ -402,10 +470,17 @@ export function ChatPage() {
   const readFromSessionsRef = useRef<HTMLButtonElement | null>(null);
   const sessionsReopenedRef = useRef(false);
   const [launchTableDialogOpen, setLaunchTableDialogOpen] = useState(false);
+  const [trackOverlayOpen, setTrackOverlayOpen] = useState(false);
+  const [forkOverlayOpen, setForkOverlayOpen] = useState(false);
   const sessionsFlowOpen =
+    forkOverlayOpen ||
     sessionsModalOpen ||
     sessionBarDialogOpen ||
     launchTableDialogOpen ||
+    trackDialog.isOpen ||
+    trackOverlayOpen ||
+    sessionControls.terminateAllConfirm ||
+    activeSessionDialogProps.open ||
     liveForkRequest !== null ||
     !!readSlideOverSessionId;
   useLowerTerminalWindows(sessionsFlowOpen);
@@ -447,7 +522,7 @@ export function ChatPage() {
   // session or goes away, so its Escape guard and window lowering end with it.
   useEffect(() => {
     setLiveForkRequest(null);
-  }, [selectedAgent?.id, inlineTerminalSessionId, isSelectedAgentOnline]);
+  }, [projectId, trackId, selectedAgent?.id, inlineTerminalSessionId, isSelectedAgentOnline]);
 
   const inlineTerminalAgentName = inlineTerminalState
     ? (queries.agents.find((a) => a.id === inlineTerminalState.agentId)?.name ?? null)
@@ -459,7 +534,7 @@ export function ChatPage() {
       : undefined
     : undefined;
   const inlineTerminalSessionName = inlineTerminalSession?.name ?? null;
-  const isInlineTerminalSessionRunning = inlineTerminalSession?.status === 'running';
+  const isInlineTerminalSessionRunning = queries.isSessionRunning(inlineTerminalSessionId);
 
   const isInlineSessionWindowOpen = useMemo(() => {
     if (!inlineTerminalSessionId) return false;
@@ -474,6 +549,7 @@ export function ChatPage() {
   const handleInlineTabChange = useCallback(
     (tab: InlineTerminalTab) => {
       if (!inlineTerminalAgentId) return;
+      if (tab === 'terminal') inlineFocusSource.current = document.activeElement;
       setAgentTabStates((prev) => ({ ...prev, [inlineTerminalAgentId]: tab }));
     },
     [inlineTerminalAgentId],
@@ -668,9 +744,13 @@ export function ChatPage() {
 
   const handleSelectMainAgent = useCallback(
     (agentId: string) => {
-      agentUiState.handleSelectAgent(agentId);
+      inlineFocusSource.current = document.activeElement;
+      if (agentId === inlineTerminalAgentId && inlineActiveTab === 'terminal') {
+        mainTerminalHandle?.focus();
+      }
+      handleSelectAgent(agentId);
     },
-    [agentUiState],
+    [handleSelectAgent, inlineTerminalAgentId, inlineActiveTab, mainTerminalHandle],
   );
 
   const canOpenMainCustomPrompts = Boolean(
@@ -753,14 +833,18 @@ export function ChatPage() {
   // ESC key interception for terminal sessions
   useEffect(() => {
     const handleGlobalEscape = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (customPromptPickerOpen || sessionsFlowOpen) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || isTerminalControl(e.target)) return;
+      if (customPromptPickerOpen || sessionsFlowOpen || terminalBlockedByDialog()) return;
 
       let targetSessionId: string | null = null;
       // Escape claims the terminal before its input. A claim from a terminal that this window
       // does not show (the Session tab hides it) gives the PTY that hidden view's last grid.
       const inlineTerminalVisible = inlineActiveTab === 'terminal' || isInlineSessionWindowOpen;
-      if (showInlineTerminal && inlineTerminalSessionId && inlineTerminalVisible) {
+      const terminal =
+        e.target instanceof Element && e.target.closest<HTMLElement>('[data-terminal-session]');
+      if (terminal && terminal.dataset.terminalSession) {
+        targetSessionId = terminal.dataset.terminalSession;
+      } else if (showInlineTerminal && inlineTerminalSessionId && inlineTerminalVisible) {
         targetSessionId = inlineTerminalSessionId;
       } else if (focusedWindowId) {
         targetSessionId = focusedWindowId;
@@ -812,21 +896,28 @@ export function ChatPage() {
               Launch a session to open this agent&apos;s terminal.
             </p>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            onClick={() => sessionControls.handleLaunchSession(selectedAgent.id)}
-            disabled={launchingSelectedAgent || !hasSelectedProject}
-          >
-            {launchingSelectedAgent ? (
-              <>
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                Launching…
-              </>
-            ) : (
-              'Launch Session'
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => sessionControls.handleLaunchSession(selectedAgent.id)}
+              disabled={launchingSelectedAgent || !hasSelectedProject}
+            >
+              {launchingSelectedAgent ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Launching…
+                </>
+              ) : (
+                'Launch Session'
+              )}
+            </Button>
+            {projectId && !trackId && selectedAgent.isProjectOwner && (
+              <Button type="button" size="sm" variant="outline" onClick={openCreateTrack}>
+                Create track
+              </Button>
             )}
-          </Button>
+          </div>
         </div>
         {projectId && (
           <PreviousSessionsTable
@@ -871,16 +962,31 @@ export function ChatPage() {
   // ChatSidebar prop bundles (memoized for referential stability)
   // ============================================
 
+  const trackPicker = useMemo(
+    () => ({
+      tracks,
+      tracksError,
+      mainProjectId,
+      moreActionsRef,
+      returnToActions,
+      trackId: trackId ?? 'main',
+      onSelect: selectTrack,
+      onCreate: openCreateTrack,
+    }),
+    [tracks, tracksError, trackId, mainProjectId, returnToActions, selectTrack, openCreateTrack],
+  );
   const sidebarData = useMemo<ChatSidebarData>(
     () => ({
       projectId,
+      trackPicker,
+      trackOwnerAgentId: ownerAgentId,
+      onTrackOverlayOpenChange: setTrackOverlayOpen,
       agents: queries.agents,
       guests: queries.guests,
       agentPresence: queries.agentPresence,
       presenceReady: queries.presenceReady,
-      presenceSettled: queries.presenceSettled,
-      offlineAgents: sessionControls.offlineAgents,
-      agentsWithSessions: sessionControls.agentsWithSessions,
+      hasPresenceSnapshot: queries.hasPresenceSnapshot,
+      onlineCount: sessionControls.onlineCount,
       agentsLoading: queries.agentsLoading,
       agentsError: queries.agentsError,
       selectedAgentId: agentUiState.selectedAgentId,
@@ -897,13 +1003,14 @@ export function ChatPage() {
     }),
     [
       projectId,
+      trackPicker,
+      ownerAgentId,
       queries.agents,
       queries.guests,
       queries.agentPresence,
       queries.presenceReady,
-      queries.presenceSettled,
-      sessionControls.offlineAgents,
-      sessionControls.agentsWithSessions,
+      queries.hasPresenceSnapshot,
+      sessionControls.onlineCount,
       queries.agentsLoading,
       queries.agentsError,
       agentUiState.selectedAgentId,
@@ -924,10 +1031,8 @@ export function ChatPage() {
     () => ({
       launchingAgentIds: sessionControls.launchingAgentIds,
       restartingAgentId: sessionControls.restartingAgentId,
-      startingAll: sessionControls.startingAll,
       terminatingAll: sessionControls.terminatingAll,
       onSelectAgent: handleSelectMainAgent,
-      onStartAllAgents: sessionControls.handleStartAllAgents,
       onTerminateAllConfirm: () => setTerminateAllConfirm(true),
       onLaunchSession: sessionControls.handleLaunchSession,
       onRestartSession: handleRestartSessionWithClear,
@@ -945,10 +1050,8 @@ export function ChatPage() {
     [
       sessionControls.launchingAgentIds,
       sessionControls.restartingAgentId,
-      sessionControls.startingAll,
       sessionControls.terminatingAll,
       handleSelectMainAgent,
-      sessionControls.handleStartAllAgents,
       setTerminateAllConfirm,
       sessionControls.handleLaunchSession,
       handleRestartSessionWithClear,
@@ -996,12 +1099,12 @@ export function ChatPage() {
   // Early Returns
   // ============================================
 
-  if (projectsLoading) {
+  if (projectsLoading || restoringTrack) {
     return (
       <div className="flex h-full items-center justify-center text-muted-foreground">
         <div className="flex items-center gap-2">
           <Loader2 className="h-6 w-6 animate-spin" />
-          <span>Loading projects…</span>
+          <span>{projectsLoading ? 'Loading projects…' : 'Loading track…'}</span>
         </div>
       </div>
     );
@@ -1055,19 +1158,30 @@ export function ChatPage() {
         forkDisabledReason = 'Save points are not available for this provider yet.';
       } else if (selectedAgentPresence?.activityState === 'busy') {
         forkDisabledReason = 'Wait until the agent completes its turn.';
-      } else if (liveNode && (!liveNode.providerSessionId || !liveNode.transcriptAvailable)) {
+      } else if (liveNode?.agentId && liveNode.agentId !== agentId) {
+        forkDisabledReason = 'Restore to this agent first.';
+      } else if (!liveNode || !liveNode.providerSessionId || !liveNode.transcriptAvailable) {
         forkDisabledReason = 'Send a message first so there is a conversation to fork.';
       }
       const fork = showSavePointControls(savePoints)
         ? {
             disabledReason: forkDisabledReason,
-            onFork: () => setLiveForkRequest({ agentId, sessionId: inlineTerminalSessionId }),
+            onFork: (trigger?: HTMLButtonElement | null) => {
+              forkTrigger.current = trigger ?? null;
+              setLiveForkRequest({ agentId, sessionId: inlineTerminalSessionId });
+            },
           }
         : undefined;
       return (
         <div className="flex flex-1 min-h-0 flex-col">
-          <div className="flex h-full flex-col overflow-hidden rounded-xl border border-border bg-terminal text-terminal-foreground shadow-sm">
+          <div
+            className={cn(
+              'flex h-full flex-col overflow-hidden rounded-xl border border-border bg-terminal text-terminal-foreground shadow-sm',
+              foregroundInlineId === inlineTerminalSessionId && 'relative z-[41]',
+            )}
+          >
             <InlineTerminalHeader
+              floating={isInlineSessionWindowOpen}
               agentName={inlineTerminalAgentName}
               showChatToggle={false}
               onOpenWindow={
@@ -1093,6 +1207,7 @@ export function ChatPage() {
               }
             />
             <InlineTerminalPanel
+              agentId={inlineTerminalAgentId}
               projectId={projectId}
               sessionId={inlineTerminalSessionId}
               agentName={inlineTerminalAgentName}
@@ -1102,9 +1217,10 @@ export function ChatPage() {
                 <SessionViewerPanel
                   sessionId={inlineTerminalSessionId}
                   metrics={sessionTranscript.metrics}
-                  isLive={sessionTranscript.isLive}
+                  isLive={isInlineTerminalSessionRunning ?? sessionTranscript.isLive}
                 />
               }
+              focusSource={inlineFocusSource}
               terminalRef={setMainTerminalHandle}
             />
             <SessionBar
@@ -1131,7 +1247,36 @@ export function ChatPage() {
                       onDialogOpenChange={setSessionBarDialogOpen}
                     />
                   )}
-                  {fork && <SessionForkAction pendingAction={pendingAction} {...fork} />}
+                  {fork &&
+                    (projectId &&
+                    !trackId &&
+                    trackResolved &&
+                    selectedAgentPresence?.sessionId === inlineTerminalSessionId ? (
+                      <MainForkMenu
+                        key={JSON.stringify([projectId, agentId, inlineTerminalSessionId])}
+                        source={{
+                          projectId,
+                          expectedAgentId: agentId,
+                          sourceSessionId: inlineTerminalSessionId,
+                        }}
+                        {...fork}
+                        pending={pendingAction !== null}
+                        onOverlayChange={setForkOverlayOpen}
+                        onTrackFork={sessionControls.handleTrackFork}
+                        onDestination={(destination, copy) => {
+                          startTransition(() => {
+                            selectTrack(destination);
+                            handleSelectAgent(copy);
+                          });
+                        }}
+                      />
+                    ) : (
+                      <SessionForkAction
+                        pendingAction={pendingAction}
+                        disabledReason={fork.disabledReason}
+                        onFork={() => fork.onFork()}
+                      />
+                    ))}
                 </>
               }
             >
@@ -1158,6 +1303,13 @@ export function ChatPage() {
                   sessionId,
                 );
               }}
+              onCloseAutoFocus={(event) => {
+                if (forkTrigger.current) {
+                  event.preventDefault();
+                  if (forkTrigger.current.isConnected) forkTrigger.current.focus();
+                }
+              }}
+              confirmDisabled={!fork || !!forkDisabledReason || !!pendingAction}
               title="Fork current session?"
               description="The current session stops and stays in the list. A new session starts with a copy of this conversation."
               confirmText="Fork"
@@ -1189,7 +1341,12 @@ export function ChatPage() {
   // ============================================
 
   return (
-    <div className="flex h-full gap-4">
+    <div
+      className="flex h-full gap-4"
+      onBlurCapture={() => {
+        inlineFocusSource.current = null;
+      }}
+    >
       {/* Left Sidebar */}
       <ChatSidebar
         data={sidebarData}
@@ -1200,17 +1357,30 @@ export function ChatPage() {
       {/* Right Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">{renderConsoleContent()}</div>
 
+      {projectId && (
+        <CreateTrackDialog
+          key={projectId}
+          projectId={projectId}
+          trackId={trackId}
+          dialog={trackDialog}
+          onSelect={selectTrack}
+        />
+      )}
       <SessionLifecycleModals
         terminateConfirm={sessionControls.terminateConfirm}
         setTerminateConfirm={setTerminateConfirm}
         terminateAllConfirm={sessionControls.terminateAllConfirm}
+        onStopCloseAutoFocus={returnToActions}
         setTerminateAllConfirm={setTerminateAllConfirm}
         mcpModalOpen={sessionControls.mcpModalOpen}
         setMcpModalOpen={sessionControls.setMcpModalOpen}
-        agentsWithSessions={sessionControls.agentsWithSessions}
+        onlineCount={sessionControls.onlineCount}
         pendingLaunchAgent={sessionControls.pendingLaunchAgent}
         setPendingLaunchAgent={sessionControls.setPendingLaunchAgent}
-        projectRootPath={selectedProject?.rootPath}
+        projectRootPath={selectedTrack?.checkoutPath ?? selectedProject?.rootPath}
+        projectName={selectedProject?.name}
+        trackName={selectedTrack?.name}
+        mcpEndpoint={pendingLaunchAgent?.mcpEndpoint}
         hasSelectedProject={hasSelectedProject}
         onTerminateSession={handleTerminateSessionWithClear}
         onTerminateAllAgents={handleTerminateAllAgentsWithClear}
@@ -1414,6 +1584,7 @@ export function ChatPage() {
 
       <SessionReadSlideOver
         sessionId={readSlideOverSessionId}
+        isSessionRunning={queries.isSessionRunning(readSlideOverSessionId)}
         onClose={() => {
           const sessionsTrigger = readFromSessionsRef.current;
           readFromSessionsRef.current = null;
@@ -1459,7 +1630,13 @@ export function ChatPage() {
         loading={releasingAgentId === humanReleaseTarget?.agentId}
       />
       <ConfirmDialog {...forceDeliveryConfirm.dialogProps} />
-      <ConfirmDialog {...activeSessionDialogProps} />
+      <ConfirmDialog
+        {...activeSessionDialogProps}
+        wrapText
+        onKeyDown={dismissOnEscape(activeSessionDialogProps.onOpenChange)}
+        confirmDisabled={!canChoosePreset || applyingPreset}
+        onCloseAutoFocus={returnToActions}
+      />
     </div>
   );
 }

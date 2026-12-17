@@ -57,6 +57,7 @@ describe('ProjectTemplateUpgradeService', () => {
     } as unknown as jest.Mocked<SettingsService>;
 
     mockProjectsService = {
+      hasTracks: jest.fn().mockReturnValue(false),
       exportProject: jest.fn(),
       captureSnapshotEpicAssignments: jest.fn().mockResolvedValue(new Map()),
       importProject: jest.fn().mockResolvedValue(createMockImportResult()),
@@ -172,7 +173,11 @@ describe('ProjectTemplateUpgradeService', () => {
       mockProjectsService.setupPreview.mockResolvedValue(preview as never);
 
       await expect(
-        service.previewUpgrade({ projectId: 'project-123', targetVersion: '2.0.0' }),
+        service.previewUpgrade({
+          vaultAccess: 'apply',
+          projectId: 'project-123',
+          targetVersion: '2.0.0',
+        }),
       ).resolves.toBe(preview);
       expect(mockRegistryOrchestration.getOrDownloadTemplate).toHaveBeenCalledWith(
         'test-template',
@@ -199,7 +204,11 @@ describe('ProjectTemplateUpgradeService', () => {
       mockProjectsService.setupPreview.mockResolvedValue(preview as never);
 
       await expect(
-        service.previewUpgrade({ projectId: 'project-123', targetVersion: '2.0.0' }),
+        service.previewUpgrade({
+          vaultAccess: 'apply',
+          projectId: 'project-123',
+          targetVersion: '2.0.0',
+        }),
       ).resolves.toBe(preview);
       expect(mockProjectsService.setupPreview).toHaveBeenCalledWith({ rawContent: content });
       expect(mockRegistryOrchestration.getOrDownloadTemplate).not.toHaveBeenCalled();
@@ -225,7 +234,11 @@ describe('ProjectTemplateUpgradeService', () => {
       });
 
       await expect(
-        service.previewUpgrade({ projectId: 'project-123', targetVersion: '2.0.0' }),
+        service.previewUpgrade({
+          vaultAccess: 'apply',
+          projectId: 'project-123',
+          targetVersion: '2.0.0',
+        }),
       ).resolves.toEqual({
         success: false,
         mutationStarted: false,
@@ -255,7 +268,11 @@ describe('ProjectTemplateUpgradeService', () => {
       mockProjectsService.setupPreview.mockRejectedValue(new ValidationError('Invalid content'));
 
       await expect(
-        service.previewUpgrade({ projectId: 'project-123', targetVersion: '2.0.0' }),
+        service.previewUpgrade({
+          vaultAccess: 'apply',
+          projectId: 'project-123',
+          targetVersion: '2.0.0',
+        }),
       ).resolves.toEqual({
         success: false,
         mutationStarted: false,
@@ -265,6 +282,19 @@ describe('ProjectTemplateUpgradeService', () => {
   });
 
   describe('upgradeProject', () => {
+    it('refuses before reading the upgrade target or creating a backup when tracks exist', async () => {
+      mockProjectsService.hasTracks.mockReturnValue(true);
+      await expect(
+        service.upgradeProject({
+          vaultAccess: 'apply',
+          projectId: 'project-123',
+          targetVersion: '2.0.0',
+        }),
+      ).resolves.toMatchObject({ success: false, code: 'TRACKS_EXIST', mutationStarted: false });
+      expect(mockSettingsService.getProjectTemplateMetadata).not.toHaveBeenCalled();
+      expect(mockProjectsService.exportProject).not.toHaveBeenCalled();
+      expect(mockProjectsService.importProject).not.toHaveBeenCalled();
+    });
     it('returns non-mutating failure results for validation before backup creation', async () => {
       const metadata = {
         templateSlug: 'test-template',
@@ -275,7 +305,11 @@ describe('ProjectTemplateUpgradeService', () => {
       mockSettingsService.getProjectTemplateMetadata.mockReturnValue(metadata);
       mockSettingsService.getProjectTemplateMetadata.mockReturnValueOnce(null);
       await expect(
-        service.upgradeProject({ projectId: 'project-123', targetVersion: '2.0.0' }),
+        service.upgradeProject({
+          vaultAccess: 'apply',
+          projectId: 'project-123',
+          targetVersion: '2.0.0',
+        }),
       ).resolves.toEqual({
         success: false,
         mutationStarted: false,
@@ -286,7 +320,11 @@ describe('ProjectTemplateUpgradeService', () => {
         source: 'file',
       });
       await expect(
-        service.upgradeProject({ projectId: 'project-123', targetVersion: '2.0.0' }),
+        service.upgradeProject({
+          vaultAccess: 'apply',
+          projectId: 'project-123',
+          targetVersion: '2.0.0',
+        }),
       ).resolves.toEqual({
         success: false,
         mutationStarted: false,
@@ -294,7 +332,11 @@ describe('ProjectTemplateUpgradeService', () => {
       });
       mockRegistryOrchestration.getOrDownloadTemplate.mockResolvedValueOnce(null);
       await expect(
-        service.upgradeProject({ projectId: 'project-123', targetVersion: '9.0.0' }),
+        service.upgradeProject({
+          vaultAccess: 'apply',
+          projectId: 'project-123',
+          targetVersion: '9.0.0',
+        }),
       ).resolves.toEqual({
         success: false,
         mutationStarted: false,
@@ -318,6 +360,7 @@ describe('ProjectTemplateUpgradeService', () => {
       mockProjectsService.importProject.mockResolvedValue(createMockImportResult());
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -332,7 +375,7 @@ describe('ProjectTemplateUpgradeService', () => {
       });
     });
 
-    it('should auto-restore and return restored=true on failure when restore succeeds', async () => {
+    it('uses the upgrade Vault policy when automatically restoring a backup', async () => {
       mockSettingsService.getProjectTemplateMetadata.mockReturnValue({
         templateSlug: 'test-template',
         installedVersion: '1.0.0',
@@ -370,6 +413,7 @@ describe('ProjectTemplateUpgradeService', () => {
         .mockResolvedValueOnce(createMockImportResult());
 
       const result = await service.upgradeProject({
+        vaultAccess: 'preserve',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -383,6 +427,7 @@ describe('ProjectTemplateUpgradeService', () => {
         expect.objectContaining({
           payload: backupPayload,
           promptTransferPolicy: 'snapshot',
+          vaultAccess: 'preserve',
         }),
       );
     });
@@ -408,6 +453,7 @@ describe('ProjectTemplateUpgradeService', () => {
         .mockRejectedValueOnce(new Error('Restore also failed'));
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -422,6 +468,7 @@ describe('ProjectTemplateUpgradeService', () => {
       mockSettingsService.getProjectTemplateMetadata.mockReturnValue(null);
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -439,6 +486,7 @@ describe('ProjectTemplateUpgradeService', () => {
       });
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -457,6 +505,7 @@ describe('ProjectTemplateUpgradeService', () => {
       mockRegistryOrchestration.getOrDownloadTemplate.mockRejectedValue(new Error('ECONNREFUSED'));
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -499,8 +548,13 @@ describe('ProjectTemplateUpgradeService', () => {
       });
       mockProjectsService.exportProject.mockResolvedValue({} as never);
 
-      await service.previewUpgrade({ projectId: 'project-123', targetVersion: '2.0.0' });
+      await service.previewUpgrade({
+        vaultAccess: 'apply',
+        projectId: 'project-123',
+        targetVersion: '2.0.0',
+      });
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -523,6 +577,7 @@ describe('ProjectTemplateUpgradeService', () => {
       mockProjectsService.exportProject.mockRejectedValue(new Error('Export failed'));
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -547,6 +602,7 @@ describe('ProjectTemplateUpgradeService', () => {
       mockProjectsService.importProject.mockResolvedValue(createMockImportResult());
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -572,12 +628,14 @@ describe('ProjectTemplateUpgradeService', () => {
       mockProjectsService.importProject.mockResolvedValue({ success: true, warnings: [] } as never);
 
       await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
 
       expect(mockProjectsService.importProject).toHaveBeenCalledWith({
         projectId: 'project-123',
+        vaultAccess: 'apply',
         payload: { _manifest: { version: '2.0.0' }, prompts: [] },
         dryRun: false,
         reportPreMutationFailure: true,
@@ -607,6 +665,7 @@ describe('ProjectTemplateUpgradeService', () => {
       };
 
       await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
         ...controls,
@@ -614,6 +673,7 @@ describe('ProjectTemplateUpgradeService', () => {
 
       expect(mockProjectsService.importProject).toHaveBeenCalledWith({
         projectId: 'project-123',
+        vaultAccess: 'apply',
         payload: content,
         dryRun: false,
         reportPreMutationFailure: true,
@@ -638,6 +698,7 @@ describe('ProjectTemplateUpgradeService', () => {
       ]);
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -684,6 +745,7 @@ describe('ProjectTemplateUpgradeService', () => {
       });
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -723,6 +785,7 @@ describe('ProjectTemplateUpgradeService', () => {
       });
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -752,6 +815,7 @@ describe('ProjectTemplateUpgradeService', () => {
       });
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -777,6 +841,7 @@ describe('ProjectTemplateUpgradeService', () => {
       mockProjectsService.importProject.mockResolvedValue({ success: false } as never);
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -813,6 +878,7 @@ describe('ProjectTemplateUpgradeService', () => {
       } as never);
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId: 'project-123',
         targetVersion: '2.0.0',
       });
@@ -847,6 +913,7 @@ describe('ProjectTemplateUpgradeService', () => {
         mockProjectsService.importProject.mockResolvedValue(createMockImportResult());
 
         const result = await service.upgradeProject({
+          vaultAccess: 'apply',
           projectId: 'project-123',
           targetVersion: '2.0.0',
         });
@@ -872,6 +939,7 @@ describe('ProjectTemplateUpgradeService', () => {
         });
 
         const result = await service.upgradeProject({
+          vaultAccess: 'apply',
           projectId: 'project-123',
           targetVersion: '2.0.0',
         });
@@ -895,6 +963,7 @@ describe('ProjectTemplateUpgradeService', () => {
         });
 
         const result = await service.upgradeProject({
+          vaultAccess: 'apply',
           projectId: 'project-123',
           targetVersion: '2.0.0', // Requesting 2.0.0 but bundled is 1.5.0
         });
@@ -907,7 +976,9 @@ describe('ProjectTemplateUpgradeService', () => {
 
   describe('restoreBackup', () => {
     it('should throw if backup expired or not found', async () => {
-      await expect(service.restoreBackup('non-existent-backup')).rejects.toThrow(NotFoundError);
+      await expect(service.restoreBackup('non-existent-backup', 'apply')).rejects.toThrow(
+        NotFoundError,
+      );
     });
   });
 
@@ -1038,7 +1109,7 @@ describe('ProjectTemplateUpgradeService', () => {
       } else {
         mockProjectsService.importProject.mockResolvedValue(failure as never);
       }
-      await expect(service.restoreBackup(backupId)).rejects.toThrow(error);
+      await expect(service.restoreBackup(backupId, 'apply')).rejects.toThrow(error);
       expect(service.getBackupInfo(backupId)).not.toBeNull();
     });
 
@@ -1057,7 +1128,7 @@ describe('ProjectTemplateUpgradeService', () => {
       // Verify backup exists
       expect(service.getBackupInfo(backupId)).not.toBeNull();
 
-      await service.restoreBackup(backupId);
+      await service.restoreBackup(backupId, 'apply');
 
       // Backup should be removed after restore
       expect(service.getBackupInfo(backupId)).toBeNull();

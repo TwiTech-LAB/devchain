@@ -72,6 +72,11 @@ describe('RemoteHealthService', () => {
   let providerSettings: { pushIfChanged: jest.Mock };
   let vaultPush: { pushIfChanged: jest.Mock; useHealth: jest.Mock };
   let integrationPush: { pushIfChanged: jest.Mock; useHealth: jest.Mock; noteReport: jest.Mock };
+  let operatorPublicSettings: {
+    pushIfChanged: jest.Mock;
+    useHealth: jest.Mock;
+    reconcile: jest.Mock;
+  };
   let cliVersions: { registerRemoteCheck: jest.Mock };
   let sharedVm: ReturnType<typeof sharedVmGuardStub>;
 
@@ -104,6 +109,11 @@ describe('RemoteHealthService', () => {
       useHealth: jest.fn(),
       noteReport: jest.fn(),
     };
+    operatorPublicSettings = {
+      pushIfChanged: jest.fn().mockResolvedValue(undefined),
+      useHealth: jest.fn(),
+      reconcile: jest.fn(),
+    };
     cliVersions = { registerRemoteCheck: jest.fn().mockReturnValue(jest.fn()) };
     let key = 'first';
     apiKeys = new RemoteApiKeyService({
@@ -131,6 +141,7 @@ describe('RemoteHealthService', () => {
       { poll: async () => undefined, prune: () => undefined } as never,
       vaultPush as never,
       integrationPush as never,
+      operatorPublicSettings as never,
     );
   });
 
@@ -239,7 +250,14 @@ describe('RemoteHealthService', () => {
     );
     const pending = service.refresh('remote-1');
     await jest.advanceTimersByTimeAsync(1);
+    const rejected: boolean[] = [];
+    const unregister = service.registerPollListener({
+      polled: jest.fn(),
+      lost: (id) => rejected.push(service.getState(id).apiKeyRejected === true),
+    });
     service.rejectApiKey('remote-1');
+    expect(rejected).toEqual([true]);
+    unregister();
     release(jsonResponse(HOST_STATS));
     await pending;
     expect(service.getState('remote-1').apiKeyRejected).toBe(true);
@@ -376,6 +394,8 @@ describe('RemoteHealthService', () => {
     expect(listener.lost.mock.calls).toEqual([['old']]);
     expect(cliSettings.pushIfChanged.mock.calls).toEqual([['remote-1']]);
     expect(usageSettings.pushIfChanged.mock.calls).toEqual([['remote-1']]);
+    expect(operatorPublicSettings.pushIfChanged.mock.calls).toEqual([['remote-1']]);
+    expect(operatorPublicSettings.reconcile).toHaveBeenCalledTimes(1);
     expect(providerSettings.pushIfChanged.mock.calls).toEqual([['remote-1']]);
     expect(vaultPush.pushIfChanged.mock.calls).toEqual([['remote-1', vault]]);
     expect(integrationPush.pushIfChanged.mock.calls.sort()).toEqual([

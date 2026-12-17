@@ -541,8 +541,10 @@ describe('ProjectReplicaBuilder (integration)', () => {
         'providers',
         'statuses',
         'tags',
+        'tracks',
       ].sort(),
     );
+    expect(tables.tracks).toEqual([]);
     // The seeded `autoClean.statusIds` slice is not a live key.
     expect(tables.project_settings).toEqual([
       { project_id: 'A', key: 'projectPresets', value: [{ name: 'Fast', agentConfigs: [] }] },

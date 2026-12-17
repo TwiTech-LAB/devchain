@@ -20,6 +20,7 @@ import {
   ContextMenuContent,
   ContextMenuTrigger,
 } from '@/ui/components/ui/context-menu';
+import { useTrackOverlay } from '../TrackOverlays';
 import { browserAgentEventBusAnimationDriver } from './animation-driver';
 import {
   DEFAULT_BUS_X,
@@ -53,6 +54,10 @@ import type {
 import './agent-event-bus.css';
 
 const AgentEventBusLayoutContext = createContext<AgentEventBusLayoutApi | null>(null);
+const ChatMotionContext = createContext<{
+  reduceMotion: boolean;
+  onCheckedChange: (checked: boolean | 'indeterminate') => void;
+} | null>(null);
 const NOOP_ANCHOR_REF: RefCallback<HTMLElement> = () => undefined;
 /** Slack around the overlay so the bloom's blur is never cut off at the viewBox edge. */
 const BLOOM_FILTER_MARGIN = 64;
@@ -250,6 +255,49 @@ export function useAgentEventBusAnchor(
   return anchorRef;
 }
 
+function handleMotionMenuKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
+  if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
+  event.preventDefault();
+  // The keyboard target can be the lane itself or a button within a folded team.
+  const target = event.target as HTMLElement;
+  const rect = target.getBoundingClientRect();
+  target.dispatchEvent(
+    new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + Math.min(rect.height / 2, 24),
+    }),
+  );
+}
+
+export function ChatMotionMenu({ children }: { children: ReactElement }) {
+  const motion = useContext(ChatMotionContext);
+  const [open, setOpen] = useState(false);
+  useTrackOverlay(open);
+  if (!motion) return children;
+
+  return (
+    <ContextMenu onOpenChange={setOpen}>
+      <ContextMenuTrigger
+        asChild
+        onKeyDown={handleMotionMenuKeyDown}
+        data-reduce-motion={motion.reduceMotion || undefined}
+      >
+        {children}
+      </ContextMenuTrigger>
+      <ContextMenuContent>
+        <ContextMenuCheckboxItem
+          checked={motion.reduceMotion}
+          onCheckedChange={motion.onCheckedChange}
+        >
+          Reduce motion
+        </ContextMenuCheckboxItem>
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
 export function AgentEventBus({
   projectId,
   containerRef,
@@ -385,19 +433,10 @@ export function AgentEventBus({
     },
     [cancelAnimatedHandles, scheduler],
   );
-  const handleControlLaneKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
-    event.preventDefault();
-    const rect = event.currentTarget.getBoundingClientRect();
-    event.currentTarget.dispatchEvent(
-      new MouseEvent('contextmenu', {
-        bubbles: true,
-        cancelable: true,
-        clientX: rect.left + rect.width / 2,
-        clientY: rect.top + Math.min(rect.height / 2, 24),
-      }),
-    );
-  }, []);
+  const motion = useMemo(
+    () => ({ reduceMotion, onCheckedChange: handleReduceMotionChange }),
+    [reduceMotion, handleReduceMotionChange],
+  );
 
   const geometry = layout.geometry;
   const anchorActivity = useMemo(() => {
@@ -488,7 +527,17 @@ export function AgentEventBus({
 
   return (
     <AgentEventBusLayoutContext.Provider value={layoutContextValue}>
-      {children}
+      <ChatMotionContext.Provider value={motion}>
+        {children}
+        <ChatMotionMenu>
+          <div
+            className="agent-event-bus__control-lane"
+            tabIndex={0}
+            aria-label="Agent event bus controls"
+            data-testid="agent-event-bus-control-lane"
+          />
+        </ChatMotionMenu>
+      </ChatMotionContext.Provider>
       <svg
         ref={svgRef}
         className="agent-event-bus__overlay"
@@ -755,25 +804,6 @@ export function AgentEventBus({
             ))}
         </g>
       </svg>
-      <ContextMenu>
-        <ContextMenuTrigger asChild>
-          <div
-            className="agent-event-bus__control-lane"
-            tabIndex={0}
-            aria-label="Agent event bus controls"
-            onKeyDown={handleControlLaneKeyDown}
-            data-testid="agent-event-bus-control-lane"
-          />
-        </ContextMenuTrigger>
-        <ContextMenuContent>
-          <ContextMenuCheckboxItem
-            checked={reduceMotion}
-            onCheckedChange={handleReduceMotionChange}
-          >
-            Reduce motion
-          </ContextMenuCheckboxItem>
-        </ContextMenuContent>
-      </ContextMenu>
     </AgentEventBusLayoutContext.Provider>
   );
 }

@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Controller, Post, Body, BadRequestException } from '@nestjs/common';
 import { HooksService } from '../services/hooks.service';
 import { HookEventSchema, type HookEventResponse } from '../dtos/hook-event.dto';
@@ -5,6 +6,7 @@ import { createLogger } from '../../../common/logging/logger';
 
 const logger = createLogger('HooksController');
 
+@ApiExcluded({ reason: 'machine', note: 'Receives lifecycle events from provider hooks.' })
 @Controller('api/hooks')
 export class HooksController {
   constructor(private readonly hooksService: HooksService) {}

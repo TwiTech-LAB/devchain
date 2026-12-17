@@ -420,6 +420,20 @@ describe('session lifecycle race serialization', () => {
         .run(orphan.tmux_session_id, orphan.id);
     }
 
+    it('allows launch again when a deletion fails', async () => {
+      await expect(
+        writeGate.withProjectDeletion(PROJECT_ID, async () => {
+          await expect(launch()).rejects.toMatchObject({
+            statusCode: 409,
+            code: 'PROJECT_BEING_DELETED',
+          });
+          throw new Error('delete failed');
+        }),
+      ).rejects.toThrow('delete failed');
+      const launched = await launch();
+      expect(readRows()).toMatchObject([{ id: launched.id, status: 'running' }]);
+    });
+
     it('refuses before probing an orphan when the project freezes while the launch waits for the agent lock', async () => {
       seedOrphan();
       const held = deferred();
@@ -455,7 +469,10 @@ describe('session lifecycle race serialization', () => {
 
       await expect(
         sessionRuntime.launch({ agentId: AGENT_ID, projectId: otherProjectId }),
-      ).rejects.toMatchObject({ statusCode: 400, code: 'validation_error' });
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        details: { code: 'AGENT_PROJECT_MISMATCH', agentId: AGENT_ID, projectId: otherProjectId },
+      });
 
       expect(readRows()).toEqual([orphan]);
       expect(terminalIO.sessionExists).not.toHaveBeenCalled();

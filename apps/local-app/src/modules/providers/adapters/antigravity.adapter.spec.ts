@@ -1,3 +1,5 @@
+import { pathToFileURL } from 'node:url';
+import { decodeMessage, getMessage, getString } from '../../session-reader/readers/protobuf-wire';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -5,6 +7,8 @@ import Database from 'better-sqlite3';
 import {
   createAntigravityFixtureDb,
   genMetadataBlob,
+  lenField,
+  strField,
 } from '../../session-reader/__fixtures__/antigravity-fixture-db';
 import { AntigravityMetricsReader } from '../../session-reader/readers/antigravity-metrics.reader';
 import { AntigravityAdapter } from './antigravity.adapter';
@@ -453,6 +457,79 @@ describe('AntigravityAdapter', () => {
       await expect(readFile(child.transcriptPath)).rejects.toMatchObject({ code: 'ENOENT' });
       expect(await readdir(join(store, 'brain'))).not.toContain(child.providerSessionId);
       expect(await readFile(saved.transcriptPath)).toEqual(dbBefore);
+    });
+
+    // Real protobuf bytes exercise length changes without interpreting historical path strings.
+    it('retargets only the workspace URIs and cascade in the staged metadata', async () => {
+      const destinationPath = join(store, 'track with spaces');
+      await mkdir(destinationPath);
+      const sourceUri = pathToFileURL(store).href;
+      const workspace = Buffer.concat([
+        strField(1, sourceUri),
+        strField(2, sourceUri),
+        strField(4, 'branch'),
+      ]);
+      const blob = Buffer.concat([
+        lenField(1, workspace),
+        strField(6, sourceId),
+        strField(7, sourceUri),
+        strField(15, sourceUri),
+      ]);
+      const source = new Database(input.transcriptPath);
+      try {
+        source.exec('CREATE TABLE trajectory_metadata_blob(id TEXT PRIMARY KEY, data BLOB)');
+        source.prepare('INSERT INTO trajectory_metadata_blob VALUES (?,?)').run('main', blob);
+        const child = await adapter.prepareForkLaunch({
+          ...input,
+          projectPath: store,
+          destinationPath,
+        });
+        const copy = new Database(child.transcriptPath, { readonly: true });
+        try {
+          const query = 'SELECT data FROM trajectory_metadata_blob';
+          const info = decodeMessage(copy.prepare(query).pluck().get() as Buffer);
+          const targetUri = pathToFileURL(destinationPath).href;
+          expect(getString(info, 7)).toBe(targetUri);
+          expect(getString(info, 6)).toBe(child.providerSessionId);
+          expect(getString(info, 15)).toBe(sourceUri);
+          const dir = getMessage(info, 1)!;
+          expect(getString(dir, 1)).toBe(targetUri);
+          expect(getString(dir, 2)).toBe(targetUri);
+          expect(getString(dir, 4)).toBe('branch');
+          expect(source.prepare(query).pluck().get()).toEqual(blob);
+        } finally {
+          copy.close();
+        }
+      } finally {
+        source.close();
+      }
+    });
+
+    // A real legacy fixture without workspace metadata exercises cleanup after the backup.
+    it('refuses to publish a copy when the workspace cannot be established', async () => {
+      const destinationPath = join(store, 'track');
+      await mkdir(destinationPath);
+      await expect(
+        adapter.prepareForkLaunch({ ...input, projectPath: store, destinationPath }),
+      ).rejects.toThrow(/destination workspace/);
+      expect(
+        (await readdir(join(store, 'conversations'))).filter((name) => name.endsWith('.db')),
+      ).toEqual([sourceId + '.db']);
+      expect(await readdir(join(store, 'brain'))).toEqual([sourceId]);
+      expect((await readdir(store)).filter((name) => name.startsWith('.devchain-copy-'))).toEqual(
+        [],
+      );
+    });
+
+    // Refuse ambiguous directories before publishing a database or a brain.
+    it('rejects a checkout alias of Main without leaving a partial conversation', async () => {
+      const destinationPath = join(store, 'alias');
+      await symlink(store, destinationPath);
+      await expect(
+        adapter.prepareForkLaunch({ ...input, projectPath: store, destinationPath }),
+      ).rejects.toThrow(/destination/i);
+      expect(await readdir(join(store, 'conversations'))).toEqual([sourceId + '.db']);
+      expect(await readdir(join(store, 'brain'))).toEqual([sourceId]);
     });
 
     it('forces inline settings in the fork argv from the fork version', async () => {

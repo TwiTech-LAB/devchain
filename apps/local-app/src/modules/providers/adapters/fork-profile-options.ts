@@ -33,6 +33,8 @@ export function stripPositionalPrompt(
     const flag = arg.startsWith('--') ? arg.split('=', 1)[0] : arg.slice(0, 2);
     const isPromptFlag = variadicPromptFlags.includes(flag);
     if (!isPromptFlag) options.push(arg);
+    // An inline value ends the option, even for a variadic flag such as --tools=Read.
+    if (arg !== flag) continue;
 
     if (isPromptFlag || variadicFlags.includes(flag)) {
       while (isValue(args[i + 1])) {
@@ -40,7 +42,6 @@ export function stripPositionalPrompt(
         if (!isPromptFlag) options.push(args[i]);
       }
     } else if (
-      arg === flag &&
       args[i + 1] !== undefined &&
       args[i + 1] !== '--' &&
       (valueFlags.includes(flag) || (optionalValueFlags.includes(flag) && isValue(args[i + 1])))

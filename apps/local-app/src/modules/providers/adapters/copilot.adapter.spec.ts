@@ -192,6 +192,48 @@ describe('CopilotAdapter', () => {
       );
     });
 
+    // Resume uses both the YAML workspace and session context from the event stream.
+    it('moves workspace metadata to the checkout while keeping tool inputs intact', async () => {
+      const destinationPath = join(fakeHome, 'new track');
+      await mkdir(destinationPath);
+      const workspace = 'id: ' + parentId + '\ncwd: /project\ngit_root: /project\nbranch: main\n';
+      await writeFile(join(parentDir, 'workspace.yaml'), workspace);
+      const tool = { type: 'tool.execution_start', data: { arguments: { cwd: '/project' } } };
+      const events =
+        JSON.stringify({
+          type: 'session.start',
+          data: { sessionId: parentId, context: { cwd: '/project' } },
+        }) +
+        '\n' +
+        JSON.stringify(tool) +
+        '\n';
+      await writeFile(input.transcriptPath, events);
+      const child = await adapter.prepareForkLaunch({
+        ...input,
+        projectPath: fakeHome,
+        destinationPath,
+        profileOptionArgs: ['-C/old', '-i', 'hello', '--attachment=file'],
+      });
+      expect(child.argv).toEqual(['--resume=' + child.providerSessionId, '-C', destinationPath]);
+      expect(
+        parse(await readFile(join(stateDir, child.providerSessionId, 'workspace.yaml'), 'utf8')),
+      ).toEqual({ id: child.providerSessionId, cwd: destinationPath, git_root: destinationPath });
+      expect(
+        (await readFile(child.transcriptPath, 'utf8'))
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line)),
+      ).toEqual([
+        {
+          type: 'session.start',
+          data: { sessionId: child.providerSessionId, context: { cwd: destinationPath } },
+        },
+        tool,
+      ]);
+      expect(await readFile(input.transcriptPath, 'utf8')).toBe(events);
+      expect(await readFile(join(parentDir, 'workspace.yaml'), 'utf8')).toBe(workspace);
+    });
+
     // The adapter output is the launch contract. A real transcript proves it points at the copy.
     it.each([
       ['-i "read the project notes"', ''],

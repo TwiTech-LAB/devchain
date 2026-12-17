@@ -42,6 +42,7 @@ import { ProjectFileSyncController } from './project-file-sync.controller';
 import { RemoteFileSyncService } from './remote-file-sync.service';
 import { FolderPairs } from './folder-pair';
 import { GitOwnerStore } from '../git-owner.store';
+import { RemoteRoutineScheduler } from './remote-routine-scheduler.service';
 import { RemoteLiveSyncService } from './remote-live-sync.service';
 import { HomeGitRecoveryService } from '../git-writes/home-git-recovery.service';
 import { HomeGitWriteStore } from '../git-writes/home-git-write.store';
@@ -113,6 +114,7 @@ describe('project file sync settings routes', () => {
           },
         },
         { provide: RemotesService, useValue: {} },
+        RemoteRoutineScheduler,
         RemoteLiveSyncService,
         HomeGitRecoveryService,
         { provide: FILE_SYNC_PATHS, useValue: { syncthingHome: () => join(root, 'syncthing') } },
@@ -157,7 +159,10 @@ describe('project file sync settings routes', () => {
         },
         {
           provide: REMOTE_HEALTH_PORT,
-          useValue: { getState: () => ({ online: true, versionMatches: true }) },
+          useValue: {
+            getState: () => ({ online: true, versionMatches: true }),
+            registerPollListener: () => () => undefined,
+          },
         },
         { provide: RemoteHostClient, useValue: host },
         { provide: ProjectReplicaApplier, useValue: {} },

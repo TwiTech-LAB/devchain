@@ -60,6 +60,7 @@ describe('ReviewSuggestionApplier', () => {
     return {
       id: overrides.id ?? reviewId,
       projectId: overrides.projectId ?? projectId,
+      trackId: overrides.trackId ?? null,
       epicId: overrides.epicId ?? null,
       title: overrides.title ?? 'Test Review',
       description: overrides.description ?? null,
@@ -113,6 +114,20 @@ describe('ReviewSuggestionApplier', () => {
 
     return { comment, review, resolvedComment };
   }
+
+  // A removed track's reviews are stored as closed Main reviews.
+  it.each([null, 'alpha'])(
+    'rejects closed reviews before file access (track %s)',
+    async (trackId) => {
+      setupHappyPath();
+      storage.getReview.mockResolvedValue(makeReview({ trackId, status: 'closed' }));
+      await expect(
+        applier.apply({ commentId, projectId, projectRootPath, version: 1 }),
+      ).rejects.toMatchObject({ code: 'REVIEW_CLOSED' });
+      expect(mockedFs.readFile).not.toHaveBeenCalled();
+      expect(mockedFs.writeFile).not.toHaveBeenCalled();
+    },
+  );
 
   describe('happy path', () => {
     it('applies suggestion and resolves comment', async () => {

@@ -1,3 +1,8 @@
+import {
+  isInTrackScope,
+  trackScopeFor,
+  type SingleTrackScope,
+} from '../../storage/models/track-scope';
 import type { Agent } from '../../storage/models/domain.models';
 import type { SessionDto } from '../../sessions/dtos/sessions.dto';
 import type { ActionContext, ActionDefinition, ActionResult } from './action.interface';
@@ -96,6 +101,8 @@ function busySkippedResult(busy: TerminateSessionBusyTarget[]): ActionResult {
     message: `Skipped: ${busy.length} target agent(s) not idle: ${busy.map(describeBusyTarget).join(', ')}`,
     data: { skipped: true, busy },
     retryable: false,
+    skipReason: 'busy',
+    skipCount: busy.length,
   };
 }
 
@@ -134,10 +141,11 @@ function getTargetMode(agentName: string, familySlug: string): TerminateSessionT
 async function terminateFamilySessions(
   context: ActionContext,
   familySlug: string,
+  trackScope: SingleTrackScope,
   skipWhileBusy: boolean,
 ): Promise<ActionResult> {
   const { sessionsService, storage, projectId, logger } = context;
-  const targets = await resolveFamilyAgentTargets(storage, projectId, familySlug);
+  const targets = await resolveFamilyAgentTargets(storage, projectId, familySlug, trackScope);
   const data: TerminateSessionFamilyResultData = {
     resolvedBy: 'familySlug',
     matched: targets.map(({ id, name }) => ({ id, name })),
@@ -216,7 +224,8 @@ async function terminateFamilySessions(
  * Target resolution order:
  * 1. inputs.agentName (optional override; resolved to that agent's active session within the project)
  * 2. inputs.familySlug (all matching profile-family agents in the project)
- * 3. context.sessionId (default: the session that triggered the event, validated against the project)
+ * 3. context.sessionId (default: the session that triggered the event, validated against the project
+ *    and the event's track)
  *
  * The event path accepts a session in any status; termination of an exact
  * session is idempotent. The agentName path requires a currently running
@@ -272,11 +281,17 @@ export const terminateSessionAction: ActionDefinition = {
     const familySlug = typeof inputs.familySlug === 'string' ? inputs.familySlug.trim() : '';
     const targetMode = getTargetMode(agentName, familySlug);
     const skipWhileBusy = isBusyGuardOn(inputs[BUSY_GUARD_INPUT_NAME]);
+    const trackScope = trackScopeFor(context.trackId);
     let targetSession: SessionDto;
     let targetName: string | null = null;
 
     try {
-      const guard = await resolveStatusGuard(storage, projectId, inputs[STATUS_GUARD_INPUT_NAME]);
+      const guard = await resolveStatusGuard(
+        storage,
+        projectId,
+        trackScope,
+        inputs[STATUS_GUARD_INPUT_NAME],
+      );
       if (!guard.ok) {
         return {
           success: false,
@@ -291,7 +306,9 @@ export const terminateSessionAction: ActionDefinition = {
       if (targetMode === 'agentName') {
         let agent: Agent;
         try {
-          agent = await storage.getAgentByName(projectId, agentName, { excludeDisabled: true });
+          agent = await storage.getAgentByName(projectId, agentName, trackScope, {
+            excludeDisabled: true,
+          });
         } catch {
           return {
             success: false,
@@ -320,7 +337,12 @@ export const terminateSessionAction: ActionDefinition = {
           'Resolved active session by agent name',
         );
       } else if (targetMode === 'familySlug') {
-        const familyResult = await terminateFamilySessions(context, familySlug, skipWhileBusy);
+        const familyResult = await terminateFamilySessions(
+          context,
+          familySlug,
+          trackScope,
+          skipWhileBusy,
+        );
         return familyResult;
       } else {
         if (!contextSessionId) {
@@ -329,8 +351,9 @@ export const terminateSessionAction: ActionDefinition = {
             error: 'No session to terminate: event context has no sessionId',
           };
         }
+        let eventSession: SessionDto & { agentId: string };
         try {
-          targetSession = await sessionsService.validateSessionInProject(
+          eventSession = await sessionsService.validateSessionInProject(
             contextSessionId,
             projectId,
           );
@@ -340,6 +363,15 @@ export const terminateSessionAction: ActionDefinition = {
             error: `Event session rejected: ${getErrorMessage(error)}`,
           };
         }
+        const owner = await storage.getAgent(eventSession.agentId);
+        if (!isInTrackScope(owner.trackId, trackScope)) {
+          return {
+            success: false,
+            error: `Refusing to terminate event session of an agent in a different track (agentTrackId=${owner.trackId ?? 'main'}, contextTrackId=${context.trackId ?? 'main'})`,
+            retryable: false,
+          };
+        }
+        targetSession = eventSession;
       }
 
       const { id: sessionId, agentId, status: previousStatus } = targetSession;
@@ -350,11 +382,11 @@ export const terminateSessionAction: ActionDefinition = {
       if (busyTarget) {
         return busySkippedResult([busyTarget]);
       }
-      // An agent-name target stays with that agent; the event's own session follows its owner.
+      // Bound to the owner whose track was checked: a session that changed owner since is not stopped.
       await sessionsService.terminateSession(
         sessionId,
         { source: 'subscriber', reason: 'user-requested' },
-        { expectedAgentId: targetMode === 'agentName' ? resolvedAgentId : undefined },
+        { expectedAgentId: resolvedAgentId },
       );
 
       const resultData: TerminateSessionResultData = {

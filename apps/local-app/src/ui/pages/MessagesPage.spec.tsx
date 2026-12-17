@@ -96,12 +96,6 @@ jest.mock('@/ui/components/messages', () => ({
 
 // Mock shared components
 jest.mock('@/ui/components/shared', () => ({
-  PageHeader: ({ title, description }: { title: string; description: string }) => (
-    <div data-testid="page-header">
-      <h1>{title}</h1>
-      <p>{description}</p>
-    </div>
-  ),
   EmptyState: ({ title, description }: { title: string; description: string }) => (
     <div data-testid="empty-state">
       <h2>{title}</h2>
@@ -143,30 +137,22 @@ describe('MessagesPage', () => {
       });
     });
 
-    it('should render page header', async () => {
+    it('scopes the panels to the selected project and starts with the drawer closed', () => {
       render(<MessagesPage />);
 
-      expect(screen.getByTestId('page-header')).toBeInTheDocument();
-      expect(screen.getByText('Messages')).toBeInTheDocument();
-
-      {
-        expect(screen.getByTestId('current-pools-panel')).toHaveAttribute(
-          'data-project-id',
-          'project-1',
-        );
-        expect(screen.getByTestId('message-filters-panel')).toHaveAttribute(
-          'data-project-id',
-          'project-1',
-        );
-        expect(screen.getByTestId('message-activity-list')).toHaveAttribute(
-          'data-project-id',
-          'project-1',
-        );
-      }
-      {
-        expect(screen.getByTestId('message-detail-drawer')).toBeInTheDocument();
-        expect(screen.getByTestId('message-detail-drawer')).toHaveAttribute('data-open', 'false');
-      }
+      expect(screen.getByTestId('current-pools-panel')).toHaveAttribute(
+        'data-project-id',
+        'project-1',
+      );
+      expect(screen.getByTestId('message-filters-panel')).toHaveAttribute(
+        'data-project-id',
+        'project-1',
+      );
+      expect(screen.getByTestId('message-activity-list')).toHaveAttribute(
+        'data-project-id',
+        'project-1',
+      );
+      expect(screen.getByTestId('message-detail-drawer')).toHaveAttribute('data-open', 'false');
     });
   });
 

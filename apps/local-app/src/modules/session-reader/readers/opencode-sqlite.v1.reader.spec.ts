@@ -6,6 +6,7 @@ import { OpencodeSqliteV1Reader } from './opencode-sqlite.v1.reader';
 import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import type { PricingServiceInterface } from '../services/pricing.interface';
 import { coalesceAssistantTurns } from '../adapters/utils/coalesce-turns';
+import { toStepLabel } from '../adapters/utils/turn-steps';
 
 // ---------------------------------------------------------------------------
 // Fixture DB helpers — reproduce the opencode 1.15.x relational layout
@@ -317,7 +318,11 @@ describe('OpencodeSqliteV1Reader', () => {
   });
 
   describe('readSession — normalization', () => {
-    it('reconstructs roles, thinking, tool calls/results, tokens, model, timestamps', () => {
+    // The v1 reader takes the recorded MCP name from the tool field of the part's JSON data.
+    it.each([
+      { tool: 'read', input: { filePath: '/a.ts' }, label: 'read: a.ts' },
+      { tool: 'read_file', input: { path: '/a.ts' }, label: 'read_file' },
+    ])('reconstructs and labels a v1 $tool call', ({ tool, input, label }) => {
       const pricing = makePricing();
       const dbPath = seedDb(newDbPath(), {
         messages: [
@@ -343,8 +348,8 @@ describe('OpencodeSqliteV1Reader', () => {
                 data: {
                   type: 'tool',
                   callID: 'call_1',
-                  tool: 'read',
-                  state: { status: 'completed', input: { filePath: '/a.ts' }, output: 'file body' },
+                  tool,
+                  state: { status: 'completed', input, output: 'file body' },
                 },
               },
               { data: { type: 'text', text: 'Done.' } },
@@ -383,9 +388,8 @@ describe('OpencodeSqliteV1Reader', () => {
         'tool_result',
         'text',
       ]);
-      expect(assistant.toolCalls).toEqual([
-        { id: 'call_1', name: 'read', input: { filePath: '/a.ts' }, isTask: false },
-      ]);
+      expect(assistant.toolCalls).toEqual([{ id: 'call_1', name: tool, input, isTask: false }]);
+      expect(toStepLabel(assistant.toolCalls[0], session.providerName)).toBe(label);
       expect(assistant.toolResults).toEqual([
         { toolCallId: 'call_1', content: 'file body', isError: false },
       ]);

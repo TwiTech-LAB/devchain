@@ -21,6 +21,7 @@
  * `streaming | running | completed | error`; only the last two carry a result.
  */
 
+import { OPENCODE_IMPORT_PREFIX } from '../../../common/opencode-import';
 import type Database from 'better-sqlite3';
 import { createLogger } from '../../../common/logging/logger';
 import { NotFoundError } from '../../../common/errors/error-types';
@@ -442,9 +443,11 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
            WHERE (s.directory = @dir OR p.worktree = @dir)
              AND abs(s.time_created - @startedAt) <= @window
              AND s.fork_session_id IS NULL
+             AND s.id NOT GLOB @imports
            ORDER BY abs(s.time_created - @startedAt) ASC`,
         )
         .all({
+          imports: OPENCODE_IMPORT_PREFIX + '*',
           dir: params.directory,
           startedAt: params.startedAtMs,
           window: params.windowMs,

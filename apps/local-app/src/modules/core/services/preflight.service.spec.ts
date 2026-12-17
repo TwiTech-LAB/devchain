@@ -1,7 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { PreflightService } from './preflight.service';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
-import { access } from 'fs/promises';
+import { access, lstat, readFile, realpath } from 'fs/promises';
+import { join } from 'node:path';
 import { McpProviderRegistrationService } from '../../providers/services/mcp-provider-registration.service';
 import { ProviderAdapterFactory } from '../../providers/adapters';
 import { DEFAULT_FEATURE_FLAGS } from '../../../common/config/feature-flags';
@@ -9,6 +10,7 @@ import { ProcessExecutor } from '../../terminal/services/process-executor/proces
 import { FakeProcessExecutor } from '../../terminal/services/process-executor/fake-process-executor';
 import type { ProfileProviderConfig } from '../../storage/models/domain.models';
 import { createMockAgent, createMockProject, createMockProvider } from '../../../../test/factories';
+import { createMockTrack, createMockTrackWorktree } from '../../../../test/factories/track';
 
 type ExecCallback = (error: Error | null, stdout: string, stderr: string) => void;
 
@@ -130,6 +132,10 @@ describe('PreflightService', () => {
       listProfileProviderConfigsByIds: jest.fn().mockResolvedValue([]),
       listProvidersByIds: jest.fn().mockResolvedValue([]),
       findProjectByPath: jest.fn(),
+      getProject: jest.fn(),
+      getTrack: jest.fn(),
+      isForkTrack: jest.fn().mockResolvedValue(false),
+      listWorktrees: jest.fn(),
       getProviderEnvForProject: jest.fn().mockReturnValue(null),
       resolveVaultGrantsForAgent: jest.fn().mockResolvedValue([]),
       getFeatureFlags: jest.fn().mockReturnValue(DEFAULT_FEATURE_FLAGS),
@@ -235,6 +241,44 @@ describe('PreflightService', () => {
   });
 
   describe('runChecks', () => {
+    it('checks the named track checkout and collects providers for its agents', async () => {
+      const project = createMockProject();
+      const track = createMockTrack({ projectId: project.id });
+      const checkout = createMockTrackWorktree(track, '/tmp/track-checkout');
+      mockStorage.getProject.mockResolvedValue(project);
+      mockStorage.getTrack.mockResolvedValue(track);
+      mockStorage.listWorktrees.mockResolvedValue([checkout]);
+      const gitFile = join(checkout.path, '.git');
+      const admin = '/tmp/track-admin';
+      jest.mocked(lstat).mockImplementation(
+        async (path) =>
+          ({
+            isDirectory: () => path === checkout.path,
+            isFile: () => path === gitFile || path === join(admin, 'gitdir'),
+          }) as Awaited<ReturnType<typeof lstat>>,
+      );
+      jest
+        .mocked(readFile)
+        .mockResolvedValueOnce(`gitdir: ${admin}\n`)
+        .mockResolvedValueOnce(`${gitFile}\n`);
+      jest.mocked(realpath).mockImplementation(async (path) => path.toString());
+
+      const result = await service.runChecks(undefined, {
+        projectId: project.id,
+        trackId: track.id,
+      });
+
+      expect(mockStorage.listAgents).toHaveBeenCalledWith(project.id, { trackId: track.id });
+      expect(mockStorage.findProjectByPath).not.toHaveBeenCalled();
+      expect(result.checks).toContainEqual(
+        expect.objectContaining({
+          name: '.devchain access',
+          status: 'pass',
+          message: expect.stringContaining(join(checkout.path, '.devchain')),
+        }),
+      );
+    });
+
     it('should validate tmux and all configured providers', async () => {
       // Mock tmux check
       mockExec.mockImplementation(
@@ -920,7 +964,7 @@ describe('PreflightService', () => {
 
       const result = await service.runChecks('/test/project');
 
-      expect(mockStorage.listAgents).toHaveBeenCalledWith('project-1');
+      expect(mockStorage.listAgents).toHaveBeenCalledWith('project-1', 'main');
       expect(mockStorage.listProfileProviderConfigsByIds).toHaveBeenCalledWith(['config-1']);
       expect(mockStorage.listProvidersByIds).toHaveBeenCalledWith(['p1']);
       expect(result.providers).toHaveLength(1);

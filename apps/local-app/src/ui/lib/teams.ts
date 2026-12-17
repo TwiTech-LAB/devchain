@@ -81,7 +81,11 @@ export function filterConfigurableTeams<T extends { allowTeamLeadCreateAgents?: 
 const teamDetailsKey = ['teams', 'detail'] as const;
 
 export const teamsQueryKeys = {
-  teams: (projectId: string) => ['teams', projectId] as const,
+  teams: <T extends string | null>(projectId: T) => ['teams', projectId] as const,
+  scoped: (projectId: string | null, track: string) =>
+    track === 'main'
+      ? teamsQueryKeys.teams(projectId)
+      : ([...teamsQueryKeys.teams(projectId), 'track', track] as const),
   allTeams: (projectId: string) => ['teams', projectId, 'all'] as const,
   details: teamDetailsKey,
   detail: (teamId: string) => [...teamDetailsKey, teamId] as const,
@@ -98,14 +102,12 @@ export async function fetchTeams(
   projectId: string,
   fetchFn: FetchFn,
   offset = 0,
+  track?: string,
 ): Promise<ListResult<TeamListItem>> {
-  const page = offset > 0 ? `&offset=${offset}` : '';
-  return fetchJsonOrThrow<ListResult<TeamListItem>>(
-    `/api/teams?projectId=${encodeURIComponent(projectId)}${page}`,
-    {},
-    undefined,
-    fetchFn,
-  );
+  const params = new URLSearchParams({ projectId });
+  if (offset > 0) params.set('offset', String(offset));
+  if (track) params.set('track', track);
+  return fetchJsonOrThrow<ListResult<TeamListItem>>(`/api/teams?${params}`, {}, undefined, fetchFn);
 }
 
 /** Reads every page of the project's team list. */

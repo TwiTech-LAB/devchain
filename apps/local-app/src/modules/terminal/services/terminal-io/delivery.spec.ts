@@ -100,13 +100,184 @@ describe('TerminalIOService delivery', () => {
             preDelayMs: 2000,
           }),
         ),
-      ).rejects.toBeInstanceOf(ShellForegroundError);
+      ).rejects.toMatchObject({
+        name: ShellForegroundError.name,
+        stage: 'paste',
+        writePossible: true,
+      });
 
       expect(fake.calls.filter((call) => call.argv[1] === 'paste-buffer')).toHaveLength(0);
       expect(
         fake.calls.filter((call) => call.argv[1] === 'send-keys').map((call) => call.argv),
-      ).toEqual([['tmux', 'send-keys', '-t', '=test-session:', 'Enter']]);
+      ).toEqual([['tmux', 'send-keys', '-t', '%42', 'Enter']]);
       expect(fake.calls.at(-1)?.argv[1]).toBe('delete-buffer');
+    });
+
+    it('reports a failed submit check without logging pane data or pressing Enter', async () => {
+      const { fake, svc } = makeService();
+      const run = fake.run.bind(fake);
+      jest.spyOn(fake, 'run').mockImplementation(async (options) => {
+        const result = await run(options);
+        if (
+          options.argv[0] === 'ps' &&
+          fake.calls.some((call) => call.argv[1] === 'paste-buffer')
+        ) {
+          return {
+            ...result,
+            success: false,
+            exitCode: 3,
+            stdout: 'private output',
+            stderr: '/private/error',
+          };
+        }
+        return result;
+      });
+      mockLoggerWarn.mockClear();
+      await expect(
+        svc.deliverImmediate(target, 'private message', { postPasteDelayMs: 0 }),
+      ).rejects.toMatchObject({ name: 'ForegroundUnavailableError', stage: 'submit' });
+      expect(mockLoggerWarn.mock.calls).toEqual([
+        [
+          {
+            kind: 'unavailable',
+            step: 'ps',
+            reason: 'nonzero_exit',
+            elapsedMs: 0,
+            exitCode: 3,
+            stage: 'submit',
+            attempt: 1,
+            writePossible: true,
+          },
+          'Foreground check unavailable',
+        ],
+      ]);
+      expect(deliveryCalls(fake).map((call) => call.argv[1])).toEqual([
+        'load-buffer',
+        'paste-buffer',
+        'delete-buffer',
+      ]);
+    });
+
+    it.each([
+      ['paste', { preKeys: ['Tab'] }, ['Tab']],
+      ['follow_note', { followNote: true }, ['paste']],
+      ['submit', {}, ['paste']],
+      ['submit_retry', {}, ['paste', 'Enter']],
+      ['escape', { confirm: true }, ['paste']],
+      ['fallback_submit', { confirm: true, maxAttempts: 1 }, ['paste']],
+      ['resubmit', { inputPromptMarker: '>' }, ['paste', 'Enter']],
+    ] as const)(
+      'does not retry or replay after a possible write at %s',
+      async (stage, overrides, writes) => {
+        const { fake, promptState, svc } = makeService();
+        const draft = promptState.captureDraftTarget(target.name);
+        promptState.rememberPaneContinuation(target.name);
+        const run = fake.run.bind(fake);
+        let checks = 0;
+        const failureAt = stage === 'submit_retry' || stage === 'resubmit' ? 4 : 3;
+        jest.spyOn(fake, 'run').mockImplementation(async (call) => {
+          const result = await run(call);
+          if (call.argv[0] === 'ps' && ++checks === failureAt)
+            return { ...result, success: false, timedOut: true, exitCode: null };
+          if (stage === 'submit_retry' && call.argv[1] === 'send-keys')
+            return { ...result, success: false, exitCode: 1 };
+          if (stage === 'resubmit' && call.argv[1] === 'capture-pane')
+            return { ...result, stdout: '> [Pasted text]' };
+          return result;
+        });
+        const firstMutationGuard = jest.fn(() => true);
+        mockLoggerWarn.mockClear();
+        const pending = advanceDelivery(
+          svc.deliver(target, 'synthetic', {
+            agentId: 'protected',
+            protectedDelivery: { signal: new AbortController().signal, isCurrent: () => true },
+            confirm: false,
+            confirmTimeoutMs: 0,
+            postPasteDelayMs: 0,
+            firstMutationGuard,
+            ...overrides,
+          }),
+        );
+        if (stage === 'resubmit') {
+          await expect(pending).resolves.toMatchObject({ confirmed: true, retryCount: 0 });
+          expect(mockLoggerWarn).toHaveBeenCalledWith(
+            expect.objectContaining({ stage, writePossible: true }),
+            'Foreground check unavailable',
+          );
+        } else {
+          await expect(pending).rejects.toMatchObject({
+            name: 'ForegroundUnavailableError',
+            stage,
+            attempt: 1,
+            writePossible: true,
+          });
+        }
+        expect(checks).toBe(failureAt);
+        expect(firstMutationGuard).toHaveBeenCalledTimes(1);
+        expect(
+          deliveryCalls(fake)
+            .filter((c) => ['send-keys', 'paste-buffer'].includes(c.argv[1]))
+            .map((c) => (c.argv[1] === 'paste-buffer' ? 'paste' : c.argv.at(-1))),
+        ).toEqual(writes);
+        expect(fake.calls.filter((c) => c.argv[1] === 'delete-buffer')).toHaveLength(1);
+        expect(promptState.isCurrentDraftTarget(target.name, draft)).toBe(false);
+        expect(promptState.takePaneContinuation(target.name)).toBeUndefined();
+        const later = svc.deliverImmediate(target, 'later', {
+          postPasteDelayMs: 0,
+          preKeys: ['Tab'],
+        });
+        if (stage === 'paste' || stage === 'resubmit')
+          await expect(later).resolves.toMatchObject({ confirmed: true });
+        else {
+          await expect(later).rejects.toMatchObject({ name: 'InterruptedPasteError' });
+          expect(
+            deliveryCalls(fake).filter((call) =>
+              ['paste-buffer', 'send-keys'].includes(call.argv[1]),
+            ),
+          ).toHaveLength(writes.length);
+        }
+      },
+    );
+
+    it.each([
+      [
+        'pre-keys, follow note, submit retry and resubmit',
+        false,
+        ['Tab', 'paste', FOLLOW_NOTE, 'Enter', 'Enter', 'Enter'],
+      ],
+      ['escape and fallback submit', true, ['paste', 'Escape', 'paste', 'Enter']],
+    ] as const)('pins every protected input for %s', async (_label, confirm, expected) => {
+      const { fake, svc } = makeService();
+      if (!confirm) {
+        fake.setDefaultResponse({ type: 'success', stdout: '> [Pasted text]' });
+        const run = fake.run.bind(fake);
+        let failed = false;
+        jest.spyOn(fake, 'run').mockImplementation(async (call) => {
+          const result = await run(call);
+          if (!failed && call.argv.at(-1) === 'Enter') {
+            failed = true;
+            return { ...result, success: false, exitCode: 1 };
+          }
+          return result;
+        });
+      }
+      await advanceDelivery(
+        svc.deliver(target, 'synthetic', {
+          agentId: 'protected',
+          protectedDelivery: { signal: new AbortController().signal, isCurrent: () => true },
+          confirm,
+          confirmTimeoutMs: 0,
+          postPasteDelayMs: 0,
+          ...(!confirm && { preKeys: ['Tab'], followNote: true, inputPromptMarker: '>' }),
+        }),
+      );
+      const writes = fake.calls.filter(({ argv }) =>
+        ['send-keys', 'paste-buffer'].includes(argv[1]),
+      );
+      expect(
+        writes.map(({ argv }) => (argv[1] === 'paste-buffer' ? 'paste' : argv.at(-1))),
+      ).toEqual(expected);
+      for (const { argv } of writes) expect(argv[argv.indexOf('-t') + 1]).toBe('%42');
     });
 
     it('sends bracketed-paste via load-buffer + paste-buffer argv sequence', async () => {
@@ -142,7 +313,7 @@ describe('TerminalIOService delivery', () => {
       const pasteBufferCall = fake.calls.find((c) => c.argv[1] === 'paste-buffer');
       expect(pasteBufferCall).toBeDefined();
       expect(pasteBufferCall!.argv).toContain('-b');
-      expect(pasteBufferCall!.argv).toContain('test-session');
+      expect(pasteBufferCall!.argv.at(-1)).toBe('%42');
 
       const sendKeysCall = fake.calls.find((c) => c.argv[1] === 'send-keys');
       expect(sendKeysCall).toBeDefined();
@@ -349,6 +520,48 @@ describe('TerminalIOService delivery', () => {
       expect(result.retryCount).toBe(1);
     }, 15000);
 
+    it.each(['paste', 'submit', 'fallback', 'cancellation'] as const)(
+      'blocks the next operation after an uncertain %s',
+      async (phase) => {
+        const { fake, svc } = makeService();
+        const run = fake.run.bind(fake);
+        const controller = new AbortController();
+        const fault = jest.spyOn(fake, 'run').mockImplementation(async (options) => {
+          const result = await run(options);
+          if (phase === 'cancellation' && options.argv[1] === 'paste-buffer') controller.abort();
+          if (options.argv[1] === (phase === 'paste' ? 'paste-buffer' : 'send-keys'))
+            return { ...result, success: false, exitCode: 1 };
+          return result;
+        });
+        const first = advanceDelivery(
+          svc.deliver(target, 'interrupted', {
+            agentId: 'a1',
+            postPasteDelayMs: 0,
+            confirm: phase === 'fallback',
+            maxAttempts: 1,
+            confirmTimeoutMs: 0,
+            protectedDelivery: { signal: controller.signal, isCurrent: () => true },
+          }),
+        );
+        if (phase === 'fallback') await expect(first).resolves.toMatchObject({ confirmed: false });
+        else await expect(first).rejects.toThrow();
+        fault.mockRestore();
+        const writes = () =>
+          deliveryCalls(fake).filter((call) =>
+            ['send-keys', 'paste-buffer'].includes(call.argv[1]),
+          );
+        expect(writes().map((call) => call.argv[1])).toEqual([
+          'paste-buffer',
+          ...Array(phase === 'submit' ? 2 : phase === 'fallback' ? 1 : 0).fill('send-keys'),
+        ]);
+        const count = writes().length;
+        await expect(
+          svc.deliverImmediate(target, 'automatic', { preKeys: ['Escape'], postPasteDelayMs: 0 }),
+        ).rejects.toMatchObject({ name: 'InterruptedPasteError' });
+        expect(writes()).toHaveLength(count);
+      },
+    );
+
     it('enforces the 500 ms per-agent gap between consecutive deliveries', async () => {
       const { fake, svc } = makeService();
       await svc.deliver(target, 'first', {
@@ -472,6 +685,7 @@ describe('TerminalIOService delivery', () => {
           target,
           'guarded retry',
           {
+            protectedDelivery: { signal: new AbortController().signal, isCurrent: () => true },
             agentId: 'a1',
             confirm: true,
             confirmTimeoutMs: 0,
@@ -492,8 +706,8 @@ describe('TerminalIOService delivery', () => {
   });
 
   describe('follow note', () => {
-    const NOTE_ARGV = ['tmux', 'send-keys', '-t', '=test-session:', '-l', '--', FOLLOW_NOTE];
-    const ENTER_ARGV = ['tmux', 'send-keys', '-t', '=test-session:', 'Enter'];
+    const NOTE_ARGV = ['tmux', 'send-keys', '-t', '%42', '-l', '--', FOLLOW_NOTE];
+    const ENTER_ARGV = ['tmux', 'send-keys', '-t', '%42', 'Enter'];
 
     function noteCalls(fake: FakeProcessExecutor) {
       return fake.calls.filter((c) => c.argv.includes(FOLLOW_NOTE));

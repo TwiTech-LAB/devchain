@@ -9,6 +9,7 @@ import {
   type ProviderConfig,
 } from '@/ui/lib/preset-validation';
 import type { Preset } from '@/ui/lib/preset-types';
+import { projectPresetQueryKeys } from '@/ui/lib/project-presets';
 import { restartKeyForMain } from '@/ui/lib/restart-keys';
 import { invalidateProjectTeams } from '@/ui/lib/teams';
 
@@ -123,7 +124,11 @@ export function usePresetApply({
       }
 
       queryClient.invalidateQueries({ queryKey: agentQueryKeys.project(projectId) });
-      if (projectId) void invalidateProjectTeams(queryClient, projectId);
+      if (projectId) {
+        void invalidateProjectTeams(queryClient, projectId);
+        // Only the server knows whether every configuration matched and the preset became active.
+        void queryClient.invalidateQueries({ queryKey: projectPresetQueryKeys.project(projectId) });
+      }
 
       showSuccess({
         title: 'Preset applied',
@@ -139,6 +144,8 @@ export function usePresetApply({
       });
     },
   });
+
+  const { mutate: applyPresetMutationFn } = applyPresetMutation;
 
   // Handle preset apply with active sessions confirmation
   const handleApplyPreset = useCallback(
@@ -170,7 +177,7 @@ export function usePresetApply({
         .map((a) => a.name);
 
       confirmIfActiveSessions(activeAgentNames, () => {
-        applyPresetMutation.mutate({ presetName });
+        applyPresetMutationFn({ presetName });
       });
     },
     [
@@ -178,7 +185,7 @@ export function usePresetApply({
       validatedPresets,
       agents,
       agentPresence,
-      applyPresetMutation,
+      applyPresetMutationFn,
       toast,
       confirmIfActiveSessions,
     ],

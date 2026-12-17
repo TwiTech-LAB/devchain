@@ -8,7 +8,7 @@ export const sessionMetadata: ToolMetadataEntry[] = [
   {
     name: 'devchain_list_sessions',
     description:
-      'List active sessions for discovery. This is the bootstrap tool that requires no sessionId - use it to discover valid session IDs for other MCP calls.',
+      'List active sessions, including the track name for sessions in a track. Use this bootstrap tool to discover valid session IDs for other MCP calls.',
     inputSchema: {
       type: 'object',
       properties: {},

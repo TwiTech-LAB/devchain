@@ -1,4 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { SessionRemovalService } from '../../sessions/services/session-removal.service';
+import { WorktreesService } from '../../worktrees/worktrees.service';
 import { ProjectsService } from './projects.service';
 import { ProjectProviderProvisioningService } from './project-provider-provisioning.service';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
@@ -85,6 +87,8 @@ describe('ProjectsService.setupPreview', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        { provide: WorktreesService, useValue: {} },
+        { provide: SessionRemovalService, useValue: {} },
         { provide: STORAGE_SERVICE, useValue: storage },
         { provide: SessionsService, useValue: {} },
         { provide: SettingsService, useValue: {} },
@@ -221,6 +225,8 @@ describe('ProjectsService — selectedProviderNames validation', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        { provide: WorktreesService, useValue: {} },
+        { provide: SessionRemovalService, useValue: {} },
         { provide: STORAGE_SERVICE, useValue: mockReplaceStorage(storage) },
         {
           provide: SessionsService,
@@ -245,6 +251,7 @@ describe('ProjectsService — selectedProviderNames validation', () => {
   it('createFromTemplate rejects an unknown provider name (400 before any template load)', async () => {
     await expect(
       service.createFromTemplate({
+        vaultAccess: 'apply',
         name: 'X',
         rootPath: '/tmp/x',
         slug: 'my-template',
@@ -255,6 +262,7 @@ describe('ProjectsService — selectedProviderNames validation', () => {
 
   it('importProject returns structured readiness for an unknown provider name', async () => {
     const result = await service.importProject({
+      vaultAccess: 'apply',
       projectId: 'p1',
       payload: {},
       selectedProviderNames: ['ghost'],
@@ -277,6 +285,7 @@ describe('ProjectsService — selectedProviderNames validation', () => {
 
   it('accepts an installed provider name case-insensitively in readiness', async () => {
     const result = await service.importProject({
+      vaultAccess: 'apply',
       projectId: 'p1',
       payload: {},
       selectedProviderNames: ['CLAUDE'],

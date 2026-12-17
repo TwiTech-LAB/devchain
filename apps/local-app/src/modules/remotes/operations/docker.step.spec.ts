@@ -11,6 +11,15 @@ const usable = {
   composeVersion: '2',
   dataRootFreeBytes: 1,
 };
+
+beforeEach(() => {
+  jest.useFakeTimers();
+});
+
+afterEach(() => {
+  jest.useRealTimers();
+});
+
 function fixture() {
   const host = {
     remoteRuntime: jest
@@ -50,7 +59,7 @@ it('waits for the restarted process and group access after the job completes', a
     .mockResolvedValueOnce({ bootId: 'before', docker: usable })
     .mockResolvedValueOnce({ bootId: 'after', docker: { ...usable, userInGroup: false } })
     .mockResolvedValue({ bootId: 'after', docker: usable });
-  await step.run(run);
+  await Promise.all([step.run(run), jest.runAllTimersAsync()]);
   expect(host.remoteRuntime).toHaveBeenCalledTimes(4);
 });
 
@@ -71,7 +80,7 @@ it('recovers a lost request response and ignores the preceding failed attempt', 
   host.remoteRuntime
     .mockResolvedValueOnce({ bootId: 'before' })
     .mockResolvedValue({ bootId: 'after', docker: usable });
-  await step.run(run);
+  await Promise.all([step.run(run), jest.runAllTimersAsync()]);
   expect(host.requestDocker).toHaveBeenCalledTimes(1);
 });
 
@@ -91,5 +100,8 @@ it('times out instead of treating an unchanged boot as success', async () => {
   host.remoteRuntime
     .mockResolvedValueOnce({ bootId: 'before' })
     .mockResolvedValue({ bootId: 'before', docker: usable });
-  await expect(step.run(run)).rejects.toMatchObject({ code: 'DOCKER_INSTALL_TIMEOUT' });
+  await Promise.all([
+    expect(step.run(run)).rejects.toMatchObject({ code: 'DOCKER_INSTALL_TIMEOUT' }),
+    jest.runAllTimersAsync(),
+  ]);
 });

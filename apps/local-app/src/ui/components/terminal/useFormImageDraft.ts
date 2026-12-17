@@ -1,4 +1,13 @@
-import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type RefObject,
+} from 'react';
 import { flushSync } from 'react-dom';
 import type { Socket } from 'socket.io-client';
 import {
@@ -35,67 +44,61 @@ interface Attempt {
 
 type DraftRef = { current: FormDraft };
 
-export function useFormImageDraft(
-  textarea: RefObject<HTMLTextAreaElement>,
+// The terminal view can disappear while validation, upload, or an acknowledged
+// send is pending. Those operations belong to the draft, never to its next textarea.
+function createForm(
   sessionId: string,
   projectId: string | null | undefined,
-  projectBackend: BackendId,
   socket: Socket,
   fetchFn: FetchFn,
 ) {
-  const [draft, setDraft] = useState(emptyFormDraft);
-  const current = useRef(draft);
-  const commit = useCallback((next: FormDraft, owner: DraftRef = current) => {
-    owner.current = next;
-    if (owner === current) setDraft(next);
-  }, []);
-  const [attempt, setAttempt] = useState<Attempt | null>(null);
-  const sending = useRef<Attempt | null>(null);
-  const updateAttempt = useCallback((next: Attempt | null) => {
-    sending.current = next;
-    setAttempt(next);
-  }, []);
-  const counter = useRef(0);
-  const editRevision = useRef(0);
-  const scope = useRef<AbortController | null>(null);
-  const uploads = useRef(new Map<number, AbortController>());
-  // Another paste can temporarily cover an image while its validation or upload completes.
-  const displacedSelections = useRef(new Map<number, DraftRef>());
-  const tail = useRef(Promise.resolve());
+  let attached: RefObject<HTMLTextAreaElement> | null = null;
 
-  useLayoutEffect(() => {
-    const controller = new AbortController();
-    scope.current = controller;
-    const activeUploads = uploads.current;
-    const selections = displacedSelections.current;
-    tail.current = Promise.resolve();
-    commit(emptyFormDraft());
-    updateAttempt(null);
-    return () => {
-      controller.abort();
-      for (const upload of activeUploads.values()) upload.abort();
-      activeUploads.clear();
-      selections.clear();
-    };
-  }, [sessionId, projectId, projectBackend, socket, commit, updateAttempt]);
+  const root: DraftRef = { current: emptyFormDraft() };
+  let sending: Attempt | null = null;
+  let snapshot: { draft: FormDraft; attempt: Attempt | null } = {
+    draft: root.current,
+    attempt: null,
+  };
+  const listeners = new Set<() => void>();
+  const publish = () => {
+    snapshot = { draft: root.current, attempt: sending };
+    for (const listener of listeners) listener();
+  };
+  const commit = (next: FormDraft, owner: DraftRef = root) => {
+    owner.current = next;
+    if (owner === root) publish();
+  };
+  const updateAttempt = (next: Attempt | null) => {
+    sending = next;
+    publish();
+  };
+  let counter = 0;
+  let editRevision = 0;
+  const scope = new AbortController();
+  const lifetime = scope.signal;
+  const uploads = new Map<number, AbortController>();
+  // Another paste can temporarily cover an image while its validation or upload completes.
+  const displacedSelections = new Map<number, DraftRef>();
+  let tail = Promise.resolve();
 
   const replaceSelection = (text: string, images?: DraftImage[]) => {
-    const el = textarea.current;
-    const previous = current.current;
+    const el = attached?.current;
+    const previous = root.current;
     const start = el?.selectionStart ?? previous.text.length;
     const replacement = replaceFormRange(previous, start, el?.selectionEnd ?? start, text, images);
-    editRevision.current++;
+    editRevision++;
     flushSync(() => commit(replacement.draft));
     el?.focus();
     el?.setSelectionRange(replacement.caret, replacement.caret);
     return replacement;
   };
   const locateImage = (number: number) => {
-    const owners = new Set<DraftRef>([current]);
+    const owners = new Set<DraftRef>([root]);
     for (const owner of owners) {
       for (const image of owner.current.images) {
         if (image.number === number) return { owner, image };
-        const displaced = displacedSelections.current.get(image.number);
+        const displaced = displacedSelections.get(image.number);
         if (displaced) owners.add(displaced);
       }
     }
@@ -120,11 +123,11 @@ export function useFormImageDraft(
       content.text,
       content.images,
     ).draft;
-    if (owner !== current) {
+    if (owner !== root) {
       owner.current = next;
       return;
     }
-    const el = textarea.current;
+    const el = attached?.current;
     const startCaret = el?.selectionStart ?? end;
     const endCaret = el?.selectionEnd ?? end;
     const direction = el?.selectionDirection;
@@ -145,9 +148,9 @@ export function useFormImageDraft(
     }
   };
   const remove = (number: number) => {
-    if (sending.current) return;
-    editRevision.current++;
-    uploads.current.get(number)?.abort();
+    if (sending) return;
+    editRevision++;
+    uploads.get(number)?.abort();
     replaceImage(number, emptyFormDraft());
   };
   const changeStage = (number: number, stage: DraftImage['stage'], attachmentId?: string) => {
@@ -162,11 +165,16 @@ export function useFormImageDraft(
     };
     commit(next, owner);
   };
-  const upload = async (number: number, lifetime: AbortSignal) => {
+  const upload = async (number: number) => {
     const item = locateImage(number)?.image;
-    if (!item || lifetime.aborted || !projectId || uploads.current.has(number)) return;
+    if (!item || lifetime.aborted || !projectId || uploads.has(number)) return;
+    // Validation can finish after the view left. Only a reattached owner may start another upload.
+    if (!attached || !socket.connected) {
+      changeStage(number, 'failed');
+      return;
+    }
     const controller = new AbortController();
-    uploads.current.set(number, controller);
+    uploads.set(number, controller);
     changeStage(number, 'uploading');
     try {
       const id = await uploadSessionImage(
@@ -186,21 +194,20 @@ export function useFormImageDraft(
         });
       }
     } finally {
-      uploads.current.delete(number);
+      uploads.delete(number);
     }
   };
   const paste = (files: ClipboardFilePaste, validation: Promise<ClipboardImageReadResult>) => {
-    const lifetime = scope.current?.signal;
-    if (sending.current || !lifetime || lifetime.aborted) return;
-    const before = current.current;
+    if (sending || lifetime.aborted) return;
+    const before = root.current;
     const selection = [
-      textarea.current?.selectionStart ?? before.text.length,
-      textarea.current?.selectionEnd ?? before.text.length,
+      attached?.current?.selectionStart ?? before.text.length,
+      attached?.current?.selectionEnd ?? before.text.length,
     ] as const;
-    const direction = textarea.current?.selectionDirection;
+    const direction = attached?.current?.selectionDirection;
     let labels = '';
     const added = files.files.map((file) => {
-      const number = ++counter.current;
+      const number = ++counter;
       const image: DraftImage = { number, file, stage: 'checking', start: labels.length };
       labels += imageLabel(number);
       return image;
@@ -219,21 +226,21 @@ export function useFormImageDraft(
       originalStart = selection[0] - start;
       originalEndMargin = end - selection[1];
       if (displaced.current.images.length) {
-        for (const image of added) displacedSelections.current.set(image.number, displaced);
+        for (const image of added) displacedSelections.set(image.number, displaced);
       }
     }
-    const revision = editRevision.current;
+    const revision = editRevision;
     const stage = async () => {
       const result = await validation;
       if (lifetime.aborted) return;
       const valid = new Set(result.images.map((image) => image.file));
-      for (const image of added) displacedSelections.current.delete(image.number);
+      for (const image of added) displacedSelections.delete(image.number);
       if (!valid.size) {
         const [anchor, ...others] = added.filter((image) => locateImage(image.number));
         for (const image of others.reverse()) replaceImage(image.number, emptyFormDraft());
         if (anchor) {
           const selection =
-            editRevision.current === revision
+            editRevision === revision
               ? {
                   start: originalStart,
                   end: displaced.current.text.length - originalEndMargin,
@@ -245,11 +252,11 @@ export function useFormImageDraft(
       } else {
         for (const image of added) {
           if (!valid.has(image.file)) replaceImage(image.number, emptyFormDraft());
-          else await upload(image.number, lifetime);
+          else await upload(image.number);
         }
       }
       if (lifetime.aborted) return;
-      const ready = current.current.images.filter(
+      const ready = root.current.images.filter(
         (image) => added.some((item) => item.number === image.number) && image.stage === 'ready',
       ).length;
       const details = [
@@ -258,14 +265,13 @@ export function useFormImageDraft(
       ];
       toast({ title: 'Clipboard images', description: details.join(' ') });
     };
-    tail.current = tail.current.then(stage, stage);
+    tail = tail.then(stage, stage);
   };
   const send = async (subscribed: boolean, writer: boolean) => {
-    const previous = sending.current;
-    const lifetime = scope.current?.signal;
+    const source = attached;
+    const previous = sending;
     if (
       !projectId ||
-      !lifetime ||
       lifetime.aborted ||
       !socket.connected ||
       !subscribed ||
@@ -276,7 +282,7 @@ export function useFormImageDraft(
       updateAttempt({ ...previous, state: 'inspect' });
       return;
     }
-    const batch = current.current;
+    const batch = root.current;
     if (!batch.images.length || batch.images.some((i) => i.stage !== 'ready')) return;
     const input: FormSendInput = previous
       ? { ...previous.input, resume: true }
@@ -304,7 +310,7 @@ export function useFormImageDraft(
           resolve(error ? null : ack),
         );
     }).catch(() => null);
-    if (lifetime.aborted || sending.current !== active) return;
+    if (lifetime.aborted || sending !== active) return;
     const parsed = FormSendAckSchema.safeParse(raw);
     const ack = parsed.success && parsed.data.sendId === input.sendId ? parsed.data : null;
     if (
@@ -324,7 +330,8 @@ export function useFormImageDraft(
         title: 'Draft sent',
         description: `Terminal acknowledged ${ack.acknowledgedImages} ${ack.acknowledgedImages === 1 ? 'image' : 'images'}.`,
       });
-      textarea.current?.focus();
+      if (source && source === attached && source.current?.form?.contains(document.activeElement))
+        source.current.focus();
     } else if (ack.status === 'rejected' && ack.confirmedSegments === 0) {
       updateAttempt(null);
       toast({
@@ -343,38 +350,149 @@ export function useFormImageDraft(
   };
 
   return {
-    draft,
-    attempt,
+    getSnapshot: () => snapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    attach: (next: RefObject<HTMLTextAreaElement> | null) => {
+      attached = next;
+    },
+    dispose: () => {
+      attached = null;
+      scope.abort();
+      for (const upload of uploads.values()) upload.abort();
+      uploads.clear();
+      displacedSelections.clear();
+    },
     paste,
     send,
     remove,
     edit: () => {
-      if (sending.current?.state === 'retryable' && sending.current.confirmed === 0)
-        updateAttempt(null);
+      if (sending?.state === 'retryable' && sending.confirmed === 0) updateAttempt(null);
     },
     retryUpload: (number: number) => {
-      if (scope.current && !sending.current) void upload(number, scope.current.signal);
+      if (!lifetime.aborted && !sending) void upload(number);
     },
     clear: () => {
       commit(emptyFormDraft());
       updateAttempt(null);
     },
     insertText: (text: string) => {
-      if (sending.current) return false;
+      if (sending) return false;
       replaceSelection(text);
       return true;
     },
     changeText: (el: HTMLTextAreaElement, selection?: FormEditSelection) => {
-      if (sending.current || (!selection && el.value === current.current.text)) return;
-      editRevision.current++;
-      const next = editFormText(current.current, el.value, el.selectionStart, selection);
-      for (const image of current.current.images)
+      if (sending || (!selection && el.value === root.current.text)) return;
+      editRevision++;
+      const next = editFormText(root.current, el.value, el.selectionStart, selection);
+      for (const image of root.current.images)
         if (!next.draft.images.some((i) => i.number === image.number))
-          uploads.current.get(image.number)?.abort();
+          uploads.get(image.number)?.abort();
       if (el.value !== next.draft.text || el.selectionStart !== next.caret) {
         flushSync(() => commit(next.draft));
         el.setSelectionRange(next.caret, next.caret);
       } else commit(next.draft);
+    },
+  };
+}
+
+type Form = ReturnType<typeof createForm>;
+interface SavedForm {
+  owner: string;
+  lifetimeId: string;
+  form: Form;
+}
+
+export const TerminalDrafts = createContext<Map<string, SavedForm> | null>(null);
+
+export function useTerminalDraftCache() {
+  const [cache] = useState(() => new Map<string, SavedForm>());
+  useEffect(
+    () => () => {
+      for (const entry of cache.values()) entry.form.dispose();
+      cache.clear();
+    },
+    [cache],
+  );
+  return cache;
+}
+
+export function useFormImageDraft(
+  textarea: RefObject<HTMLTextAreaElement>,
+  sessionId: string,
+  projectId: string | null | undefined,
+  projectBackend: BackendId,
+  socket: Socket,
+  fetchFn: FetchFn,
+  socketTarget: 'project' | 'home',
+  agentId?: string | null,
+) {
+  // Login terminals share the layout but never participate in project window handoffs.
+  const drafts = useContext(TerminalDrafts);
+  const cache = socketTarget === 'project' ? drafts : null;
+  const owner = JSON.stringify([projectBackend, projectId, agentId]);
+  const [form, setForm] = useState(() => createForm(sessionId, projectId, socket, fetchFn));
+  const [waiting, setWaiting] = useState(Boolean(cache));
+  const lifetime = useRef<string | null>();
+  const active = useRef(form);
+  const fetchRef = useRef(fetchFn);
+  fetchRef.current = fetchFn;
+
+  useLayoutEffect(() => {
+    const next = createForm(sessionId, projectId, socket, fetchRef.current);
+    next.attach(textarea);
+    lifetime.current = undefined;
+    active.current = next;
+    setForm(next);
+    // Even an empty form can be minimized before the first subscription completes.
+    setWaiting(Boolean(cache));
+    return () => {
+      const model = active.current;
+      model.attach(null);
+      const { draft, attempt } = model.getSnapshot();
+      if (cache && lifetime.current && (draft.text || draft.images.length || attempt)) {
+        cache.get(sessionId)?.form.dispose();
+        cache.set(sessionId, { owner, lifetimeId: lifetime.current, form: model });
+      } else model.dispose();
+    };
+  }, [cache, owner, projectId, sessionId, socket, textarea]);
+
+  const subscribed = (lifetimeId?: string) => {
+    const saved = cache?.get(sessionId);
+    cache?.delete(sessionId);
+    const restore = saved && lifetimeId && saved.lifetimeId === lifetimeId && saved.owner === owner;
+    if (saved && !restore) saved.form.dispose();
+    const replaced =
+      lifetime.current !== undefined && (!lifetimeId || lifetime.current !== lifetimeId);
+    if (restore || replaced) {
+      active.current.dispose();
+      const model = restore ? saved.form : createForm(sessionId, projectId, socket, fetchFn);
+      active.current = model;
+      model.attach(textarea);
+      setForm(model);
+    }
+    // Legacy acknowledgements allow local input but cannot own a saved draft.
+    lifetime.current = lifetimeId ?? null;
+    setWaiting(false);
+  };
+  const snapshot = useSyncExternalStore(form.subscribe, form.getSnapshot);
+  return {
+    ...form,
+    ...snapshot,
+    waiting,
+    subscribed,
+    retire: () => {
+      lifetime.current = null;
+      active.current.dispose();
+      active.current.clear();
+      setWaiting(true);
+    },
+    disconnect: () => {
+      if (lifetime.current !== undefined) setWaiting(true);
     },
   };
 }

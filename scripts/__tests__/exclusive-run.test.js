@@ -46,7 +46,7 @@ describe("exclusive command process integration", () => {
       ],
       {
         env: { ...env, ...envOverrides },
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [options.mode ? "pipe" : "ignore", "pipe", "pipe"],
         detached: true,
         cwd,
       },
@@ -445,6 +445,195 @@ describe("exclusive command process integration", () => {
     expect(exists(join(root, "unlocked"))).toBe(false);
   });
 
+  describe("scheduled commands", () => {
+    const { openTestCapacity } = require("../lib/test-capacity");
+    const Database = require("better-sqlite3");
+    const scheduled = (code, options, overrides) =>
+      launch("full-tests", code, { mode: "exclusive", ...options }, overrides);
+    const queued = (child) =>
+      until(() => child.errors.includes("waiting for capacity"));
+    const database = () => new Database(join(root, "full-tests.sqlite"));
+    function reservations() {
+      const db = database();
+      try {
+        return db.prepare("SELECT pid, pgid FROM jobs ORDER BY id").all();
+      } finally {
+        db.close();
+      }
+    }
+
+    beforeEach(() => {
+      openTestCapacity(root).close();
+    });
+
+    afterEach(() => {
+      for (const { pgid } of reservations()) {
+        if (pgid && alive(-pgid)) process.kill(-pgid, "SIGKILL");
+      }
+    });
+
+    it.each(["SIGKILL", "SIGTERM"])(
+      "keeps the gate shut when the owner receives %s before publication",
+      async (signal) => {
+        const gate = join(root, "gate");
+        const started = join(root, "started");
+        const child = scheduled(
+          fileCode(started),
+          {},
+          { QUEUE_TEST_PAUSE_GATE: gate },
+        );
+        await until(
+          () => exists(gate + ".pid") && fs.statSync(gate + ".pid").size > 0,
+        );
+        const pid = Number(fs.readFileSync(gate + ".pid", "utf8"));
+        expect(alive(-pid)).toBe(true);
+        expect(reservations()).toEqual([{ pid: child.pid, pgid: null }]);
+        child.kill(signal);
+        if (signal === "SIGTERM") touch(gate);
+        const result = await child.result;
+        if (signal === "SIGKILL") expect(result.signal).toBe(signal);
+        else expect(result.code).toBe(143);
+        await until(() => !alive(-pid));
+        expect(exists(started)).toBe(false);
+        expect((await scheduled("process.exit(7)").result).code).toBe(7);
+        expect(reservations()).toEqual([]);
+      },
+    );
+
+    it("closes the gate and releases its claim if group publication rolls back", async () => {
+      const started = join(root, "started");
+      const db = database();
+      try {
+        db.exec(`CREATE TRIGGER reject_group AFTER UPDATE OF pgid ON jobs
+          BEGIN SELECT RAISE(ABORT, 'publication failed'); END`);
+        const child = scheduled(fileCode(started));
+        expect((await child.result).code).toBe(1);
+        expect(child.errors).toContain("publication failed");
+        expect(exists(started)).toBe(false);
+        expect(reservations()).toEqual([]);
+      } finally {
+        db.close();
+      }
+    });
+
+    it("keeps a dead owner's surviving grandchild charged and serializes reclaimers", async () => {
+      const ready = join(root, "ready");
+      const stop = join(root, "stop");
+      const child = scheduled(`
+        require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(holdCode(ready, stop))}], { stdio: "ignore" }).unref();
+      `);
+      await until(() => exists(ready));
+      const [{ pgid }] = reservations();
+      await until(() => !alive(pgid));
+      expect(alive(-pgid)).toBe(true);
+      child.kill("SIGKILL");
+      expect((await child.result).signal).toBe("SIGKILL");
+      const starts = [join(root, "one"), join(root, "two")];
+      const finish = join(root, "finish");
+      const peers = starts.map((start) => scheduled(holdCode(start, finish)));
+      await Promise.all(peers.map(queued));
+      expect(starts.some(exists)).toBe(false);
+      touch(stop);
+      await until(() => starts.some(exists));
+      expect(reservations().filter((job) => job.pgid)).toHaveLength(1);
+      expect(starts.filter(exists)).toHaveLength(1);
+      touch(finish);
+      for (const peer of peers) expect((await peer.result).code).toBe(0);
+      expect(starts.every(exists)).toBe(true);
+      expect(reservations()).toEqual([]);
+    });
+
+    it.each(["SIGINT", "SIGTERM", "SIGHUP"])(
+      "holds capacity while the command handles %s and removes a cancelled waiter",
+      async (signal) => {
+        const ready = join(root, "ready");
+        const received = join(root, "received");
+        const stop = join(root, "stop");
+        const started = join(root, "started");
+        const child =
+          scheduled(`process.on('${signal}', () => { ${fileCode(received)} });
+          ${holdCode(ready, stop)}`);
+        await until(() => exists(ready));
+        const active = reservations();
+        child.kill(signal);
+        await until(() => exists(received));
+        const waiter = scheduled(fileCode(started), {
+          mode: "shared",
+          pollMs: 2000,
+        });
+        await queued(waiter);
+        waiter.kill("SIGINT");
+        expect((await waiter.result).code).toBe(130);
+        expect(exists(started)).toBe(false);
+        expect(reservations()).toEqual(active);
+        touch(stop);
+        expect((await child.result).code).toBe(128 + constants.signals[signal]);
+        expect(reservations()).toEqual([]);
+      },
+    );
+
+    it("preserves stdin, PATH, literal arguments, stderr and the command status", async () => {
+      const literal = "literal $HOME ; $(exit 3) --";
+      const child = scheduled("", {
+        command: "node",
+        args: [
+          "-e",
+          `
+          const input = require("node:fs").readFileSync(0, "utf8");
+          process.stdout.write(input + process.argv[1]);
+          process.stderr.write("diagnostic");
+          process.exitCode = 17;
+        `,
+          literal,
+        ],
+      });
+      child.stdin.end("hello ");
+      expect((await child.result).code).toBe(17);
+      expect(child.output).toBe("hello " + literal);
+      expect(child.errors).toBe("diagnostic");
+      expect(reservations()).toEqual([]);
+    });
+
+    it("uses the default search path only when PATH is omitted", async () => {
+      const options = { command: "true", args: [], lockRoot: root };
+      const omitted = scheduled("", { ...options, env: { LANG: "C" } });
+      expect((await omitted.result).code).toBe(0);
+      const configured = scheduled("", { ...options, env: { PATH: root } });
+      expect((await configured.result).code).toBe(1);
+      expect(configured.errors).toMatch(/cannot start "true".*ENOENT/);
+      expect(reservations()).toEqual([]);
+    });
+
+    it.each(["executable", "interpreter"])(
+      "reports a missing %s, releases capacity and preserves the next command's signal",
+      async (missing) => {
+        const command = "devchain-no-such-test-command";
+        if (missing === "interpreter") {
+          fs.writeFileSync(
+            join(root, command),
+            "#!/devchain-nonexistent-interpreter\n",
+            {
+              mode: 0o700,
+            },
+          );
+        }
+        const child = scheduled("", {
+          command,
+          env: { PATH: root },
+          lockRoot: root,
+        });
+        expect((await child.result).code).toBe(1);
+        expect(child.errors).toMatch(
+          /^Queue "full-tests".*devchain-no-such-test-command.*ENOENT\n$/,
+        );
+        expect(reservations()).toEqual([]);
+        const retry = scheduled("process.kill(process.pid, 'SIGTERM')");
+        expect((await retry.result).code).toBe(143);
+        expect(reservations()).toEqual([]);
+      },
+    );
+  });
+
   const userScope =
     process.platform === "linux" &&
     spawnSync(
@@ -461,13 +650,13 @@ describe("exclusive command process integration", () => {
       { stdio: "ignore" },
     ).status === 0;
 
-  (userScope ? it : it.skip)(
-    "runs the command in its own user scope with literal arguments",
-    async () => {
+  (userScope ? it : it.skip).each([{ unlocked: true }, { mode: "exclusive" }])(
+    "runs %j in its own user scope with literal arguments",
+    async (options) => {
       const report = join(root, "report.json");
       const literal = "literal ${HOME} $$ \\$x";
       const child = launch("scoped", "", {
-        unlocked: true,
+        ...options,
         args: [
           "-e",
           `const fs = require('node:fs');

@@ -8,7 +8,7 @@ are set.
 
 | Variable                         | Meaning                                                                                                  |
 | -------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `DOCKER_IMPORT_TARGET_URL`       | HTTPS URL of the target harness, e.g. `https://192.168.1.100:3100`                                       |
+| `DOCKER_IMPORT_TARGET_URL`       | HTTPS URL of the target harness, e.g. `https://<target-host>:3100`                                       |
 | `DOCKER_IMPORT_TARGET_SSH`       | `user@host` for the agent's commands on the VM (`docker compose up`, `docker start`, `psql`)             |
 | `DOCKER_IMPORT_THROTTLE_SECONDS` | Duration of the throttled image load and archive PUT; default 310 (above the 300 s header/body timeouts) |
 
@@ -94,7 +94,15 @@ rm -rf /tmp/dc-import-target
 sudo chgrp docker /var/run/docker.sock
 ```
 
-A VM that had Docker installed only for this run is purged as in
-`docker-target-cleanup.sh` (without its tmpfs step): purge the five packages,
-remove `/var/lib/docker`, `/var/lib/containerd`, the Docker apt source and
-keyring, and compare `dpkg-query` against the list taken before the install.
+A VM that had Docker installed only for this run is purged. Run this only when
+the engine holds no containers, volumes or custom networks:
+
+```sh
+sudo systemctl stop docker.service docker.socket containerd.service
+sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get purge -y \
+  docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo rm -rf -- /var/lib/docker /var/lib/containerd
+sudo rm -f -- /etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc
+```
+
+Then compare `dpkg-query` against the list taken before the install.

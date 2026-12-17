@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
 import { getDefaultFilterId, getFilterById } from '@/ui/lib/saved-filters';
+import { readTrackSelection, saveTrackSelection, type TrackDetails } from '@/ui/lib/tracks';
+import { useTrackRoute } from '@/ui/hooks/useTrackRoute';
 import {
+  ParamKeyMap,
   parseBoardFilters,
   serializeBoardFilters,
   type BoardFilterParams,
@@ -9,6 +11,7 @@ import {
 
 const CANONICALIZED_LONG_KEYS = [
   'archived',
+  'track',
   'status',
   'parent',
   'agent',
@@ -19,7 +22,9 @@ const CANONICALIZED_LONG_KEYS = [
 ] as const;
 
 export interface UseBoardRouteStateOptions {
+  admitted?: () => boolean;
   selectedProjectId: string | null | undefined;
+  confirmedTracks?: TrackDetails[];
 }
 
 export interface BoardRouteState {
@@ -28,6 +33,7 @@ export interface BoardRouteState {
   toggleStatus: (statusId: string, statusIds: readonly string[]) => void;
   clearStatuses: () => void;
   setArchivedVisible: (showArchived: boolean) => void;
+  setTrack: (track: string, replace?: boolean) => void;
   setParent: (parentId: string | null) => void;
   setView: (view: 'kanban' | 'list') => void;
   setPage: (page: number) => void;
@@ -39,85 +45,94 @@ function statusKey(statuses: readonly string[] | undefined): string {
   return statuses ? [...statuses].sort().join(',') : '';
 }
 
+function resolveBoardEntry(params: URLSearchParams, projectId: string, resolved: boolean) {
+  const filters = parseBoardFilters(params);
+  // All tracks has no tr. Its history entry must not reapply the tab selection on Back.
+  if (resolved || filters.parent || params.has(ParamKeyMap.track) || params.has('track'))
+    return filters;
+  const track = readTrackSelection(projectId);
+  if (!params.size) {
+    const defaultId = getDefaultFilterId(projectId);
+    const saved = defaultId ? getFilterById(projectId, defaultId) : null;
+    const defaults = saved ? parseBoardFilters(new URLSearchParams(saved.qs)) : {};
+    return { ...defaults, track: track ?? defaults.track };
+  }
+  return track ? { ...filters, track } : filters;
+}
+
+function boardSearch(filters: BoardFilterParams, params: URLSearchParams) {
+  const extra = new URLSearchParams(params);
+  for (const [long, short] of Object.entries(ParamKeyMap)) {
+    extra.delete(long);
+    extra.delete(short);
+  }
+  return [serializeBoardFilters(filters), extra.toString()].filter(Boolean).join('&');
+}
+
 export function useBoardRouteState({
+  admitted,
   selectedProjectId,
+  confirmedTracks,
 }: UseBoardRouteStateOptions): BoardRouteState {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const appliedDefaultsRef = useRef<Set<string>>(new Set());
-  const lastAutoAppliedRef = useRef<{ projectId: string; search: string } | null>(null);
-  const filters = useMemo(() => parseBoardFilters(location.search), [location.search]);
-  const previousStatusKeyRef = useRef(statusKey(filters.status));
+  const { params, search, entry, switching, setSearch } = useTrackRoute(selectedProjectId);
+  const resolved = !!entry?.board;
+  const filters = useMemo(
+    () => (selectedProjectId ? resolveBoardEntry(params, selectedProjectId, resolved) : {}),
+    [params, resolved, selectedProjectId],
+  );
+  const previousStatus = useRef<{ projectId: string; key: string }>();
 
   const navigateWithFilters = useCallback(
     (nextFilters: BoardFilterParams, replace: boolean): void => {
-      const queryString = serializeBoardFilters(nextFilters);
-      navigate(
-        { pathname: location.pathname, search: queryString ? `?${queryString}` : '' },
-        { replace },
-      );
+      if (admitted && !admitted()) return;
+      setSearch(boardSearch(nextFilters, params), replace, { board: 'filters' });
     },
-    [location.pathname, navigate],
+    [admitted, params, setSearch],
   );
 
   useEffect(() => {
-    if (!selectedProjectId || appliedDefaultsRef.current.has(selectedProjectId)) return;
-
-    const isCarryover =
-      lastAutoAppliedRef.current !== null &&
-      lastAutoAppliedRef.current.projectId !== selectedProjectId &&
-      lastAutoAppliedRef.current.search === location.search;
-
-    if (location.search !== '' && !isCarryover) {
-      appliedDefaultsRef.current.add(selectedProjectId);
+    if (!selectedProjectId || (admitted && !admitted())) return;
+    const previous = previousStatus.current;
+    const key = statusKey(filters.status);
+    previousStatus.current = { projectId: selectedProjectId, key };
+    if (
+      previous?.projectId === selectedProjectId &&
+      previous.key !== key &&
+      (filters.page ?? 1) > 1
+    ) {
+      navigateWithFilters({ ...filters, page: undefined }, true);
       return;
     }
-
-    const defaultId = getDefaultFilterId(selectedProjectId);
-    const savedFilter = defaultId ? getFilterById(selectedProjectId, defaultId) : null;
-    const normalized = savedFilter
-      ? serializeBoardFilters(parseBoardFilters(new URLSearchParams(savedFilter.qs)))
-      : '';
-
-    if (normalized) {
-      const search = `?${normalized}`;
-      navigate({ pathname: location.pathname, search }, { replace: true });
-      lastAutoAppliedRef.current = { projectId: selectedProjectId, search };
-    } else if (isCarryover) {
-      navigate({ pathname: location.pathname, search: '' }, { replace: true });
-      lastAutoAppliedRef.current = null;
+    const canonical = CANONICALIZED_LONG_KEYS.some((key) => params.has(key));
+    const restore = !resolved && (entry || filters.track || filters.parent || !params.size);
+    if (!switching && !restore && !canonical) return;
+    const next =
+      switching || canonical || !params.size || filters.track
+        ? boardSearch(filters, params)
+        : search.slice(1);
+    if (switching || restore || next !== search.slice(1)) {
+      setSearch(next, true, { board: params.size ? 'filters' : 'default' });
     }
-
-    appliedDefaultsRef.current.add(selectedProjectId);
-  }, [location.pathname, location.search, navigate, selectedProjectId]);
+  }, [
+    admitted,
+    entry,
+    filters,
+    navigateWithFilters,
+    params,
+    resolved,
+    search,
+    selectedProjectId,
+    setSearch,
+    switching,
+  ]);
 
   useEffect(() => {
-    const currentStatusKey = statusKey(filters.status);
-    if (
-      previousStatusKeyRef.current !== currentStatusKey &&
-      filters.page !== undefined &&
-      filters.page > 1
-    ) {
-      const nextFilters = { ...filters };
-      delete nextFilters.page;
-      navigateWithFilters(nextFilters, true);
+    const track = filters.track;
+    if (!selectedProjectId || !track || (admitted && !admitted())) return;
+    if (track === 'main' || confirmedTracks?.some(({ id }) => id === track)) {
+      saveTrackSelection(selectedProjectId, track);
     }
-    previousStatusKeyRef.current = currentStatusKey;
-  }, [filters, navigateWithFilters]);
-
-  useEffect(() => {
-    const searchParams = new URLSearchParams(location.search);
-    if (!CANONICALIZED_LONG_KEYS.some((key) => searchParams.has(key))) return;
-
-    const canonical = serializeBoardFilters(parseBoardFilters(location.search));
-    const current = location.search.startsWith('?') ? location.search.slice(1) : location.search;
-    if (canonical !== current) {
-      navigate(
-        { pathname: location.pathname, search: canonical ? `?${canonical}` : '' },
-        { replace: true },
-      );
-    }
-  }, [location.key, location.pathname, location.search, navigate]);
+  }, [admitted, confirmedTracks, filters.track, selectedProjectId]);
 
   const toggleStatus = useCallback(
     (statusId: string, statusIds: readonly string[]): void => {
@@ -159,6 +174,16 @@ export function useBoardRouteState({
       };
       delete nextFilters.page;
       navigateWithFilters(nextFilters, true);
+    },
+    [filters, navigateWithFilters],
+  );
+
+  const setTrack = useCallback(
+    (track: string, replace = false): void => {
+      const nextFilters = { ...filters, track };
+      delete nextFilters.parent;
+      delete nextFilters.page;
+      navigateWithFilters(nextFilters, replace);
     },
     [filters, navigateWithFilters],
   );
@@ -215,6 +240,7 @@ export function useBoardRouteState({
     toggleStatus,
     clearStatuses,
     setArchivedVisible,
+    setTrack,
     setParent,
     setView,
     setPage,

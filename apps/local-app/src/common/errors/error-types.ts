@@ -13,7 +13,10 @@ export class AppError extends Error {
 }
 
 export class NotFoundError extends AppError {
-  constructor(resource: string, identifier?: string) {
+  constructor(
+    public readonly resource: string,
+    identifier?: string,
+  ) {
     super(
       `${resource}${identifier ? ` with identifier ${identifier}` : ''} not found`,
       'not_found',
@@ -267,6 +270,13 @@ export class SkillSourceAlwaysEnabledError extends AppError {
 export class ProjectFrozenError extends AppError {
   constructor(public readonly projectId: string) {
     super('Project is frozen for a remote handoff.', 'PROJECT_FROZEN', 423, { projectId });
+  }
+}
+
+/** A project delete is running; it admits only its own session stops and writes. */
+export class ProjectBeingDeletedError extends AppError {
+  constructor(public readonly projectId: string) {
+    super('Project is being deleted.', 'PROJECT_BEING_DELETED', 409, { projectId });
   }
 }
 

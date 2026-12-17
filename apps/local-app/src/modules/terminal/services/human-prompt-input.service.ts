@@ -11,7 +11,7 @@ import {
 } from './human-prompt-state.service';
 
 export type PromptInput =
-  | { kind: 'text'; characterCount?: number }
+  | { kind: 'text'; characterCount?: number; signal?: AbortSignal }
   | { kind: 'paste' }
   | { kind: 'image-paste'; signal?: AbortSignal }
   | { kind: 'form-send'; submitted: () => boolean; signal?: AbortSignal }
@@ -19,6 +19,7 @@ export type PromptInput =
   | {
       kind: 'control';
       tmuxKey: string;
+      signal?: AbortSignal;
       expectedGeneration: number | null;
       providerName?: string | null;
     };
@@ -49,9 +50,18 @@ export class HumanPromptInputService {
     write: () => Promise<T>,
   ): Promise<T> {
     const { tmuxSessionName } = session;
+    session.disposedSignal?.throwIfAborted();
+    const terminal = this.humanPromptState.captureTerminalInput(tmuxSessionName);
     if (input.kind === 'control') {
+      input.signal?.throwIfAborted();
       session.signalInput();
-      const value = await write();
+      const value = input.signal
+        ? await this.writeTty(tmuxSessionName, input.expectedGeneration, input.signal, write)
+        : await write();
+      terminal.signal.throwIfAborted();
+      session.disposedSignal?.throwIfAborted();
+      // Restores can reuse both the tmux name and the draft generation.
+      input.signal?.throwIfAborted();
       if (input.expectedGeneration !== null) {
         await this.publishIfAccepted(
           session,
@@ -63,13 +73,15 @@ export class HumanPromptInputService {
                 input.tmuxKey,
                 input.providerName,
               ),
+          { lifetime: input.signal },
         );
       }
       return value;
     }
 
     const imageInput = input.kind === 'image-paste' || input.kind === 'form-send';
-    const signal = imageInput ? input.signal : undefined;
+    const retired = () => terminal.signal.aborted || session.disposedSignal?.aborted;
+    const signal = imageInput || input.kind === 'text' ? input.signal : undefined;
     signal?.throwIfAborted();
     const imageStartsDraft =
       imageInput && this.humanPromptState.getState(tmuxSessionName).phase !== 'draft_active';
@@ -83,12 +95,22 @@ export class HumanPromptInputService {
       const activation = this.publish(session, state, signal);
       await (signal ? waitWithSignal(activation, signal) : activation);
       signal?.throwIfAborted();
+      terminal.signal.throwIfAborted();
+      session.disposedSignal?.throwIfAborted();
       session.signalInput();
-      value = await write();
+      value =
+        input.kind === 'text' && signal
+          ? await this.writeTty(tmuxSessionName, state.generation, signal, write)
+          : await write();
+      if (input.kind === 'text') signal?.throwIfAborted();
+      if (!imageInput) {
+        terminal.signal.throwIfAborted();
+        session.disposedSignal?.throwIfAborted();
+      }
     } catch (error) {
       // Image delivery returns an explicit uncertain outcome once a write is possible.
       // A rejection here can therefore release just this unexecuted reservation.
-      if (imageInput && !session.disposedSignal?.aborted) {
+      if (imageInput && !retired()) {
         this.humanPromptState.confirmPromptTextWritten(tmuxSessionName, state.generation);
         if (imageStartsDraft)
           await this.publishIfAccepted(
@@ -99,31 +121,52 @@ export class HumanPromptInputService {
               false,
               'unwritten',
             ),
-            signal,
+            { receipt: signal },
           );
       }
       throw error;
     }
+    // A completed image or form write keeps its receipt. A restored session
+    // can reuse both the name and generation, but owns a different draft.
+    if (imageInput && retired()) return value;
     this.humanPromptState.confirmPromptTextWritten(tmuxSessionName, state.generation);
     if (input.kind === 'submit-text' || (input.kind === 'form-send' && input.submitted())) {
       await this.publishIfAccepted(
         session,
         this.humanPromptState.transitionToAwaiting(tmuxSessionName, state.generation),
-        signal,
+        { receipt: signal },
       );
     }
     return value;
   }
 
+  private async writeTty<T>(
+    tmuxSessionName: string,
+    generation: number | null,
+    lifetime: AbortSignal,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await write();
+    } catch (error) {
+      // tmux may have applied the key before its reply was lost.
+      if (!lifetime.aborted && generation !== null) {
+        this.humanPromptState.forgetDraftClearEvidence(tmuxSessionName, generation);
+      }
+      throw error;
+    }
+  }
+
   private async publishIfAccepted(
     session: PromptInputSession,
     result: PromptAwaitingTransitionResult | PromptControlInputResult,
-    signal?: AbortSignal,
+    { lifetime, receipt }: { lifetime?: AbortSignal; receipt?: AbortSignal },
   ): Promise<void> {
     if (!result.accepted) return;
-    const published = this.publish(session, result.state);
+    // Disposal cancels queued listener work. A lost form or image receipt only ends the wait.
+    const published = this.publish(session, result.state, lifetime);
+    const signal = lifetime ?? receipt;
     if (!signal) return published;
-    // The state transition must reach listeners even if the client stops waiting for its receipt.
     try {
       await waitWithSignal(published, signal);
     } catch (error) {

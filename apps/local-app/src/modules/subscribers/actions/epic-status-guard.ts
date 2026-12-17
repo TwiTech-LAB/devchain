@@ -1,5 +1,6 @@
 import type { Status } from '../../storage/models/domain.models';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
+import type { SingleTrackScope } from '../../storage/models/track-scope';
 import type { ActionInputDefinition, ActionResult } from './action.interface';
 import { compareText } from './family-agent-targets';
 
@@ -27,7 +28,7 @@ export const statusGuardInput: ActionInputDefinition = {
   allowedSources: ['custom'],
   required: false,
   description:
-    'Optional: select statuses. When any visible epic in this project is in one of these statuses, the action skips and changes nothing. A label that matches no status in this project fails the action and changes nothing.',
+    'Optional: select statuses. When any visible epic in the track of the event (Main for an event without a track) is in one of these statuses, the action skips and changes nothing. Epics in other tracks do not count. A label that matches no status in this project fails the action and changes nothing.',
 };
 
 /**
@@ -64,7 +65,9 @@ export function findUnknownLabels(labels: string[], options: Array<{ value: stri
 
 /**
  * Resolve the user-selected status labels against the project's statuses and
- * count visible epics per matched status. Labels are not unique per project
+ * count visible epics per matched status inside `trackScope` only. Callers
+ * pass the scope they also use to resolve targets. Statuses are project-wide;
+ * epics are not. Labels are not unique per project
  * (only project + position is), so one label can match several status rows.
  * Counting must go through listProjectEpics with excludeMcpHidden so epics in
  * hidden statuses — and all their descendants — do not block the guard;
@@ -74,6 +77,7 @@ export function findUnknownLabels(labels: string[], options: Array<{ value: stri
 export async function resolveStatusGuard(
   storage: StatusGuardStorage,
   projectId: string,
+  trackScope: SingleTrackScope,
   raw: unknown,
 ): Promise<StatusGuardResult> {
   const labels = parseStatusLabels(raw);
@@ -99,6 +103,7 @@ export async function resolveStatusGuard(
       // Only `total` is read; limit 0 skips the row fetch and tag batch.
       const result = await storage.listProjectEpics(projectId, {
         statusId: status.id,
+        trackScope,
         excludeMcpHidden: true,
         limit: 0,
         offset: 0,
@@ -111,8 +116,12 @@ export async function resolveStatusGuard(
   return { ok: true, blocking };
 }
 
+function countBlocking(blocking: BlockingStatus[]): number {
+  return blocking.reduce((sum, entry) => sum + entry.count, 0);
+}
+
 export function describeBlocking(blocking: BlockingStatus[]): string {
-  const total = blocking.reduce((sum, entry) => sum + entry.count, 0);
+  const total = countBlocking(blocking);
   const labels = [...new Set(blocking.map((entry) => entry.label))];
   return `Skipped: ${total} epic(s) still in ${labels.join(', ')}`;
 }
@@ -127,5 +136,7 @@ export function skippedResult(blocking: BlockingStatus[]): ActionResult {
     message: describeBlocking(blocking),
     data: { skipped: true, blocking },
     retryable: false,
+    skipReason: 'epic_status',
+    skipCount: countBlocking(blocking),
   };
 }

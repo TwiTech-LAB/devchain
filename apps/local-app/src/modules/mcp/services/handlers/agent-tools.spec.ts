@@ -37,7 +37,7 @@ function makeAgentCtx(): AgentSessionContext {
       status: 'active',
       startedAt: '2024-01-01T00:00:00Z',
     },
-    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID },
+    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID, trackId: null },
     project: { id: PROJECT_ID, name: 'Test Project', rootPath: '/tmp/test' },
   };
 }
@@ -176,6 +176,7 @@ describe('agent-tools handlers', () => {
         id: '00000000-0000-0000-0000-000000000099',
         name: 'Agent-B',
         projectId: PROJECT_ID,
+        trackId: null,
       };
       (ctx.resolveSessionContext as jest.Mock).mockResolvedValue({
         success: true,
@@ -192,7 +193,7 @@ describe('agent-tools handlers', () => {
 
       expect(result.success).toBe(true);
       expect(dataOf<GetAgentByNameResponse>(result).agent.name).toBe(AGENT_NAME);
-      expect(ctx.storage.getAgentByName).toHaveBeenCalledWith(PROJECT_ID, AGENT_NAME, {
+      expect(ctx.storage.getAgentByName).toHaveBeenCalledWith(PROJECT_ID, AGENT_NAME, 'main', {
         excludeDisabled: true,
       });
       expect(dataOf<GetAgentByNameResponse>(result).agent.profile).toEqual({
@@ -347,6 +348,7 @@ describe('agent-tools handlers', () => {
         'epic-03',
       );
       expect(ctx.storage.listAssignedEpics).toHaveBeenCalledWith(PROJECT_ID, {
+        agentScope: 'main',
         agentName: AGENT_NAME,
         excludeMcpHidden: true,
         limit: 100,

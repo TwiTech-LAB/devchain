@@ -2,12 +2,28 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { parseAntigravityJsonl, parseAntigravitySteps } from './antigravity-jsonl.parser';
+import { readTurnSteps } from '../adapters/utils/turn-steps';
 
 function step(obj: Record<string, unknown>): string {
   return JSON.stringify(obj);
 }
 
 describe('parseAntigravitySteps', () => {
+  // Raw planner steps exercise the same mapper used for the stored transcript.
+  it.each([
+    { name: 'mcp_review_lookup', args: { path: '/work/private.txt' } },
+    {
+      name: 'call_mcp_tool',
+      args: { ServerName: 'review', ToolName: 'lookup', Arguments: { path: '/work/private.txt' } },
+    },
+  ])('labels an Antigravity $name call without using its arguments', ({ name, args }) => {
+    const { messages } = parseAntigravitySteps(
+      [step({ step_index: 1, type: 'PLANNER_RESPONSE', tool_calls: [{ name, args }] })],
+      100,
+    );
+    expect(readTurnSteps(messages, 'agy')).toEqual([{ toolCallId: 'agy-tc-1-0', label: name }]);
+  });
+
   it('maps USER_INPUT to a user message, unwrapping <USER_REQUEST>', () => {
     const { messages } = parseAntigravitySteps(
       [

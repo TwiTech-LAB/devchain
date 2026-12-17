@@ -19,7 +19,7 @@ import {
   REALTIME_BROADCASTER,
   type RealtimeBroadcaster,
 } from '../../realtime/ports/realtime-broadcaster.port';
-import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
+import { STORAGE_SERVICE, type RemoteStorage } from '../../storage/interfaces/storage.interface';
 import type {
   Remote,
   RemoteOperation,
@@ -124,6 +124,12 @@ describe('remote operations between two instances', () => {
         return [id, folder ? { type: folder.type, paused: folder.paused } : null];
       }),
     );
+
+  const assignedToVm = (projectId: string) =>
+    home()
+      .app.get<RemoteStorage>(STORAGE_SERVICE)
+      .listOperatorProgressBindings()
+      .some((row) => row.projectId === projectId && row.remoteId === remote.id);
 
   const hostHasProject = (projectId: string) =>
     Boolean(instances.host.sqlite.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId));
@@ -280,6 +286,7 @@ describe('remote operations between two instances', () => {
         'claude_instructions',
         'docker_preflight',
         'stop_home_sessions',
+        'release_tracks',
         'docker_stop_home',
         'wait_time_batches',
         'freeze_home',
@@ -295,6 +302,7 @@ describe('remote operations between two instances', () => {
         'integrations_push',
         'thaw_host',
         'thaw_lanes',
+        'materialize_tracks',
         'start_live_sync',
       ]);
       // A Connect without Docker items skips only the Docker steps.
@@ -514,6 +522,7 @@ describe('remote operations between two instances', () => {
       ).toEqual({ frozen_at: null });
       expect(home().app.get(RemoteLiveSyncService).isRunning('A')).toBe(true);
       expect(bindingEvents.map((event) => event.state)).toEqual(['detaching', 'remote']);
+      expect(assignedToVm('A')).toBe(true);
     });
 
     it('brings host edits and detach-only rows back, releases the host copy and unbinds', async () => {
@@ -638,6 +647,7 @@ describe('remote operations between two instances', () => {
     await waitForState(started.id, 'failed');
     expect(hostHasProject('C')).toBe(true);
     expect(bindingRow('C')?.state).toBe('attaching');
+    expect(assignedToVm('C')).toBe(false);
 
     const cancel = await api(home(), 'POST', `/api/remotes/operations/${started.id}/cancel`);
 
@@ -860,7 +870,9 @@ describe('remote operations between two instances', () => {
     expect(hostHasProject('E')).toBe(true);
     expect(bindingRow('E')?.state).toBe('remote');
     expect(home().app.get(ProjectFreezeService).isFrozen('E')).toBe(true);
-    expect(bindingEvents.map((event) => event.state)).toEqual(['attaching', 'remote']);
+    // Other connected projects can publish cursor updates during restart.
+    const resumed = bindingEvents.filter((event) => event.projectId === 'E');
+    expect(resumed.map((event) => event.state)).toEqual(['attaching', 'remote']);
   }, 30_000);
 
   describe('a detach takes over a failed attach that already bound the project', () => {
@@ -917,6 +929,7 @@ describe('remote operations between two instances', () => {
       });
       expect(done.details.forcedLoss).toMatchObject({ hostCursor: importCursor });
       expect(bindingRow('F')).toBeUndefined();
+      expect(assignedToVm('F')).toBe(false);
       expect((await putStatus('F', 'Home again')).status).toBe(200);
 
       // No rollback ran: the host copy, with the host's work, is still there.
@@ -935,6 +948,7 @@ describe('remote operations between two instances', () => {
         preflight: 'done',
         freeze_host: 'done',
         stop_host_sessions: 'done',
+        release_tracks: 'done',
         docker_stop_host: 'done',
         wait_time_batches: 'done',
         final_pull: 'done',
@@ -944,6 +958,7 @@ describe('remote operations between two instances', () => {
         host_release: 'done',
         unbind: 'done',
         thaw_home: 'done',
+        materialize_tracks: 'done',
         thaw_lanes: 'done',
       });
       const { body: superseded } = await api(home(), 'GET', `/api/remotes/operations/${failed.id}`);
@@ -1002,6 +1017,7 @@ describe('remote operations between two instances', () => {
       preflight: 'done',
       freeze_host: 'skipped',
       stop_host_sessions: 'skipped',
+      release_tracks: 'skipped',
       docker_stop_host: 'skipped',
       wait_time_batches: 'skipped',
       final_pull: 'skipped',
@@ -1011,6 +1027,7 @@ describe('remote operations between two instances', () => {
       host_release: 'skipped',
       unbind: 'done',
       thaw_home: 'done',
+      materialize_tracks: 'done',
       thaw_lanes: 'done',
     });
     expect(done.details.forcedLoss).toEqual({

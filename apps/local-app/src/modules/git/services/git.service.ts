@@ -5,7 +5,14 @@ import { join, resolve, relative, isAbsolute } from 'path';
 import { STORAGE_SERVICE, type ProjectStorage } from '../../storage/interfaces/storage.interface';
 import { createLogger } from '../../../common/logging/logger';
 import { NotFoundError, ValidationError, IOError } from '../../../common/errors/error-types';
-import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
+import {
+  resolveAgentWorkingFolder,
+  type WorkingFolderStorage,
+} from '../../storage/models/agent-working-folder';
+import {
+  inheritableEnv,
+  ProcessExecutor,
+} from '../../terminal/services/process-executor/process-executor.port';
 
 const logger = createLogger('GitService');
 
@@ -55,6 +62,12 @@ export interface ChangedFile {
 /** Filter for working tree changes */
 export type WorkingTreeFilter = 'all' | 'staged' | 'unstaged';
 
+interface WorkingTreeReadOptions {
+  rootPath: string;
+  env?: Record<string, string>;
+  failOnError: boolean;
+}
+
 /** Working tree changes grouped by type */
 export interface WorkingTreeChanges {
   staged: ChangedFile[];
@@ -88,13 +101,12 @@ export interface WorkingTreeData {
 @Injectable()
 export class GitService {
   constructor(
-    @Inject(STORAGE_SERVICE) private readonly storage: ProjectStorage,
+    @Inject(STORAGE_SERVICE) private readonly storage: ProjectStorage & WorkingFolderStorage,
     private readonly executor: ProcessExecutor,
   ) {}
 
   /**
-   * Execute a git command in the project's root directory.
-   * Ensures the project exists and has a .git directory.
+   * Execute a git command in the project root or a resolved checkout.
    *
    * @param projectId - Project ID to execute command in
    * @param args - Git command arguments
@@ -106,7 +118,12 @@ export class GitService {
   private async execGit(
     projectId: string,
     args: string[],
-    options?: { maxBuffer?: number; allowNonZero?: boolean; rootPath?: string },
+    options?: {
+      maxBuffer?: number;
+      allowNonZero?: boolean;
+      rootPath?: string;
+      env?: Record<string, string>;
+    },
   ): Promise<string> {
     // Use provided rootPath or resolve from storage
     const rootPath = options?.rootPath ?? (await this.storage.getProject(projectId)).rootPath;
@@ -121,9 +138,20 @@ export class GitService {
     }
 
     const result = await this.executor.run({
-      argv: ['git', ...args],
+      // File lists and patch headers must agree on UTF-8 names and the viewer expects a/ and b/.
+      argv: [
+        'git',
+        '-c',
+        'core.quotePath=false',
+        '-c',
+        'diff.noprefix=false',
+        '-c',
+        'diff.mnemonicPrefix=false',
+        ...args,
+      ],
       mode: 'pipe',
       cwd: rootPath,
+      env: options?.env,
       outputLimits: { maxBytes: options?.maxBuffer ?? MAX_BUFFER },
     });
 
@@ -289,63 +317,7 @@ export class GitService {
       this.execGit(projectId, ['diff', '--name-status', baseSha, headSha]),
     ]);
 
-    // Parse numstat: additions, deletions, path (tab-separated)
-    const stats = new Map<string, { additions: number; deletions: number }>();
-    if (numstatOutput.trim()) {
-      for (const line of numstatOutput.trim().split(/\r?\n/).filter(Boolean)) {
-        const [add, del, ...pathParts] = line.split('\t');
-        const path = pathParts.join('\t'); // Handle paths with tabs
-        stats.set(path, {
-          additions: add === '-' ? 0 : parseInt(add, 10),
-          deletions: del === '-' ? 0 : parseInt(del, 10),
-        });
-      }
-    }
-
-    // Parse name-status: status, path (and optionally old path for renames)
-    const files: ChangedFile[] = [];
-    if (statusOutput.trim()) {
-      for (const line of statusOutput.trim().split(/\r?\n/).filter(Boolean)) {
-        const parts = line.split('\t');
-        const statusCode = parts[0];
-        const path = parts.length > 2 ? parts[2] : parts[1]; // New path for renames
-        const oldPath = parts.length > 2 ? parts[1] : undefined;
-
-        let status: ChangedFile['status'];
-        switch (statusCode[0]) {
-          case 'A':
-            status = 'added';
-            break;
-          case 'M':
-            status = 'modified';
-            break;
-          case 'D':
-            status = 'deleted';
-            break;
-          case 'R':
-            status = 'renamed';
-            break;
-          case 'C':
-            status = 'copied';
-            break;
-          default:
-            status = 'modified';
-        }
-
-        const fileStats = stats.get(path) ??
-          stats.get(oldPath ?? '') ?? { additions: 0, deletions: 0 };
-
-        files.push({
-          path,
-          status,
-          additions: fileStats.additions,
-          deletions: fileStats.deletions,
-          ...(oldPath && { oldPath }),
-        });
-      }
-    }
-
-    return files;
+    return this.parseChangedFiles(numstatOutput, statusOutput);
   }
 
   /**
@@ -492,7 +464,7 @@ export class GitService {
     // Parse numstat: additions, deletions, path (tab-separated)
     const stats = new Map<string, { additions: number; deletions: number }>();
     if (numstatOutput.trim()) {
-      for (const line of numstatOutput.trim().split(/\r?\n/).filter(Boolean)) {
+      for (const line of numstatOutput.split(/\r?\n/).filter(Boolean)) {
         const [add, del, ...pathParts] = line.split('\t');
         const path = pathParts.join('\t'); // Handle paths with tabs
         stats.set(path, {
@@ -505,7 +477,7 @@ export class GitService {
     // Parse name-status: status, path (and optionally old path for renames)
     const files: ChangedFile[] = [];
     if (statusOutput.trim()) {
-      for (const line of statusOutput.trim().split(/\r?\n/).filter(Boolean)) {
+      for (const line of statusOutput.split(/\r?\n/).filter(Boolean)) {
         const parts = line.split('\t');
         const statusCode = parts[0];
         const path = parts.length > 2 ? parts[2] : parts[1]; // New path for renames
@@ -602,9 +574,7 @@ export class GitService {
           ['ls-files', '--others', '--exclude-standard'],
           { rootPath },
         );
-        result.untracked = untrackedOutput.trim()
-          ? untrackedOutput.trim().split(/\r?\n/).filter(Boolean)
-          : [];
+        result.untracked = untrackedOutput.split(/\r?\n/).filter(Boolean);
       } catch (error) {
         logger.warn({ error, projectId }, 'Failed to get untracked files');
       }
@@ -625,9 +595,15 @@ export class GitService {
   async getWorkingTreeData(
     projectId: string,
     filter: WorkingTreeFilter = 'all',
+    trackId?: string,
   ): Promise<WorkingTreeData> {
     const project = await this.storage.getProject(projectId);
-    const rootPath = project.rootPath;
+    const options: WorkingTreeReadOptions = {
+      rootPath: await resolveAgentWorkingFolder(this.storage, project, trackId),
+      // Polling must not lock the index while an agent stages or commits changes.
+      env: { ...inheritableEnv(process.env), GIT_OPTIONAL_LOCKS: '0' },
+      failOnError: trackId != null,
+    };
 
     const changes: WorkingTreeChanges = {
       staged: [],
@@ -639,36 +615,38 @@ export class GitService {
     let untrackedTotal = 0;
     let untrackedProcessed = 0;
 
-    // Get staged changes and diff (pass rootPath to avoid storage lookups)
+    // Get staged changes and diff
     if (filter === 'all' || filter === 'staged') {
       try {
         const [stagedNumstat, stagedStatus, stagedDiff] = await Promise.all([
-          this.execGit(projectId, ['diff', '--cached', '--numstat'], { rootPath }),
-          this.execGit(projectId, ['diff', '--cached', '--name-status'], { rootPath }),
-          this.execGit(projectId, ['diff', '--cached'], { rootPath }),
+          this.execGit(projectId, ['diff', '--cached', '--numstat'], options),
+          this.execGit(projectId, ['diff', '--cached', '--name-status'], options),
+          this.execGit(projectId, ['diff', '--cached'], options),
         ]);
         changes.staged = this.parseChangedFiles(stagedNumstat, stagedStatus);
         if (stagedDiff.trim()) {
           diffs.push(stagedDiff);
         }
       } catch (error) {
+        if (options.failOnError) throw error;
         logger.warn({ error, projectId }, 'Failed to get staged changes');
       }
     }
 
-    // Get unstaged changes and diff (pass rootPath to avoid storage lookups)
+    // Get unstaged changes and diff
     if (filter === 'all' || filter === 'unstaged') {
       try {
         const [unstagedNumstat, unstagedStatus, unstagedDiff] = await Promise.all([
-          this.execGit(projectId, ['diff', '--numstat'], { rootPath }),
-          this.execGit(projectId, ['diff', '--name-status'], { rootPath }),
-          this.execGit(projectId, ['diff'], { rootPath }),
+          this.execGit(projectId, ['diff', '--numstat'], options),
+          this.execGit(projectId, ['diff', '--name-status'], options),
+          this.execGit(projectId, ['diff'], options),
         ]);
         changes.unstaged = this.parseChangedFiles(unstagedNumstat, unstagedStatus);
         if (unstagedDiff.trim()) {
           diffs.push(unstagedDiff);
         }
       } catch (error) {
+        if (options.failOnError) throw error;
         logger.warn({ error, projectId }, 'Failed to get unstaged changes');
       }
     }
@@ -679,11 +657,9 @@ export class GitService {
         const untrackedOutput = await this.execGit(
           projectId,
           ['ls-files', '--others', '--exclude-standard'],
-          { rootPath },
+          options,
         );
-        const untrackedFiles = untrackedOutput.trim()
-          ? untrackedOutput.trim().split(/\r?\n/).filter(Boolean)
-          : [];
+        const untrackedFiles = untrackedOutput.split(/\r?\n/).filter(Boolean);
 
         // Set untracked file list for changes
         changes.untracked = untrackedFiles;
@@ -692,7 +668,7 @@ export class GitService {
         if (untrackedFiles.length > 0) {
           const untrackedResult = await this.getUntrackedFileDiffs(
             projectId,
-            rootPath,
+            options,
             untrackedFiles,
           );
           if (untrackedResult.diffs.length > 0) {
@@ -703,6 +679,7 @@ export class GitService {
           untrackedProcessed = untrackedResult.processed;
         }
       } catch (error) {
+        if (options.failOnError) throw error;
         logger.warn({ error, projectId }, 'Failed to get untracked files');
       }
     }
@@ -760,7 +737,10 @@ export class GitService {
     // Get untracked file diffs (only for 'all' filter)
     if (filter === 'all') {
       try {
-        const untrackedResult = await this.getUntrackedFileDiffs(projectId, rootPath);
+        const untrackedResult = await this.getUntrackedFileDiffs(projectId, {
+          rootPath,
+          failOnError: false,
+        });
         if (untrackedResult.diffs.length > 0) {
           diffs.push(...untrackedResult.diffs);
         }
@@ -786,27 +766,23 @@ export class GitService {
    * Includes guardrails for binary files, large files, and max file count.
    *
    * @param projectId - Project ID
-   * @param rootPath - Project root path
    * @param untrackedFiles - Optional pre-fetched list of untracked files (avoids duplicate git call)
    */
   private async getUntrackedFileDiffs(
     projectId: string,
-    rootPath: string,
+    options: WorkingTreeReadOptions,
     untrackedFiles?: string[],
   ): Promise<{ diffs: string[]; capped: boolean; total: number; processed: number }> {
+    const { rootPath } = options;
     // Use provided list or fetch from git
     if (!untrackedFiles) {
       const untrackedOutput = await this.execGit(
         projectId,
         ['ls-files', '--others', '--exclude-standard'],
-        { rootPath },
+        options,
       );
 
-      if (!untrackedOutput.trim()) {
-        return { diffs: [], capped: false, total: 0, processed: 0 };
-      }
-
-      untrackedFiles = untrackedOutput.trim().split(/\r?\n/).filter(Boolean);
+      untrackedFiles = untrackedOutput.split(/\r?\n/).filter(Boolean);
     }
 
     if (untrackedFiles.length === 0) {
@@ -845,7 +821,7 @@ export class GitService {
         }
 
         // Check if file is binary using git's detection (pass rootPath to avoid storage lookup)
-        const isBinary = await this.isFileBinary(projectId, relativePath, rootPath);
+        const isBinary = await this.isFileBinary(projectId, relativePath, options);
         if (isBinary) {
           // Generate a placeholder diff for binary files
           diffs.push(this.generateBinaryFilePlaceholderDiff(relativePath));
@@ -857,13 +833,14 @@ export class GitService {
         const diff = await this.execGit(
           projectId,
           ['diff', '--no-index', '--', '/dev/null', relativePath],
-          { allowNonZero: true, rootPath },
+          { ...options, allowNonZero: true },
         );
 
         if (diff.trim()) {
           diffs.push(diff);
         }
       } catch (error) {
+        if (options.failOnError) throw error;
         logger.warn({ error, projectId, filePath }, 'Failed to generate diff for untracked file');
       }
     }
@@ -875,23 +852,23 @@ export class GitService {
    * Check if a file is binary using git's detection.
    * @param projectId - Project ID
    * @param relativePath - Relative path to the file
-   * @param rootPath - Pre-resolved root path to avoid storage lookup in loops
    */
   private async isFileBinary(
     projectId: string,
     relativePath: string,
-    rootPath: string,
+    options: WorkingTreeReadOptions,
   ): Promise<boolean> {
     try {
       // Use git diff to check - it will output "Binary files differ" for binary files
       const output = await this.execGit(
         projectId,
         ['diff', '--no-index', '--numstat', '--', '/dev/null', relativePath],
-        { allowNonZero: true, rootPath },
+        { ...options, allowNonZero: true },
       );
       // Binary files show as "-\t-\t" in numstat output
       return output.startsWith('-\t-\t');
-    } catch {
+    } catch (error) {
+      if (options.failOnError) throw error;
       // If we can't determine, assume text
       return false;
     }

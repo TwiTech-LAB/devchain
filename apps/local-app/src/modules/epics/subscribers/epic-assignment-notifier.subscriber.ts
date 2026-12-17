@@ -17,6 +17,7 @@ import { renderTemplate } from '../../../common/template/handlebars-renderer';
 import type { EpicUpdatedEventPayload } from '../../events/catalog/epic.updated';
 import type { EpicCreatedEventPayload } from '../../events/catalog/epic.created';
 import type {
+  AssignmentIdentity,
   DeliveryOutcome,
   RecipientResult,
 } from '../../agent-message-delivery/dtos/delivery.types';
@@ -80,14 +81,8 @@ export class EpicAssignmentNotifierSubscriber {
       return;
     }
 
-    // Skip self-assignment (agent created epic assigned to themselves)
-    if (payload.actor?.type === 'agent' && payload.actor.id === payload.agentId) {
-      this.logger.debug(
-        { actorId: payload.actor.id, epicId: payload.epicId },
-        'Skipping notification: agent created epic assigned to itself',
-      );
-      return;
-    }
+    const recipientIds = this.resolveCreatedRecipients(payload);
+    if (!recipientIds.length) return;
 
     const metadata = getEventMetadata(payload);
     const eventId = metadata?.id;
@@ -95,14 +90,7 @@ export class EpicAssignmentNotifierSubscriber {
     const startedAt = new Date().toISOString();
 
     try {
-      // Resolve actor (assigner) name for template placeholder
-      const assignerName = await this.resolveActorName(payload.actor);
-
-      const recipientIds = this.resolveCreatedRecipients(payload);
-      if (recipientIds.length === 0) {
-        return;
-      }
-
+      const { name, assignment } = await this.resolveAssigner(payload, eventId);
       const teamCtx = await this.resolveTeamTemplateContext(payload.agentId, payload.projectId);
 
       const template = this.settingsService.getEpicAssignedTemplate();
@@ -118,7 +106,7 @@ export class EpicAssignmentNotifierSubscriber {
           epic_title: payload.epicTitle ?? payload.title,
           epic_status: epicStatus,
           project_name: payload.projectName ?? payload.projectId,
-          assigner_name: assignerName ?? 'System',
+          assigner_name: name ?? 'System',
           ...teamCtx,
         },
         LEGACY_VARIABLES,
@@ -132,6 +120,7 @@ export class EpicAssignmentNotifierSubscriber {
           source: 'epic.created',
           projectId: payload.projectId,
           senderName: 'System',
+          ...(assignment && { assignment }),
         },
         { submitKeys: ['Enter'] },
       );
@@ -177,14 +166,8 @@ export class EpicAssignmentNotifierSubscriber {
       return;
     }
 
-    // Skip self-assignment (agent assigned epic to themselves)
-    if (payload.actor?.type === 'agent' && payload.actor.id === newAgentId) {
-      this.logger.debug(
-        { actorId: payload.actor.id, epicId: payload.epicId },
-        'Skipping notification: agent assigned epic to itself',
-      );
-      return;
-    }
+    const recipientIds = this.resolveUpdatedRecipients(payload, newAgentId);
+    if (!recipientIds.length) return;
 
     const metadata = getEventMetadata(payload);
     const eventId = metadata?.id;
@@ -193,14 +176,7 @@ export class EpicAssignmentNotifierSubscriber {
 
     try {
       const [agentName, projectName, epicTitle] = await this.resolveNames(payload, newAgentId);
-      // Resolve actor (assigner) name for template placeholder
-      const assignerName = await this.resolveActorName(payload.actor);
-
-      const recipientIds = this.resolveUpdatedRecipients(payload, newAgentId);
-      if (recipientIds.length === 0) {
-        return;
-      }
-
+      const { name, assignment } = await this.resolveAssigner(payload, eventId);
       const teamCtx = await this.resolveTeamTemplateContext(newAgentId, payload.projectId);
 
       const template = this.settingsService.getEpicAssignedTemplate();
@@ -216,7 +192,7 @@ export class EpicAssignmentNotifierSubscriber {
           epic_title: epicTitle ?? payload.epicId,
           epic_status: epicStatus,
           project_name: projectName ?? payload.projectId,
-          assigner_name: assignerName ?? 'System',
+          assigner_name: name ?? 'System',
           ...teamCtx,
         },
         LEGACY_VARIABLES,
@@ -230,6 +206,7 @@ export class EpicAssignmentNotifierSubscriber {
           source: 'epic.assigned', // Keep for UX continuity
           projectId: payload.projectId,
           senderName: 'System',
+          ...(assignment && { assignment }),
         },
         { submitKeys: ['Enter'] },
       );
@@ -435,46 +412,41 @@ export class EpicAssignmentNotifierSubscriber {
     }
   }
 
-  /**
-   * Resolves the name of the actor who triggered the event.
-   * @param actor - Actor from event payload
-   * @returns Actor name, or null if not found/unavailable
-   */
-  private async resolveActorName(
-    actor: { type: 'agent' | 'guest'; id: string } | null | undefined,
-  ): Promise<string | null> {
-    if (!actor) {
-      return null;
-    }
-
+  private async resolveAssigner(
+    { actor, projectId, epicId }: EpicCreatedEventPayload | EpicUpdatedEventPayload,
+    eventId?: string,
+  ): Promise<{ name?: string; assignment?: AssignmentIdentity }> {
     try {
-      if (actor.type === 'agent') {
-        const agent = await this.storage.getAgent(actor.id);
-        return agent.name;
-      } else if (actor.type === 'guest') {
-        const guest = await this.storage.getGuest(actor.id);
-        return guest.name;
-      }
+      if (actor?.type === 'guest') return { name: (await this.storage.getGuest(actor.id)).name };
+      if (actor?.type !== 'agent') return {};
+      const agent = await this.storage.getAgent(actor.id);
+      if (agent.id !== actor.id || agent.projectId !== projectId) return {};
+      return {
+        name: agent.name,
+        assignment: { projectId, epicId, assignerAgentId: agent.id, eventId },
+      };
     } catch {
-      // Actor lookup failed - return null
-      return null;
+      return {};
     }
-
-    return null;
   }
 
   private resolveCreatedRecipients(payload: EpicCreatedEventPayload): string[] {
     return this.uniqueRecipientIds(
       payload.assignmentRecipientIds ?? (payload.agentId ? [payload.agentId] : []),
+      payload.actor,
     );
   }
 
   private resolveUpdatedRecipients(payload: EpicUpdatedEventPayload, agentId: string): string[] {
-    return this.uniqueRecipientIds(payload.recipientIds ?? [agentId]);
+    return this.uniqueRecipientIds(payload.recipientIds ?? [agentId], payload.actor);
   }
 
-  private uniqueRecipientIds(recipientIds: readonly string[]): string[] {
-    return Array.from(new Set(recipientIds.filter((id) => id.length > 0)));
+  private uniqueRecipientIds(
+    recipientIds: readonly string[],
+    actor: EpicCreatedEventPayload['actor'],
+  ): string[] {
+    const self = actor?.type === 'agent' ? actor.id : undefined;
+    return Array.from(new Set(recipientIds.filter((id) => id.length > 0 && id !== self)));
   }
 
   private async resolveTeamTemplateContext(

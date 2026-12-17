@@ -635,7 +635,7 @@ export function SourcesPopover() {
       <TooltipProvider>
         <Popover open={isPopoverOpen} onOpenChange={setIsPopoverOpen}>
           <PopoverTrigger asChild>
-            <Button type="button" variant="outline" className="gap-2">
+            <Button type="button" variant="outline" className="gap-1 px-2 sm:gap-2 sm:px-4">
               {sourcesLoading ? (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               ) : (
@@ -644,7 +644,11 @@ export function SourcesPopover() {
               {`Sources (${enabledCount}/${totalCount})`}
             </Button>
           </PopoverTrigger>
-          <PopoverContent className="w-96 p-3" align="end">
+          <PopoverContent
+            className="max-h-[var(--radix-popover-content-available-height)] w-96 max-w-[calc(100vw-1rem)] overflow-y-auto"
+            align="end"
+            collisionPadding={8}
+          >
             <div className="space-y-3">
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold">Skill Sources</h3>

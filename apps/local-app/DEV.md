@@ -13,7 +13,7 @@ This runbook covers Local App development modes and app-specific diagnostics. Re
 | NestJS API | `http://127.0.0.1:3000` | REST, MCP, WebSocket, health, Swagger |
 | Vite | `http://127.0.0.1:5175` | React UI, HMR, and proxying to the API |
 
-Use `dev:api` or `dev:ui` when only one side is needed. `vite.config.ts` is canonical for the UI port, proxy routes, and build directory.
+Use `dev:api` or `dev:ui` when only one side is needed. The `dev:ui` script sets `--port 5175` and `--host 127.0.0.1`, which win over `vite.config.ts`. `vite.config.ts` is canonical for proxy routes and the build directory.
 
 ### Built runtime
 
@@ -36,7 +36,7 @@ The default `HOST` is `127.0.0.1`. Keep it for single-machine use. Binding to `0
 | API only | `pnpm --filter local-app dev:api` |
 | UI only | `pnpm --filter local-app dev:ui` |
 | Build | `pnpm --filter local-app build` |
-| Unit/integration/UI aggregate | `pnpm --filter local-app test` |
+| Unit, integration, UI, CLI-helper and Jest e2e aggregate | `pnpm --filter local-app test` |
 | Browser UI | `pnpm --filter local-app test:ui` |
 | Low-memory tests | `pnpm --filter local-app test:lowmem` |
 | Lint | `pnpm --filter local-app lint` |
@@ -47,14 +47,14 @@ The manifest is canonical for the complete command set.
 
 ## Configuration
 
-`src/common/config/env.config.ts` defines runtime config and defaults. Important local values include `HOST`, `PORT`, `LOG_LEVEL`, and `DATABASE_PATH`. Storage is SQLite-only through `LocalStorageService`; no Remote API storage adapter is registered.
+`src/common/config/env.config.ts` defines runtime config and defaults. Important local values include `HOST`, `PORT`, and `LOG_LEVEL`. The database location comes from `DB_PATH` (directory, default `~/.devchain`) and `DB_FILENAME` (default `devchain.db`) in `src/modules/storage/db/db.config.ts`. Storage is SQLite-only through `LocalStorageService`; no Remote API storage adapter is registered.
 
 ## Diagnostics
 
 - Port conflict: inspect with `lsof -nP -iTCP:3000 -sTCP:LISTEN` and `lsof -nP -iTCP:5175 -sTCP:LISTEN`; stop the identified process normally.
 - Blank UI: verify both processes, inspect the browser console, and confirm Vite is serving `127.0.0.1:5175`.
 - Proxy/CORS failure: check `vite.config.ts` proxy routes and the API log; browser API traffic in dev should pass through Vite.
-- Built UI missing: verify `dist/ui/index.html`; `dist/client` is not the current output.
+- Built UI missing: verify `dist/ui/index.html`.
 
 ## Read next
 

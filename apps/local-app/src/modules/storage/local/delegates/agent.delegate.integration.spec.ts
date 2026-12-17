@@ -6,6 +6,7 @@ import { PresetSettingsDelegate } from '../../../settings/local/delegates/preset
 import { TeamsStore } from '../../../teams/storage/teams.store';
 import { AgentNameConflictError } from '../../models/agent-errors';
 import { LocalStorageService } from '../local-storage.service';
+import { createTrackInput } from '../../../../../test/factories/track';
 
 /**
  * Real SQLite with migrations verifies write admission, rollback, and legacy persisted rows.
@@ -83,6 +84,141 @@ describe('Agent storage writes', () => {
     ).disabled;
   }
 
+  function createTrack(slug: string) {
+    return service.createTrack(createTrackInput(projectId, slug));
+  }
+
+  function createTrackAgent(trackId: string, name: string) {
+    return service.createAgent({ projectId, trackId, name, profileId, providerConfigId: configId });
+  }
+
+  it('scopes names and owner reads, guards the track owner, and leaves Main’s owner in place', async () => {
+    const mainOwner = seedAgent('Coder', { owner: true });
+    const track = await createTrack('feature');
+    const owner = await createTrackAgent(track.id, 'Coder');
+    const scope = { trackId: track.id };
+    await service.updateTrack(track.id, { ownerAgentId: owner.id });
+
+    await expect(service.getAgentByName(projectId, 'CODER', 'main')).resolves.toMatchObject({
+      id: mainOwner,
+    });
+    await expect(service.getAgentByName(projectId, ' coder ', scope)).resolves.toMatchObject({
+      id: owner.id,
+    });
+    await expect(createTrackAgent(track.id, ' CODER ')).rejects.toThrow(AgentNameConflictError);
+    await expect(service.hasAgentName(projectId, 'Coder', 'all')).resolves.toBe(true);
+    await expect(service.getAgentByName(projectId, 'Coder', 'all')).rejects.toMatchObject({
+      details: { code: 'AMBIGUOUS_AGENT_NAME' },
+    });
+    await expect(service.updateAgent(owner.id, { isProjectOwner: true })).rejects.toThrow('Main');
+    await expect(service.listProjectOwners([projectId], 'main')).resolves.toMatchObject([
+      { id: mainOwner, isProjectOwner: true },
+    ]);
+    await expect(service.listProjectOwners([projectId], scope)).resolves.toMatchObject([
+      { id: owner.id, isProjectOwner: false },
+    ]);
+    await expect(service.deleteAgent(owner.id, { presets: 'remove' })).rejects.toMatchObject({
+      details: { code: 'AGENT_IS_TRACK_OWNER' },
+    });
+    await expect(service.disableAgent(owner.id)).rejects.toMatchObject({
+      details: { code: 'AGENT_IS_TRACK_OWNER' },
+    });
+  });
+
+  it('lists every project agent when no page size is provided for all tracks', async () => {
+    const track = await createTrack('feature');
+    const insert = sqlite.prepare(
+      'INSERT INTO agents (id, project_id, track_id, profile_id, provider_config_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    for (let i = 0; i < 101; i++) {
+      insert.run(
+        `member-${i}`,
+        projectId,
+        track.id,
+        profileId,
+        configId,
+        `Member ${i}`,
+        'created',
+        'updated',
+      );
+    }
+    seedAgent('Main');
+    const roster = await service.listAgents(projectId, 'all');
+    expect(roster.total).toBe(102);
+    expect(roster.items).toHaveLength(102);
+    expect((await service.listAgents(projectId, 'main')).items.map(({ name }) => name)).toEqual([
+      'Main',
+    ]);
+  });
+
+  it('deletes a track agent’s history instead of moving it outside the track', async () => {
+    const track = await createTrack('feature');
+    const anotherTrack = await createTrack('another');
+    const agent = await createTrackAgent(track.id, 'Coder');
+    seedAgent('Coder');
+    await createTrackAgent(anotherTrack.id, 'Coder');
+    const time = new Date().toISOString();
+    sqlite
+      .prepare(
+        "INSERT INTO sessions (id, agent_id, status, started_at, ended_at, created_at, updated_at) VALUES ('history', ?, 'stopped', ?, ?, ?, ?)",
+      )
+      .run(agent.id, time, time, time, time);
+
+    await service.deleteAgent(agent.id, { presets: 'remove' });
+    expect(
+      sqlite.prepare("SELECT agent_id FROM sessions WHERE id = 'history'").get(),
+    ).toBeUndefined();
+  });
+
+  it('leaves Main preset names unchanged when renaming and deleting a track agent and team', async () => {
+    const track = await createTrack('feature');
+    const agent = await createTrackAgent(track.id, 'Coder');
+    const store = new TeamsStore(drizzle(sqlite));
+    const team = await store.createTeam({
+      projectId,
+      trackId: track.id,
+      name: 'Builders',
+      memberAgentIds: [agent.id],
+    });
+    const saved = [
+      {
+        name: 'Main setup',
+        agentConfigs: [{ agentName: 'Coder', providerConfigName: 'default' }],
+        teamConfigs: [{ teamName: 'Builders', profileSelections: [] }],
+      },
+    ];
+    await presets.setProjectPresets(projectId, saved);
+
+    await service.updateAgent(agent.id, { name: 'Reviewer' });
+    await store.updateTeam(team.id, { name: 'Reviewers' });
+    expect(presets.getProjectPresets(projectId)).toEqual(saved);
+
+    await service.updateAgent(agent.id, { name: 'Coder' });
+    await store.updateTeam(team.id, { name: 'Builders' });
+    await store.deleteTeam(team.id);
+    await service.deleteAgent(agent.id, { presets: 'remove' });
+    expect(presets.getProjectPresets(projectId)).toEqual(saved);
+  });
+
+  // Real SQLite checks that the count and page agree on the disabled-agent predicate.
+  it('reports the full agent total for the same filter as the page', async () => {
+    seedAgent('Coder');
+    seedAgent('Reviewer');
+    seedAgent('Manager');
+    const disabled = seedAgent('Disabled');
+    sqlite.prepare('UPDATE agents SET disabled = 1 WHERE id = ?').run(disabled);
+
+    const page = { limit: 1, offset: 1 };
+    const all = await service.listAgents(projectId, 'main', page);
+    const enabled = await service.listAgents(projectId, 'main', { ...page, excludeDisabled: true });
+
+    expect(all.items).toHaveLength(1);
+    expect(all).toMatchObject({ total: 4, ...page });
+    expect(enabled.items).toHaveLength(1);
+    expect(enabled.items[0].disabled).toBe(false);
+    expect(enabled).toMatchObject({ total: 3, ...page });
+  });
+
   it.each([' coder ', 'CODER', '\u00a0coder\t', 'ÄGENT'])(
     'refuses a second agent with the same normalized key as %j',
     async (name) => {
@@ -99,9 +235,9 @@ describe('Agent storage writes', () => {
       expect(second).toMatchObject({
         reason: { details: { code: 'AGENT_NAME_EXISTS', agentName: name } },
       });
-      expect((await service.listAgents(projectId)).items.map((agent) => agent.name)).toEqual([
-        firstName,
-      ]);
+      expect(
+        (await service.listAgents(projectId, 'main')).items.map((agent) => agent.name),
+      ).toEqual([firstName]);
     },
   );
 

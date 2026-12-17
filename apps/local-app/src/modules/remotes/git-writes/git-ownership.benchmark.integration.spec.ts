@@ -85,7 +85,7 @@ bench('Git ownership timings', () => {
 
   beforeAll(async () => {
     process.env.SYNCTHING_BIN = binary!;
-    g = await startGitOwnership();
+    g = await startGitOwnership({ benchmark: true });
     const client = g.pair.home.app.get(RemoteHostClient);
     const handover = g.pair.home.app.get(HomeGitTransitions);
     timeMethod(client, 'handoverBegin', () => 'begin');

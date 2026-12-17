@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Alert, AlertDescription } from '@/ui/components/ui/alert';
-import { AlertTriangle, Package, Globe } from 'lucide-react';
+import { AlertTriangle, Globe } from 'lucide-react';
 import { RegistryFilters } from './RegistryFilters';
 import { TemplateGrid, TemplateGridSkeleton } from './TemplateGrid';
 import { TemplateDetailDrawer } from './TemplateDetailDrawer';
@@ -99,33 +99,22 @@ export function RegistryPage() {
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      {/* Page Header */}
-      <div className="mb-6 flex-shrink-0">
-        <div className="flex items-center gap-3">
-          <Package className="h-8 w-8 text-primary" />
-          <div>
-            <h1 className="text-2xl font-bold">Template Registry</h1>
-            <p className="text-muted-foreground">Browse and install project templates</p>
-          </div>
-        </div>
-      </div>
-
       {/* Registry Offline Banner */}
       {registryStatus && !registryStatus.available && (
-        <Alert variant="destructive" className="mb-4">
+        <Alert variant="destructive" className="mb-3 shrink-0">
           <AlertTriangle className="h-4 w-4" />
           <AlertDescription>Registry unavailable. Showing cached templates only.</AlertDescription>
         </Alert>
       )}
 
       {/* Downloaded Templates Section */}
-      <div className="mb-8 flex-shrink-0">
+      <div className="mb-3 shrink-0">
         <DownloadedTemplates />
       </div>
 
       {/* Search and Filters - hidden when SHOW_FILTERS is false */}
       {SHOW_FILTERS && (
-        <div className="mb-6">
+        <div className="mb-3">
           <RegistryFilters
             search={search}
             onSearchChange={setSearch}
@@ -136,7 +125,7 @@ export function RegistryPage() {
       )}
 
       {/* Browse Registry Section */}
-      <div className="mb-4 flex-shrink-0">
+      <div className="mb-3 shrink-0">
         <h2 className="flex items-center gap-2 text-lg font-semibold">
           <Globe className="h-5 w-5" />
           Browse Registry

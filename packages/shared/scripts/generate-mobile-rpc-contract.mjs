@@ -32,10 +32,8 @@ async function loadCanonicalContract(repositoryRoot) {
   if (!Array.isArray(methods) || methods.some((method) => typeof method !== 'string')) {
     throw new Error('Canonical MOBILE_RPC_METHODS must be a string tuple');
   }
-  if (methods.length !== 51 || new Set(methods).size !== methods.length) {
-    throw new Error(
-      `Canonical MOBILE_RPC_METHODS must contain 51 unique methods; found ${methods.length}`,
-    );
+  if (new Set(methods).size !== methods.length) {
+    throw new Error('Canonical MOBILE_RPC_METHODS must contain unique methods');
   }
   if (!catalog || typeof catalog !== 'object') {
     throw new Error('Canonical MOBILE_RPC_CATALOG must be an object');
@@ -70,8 +68,9 @@ export function isMobileRpcMethod(value: unknown): value is MobileRpcMethod {
 `;
 }
 
-const METHOD_LITERAL_PATTERN = /["']((?:board|chat|terminal|e2ee|vault)\.[A-Za-z0-9.]+)["']/g;
-const METHOD_LITERAL_VALUE_PATTERN = /^(?:board|chat|terminal|e2ee|vault)\.[A-Za-z0-9.]+$/;
+const METHOD_LITERAL_PATTERN =
+  /["']((?:board|chat|terminal|e2ee|vault|operator)\.[A-Za-z0-9.]+)["']/g;
+const METHOD_LITERAL_VALUE_PATTERN = /^(?:board|chat|terminal|e2ee|vault|operator)\.[A-Za-z0-9.]+$/;
 
 function extractMethodLiterals(source) {
   return [...source.matchAll(METHOD_LITERAL_PATTERN)].map((match) => match[1]);

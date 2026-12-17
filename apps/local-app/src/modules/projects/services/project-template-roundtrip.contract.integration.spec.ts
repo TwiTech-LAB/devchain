@@ -62,6 +62,7 @@ import { PROMPT_TRANSFER_POLICY } from '../../../common/prompt-transfer';
 import { ProjectTemplateUpgradeService } from './project-template-upgrade.service';
 import type { ProjectsService } from './projects.service';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { createTrackInput } from '../../../../test/factories/track';
 
 // ---------------------------------------------------------------------------
 // Test harness: real :memory: SQLite + real storage-backed services.
@@ -93,7 +94,7 @@ function createHarness(): Harness {
 function teamsAdapter(teamsStore: TeamsStore) {
   return {
     listTeams: async (projectId: string, options?: { limit?: number }) => {
-      const result = await teamsStore.listTeams(projectId, options);
+      const result = await teamsStore.listTeams(projectId, 'main', options);
       return {
         ...result,
         items: result.items.map((team) => ({ ...team, teamLeadAgentName: null })),
@@ -733,7 +734,7 @@ async function seedConfiguredUpgradeSource(
   await seedConfiguredUpgradeProviders(h);
   const projectId = await freshProject(h, projectName);
   const imported = await importProjectWithHelper(
-    { projectId, payload: configuredUpgradeSourceTemplate() },
+    { vaultAccess: 'apply', projectId, payload: configuredUpgradeSourceTemplate() },
     importDeps(h) as never,
   );
   expect(imported).toMatchObject({ success: true });
@@ -741,9 +742,9 @@ async function seedConfiguredUpgradeSource(
 
   const statuses = await h.storage.listStatuses(projectId, { limit: 100, offset: 0 });
   const legacyStatus = statuses.items.find((status) => status.label === 'Legacy');
-  const worker = (await h.storage.listAgents(projectId, { limit: 100, offset: 0 })).items.find(
-    (agent) => agent.name === 'Worker',
-  );
+  const worker = (
+    await h.storage.listAgents(projectId, 'main', { limit: 100, offset: 0 })
+  ).items.find((agent) => agent.name === 'Worker');
   if (!legacyStatus || !worker) {
     throw new Error('Configured upgrade source fixture failed to seed');
   }
@@ -793,6 +794,7 @@ function createRealStorageUpgradeService(
   let importCalls = 0;
   let lastUpgradeImportResult: unknown;
   const projectsFacade = {
+    hasTracks: (id: string) => h.storage.listTracksSync(id).length > 0,
     captureSnapshotEpicAssignments: captureSnapshotAssignments(h),
     exportProject: (id: string, exportOptions?: Parameters<typeof exportProjectWithHelper>[1]) =>
       exportProjectWithHelper(id, exportOptions, exportDeps(h)),
@@ -964,9 +966,12 @@ async function seedPlanningProject(h: Harness) {
   await seedConfiguredUpgradeProviders(h);
   const projectId = await freshProject(h, 'Preserved Planning');
   expect(
-    await importProjectWithHelper({ projectId, payload: source }, importDeps(h) as never),
+    await importProjectWithHelper(
+      { vaultAccess: 'apply', projectId, payload: source },
+      importDeps(h) as never,
+    ),
   ).toMatchObject({ success: true });
-  const worker = await h.storage.getAgentByName(projectId, 'Local Specialist');
+  const worker = await h.storage.getAgentByName(projectId, 'Local Specialist', 'main');
   const [status] = (await h.storage.listStatuses(projectId)).items;
   const epic = await h.storage.createEpicForProject(projectId, {
     title: 'Local planning work',
@@ -1014,8 +1019,12 @@ async function applyPreservation(
   >,
 ) {
   return operation === 'import'
-    ? importProjectWithHelper({ projectId, payload: target, ...controls }, importDeps(h) as never)
+    ? importProjectWithHelper(
+        { vaultAccess: 'apply', projectId, payload: target, ...controls },
+        importDeps(h) as never,
+      )
     : createRealStorageUpgradeService(h, target).service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...controls,
@@ -1037,6 +1046,31 @@ describe('template round-trip contract safety net (real storage)', () => {
     h.sqlite.close();
   });
 
+  it('refuses replace import with an active track before changing any project records', async () => {
+    const projectId = await freshProject(h, 'Track project');
+    const track = await h.storage.createTrack(
+      createTrackInput(projectId, 'feature', { name: 'Feature' }),
+    );
+    const before = await h.storage.listStatuses(projectId);
+
+    await expect(
+      importProjectWithHelper(
+        {
+          projectId,
+          vaultAccess: 'apply',
+          payload: allSectionsTemplate(),
+        },
+        importDeps(h) as never,
+      ),
+    ).resolves.toMatchObject({
+      success: false,
+      code: 'TRACKS_EXIST',
+      mutationStarted: false,
+    });
+    expect(await h.storage.getTrack(track.id)).toEqual(track);
+    expect(await h.storage.listStatuses(projectId)).toEqual(before);
+  });
+
   it('refuses replace import before changing project data when the auto-clean map is unreadable', async () => {
     const projectId = await freshProject(h, 'Unreadable import settings');
     const [originalStatus] = (await h.storage.listStatuses(projectId)).items;
@@ -1051,6 +1085,7 @@ describe('template round-trip contract safety net (real storage)', () => {
     await expect(
       importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId,
           payload: {
             statuses: [{ label: 'New Archive', color: '#000000', position: 0 }],
@@ -1088,6 +1123,7 @@ describe('template round-trip contract safety net (real storage)', () => {
     await expect(
       importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId,
           payload: {
             ...template,
@@ -1104,7 +1140,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       [sameName.name, 'name-session', 'failed'],
       [droppedAgent.name, 'removed-session', 'failed'],
     ] as const) {
-      const agent = await h.storage.getAgentByName(projectId, name);
+      const agent = await h.storage.getAgentByName(projectId, name, 'main');
       insertSession(h, { id, agentId: agent.id, status });
     }
 
@@ -1112,6 +1148,7 @@ describe('template round-trip contract safety net (real storage)', () => {
     await expect(
       importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId,
           payload: {
             ...template,
@@ -1126,8 +1163,8 @@ describe('template round-trip contract safety net (real storage)', () => {
       sessionPreservation: { preservedCount: 2, removedCount: 1 },
     });
 
-    const newBrainstormer = await h.storage.getAgentByName(projectId, brainstormer.name);
-    const newReviewer = await h.storage.getAgentByName(projectId, sameName.name);
+    const newBrainstormer = await h.storage.getAgentByName(projectId, brainstormer.name, 'main');
+    const newReviewer = await h.storage.getAgentByName(projectId, sameName.name, 'main');
     expect(h.sqlite.prepare('SELECT id, agent_id FROM sessions ORDER BY id').all()).toEqual([
       { id: 'family-session', agent_id: newBrainstormer.id },
       { id: 'name-session', agent_id: newReviewer.id },
@@ -1152,7 +1189,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       ).id;
 
     await expect(
-      importProjectWithHelper({ projectId, payload }, importDeps(h) as never),
+      importProjectWithHelper({ vaultAccess: 'apply', projectId, payload }, importDeps(h) as never),
     ).resolves.toMatchObject({ success: true });
     const oldAgentId = blankAgentId();
     insertSession(h, { id: 'blank-session', agentId: oldAgentId });
@@ -1172,7 +1209,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
     await expect(
       importProjectWithHelper(
-        { projectId, payload, preserveTeamSetup: {} },
+        { vaultAccess: 'apply', projectId, payload, preserveTeamSetup: {} },
         importDeps(h) as never,
       ),
     ).resolves.toMatchObject({
@@ -1197,6 +1234,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       const projectA = await freshProject(h, 'Project A');
       const importA = await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId: projectA,
           payload: {
             ...allSectionsTemplate(),
@@ -1214,7 +1252,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       // Import exportA into a fresh project B, then export again.
       const projectB = await freshProject(h, 'Project B');
       const importB = await importProjectWithHelper(
-        { projectId: projectB, payload: exportA },
+        { vaultAccess: 'apply', projectId: projectB, payload: exportA },
         importDeps(h) as never,
       );
       expect(importB).toMatchObject({ success: true });
@@ -1234,7 +1272,12 @@ describe('template round-trip contract safety net (real storage)', () => {
       expect(normalizeExport(exportB)).toEqual(normalizeExport(exportA));
 
       const createResult = (await createFromTemplateWithHelper(
-        { name: 'Project C', rootPath: '/tmp/project-c', slug: 'roundtrip-all' },
+        {
+          vaultAccess: 'apply',
+          name: 'Project C',
+          rootPath: '/tmp/project-c',
+          slug: 'roundtrip-all',
+        },
         createDeps(h, exportA) as never,
       )) as AnyRec;
       const exportC = (await exportProjectWithHelper(
@@ -1260,14 +1303,14 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       const projectA = await freshProject(h, 'Compound A');
       await importProjectWithHelper(
-        { projectId: projectA, payload: template },
+        { vaultAccess: 'apply', projectId: projectA, payload: template },
         importDeps(h) as never,
       );
       const exportA = (await exportProjectWithHelper(projectA, undefined, exportDeps(h))) as AnyRec;
 
       const projectB = await freshProject(h, 'Compound B');
       await importProjectWithHelper(
-        { projectId: projectB, payload: exportA },
+        { vaultAccess: 'apply', projectId: projectB, payload: exportA },
         importDeps(h) as never,
       );
       const exportB = (await exportProjectWithHelper(projectB, undefined, exportDeps(h))) as AnyRec;
@@ -1280,7 +1323,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       await seedClaudeProvider(h);
       const projectA = await freshProject(h, 'Fidelity A');
       await importProjectWithHelper(
-        { projectId: projectA, payload: allSectionsTemplate() },
+        { vaultAccess: 'apply', projectId: projectA, payload: allSectionsTemplate() },
         importDeps(h) as never,
       );
       const exportA = (await exportProjectWithHelper(projectA, undefined, exportDeps(h))) as AnyRec;
@@ -1305,7 +1348,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       await seedClaudeProvider(h);
       const projectId = await freshProject(h, 'Owner Validation');
       await importProjectWithHelper(
-        { projectId, payload: allSectionsTemplate() },
+        { vaultAccess: 'apply', projectId, payload: allSectionsTemplate() },
         importDeps(h) as never,
       );
 
@@ -1315,10 +1358,13 @@ describe('template round-trip contract safety net (real storage)', () => {
       }
 
       await expect(
-        importProjectWithHelper({ projectId, payload: invalidTemplate }, importDeps(h) as never),
+        importProjectWithHelper(
+          { vaultAccess: 'apply', projectId, payload: invalidTemplate },
+          importDeps(h) as never,
+        ),
       ).rejects.toThrow('At most one agent can be designated as project owner');
 
-      const agents = await h.storage.listAgents(projectId, { limit: 100, offset: 0 });
+      const agents = await h.storage.listAgents(projectId, 'main', { limit: 100, offset: 0 });
       expect(agents.items).toHaveLength(2);
       expect(agents.items).toEqual(
         expect.arrayContaining([
@@ -1332,7 +1378,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       await seedClaudeProvider(h);
       const projectA = await freshProject(h, 'Sections A');
       await importProjectWithHelper(
-        { projectId: projectA, payload: allSectionsTemplate() },
+        { vaultAccess: 'apply', projectId: projectA, payload: allSectionsTemplate() },
         importDeps(h) as never,
       );
       const exportA = (await exportProjectWithHelper(projectA, undefined, exportDeps(h))) as AnyRec;
@@ -1437,6 +1483,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         statuses: [],
       };
       const projectsFacade = {
+        hasTracks: (id: string) => h.storage.listTracksSync(id).length > 0,
         captureSnapshotEpicAssignments: captureSnapshotAssignments(h),
         exportProject: (id: string, options?: Parameters<typeof exportProjectWithHelper>[1]) =>
           exportProjectWithHelper(id, options, exportDeps(h)),
@@ -1456,6 +1503,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       );
 
       const result = await upgradeService.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
       });
@@ -1488,9 +1536,9 @@ describe('template round-trip contract safety net (real storage)', () => {
     });
 
     async function expectTemplateTeamOrder(projectId: string): Promise<void> {
-      const listed = await h.teamsStore.listTeams(projectId, { limit: 100, offset: 0 });
+      const listed = await h.teamsStore.listTeams(projectId, 'main', { limit: 100, offset: 0 });
       expect(listed.items.map((team) => team.name)).toEqual(['Planning', 'Builders']);
-      const mobile = await h.teamsStore.listTeamsWithMembers(projectId);
+      const mobile = await h.teamsStore.listTeamsWithMembers(projectId, 'main');
       expect(mobile.map(({ team }) => team.name)).toEqual(['Planning', 'Builders']);
     }
 
@@ -1505,7 +1553,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       freezeDate('2026-10-02T08:00:00.000Z');
 
       const result = await importProjectWithHelper(
-        { projectId, payload: twoTeamUpgradeTargetTemplate(), ...controls },
+        { vaultAccess: 'apply', projectId, payload: twoTeamUpgradeTargetTemplate(), ...controls },
         importDeps(h) as never,
       );
 
@@ -1525,6 +1573,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       freezeDate('2026-10-02T08:00:00.000Z');
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...controls,
@@ -1542,10 +1591,10 @@ describe('template round-trip contract safety net (real storage)', () => {
         'Upgrade With Unreadable Message Pool',
         'Current Preset',
       );
-      const worker = await h.storage.getAgentByName(projectId, 'Worker');
+      const worker = await h.storage.getAgentByName(projectId, 'Worker', 'main');
       await h.teamsStore.createTeam({ projectId, name: 'Local Team', memberAgentIds: [worker.id] });
       await h.storage.disableAgent(worker.id);
-      const originalAgents = (await h.storage.listAgents(projectId)).items;
+      const originalAgents = (await h.storage.listAgents(projectId, 'main')).items;
       expect(originalAgents).toEqual([expect.objectContaining({ id: worker.id, disabled: true })]);
 
       writeRawSettingValue(h.sqlite, 'messagePool.projects', '[]');
@@ -1556,6 +1605,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       });
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...configuredUpgradeControls(legacyStatusId),
@@ -1568,7 +1618,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         error: expect.stringContaining('messagePool.projects'),
       });
       expect(service.getProjectBackups(projectId)).toEqual([]);
-      expect((await h.storage.listAgents(projectId)).items).toEqual(originalAgents);
+      expect((await h.storage.listAgents(projectId, 'main')).items).toEqual(originalAgents);
       const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
       expect(normalizeExport(after)).toEqual(normalizeExport(before));
     });
@@ -1590,6 +1640,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         writeRawSettingValue(h.sqlite, key, '[]');
 
         const result = await service.upgradeProject({
+          vaultAccess: 'apply',
           projectId,
           targetVersion: '2.0.0',
           ...configuredUpgradeControls(legacyStatusId),
@@ -1619,13 +1670,14 @@ describe('template round-trip contract safety net (real storage)', () => {
         'messagePool.projects',
         JSON.stringify({ [projectId]: { enabled: 'yes' } }),
       );
-      const originalAgents = (await h.storage.listAgents(projectId)).items;
+      const originalAgents = (await h.storage.listAgents(projectId, 'main')).items;
       const before = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
       const { service } = createRealStorageUpgradeService(h, configuredUpgradeTargetTemplate(), {
         failAfterFirstMutation: true,
       });
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...configuredUpgradeControls(legacyStatusId),
@@ -1637,7 +1689,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         error: expect.stringContaining('projectSettings.messagePoolSettings.enabled'),
       });
       expect(service.getProjectBackups(projectId)).toEqual([]);
-      expect((await h.storage.listAgents(projectId)).items).toEqual(originalAgents);
+      expect((await h.storage.listAgents(projectId, 'main')).items).toEqual(originalAgents);
       const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
       expect(normalizeExport(after)).toEqual(normalizeExport(before));
     });
@@ -1651,7 +1703,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       // The backup's statuses then select the Archive fallback of the restore's auto-clean map.
       await h.storage.createStatus({ projectId, label: 'Archive', color: '#000000', position: 9 });
       writeRawSettingValue(h.sqlite, 'autoClean.statusIds', '[]');
-      const originalAgents = (await h.storage.listAgents(projectId)).items;
+      const originalAgents = (await h.storage.listAgents(projectId, 'main')).items;
       const before = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
       const { service } = createRealStorageUpgradeService(
         h,
@@ -1663,6 +1715,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       );
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...configuredUpgradeControls(legacyStatusId),
@@ -1675,7 +1728,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         error: expect.stringContaining('autoClean.statusIds'),
       });
       expect(service.getProjectBackups(projectId)).toEqual([]);
-      expect((await h.storage.listAgents(projectId)).items).toEqual(originalAgents);
+      expect((await h.storage.listAgents(projectId, 'main')).items).toEqual(originalAgents);
       const after = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
       expect(normalizeExport(after)).toEqual(normalizeExport(before));
     });
@@ -1701,7 +1754,7 @@ describe('template round-trip contract safety net (real storage)', () => {
           beforeForwardEpicRemap: early
             ? () => {
                 const forwardWorker = h.storage
-                  .listAgentsSync(projectId)
+                  .listAgentsSync(projectId, 'main')
                   .items.find((agent) => agent.name === worker.name);
                 expect(forwardWorker?.id).not.toBe(worker.id);
                 expect(h.storage.getEpicSync(epic.id)).toMatchObject({ agentId: null });
@@ -1718,6 +1771,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         )) as AnyRec;
 
         const result = await service.upgradeProject({
+          vaultAccess: 'apply',
           projectId,
           targetVersion: '2.0.0',
           ...PRESERVATION_CONTROLS,
@@ -1760,7 +1814,7 @@ describe('template round-trip contract safety net (real storage)', () => {
             : { success: false, error, restored: true },
         );
         expect(service.getProjectBackups(projectId)).toEqual([]);
-        const { items: teams } = await h.teamsStore.listTeams(projectId);
+        const { items: teams } = await h.teamsStore.listTeams(projectId, 'main');
         expect(teams).toEqual([
           expect.objectContaining({
             name: 'Planning',
@@ -1769,7 +1823,7 @@ describe('template round-trip contract safety net (real storage)', () => {
             allowTeamLeadCreateAgents: true,
           }),
         ]);
-        const restoredWorker = await h.storage.getAgentByName(projectId, worker.name);
+        const restoredWorker = await h.storage.getAgentByName(projectId, worker.name, 'main');
         expect(restoredWorker).toMatchObject({
           modelOverride: 'local-model',
           effortOverride: 'high',
@@ -1809,7 +1863,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         'Preserved Epic Assignment',
         null,
       );
-      const worker = await h.storage.getAgentByName(projectId, 'Worker');
+      const worker = await h.storage.getAgentByName(projectId, 'Worker', 'main');
       await h.teamsStore.createTeam({
         projectId,
         name: 'Planning',
@@ -1818,6 +1872,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       });
       const result = await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId,
           preserveTeamSetup: {},
           statusMappings: { [legacyStatusId]: 'Done' },
@@ -1834,7 +1889,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         success: true,
         counts: { epics: { agentRemapped: 1, agentCleared: 0 } },
       });
-      const newWorker = await h.storage.getAgentByName(projectId, 'Worker');
+      const newWorker = await h.storage.getAgentByName(projectId, 'Worker', 'main');
       expect(newWorker.id).not.toBe(worker.id);
       const done = (await h.storage.listStatuses(projectId)).items.find(
         ({ label }) => label === 'Done',
@@ -1858,6 +1913,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       const dryRun = (await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId,
           payload: configuredUpgradeTargetTemplate(),
           dryRun: true,
@@ -1878,6 +1934,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         targetTemplate,
       );
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...controls,
@@ -1902,7 +1959,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       expect(configs).toEqual([
         expect.objectContaining({ name: 'codex-target', providerName: 'codex' }),
       ]);
-      const agents = await h.storage.listAgents(projectId, { limit: 100, offset: 0 });
+      const agents = await h.storage.listAgents(projectId, 'main', { limit: 100, offset: 0 });
       expect(agents.items).toEqual([
         expect.objectContaining({
           name: 'Worker',
@@ -1914,7 +1971,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       ]);
       expect(h.settings.getProjectActivePreset(projectId)).toBe('Target Preset');
 
-      const teams = await h.teamsStore.listTeams(projectId, { limit: 100, offset: 0 });
+      const teams = await h.teamsStore.listTeams(projectId, 'main', { limit: 100, offset: 0 });
       expect(teams.items).toEqual([
         expect.objectContaining({
           name: 'Target Squad',
@@ -2007,6 +2064,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         ).toBe('***');
 
         const result = await service.upgradeProject({
+          vaultAccess: 'apply',
           projectId,
           targetVersion: '2.0.0',
           ...controls,
@@ -2076,6 +2134,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       });
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...configuredUpgradeControls(legacyStatusId),
@@ -2109,6 +2168,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       });
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...configuredUpgradeControls(legacyStatusId),
@@ -2157,6 +2217,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       const { service } = createRealStorageUpgradeService(h, configuredUpgradeTargetTemplate());
 
       const result = await service.upgradeProject({
+        vaultAccess: 'apply',
         projectId,
         targetVersion: '2.0.0',
         ...configuredUpgradeControls(legacyStatusId),
@@ -2209,6 +2270,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
         const result = (await importProjectWithHelper(
           {
+            vaultAccess: 'apply',
             projectId,
             payload: snapshot,
             promptTransferPolicy: PROMPT_TRANSFER_POLICY.Snapshot,
@@ -2258,6 +2320,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       }
 
       const projectsFacade = {
+        hasTracks: (id: string) => h.storage.listTracksSync(id).length > 0,
         captureSnapshotEpicAssignments: captureSnapshotAssignments(h),
         exportProject: (id: string, options?: Parameters<typeof exportProjectWithHelper>[1]) =>
           exportProjectWithHelper(id, options, exportDeps(h)),
@@ -2285,7 +2348,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         tags: ['type:custom'],
       });
 
-      await upgradeService.restoreBackup(backupId);
+      await upgradeService.restoreBackup(backupId, 'apply');
 
       const restored = await h.storage.listPrompts({ projectId, limit: 100, offset: 0 });
       expect(restored.items).toHaveLength(exactTagsByTitle.size);
@@ -2314,9 +2377,13 @@ describe('template round-trip contract safety net (real storage)', () => {
         registryUrl: null,
         installedAt: new Date().toISOString(),
       });
-      await importProjectWithHelper({ projectId, payload: ownerTemplate }, importDeps(h) as never);
+      await importProjectWithHelper(
+        { vaultAccess: 'apply', projectId, payload: ownerTemplate },
+        importDeps(h) as never,
+      );
 
       const projectsFacade = {
+        hasTracks: (id: string) => h.storage.listTracksSync(id).length > 0,
         captureSnapshotEpicAssignments: captureSnapshotAssignments(h),
         exportProject: (id: string, options?: Parameters<typeof exportProjectWithHelper>[1]) =>
           exportProjectWithHelper(id, options, exportDeps(h)),
@@ -2333,14 +2400,14 @@ describe('template round-trip contract safety net (real storage)', () => {
       );
 
       const backupId = await upgradeService.createBackup(projectId);
-      const before = await h.storage.listAgents(projectId, { limit: 100, offset: 0 });
+      const before = await h.storage.listAgents(projectId, 'main', { limit: 100, offset: 0 });
       const owner = before.items.find((agent) => agent.isProjectOwner);
       expect(owner?.name).toBe('Builder Agent');
       await h.storage.updateAgent(owner!.id, { isProjectOwner: false });
 
-      await upgradeService.restoreBackup(backupId);
+      await upgradeService.restoreBackup(backupId, 'apply');
 
-      const restored = await h.storage.listAgents(projectId, { limit: 100, offset: 0 });
+      const restored = await h.storage.listAgents(projectId, 'main', { limit: 100, offset: 0 });
       expect(restored.items.filter((agent) => agent.isProjectOwner)).toEqual([
         expect.objectContaining({ name: 'Builder Agent' }),
       ]);
@@ -2360,7 +2427,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       const projectA = await freshProject(h, 'Secrets A');
       await importProjectWithHelper(
-        { projectId: projectA, payload: template },
+        { vaultAccess: 'apply', projectId: projectA, payload: template },
         importDeps(h) as never,
       );
       h.sqlite
@@ -2411,7 +2478,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       await seedClaudeProvider(h);
       const projectA = await freshProject(h, 'Legacy A');
       const result = await importProjectWithHelper(
-        { projectId: projectA, payload: legacyV1Template() },
+        { vaultAccess: 'apply', projectId: projectA, payload: legacyV1Template() },
         importDeps(h) as never,
       );
       expect(result).toMatchObject({ success: true, mode: 'replace' });
@@ -2424,7 +2491,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       expect(legacyAgent).not.toHaveProperty('effortOverride');
       expect(legacyAgent).not.toHaveProperty('isProjectOwner');
       expect(legacyAgent).toMatchObject({ modelOverride: null });
-      const storedAgents = await h.storage.listAgents(projectA, { limit: 100, offset: 0 });
+      const storedAgents = await h.storage.listAgents(projectA, 'main', { limit: 100, offset: 0 });
       expect(storedAgents.items.some((agent) => agent.isProjectOwner)).toBe(false);
       // Legacy import defaults optional collections to empty, not absent-error.
       expect(exportA.providerModels).toEqual([]);
@@ -2450,7 +2517,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       await seedClaudeProvider(h);
       const create = async (name: string, template: Record<string, unknown>) => {
         const result = (await createFromTemplateWithHelper(
-          { name, rootPath: `/tmp/${slugify(name)}`, slug: 'legacy-v1' },
+          { vaultAccess: 'apply', name, rootPath: `/tmp/${slugify(name)}`, slug: 'legacy-v1' },
           createDeps(h, template) as never,
         )) as AnyRec;
         return String((result.project as AnyRec).id);
@@ -2473,6 +2540,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId,
           payload: vaultTemplate({ mode: 'families', familySlugs: ['legacy-family'] }),
         },
@@ -2481,7 +2549,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       expect(await accessOf(projectId)).toEqual(['legacy-family']);
 
       await importProjectWithHelper(
-        { projectId, payload: vaultTemplate() },
+        { vaultAccess: 'apply', projectId, payload: vaultTemplate() },
         importDeps(h) as never,
       );
       expect(await accessOf(projectId)).toEqual(['legacy-family']);
@@ -2503,7 +2571,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       await expect(
         importProjectWithHelper(
-          { projectId, payload: templateWithTeamClearingPreset() },
+          { vaultAccess: 'apply', projectId, payload: templateWithTeamClearingPreset() },
           importDeps(h) as never,
         ),
       ).rejects.toMatchObject({ statusCode: 400, code: 'PRESETS_UNREADABLE' });
@@ -2521,6 +2589,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       const result = await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId,
           payload: templateWithTeamClearingPreset(),
           presetName: 'Fast',
@@ -2531,12 +2600,12 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       expect(result).toMatchObject({ success: true, mode: 'replace' });
       expect(h.settings.getProjectActivePreset(projectId)).toBe('Fast');
-      const agents = await h.storage.listAgents(projectId, { limit: 100, offset: 0 });
+      const agents = await h.storage.listAgents(projectId, 'main', { limit: 100, offset: 0 });
       expect(agents.items.find((agent) => agent.name === 'Builder Agent')).toMatchObject({
         modelOverride: 'opus',
         effortOverride: 'high',
       });
-      const [team] = (await h.teamsStore.listTeams(projectId)).items;
+      const [team] = (await h.teamsStore.listTeams(projectId, 'main')).items;
       expect(await h.teamsStore.getTeam(team.id)).toMatchObject({
         maxMembers: 6,
         profileConfigSelections: [],
@@ -2549,18 +2618,23 @@ describe('template round-trip contract safety net (real storage)', () => {
       const payload = templateWithTeamClearingPreset();
       const deps = importDeps(h);
 
-      expect(await importProjectWithHelper({ projectId, payload }, deps as never)).toMatchObject({
+      expect(
+        await importProjectWithHelper({ vaultAccess: 'apply', projectId, payload }, deps as never),
+      ).toMatchObject({
         success: true,
       });
       await h.settings.setProjectActivePreset(projectId, 'Fast');
 
       expect(
-        await importProjectWithHelper({ projectId, payload, preserveTeamSetup: {} }, deps as never),
+        await importProjectWithHelper(
+          { vaultAccess: 'apply', projectId, payload, preserveTeamSetup: {} },
+          deps as never,
+        ),
       ).toMatchObject({
         success: true,
         preservationPlan: expect.any(Object),
       });
-      const [team] = (await h.teamsStore.listTeams(projectId)).items;
+      const [team] = (await h.teamsStore.listTeams(projectId, 'main')).items;
       const [profile] = (await h.storage.listAgentProfiles({ projectId })).items;
       const [config] = await h.storage.listProfileProviderConfigsByProfile(profile.id);
       expect((await h.teamsStore.getTeam(team.id))?.profileConfigSelections).toEqual([
@@ -2587,6 +2661,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       if (operation === 'create') {
         const result = await createFromTemplateWithHelper(
           {
+            vaultAccess: 'apply',
             name: 'Preset Create Failure',
             rootPath: '/tmp/preset-create-failure',
             slug: 'roundtrip-all',
@@ -2600,7 +2675,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         projectId = await freshProject(h, 'Preset Import Failure');
         expect(
           await importProjectWithHelper(
-            { projectId, payload, presetName: 'Fast' },
+            { vaultAccess: 'apply', projectId, payload, presetName: 'Fast' },
             importDeps(h) as never,
           ),
         ).toMatchObject({ success: true });
@@ -2635,7 +2710,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       teams: [...target.teams, { name: 'Optional Team', memberAgentNames: ['Optional Worker'] }],
     };
     const preview = await importProjectWithHelper(
-      { projectId, payload, dryRun: true, ...PRESERVATION_CONTROLS },
+      { vaultAccess: 'apply', projectId, payload, dryRun: true, ...PRESERVATION_CONTROLS },
       importDeps(h) as never,
     );
     expect(preview).toMatchObject({
@@ -2653,7 +2728,12 @@ describe('template round-trip contract safety net (real storage)', () => {
 
     const { service, getLastUpgradeImportResult } = createRealStorageUpgradeService(h, payload);
     expect(
-      await service.upgradeProject({ projectId, targetVersion: '2.0.0', ...PRESERVATION_CONTROLS }),
+      await service.upgradeProject({
+        vaultAccess: 'apply',
+        projectId,
+        targetVersion: '2.0.0',
+        ...PRESERVATION_CONTROLS,
+      }),
     ).toMatchObject({
       success: true,
       newVersion: '2.0.0',
@@ -2666,7 +2746,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       (await h.storage.listAgentProfiles({ projectId })).items.map(({ name }) => name).sort(),
     ).toEqual(['Planner', 'Specialist']);
 
-    const teamList = (await h.teamsStore.listTeams(projectId)).items;
+    const teamList = (await h.teamsStore.listTeams(projectId, 'main')).items;
     expect(teamList).toHaveLength(1);
     expect(teamList[0]).toMatchObject({ name: 'Planning', memberCount: 3 });
     const roster = (await h.teamsStore.getTeam(teamList[0].id))!;
@@ -2674,7 +2754,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       roster.members.map(async ({ agentId }) => (await h.storage.getAgent(agentId)).name),
     );
     expect(memberNames.sort()).toEqual(['Lead', 'Local Specialist', 'Reviewer']);
-    const retained = await h.storage.getAgentByName(projectId, worker.name);
+    const retained = await h.storage.getAgentByName(projectId, worker.name, 'main');
     expect(retained.id).not.toBe(worker.id);
     expect(specialistSession(h)).toMatchObject({ agent_id: retained.id, epic_id: epic.id });
     expect(await h.storage.getEpic(epic.id)).toMatchObject({ agentId: retained.id });
@@ -2687,7 +2767,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       selectedProviderNames: ['claude'],
       preserveTeamSetup: PRESERVATION_CONTROLS.preserveTeamSetup,
     };
-    const input = { projectId, payload: target, ...controls };
+    const input = { projectId, payload: target, vaultAccess: 'apply' as const, ...controls };
     const preview = await importProjectWithHelper(
       { ...input, dryRun: true },
       importDeps(h) as never,
@@ -2710,7 +2790,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       success: true,
       preservationPlan: preview.preservationPlan,
     });
-    const retained = await h.storage.getAgentByName(projectId, worker.name);
+    const retained = await h.storage.getAgentByName(projectId, worker.name, 'main');
     const option = await h.storage.getProfileProviderConfig(retained.providerConfigId);
     expect(await h.storage.getProvider(option.providerId)).toMatchObject({ name: 'claude' });
   });
@@ -2738,6 +2818,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       specialist.providerConfigs[0].providerName = specialistProvider;
       const preview = await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId,
           payload: target,
           dryRun: true,
@@ -2777,7 +2858,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       };
 
       const preview = await importProjectWithHelper(
-        { projectId, payload: target, dryRun: true, ...controls },
+        { vaultAccess: 'apply', projectId, payload: target, dryRun: true, ...controls },
         importDeps(h) as never,
       );
       const memberAgentNames = ['Lead', 'Reviewer', 'Local Specialist'];
@@ -2807,15 +2888,15 @@ describe('template round-trip contract safety net (real storage)', () => {
         success: true,
         preservationPlan: preview.preservationPlan,
       });
-      const { items: agents } = await h.storage.listAgents(projectId);
+      const { items: agents } = await h.storage.listAgents(projectId, 'main');
       expect(agents.map(({ name }) => name).sort()).toEqual(
         [...memberAgentNames, 'Standalone', ...(addTeam ? ['Dispatcher'] : [])].sort(),
       );
-      expect(await h.storage.getAgentByName(projectId, 'Lead')).toMatchObject({
+      expect(await h.storage.getAgentByName(projectId, 'Lead', 'main')).toMatchObject({
         description: 'Current planning lead',
         isProjectOwner: true,
       });
-      const retainedWorker = await h.storage.getAgentByName(projectId, worker.name);
+      const retainedWorker = await h.storage.getAgentByName(projectId, worker.name, 'main');
       expect(retainedWorker.id).not.toBe(worker.id);
       expect(retainedWorker).toMatchObject({ modelOverride: null, effortOverride: null });
       expect(specialistSession(h)).toMatchObject({ agent_id: retainedWorker.id, epic_id: epic.id });
@@ -2899,7 +2980,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         providerConfigName: configName,
       });
       const preview = await importProjectWithHelper(
-        { projectId, payload: target, dryRun: true, ...controls },
+        { vaultAccess: 'apply', projectId, payload: target, dryRun: true, ...controls },
         importDeps(h) as never,
       );
       expect(preview).toMatchObject({
@@ -2921,7 +3002,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         success: true,
         preservationPlan: preview.preservationPlan,
       });
-      const resolved = await h.storage.getAgentByName(projectId, worker.name);
+      const resolved = await h.storage.getAgentByName(projectId, worker.name, 'main');
       const option = await h.storage.getProfileProviderConfig(resolved.providerConfigId);
       expect(option.name).toBe(configName);
       expect(await h.storage.getProvider(option.providerId)).toMatchObject({ name: providerName });
@@ -2954,7 +3035,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       const before = (await exportProjectWithHelper(projectId, undefined, exportDeps(h))) as AnyRec;
       const sessionBefore = specialistSession(h);
       const preview = await importProjectWithHelper(
-        { projectId, payload, dryRun: true, ...PRESERVATION_CONTROLS },
+        { vaultAccess: 'apply', projectId, payload, dryRun: true, ...PRESERVATION_CONTROLS },
         importDeps(h) as never,
       );
       const readiness = {
@@ -2975,7 +3056,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         exportedAt: expect.any(String),
         _manifest: { ...(before._manifest as AnyRec), publishedAt: expect.any(String) },
       });
-      expect(await h.storage.getAgentByName(projectId, worker.name)).toEqual(worker);
+      expect(await h.storage.getAgentByName(projectId, worker.name, 'main')).toEqual(worker);
       expect(await h.storage.getEpic(epic.id)).toEqual(epic);
       expect(specialistSession(h)).toEqual(sessionBefore);
     });
@@ -3131,6 +3212,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         expect(
           await importProjectWithHelper(
             {
+              vaultAccess: 'apply',
               projectId,
               payload: {
                 ...target,
@@ -3160,7 +3242,7 @@ describe('template round-trip contract safety net (real storage)', () => {
           }),
         ).toMatchObject({ success: true });
 
-        const stored = await h.storage.getAgentByName(projectId, 'Worker');
+        const stored = await h.storage.getAgentByName(projectId, 'Worker', 'main');
         expect([stored.modelOverride, stored.effortOverride]).toEqual(overrides);
         const storedOption = await h.storage.getProfileProviderConfig(stored.providerConfigId);
         expect(storedOption.name).toBe(selectedOption);
@@ -3218,6 +3300,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       const result = await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Created Project',
           rootPath: '/tmp/created-project',
           slug: 'roundtrip-all',
@@ -3253,11 +3336,14 @@ describe('template round-trip contract safety net (real storage)', () => {
       });
       expect(transactionSpy).toHaveBeenCalledTimes(9);
 
-      const agents = await h.storage.listAgents(String(project.id), { limit: 100, offset: 0 });
+      const agents = await h.storage.listAgents(String(project.id), 'main', {
+        limit: 100,
+        offset: 0,
+      });
       expect(agents.items.filter((agent) => agent.isProjectOwner)).toEqual([
         expect.objectContaining({ name: 'Builder Agent' }),
       ]);
-      const [team] = (await h.teamsStore.listTeams(String(project.id))).items;
+      const [team] = (await h.teamsStore.listTeams(String(project.id), 'main')).items;
       expect(await h.teamsStore.getTeam(team.id)).toMatchObject({
         maxMembers: 6,
         profileConfigSelections: [
@@ -3270,7 +3356,12 @@ describe('template round-trip contract safety net (real storage)', () => {
     it('[parity-task8] create path threads effortOverride + config model/effort + provider models/efforts', async () => {
       await seedClaudeProvider(h);
       const result = await createFromTemplateWithHelper(
-        { name: 'Parity Project', rootPath: '/tmp/parity', slug: 'roundtrip-all' },
+        {
+          vaultAccess: 'apply',
+          name: 'Parity Project',
+          rootPath: '/tmp/parity',
+          slug: 'roundtrip-all',
+        },
         createDeps(h, allSectionsTemplate()) as never,
       );
       const project = (result as AnyRec).project as AnyRec;
@@ -3321,7 +3412,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         .spyOn(h.storage, 'createAgentInTransaction')
         .mockImplementationOnce((data) => {
           createAgent(data);
-          expect(h.storage.listAgentsSync(projectId).items).toHaveLength(1);
+          expect(h.storage.listAgentsSync(projectId, 'main').items).toHaveLength(1);
           expect(h.storage.listPromptsSync({ projectId }).items.length).toBeGreaterThan(0);
           throw failure;
         });
@@ -3330,6 +3421,7 @@ describe('template round-trip contract safety net (real storage)', () => {
         await expect(
           createFromTemplateWithHelper(
             {
+              vaultAccess: 'apply',
               name: 'Orphan Check',
               rootPath: '/tmp/orphan-check',
               slug: 'roundtrip-all',
@@ -3383,7 +3475,12 @@ describe('template round-trip contract safety net (real storage)', () => {
       try {
         await expect(
           createFromTemplateWithHelper(
-            { name: 'Aborted project', rootPath: '/tmp/aborted-project', slug: 'roundtrip-all' },
+            {
+              vaultAccess: 'apply',
+              name: 'Aborted project',
+              rootPath: '/tmp/aborted-project',
+              slug: 'roundtrip-all',
+            },
             createDeps(h, allSectionsTemplate()) as never,
           ),
         ).rejects.toBe(failure);
@@ -3407,7 +3504,12 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       await expect(
         createFromTemplateWithHelper(
-          { name: 'Invalid catalog', rootPath: '/tmp/invalid-catalog', slug: 'roundtrip-all' },
+          {
+            vaultAccess: 'apply',
+            name: 'Invalid catalog',
+            rootPath: '/tmp/invalid-catalog',
+            slug: 'roundtrip-all',
+          },
           createDeps(h, { ...allSectionsTemplate(), ...catalog }) as never,
         ),
       ).rejects.toThrow(/Provider (model|effort) names must not be empty/);
@@ -3420,14 +3522,19 @@ describe('template round-trip contract safety net (real storage)', () => {
       const template = allSectionsTemplate();
       const [team] = template.teams as AnyRec[];
       const result = await createFromTemplateWithHelper(
-        { name: 'Team rollback', rootPath: '/tmp/team-rollback', slug: 'roundtrip-all' },
+        {
+          vaultAccess: 'apply',
+          name: 'Team rollback',
+          rootPath: '/tmp/team-rollback',
+          slug: 'roundtrip-all',
+        },
         createDeps(h, { ...template, teams: [team, { ...team }] }) as never,
       );
 
       expect(result.success).toBe(true);
       const project = (result as { project: { id: string } }).project;
-      expect(h.teamsStore.listTeamsSync(project.id).items).toEqual([]);
-      expect(h.storage.listAgentsSync(project.id).items.length).toBeGreaterThan(0);
+      expect(h.teamsStore.listTeamsSync(project.id, 'main').items).toEqual([]);
+      expect(h.storage.listAgentsSync(project.id, 'main').items.length).toBeGreaterThan(0);
       expect(h.storage.listScheduledEpicsSync(project.id).items.length).toBeGreaterThan(0);
     });
 
@@ -3442,6 +3549,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       const first = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Conflict First',
           rootPath: '/tmp/conflict-first',
           slug: 'roundtrip-all',
@@ -3455,6 +3563,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       const conflict = await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Conflict Second',
           rootPath: '/tmp/conflict-second',
           slug: 'roundtrip-all',
@@ -3487,7 +3596,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       await seedClaudeProvider(h);
       const projectA = await freshProject(h, 'Shape Import');
       const result = (await importProjectWithHelper(
-        { projectId: projectA, payload: allSectionsTemplate() },
+        { vaultAccess: 'apply', projectId: projectA, payload: allSectionsTemplate() },
         importDeps(h) as never,
       )) as AnyRec;
 
@@ -3523,7 +3632,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       await seedClaudeProvider(h);
       const projectA = await freshProject(h, 'Shape DryRun');
       const result = (await importProjectWithHelper(
-        { projectId: projectA, payload: allSectionsTemplate(), dryRun: true },
+        { vaultAccess: 'apply', projectId: projectA, payload: allSectionsTemplate(), dryRun: true },
         importDeps(h) as never,
       )) as AnyRec;
 
@@ -3550,7 +3659,12 @@ describe('template round-trip contract safety net (real storage)', () => {
     it('create-from-template success response shape', async () => {
       await seedClaudeProvider(h);
       const result = (await createFromTemplateWithHelper(
-        { name: 'Shape Create', rootPath: '/tmp/shape-create', slug: 'roundtrip-all' },
+        {
+          vaultAccess: 'apply',
+          name: 'Shape Create',
+          rootPath: '/tmp/shape-create',
+          slug: 'roundtrip-all',
+        },
         createDeps(h, allSectionsTemplate()) as never,
       )) as AnyRec;
 
@@ -3633,7 +3747,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       const projectA = await freshProject(h, 'DryRun Provider Selection');
 
       const baseline = (await importProjectWithHelper(
-        { projectId: projectA, payload: familyTemplate(), dryRun: true },
+        { vaultAccess: 'apply', projectId: projectA, payload: familyTemplate(), dryRun: true },
         importDeps(h) as never,
       )) as AnyRec;
       // Both providers installed → nothing missing without a selection filter.
@@ -3641,6 +3755,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       const constrained = (await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId: projectA,
           payload: familyTemplate(),
           dryRun: true,
@@ -3664,6 +3779,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId: projectA,
           payload: twoConfigTemplate(),
           selectedProviderNames: ['claude'], // codex deselected, but installed
@@ -3691,7 +3807,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       const projectA = await freshProject(h, 'DryRun ConfigOnly Missing');
 
       const result = (await importProjectWithHelper(
-        { projectId: projectA, payload: twoConfigTemplate(), dryRun: true },
+        { vaultAccess: 'apply', projectId: projectA, payload: twoConfigTemplate(), dryRun: true },
         importDeps(h) as never,
       )) as AnyRec;
 
@@ -3730,7 +3846,7 @@ describe('template round-trip contract safety net (real storage)', () => {
       const { items: profiles } = await h.storage.listAgentProfiles({ projectId });
       const coderProfile = profiles.find((p) => p.name === 'Coder');
       const configs = await h.storage.listProfileProviderConfigsByProfile(coderProfile!.id);
-      const { items: agents } = await h.storage.listAgents(projectId, { limit: 10000 });
+      const { items: agents } = await h.storage.listAgents(projectId, 'main', { limit: 10000 });
       return {
         agent: agents.find((a) => a.name === 'Coder'),
         claudeCfg: configs.find((c) => c.name === 'claude-cfg'),
@@ -3744,6 +3860,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId: projectA,
           payload: deselectedFirstTemplate(),
           selectedProviderNames: ['claude'], // codex deselected
@@ -3764,6 +3881,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId: projectA,
           payload: deselectedFirstTemplate({ providerConfigName: 'codex-cfg' }),
           selectedProviderNames: ['claude'],
@@ -3789,6 +3907,7 @@ describe('template round-trip contract safety net (real storage)', () => {
 
       await importProjectWithHelper(
         {
+          vaultAccess: 'apply',
           projectId: projectA,
           payload: deselectedFirstTemplate({ providerConfigName: 'claude-cfg' }),
           selectedProviderNames: ['claude'],

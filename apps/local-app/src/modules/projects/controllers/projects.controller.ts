@@ -1,3 +1,4 @@
+import { operatorExecution } from '../../../common/http/operator-request';
 import {
   Controller,
   Get,
@@ -8,6 +9,7 @@ import {
   Param,
   Body,
   Query,
+  Req,
   Res,
   Inject,
   HttpCode,
@@ -16,7 +18,11 @@ import {
   NotFoundException,
   ConflictException,
 } from '@nestjs/common';
-import type { FastifyReply } from 'fastify';
+import { ApiContract } from '../../../common/http/api-contract';
+import { isOperatorRequest } from '../../../common/http/operator-request';
+import { exportSecretPaths, templateSecretPaths } from '../../../common/http/template-secret-paths';
+import type { VaultAccessPolicy } from '../template-codec/import-context';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import {
   StorageService,
   STORAGE_SERVICE,
@@ -24,11 +30,12 @@ import {
   type AgentStorage,
   type ProfileProviderConfigStorage,
   type ProjectStorage,
+  type RemoteStorage,
   type StatusStorage,
 } from '../../storage/interfaces/storage.interface';
 import { UpdateProject, Project } from '../../storage/models/domain.models';
 import { z } from 'zod';
-import { presetNameKey, PresetTeamConfigsSchema } from '@devchain/shared';
+import { ExportSchema, presetNameKey, PresetTeamConfigsSchema } from '@devchain/shared';
 import { createLogger } from '../../../common/logging/logger';
 import { PresetNameConflictError, PresetNotFoundError } from '../../../common/errors/error-types';
 import { SCHEDULE_DELETIONS_CHANGED } from '../../../common/project-replace.contract';
@@ -57,18 +64,46 @@ import {
   UpgradeTemplateDto,
 } from '../dtos/template-upgrade.dto';
 import { ProjectRegistryImportService } from '../services/project-registry-import.service';
+import {
+  ProjectProgressService,
+  routedProjectRemotes,
+  toTemplateMetadata,
+  type ProjectProgress,
+  type ProjectProgressContext,
+  type ProjectProgressPage,
+  type ProjectTemplateMetadata,
+} from '../services/project-progress.service';
 import { ProjectTemplateUpgradeService } from '../services/project-template-upgrade.service';
 import type { ProjectPresetsResponse } from '../dtos/project-presets.dto';
 
 const logger = createLogger('ProjectsController');
 const WorkspaceIdSchema = z.string().uuid();
+const ProgressPageIntegerSchema = z
+  .union([z.string().regex(/^\d+$/), z.number().int().safe().nonnegative()])
+  .transform(Number)
+  .pipe(z.number().int().safe().nonnegative());
 
-/** Template metadata included in project responses */
-interface ProjectTemplateMetadata {
-  slug: string;
-  version: string | null;
-  source: 'bundled' | 'registry' | 'file';
-}
+const DeleteProjectQuerySchema = z.object({ discardToken: z.string().optional() });
+
+const ProjectProgressQuerySchema = z.object({
+  reportsAfter: z
+    .string()
+    .min(1)
+    .max(256)
+    .optional()
+    .describe('Previous agentReports.nextCursor for this project.'),
+  limit: ProgressPageIntegerSchema.optional().describe(
+    'Recent epic limit. Default 20, capped at 50.',
+  ),
+});
+
+const ProjectProgressListQuerySchema = z.object({
+  workspaceId: WorkspaceIdSchema.optional(),
+  limit: ProgressPageIntegerSchema.optional().describe(
+    'Project page size. Default and cap are 100.',
+  ),
+  offset: ProgressPageIntegerSchema.optional().describe('Project offset. Default 0.'),
+});
 
 /** Project with template metadata */
 interface ProjectWithMetadata extends Project {
@@ -190,6 +225,148 @@ const UpgradeTemplateRequestSchema = z
     path: ['preserveTeamSetup'],
   });
 
+// Accept exactly one of {slug(+version) | templatePath | rawContent}. rawContent is
+// ExportSchema.parse-validated in the service; request-shape ZodErrors and parse
+// ZodErrors both surface as 400 with details via the global exception filter.
+const SetupPreviewSchema = z
+  .object({
+    slug: z.preprocess(
+      normalizeOptionalStringField,
+      z.string().min(1).regex(SLUG_PATTERN, VALIDATION_MESSAGES.INVALID_SLUG).optional(),
+    ),
+    version: z
+      .string()
+      .regex(SEMVER_PATTERN, VALIDATION_MESSAGES.INVALID_VERSION)
+      .nullable()
+      .optional(),
+    templatePath: z.preprocess(normalizeOptionalStringField, z.string().min(1).optional()),
+    rawContent: z.record(z.string(), z.unknown()).optional(),
+  })
+  .refine(
+    (data) => {
+      const sources = [!!data.slug, !!data.templatePath, !!data.rawContent].filter(Boolean);
+      return sources.length === 1;
+    },
+    { message: 'Provide exactly one of slug, templatePath, or rawContent' },
+  )
+  .refine((data) => !(data.version && (data.templatePath || data.rawContent)), {
+    message: 'version can only be specified together with slug',
+    path: ['version'],
+  });
+
+// Support slug/templateId (registry/bundled) OR templatePath (file-based)
+const CreateFromTemplateSchema = z
+  .object({
+    name: z.string().min(1, 'Project name is required'),
+    description: z.string().nullable().optional(),
+    rootPath: z.string().min(1, 'Root path is required'),
+    projectId: z.string().uuid().optional(),
+    workspaceId: WorkspaceIdSchema.optional(),
+    slug: z.preprocess(
+      normalizeOptionalStringField,
+      z.string().min(1).regex(SLUG_PATTERN, VALIDATION_MESSAGES.INVALID_SLUG).optional(),
+    ),
+    version: z
+      .string()
+      .regex(SEMVER_PATTERN, VALIDATION_MESSAGES.INVALID_VERSION)
+      .nullable()
+      .optional(),
+    templateId: z.preprocess(
+      normalizeOptionalStringField,
+      z.string().min(1).regex(SLUG_PATTERN, VALIDATION_MESSAGES.INVALID_SLUG).optional(),
+    ), // Legacy: alias for slug
+    templatePath: z.preprocess(normalizeOptionalStringField, z.string().min(1).optional()), // File-based template path
+    familyProviderMappings: FamilyProviderMappingsSchema,
+    presetName: z.string().min(1).optional(),
+    // Per-agent config overrides (wizard/API). Exactly TemplatePresetAgentConfigSchema;
+    // mutually exclusive with presetName (refine below). Stripped from the template payload.
+    agentOverrides: z.array(TemplatePresetAgentConfigSchema).optional(),
+    // Transient provider choice metadata (Step-1 wizard). Non-empty when present.
+    selectedProviderNames: SelectedProviderNamesSchema,
+    teamOverrides: TeamOverridesSchema,
+  })
+  .refine(
+    (data) => {
+      const hasSlugOrTemplateId = !!(data.slug || data.templateId);
+      const hasTemplatePath = !!data.templatePath;
+      // XOR: exactly one of (slug/templateId) or templatePath must be provided
+      return hasSlugOrTemplateId !== hasTemplatePath;
+    },
+    {
+      message: 'Provide either (slug or templateId) OR templatePath, but not both or neither',
+    },
+  )
+  .refine(
+    (data) => {
+      // Reject version when templatePath is provided
+      if (data.templatePath && data.version) {
+        return false;
+      }
+      return true;
+    },
+    {
+      message: 'version cannot be specified when using templatePath',
+      path: ['version'],
+    },
+  )
+  .refine(PRESET_OR_OVERRIDES.predicate, PRESET_OR_OVERRIDES.issue);
+
+const ApplyPresetSchema = z.object({
+  presetName: z.string().min(1, 'Preset name is required'),
+});
+
+const UpdatePresetSchema = z
+  .object({
+    presetName: z.string().min(1, 'Preset name is required'),
+    updates: z
+      .object({
+        name: z.string().min(1).optional(),
+        description: z.string().nullable().optional(),
+        agentConfigs: z.array(TemplatePresetAgentConfigSchema).optional(),
+        teamConfigs: PresetTeamConfigsSchema.optional(),
+      })
+      .strict(),
+  })
+  .strict();
+
+const DeletePresetSchema = z
+  .object({
+    presetName: z.string().min(1, 'Preset name is required'),
+  })
+  .strict();
+
+const ImportProjectControlsSchema = z.object({
+  statusMappings: StatusMappingsSchema,
+  familyProviderMappings: FamilyProviderMappingsSchema,
+  teamOverrides: TeamOverridesSchema,
+  presetName: z.string().min(1).optional(),
+  agentOverrides: z.array(TemplatePresetAgentConfigSchema).optional(),
+  selectedProviderNames: SelectedProviderNamesSchema,
+  preserveTeamSetup: PreserveTeamSetupSchema.optional(),
+  expectedDeletedScheduleIds: ExpectedDeletedScheduleIdsSchema,
+});
+
+const ImportProjectWireSchema = ExportSchema.innerType()
+  .extend(ImportProjectControlsSchema.shape)
+  .refine(PRESET_OR_OVERRIDES.predicate, PRESET_OR_OVERRIDES.issue)
+  .refine((data) => !mixesPreserveTeamSetup(data), {
+    message: PRESERVE_SETUP_EXCLUSIVE_MESSAGE,
+    path: ['preserveTeamSetup'],
+  })
+  .nullish();
+
+const previewSecretPaths = templateSecretPaths.map((path) => `payload.${path}`);
+
+/** An operator call keeps the Vault access of the project; a person changes it in the UI. */
+function vaultAccessPolicy(request: FastifyRequest | undefined): VaultAccessPolicy {
+  return isOperatorRequest(request) ? 'preserve' : 'apply';
+}
+
+/** The `dryRun` query rule of the import route. Its declared effect and its handler share it. */
+function isDryRunQuery(value: unknown): boolean {
+  return String(value ?? '').toLowerCase() === 'true';
+}
+
 /**
  * Case-normalize + dedupe selectedProviderNames (lowercased, like familyProviderMappings values).
  * Returns undefined when absent so the downstream "field absent" path stays byte-identical.
@@ -231,25 +408,20 @@ export class ProjectsController {
       ProfileProviderConfigStorage &
       ProjectStorage &
       StatusStorage &
+      Pick<RemoteStorage, 'listRemoteProjectBindings' | 'listRemoteRegistrationIdentities'> &
       Pick<StorageService, 'listEpics'>,
     private readonly projects: ProjectsService,
     private readonly settings: SettingsService,
     private readonly templateUpgrade: ProjectTemplateUpgradeService,
     private readonly registryImport: ProjectRegistryImportService,
+    private readonly progress: ProjectProgressService,
   ) {}
 
   /**
    * Get template metadata for a project
    */
   private getTemplateMetadata(projectId: string): ProjectTemplateMetadata | null {
-    const metadata = this.settings.getProjectTemplateMetadata(projectId);
-    if (!metadata) return null;
-
-    return {
-      slug: metadata.templateSlug,
-      version: metadata.installedVersion,
-      source: metadata.source ?? 'registry', // Default to 'registry' for backward compat
-    };
+    return toTemplateMetadata(this.settings.getProjectTemplateMetadata(projectId));
   }
 
   /**
@@ -269,20 +441,24 @@ export class ProjectsController {
     project: Project,
     metadataMap: Map<string, RegistryTemplateMetadataDto>,
   ): ProjectWithMetadata {
-    const metadata = metadataMap.get(project.id);
     return {
       ...project,
-      templateMetadata: metadata
-        ? {
-            slug: metadata.templateSlug,
-            version: metadata.installedVersion,
-            source: metadata.source ?? 'registry',
-          }
-        : null,
+      templateMetadata: toTemplateMetadata(metadataMap.get(project.id)),
     };
   }
 
   @Get()
+  @ApiContract({
+    id: 'projects.list',
+    summary: 'List projects, their template metadata, and the owning VM for each project.',
+    effect: 'read',
+    routing: 'instance',
+    query: z.object({
+      limit: z.string().optional(),
+      offset: z.string().optional(),
+      workspaceId: WorkspaceIdSchema.optional(),
+    }),
+  })
   async listProjects(
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
@@ -291,10 +467,15 @@ export class ProjectsController {
     logger.info('GET /api/projects');
     const resolvedWorkspaceId =
       workspaceId === undefined ? undefined : WorkspaceIdSchema.parse(workspaceId);
+    const scope = operatorExecution('projects.list');
     const result = await this.storage.listProjects({
       limit: limit ? parseInt(limit, 10) : undefined,
       offset: offset ? parseInt(offset, 10) : undefined,
-      ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+      ...(scope?.filter
+        ? { projectIds: scope.filter.projectIds }
+        : resolvedWorkspaceId
+          ? { workspaceId: resolvedWorkspaceId }
+          : {}),
     });
     const projects = result.items;
     const total = result.total;
@@ -305,11 +486,14 @@ export class ProjectsController {
     const metadataMap = this.settings.getAllProjectTemplateMetadataMap();
 
     // Batch-load all profiles and configs to compute isConfigurable (avoids N+1)
-    const [allProfiles, allConfigs] = await Promise.all([
+    const [allProfiles, allConfigs, bindings, remotes] = await Promise.all([
       this.storage.listAgentProfiles({ limit: 10000 }),
       this.storage.listAllProfileProviderConfigs(),
+      this.storage.listRemoteProjectBindings(),
+      this.storage.listRemoteRegistrationIdentities(),
     ]);
     const configurableProjects = this.computeConfigurableProjects(allProfiles.items, allConfigs);
+    const remoteByProject = routedProjectRemotes(bindings, remotes);
 
     // Batch-check bundled upgrades for all projects
     const projectsForUpgradeCheck = projects.map((project) => {
@@ -323,15 +507,16 @@ export class ProjectsController {
     });
     const bundledUpgrades = this.projects.getBundledUpgradesForProjects(projectsForUpgradeCheck);
 
-    // Enrich each project with template metadata, isConfigurable, and bundled upgrade info
     return {
       total,
       limit: resolvedLimit,
       offset: resolvedOffset,
       items: projects.map((project) => ({
         ...this.enrichProjectWithMap(project, metadataMap),
+        ...(scope && { workspaceId: scope.workspaceByProject.get(project.id) }),
         isConfigurable: configurableProjects.has(project.id),
         bundledUpgradeAvailable: bundledUpgrades.get(project.id) ?? null,
+        remote: remoteByProject.get(project.id) ?? null,
       })),
     };
   }
@@ -402,10 +587,33 @@ export class ProjectsController {
     return configurable;
   }
 
+  @Get('progress')
+  @ApiContract({
+    id: 'projects.list-progress',
+    summary: 'List project progress on this instance. Live totals include Main and all tracks.',
+    effect: 'read',
+    routing: 'instance',
+    query: ProjectProgressListQuerySchema,
+  })
+  async listProgress(@Query() query: unknown): Promise<ProjectProgressPage> {
+    const filter = operatorExecution('projects.list-progress')?.filter;
+    const options = ProjectProgressListQuerySchema.parse(query);
+    return this.progress.listProgress(
+      filter ? { ...options, workspaceId: undefined, projectIds: filter.projectIds } : options,
+    );
+  }
+
   // Legacy template endpoints removed - use /api/templates instead
   // See TemplatesController for new unified template API
 
   @Get('by-path')
+  @ApiContract({
+    id: 'projects.get-by-path',
+    summary: 'Find a project by its absolute root path.',
+    effect: 'read',
+    routing: 'home',
+    query: z.object({ path: z.string().min(1) }),
+  })
   async getProjectByPath(@Query('path') path?: string): Promise<ProjectWithMetadata> {
     logger.info({ path }, 'GET /api/projects/by-path');
 
@@ -429,8 +637,19 @@ export class ProjectsController {
   }
 
   @Post('from-registry')
+  @ApiContract({
+    id: 'projects.create-from-registry',
+    summary: 'Create a project from a registry template version.',
+    effect: 'write',
+    routing: 'home',
+    body: CreateProjectFromRegistryRequestSchema,
+    secrets: { response: ['message', 'details.expected'] },
+  })
   @HttpCode(HttpStatus.CREATED)
-  async createProjectFromRegistry(@Body() body: CreateProjectFromRegistryDto) {
+  async createProjectFromRegistry(
+    @Body() body: CreateProjectFromRegistryDto,
+    @Req() request?: FastifyRequest,
+  ) {
     logger.info('POST /api/projects/from-registry');
     const parsed = parseRequestBody(
       CreateProjectFromRegistryRequestSchema,
@@ -440,6 +659,7 @@ export class ProjectsController {
     const projectDescription =
       typeof parsed.projectDescription === 'string' ? parsed.projectDescription : undefined;
     return this.registryImport.createProjectFromRegistry({
+      vaultAccess: vaultAccessPolicy(request),
       slug: parsed.slug,
       version: parsed.version,
       projectName: parsed.projectName,
@@ -450,11 +670,21 @@ export class ProjectsController {
   }
 
   @Post(':id/upgrade-template')
+  @ApiContract({
+    id: 'projects.upgrade-template',
+    summary: 'Replace the project setup with a newer version of its installed template.',
+    effect: 'destructive',
+    routing: 'project',
+    projectParam: 'id',
+    body: UpgradeTemplateRequestSchema,
+    secrets: { response: ['error'] },
+  })
   @HttpCode(HttpStatus.OK)
   async upgradeTemplate(
     @Param('id') id: string,
     @Body() body: UpgradeTemplateDto,
     @Res({ passthrough: true }) reply?: FastifyReply,
+    @Req() request?: FastifyRequest,
   ) {
     logger.info({ projectId: id }, 'POST /api/projects/:id/upgrade-template');
     const parsed = parseRequestBody(
@@ -464,6 +694,7 @@ export class ProjectsController {
     );
     const result = await this.templateUpgrade.upgradeProject({
       projectId: id,
+      vaultAccess: vaultAccessPolicy(request),
       targetVersion: parsed.targetVersion,
       ...(parsed.selectedProviderNames !== undefined
         ? { selectedProviderNames: normalizeSelectedProviderNames(parsed.selectedProviderNames) }
@@ -480,13 +711,27 @@ export class ProjectsController {
         ? { expectedDeletedScheduleIds: parsed.expectedDeletedScheduleIds }
         : {}),
     });
-    if (result.code === SCHEDULE_DELETIONS_CHANGED) reply?.code(HttpStatus.CONFLICT);
+    if (result.code === SCHEDULE_DELETIONS_CHANGED || result.code === 'TRACKS_EXIST')
+      reply?.code(HttpStatus.CONFLICT);
     return result;
   }
 
   @Post(':id/upgrade-template/preview')
+  @ApiContract({
+    id: 'projects.preview-template-upgrade',
+    summary: 'Preview the target template or check how the current roster would be preserved.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+    body: UpgradeTemplateRequestSchema,
+    secrets: { response: [...previewSecretPaths, 'error'] },
+  })
   @HttpCode(HttpStatus.OK)
-  async previewTemplateUpgrade(@Param('id') id: string, @Body() body: UpgradeTemplateDto) {
+  async previewTemplateUpgrade(
+    @Param('id') id: string,
+    @Body() body: UpgradeTemplateDto,
+    @Req() request?: FastifyRequest,
+  ) {
     logger.info({ projectId: id }, 'POST /api/projects/:id/upgrade-template/preview');
     const parsed = parseRequestBody(
       UpgradeTemplateRequestSchema,
@@ -495,6 +740,7 @@ export class ProjectsController {
     );
     return this.templateUpgrade.previewUpgrade({
       projectId: id,
+      vaultAccess: vaultAccessPolicy(request),
       targetVersion: parsed.targetVersion,
       ...(parsed.preserveTeamSetup
         ? {
@@ -507,8 +753,20 @@ export class ProjectsController {
   }
 
   @Post(':id/restore-backup')
+  @ApiContract({
+    id: 'projects.restore-backup',
+    summary: 'Restore the project setup from an upgrade recovery backup.',
+    effect: 'destructive',
+    routing: 'project',
+    projectParam: 'id',
+    body: RestoreTemplateBackupRequestSchema,
+  })
   @HttpCode(HttpStatus.OK)
-  async restoreTemplateBackup(@Param('id') id: string, @Body() body: RestoreTemplateBackupDto) {
+  async restoreTemplateBackup(
+    @Param('id') id: string,
+    @Body() body: RestoreTemplateBackupDto,
+    @Req() request?: FastifyRequest,
+  ) {
     logger.info({ projectId: id }, 'POST /api/projects/:id/restore-backup');
     const parsed = parseRequestBody(
       RestoreTemplateBackupRequestSchema,
@@ -521,11 +779,21 @@ export class ProjectsController {
       throw new NotFoundException(`Backup ${parsed.backupId} not found for project ${id}`);
     }
 
-    const result = await this.templateUpgrade.restoreBackup(parsed.backupId);
+    const result = await this.templateUpgrade.restoreBackup(
+      parsed.backupId,
+      vaultAccessPolicy(request),
+    );
     return { success: true, message: 'Backup restored successfully', ...result };
   }
 
   @Get(':id/template-backup/:backupId')
+  @ApiContract({
+    id: 'projects.get-template-backup',
+    summary: 'Get metadata for a project upgrade backup.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+  })
   async getTemplateBackup(
     @Param('id') id: string,
     @Param('backupId') backupId: string,
@@ -547,6 +815,13 @@ export class ProjectsController {
   }
 
   @Get(':id/template-backups')
+  @ApiContract({
+    id: 'projects.list-template-backups',
+    summary: 'List available upgrade recovery backups for the project.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+  })
   async getTemplateBackups(@Param('id') id: string) {
     logger.info({ projectId: id }, 'GET /api/projects/:id/template-backups');
     const backups = this.templateUpgrade.getProjectBackups(id);
@@ -557,24 +832,81 @@ export class ProjectsController {
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'projects.get',
+    summary: 'Get a project and its template metadata.',
+    effect: 'read',
+    routing: 'home',
+    projectParam: 'id',
+    homeOfflineVm: true,
+  })
   async getProject(@Param('id') id: string): Promise<ProjectWithMetadata> {
     logger.info({ id }, 'GET /api/projects/:id');
     const project = await this.storage.getProject(id);
-    return this.enrichProject(project);
+    const workspaceId = operatorExecution('projects.get')?.workspaceByProject.get(id);
+    return this.enrichProject(workspaceId ? { ...project, workspaceId } : project);
+  }
+
+  @Get(':id/context')
+  @ApiContract({
+    id: 'projects.get-context',
+    summary:
+      'Read the workflow guide, board statuses, and Main and track rosters. Use isProjectOwner on Main and tracks[].ownerAgentId for tracks. Poll projects.get-progress for live updates.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+  })
+  async getProjectContext(@Param('id') id: string): Promise<ProjectProgressContext> {
+    return this.progress.getContext(id);
+  }
+
+  @Get(':id/progress')
+  @ApiContract({
+    id: 'projects.get-progress',
+    summary:
+      'Poll epic counts, owner reports, agent activity and waiting sessions across Main and tracks. Recent epics include trackId. Read projects.get-context for the guide.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+    query: ProjectProgressQuerySchema,
+  })
+  async getProjectProgress(
+    @Param('id') id: string,
+    @Query() query: unknown,
+  ): Promise<ProjectProgress> {
+    const { limit, reportsAfter } = ProjectProgressQuerySchema.parse(query);
+    return this.progress.getProgress(id, limit, reportsAfter);
   }
 
   @Get(':id/statuses')
+  @ApiContract({
+    id: 'projects.list-statuses',
+    summary: 'List statuses for a project.',
+    effect: 'read',
+    routing: 'home',
+    projectParam: 'id',
+    homeOfflineVm: true,
+  })
   async listStatuses(@Param('id') id: string) {
     logger.info({ projectId: id }, 'GET /api/projects/:id/statuses');
     return this.storage.listStatuses(id);
   }
 
   @Get(':id/stats')
+  @ApiContract({
+    id: 'projects.get-stats',
+    summary: 'Get the counts of epics and agents for a project.',
+    effect: 'read',
+    routing: 'home',
+    projectParam: 'id',
+    homeOfflineVm: true,
+  })
   async getProjectStats(@Param('id') id: string) {
     logger.info({ projectId: id }, 'GET /api/projects/:id/stats');
+    // Only the totals are read; they count every row of the project.
     const [epics, agents] = await Promise.all([
-      this.storage.listEpics(id, {}),
-      this.storage.listAgents(id, {}),
+      this.storage.listEpics(id, { limit: 1 }),
+      this.storage.listAgents(id, 'main', { limit: 1 }),
     ]);
     return {
       epicsCount: epics.total,
@@ -583,6 +915,12 @@ export class ProjectsController {
   }
 
   @Get(':id/template-manifest')
+  @ApiContract({
+    id: 'projects.get-template-manifest',
+    summary: 'Get the manifest of the template installed in the project.',
+    effect: 'read',
+    routing: 'home',
+  })
   async getTemplateManifest(@Param('id') id: string) {
     logger.info({ projectId: id }, 'GET /api/projects/:id/template-manifest');
     return this.projects.getTemplateManifestForProject(id);
@@ -593,38 +931,23 @@ export class ProjectsController {
   // requires a template selection and performs transactional import.
 
   @Post('setup-preview')
+  @ApiContract({
+    id: 'projects.preview-setup',
+    summary: 'Inspect a template and check provider availability on the selected instance.',
+    effect: 'read',
+    routing: 'instance',
+    body: SetupPreviewSchema,
+    secrets: {
+      request: [
+        ...templateSecretPaths.map((path) => `rawContent.${path}`),
+        'rawContent.vaultAccess',
+      ],
+      response: previewSecretPaths,
+    },
+  })
   @HttpCode(HttpStatus.OK)
   async setupPreview(@Body() body: unknown) {
     logger.info('POST /api/projects/setup-preview');
-
-    // Accept exactly one of {slug(+version) | templatePath | rawContent}. rawContent is
-    // ExportSchema.parse-validated in the service; request-shape ZodErrors and parse
-    // ZodErrors both surface as 400 with details via the global exception filter.
-    const SetupPreviewSchema = z
-      .object({
-        slug: z.preprocess(
-          normalizeOptionalStringField,
-          z.string().min(1).regex(SLUG_PATTERN, VALIDATION_MESSAGES.INVALID_SLUG).optional(),
-        ),
-        version: z
-          .string()
-          .regex(SEMVER_PATTERN, VALIDATION_MESSAGES.INVALID_VERSION)
-          .nullable()
-          .optional(),
-        templatePath: z.preprocess(normalizeOptionalStringField, z.string().min(1).optional()),
-        rawContent: z.record(z.string(), z.unknown()).optional(),
-      })
-      .refine(
-        (data) => {
-          const sources = [!!data.slug, !!data.templatePath, !!data.rawContent].filter(Boolean);
-          return sources.length === 1;
-        },
-        { message: 'Provide exactly one of slug, templatePath, or rawContent' },
-      )
-      .refine((data) => !(data.version && (data.templatePath || data.rawContent)), {
-        message: 'version can only be specified together with slug',
-        path: ['version'],
-      });
 
     const parsed = SetupPreviewSchema.parse(body);
 
@@ -637,66 +960,21 @@ export class ProjectsController {
   }
 
   @Post('from-template')
+  @ApiContract({
+    id: 'projects.create-from-template',
+    summary: 'Create a project from a bundled, registry, or file template.',
+    effect: 'write',
+    routing: 'home',
+    body: CreateFromTemplateSchema,
+    secrets: { request: ['rawContent.vaultAccess'] },
+  })
   @HttpCode(HttpStatus.CREATED)
-  async createProjectFromTemplate(@Body() body: unknown, @Res() reply?: FastifyReply) {
+  async createProjectFromTemplate(
+    @Body() body: unknown,
+    @Res() reply?: FastifyReply,
+    @Req() request?: FastifyRequest,
+  ) {
     logger.info('POST /api/projects/from-template');
-
-    // Support slug/templateId (registry/bundled) OR templatePath (file-based)
-    const CreateFromTemplateSchema = z
-      .object({
-        name: z.string().min(1, 'Project name is required'),
-        description: z.string().nullable().optional(),
-        rootPath: z.string().min(1, 'Root path is required'),
-        projectId: z.string().uuid().optional(),
-        workspaceId: WorkspaceIdSchema.optional(),
-        slug: z.preprocess(
-          normalizeOptionalStringField,
-          z.string().min(1).regex(SLUG_PATTERN, VALIDATION_MESSAGES.INVALID_SLUG).optional(),
-        ),
-        version: z
-          .string()
-          .regex(SEMVER_PATTERN, VALIDATION_MESSAGES.INVALID_VERSION)
-          .nullable()
-          .optional(),
-        templateId: z.preprocess(
-          normalizeOptionalStringField,
-          z.string().min(1).regex(SLUG_PATTERN, VALIDATION_MESSAGES.INVALID_SLUG).optional(),
-        ), // Legacy: alias for slug
-        templatePath: z.preprocess(normalizeOptionalStringField, z.string().min(1).optional()), // File-based template path
-        familyProviderMappings: FamilyProviderMappingsSchema,
-        presetName: z.string().min(1).optional(),
-        // Per-agent config overrides (wizard/API). Exactly TemplatePresetAgentConfigSchema;
-        // mutually exclusive with presetName (refine below). Stripped from the template payload.
-        agentOverrides: z.array(TemplatePresetAgentConfigSchema).optional(),
-        // Transient provider choice metadata (Step-1 wizard). Non-empty when present.
-        selectedProviderNames: SelectedProviderNamesSchema,
-        teamOverrides: TeamOverridesSchema,
-      })
-      .refine(
-        (data) => {
-          const hasSlugOrTemplateId = !!(data.slug || data.templateId);
-          const hasTemplatePath = !!data.templatePath;
-          // XOR: exactly one of (slug/templateId) or templatePath must be provided
-          return hasSlugOrTemplateId !== hasTemplatePath;
-        },
-        {
-          message: 'Provide either (slug or templateId) OR templatePath, but not both or neither',
-        },
-      )
-      .refine(
-        (data) => {
-          // Reject version when templatePath is provided
-          if (data.templatePath && data.version) {
-            return false;
-          }
-          return true;
-        },
-        {
-          message: 'version cannot be specified when using templatePath',
-          path: ['version'],
-        },
-      )
-      .refine(PRESET_OR_OVERRIDES.predicate, PRESET_OR_OVERRIDES.issue);
 
     const parsed = CreateFromTemplateSchema.parse(body);
 
@@ -737,7 +1015,10 @@ export class ProjectsController {
             : {}),
           ...(parsed.teamOverrides ? { teamOverrides: parsed.teamOverrides } : {}),
         };
-    const result = await this.projects.createFromTemplate(input);
+    const result = await this.projects.createFromTemplate({
+      ...input,
+      vaultAccess: vaultAccessPolicy(request),
+    });
     if (result && 'providerMappingRequired' in result && result.providerMappingRequired.canImport) {
       reply?.code(HttpStatus.BAD_REQUEST);
     }
@@ -746,6 +1027,13 @@ export class ProjectsController {
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'projects.update',
+    summary: 'Update project metadata or move the project to another workspace.',
+    effect: 'write',
+    routing: 'home',
+    body: UpdateProjectSchema,
+  })
   async updateProject(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ id }, 'PUT /api/projects/:id');
     const data = UpdateProjectSchema.parse(body) as UpdateProject;
@@ -753,18 +1041,42 @@ export class ProjectsController {
   }
 
   @Delete(':id')
-  async deleteProject(@Param('id') id: string): Promise<void> {
+  @ApiContract({
+    id: 'projects.delete',
+    summary: 'Stop project sessions, remove checkouts and delete the project.',
+    effect: 'destructive',
+    routing: 'home',
+    query: DeleteProjectQuerySchema,
+  })
+  async deleteProject(@Param('id') id: string, @Query() query: unknown): Promise<void> {
     logger.info({ id }, 'DELETE /api/projects/:id');
-    await this.projects.deleteProject(id);
+    await this.projects.deleteProject(id, DeleteProjectQuerySchema.parse(query));
   }
 
   @Get(':id/export')
+  @ApiContract({
+    id: 'projects.export',
+    summary: 'Export the project setup as a portable template.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+    secrets: { response: exportSecretPaths },
+  })
   async exportProject(@Param('id') id: string) {
     logger.info({ projectId: id }, 'GET /api/projects/:id/export');
     return this.projects.exportProject(id);
   }
 
   @Post(':id/export')
+  @ApiContract({
+    id: 'projects.export-with-overrides',
+    summary: 'Export the project setup with optional manifest and preset overrides.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+    body: ExportWithOverridesSchema.nullish(),
+    secrets: { response: exportSecretPaths },
+  })
   async exportProjectWithOverrides(@Param('id') id: string, @Body() body?: unknown) {
     logger.info({ projectId: id }, 'POST /api/projects/:id/export');
 
@@ -782,6 +1094,16 @@ export class ProjectsController {
   }
 
   @Post(':id/import')
+  @ApiContract({
+    id: 'projects.import',
+    summary: 'Preview or commit replacement of the project setup with the supplied template.',
+    effect: ({ query }) => (isDryRunQuery(query?.dryRun) ? 'read' : 'destructive'),
+    routing: 'project',
+    projectParam: 'id',
+    query: z.object({ dryRun: z.string().optional() }),
+    body: ImportProjectWireSchema,
+    secrets: { request: [...templateSecretPaths, 'vaultAccess'] },
+  })
   async importProject(
     @Param('id') id: string,
     @Query('dryRun') dryRun?: string,
@@ -798,9 +1120,10 @@ export class ProjectsController {
       [key: string]: unknown;
     },
     @Res() reply?: FastifyReply,
+    @Req() request?: FastifyRequest,
   ) {
     logger.info({ projectId: id, dryRun }, 'POST /api/projects/:id/import');
-    const isDryRun = (dryRun ?? '').toString().toLowerCase() === 'true';
+    const isDryRun = isDryRunQuery(dryRun);
     // Keep request controls outside the template payload passed to ExportSchema.parse.
     const {
       statusMappings,
@@ -902,6 +1225,7 @@ export class ProjectsController {
 
     const result = await this.projects.importProject({
       projectId: id,
+      vaultAccess: vaultAccessPolicy(request),
       payload,
       dryRun: isDryRun,
       statusMappings,
@@ -913,7 +1237,10 @@ export class ProjectsController {
       ...(preserveTeamSetup ? { preserveTeamSetup } : {}),
       ...(expectedDeletedScheduleIds !== undefined ? { expectedDeletedScheduleIds } : {}),
     });
-    if ('code' in result && result.code === SCHEDULE_DELETIONS_CHANGED) {
+    if (
+      'code' in result &&
+      (result.code === SCHEDULE_DELETIONS_CHANGED || result.code === 'TRACKS_EXIST')
+    ) {
       reply?.code(HttpStatus.CONFLICT);
     } else if (
       (!isDryRun && 'readiness' in result && result.readiness?.ready === false) ||
@@ -937,6 +1264,13 @@ export class ProjectsController {
    * Returns activePreset with drift validation (null if drifted)
    */
   @Get(':id/presets')
+  @ApiContract({
+    id: 'projects.list-presets',
+    summary: 'List project presets and identify the active preset.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+  })
   async getProjectPresets(@Param('id') id: string): Promise<ProjectPresetsResponse> {
     logger.info({ projectId: id }, 'GET /api/projects/:id/presets');
 
@@ -989,14 +1323,19 @@ export class ProjectsController {
    * Updates agent provider assignments and team config selections.
    */
   @Post(':id/presets/apply')
+  @ApiContract({
+    id: 'projects.apply-preset',
+    summary: 'Apply a named preset to the project agents and teams.',
+    effect: 'write',
+    routing: 'project',
+    projectParam: 'id',
+    body: ApplyPresetSchema,
+  })
   @HttpCode(HttpStatus.OK)
   async applyPreset(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ projectId: id }, 'POST /api/projects/:id/presets/apply');
 
     // Validate request body
-    const ApplyPresetSchema = z.object({
-      presetName: z.string().min(1, 'Preset name is required'),
-    });
     const parsed = ApplyPresetSchema.parse(body);
 
     // Verify project exists - let NestJS error filter handle NotFoundError → 404
@@ -1006,7 +1345,7 @@ export class ProjectsController {
     const result = await this.projects.applyPreset(id, parsed.presetName);
 
     // Get updated agent list for response
-    const agentsRes = await this.storage.listAgents(id, { limit: 1000, offset: 0 });
+    const agentsRes = await this.storage.listAgents(id, 'main', { limit: 1000, offset: 0 });
 
     return {
       applied: result.applied,
@@ -1020,6 +1359,14 @@ export class ProjectsController {
    * Create a new preset for a project
    */
   @Post(':id/presets')
+  @ApiContract({
+    id: 'projects.create-preset',
+    summary: 'Create a named configuration preset for the project.',
+    effect: 'write',
+    routing: 'project',
+    projectParam: 'id',
+    body: PresetInputSchema,
+  })
   @HttpCode(HttpStatus.CREATED)
   async createPreset(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ projectId: id }, 'POST /api/projects/:id/presets');
@@ -1050,25 +1397,19 @@ export class ProjectsController {
    * Update an existing preset for a project
    */
   @Patch(':id/presets')
+  @ApiContract({
+    id: 'projects.update-preset',
+    summary: 'Update a named configuration preset for the project.',
+    effect: 'write',
+    routing: 'project',
+    projectParam: 'id',
+    body: UpdatePresetSchema,
+  })
   @HttpCode(HttpStatus.OK)
   async updatePreset(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ projectId: id }, 'PATCH /api/projects/:id/presets');
 
     // Validate request body
-    const UpdatePresetSchema = z
-      .object({
-        presetName: z.string().min(1, 'Preset name is required'),
-        updates: z
-          .object({
-            name: z.string().min(1).optional(),
-            description: z.string().nullable().optional(),
-            agentConfigs: z.array(TemplatePresetAgentConfigSchema).optional(),
-            teamConfigs: PresetTeamConfigsSchema.optional(),
-          })
-          .strict(),
-      })
-      .strict();
-
     const parseResult = UpdatePresetSchema.safeParse(body);
     if (!parseResult.success) {
       const errors = parseResult.error.errors
@@ -1114,17 +1455,19 @@ export class ProjectsController {
    * Body: { presetName: string }
    */
   @Delete(':id/presets')
+  @ApiContract({
+    id: 'projects.delete-preset',
+    summary: 'Delete a named configuration preset from the project.',
+    effect: 'destructive',
+    routing: 'project',
+    projectParam: 'id',
+    body: DeletePresetSchema,
+  })
   @HttpCode(HttpStatus.OK)
   async deletePreset(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ projectId: id }, 'DELETE /api/projects/:id/presets');
 
     // Validate request body
-    const DeletePresetSchema = z
-      .object({
-        presetName: z.string().min(1, 'Preset name is required'),
-      })
-      .strict();
-
     const parseResult = DeletePresetSchema.safeParse(body);
     if (!parseResult.success) {
       const errors = parseResult.error.errors

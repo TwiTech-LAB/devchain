@@ -49,7 +49,10 @@ export class ProjectWorkspaceStorageDelegate
   extends BaseStorageDelegate
   implements ProjectWorkspaceStorage
 {
-  constructor(context: StorageDelegateContext) {
+  constructor(
+    context: StorageDelegateContext,
+    private readonly notifyDirectory: () => undefined,
+  ) {
     super(context);
   }
 
@@ -82,6 +85,7 @@ export class ProjectWorkspaceStorageDelegate
         this.rethrowNameConflict(error, name);
       }
 
+      this.txRunner.afterCommit(this.notifyDirectory);
       logger.info({ workspaceId: id }, 'Created project workspace');
       return this.getProjectWorkspaceSync(id);
     });
@@ -100,6 +104,7 @@ export class ProjectWorkspaceStorageDelegate
         this.rethrowNameConflict(error, name);
       }
 
+      this.txRunner.afterCommit(this.notifyDirectory);
       logger.info({ workspaceId: id }, 'Renamed project workspace');
       return this.getProjectWorkspaceSync(id);
     });
@@ -133,6 +138,7 @@ export class ProjectWorkspaceStorageDelegate
       const now = new Date().toISOString();
       requestedIds.forEach((id, position) => update.run(position, now, id));
 
+      this.txRunner.afterCommit(this.notifyDirectory);
       logger.info({ workspaceIds: requestedIds }, 'Reordered project workspaces');
       return this.listProjectWorkspacesSync();
     });
@@ -182,6 +188,7 @@ export class ProjectWorkspaceStorageDelegate
         .run(id);
       this.rawClient.prepare('DELETE FROM project_workspaces WHERE id = ?').run(id);
 
+      this.txRunner.afterCommit(this.notifyDirectory);
       logger.info(
         {
           workspaceId: id,

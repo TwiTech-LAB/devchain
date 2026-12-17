@@ -8,6 +8,7 @@ import {
   Res,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { ApiConsumes, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { Readable } from 'node:stream';
@@ -24,6 +25,10 @@ export class SessionImagesController {
   constructor(private readonly images: SessionImageUploadService) {}
 
   @Post(':id/attachments')
+  @ApiExcluded({
+    reason: 'non-json',
+    note: 'Uploads a binary image body for a session.',
+  })
   @ApiOperation({ summary: 'Stage a copied image for a live project agent session' })
   @ApiConsumes('application/octet-stream')
   @ApiResponse({ status: 201, description: 'Session-scoped image reference' })

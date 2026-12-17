@@ -1,3 +1,4 @@
+import { RemoteRoutineScheduler } from '../sync/remote-routine-scheduler.service';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
@@ -119,19 +120,21 @@ function setup(git = false) {
   const writes = new HomeGitWriteStore(db);
   const listBackups = jest.fn(async (): Promise<HomeGitRecovery[]> => []);
   const executor = new FakeProcessExecutor();
+  const stepDown = jest.fn();
   const homeGit = new HomeGitWriteService(
-    {} as never,
+    { getRemote: async () => ({ name: 'VM' }) } as never,
     {} as never,
     host as never,
     home as never,
     {} as never,
     executor,
     writes,
-    {} as never,
+    { stepDown } as never,
     owner,
     { list: listBackups } as never,
     DEFAULT_HOME_GIT_WRITE_TIMINGS,
     { for: jest.fn() },
+    new RemoteRoutineScheduler(),
   );
   const hasPendingRecovery = jest.spyOn(homeGit, 'hasPendingRecovery');
   const handoff = new FileSyncHandoff(
@@ -167,6 +170,7 @@ function setup(git = false) {
     owner,
     vmRecord,
     hasPendingRecovery,
+    stepDown,
     writes,
     listBackups,
   };
@@ -1005,6 +1009,32 @@ describe('FileSyncHandoff', () => {
     expect(run.details.vmGuardInstalled).toBe(true);
   });
 
+  it('refuses to proceed with a code-only copy when Git became unavailable after track release', async () => {
+    const { handoff, run, home, peer } = setup();
+    run.details.hasTracks = true;
+    await expect(handoff.initial(run, 'p1')).rejects.toMatchObject({
+      code: 'TRACKS_NEED_GIT_SYNC',
+    });
+    expect(home.folders.size).toBe(0);
+    expect(peer.folders.size).toBe(0);
+  });
+
+  it('refuses a missing VM Git share before closing admission or pausing folders', async () => {
+    const { handoff, run, host, peer } = setup(true);
+    run.details.hasTracks = true;
+    await handoff.initial(run, 'p1');
+    await handoff.flipToHost(run, 'p1');
+    await peer.removeFolder('git:p1');
+
+    await expect(handoff.final(run, 'p1')).rejects.toMatchObject({
+      code: 'TRACKS_NEED_GIT_SYNC',
+      message: expect.stringMatching(/restore the Git share.*retry/i),
+    });
+    expect(host.gitCoordinatorClose).not.toHaveBeenCalled();
+    expect(run.details.fileSyncPaused).toBeUndefined();
+    expect(peer.folders.has('git:p1')).toBe(false);
+  });
+
   it('shares every folder paused, unpauses the receiver first and reports completion', async () => {
     const { home, peer, handoff, run, calls, reports } = setup();
 
@@ -1373,6 +1403,22 @@ describe('split git handoffs', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('refuses disconnect while an explicit settlement still fails on a journaled reclaim', async () => {
+    const { handoff, host, owner, vmRecord, writes, stepDown } = setup(true);
+    owner.commitSettled('p1', { ...vmRecord(), owner: 'home', generation: 2 });
+    host.syncFolderExists.mockResolvedValue(true);
+    host.gitCoordinatorStatus.mockResolvedValue({ ...vmRecord(), owner: 'vm', generation: 3 });
+    stepDown.mockRejectedValue(new Error('settlement unavailable'));
+    for (let i = 0; i < 2; i++) {
+      await expect(handoff.prepareGitDisconnect('p1', 'r1', false)).rejects.toMatchObject({
+        code: 'GIT_RECOVERY_PENDING',
+      });
+    }
+    expect(stepDown).toHaveBeenCalledTimes(2);
+    expect(writes.stepDownStartedAt('p1', 'r1', 3)).toBe(stepDown.mock.calls[0][0].startedAt);
+    expect(owner.get('p1')).toBe('home');
   });
 
   it('refuses the Force sync copy after a VM reclaim with a superseded home write', async () => {

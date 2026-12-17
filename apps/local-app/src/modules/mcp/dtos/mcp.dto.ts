@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { AskQuestionInputSchema, ResolveQuestionInputSchema } from '@devchain/shared';
 import {
   INTEGRATION_PROVIDER_IDS,
   type IntegrationProvider,
@@ -513,6 +514,18 @@ export const McpResourceRequestSchema = z.object({
 
 export type McpResourceRequest = z.infer<typeof McpResourceRequestSchema>;
 
+export interface TrackMcpBinding {
+  readonly trackId: string;
+  readonly sessionId: string | string[] | undefined;
+}
+
+export const TrackMcpBindingSchema = z
+  .object({
+    trackId: z.string().uuid(),
+    sessionId: z.string().uuid(),
+  })
+  .strict();
+
 /**
  * MCP Response payloads
  */
@@ -1022,6 +1035,25 @@ export interface DeleteEpicRelationResponse {
   deleted: boolean;
 }
 
+const QuestionSession = z
+  .string()
+  .min(8)
+  .max(36)
+  .describe('Running session UUID or its 8+ character prefix');
+export const AskUserParamsSchema = AskQuestionInputSchema.extend({
+  sessionId: QuestionSession,
+}).strict();
+export const QuestionStatusParamsSchema = z
+  .object({ sessionId: QuestionSession, requestId: z.string().uuid() })
+  .strict();
+export const QuestionResolveParamsSchema = ResolveQuestionInputSchema.extend(
+  QuestionStatusParamsSchema.shape,
+).strict();
+
+export type AskUserParams = z.infer<typeof AskUserParamsSchema>;
+export type QuestionStatusParams = z.infer<typeof QuestionStatusParamsSchema>;
+export type QuestionResolveParams = z.infer<typeof QuestionResolveParamsSchema>;
+
 // devchain_send_message
 // Sender identity is derived from sessionId (ctx.agent).
 // Allows:
@@ -1160,6 +1192,7 @@ export interface SessionSummary {
   sessionIdShort: string; // Only expose 8-char prefix for security
   agentName: string;
   projectName: string;
+  trackName?: string;
   status: string;
   startedAt: string;
 }
@@ -1213,6 +1246,7 @@ export interface AgentSessionContext {
     id: string;
     name: string;
     projectId: string;
+    trackId: string | null;
   } | null;
   project: {
     id: string;
@@ -1442,6 +1476,8 @@ export const ListReviewsParamsSchema = z
 export type ListReviewsParams = z.infer<typeof ListReviewsParamsSchema>;
 
 export interface ReviewSummary {
+  trackId: string | null;
+  trackName: string | null;
   id: string;
   title: string;
   description: string | null;

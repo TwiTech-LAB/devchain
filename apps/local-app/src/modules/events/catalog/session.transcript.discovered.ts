@@ -10,6 +10,8 @@ export const sessionTranscriptDiscoveredEvent = {
     providerName: z.string().min(1),
     /** Provider session id (e.g. `ses_…`); required by DB-backed watchers. */
     providerSessionId: z.string().optional(),
+    /** A restore or rollback reuses an existing transcript. */
+    restored: z.boolean().optional(),
   }),
 } as const;
 

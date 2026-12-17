@@ -22,7 +22,7 @@ function makeCtx(overrides: Partial<PromptToolContext> = {}): PromptToolContext 
 const agentSession: AgentSessionContext = {
   type: 'agent',
   session: { id: 'session-1', agentId: 'agent-1', status: 'running', startedAt: '2026-01-01' },
-  agent: { id: 'agent-1', name: 'Coder', projectId: 'proj-1' },
+  agent: { id: 'agent-1', name: 'Coder', projectId: 'proj-1', trackId: null },
   project: { id: 'proj-1', name: 'Demo', rootPath: '/tmp' },
 };
 

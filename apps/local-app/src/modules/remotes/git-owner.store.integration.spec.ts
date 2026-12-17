@@ -286,6 +286,7 @@ describe('Git owner persistence', () => {
             { pushNow: async () => undefined } as never,
             { pushNow: async () => undefined } as never,
             { prepareConnect: async () => undefined } as never,
+            {} as never,
           )
         : new DetachOperation(
             unused,
@@ -301,6 +302,7 @@ describe('Git owner persistence', () => {
             owner,
             {} as never,
             {} as never,
+            unused,
           );
     const step = instance.steps.find((candidate) => candidate.id === stepId)!;
     await step.run({

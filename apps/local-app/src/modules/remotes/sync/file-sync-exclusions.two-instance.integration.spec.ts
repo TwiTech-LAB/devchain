@@ -18,6 +18,7 @@ import { SyncthingManager } from '../../file-sync/syncthing-manager.service';
 import { ensureProvider } from '../replica/__fixtures__/replica-seed';
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import type { ProjectFileSyncFailures } from './remote-file-sync.dto';
+import { RemoteLiveSyncService } from './remote-live-sync.service';
 
 let binary = process.env.SYNCTHING_BIN;
 try {
@@ -59,6 +60,14 @@ real('suggested and fixed exclusions across two Syncthing instances', () => {
   const owned: string[] = [];
   let syncthingHomes: string[] = [];
   const folderId = () => `code:${projectId}`;
+  // An idle folder can still be paused by the next watcher restart. Queue one
+  // operation at a time so upkeep can continue between readiness probes.
+  const betweenTicks = <T>(operation: () => Promise<T>) =>
+    pair.home.app.get(RemoteLiveSyncService).runExclusive(projectId, (active) => {
+      expect(active()).toBe(true);
+      return operation();
+    });
+  const rescan = (peer: FileSyncService) => betweenTicks(() => peer.rescan(folderId()));
   const write = (root: string, path: string, contents: string) => {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), contents);
@@ -287,7 +296,7 @@ real('suggested and fixed exclusions across two Syncthing instances', () => {
     ];
     for (const path of globPaths) write(hostRoot, path, 'VM glob match verification');
     write(hostRoot, 'glob-sync-barrier.txt', 'glob scan completed');
-    await host.rescan(folderId());
+    await rescan(host);
     await waitForValue(
       async () =>
         readWhenAvailable(join(homeRoot, protectedPath)) === 'VM glob match verification' &&
@@ -304,7 +313,7 @@ real('suggested and fixed exclusions across two Syncthing instances', () => {
     write(hostRoot, 'cache/.gitignore', '*\n!.gitignore\n# VM tracked edit\n');
     write(hostRoot, 'cache/b.bin', 'ignored VM cache output');
     write(hostRoot, 'cache-control.txt', 'cache sync barrier');
-    await host.rescan(folderId());
+    await rescan(host);
     await waitForValue(
       async () =>
         existsSync(join(homeRoot, 'cache-control.txt')) &&
@@ -320,9 +329,11 @@ real('suggested and fixed exclusions across two Syncthing instances', () => {
     write(homeRoot, failedPath, 'unreadable home output');
     unreadableFiles.push(unreadable);
     chmodSync(unreadable, 0o000);
-    await home.rescan(folderId());
+    await rescan(home);
     await waitForValue(async () => {
-      const status = await home.status(folderId(), undefined, { allErrors: true });
+      const status = await betweenTicks(() =>
+        home.status(folderId(), undefined, { allErrors: true }),
+      );
       return (
         (status.errors ?? 0) >= 1 &&
         status.fileErrors?.some(
@@ -358,7 +369,7 @@ real('suggested and fixed exclusions across two Syncthing instances', () => {
     write(hostRoot, 'runtime/keep.txt', 'VM tracked edit');
     write(hostRoot, 'runtime/locked/other.txt', 'untracked VM output');
     write(hostRoot, 'control.txt', 'sync barrier');
-    await host.rescan(folderId());
+    await rescan(host);
     await waitForValue(
       async () =>
         existsSync(join(homeRoot, 'control.txt')) &&

@@ -1,9 +1,12 @@
+import { isE2eeVerified } from '@devchain/shared';
 import { Inject, Injectable } from '@nestjs/common';
 import { AppError, ForbiddenError, NotFoundError } from '../../../common/errors/error-types';
+import { E2eeDeviceStoreService } from '../../e2ee/services/e2ee-device-store.service';
 import { E2eeKeypairService } from '../../e2ee/services/e2ee-keypair.service';
 import {
   PairedDeviceWorkspaceAccessService,
   canAccessWorkspace,
+  canApproveOperatorHelpers,
 } from '../../e2ee/services/paired-device-workspace-access.service';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../storage/db/schema';
 import {
@@ -16,6 +19,7 @@ import {
   VaultRequestStore,
   vaultRequestNotPending,
 } from '../../vault-requests/vault-request.store';
+import { isSingleWorkspace } from '../../workspaces/services/workspace-mode-control';
 import { WorkspaceModeCoordinatorService } from '../../workspaces/services/workspace-mode-coordinator.service';
 import type { MobileRpcMethod } from './mobile-rpc-contract.generated';
 import type { RpcCryptoContext } from './tunnel-rpc-crypto.service';
@@ -34,11 +38,19 @@ export type MobileRpcWorkspaceScope =
   | 'statusId-or-projectId'
   | 'epicId'
   | 'subscriptionId'
-  | 'vaultRequestId';
+  | 'vaultRequestId'
+  | 'operator-helpers';
 
 export const MOBILE_RPC_WORKSPACE_SCOPES = {
   'board.listWorkspaces': 'authorized-workspaces',
   'board.listProjects': 'authorized-projects',
+  'board.listTracks': 'projectId',
+  'board.getTrackDetails': 'projectId',
+  'board.createTrack': 'projectId',
+  'board.mergeTrack': 'projectId',
+  'board.sendTrackConflictBrief': 'projectId',
+  'board.removeTrack': 'projectId',
+  'board.getTrackOperation': 'projectId',
   'board.listStatuses': 'projectId',
   'board.listParentEpics': 'projectId',
   'board.listParentChildren': 'parentId',
@@ -74,6 +86,11 @@ export const MOBILE_RPC_WORKSPACE_SCOPES = {
   'chat.getOperationStatus': 'projectId',
   'chat.getAgentStatus': 'projectId',
   'chat.listPendingAskQuestions': 'projectId',
+  'chat.replyToAskQuestion': 'projectId',
+  'chat.listLiveQuestions': 'projectId',
+  'chat.getLiveQuestion': 'projectId',
+  'chat.markQuestionRead': 'projectId',
+  'chat.applyQuestionAction': 'projectId',
   'chat.listSessions': 'projectId',
   'chat.deleteSessionRecord': 'projectId',
   'chat.renameSession': 'projectId',
@@ -85,6 +102,12 @@ export const MOBILE_RPC_WORKSPACE_SCOPES = {
   'vault.fulfillRequest': 'vaultRequestId',
   'vault.denyRequest': 'vaultRequestId',
   'vault.approveUse': 'vaultRequestId',
+  'operator.createHelperOffer': 'operator-helpers',
+  'operator.listHelperRequests': 'operator-helpers',
+  'operator.approveHelper': 'operator-helpers',
+  'operator.denyHelper': 'operator-helpers',
+  'operator.listHelpers': 'operator-helpers',
+  'operator.revokeHelper': 'operator-helpers',
 } as const satisfies Record<WorkspaceBearingMobileRpcMethod, MobileRpcWorkspaceScope>;
 
 export interface MobileRpcWorkspaceAuthorization {
@@ -106,6 +129,7 @@ export class MobileRpcWorkspaceAccessService {
     private readonly keypair: E2eeKeypairService,
     private readonly viewportStreamer: ViewportStreamerService,
     private readonly vaultRequests: VaultRequestStore,
+    private readonly devices: E2eeDeviceStoreService,
   ) {}
 
   async authorize(
@@ -123,12 +147,33 @@ export class MobileRpcWorkspaceAccessService {
 
     const mode = await this.workspaceMode.getSnapshot();
     const scope = MOBILE_RPC_WORKSPACE_SCOPES[method];
+
+    if (scope === 'operator-helpers') {
+      const kid = cryptoCtx?.senderKid;
+      if (!kid) return this.rejectMissingSender();
+      const device = this.devices.get(kid);
+      if (!device) throw this.devicePairingRequired();
+      if (canApproveOperatorHelpers(device, mode)) return UNRESTRICTED_AUTHORIZATION;
+      if (!isE2eeVerified(device)) {
+        throw new AppError(
+          'Verify this phone on the PC before managing helpers.',
+          'OPERATOR_HELPER_VERIFICATION_REQUIRED',
+          403,
+        );
+      }
+      throw new AppError(
+        'Turn on “Can approve helpers” for this phone in Paired devices on the PC.',
+        'OPERATOR_HELPER_PERMISSION_REQUIRED',
+        403,
+      );
+    }
+
     const projectListWorkspaceId =
       scope === 'authorized-projects'
         ? ((params['workspaceId'] as string | undefined) ?? DEFAULT_PROJECT_WORKSPACE_ID)
         : undefined;
 
-    if (!mode.multiWorkspaceMode && !mode.failClosedPending) {
+    if (isSingleWorkspace(mode)) {
       return projectListWorkspaceId
         ? { ...UNRESTRICTED_AUTHORIZATION, projectListWorkspaceId }
         : UNRESTRICTED_AUTHORIZATION;
@@ -154,35 +199,35 @@ export class MobileRpcWorkspaceAccessService {
   private async resolveAuthenticatedWorkspaceIds(
     cryptoCtx?: RpcCryptoContext,
   ): Promise<ReadonlySet<string>> {
-    if (!cryptoCtx?.senderKid) {
-      try {
-        await this.keypair.exportPublic();
-      } catch {
-        throw new AppError(
-          'Workspace access requires desktop end-to-end encryption, but encryption is unavailable.',
-          'WORKSPACE_E2EE_UNAVAILABLE',
-          503,
-        );
-      }
-      throw new AppError(
-        'Update and re-pair this phone before using multi-workspace features.',
-        'WORKSPACE_DEVICE_PAIRING_REQUIRED',
-        409,
-      );
-    }
+    if (!cryptoCtx?.senderKid) return this.rejectMissingSender();
 
     try {
       return new Set(this.deviceAccess.getAccess(cryptoCtx.senderKid).workspaceIds);
     } catch (error) {
-      if (error instanceof NotFoundError) {
-        throw new AppError(
-          'Update and re-pair this phone before using multi-workspace features.',
-          'WORKSPACE_DEVICE_PAIRING_REQUIRED',
-          409,
-        );
-      }
+      if (error instanceof NotFoundError) throw this.devicePairingRequired();
       throw error;
     }
+  }
+
+  private async rejectMissingSender(): Promise<never> {
+    try {
+      await this.keypair.exportPublic();
+    } catch {
+      throw new AppError(
+        'Workspace access requires desktop end-to-end encryption, but encryption is unavailable.',
+        'WORKSPACE_E2EE_UNAVAILABLE',
+        503,
+      );
+    }
+    throw this.devicePairingRequired();
+  }
+
+  private devicePairingRequired(): AppError {
+    return new AppError(
+      'Update and re-pair this phone before using multi-workspace features.',
+      'WORKSPACE_DEVICE_PAIRING_REQUIRED',
+      409,
+    );
   }
 
   /**
@@ -217,7 +262,7 @@ export class MobileRpcWorkspaceAccessService {
   private async resolveProjectId(
     scope: Exclude<
       MobileRpcWorkspaceScope,
-      'authorized-workspaces' | 'authorized-projects' | 'vaultRequestId'
+      'authorized-workspaces' | 'authorized-projects' | 'vaultRequestId' | 'operator-helpers'
     >,
     params: Record<string, unknown>,
   ): Promise<string> {

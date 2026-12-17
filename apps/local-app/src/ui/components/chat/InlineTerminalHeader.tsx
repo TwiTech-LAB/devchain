@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState, type Ref } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { cn } from '@/ui/lib/utils';
+import { QuestionButton } from '../terminal/questions/QuestionOverlay';
 import { Button } from '@/ui/components/ui/button';
 import {
   Tooltip,
@@ -55,6 +56,7 @@ function writeUnloggedTimeVisible(visible: boolean) {
 
 interface InlineTerminalHeaderProps {
   agentName?: string | null;
+  floating?: boolean;
   onBackToChat?: () => void;
   showChatToggle?: boolean;
   onOpenWindow?: () => void;
@@ -95,6 +97,7 @@ function truncateLabel(text: string, max = 16): string {
 
 export function InlineTerminalHeader({
   agentName,
+  floating,
   onBackToChat,
   showChatToggle = true,
   onOpenWindow,
@@ -249,6 +252,9 @@ export function InlineTerminalHeader({
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            {sessionId && activeTab === 'terminal' && !floating && (
+              <QuestionButton sessionId={sessionId} />
+            )}
             {unloggedAction && (
               <TooltipProvider delayDuration={300}>
                 <Tooltip>

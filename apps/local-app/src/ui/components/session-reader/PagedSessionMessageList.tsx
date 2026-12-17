@@ -1,21 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueries, useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { VirtualItem, Virtualizer } from '@tanstack/react-virtual';
-import { transcriptQueryKeys } from '@/ui/hooks/useSessionTranscript';
-import type {
-  SerializedChunk,
-  WsTranscriptDeltaPayload,
-  WsTranscriptUpdatedPayload,
-} from '@/ui/hooks/useSessionTranscript';
-import { fetchTranscriptIndex, fetchTranscriptChunks } from '@/ui/lib/sessions';
-import type {
-  TranscriptIndex,
-  TranscriptIndexPage,
-  TranscriptIndexRequest,
-} from '@/ui/lib/sessions';
-import { useAppSocket } from '@/ui/hooks/useAppSocket';
-import type { WsEnvelope } from '@/ui/lib/socket';
+import type { SerializedChunk } from '@/ui/hooks/useSessionTranscript';
+import { CHUNK_PAGE_SIZE, useTranscriptWindow } from './useTranscriptWindow';
 import { BOTTOM_THRESHOLD, useAutoScrollBottom } from '@/ui/hooks/useAutoScrollBottom';
 import {
   TranscriptDisclosureProvider,
@@ -24,23 +11,11 @@ import {
 import { SessionNavigationToolbar } from './SessionNavigationToolbar';
 import { TRANSCRIPT_SCROLL_CONTAINER_ATTR } from './ClampedContent';
 import type { UnifiedMetrics } from '@/modules/session-reader/dtos/unified-session.types';
-import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 
-const CHUNK_PAGE_SIZE = 10;
-const CHUNK_GC_TIME = 5 * 60 * 1000;
 const CHUNK_RETENTION_HYSTERESIS = CHUNK_PAGE_SIZE;
 const LIVE_TAIL_RETENTION = CHUNK_PAGE_SIZE;
 const ESTIMATED_CHUNK_HEIGHT = 120;
-// Reserve six pages for padding, alignment, and the live tail within the 200-body API limit.
-const MAX_CANONICAL_VISIBLE_CHUNKS = 200 - 6 * CHUNK_PAGE_SIZE;
-const INITIAL_CANONICAL_RETRY_MS = 1_000;
-const MAX_CANONICAL_RETRY_MS = 5_000;
-
-interface CanonicalRecoverySnapshot {
-  sessionId: string;
-  index: TranscriptIndex;
-  chunks: Map<string, SerializedChunk>;
-}
+const EMPTY_CHUNKS = new Map<string, SerializedChunk>();
 
 export function buildRetainedChunkIds(
   chunkIds: string[],
@@ -145,139 +120,25 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
   metrics: _metrics,
   ChunkRenderer,
 }: PagedSessionMessageListProps) {
-  const queryClient = useQueryClient();
+  const { reader, snapshot, error: indexError } = useTranscriptWindow(sessionId, isLive);
+  const index = snapshot?.index;
+  const chunksMap = snapshot?.chunks ?? EMPTY_CHUNKS;
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const [expandedAiGroups, setExpandedAiGroups] = useState<Map<string, boolean>>(() => new Map());
-  const invalidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const canonicalRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retentionFrameRef = useRef<number | null>(null);
-  const chunksMapRef = useRef<Map<string, SerializedChunk>>(new Map());
+  const chunksMapRef = useRef(chunksMap);
+  chunksMapRef.current = chunksMap;
   const readerResizeHoldsRef = useRef(createReaderResizeHolds());
   const holdRow = useCallback((rowId: string | null) => {
     if (rowId) readerResizeHoldsRef.current.hold(chunksMapRef.current.get(rowId));
   }, []);
-  const [deltaSeq, setDeltaSeq] = useState(0);
-  const canonicalRecoveryRef = useRef({
-    epoch: 0,
-    inFlight: false,
-    dirty: false,
-    retryDelayMs: INITIAL_CANONICAL_RETRY_MS,
-  });
-  const canonicalRecoveryRequestRef = useRef<() => void>(() => undefined);
-  const recoverySnapshotRef = useRef<CanonicalRecoverySnapshot | null>(null);
-  const [recoverySnapshot, setRecoverySnapshot] = useState<CanonicalRecoverySnapshot | null>(null);
-  const [canonicalGeneration, setCanonicalGeneration] = useState<{
-    sessionId: string;
-    epoch: number;
-    index: TranscriptIndex;
-    chunks: Map<string, SerializedChunk>;
-    pages: TranscriptIndexPage[];
-  } | null>(null);
-  const activeSessionRef = useRef(sessionId);
-  if (activeSessionRef.current !== sessionId) {
-    activeSessionRef.current = sessionId;
-    chunksMapRef.current = new Map();
-  }
-  const viewportRef = useRef<{
-    sessionId: string;
-    first?: number;
-    last?: number;
-  }>({ sessionId });
-  const apiFetch = useFetchFactory();
-
-  const scheduleCanonicalRetry = useCallback(() => {
-    if (canonicalRetryTimerRef.current) clearTimeout(canonicalRetryTimerRef.current);
-    const retryDelayMs = canonicalRecoveryRef.current.retryDelayMs;
-    canonicalRecoveryRef.current.retryDelayMs = Math.min(retryDelayMs * 2, MAX_CANONICAL_RETRY_MS);
-    canonicalRetryTimerRef.current = setTimeout(() => {
-      canonicalRetryTimerRef.current = null;
-      canonicalRecoveryRequestRef.current();
-    }, retryDelayMs);
-  }, []);
-
+  const [, setRetentionRevision] = useState(0);
+  const autoExpandedRef = useRef<Set<string>>(new Set());
   useLayoutEffect(() => {
-    recoverySnapshotRef.current = null;
-    canonicalRecoveryRef.current = {
-      epoch: canonicalRecoveryRef.current.epoch + 1,
-      inFlight: false,
-      dirty: false,
-      retryDelayMs: INITIAL_CANONICAL_RETRY_MS,
-    };
-    setRecoverySnapshot(null);
-    setCanonicalGeneration(null);
+    readerResizeHoldsRef.current.clear();
+    autoExpandedRef.current.clear();
     setExpandedAiGroups(new Map());
-    chunksMapRef.current = new Map();
-    setDeltaSeq(0);
-    return () => {
-      canonicalRecoveryRef.current.epoch += 1;
-      canonicalRecoveryRef.current.inFlight = false;
-      recoverySnapshotRef.current = null;
-      if (canonicalRetryTimerRef.current) {
-        clearTimeout(canonicalRetryTimerRef.current);
-        canonicalRetryTimerRef.current = null;
-      }
-      void queryClient.cancelQueries({
-        queryKey: transcriptQueryKeys.index(sessionId),
-        exact: true,
-      });
-    };
-  }, [queryClient, sessionId]);
-
-  const loadCanonicalIndex = useCallback(
-    async (signal: AbortSignal): Promise<TranscriptIndex> => {
-      const epoch = ++canonicalRecoveryRef.current.epoch;
-      canonicalRecoveryRef.current.inFlight = true;
-      canonicalRecoveryRef.current.dirty = false;
-      const isStale = () =>
-        signal.aborted ||
-        activeSessionRef.current !== sessionId ||
-        canonicalRecoveryRef.current.epoch !== epoch;
-      const currentIndex = queryClient.getQueryData<TranscriptIndex>(
-        transcriptQueryKeys.index(sessionId),
-      );
-      if (currentIndex && !recoverySnapshotRef.current) {
-        const snapshot = { sessionId, index: currentIndex, chunks: new Map(chunksMapRef.current) };
-        recoverySnapshotRef.current = snapshot;
-        setRecoverySnapshot(snapshot);
-      }
-      try {
-        await queryClient.cancelQueries({
-          predicate: (query) =>
-            query.queryKey[0] === 'transcript-chunk-page' && query.queryKey[1] === sessionId,
-        });
-        if (isStale()) throw new DOMException('Transcript request cancelled', 'AbortError');
-        const viewport = viewportRef.current;
-        const window: TranscriptIndexRequest = { pageSize: CHUNK_PAGE_SIZE, live: isLive, signal };
-        if (
-          viewport.sessionId === sessionId &&
-          viewport.first !== undefined &&
-          viewport.last !== undefined
-        ) {
-          window.firstVirtualIndex = viewport.first;
-          window.lastVirtualIndex = Math.min(
-            Math.max(viewport.first, viewport.last),
-            viewport.first + MAX_CANONICAL_VISIBLE_CHUNKS - 1,
-          );
-        }
-        const { pages, ...nextIndex } = await fetchTranscriptIndex(sessionId, apiFetch, window);
-        if (isStale()) throw new DOMException('Transcript request cancelled', 'AbortError');
-        if (!pages) throw new Error('Combined transcript response is missing pages');
-        const chunks = new Map<string, SerializedChunk>();
-        for (const page of pages) {
-          for (const chunk of page.response.chunks) chunks.set(chunk.id, chunk);
-        }
-        setCanonicalGeneration({ sessionId, epoch, index: nextIndex, chunks, pages });
-        return nextIndex;
-      } catch (error) {
-        if (!isStale()) {
-          canonicalRecoveryRef.current.inFlight = false;
-          scheduleCanonicalRetry();
-        }
-        throw error;
-      }
-    },
-    [apiFetch, isLive, queryClient, scheduleCanonicalRetry, sessionId],
-  );
+  }, [reader]);
 
   const {
     scrollContainerRef: scrollRef,
@@ -288,39 +149,11 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
     triggerDep: 0,
   });
 
-  // 1. Fetch index
-  const {
-    data: queriedIndex,
-    isLoading: indexLoading,
-    error: indexError,
-  } = useQuery({
-    queryKey: transcriptQueryKeys.index(sessionId),
-    queryFn: ({ signal }) => loadCanonicalIndex(signal),
-    retry: false,
-    enabled: !!sessionId && recoverySnapshot === null,
-    staleTime: 5_000,
-    refetchInterval: (query) => {
-      const data = query.state.data;
-      if (data && !data.isOngoing) return false;
-      return 5_000;
-    },
-  });
-
-  const exposedCanonicalGeneration =
-    canonicalGeneration?.sessionId === sessionId &&
-    canonicalGeneration.epoch === canonicalRecoveryRef.current.epoch
-      ? canonicalGeneration
-      : null;
-  const exposedRecoverySnapshot =
-    recoverySnapshot?.sessionId === sessionId ? recoverySnapshot : null;
-  const index = exposedCanonicalGeneration?.index ?? exposedRecoverySnapshot?.index ?? queriedIndex;
-
   const chunkCount = index?.totals.chunkCount ?? 0;
   // The index intentionally contains every chunk ID: these small routing entries let the
   // virtualizer seek anywhere without another index protocol. Only chunk bodies are windowed.
   const chunkIds = useMemo(() => index?.chunkIds ?? [], [index]);
 
-  // 2. Virtualizer
   const getItemKey = useCallback((i: number) => chunkIds[i] ?? `placeholder-${i}`, [chunkIds]);
 
   const rowVirtualizer = useVirtualizer({
@@ -347,65 +180,18 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
       followEnd: !readerResizeHoldsRef.current.isHeld(chunksMapRef.current.get(String(item.key))),
     });
 
-  // 3. Determine visible batch boundaries
   const virtualItems = rowVirtualizer.getVirtualItems();
   const firstVirtualIndex = virtualItems.at(0)?.index;
   const lastVirtualIndex = virtualItems.at(-1)?.index;
-  viewportRef.current = { sessionId, first: firstVirtualIndex, last: lastVirtualIndex };
+  useLayoutEffect(() => {
+    reader.first = firstVirtualIndex;
+    reader.last = lastVirtualIndex;
+    reader.owner?.moved(reader);
+  }, [reader, firstVirtualIndex, lastVirtualIndex]);
   const retainedChunkIds = useMemo(
     () => buildRetainedChunkIds(chunkIds, firstVirtualIndex, lastVirtualIndex, isLive),
     [chunkIds, firstVirtualIndex, lastVirtualIndex, isLive],
   );
-
-  const batchKeys = useMemo(() => {
-    if (virtualItems.length === 0 || chunkCount === 0) return [];
-    const firstIdx = virtualItems[0].index;
-    const lastIdx = virtualItems[virtualItems.length - 1].index;
-    const batchStart = Math.floor(firstIdx / CHUNK_PAGE_SIZE) * CHUNK_PAGE_SIZE;
-    const batchEnd = Math.min(
-      Math.ceil((lastIdx + 1) / CHUNK_PAGE_SIZE) * CHUNK_PAGE_SIZE,
-      chunkCount,
-    );
-    const keys: { startIdx: number; cursor: string | undefined; size: number }[] = [];
-    for (let i = batchStart; i < batchEnd; i += CHUNK_PAGE_SIZE) {
-      const size = Math.min(CHUNK_PAGE_SIZE, chunkCount - i);
-      keys.push({
-        startIdx: i,
-        cursor: chunkIds[i],
-        size,
-      });
-    }
-    return keys;
-  }, [virtualItems, chunkCount, chunkIds]);
-
-  // 4. Fetch visible chunk batches
-  const batchQueries = useQueries({
-    queries: batchKeys.map((batch) => ({
-      queryKey: transcriptQueryKeys.chunkPage(sessionId, batch.cursor ?? null, batch.size),
-      queryFn: () =>
-        fetchTranscriptChunks(sessionId, batch.cursor, batch.size, undefined, apiFetch),
-      enabled: !!batch.cursor && recoverySnapshot === null,
-      staleTime: 30_000,
-      gcTime: CHUNK_GC_TIME,
-    })),
-  });
-
-  // 5. Build chunks map from fetched data + WS delta-injected chunks
-  const chunksMap = useMemo(() => {
-    if (exposedCanonicalGeneration) return exposedCanonicalGeneration.chunks;
-    if (exposedRecoverySnapshot) return exposedRecoverySnapshot.chunks;
-    const map = new Map<string, SerializedChunk>(chunksMapRef.current);
-    for (const query of batchQueries) {
-      if (query.data) {
-        for (const chunk of query.data.chunks) {
-          map.set(chunk.id, chunk);
-        }
-      }
-    }
-    chunksMapRef.current = map;
-    return map;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- deltaSeq invalidates chunksMapRef after websocket deltas mutate it.
-  }, [batchQueries, deltaSeq, exposedCanonicalGeneration, exposedRecoverySnapshot]);
 
   useEffect(() => {
     if (!retainedChunkIds) return;
@@ -420,7 +206,7 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
           return;
         }
         if (pruneChunkMap(chunksMapRef.current, retainedChunkIds)) {
-          setDeltaSeq((sequence) => sequence + 1);
+          setRetentionRevision((sequence) => sequence + 1);
         }
       });
     };
@@ -433,201 +219,8 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
         retentionFrameRef.current = null;
       }
     };
-  }, [retainedChunkIds, rowVirtualizer]);
+  }, [retainedChunkIds, rowVirtualizer, chunksMap]);
 
-  // 6. WS subscription for real-time updates
-  const invalidateAll = useCallback(() => {
-    if (!sessionId) return;
-    queryClient.invalidateQueries({
-      queryKey: transcriptQueryKeys.index(sessionId),
-    });
-    queryClient.invalidateQueries({
-      predicate: (query) =>
-        Array.isArray(query.queryKey) &&
-        query.queryKey[0] === 'transcript-chunk-page' &&
-        query.queryKey[1] === sessionId,
-    });
-  }, [queryClient, sessionId]);
-
-  useEffect(() => {
-    return () => {
-      if (invalidateTimerRef.current) {
-        clearTimeout(invalidateTimerRef.current);
-        invalidateTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const applyDeltaToIndex = useCallback(
-    (payload: WsTranscriptDeltaPayload) => {
-      if (!sessionId) return;
-      if (canonicalRecoveryRef.current.inFlight) {
-        canonicalRecoveryRef.current.dirty = true;
-        return;
-      }
-
-      const currentIndex = queryClient.getQueryData<TranscriptIndex>(
-        transcriptQueryKeys.index(sessionId),
-      );
-      if (!currentIndex) {
-        invalidateAll();
-        return;
-      }
-
-      const { replaceFromChunkIndex, newChunkIds, totalChunkCount, metrics, deltaChunks } = payload;
-
-      // Gap detection: replaceFromChunkIndex beyond current index means we missed events
-      if (replaceFromChunkIndex > currentIndex.chunkIds.length) {
-        // eslint-disable-next-line no-console
-        console.log(
-          JSON.stringify({
-            msg: 'transcript.paged.gapDetected',
-            sessionId,
-            replaceFromChunkIndex,
-            currentChunkCount: currentIndex.chunkIds.length,
-          }),
-        );
-        invalidateAll();
-        return;
-      }
-
-      // Extend index: keep stable prefix, append new chunk IDs
-      const stableIds = currentIndex.chunkIds.slice(0, replaceFromChunkIndex);
-      const extendedChunkIds = [...stableIds, ...newChunkIds];
-
-      queryClient.setQueryData<TranscriptIndex>(transcriptQueryKeys.index(sessionId), {
-        ...currentIndex,
-        cursor: payload.cursor,
-        totals: {
-          messageCount: metrics.messageCount,
-          chunkCount: totalChunkCount,
-        },
-        chunkIds: extendedChunkIds,
-        isOngoing: true,
-      });
-
-      // Inject delta chunks directly into chunk-page cache for immediate render
-      if (deltaChunks.length > 0) {
-        for (const chunk of deltaChunks as SerializedChunk[]) {
-          chunksMapRef.current.set(chunk.id, chunk);
-        }
-        setDeltaSeq((s) => s + 1);
-      }
-
-      // Invalidate chunk pages covering the replaced region
-      queryClient.invalidateQueries({
-        predicate: (query) => {
-          if (!Array.isArray(query.queryKey)) return false;
-          if (query.queryKey[0] !== 'transcript-chunk-page') return false;
-          if (query.queryKey[1] !== sessionId) return false;
-          const cursor = query.queryKey[2] as string | null;
-          if (!cursor) return false;
-          const cursorIdx = currentIndex.chunkIds.indexOf(cursor);
-          if (cursorIdx === -1) return false;
-          const pageSize = (query.queryKey[3] as number) || CHUNK_PAGE_SIZE;
-          return cursorIdx + pageSize > replaceFromChunkIndex;
-        },
-      });
-    },
-    [queryClient, sessionId, invalidateAll],
-  );
-
-  const requestCanonicalGeneration = useCallback(() => {
-    if (!sessionId) return;
-    if (canonicalRecoveryRef.current.inFlight) {
-      canonicalRecoveryRef.current.dirty = true;
-      return;
-    }
-    if (canonicalRetryTimerRef.current) {
-      clearTimeout(canonicalRetryTimerRef.current);
-      canonicalRetryTimerRef.current = null;
-    }
-    void queryClient
-      .fetchQuery({
-        queryKey: transcriptQueryKeys.index(sessionId),
-        queryFn: ({ signal }) => loadCanonicalIndex(signal),
-        staleTime: 0,
-      })
-      .catch(() => undefined);
-  }, [loadCanonicalIndex, queryClient, sessionId]);
-  canonicalRecoveryRequestRef.current = requestCanonicalGeneration;
-
-  useLayoutEffect(() => {
-    if (!exposedCanonicalGeneration) return;
-    const generation = exposedCanonicalGeneration;
-    const pendingRefresh = canonicalRecoveryRef.current.dirty;
-    chunksMapRef.current = generation.chunks;
-    queryClient.setQueryData(transcriptQueryKeys.index(sessionId), generation.index);
-    queryClient.removeQueries({
-      predicate: (query) =>
-        query.queryKey[0] === 'transcript-chunk-page' && query.queryKey[1] === sessionId,
-    });
-    for (const page of generation.pages) {
-      queryClient.setQueryData(
-        transcriptQueryKeys.chunkPage(sessionId, page.cursor, page.size),
-        page.response,
-      );
-    }
-    if (canonicalRetryTimerRef.current) {
-      clearTimeout(canonicalRetryTimerRef.current);
-      canonicalRetryTimerRef.current = null;
-    }
-    recoverySnapshotRef.current = null;
-    canonicalRecoveryRef.current.inFlight = false;
-    canonicalRecoveryRef.current.dirty = false;
-    canonicalRecoveryRef.current.retryDelayMs = INITIAL_CANONICAL_RETRY_MS;
-    setRecoverySnapshot(null);
-    setDeltaSeq((sequence) => sequence + 1);
-    setCanonicalGeneration(null);
-    // A coherent response is renderable even if an event requires another refresh.
-    if (pendingRefresh) scheduleCanonicalRetry();
-  }, [exposedCanonicalGeneration, queryClient, scheduleCanonicalRetry, sessionId]);
-
-  const handleMessage = useCallback(
-    (envelope: WsEnvelope) => {
-      if (!sessionId) return;
-      if (envelope.topic !== `session/${sessionId}/transcript`) return;
-
-      switch (envelope.type) {
-        case 'discovered':
-        case 'ended':
-          if (recoverySnapshotRef.current || canonicalRecoveryRef.current.inFlight) {
-            requestCanonicalGeneration();
-            break;
-          }
-          if (invalidateTimerRef.current) {
-            clearTimeout(invalidateTimerRef.current);
-            invalidateTimerRef.current = null;
-          }
-          invalidateAll();
-          break;
-        case 'updated': {
-          const payload = envelope.payload as WsTranscriptUpdatedPayload | undefined;
-          if (recoverySnapshotRef.current || canonicalRecoveryRef.current.inFlight) {
-            requestCanonicalGeneration();
-          } else if (payload?.kind === 'full-refetch-required') {
-            requestCanonicalGeneration();
-          } else if (
-            payload?.kind === 'delta' &&
-            payload.newChunkIds &&
-            payload.newChunkIds.length > 0
-          ) {
-            applyDeltaToIndex(payload);
-          } else {
-            // Legacy fallback: no newChunkIds → full refetch
-            invalidateAll();
-          }
-          break;
-        }
-      }
-    },
-    [invalidateAll, applyDeltaToIndex, requestCanonicalGeneration, sessionId],
-  );
-
-  const handlers = useMemo(() => ({ message: handleMessage }), [handleMessage]);
-  useAppSocket(handlers, [sessionId]);
-
-  // 7. Expansion toggles
   const handleAiGroupToggle = useCallback(
     (chunkId: string) => {
       holdRow(chunkId);
@@ -641,7 +234,6 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
   );
 
   // Auto-expand latest AI chunk for live sessions
-  const autoExpandedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!isLive || chunkIds.length === 0) return;
     const lastId = chunkIds[chunkIds.length - 1];
@@ -656,7 +248,6 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
     });
   }, [isLive, chunkIds, chunksMap]);
 
-  // 8. Navigation
   const handleNavTop = useCallback(() => {
     scrollElement?.scrollTo({ top: 0, behavior: 'smooth' });
   }, [scrollElement]);
@@ -664,10 +255,6 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
   const handleNavEnd = useCallback(() => {
     scrollElement?.scrollTo({ top: scrollElement.scrollHeight, behavior: 'smooth' });
   }, [scrollElement]);
-
-  useEffect(() => {
-    readerResizeHoldsRef.current.clear();
-  }, [sessionId]);
 
   const handleScrollContainerRef = useCallback(
     (node: HTMLDivElement | null) => {
@@ -677,7 +264,7 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
     [scrollRef],
   );
 
-  if (indexLoading) {
+  if (!index && !indexError) {
     return (
       <div className="flex-1 space-y-3 p-4" data-testid="paged-session-loading">
         {Array.from({ length: 4 }).map((_, i) => (
@@ -690,7 +277,7 @@ export const PagedSessionMessageList = memo(function PagedSessionMessageList({
   if (indexError && !index) {
     return (
       <div className="flex flex-1 items-center justify-center p-6 text-sm text-destructive">
-        <p>Failed to load session index: {(indexError as Error).message}</p>
+        <p>Failed to load session index: {indexError.message}</p>
       </div>
     );
   }

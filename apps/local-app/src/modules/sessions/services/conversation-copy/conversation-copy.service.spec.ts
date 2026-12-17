@@ -2,6 +2,7 @@
 // mocked storage, transcript validation, and CLI probing. The session history suite owns SQLite.
 import { Test, type TestingModule } from '@nestjs/testing';
 import { access, stat } from 'node:fs/promises';
+import { createTrackCheckoutFixture } from '../../../../../test/factories/track';
 import {
   NotFoundError,
   ProjectFrozenError,
@@ -16,6 +17,7 @@ import type {
 import { ProviderCliVersionProbe } from '../../../providers/services/provider-cli-version-probe.service';
 import { TranscriptPathValidator } from '../../../session-reader/services/transcript-path-validator.service';
 import { STORAGE_SERVICE } from '../../../storage/interfaces/storage.interface';
+import type { TrackStatus } from '../../../storage/models/domain.models';
 import {
   beforeRollbackRecordId,
   SessionRowStore,
@@ -88,6 +90,9 @@ function createAdapter() {
 }
 
 describe('ConversationCopyService', () => {
+  const trackCheckout = createTrackCheckoutFixture();
+  afterEach(trackCheckout.cleanup);
+
   let module: TestingModule;
   let service: ConversationCopyService;
   let fake: ReturnType<typeof createAdapter>;
@@ -105,6 +110,9 @@ describe('ConversationCopyService', () => {
     return {
       getAgent: jest.fn().mockResolvedValue(agent),
       getProject: jest.fn().mockResolvedValue(project),
+      getTrack: jest.fn(),
+      isForkTrack: jest.fn().mockResolvedValue(false),
+      listWorktrees: jest.fn(),
       getEpic: jest.fn(),
       getAgentProfile: jest.fn().mockResolvedValue({ id: agent.profileId }),
       listProfileProviderConfigsByProfile: jest
@@ -196,6 +204,15 @@ describe('ConversationCopyService', () => {
   });
 
   afterEach(() => module.close());
+
+  function configureTrackAgent(status: TrackStatus, checkout?: string) {
+    const trackId = 'track-1';
+    const trackAgent = { ...agent, trackId };
+    storage.getAgent.mockResolvedValue(trackAgent);
+    storage.getTrack.mockResolvedValue({ id: trackId, projectId: project.id, status });
+    storage.listWorktrees.mockResolvedValue(checkout ? [{ trackId, path: checkout }] : []);
+    return trackAgent;
+  }
 
   it.each([false, true])(
     'requires the registered adapter to be fork-capable (registered=%s)',
@@ -351,6 +368,46 @@ describe('ConversationCopyService', () => {
     },
   );
 
+  it('probes save-point availability in the track checkout', async () => {
+    const checkout = await trackCheckout.create();
+    const trackAgent = configureTrackAgent('active', checkout);
+    adapters.getAdapter.mockReturnValue({ ...fake.adapter, requiresCliVersion: true });
+    probe.probeForFork.mockResolvedValue({
+      providerBinPath: provider.binPath,
+      cliVersion: '1.0.0',
+    });
+
+    await expect(service.getAvailability(trackAgent, project.id)).resolves.toEqual({
+      available: true,
+    });
+    expect(probe.probeForFork.mock.calls.length).toBe(1);
+    expect(probe.probeForFork.mock.calls[0][3]).toBe(checkout);
+  });
+
+  it.each([
+    ['active', 'TRACK_CHECKOUT_MISSING'],
+    ['removing', 'TRACK_NOT_ACTIVE'],
+  ] as const)(
+    'reports unavailable save points and refuses creation for a %s track with no checkout',
+    async (status, code) => {
+      const trackAgent = configureTrackAgent(status);
+      adapters.getAdapter.mockReturnValue({ ...fake.adapter, requiresCliVersion: true });
+      probe.probeForFork.mockResolvedValue({
+        providerBinPath: provider.binPath,
+        cliVersion: '1.0.0',
+      });
+
+      await expect(service.getAvailability(trackAgent, project.id)).resolves.toEqual({
+        available: false,
+        reason: code,
+      });
+      await expect(service.createSavePoint(source.id, project.id)).rejects.toMatchObject({ code });
+      expect(probe.probeForFork.mock.calls.length).toBe(0);
+      expect(fake.adapter.createSavePoint.mock.calls.length).toBe(0);
+      expect(rows.insertSavePoint).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     { readsFile: false, expected: sourcePath },
     { readsFile: true, expected: '/transcripts/real-source.jsonl' },
@@ -423,11 +480,28 @@ describe('ConversationCopyService', () => {
   });
 
   it.each([
-    { config: 'current', expectedEnv: 'profile', expectedBin: provider.binPath },
-    { config: 'VM-owned historical', expectedEnv: 'provider', expectedBin: '/historical/cli' },
+    { config: 'current', expectedEnv: 'profile', expectedBin: provider.binPath, scope: 'Main' },
+    {
+      config: 'VM-owned historical',
+      expectedEnv: 'provider',
+      expectedBin: '/historical/cli',
+      scope: 'Main',
+    },
+    {
+      config: 'VM-owned historical',
+      expectedEnv: 'provider',
+      expectedBin: '/historical/cli',
+      scope: 'track',
+    },
   ])(
-    'binds a validated copy made with the launch-time provider ($config config)',
-    async ({ config, expectedEnv, expectedBin }) => {
+    'binds a validated $scope copy made with the launch-time provider ($config config)',
+    async ({ config, expectedEnv, expectedBin, scope }) => {
+      const expectedPath = scope === 'track' ? await trackCheckout.create() : project.rootPath;
+      if (scope === 'track') {
+        configureTrackAgent('active', expectedPath);
+        adapters.getAdapter.mockReturnValue({ ...fake.adapter, requiresCliVersion: true });
+        probe.probeForFork.mockResolvedValue({ providerBinPath: expectedBin, cliVersion: '1.0.0' });
+      }
       if (config === 'VM-owned historical') {
         const historical = {
           ...provider,
@@ -453,12 +527,19 @@ describe('ConversationCopyService', () => {
       const node = await service.createSavePoint(source.id, project.id);
 
       expect(node).toMatchObject({ kind: 'save_point', providerSessionId: 'native-copy' });
-      expect(fake.copies.get(node.id)).toMatchObject({
+      const copy = fake.copies.get(node.id);
+      expect(copy?.projectPath).toBe(expectedPath);
+      expect(copy).toMatchObject({
         providerSessionId: source.providerSessionId,
         transcriptPath: sourcePath,
         providerBinPath: expectedBin,
         env: { SHARED_OPTION: expectedEnv },
       });
+      if (scope === 'track') {
+        expect(probe.probeForFork.mock.calls.length).toBe(1);
+        const [name, binPath, , workingFolder] = probe.probeForFork.mock.calls[0];
+        expect([name, binPath, workingFolder]).toEqual([provider.name, expectedBin, expectedPath]);
+      }
       expect(rows.insertSavePoint).toHaveBeenCalledWith(
         expect.objectContaining({
           sessionId: node.id,
@@ -592,7 +673,10 @@ describe('ConversationCopyService', () => {
     it('rejects an agent from another project before resolving the fork target', async () => {
       await expect(
         service.preflightFork({ ...request, projectId: 'other-project' }, agent.id),
-      ).rejects.toMatchObject({ statusCode: 400, code: 'validation_error' });
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        details: { code: 'AGENT_PROJECT_MISMATCH', agentId: agent.id, projectId: 'other-project' },
+      });
       expect(storage.getProject).not.toHaveBeenCalled();
     });
 
@@ -672,7 +756,13 @@ describe('ConversationCopyService', () => {
       });
     });
 
-    it('binds the fork using the checked binary and environment snapshot', async () => {
+    it('binds a track fork using its checkout, checked binary and environment snapshot', async () => {
+      const checkout = await trackCheckout.create();
+      const trackId = 'track-1';
+      storage.getAgent.mockResolvedValue({ ...agent, trackId });
+      storage.getTrack.mockResolvedValue({ id: trackId, projectId: project.id, status: 'active' });
+      storage.listWorktrees.mockResolvedValue([{ trackId, path: checkout }]);
+      storage.isForkTrack.mockResolvedValue(true);
       const providerBinPath = '/resolved/fork-cli';
       adapters.getAdapter.mockReturnValue({
         ...fake.adapter,
@@ -688,12 +778,15 @@ describe('ConversationCopyService', () => {
 
       const prepared = await service.prepareFork(snapshot, () => undefined);
 
+      expect(prepared.project.rootPath).toBe(checkout);
       expect(prepared.plan.fork).toEqual(binding);
       expect(storage.getEpic).not.toHaveBeenCalled();
       expect(probe.probeForFork).toHaveBeenCalledTimes(1);
       expect(runtime.createPlan).toHaveBeenCalledWith(
         expect.objectContaining({
           mode: 'fork',
+          projectRootPath: checkout,
+          forkTrackId: trackId,
           providerBinPath,
           sessionId: prepared.sessionId,
           savePoint: { providerSessionId: source.providerSessionId, transcriptPath: validated },

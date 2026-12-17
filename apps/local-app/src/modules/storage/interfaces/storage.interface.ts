@@ -10,6 +10,7 @@ import type { FeatureFlagConfig } from '../../../common/config/feature-flags';
 import type { IntegrationManagedSubtaskRemovedEventPayload } from '../../events/catalog/integration.managed_subtask.removed';
 import type { PreparedEvent } from '../../events/services/durable-event-registry.service';
 import type { SynchronousTransactionCallback } from '../db/transaction-runner';
+import type { TrackScope } from '../models/track-scope';
 import {
   Project,
   CreateProject,
@@ -70,6 +71,13 @@ import {
   CreateEpicComment,
   Guest,
   CreateGuest,
+  Track,
+  TrackForkRequest,
+  TrackForkCheckout,
+  TrackForkState,
+  ActivateTrack,
+  CreateTrack,
+  UpdateTrack,
   Worktree,
   CreateWorktree,
   Watcher,
@@ -175,8 +183,60 @@ export interface ListOptions {
 }
 
 export interface ProjectListOptions extends ListOptions {
+  projectIds?: readonly string[];
   workspaceId?: string;
 }
+
+export type ProgressProjectListOptions = Pick<
+  ProjectListOptions,
+  'workspaceId' | 'limit' | 'offset'
+> & {
+  projectIds?: readonly string[];
+  countOnly?: boolean;
+};
+
+export interface ProgressProjectList extends ListResult<Pick<Project, 'id' | 'name'>> {
+  roster: string;
+}
+
+export type ProjectStatusSummary = Pick<Status, 'id' | 'label' | 'position'> & {
+  hidden: boolean;
+};
+
+export interface ProjectStatusProgress extends ProjectStatusSummary {
+  projectId: string;
+  topLevel: number;
+  subEpics: number;
+  latestEpicUpdateAt: string | null;
+}
+
+export type TrackEpicSummary = Pick<Epic, 'id' | 'trackId' | 'title' | 'statusId' | 'agentId'> & {
+  statusLabel: string;
+  statusColor: string;
+  statusPosition: number;
+  doneChildren: number;
+  totalChildren: number;
+};
+
+export type RecentProjectEpic = Pick<
+  Epic,
+  'id' | 'trackId' | 'parentId' | 'title' | 'statusId' | 'agentId' | 'updatedAt'
+> & {
+  statusLabel: string;
+  agentName: string | null;
+};
+
+export type AgentCurrentEpic = Pick<
+  RecentProjectEpic,
+  'id' | 'title' | 'statusLabel' | 'updatedAt'
+> & {
+  agentId: string;
+};
+
+export type ProjectAgentRosterEntry = Pick<
+  Agent,
+  'id' | 'projectId' | 'trackId' | 'name' | 'description' | 'isProjectOwner' | 'disabled'
+>;
 
 export interface ListResult<T> {
   items: T[];
@@ -216,11 +276,13 @@ export interface PromptSummary {
 
 export type EpicListType = 'active' | 'archived' | 'all';
 
-export interface ListProjectEpicsOptions {
+export interface EpicListOptions extends ListOptions {
+  trackScope?: TrackScope;
+}
+
+export interface ListProjectEpicsOptions extends EpicListOptions {
   statusId?: string;
   q?: string;
-  limit?: number;
-  offset?: number;
   // When provided, filters by archived type:
   //  - 'active' (default): exclude items in the 'Archived' status (case-insensitive)
   //  - 'archived': include only items in the 'Archived' status
@@ -243,6 +305,7 @@ export interface ListProjectEpicsOptions {
 
 export interface ListAssignedEpicsOptions {
   agentName: string;
+  agentScope: TrackScope;
   limit?: number;
   offset?: number;
   /**
@@ -256,6 +319,7 @@ export interface ListAssignedEpicsOptions {
 }
 
 export interface ListSubEpicsForParentsOptions {
+  trackScope?: TrackScope;
   /**
    * When true, excludes sub-epics whose status has mcpHidden=true.
    * Default: false (no filtering).
@@ -271,19 +335,18 @@ export interface ListSubEpicsForParentsOptions {
   limitPerParent?: number;
 }
 
-export interface ListParentChildrenOptions extends ListOptions {
+export interface ListParentChildrenOptions extends EpicListOptions {
   statusId?: string;
 }
 
-export interface ListEpicRelationCandidatesOptions extends ListOptions {
+export interface ListEpicRelationCandidatesOptions extends EpicRelationReadOptions, ListOptions {
   q?: string;
-  excludeMcpHidden?: boolean;
-  workspaceId?: string;
 }
 
 export interface EpicRelationReadOptions {
   excludeMcpHidden?: boolean;
   workspaceId?: string;
+  trackScope?: Exclude<TrackScope, 'all'>;
 }
 
 export interface ListEpicRelationsOptions extends EpicRelationReadOptions, ListOptions {
@@ -292,6 +355,7 @@ export interface ListEpicRelationsOptions extends EpicRelationReadOptions, ListO
 
 export interface CreateEpicForProjectInput {
   title: string;
+  trackId?: string | null;
   description?: string | null;
   tags?: string[];
   statusId?: string;
@@ -353,6 +417,12 @@ export interface ProjectStorage {
   getProject(id: string): Promise<Project>;
   findProjectByPath(path: string): Promise<Project | null>;
   listProjects(options?: ProjectListOptions): Promise<ListResult<Project>>;
+  listProgressProjects(options: ProgressProjectListOptions): Promise<ProgressProjectList>;
+  /**
+   * True when this claimed VM recorded the project as abandoned after a forced disconnect.
+   * The VM keeps the project's rows but no longer owns that copy.
+   */
+  isProjectAbandoned(projectId: string): Promise<boolean>;
   /**
    * Return every project whose stored ID starts with `prefix`, matching the
    * address case-insensitively. A full UUID can be supplied and is therefore
@@ -443,6 +513,7 @@ export interface ProjectReplicaSource {
   providers: Array<{ id: string; name: string; env: string | null; vm_owned: number }>;
   agent_profiles: ProjectReplicaRow<'agent_profiles'>[];
   profile_provider_configs: ProjectReplicaRow<'profile_provider_configs'>[];
+  tracks: ProjectReplicaRow<'tracks'>[];
   agents: ProjectReplicaRow<'agents'>[];
   epics: ProjectReplicaRow<'epics'>[];
   epic_tags: ProjectReplicaRow<'epic_tags'>[];
@@ -599,6 +670,13 @@ export interface RemoteStorage {
   readRemoteApiKey(id: string): Promise<string | null>;
   saveRemoteApiKey(id: string, key: string, onlyIfAbsent?: boolean): Promise<void>;
   createRemote(data: CreateRemote): Promise<Remote>;
+  listRemoteRegistrationIdentities(): Pick<Remote, 'id' | 'name'>[];
+  getOperatorPermissionDirectory(): {
+    workspaces: { workspaceId: string; name: string }[];
+    projects: { projectId: string; workspaceId: string; remoteId: string | null }[];
+  };
+  listOperatorProgressBindings(): { remoteId: string; projectId: string }[];
+  listRemoteOperatorLinkRegistrations(): Pick<Remote, 'id' | 'name' | 'tlsFingerprint'>[];
   getRemote(id: string): Promise<Remote>;
   listRemotes(options?: ListOptions): Promise<ListResult<Remote>>;
   updateRemoteName(id: string, name: string): Promise<Remote>;
@@ -806,6 +884,8 @@ export interface StatusStorage {
   createStatus(data: CreateStatus): Promise<Status>;
   getStatus(id: string): Promise<Status>;
   listStatuses(projectId: string, options?: ListOptions): Promise<ListResult<Status>>;
+  listProjectStatusSummaries(projectId: string): Promise<ProjectStatusSummary[]>;
+  listProjectStatusProgress(projectIds: string[]): Promise<ProjectStatusProgress[]>;
   findStatusByName(projectId: string, name: string): Promise<Status | null>;
   updateStatus(id: string, data: UpdateStatus): Promise<Status>;
   deleteStatus(id: string): Promise<void>;
@@ -847,12 +927,40 @@ export interface LinkedEpicUpdateEventFactories {
 // A void callback would also accept an async function.
 export type EpicBeforeEventAppend = (epic: Epic) => undefined;
 
+export interface EpicGroupTransfer {
+  parentId: string;
+  targetTrackId: string | null;
+  updates: Array<{ id: string; version: number; agentId: string | null; statusId?: string }>;
+}
+
+export type EpicTransferEventFactory = (
+  current: Epic,
+  previous: Epic,
+  names: {
+    projectName: string;
+    statusId: { previousName: string; currentName: string };
+    agentId: { previousName?: string; currentName?: string };
+  },
+) => PreparedEvent<'epic.updated'>;
+
+/** One entry per requested project root. Empty roots have an empty status-ID map. */
+export interface SubEpicStatusCounts {
+  parentId: string;
+  counts: Record<string, number>;
+}
+
 export interface EpicStorage {
   createEpic(data: CreateEpic, eventFactory?: (epic: Epic) => PreparedEvent | null): Promise<Epic>;
   getEpic(id: string): Promise<Epic>;
   listEpics(projectId: string, options?: ListOptions): Promise<ListResult<Epic>>;
-  listEpicsByStatus(statusId: string, options?: ListOptions): Promise<ListResult<Epic>>;
+  listEpicsByStatus(statusId: string, options?: EpicListOptions): Promise<ListResult<Epic>>;
   listProjectEpics(projectId: string, options?: ListProjectEpicsOptions): Promise<ListResult<Epic>>;
+  listTrackEpicSummaries(projectId: string): Promise<TrackEpicSummary[]>;
+  listRecentProjectEpics(
+    projectId: string,
+    limit?: number,
+  ): Promise<{ items: RecentProjectEpic[]; total: number }>;
+  listAgentCurrentEpics(projectId: string): Promise<AgentCurrentEpic[]>;
   listAssignedEpics(
     projectId: string,
     options: ListAssignedEpicsOptions,
@@ -874,11 +982,16 @@ export interface EpicStorage {
     expectedVersion: number,
     eventFactory?: FactualEventFactory<Epic, Epic>,
   ): Promise<EpicAgentCascadeUpdateResult>;
+  transferEpicGroup(
+    transfer: EpicGroupTransfer,
+    getAutoCleanStatusIds: (projectId: string) => readonly string[],
+    eventFactory: EpicTransferEventFactory,
+  ): Promise<Epic[]>;
   deleteEpic(
     id: string,
     eventFactory?: (epic: Epic, workspaceId: string) => PreparedEvent | null,
   ): Promise<void>;
-  listSubEpics(parentId: string, options?: ListOptions): Promise<ListResult<Epic>>;
+  listSubEpics(parentId: string, options?: EpicListOptions): Promise<ListResult<Epic>>;
   listDirectChildEpicIds(parentId: string): Promise<string[]>;
   listParentChildren(
     parentId: string,
@@ -890,6 +1003,10 @@ export interface EpicStorage {
     options?: ListSubEpicsForParentsOptions,
   ): Promise<Map<string, Epic[]>>;
   countSubEpicsByStatus(parentId: string): Promise<Record<string, number>>;
+  countSubEpicsByStatusBatch(
+    projectId: string,
+    parentIds: string[],
+  ): Promise<SubEpicStatusCounts[]>;
   countEpicsByStatus(statusId: string): Promise<number>;
   updateEpicsStatus(oldStatusId: string, newStatusId: string): Promise<number>;
   listEpicComments(epicId: string, options?: ListOptions): Promise<ListResult<EpicComment>>;
@@ -913,6 +1030,7 @@ export interface EpicStorage {
   getEpicsByIdPrefix(
     projectId: string,
     prefix: string,
+    trackScope?: TrackScope,
   ): Promise<Array<{ id: string; title: string }>>;
   setEpicRelation(
     data: SetEpicRelation,
@@ -946,6 +1064,10 @@ export interface PromptStorage {
   createPrompt(data: CreatePrompt): Promise<Prompt>;
   getPrompt(id: string): Promise<Prompt>;
   listPrompts(filters?: PromptListFilters): Promise<ListResult<PromptSummary>>;
+  findFirstTaggedProjectPrompt(
+    projectId: string,
+    tag: string,
+  ): Promise<Pick<Prompt, 'id' | 'title' | 'content'> | null>;
   updatePrompt(id: string, data: UpdatePrompt, expectedVersion: number): Promise<Prompt>;
   deletePrompt(id: string): Promise<void>;
   getInitialSessionPrompt(projectId: string | null): Promise<Prompt | null>;
@@ -1157,7 +1279,7 @@ export interface DeleteAgentOptions {
 
 /** Agent and team facts captured by the delete transaction. */
 export interface AgentDeleteResult {
-  agent: Pick<Agent, 'id' | 'name' | 'projectId'>;
+  agent: Pick<Agent, 'id' | 'name' | 'projectId'> & { trackId?: string };
   memberTeams: Array<Pick<Team, 'id' | 'name' | 'teamLeadAgentId'> & { survived: boolean }>;
 }
 
@@ -1171,13 +1293,19 @@ export interface AgentStorage {
   getAgent(id: string): Promise<Agent>;
   listAgents(
     projectId: string,
+    scope: TrackScope,
     options?: ListOptions & AgentReadOptions,
   ): Promise<ListResult<Agent>>;
-  /** Return the at-most-one designated owner for each requested project. */
-  listProjectOwners(projectIds: string[]): Promise<Agent[]>;
+  listProjectAgentRoster(
+    projectIds: string[],
+    scope: TrackScope,
+  ): Promise<ProjectAgentRosterEntry[]>;
+  listProjectOwners(projectIds: string[], scope: TrackScope): Promise<Agent[]>;
+  hasAgentName(projectId: string, name: string, scope: TrackScope): Promise<boolean>;
   getAgentByName(
     projectId: string,
     name: string,
+    scope: TrackScope,
     options?: AgentReadOptions,
   ): Promise<Agent & { profile?: AgentProfile }>;
   updateAgent(id: string, data: UpdateAgent): Promise<Agent>;
@@ -1204,17 +1332,52 @@ export interface RecordStorage {
   deleteRecord(id: string): Promise<void>;
 }
 
+export interface TrackStorage {
+  createTrack(data: CreateTrack): Promise<Track>;
+  reserveTrackFork(request: TrackForkRequest, checkout: TrackForkCheckout): Promise<TrackForkState>;
+  findTrackFork(request: TrackForkRequest): Promise<TrackForkState | null>;
+  isForkTrack(id: string): Promise<boolean>;
+  getTrack(id: string): Promise<Track>;
+  getTrackBySlug(projectId: string, slug: string): Promise<Track | null>;
+  listTracks(projectId: string): Promise<Track[]>;
+  updateTrack(id: string, data: UpdateTrack): Promise<Track>;
+  deleteTrack(id: string): Promise<void>;
+  listTrackSessions(trackId: string | null, agentId: string): Promise<Array<{ id: string }>>;
+}
+
 export interface WorktreeStorage {
   createWorktree(data: CreateWorktree): Promise<Worktree>;
   createWorktreeAtomicCapped(data: CreateWorktree, maxWorktrees: number): Promise<Worktree>;
   getWorktree(id: string): Promise<Worktree>;
   getWorktreeByName(projectId: string, name: string): Promise<Worktree | null>;
+  findTrackWorktreeByPath(path: string): Promise<Worktree | null>;
   listWorktrees(projectId: string): Promise<Worktree[]>;
   deleteWorktree(id: string): Promise<void>;
+  deleteReleasedTrackWorktree(
+    projectId: string,
+    id: string,
+    connectingRemoteId?: string,
+  ): Promise<void>;
+}
+
+export interface GuestRegistrationSnapshot {
+  readonly guest: Readonly<Guest>;
+  /** Null for unbound or unreadable history. Never infer it from the current terminal. */
+  readonly sessionIdentity: string | null;
+  readonly revision: string;
 }
 
 export interface GuestStorage {
-  createGuest(data: CreateGuest): Promise<Guest>;
+  createGuest(
+    data: CreateGuest,
+    sessionIdentity: string,
+    replace?: GuestRegistrationSnapshot,
+  ): Promise<Guest>;
+  getGuestRegistration(id: string): Promise<GuestRegistrationSnapshot | null>;
+  applyGuestHealth(
+    expected: GuestRegistrationSnapshot,
+    change: 'refresh' | 'retire',
+  ): Promise<boolean>;
   getGuest(id: string): Promise<Guest>;
   getGuestByName(projectId: string, name: string): Promise<Guest | null>;
   getGuestByTmuxSessionId(tmuxSessionId: string): Promise<Guest | null>;
@@ -1299,6 +1462,7 @@ export interface ScheduledEpicStorage {
 export interface ReviewStorage {
   createReview(data: CreateReview): Promise<Review>;
   getReview(id: string): Promise<Review>;
+  getActiveReview(projectId: string, trackId: string | null): Promise<Review | null>;
   updateReview(id: string, data: UpdateReview, expectedVersion: number): Promise<Review>;
   deleteReview(id: string): Promise<void>;
   listReviews(projectId: string, options?: ListReviewsOptions): Promise<ListResult<Review>>;
@@ -1331,7 +1495,17 @@ export interface SessionPlanCounts {
   deleted: number;
 }
 
+export interface RunningForkTrackSession {
+  session: { id: string; agentId: string; status: string; startedAt: string };
+  agent: Pick<Agent, 'id' | 'name' | 'projectId' | 'trackId'>;
+  project: Pick<Project, 'id' | 'name' | 'rootPath'>;
+}
+
 export interface SessionStorage {
+  getRunningForkTrackSession(
+    trackId: string,
+    sessionId: string,
+  ): Promise<RunningForkTrackSession | null>;
   parkSessionsFromAgents(agentIds: string[]): Promise<Map<string, string[]>>;
   applySessionPlan(
     toReassign: Array<{ sessionId: string; newAgentId: string }>,
@@ -1612,6 +1786,12 @@ export interface ExternalEstimateLogStorage {
 
 /** Synchronous reads and writes for compound project mutations. Writes require an exact owner. */
 export interface TransactionalStorage {
+  assertProjectDeletable(id: string): void;
+  listTracksSync(projectId: string): Track[];
+  updateTrackInTransaction(id: string, data: UpdateTrack): Track;
+  activateTrackInTransaction(id: string, data: ActivateTrack): Track;
+  bindTrackForkChildInTransaction(id: string, childSessionId: string): void;
+  deleteTrackStackInTransaction(id: string): void;
   listVaultFamilyAccessSync(filter?: { projectId?: string }): VaultFamilyAccess[];
   setVaultFamilyAccessInTransaction(
     projectId: string,
@@ -1698,7 +1878,12 @@ export interface TransactionalStorage {
   updateAgentInTransaction(id: string, data: UpdateAgent): Agent;
   deleteAgentInTransaction(id: string, options: DeleteAgentOptions): AgentDeleteResult;
   getAgentSync(id: string): Agent;
-  listAgentsSync(projectId: string, options?: ListOptions & AgentReadOptions): ListResult<Agent>;
+  getProviderSync(id: string): Provider;
+  listAgentsSync(
+    projectId: string,
+    scope: TrackScope,
+    options?: ListOptions & AgentReadOptions,
+  ): ListResult<Agent>;
   createWatcherInTransaction(data: CreateWatcher): Watcher;
   updateWatcherInTransaction(id: string, data: UpdateWatcher): Watcher;
   deleteWatcherInTransaction(id: string): void;
@@ -1751,6 +1936,7 @@ export interface StorageService
     ProfileProviderConfigStorage,
     AgentStorage,
     RecordStorage,
+    TrackStorage,
     WorktreeStorage,
     GuestStorage,
     WatcherStorage,

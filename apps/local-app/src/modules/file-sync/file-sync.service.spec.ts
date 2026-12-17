@@ -8,6 +8,7 @@ import {
 } from './file-sync-paths';
 import { FileSyncIgnoresStore } from './file-sync-ignores.store';
 import { SyncthingManager } from './syncthing-manager.service';
+import { SyncthingRestError } from './syncthing-rest.client';
 import {
   FolderSyncStatusSchema,
   SCAN_TIMEOUT_MS,
@@ -90,19 +91,28 @@ describe('FileSyncService.ensureFolder ownership', () => {
             peerDeviceId: 'HOME',
             ignores: [],
           });
-          expect(request).toHaveBeenLastCalledWith(
+          expect(request).toHaveBeenNthCalledWith(
+            3,
             'PATCH',
             `/rest/config/folders/${kind}%3Ap1`,
             expect.objectContaining({ paused: false }),
           );
-          expect(request).toHaveBeenCalledWith(
+          expect(request).toHaveBeenNthCalledWith(
+            1,
             'PUT',
             `/rest/config/folders/${kind}%3Ap1`,
             expect.objectContaining({
               copyOwnershipFromParent: value,
+              devices: [{ deviceID: 'HOME' }],
               paused: true,
               rescanIntervalS: kind === 'code' ? 300 : 10,
             }),
+          );
+          expect(request).toHaveBeenNthCalledWith(
+            2,
+            'POST',
+            `/rest/db/ignores?folder=${kind}%3Ap1`,
+            { ignore: [] },
           );
           request.mockClear();
         }
@@ -113,6 +123,38 @@ describe('FileSyncService.ensureFolder ownership', () => {
       }
     },
   );
+
+  it('leaves Git paused when installing its ignores fails', async () => {
+    const mkdir = jest.spyOn(fs, 'mkdir').mockResolvedValue(undefined);
+    const failure = new Error('ignore installation failed');
+    const request = jest.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    const service = new FileSyncService(
+      {
+        getConnection: () => ({ client: { request } }),
+        getState: () => ({ privileged: false }),
+      } as never,
+      createProductionFileSyncPaths('/home/test'),
+      { getProject: async () => ({ id: 'p1', rootPath: '/srv/project' }) } as never,
+      {} as never,
+    );
+    try {
+      await expect(
+        service.ensureFolder({
+          projectId: 'p1',
+          kind: 'git',
+          type: 'receiveonly',
+          peerDeviceId: 'VM',
+          ignores: ['/index'],
+        }),
+      ).rejects.toBe(failure);
+      expect(request).toHaveBeenCalledTimes(2);
+      expect(request).toHaveBeenLastCalledWith('POST', '/rest/db/ignores?folder=git%3Ap1', {
+        ignore: ['/index'],
+      });
+    } finally {
+      mkdir.mockRestore();
+    }
+  });
 });
 
 describe('evaluateCompletion', () => {
@@ -281,16 +323,21 @@ describe('FileSyncService.status', () => {
     );
   });
 
-  it.each([{ allErrors: true }, { strictErrors: true }])(
-    'rejects an unreadable error list with %j instead of reporting no failures',
-    async (options) => {
+  it.each([
+    [{ allErrors: true }, 0, 'folder is paused'],
+    [{ allErrors: true }, 0, 'no such folder'],
+    [{ strictErrors: true }, 5, 'folder is paused'],
+  ] as const)(
+    'preserves a 404 with %j and %i reported errors when Syncthing says %s',
+    async (options, errors, message) => {
+      const failure = new SyncthingRestError(message, { path: '/rest/folder/errors', status: 404 });
       const service = new FileSyncService(
         {
           getConnection: () => ({
             client: {
               request: async (_method: string, path: string) => {
-                if (path.startsWith('/rest/folder/errors')) throw new Error('errors unavailable');
-                return { ...status(), errors: 5 };
+                if (path.startsWith('/rest/folder/errors')) throw failure;
+                return { ...status(), errors };
               },
             },
           }),
@@ -299,9 +346,7 @@ describe('FileSyncService.status', () => {
         {} as never,
         {} as never,
       );
-      await expect(service.status('code:p1', undefined, options)).rejects.toThrow(
-        'errors unavailable',
-      );
+      await expect(service.status('git:p1', undefined, options)).rejects.toBe(failure);
     },
   );
 

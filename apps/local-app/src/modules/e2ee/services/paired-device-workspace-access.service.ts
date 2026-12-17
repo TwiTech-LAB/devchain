@@ -1,3 +1,4 @@
+import { isE2eeVerified } from '@devchain/shared';
 import { Inject, Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
@@ -8,10 +9,14 @@ import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../storage/db/schema';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
 import { TransactionRunner } from '../../storage/db/transaction-runner';
 import {
+  isSingleWorkspace,
+  type WorkspaceModeSnapshot,
+} from '../../workspaces/services/workspace-mode-control';
+import {
   PAIRED_DEVICE_WORKSPACE_ACCESS_REVOKED_EVENT,
   type PairedDeviceWorkspaceAccessRevokedEvent,
 } from '../events/paired-device-workspace-access.events';
-import { E2eeDeviceStoreService } from './e2ee-device-store.service';
+import { E2eeDeviceStoreService, type E2eePeerDevice } from './e2ee-device-store.service';
 
 export interface PairedDeviceWorkspaceAccess {
   readonly kid: string;
@@ -33,6 +38,13 @@ export function canAccessWorkspace(
   workspaceId: string,
 ): boolean {
   return access.workspaceIds.includes(workspaceId);
+}
+
+export function canApproveOperatorHelpers(
+  device: Pick<E2eePeerDevice, 'trust' | 'canApproveHelpers'>,
+  mode: WorkspaceModeSnapshot,
+): boolean {
+  return isE2eeVerified(device) && (isSingleWorkspace(mode) || device.canApproveHelpers === true);
 }
 
 @Injectable()

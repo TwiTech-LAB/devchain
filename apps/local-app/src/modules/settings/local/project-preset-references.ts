@@ -396,13 +396,14 @@ function profileSelectionOwner(
   }
   if (namesByProfileId.size === 1) return (selection) => containsName(selection.profileName);
 
+  // Presets describe Main. A track's copy of a team has the same name and never owns a selection.
   const teamsByName = new Map<string, Map<string, string[]>>();
   const links = sqlite
     .prepare(
       `SELECT t.id AS teamId, t.name AS teamName, tp.profile_id AS profileId
        FROM teams t
        LEFT JOIN team_profiles tp ON tp.team_id = t.id
-       WHERE t.project_id = ?`,
+       WHERE t.project_id = ? AND t.track_id IS NULL`,
     )
     .all(projectId) as { teamId: string; teamName: string; profileId: string | null }[];
   for (const { teamId, teamName, profileId } of links) {

@@ -9,8 +9,8 @@ export async function readCliState(
   options: { checkSuspended: boolean },
 ): Promise<'program' | 'shell' | 'unknown'> {
   const foreground = await readForegroundState(executor, target);
-  if (!foreground) return 'unknown';
-  if (!foreground.shellInFront) return 'program';
+  if (foreground.kind === 'unavailable') return 'unknown';
+  if (foreground.kind === 'program') return 'program';
   // A caller that has not seen the program yet ignores shell readings, so skip the process scan.
   if (!options.checkSuspended) return 'shell';
 

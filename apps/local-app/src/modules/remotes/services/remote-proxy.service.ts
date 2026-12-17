@@ -1,3 +1,8 @@
+import {
+  SCOPED_OPERATOR_HEADER,
+  SCOPED_OPERATOR_PATH,
+  trustedOperatorRoute,
+} from './operator-proxy-context';
 import { RemoteApiKeyService, remoteAuthorization } from '../auth/remote-api-key.service';
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
@@ -21,18 +26,39 @@ import {
 const logger = createLogger('RemoteProxyService');
 
 export const REMOTE_PROXY_PATH_PREFIX = '/r/';
+/**
+ * The operator MCP sets this header on a call that it sends through the proxy. The receiving
+ * instance checks the route against it. The proxy sends such a call once.
+ */
+export const OPERATOR_ROUTE_HEADER = 'x-devchain-operator-route';
 const PROXY_PREFIX = '/r/:remoteId';
+/** The route templates that the proxy plugin registers for `PROXY_PREFIX`. */
+export const REMOTE_PROXY_ROUTE_TEMPLATES: ReadonlySet<string> = new Set([
+  PROXY_PREFIX,
+  `${PROXY_PREFIX}/`,
+  `${PROXY_PREFIX}/*`,
+]);
 const REQUEST_UPSTREAM_KEY = '__remoteProxyUpstream';
 const REQUEST_API_KEY = Symbol('remoteApiKey');
+const REQUEST_OPERATOR = Symbol('scopedOperator');
 // Only reached if the preHandler did not resolve an upstream; nothing listens there.
 const UNRESOLVED_UPSTREAM = 'http://127.0.0.1:65535';
 
 type UpgradeListener = (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 
+// @fastify/reply-from 9.8.0 declares `getDefaultDelay` with no parameters, but it needs these four.
+type DefaultRetryDelay = (
+  request: unknown,
+  response: unknown,
+  error: unknown,
+  attempt: number,
+) => number | null;
+
 type RequestWithProxyContext = FastifyRequest & {
   raw: FastifyRequest['raw'] & {
     [REQUEST_UPSTREAM_KEY]?: string;
     [REQUEST_API_KEY]?: string | null;
+    [REQUEST_OPERATOR]?: string;
   };
 };
 
@@ -93,6 +119,13 @@ export class RemoteProxyService implements OnModuleInit {
             this.authorizedHeaders(request as RequestWithProxyContext, headers),
           getUpstream: (request: FastifyRequest) =>
             (request as RequestWithProxyContext).raw[REQUEST_UPSTREAM_KEY] ?? UNRESOLVED_UPSTREAM,
+          // reply-from repeats a GET that the VM answers with 503. An operator call runs once,
+          // so its caller gets the VM's own answer.
+          retryDelay: ({ req, res, err, attempt, getDefaultDelay }) =>
+            req.headers[OPERATOR_ROUTE_HEADER] === undefined &&
+            req.headers[SCOPED_OPERATOR_HEADER] === undefined
+              ? (getDefaultDelay as DefaultRetryDelay)(req, res, err, attempt)
+              : null,
         },
         wsClientOptions: {
           createConnection: pinnedWsConnection(this.certificateOf),
@@ -129,9 +162,17 @@ export class RemoteProxyService implements OnModuleInit {
     headers: Record<string, T>,
   ): Record<string, T | string> {
     const clean = Object.fromEntries(
-      Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'authorization'),
+      Object.entries(headers).filter(
+        ([name]) =>
+          name.toLowerCase() !== 'authorization' && name.toLowerCase() !== SCOPED_OPERATOR_HEADER,
+      ),
     );
-    return { ...clean, ...remoteAuthorization(request.raw[REQUEST_API_KEY]) };
+    const peer = request.raw[REQUEST_OPERATOR];
+    return {
+      ...clean,
+      ...remoteAuthorization(request.raw[REQUEST_API_KEY]),
+      ...(peer && { [SCOPED_OPERATOR_HEADER]: peer }),
+    };
   }
 
   private async resolveUpstream(
@@ -205,5 +246,20 @@ export class RemoteProxyService implements OnModuleInit {
     this.certificates.set(originKeyOfUrl(remote.baseUrl), certificate);
     request.raw[REQUEST_UPSTREAM_KEY] = remote.baseUrl;
     request.raw[REQUEST_API_KEY] = await this.apiKeys.get(remote.id);
+    const route = trustedOperatorRoute.getStore();
+    if (route) {
+      if (
+        !request.raw[REQUEST_API_KEY] ||
+        request.method !== 'POST' ||
+        route.remoteId !== remoteId ||
+        route.peerId !== remote.tlsFingerprint ||
+        request.url !==
+          REMOTE_PROXY_PATH_PREFIX + encodeURIComponent(remoteId) + SCOPED_OPERATOR_PATH
+      ) {
+        return reply.code(403).send({ code: 'OPERATOR_ACCESS_DENIED' });
+      }
+      route.verify();
+      request.raw[REQUEST_OPERATOR] = route.peerId;
+    }
   }
 }

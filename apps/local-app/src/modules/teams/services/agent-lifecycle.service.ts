@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { ValidationError } from '../../../common/errors/error-types';
+import { operatorExecution, runOperatorExecution } from '../../../common/http/operator-request';
 import { createLogger } from '../../../common/logging/logger';
 import type { EventName, EventPayload } from '../../events/catalog';
 import type { AgentDeletedEventPayload } from '../../events/catalog/agent.deleted';
@@ -60,7 +61,7 @@ export class AgentLifecycleService {
           teamId: team.id,
           maxMembers: team.maxMembers,
           teamLeadAgentId: team.teamLeadAgentId,
-          createAgentFn: () => this.storage.createAgentInTransaction(data),
+          createAgentFn: (trackId) => this.storage.createAgentInTransaction({ ...data, trackId }),
         })
       : await this.storage.createAgent(data);
 
@@ -88,11 +89,28 @@ export class AgentLifecycleService {
   }
 
   async delete(id: string, options: DeleteOptions): Promise<AgentDeleteResult['agent']> {
-    const { agent, memberTeams } = await this.storage.deleteAgent(id, {
+    const deleted = await this.storage.deleteAgent(id, {
       ...options.guards,
       presets: 'remove',
     });
 
+    const scope = operatorExecution('agents.delete');
+    const notify = () => this.notifyDeleted(deleted, options);
+    if (scope) {
+      // The agent no longer exists. Recheck the committed project when each
+      // notification reaches SQLite, without changing admission for the deletion.
+      await runOperatorExecution(
+        {
+          ...scope,
+          assertWrite: (projectId) => scope.assertWrite(projectId ?? deleted.agent.projectId),
+        },
+        notify,
+      );
+    } else await notify();
+    return deleted.agent;
+  }
+
+  private async notifyDeleted({ agent, memberTeams }: AgentDeleteResult, options: DeleteOptions) {
     for (const team of memberTeams) {
       if (!team.survived || team.teamLeadAgentId === agent.id) continue;
 
@@ -128,12 +146,12 @@ export class AgentLifecycleService {
         agentName: agent.name,
         projectId: agent.projectId,
         actor: options.actor,
+        trackId: agent.trackId ?? null,
         teamId,
         teamName,
       },
       { agentId: agent.id, projectId: agent.projectId },
     );
-    return agent;
   }
 
   /** The write has committed: a failed publish is logged and never fails the call. */

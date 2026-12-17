@@ -1,10 +1,11 @@
+import './cache-operator-validators';
 import { PROVIDER_CLI_INSTALL_ROOT } from '../../modules/providers/services/provider-cli-install-state.service';
 import {
   RUNTIME_DIRECTORY_HOST,
   systemRuntimeDirectoryHost,
 } from '../../modules/runtime-directory/runtime-directory';
 import { TranscriptPathValidator } from '../../modules/session-reader/services/transcript-path-validator.service';
-import { ValidationPipe } from '@nestjs/common';
+import { ValidationPipe, type Type } from '@nestjs/common';
 import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
 import { Test, type TestingModuleBuilder } from '@nestjs/testing';
 import type Database from 'better-sqlite3';
@@ -26,9 +27,11 @@ import {
   type StorageService,
 } from '../../modules/storage/interfaces/storage.interface';
 import type { Remote, RemoteBindingState } from '../../modules/storage/models/domain.models';
-import { applyExternalBoundaryMocks, createMigratedDatabase } from './app-bootstrap.helper';
+import { applyExternalBoundaryMocks } from './app-bootstrap.helper';
+import { createTestDatabase } from './test-database.helper';
 import { ProjectWriteAdmissionService } from '../../modules/remotes/admission/project-write-admission.service';
 import { FILE_SYNC_PATHS, type FileSyncPaths } from '../../modules/file-sync/file-sync-paths';
+import { SyncthingManager } from '../../modules/file-sync/syncthing-manager.service';
 
 /**
  * Two full DevChain apps in one Jest process — `home` and `host` — each on its
@@ -55,10 +58,12 @@ export interface TestInstance {
 export interface TwoInstances {
   home: TestInstance;
   host: TestInstance;
-  /** Temp directory holding both data directories; `close()` removes it. */
+  /** Temp directory holding the instance data directories; `close()` removes it. */
   readonly rootDir: string;
-  /** Registers `host` as a remote at `home` through the REST API. */
-  registerRemote(name?: string): Promise<Remote>;
+  /** Starts another VM with its own database and port. The fixture closes it. */
+  startAdditionalHost(): Promise<TestInstance>;
+  /** Registers a VM as a remote at `home` through the REST API. Defaults to `host`. */
+  registerRemote(name?: string, instance?: TestInstance): Promise<Remote>;
   /**
    * Marks a host project as bound to `remoteId` at home and reloads home's
    * write-admission map. Home gets a copy of the project row (bindings
@@ -89,6 +94,7 @@ export interface TwoInstances {
 }
 
 export interface TwoInstanceOptions {
+  controllers?: Type<unknown>[];
   /** Replace a per-instance external boundary while keeping the full app/storage graph. */
   configureModule?: (
     builder: TestingModuleBuilder,
@@ -110,6 +116,8 @@ export interface TwoInstanceOptions {
    * sync is `FakeFileSyncService` and no Syncthing starts.
    */
   fileSyncPaths?: (instance: 'home' | 'host', dataDir: string) => FileSyncPaths;
+  /** Shorten the batching delay for new folders on the two loopback peers. */
+  fastSyncthingPulls?: boolean;
   transcriptRoots?: (instance: 'home' | 'host', dataDir: string) => Record<string, string[]>;
   /** Give the host a stable VM-like address for lifecycle tests. */
   hostBind?: { address: string; port: number };
@@ -146,14 +154,16 @@ async function startInstance(
   realTunnelHandler = false,
   hostPeerAddress?: { current: () => string | null },
   configureModule?: TwoInstanceOptions['configureModule'],
+  controllers?: TwoInstanceOptions['controllers'],
+  directoryName: string = name,
 ): Promise<TestInstance> {
-  const dataDir = join(root, name);
+  const dataDir = join(root, directoryName);
   mkdirSync(dataDir, { recursive: true });
-  const { sqlite, db } = createMigratedDatabase(join(dataDir, 'devchain.db'));
+  const { sqlite, db } = createTestDatabase(join(dataDir, 'devchain.db'));
 
   let app: NestFastifyApplication | undefined;
   try {
-    let builder = Test.createTestingModule({ imports: [AppModule] })
+    let builder = Test.createTestingModule({ imports: [AppModule], controllers })
       .overrideProvider(DB_CONNECTION)
       .useValue(db)
       .overrideProvider(PROVIDER_CLI_INSTALL_ROOT)
@@ -337,6 +347,7 @@ export async function startTwoInstances(options: TwoInstanceOptions = {}): Promi
         options.realTunnelHandler,
         undefined,
         options.configureModule,
+        options.controllers,
       ),
     );
     started.push(
@@ -350,14 +361,25 @@ export async function startTwoInstances(options: TwoInstanceOptions = {}): Promi
         options.realTunnelHandler,
         hostPeerAddress,
         options.configureModule,
+        options.controllers,
       ),
     );
+    if (options.fileSyncPaths && options.fastSyncthingPulls) {
+      // These settings live in each instance's temporary Syncthing home.
+      // Configure both peers before the first folder is created.
+      for (const instance of started) {
+        const manager = instance.app.get(SyncthingManager);
+        const { client } = await waitForValue(async () => manager.getConnection(), 30_000);
+        await client.request('PATCH', '/rest/config/defaults/folder', { pullerDelayS: 0.1 });
+      }
+    }
   } catch (error) {
     await close();
     throw error;
   }
   let home = started[0];
   let host = started[1];
+  let additionalHosts = 0;
 
   return {
     get home() {
@@ -368,6 +390,23 @@ export async function startTwoInstances(options: TwoInstanceOptions = {}): Promi
     },
     rootDir: root,
     close,
+    startAdditionalHost: async () => {
+      const instance = await startInstance(
+        root,
+        'host',
+        0,
+        options.fileSyncPaths,
+        options.hostBind?.address,
+        options.transcriptRoots,
+        options.realTunnelHandler,
+        hostPeerAddress,
+        options.configureModule,
+        options.controllers,
+        `host-${++additionalHosts}`,
+      );
+      started.push(instance);
+      return instance;
+    },
     ...(keyPath && {
       hostApiKey: {
         keyPath,
@@ -389,6 +428,7 @@ export async function startTwoInstances(options: TwoInstanceOptions = {}): Promi
         options.realTunnelHandler,
         undefined,
         options.configureModule,
+        options.controllers,
       );
       started.unshift(home);
       return home;
@@ -407,6 +447,7 @@ export async function startTwoInstances(options: TwoInstanceOptions = {}): Promi
         options.realTunnelHandler,
         hostPeerAddress,
         options.configureModule,
+        options.controllers,
       );
       started.push(host);
       return host;
@@ -426,17 +467,18 @@ export async function startTwoInstances(options: TwoInstanceOptions = {}): Promi
         options.realTunnelHandler,
         hostPeerAddress,
         options.configureModule,
+        options.controllers,
       );
       started.push(host);
       return host;
     },
-    registerRemote: async (name = 'host') => {
+    registerRemote: async (name = 'host', instance = host) => {
       const response = await fetch(`${home.url}/api/remotes`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           name,
-          baseUrl: host.url.replace(/^http:/, 'https:'),
+          baseUrl: instance.url.replace(/^http:/, 'https:'),
           certificateFingerprint: certificateFingerprint(fixtureTls.cert),
           kind: 'address',
           ...(options.claimedHost && { apiKey: options.claimedHost.key }),

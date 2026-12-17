@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Body, Controller, HttpCode, Post, Res, Get, Req, Headers, Delete } from '@nestjs/common';
 import { McpService } from '../services/mcp.service';
 import { formatToolResultText } from '../services/utils/tool-result-text';
@@ -79,6 +80,7 @@ function getSpreadableErrorData(data: unknown): Record<string, unknown> {
   return { data };
 }
 
+@ApiExcluded({ reason: 'machine', note: 'Serves the session MCP on its compatibility transport.' })
 @Controller('mcp/rpc')
 export class McpHttpController {
   // Session management for SSE connections

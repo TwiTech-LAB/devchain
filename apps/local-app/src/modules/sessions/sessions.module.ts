@@ -16,9 +16,11 @@ import {
 import { SessionProviderReadinessService } from './services/session-runtime/session-provider-readiness.service';
 import { SessionRuntimeStarter } from './services/session-runtime/session-runtime-starter.service';
 import { SessionsController } from './controllers/sessions.controller';
+import { SessionInteractionController } from './controllers/session-interaction.controller';
 import { SessionImagesController } from './controllers/session-images.controller';
 import { SessionImageUploadService } from './services/session-image-upload.service';
 import { TerminalModule } from '../terminal/terminal.module';
+import { TerminalKeyInputModule } from '../terminal/terminal-key-input.module';
 import { CoreNormalModule } from '../core/core-normal.module';
 import { StorageModule } from '../storage/storage.module';
 import { SettingsModule } from '../settings/settings.module';
@@ -41,6 +43,9 @@ import { getEnvConfig } from '../../common/config/env.config';
 import { isClaimedHost } from '../remotes/host-api-key';
 import { VaultModule } from '../vault/vault.module';
 import { TranscriptPathValidator } from '../session-reader/services/transcript-path-validator.service';
+import { SessionRemovalService } from './services/session-removal.service';
+import { SessionStepStore } from './services/session-step.store';
+import { AgentReportStore } from './services/agent-report.store';
 
 @Module({
   imports: [
@@ -49,6 +54,7 @@ import { TranscriptPathValidator } from '../session-reader/services/transcript-p
     SessionsReadModule,
     RealtimeBroadcastModule,
     TerminalModule,
+    TerminalKeyInputModule,
     CoreNormalModule,
     EventsCoreModule,
     SettingsModule,
@@ -63,6 +69,9 @@ import { TranscriptPathValidator } from '../session-reader/services/transcript-p
   ],
   providers: [
     SessionsService,
+    SessionRemovalService,
+    SessionStepStore,
+    AgentReportStore,
     ConversationCopyService,
     SessionTreeService,
     TranscriptPathValidator,
@@ -93,12 +102,16 @@ import { TranscriptPathValidator } from '../session-reader/services/transcript-p
     SessionLauncherFacade,
     TeamsStore,
   ],
-  controllers: [SessionsController, SessionImagesController],
+  controllers: [SessionsController, SessionInteractionController, SessionImagesController],
   exports: [
     SessionsService,
+    SessionRemovalService,
+    SessionStepStore,
+    AgentReportStore,
     SessionCoordinatorService,
     SessionsMessagePoolService,
     MessageActivityStreamService,
+    MessageLogService,
     SessionRuntime,
     SessionLauncherFacade,
     GIT_SHIM_ON_VM,

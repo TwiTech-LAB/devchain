@@ -43,7 +43,7 @@ type ForwardedEvent = (typeof TUNNEL_FORWARDED_EVENTS)[number];
  * routing hint), so it must NEVER ship in plaintext to a non-E2EE-capable peer:
  *  - `claude.hooks.ask_user_question.pending` — the question text.
  *  - `session.transcript.updated` — kept sealed-only even though the forwarded hint omits
- *    `deltaChunks`/`deltaMessages` (its socket.io payload carries transcript body text).
+ *    `deltaChunks`/`deltaMessages` from the shared registry projection.
  *  - `agent.created` / `agent.deleted` — carry agent/team NAMES.
  *  - `vault.request.pending` — the entry name and the agent's reason (never a value).
  *
@@ -67,10 +67,8 @@ export const CONTENT_BEARING_PUSH_EVENTS: ReadonlySet<ForwardedEvent> = new Set<
 ]);
 
 /**
- * A transcript push is a hint: the phone reads the change through its tail RPC, so the
- * transcript body the socket.io payload carries never rides the tunnel. A frame carrying
- * a whole running AI chunk can exceed the bridge's per-connection backlog and drop the
- * stream.
+ * The phone reads changes through its tail RPC. Sending a whole running AI chunk
+ * can exceed the bridge's per-connection backlog and drop the stream.
  */
 function toPushHint(event: ForwardedEvent, projected: ProjectedBroadcast): ProjectedBroadcast {
   if (event !== 'session.transcript.updated') return projected;

@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Inject, Put, Query } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
 import {
@@ -52,6 +53,9 @@ const PolicyBodySchema = z
   })
   .strict();
 
+const DefaultPolicyBodySchema = PolicyBodySchema.omit({ projectId: true });
+const ProjectPolicyBodySchema = PolicyBodySchema.required({ projectId: true });
+
 @Controller('api/provider-plugins/policy')
 export class ProviderPluginPolicyController {
   constructor(
@@ -62,6 +66,13 @@ export class ProviderPluginPolicyController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'provider-plugins.list-policies',
+    summary: 'List default and project-specific plugin policies for a project.',
+    effect: 'read',
+    routing: 'project',
+    query: PolicyQuerySchema,
+  })
   async list(@Query() query: unknown) {
     const parsed = PolicyQuerySchema.parse(query);
     logger.info(
@@ -83,14 +94,28 @@ export class ProviderPluginPolicyController {
   }
 
   @Put('default')
+  @ApiContract({
+    id: 'provider-plugins.set-default-policy',
+    summary: 'Set the default plugin policy for a provider on this instance.',
+    effect: 'write',
+    routing: 'instance',
+    body: DefaultPolicyBodySchema,
+  })
   async setDefault(@Body() body: unknown) {
     logger.info('PUT default plugin policy');
-    const parsed = PolicyBodySchema.omit({ projectId: true }).parse(body);
+    const parsed = DefaultPolicyBodySchema.parse(body);
     await this.storage.getProvider(parsed.providerId);
     return this.policy.setDefault(parsed.providerId, parsed.pluginId, parsed.enabled);
   }
 
   @Delete('default')
+  @ApiContract({
+    id: 'provider-plugins.reset-default-policy',
+    summary: 'Clear the DevChain default policy for a plugin on this instance.',
+    effect: 'destructive',
+    routing: 'instance',
+    query: ProviderPluginKeyQuerySchema,
+  })
   async resetDefault(@Query() query: unknown) {
     logger.info('DELETE default plugin policy');
     const parsed = ProviderPluginKeyQuerySchema.parse(query);
@@ -100,9 +125,16 @@ export class ProviderPluginPolicyController {
   }
 
   @Put('project')
+  @ApiContract({
+    id: 'provider-plugins.set-project-policy',
+    summary: 'Set a project-specific plugin policy for a provider.',
+    effect: 'write',
+    routing: 'project',
+    body: ProjectPolicyBodySchema,
+  })
   async setProject(@Body() body: unknown) {
     logger.info('PUT project plugin policy');
-    const parsed = PolicyBodySchema.required({ projectId: true }).parse(body);
+    const parsed = ProjectPolicyBodySchema.parse(body);
     await this.storage.getProject(parsed.projectId);
     await this.storage.getProvider(parsed.providerId);
     return this.policy.setProjectOverride(
@@ -114,6 +146,13 @@ export class ProviderPluginPolicyController {
   }
 
   @Delete('project')
+  @ApiContract({
+    id: 'provider-plugins.reset-project-policy',
+    summary: 'Clear a project-specific policy so the plugin inherits the default.',
+    effect: 'destructive',
+    routing: 'project',
+    query: ProjectProviderPluginKeyQuerySchema,
+  })
   async resetProject(@Query() query: unknown) {
     logger.info('DELETE project plugin policy');
     const parsed = ProjectProviderPluginKeyQuerySchema.parse(query);

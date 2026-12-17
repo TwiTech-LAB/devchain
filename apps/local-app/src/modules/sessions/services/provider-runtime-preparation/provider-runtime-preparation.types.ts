@@ -24,6 +24,7 @@ interface SharedProviderRuntimePlanInput {
   readonly projectId: string;
   readonly projectName: string;
   readonly projectRootPath: string;
+  readonly forkTrackId?: string;
   readonly agentId: string;
   readonly agentModelOverride: string | null | undefined;
   readonly agentEffortOverride: string | null | undefined;
@@ -56,6 +57,10 @@ export interface ForkProviderRuntimePlanInput extends SharedProviderRuntimePlanI
   readonly mode: 'fork';
   readonly adapter: ProviderAdapter & SessionForkCapability;
   readonly savePoint: ProviderSessionTranscript;
+  /** Set only for a cross-worktree copy. projectRootPath remains the launch directory. */
+  readonly sourceProjectPath?: string;
+  /** The stored child binding is already owned by this row. Only rebuild its launch arguments. */
+  readonly resumeBoundFork?: boolean;
   readonly cliVersion?: string;
   readonly helperEnv: Readonly<Record<string, string>>;
   /** Rechecks copy admission after planning's asynchronous reads. */

@@ -63,12 +63,15 @@ class VaultAccessCodec extends PlannedTemplateCodec<VaultAccessSection> {
 
   protected *write(
     vaultAccess: VaultAccessSection,
-    _ctx: ImportContext,
+    ctx: ImportContext,
     mode: PipelineMode,
     rt: CodecProgramRuntime,
   ): SectionProgram<CodecApplyResult> {
     if (!vaultAccess) {
       return { section: 'vaultAccess', log: { applied: false } };
+    }
+    if (ctx.vaultAccess === 'preserve') {
+      return { section: 'vaultAccess', log: { applied: false, skipped: 'operator' } };
     }
 
     const { projectId, storage } = rt;

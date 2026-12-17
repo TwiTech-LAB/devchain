@@ -1,4 +1,9 @@
-import { isPendingComment, type CommentThread, type ReviewComment } from './reviews';
+import {
+  fetchWorkingTree,
+  isPendingComment,
+  type CommentThread,
+  type ReviewComment,
+} from './reviews';
 
 // Base time for timestamp testing (2025-01-01T12:00:00.000Z)
 const BASE_TIME = new Date('2025-01-01T12:00:00.000Z');
@@ -337,5 +342,15 @@ describe('isPendingComment', () => {
       };
       expect(isPendingComment(thread)).toBe(true);
     });
+  });
+});
+
+it('retains the status, error code and reason from the working tree API', async () => {
+  const payload = { code: 'TRACK_NOT_ACTIVE', message: 'Track is no longer active' };
+  const fetchFn = async () => ({ ok: false, status: 409, json: async () => payload }) as Response;
+  await expect(fetchWorkingTree(fetchFn, 'project-1', 'all', 't1')).rejects.toMatchObject({
+    status: 409,
+    payload,
+    message: payload.message,
   });
 });

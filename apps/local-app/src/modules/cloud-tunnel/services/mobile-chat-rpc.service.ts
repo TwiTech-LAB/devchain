@@ -1,5 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
-import type { ProviderUsageResponse } from '@devchain/shared';
+import { QuestionsService } from '../../questions/questions.service';
+import type { MobileRpcParams } from './mobile-rpc-contract.generated';
+import type { LiveQuestion, ProviderUsageResponse } from '@devchain/shared';
 import {
   StorageService,
   STORAGE_SERVICE,
@@ -8,6 +10,7 @@ import {
   type ProfileProviderConfigStorage,
   type PromptStorage,
 } from '../../storage/interfaces/storage.interface';
+import { agentProjectMismatch } from '../../storage/models/agent-errors';
 import type { Agent } from '../../storage/models/domain.models';
 import {
   AppError,
@@ -16,7 +19,11 @@ import {
   NotFoundError,
 } from '../../../common/errors/error-types';
 import { getPromptType, PROMPT_TYPE } from '../../../common/prompt-type';
-import { ActiveSessionLookup } from '../../sessions/services/active-session-lookup.service';
+import {
+  ActiveSessionLookup,
+  assertSessionInProject,
+  sessionProjectMismatch,
+} from '../../sessions/services/active-session-lookup.service';
 import { SessionLifecycleFacade } from '../../sessions/services/session-lifecycle-facade.service';
 import type { SessionDto, SessionHistoryResponseDto } from '../../sessions/dtos/sessions.dto';
 import {
@@ -26,7 +33,10 @@ import {
   type TranscriptTailResponse,
 } from '../../session-reader/services/session-reader.service';
 import { TranscriptWatcherService } from '../../session-reader/services/transcript-watcher.service';
-import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
+import {
+  UserAgentMessagingService,
+  type SendUserMessageResult,
+} from '../../agents/services/user-agent-messaging.service';
 import {
   SessionsMessageLogReadFacade,
   type PendingMobileMessage,
@@ -36,12 +46,17 @@ import {
   type AgentOverridesForChat,
   type AgentOverrideValues,
 } from '../../teams/services/teams.service';
-import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
-import type { NormalizedAskUserQuestion } from '../../events/catalog/claude.hooks.ask_user_question.pending';
+import {
+  PendingAskUserQuestionService,
+  toPendingAskUserQuestionItem,
+  type PendingAskUserQuestionItem,
+} from '../../hooks/services/pending-ask-user-question.service';
 import { E2eeTrustService } from '../../e2ee/services/e2ee-trust.service';
 import { ProviderUsageService } from '../../provider-usage/services/provider-usage.service';
+import { ALL_PROJECT_ROWS } from '../../projects/helpers/project-list-options';
 import { LifecycleOperationTracker, type LifecycleOperation } from './lifecycle-operation-tracker';
 import type { RpcCryptoContext } from './tunnel-rpc-crypto.service';
+import { resolveMobileTrackScope } from './mobile-track-scope';
 import { projectMobileChunksPage, projectMobileTail } from './mobile-transcript-projection';
 
 /**
@@ -86,6 +101,8 @@ export interface MobileChatAgent {
   disabled?: true;
   /** Present (true) only for the Project Owner agent. */
   isProjectOwner?: true;
+  trackId?: string;
+  isTrackOwner?: true;
 }
 
 /**
@@ -154,15 +171,6 @@ interface AgentPresence {
   activityState?: 'idle' | 'busy' | null;
 }
 
-/** Result of `chat.sendMessage`. */
-export interface SendMessageResult {
-  status: 'queued' | 'delivered';
-  /** Server log-entry id of the send — mobile's stable messageId for reconciliation. */
-  messageId?: string;
-  /** Echoed idempotency key when the caller supplied one, so mobile can correlate. */
-  clientMessageId?: string;
-}
-
 /** Read-only list item returned by `chat.listCustomPrompts`. */
 export interface MobileCustomPromptSummary {
   id: string;
@@ -185,28 +193,7 @@ export interface TerminateResult {
   status: 'terminated';
 }
 
-/**
- * One pending AskUserQuestion for a session — the serialized
- * `chat.listPendingAskQuestions` poll payload. The `questions` are the backend's
- * canonical normalized shape (the ONLY representation that leaves the backend);
- * `toolUseId` is the tool_use id (mobile maps it to its transcript `toolCallId`).
- * Timestamps are epoch ms (created + ~30min TTL expiry).
- */
-export interface PendingAskUserQuestionItem {
-  toolUseId: string;
-  questions: NormalizedAskUserQuestion[];
-  createdAt: number;
-  expiresAt: number;
-}
-
-/** Display label for mobile-originated user messages (senderName on the mcp.direct delivery). */
 const MOBILE_SENDER_NAME = 'Mobile User';
-
-/**
- * Delay (ms) after the ESC that dismisses an open AskUserQuestion picker and
- * before the answer paste, so the TUI returns to its normal input first.
- */
-const ASK_QUESTION_DISMISS_DELAY_MS = 120;
 
 /**
  * Extract the most specific domain code for a failed lifecycle op. Prefers
@@ -249,11 +236,11 @@ export class MobileChatRpcService {
       AgentStorage &
       ProfileProviderConfigStorage &
       PromptStorage &
-      Pick<StorageService, 'listProvidersByIds'>,
+      Pick<StorageService, 'listProvidersByIds' | 'getTrack'>,
     private readonly activeSessions: ActiveSessionLookup,
     private readonly sessionReader: SessionReaderService,
     private readonly transcriptWatcher: TranscriptWatcherService,
-    private readonly agentMessageDelivery: AgentMessageDeliveryService,
+    private readonly userMessaging: UserAgentMessagingService,
     private readonly messageLogRead: SessionsMessageLogReadFacade,
     private readonly sessionLifecycle: SessionLifecycleFacade,
     private readonly operationTracker: LifecycleOperationTracker,
@@ -261,35 +248,25 @@ export class MobileChatRpcService {
     private readonly pendingAskUserQuestion: PendingAskUserQuestionService,
     private readonly e2eeTrust: E2eeTrustService,
     private readonly providerUsage: ProviderUsageService,
+    private readonly questions: QuestionsService,
   ) {}
 
-  /**
-   * `chat.listAgents({ projectId })` — the project's agents enriched with
-   * provider display + live presence (online / sessionId / activityState) in a
-   * single call, so mobile does not stitch separate agent + presence requests.
-   *
-   * Project scoping is intrinsic: `storage.listAgents(projectId)` only returns
-   * agents owned by `projectId`, and `ActiveSessionLookup.listActiveSessions`
-   * joins `sessions → agents` on `project_id`, so an agent (or session) from
-   * another project can never appear in the result.
-   *
-   * Presence source: `ActiveSessionLookup` reads the persisted session row
-   * (`activity_state`) via the narrow `SessionsReadModule` facade, which carries
-   * exactly the three fields mobile needs. This deliberately avoids importing
-   * the heavy `SessionsModule`/`SessionsService` into the tunnel (the seam's
-   * whole purpose, per Task 1). Live PTY-registry refinement of busy/idle is a
-   * Phase 2 (SSE) concern, not needed for request/response polling.
-   *
-   * Provider resolution is fully batched (no N+1): one
-   * `listProfileProviderConfigsByIds` + one `listProvidersByIds` for the whole
-   * page. Profiles are resolved deduplicated (one fetch per distinct profile).
-   */
+  /** Presence spans the project. Joining by agent ID keeps each track copy's session separate. */
   async listAgents(params: Record<string, unknown>): Promise<MobileChatAgent[]> {
     const projectId = params['projectId'] as string;
     const includeDisabled = params['includeDisabled'] === true;
+    const { trackScope, track } = await resolveMobileTrackScope(
+      this.storage,
+      projectId,
+      params['trackId'] as string | undefined,
+    );
 
     const [agentsResult, activeSessions] = await Promise.all([
-      this.storage.listAgents(projectId, { excludeDisabled: !includeDisabled }),
+      this.storage.listAgents(projectId, trackScope, {
+        excludeDisabled: !includeDisabled,
+        // A track is a whole copy of Main's roster, and this method has no paging.
+        ...(track && ALL_PROJECT_ROWS),
+      }),
       this.activeSessions.listActiveSessions(projectId),
     ]);
     const agents = agentsResult.items;
@@ -324,6 +301,10 @@ export class MobileChatRpcService {
       };
       if (agent.disabled) item.disabled = true;
       if (agent.isProjectOwner) item.isProjectOwner = true;
+      if (track) {
+        item.trackId = track.id;
+        if (track.ownerAgentId === agent.id) item.isTrackOwner = true;
+      }
 
       const profileName = agent.profileId ? profileNameById.get(agent.profileId) : undefined;
       if (profileName) item.profileName = profileName;
@@ -356,22 +337,15 @@ export class MobileChatRpcService {
     });
   }
 
-  /**
-   * `chat.listTeams({ projectId })` — the project's teams with lead + ordered
-   * member agent IDs, so the mobile client can group chat agents by team
-   * (mirroring the web chat sidebar). Teams are returned in `listTeams`
-   * insertion order; `memberAgentIds` in `teamMembers` insertion order.
-   *
-   * Returns ALL teams (including empty ones — `memberAgentIds: []`); the client
-   * omits empty/unresolved teams. Project scoping is intrinsic:
-   * `TeamsService.listTeamsWithMemberIds(projectId)` keys both the teams query
-   * and the batched members query on this projectId, so a team (or member) from
-   * another project can never appear. Membership is resolved with a SINGLE
-   * batched `teamMembers` query (no per-team N+1).
-   */
+  /** Preserve team and member insertion order, including empty teams. */
   async listTeams(params: Record<string, unknown>): Promise<MobileChatTeam[]> {
     const projectId = params['projectId'] as string;
-    const teams = await this.teamsService.listTeamsWithMemberIds(projectId, {
+    const { trackScope } = await resolveMobileTrackScope(
+      this.storage,
+      projectId,
+      params['trackId'] as string | undefined,
+    );
+    const teams = await this.teamsService.listTeamsWithMemberIds(projectId, trackScope, {
       excludeDisabledMembers: params['includeDisabled'] !== true,
     });
     return teams.map((team) => ({
@@ -570,7 +544,7 @@ export class MobileChatRpcService {
     params: Record<string, unknown>,
   ): Promise<TranscriptSummaryWithCursor> {
     const sessionId = params['sessionId'] as string;
-    await this.assertSessionInProject(sessionId, params['projectId'] as string);
+    await assertSessionInProject(this.activeSessions, sessionId, params['projectId'] as string);
     return this.sessionReader.getTranscriptSummaryWithCursor(sessionId);
   }
 
@@ -582,7 +556,7 @@ export class MobileChatRpcService {
    */
   async getTranscriptChunks(params: Record<string, unknown>): Promise<UnifiedChunkedResponse> {
     const sessionId = params['sessionId'] as string;
-    await this.assertSessionInProject(sessionId, params['projectId'] as string);
+    await assertSessionInProject(this.activeSessions, sessionId, params['projectId'] as string);
 
     const cursor = params['cursor'] as string | undefined;
     const limit = params['limit'] as number | undefined;
@@ -601,7 +575,7 @@ export class MobileChatRpcService {
    */
   async getTranscriptTail(params: Record<string, unknown>): Promise<TranscriptTailResponse | null> {
     const sessionId = params['sessionId'] as string;
-    await this.assertSessionInProject(sessionId, params['projectId'] as string);
+    await assertSessionInProject(this.activeSessions, sessionId, params['projectId'] as string);
     const tail = await this.sessionReader.getTranscriptTail(sessionId, params['since'] as string);
     if (tail?.kind === 'delta' && tail.deltaChunks.length > MOBILE_TAIL_MAX_DELTA_CHUNKS) {
       return null;
@@ -612,7 +586,7 @@ export class MobileChatRpcService {
   async listCustomPrompts(params: Record<string, unknown>): Promise<MobileCustomPromptSummary[]> {
     const sessionId = params['sessionId'] as string;
     const projectId = params['projectId'] as string;
-    await this.assertSessionInProject(sessionId, projectId);
+    await assertSessionInProject(this.activeSessions, sessionId, projectId);
 
     const prompts = await this.storage.listPrompts({
       projectId,
@@ -644,7 +618,7 @@ export class MobileChatRpcService {
     const sessionId = params['sessionId'] as string;
     const projectId = params['projectId'] as string;
     const promptId = params['promptId'] as string;
-    await this.assertSessionInProject(sessionId, projectId);
+    await assertSessionInProject(this.activeSessions, sessionId, projectId);
 
     const prompt = await this.storage.getPrompt(promptId);
     if (
@@ -657,125 +631,28 @@ export class MobileChatRpcService {
     return { id: prompt.id, title: prompt.title, content: prompt.content };
   }
 
-  /**
-   * `chat.sendMessage({ agentId, projectId, text, clientMessageId? })` — deliver a
-   * user message to the agent's running tmux session via the thread-free
-   * `mcp.direct` path. An optional `clientMessageId` makes the send idempotent: a
-   * relay-timeout retry with the same key returns the original ledger entry
-   * instead of double-delivering. The result echoes `messageId` (the server
-   * log-entry id) + `clientMessageId` so mobile can track true send state.
-   *
-   * Deliver-only: hard-errors with `SESSION_NOT_RUNNING` when the agent has no
-   * active session and never auto-launches (launching would exceed the relay
-   * timeout, and launch is an explicit user action — see lifecycle RPCs).
-   *
-   * The recipient is the agent **UUID** (`agentId`), not the name: the AMD
-   * recipient resolver is passthrough and downstream `getActiveSession` /
-   * `enqueue` key on `agentId`, matching the canonical MCP send-to-tmux path.
-   */
-  async sendMessage(
+  sendMessage(
     params: Record<string, unknown>,
     cryptoCtx?: RpcCryptoContext,
-  ): Promise<SendMessageResult> {
-    const agentId = params['agentId'] as string;
-    const projectId = params['projectId'] as string;
-    const text = params['text'] as string;
-    // Optional idempotency key: threaded into the pool so a relay-timeout retry
-    // with the same key dedups instead of double-delivering. Absent for older
-    // clients (additive-optional); echoed back so mobile can correlate.
-    const clientMessageId = params['clientMessageId'] as string | undefined;
-    // Ownership: the agent must belong to the requested project.
-    const agent = await this.storage.getAgent(agentId);
-    if (agent.projectId !== projectId) {
-      throw new ForbiddenError('Agent does not belong to the requested project', {
-        code: 'AGENT_PROJECT_MISMATCH',
-        agentId,
-        projectId,
-      });
-    }
-
-    // Pre-check: a running session must exist; we never auto-launch on send.
-    const active = await this.activeSessions.getActiveSession(agentId, projectId);
-    if (!active) {
-      throw new AppError(
-        'No running session for this agent. Launch the agent first.',
-        'SESSION_NOT_RUNNING',
-        409,
-        { agentId, projectId },
-      );
-    }
-
-    const effectiveSenderName = cryptoCtx?.senderKid
-      ? this.e2eeTrust.resolveEffectiveDeviceName(cryptoCtx.senderKid)
-      : undefined;
-
-    // If this send is answering an open AskUserQuestion picker, dismiss it with
-    // ESC before the paste. A bracketed paste + Enter alone does NOT cancel the
-    // picker — Enter just selects the highlighted option — so the typed answer
-    // would be lost. ESC returns the TUI to its normal prompt; the paste then
-    // lands as a plain user turn. (≤1 pending per session; cleared on success.)
-    const answersPendingQuestion =
-      this.pendingAskUserQuestion.getBySession(active.sessionId).length > 0;
-
-    const outcome = await this.agentMessageDelivery.deliver(
-      [agentId],
+  ): Promise<SendUserMessageResult> {
+    return this.userMessaging.sendMessage(
       {
-        kind: 'mcp.direct',
-        body: text,
+        agentId: params['agentId'] as string,
+        projectId: params['projectId'] as string,
+        text: params['text'] as string,
+        clientMessageId: params['clientMessageId'] as string | undefined,
         source: 'mobile',
-        projectId,
-        senderName: effectiveSenderName ?? MOBILE_SENDER_NAME,
-        senderType: 'user',
-        clientMessageId,
-        // A paired-device footer is selected only from decrypt-authenticated
-        // device metadata. Plaintext and unresolved senders retain the raw body.
-        framing: effectiveSenderName !== undefined ? 'sender-footer' : 'plain',
       },
-      {
-        immediate: true,
-        requireActiveSession: true,
-        ...(answersPendingQuestion
-          ? { preKeys: ['Escape'], preDelayMs: ASK_QUESTION_DISMISS_DELAY_MS }
-          : {}),
+      () => {
+        const senderName = cryptoCtx?.senderKid
+          ? this.e2eeTrust.resolveEffectiveDeviceName(cryptoCtx.senderKid)
+          : undefined;
+        return {
+          senderName: senderName ?? MOBILE_SENDER_NAME,
+          framing: senderName !== undefined ? 'sender-footer' : 'plain',
+        };
       },
     );
-
-    const result = outcome.results[0];
-    if (!result || result.status === 'failed') {
-      // requireActiveSession caught a session that died between pre-check and
-      // delivery (the race the policy exists to close), or enqueue failed.
-      if (result?.error === 'SESSION_NOT_RUNNING') {
-        throw new AppError(
-          'No running session for this agent. Launch the agent first.',
-          'SESSION_NOT_RUNNING',
-          409,
-          { agentId, projectId },
-        );
-      }
-      throw new AppError(result?.error ?? 'Message delivery failed', 'SEND_FAILED', 502);
-    }
-
-    // Clear-on-send: a successfully delivered message resolves the session's
-    // pending question (the ESC pre-key above cancelled the picker, and the
-    // paste landed as the answer), so we drop it regardless of the text — ≤1
-    // pending per session makes this unambiguous. Best-effort: a clear failure
-    // must never fail an otherwise-successful send (the outcome is already
-    // determined above). NOT cleared on the failed paths, which throw before
-    // reaching here.
-    try {
-      this.pendingAskUserQuestion.clearBySession(active.sessionId);
-    } catch {
-      // In-memory clear; swallow so the send result stays clean.
-    }
-
-    // 'unconfirmed' is still in-flight (enqueued) → report as queued. messageId
-    // (the server log-entry id) + the echoed clientMessageId let mobile track true
-    // send state via chat.getPendingMessages until the message lands in the transcript.
-    return {
-      status: result.status === 'delivered' ? 'delivered' : 'queued',
-      ...(result.messageId ? { messageId: result.messageId } : {}),
-      ...(clientMessageId ? { clientMessageId } : {}),
-    };
   }
 
   /**
@@ -855,17 +732,7 @@ export class MobileChatRpcService {
     const targetAgentId = params['targetAgentId'] as string | undefined;
     const switchToProviderConfigId = params['switchToProviderConfigId'] as string | undefined;
 
-    const scope = await this.activeSessions.getSessionProjectScope(sessionId);
-    if (!scope) {
-      throw new NotFoundError('Session', sessionId);
-    }
-    if (scope.projectId !== projectId) {
-      throw new ForbiddenError('Session does not belong to the requested project', {
-        code: 'SESSION_PROJECT_MISMATCH',
-        sessionId,
-        projectId,
-      });
-    }
+    const scope = await assertSessionInProject(this.activeSessions, sessionId, projectId);
     if (targetAgentId !== undefined) {
       await this.assertAgentInProject(targetAgentId, projectId);
     }
@@ -916,11 +783,7 @@ export class MobileChatRpcService {
       return { status: 'terminated' };
     }
     if (scope.projectId !== projectId) {
-      throw new ForbiddenError('Session does not belong to the requested project', {
-        code: 'SESSION_PROJECT_MISMATCH',
-        sessionId,
-        projectId,
-      });
+      throw sessionProjectMismatch(sessionId, projectId);
     }
 
     await this.sessionLifecycle.terminate(sessionId);
@@ -969,26 +832,91 @@ export class MobileChatRpcService {
   /**
    * `chat.listPendingAskQuestions({ sessionId, projectId })` — the mobile poll
    * source for an unresolved AskUserQuestion. Returns the session's non-expired
-   * pending entries from the in-memory store (Task 1), serialized to the wire
-   * item shape. Project-scoped via `assertSessionInProject` (cross-project →
-   * `SESSION_PROJECT_MISMATCH`), so a caller cannot read another project's
-   * pending question by guessing a sessionId.
+   * pending entries from the in-memory store, serialized to the wire item shape.
+   * Project-scoped via `assertSessionInProject`, so a caller cannot read another
+   * project's pending question by guessing a sessionId.
    *
    * Runtime cardinality is ≤1 (the agent is blocked single-threaded while the
    * picker is open); the array shape is future-proof and matches `getBySession`.
    */
   async listPendingAskQuestions(
     params: Record<string, unknown>,
+    cryptoCtx?: RpcCryptoContext,
   ): Promise<PendingAskUserQuestionItem[]> {
-    const sessionId = params['sessionId'] as string;
-    await this.assertSessionInProject(sessionId, params['projectId'] as string);
-    const entries = this.pendingAskUserQuestion.getBySession(sessionId);
-    return entries.map((entry) => ({
-      toolUseId: entry.toolUseId,
-      questions: entry.questions,
-      createdAt: entry.createdAt,
-      expiresAt: entry.expiresAt,
-    }));
+    const { sessionId, projectId } = params as MobileRpcParams<'chat.listPendingAskQuestions'>;
+    const scope = await assertSessionInProject(this.activeSessions, sessionId, projectId);
+    return this.pendingAskUserQuestion
+      .getBySession(sessionId)
+      .filter(
+        (entry) =>
+          entry.projectId === projectId && (!entry.agentId || entry.agentId === scope.agentId),
+      )
+      .map((entry) => ({
+        ...toPendingAskUserQuestionItem(entry),
+        binding: cryptoCtx?.senderKid ? this.questions.nativeBinding(entry) : undefined,
+      }));
+  }
+
+  async replyToAskQuestion(
+    params: Record<string, unknown>,
+    cryptoCtx: RpcCryptoContext | undefined,
+    authorize: () => Promise<void>,
+  ) {
+    if (!cryptoCtx?.senderKid) throw new ForbiddenError('Encrypted picker reply required');
+    const input = params as MobileRpcParams<'chat.replyToAskQuestion'>;
+    const scope = await assertSessionInProject(
+      this.activeSessions,
+      input.sessionId,
+      input.projectId,
+    );
+    if (!scope.agentId) throw new ForbiddenError('Picker session has no agent');
+    return this.questions.replyToAskQuestion(
+      input,
+      scope.agentId,
+      authorize,
+      this.e2eeTrust.resolveEffectiveDeviceName(cryptoCtx.senderKid),
+    );
+  }
+
+  async listLiveQuestions(params: Record<string, unknown>): Promise<LiveQuestion[]> {
+    const { projectId, sessionId } = params as MobileRpcParams<'chat.listLiveQuestions'>;
+    const scope = await assertSessionInProject(this.activeSessions, sessionId, projectId);
+    const { items } = await this.questions.list(projectId, 'User', sessionId);
+    return items.filter(
+      (q) => q.sessionId === sessionId && q.agentId === scope.agentId && q.source === 'agent',
+    );
+  }
+
+  async getLiveQuestion(params: Record<string, unknown>): Promise<LiveQuestion> {
+    const { projectId, sessionId, requestId } = params as MobileRpcParams<'chat.getLiveQuestion'>;
+    const scope = await assertSessionInProject(this.activeSessions, sessionId, projectId);
+    const question = await this.questions.get(projectId, requestId, 'User');
+    if (
+      question.sessionId !== sessionId ||
+      question.agentId !== scope.agentId ||
+      question.source !== 'agent'
+    ) {
+      throw new NotFoundError('Question', requestId);
+    }
+    return question;
+  }
+
+  async markQuestionRead(params: Record<string, unknown>, authorize: () => Promise<void>) {
+    const input = params as MobileRpcParams<'chat.markQuestionRead'>;
+    const { agentId } = await assertSessionInProject(
+      this.activeSessions,
+      input.sessionId,
+      input.projectId,
+    );
+    if (!agentId) throw new ForbiddenError('Question session has no agent');
+    await authorize();
+    return this.questions.markRead(input, { agentId });
+  }
+
+  async applyQuestionAction(params: Record<string, unknown>): Promise<LiveQuestion> {
+    const { projectId, requestId, input } = params as MobileRpcParams<'chat.applyQuestionAction'>;
+    await assertSessionInProject(this.activeSessions, input.sessionId, projectId);
+    return this.questions.act(projectId, requestId, 'User', input);
   }
 
   /**
@@ -1012,7 +940,7 @@ export class MobileChatRpcService {
   /**
    * `chat.deleteSessionRecord({ sessionId, projectId })` — record-only delete
    * (DB row + chat invites; the transcript FILE stays on disk). Rejects unknown
-   * (NotFound), cross-project (Forbidden `SESSION_PROJECT_MISMATCH`), and running
+   * (NotFound), cross-project (Forbidden), and running
    * (Conflict `STATUS_RUNNING`) via the shared facade guard before deleting.
    */
   async deleteSessionRecord(params: Record<string, unknown>): Promise<{ deleted: boolean }> {
@@ -1038,11 +966,7 @@ export class MobileChatRpcService {
   private async assertAgentInProject(agentId: string, projectId: string): Promise<void> {
     const agent = await this.storage.getAgent(agentId);
     if (agent.projectId !== projectId) {
-      throw new ForbiddenError('Agent does not belong to the requested project', {
-        code: 'AGENT_PROJECT_MISMATCH',
-        agentId,
-        projectId,
-      });
+      throw agentProjectMismatch(agentId, projectId);
     }
   }
 
@@ -1082,29 +1006,6 @@ export class MobileChatRpcService {
           lifecycleErrorMessage(err),
         ),
     );
-  }
-
-  /**
-   * Enforce `session → agent → project` ownership before any session-ID-centric
-   * read. The session-reader APIs take a bare sessionId, so without this a
-   * caller could read another project's session by guessing its id.
-   *
-   * - unknown session → `NotFoundError` (`not_found`)
-   * - session owned by a different project → `ForbiddenError`
-   *   (`forbidden`, `data.details.code = 'SESSION_PROJECT_MISMATCH'`)
-   */
-  private async assertSessionInProject(sessionId: string, projectId: string): Promise<void> {
-    const scope = await this.activeSessions.getSessionProjectScope(sessionId);
-    if (!scope) {
-      throw new NotFoundError('Session', sessionId);
-    }
-    if (scope.projectId !== projectId) {
-      throw new ForbiddenError('Session does not belong to the requested project', {
-        code: 'SESSION_PROJECT_MISMATCH',
-        sessionId,
-        projectId,
-      });
-    }
   }
 
   /**

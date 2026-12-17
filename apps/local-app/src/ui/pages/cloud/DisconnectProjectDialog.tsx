@@ -361,6 +361,10 @@ export function DisconnectProjectDialog({
                 folders={need.data?.folders ?? null}
                 generic="VM file changes are not synced back."
               />
+              <li>
+                Uncommitted or unsynced track work may be lost. Tracks without teams on this PC will
+                be marked as failed.
+              </li>
               <li>Agent time may include unfinalized work.</li>
             </ul>
           </div>

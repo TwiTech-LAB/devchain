@@ -54,10 +54,9 @@ describe('useChatQueries', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
     window.fetch = fetchMock as unknown as typeof fetch;
 
-    const { result } = renderHook(
-      () => useChatQueries({ projectId: 'project-main', projectRootPath: undefined }),
-      { wrapper: createWrapper() },
-    );
+    const { result } = renderHook(() => useChatQueries({ projectId: 'project-main' }), {
+      wrapper: createWrapper(),
+    });
 
     await waitFor(() => expect(result.current.agentsQuerySuccess).toBe(true));
     expect(result.current.agents.map((agent) => agent.id)).toEqual(['agent-owner', 'agent-a']);

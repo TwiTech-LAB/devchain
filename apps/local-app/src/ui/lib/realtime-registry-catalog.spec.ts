@@ -53,16 +53,16 @@ describe('broadcastRegistry clientReaction contract ↔ non-registry catalog', (
   // over this COMBINED set — they previously guarded the hand mirror and must not be lost.
   const combined: RegistryCatalogEntry[] = [...registryDerived, ...nonRegistryBroadcastCatalog];
 
-  it('coverage counts are stable (36 keys / 45 items / 44 static + 1 dynamic / 59 combined)', () => {
+  it('keeps the expected registry and combined catalog coverage', () => {
     const keyCount = Object.keys(broadcastRegistry).length;
     const itemCount = Object.values(broadcastRegistry).reduce((n, arr) => n + arr.length, 0);
 
-    expect(keyCount).toBe(36);
-    expect(itemCount).toBe(45);
-    expect(registryDerived.length).toBe(44);
+    expect(keyCount).toBe(42);
+    expect(itemCount).toBe(51);
+    expect(registryDerived.length).toBe(50);
     expect(dynamicEntries.length).toBe(1);
     expect(nonRegistryBroadcastCatalog.length).toBe(15);
-    expect(combined.length).toBe(59);
+    expect(combined.length).toBe(65);
   });
 
   it('assigns all event-bus frames to the shared stream owner', () => {

@@ -102,7 +102,7 @@ describe('devchain_vault_request', () => {
       data: {
         type: 'agent',
         session: { id: SESSION_ID, agentId: 'a-coder', status: 'running', startedAt: 'T' },
-        agent: { id: 'a-coder', name: 'Coder', projectId: 'A' },
+        agent: { id: 'a-coder', name: 'Coder', projectId: 'A', trackId: null },
         project: { id: 'A', name: 'Project A', rootPath: '/tmp/A' },
       },
     });

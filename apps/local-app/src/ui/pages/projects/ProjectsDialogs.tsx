@@ -303,6 +303,7 @@ export function ProjectsDialogs({ model }: ProjectsDialogsProps) {
 
       <DeleteProjectDialog
         projectName={model.delete.projectName}
+        refusal={model.delete.refusal}
         open={model.delete.open}
         onOpenChange={model.delete.onOpenChange}
         onConfirm={model.delete.confirm}

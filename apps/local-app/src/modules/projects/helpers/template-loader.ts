@@ -29,7 +29,7 @@ import type { ApplyPresetFn, PresetAgentConfig } from './project-presets.helpers
 import { getPresetSkippedTeamNames } from './team-overrides.helpers';
 import type { TeamsService } from '../../teams/services/teams.service';
 import type { WatchersService } from '../../watchers/services/watchers.service';
-import { ImportContext } from '../template-codec/import-context';
+import { ImportContext, type VaultAccessPolicy } from '../template-codec/import-context';
 import { TemplatePipeline } from '../template-codec/template-pipeline';
 import type { SyncCodecRuntime } from '../template-codec/section-program';
 import {
@@ -49,6 +49,7 @@ const CREATE_TEMPLATE_PIPELINE = new TemplatePipeline();
 
 export interface CreateFromTemplateInputLike {
   name: string;
+  vaultAccess: VaultAccessPolicy;
   description?: string | null;
   rootPath: string;
   workspaceId?: string;
@@ -286,6 +287,7 @@ export async function createFromTemplateWithHelper(
     { selectedProfilesByFamily },
     // Fresh project: nothing to clear, no epics to load — both preconditions trivially hold.
     ['existingDataCleared', 'epicsLoaded'],
+    input.vaultAccess,
   );
 
   const buildRuntime = (projectId: string) => ({
@@ -446,6 +448,7 @@ export async function createFromTemplateWithHelper(
     mappings: { promptIdMap, profileIdMap, agentIdMap, statusIdMap },
     initialPromptSet,
     message: 'Project created from template successfully.',
+    ...(logOf('vaultAccess').skipped === 'operator' && { vaultAccessSkipped: 'operator' as const }),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

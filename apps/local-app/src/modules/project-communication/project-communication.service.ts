@@ -54,7 +54,10 @@ export class ProjectCommunicationService {
           !this.sameId(project.id, authorized.context.sourceProject.id) &&
           this.gate.getRemoteOwner(project.id) === null,
       );
-      const owners = await this.storage.listProjectOwners(candidates.map(({ id }) => id));
+      const owners = await this.storage.listProjectOwners(
+        candidates.map(({ id }) => id),
+        'main',
+      );
       const ownerProjectIds = new Set(
         owners
           .filter(({ isProjectOwner }) => isProjectOwner)
@@ -146,7 +149,7 @@ export class ProjectCommunicationService {
         return notWritable;
       }
 
-      const owners = await this.storage.listProjectOwners([targetProject.id]);
+      const owners = await this.storage.listProjectOwners([targetProject.id], 'main');
       const owner = owners.find(
         (candidate) =>
           candidate.isProjectOwner &&
@@ -258,7 +261,7 @@ export class ProjectCommunicationService {
       }
       throw error;
     }
-    if (!caller.isProjectOwner) {
+    if (!caller.isProjectOwner || caller.trackId != null) {
       return this.failure(
         'FORBIDDEN_NOT_PROJECT_OWNER',
         'Only the current Project Owner can communicate across projects',

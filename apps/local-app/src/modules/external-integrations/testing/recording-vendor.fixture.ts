@@ -67,7 +67,7 @@ class VendorNotFound extends Error {
   readonly status = 404;
 }
 
-export function recordingVendor(): RecordingVendor {
+export function recordingVendor({ timeTracking = false } = {}): RecordingVendor {
   const calls: VendorCall[] = [];
   const subtasks = new Map<string, ExternalSubtaskSnapshot>();
   const issues = new Set<string>();
@@ -111,7 +111,15 @@ export function recordingVendor(): RecordingVendor {
     if (/^\/rest\/api\/3\/issue\/[^/]+\/transitions$/.test(url.pathname)) {
       return { transitions: [] };
     }
-    if (url.pathname === '/rest/api/3/configuration') return { timeTrackingEnabled: false };
+    if (url.pathname === '/rest/api/3/configuration') return { timeTrackingEnabled: timeTracking };
+    if (timeTracking && url.pathname === '/rest/api/3/myself') {
+      return { accountId: 'fixture-account', displayName: 'Fixture user' };
+    }
+    if (timeTracking && /^\/rest\/api\/3\/issue\/[^/]+\/worklog$/.test(url.pathname)) {
+      return request.method === 'POST'
+        ? { id: 'fixture-worklog' }
+        : { startAt: 0, maxResults: 50, total: 0, worklogs: [] };
+    }
     throw new VendorNotFound(`unexpected Jira request: ${request.method ?? 'GET'} ${url.pathname}`);
   }
 

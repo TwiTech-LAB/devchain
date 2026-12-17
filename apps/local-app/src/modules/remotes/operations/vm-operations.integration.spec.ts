@@ -495,7 +495,7 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
       attach as never,
       inventory,
       {
-        assertRemoteEmpty: jest.fn().mockResolvedValue(null),
+        assertRemoteHandoff: jest.fn().mockResolvedValue(null),
         freezeRemoteEmpty: async (
           _remoteId: string,
           _projectId: string,
@@ -1042,6 +1042,7 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
         thawRemoteAdmission: async () => false,
       } as never,
       {} as never,
+      { buildHome: async () => undefined } as never,
     );
     jest.spyOn(detach, 'stepsFor').mockImplementation((details) => realDetach.stepsFor(details));
     pullGate = gate();
@@ -1107,7 +1108,7 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
     expect(done.state).toBe('done');
     expect(
       done.steps.filter((step) => step.id.startsWith('detach:') && step.state === 'skipped'),
-    ).toHaveLength(8);
+    ).toHaveLength(9);
     expect(
       done.steps
         .filter((step) => step.state !== 'skipped' && step.id.startsWith('detach:'))

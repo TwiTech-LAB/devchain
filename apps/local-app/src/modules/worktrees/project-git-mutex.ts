@@ -20,6 +20,12 @@ export class ProjectGitMutex {
     }
   }
 
+  /** Skip a busy project without joining its queue. */
+  tryRunExclusive<T>(projectId: string, operation: () => Promise<T>): Promise<T> | undefined {
+    if (this.tails.has(projectId)) return undefined;
+    return this.runExclusive(projectId, operation);
+  }
+
   /** Resolves once every operation queued so far has finished. */
   async idle(): Promise<void> {
     await Promise.all(this.tails.values());

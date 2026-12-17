@@ -17,9 +17,17 @@ import {
   type SavePointAvailability,
   type SessionTreePage,
 } from '@/ui/lib/sessions';
+import { agentQueries } from '@/ui/lib/agents';
+import {
+  cacheCreatedTrack,
+  forkIntoTrack,
+  tracksQueryKeys,
+  type TrackForkRequest,
+  type TrackForkResult,
+} from '@/ui/lib/tracks';
 import { transcriptQueryKeys } from '@/ui/hooks/useSessionTranscript';
 import { holdRollback } from '@/ui/lib/rollback-holds';
-import { chatQueryKeys, type AgentOrGuest } from './useChatQueries';
+import { chatQueryKeys, INCOMPLETE_PRESENCE_TIMESTAMP, type AgentOrGuest } from './useChatQueries';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import {
   getMcpProviderDetails,
@@ -35,27 +43,33 @@ import {
 // ============================================
 
 export interface PendingLaunchAgent {
+  projectId: string;
+  trackId?: string;
   agentId: string;
   providerId: string;
   providerName: string;
+  mcpEndpoint?: string;
   options: { attach?: boolean; silent?: boolean };
 }
 
 export interface UseChatSessionControlsOptions {
   projectId: string | null;
+  trackId?: string;
   selectedAgentId: string | null;
   agentPresence: AgentPresenceMap;
-  agents: AgentOrGuest[];
+  /** Only a resolved roster with a successful presence snapshot can be stopped. */
+  agents: AgentOrGuest[] | undefined;
   presenceReady: boolean;
   onInlineTerminalAttach?: (agentId: string, sessionId: string | null) => void;
   onTerminalMenuClose?: () => void;
 }
 
+type TrackForkOutcome = TrackForkResult | 'inactive' | null;
+
 export interface UseChatSessionControlsResult {
   // Loading states
   launchingAgentIds: Record<string, boolean>;
   restartingAgentId: string | null;
-  startingAll: boolean;
   terminatingAll: boolean;
 
   // MCP modal state
@@ -71,15 +85,14 @@ export interface UseChatSessionControlsResult {
   setTerminateAllConfirm: (confirm: boolean) => void;
 
   // Derived state
-  offlineAgents: AgentOrGuest[];
-  agentsWithSessions: AgentOrGuest[];
+  onlineCount: number;
 
   // Handlers
   handleLaunchSession: (
     agentId: string,
     options?: { attach?: boolean; silent?: boolean },
   ) => Promise<ActiveSession | null>;
-  handleRestartSession: (agentId: string) => Promise<void>;
+  handleRestartSession: (agentId: string) => Promise<boolean>;
   handleRestoreSession: (
     sessionId: string,
     agentId: string,
@@ -91,6 +104,10 @@ export interface UseChatSessionControlsResult {
     agentId: string,
     availability: SavePointAvailability | undefined,
   ) => Promise<void>;
+  handleTrackFork: (
+    request: TrackForkRequest,
+    isCurrent: () => boolean,
+  ) => Promise<TrackForkOutcome>;
   handleStartFromSavePoint: (
     savePointId: string,
     agentId: string,
@@ -106,9 +123,8 @@ export interface UseChatSessionControlsResult {
     replaceRunningSessionId: string | undefined,
     savePointLabel: string,
   ) => Promise<void>;
-  handleTerminateSession: (agentId: string, sessionId: string) => Promise<void>;
-  handleStartAllAgents: () => Promise<void>;
-  handleTerminateAllAgents: () => Promise<void>;
+  handleTerminateSession: (agentId: string, sessionId: string) => Promise<boolean>;
+  handleTerminateAllAgents: () => Promise<string[]>;
   handleMcpConfigured: () => Promise<void>;
   handleVerifyMcp: () => Promise<boolean>;
 
@@ -126,6 +142,7 @@ export interface UseChatSessionControlsResult {
 
 export function useChatSessionControls({
   projectId,
+  trackId,
   selectedAgentId,
   agentPresence,
   agents,
@@ -144,18 +161,22 @@ export function useChatSessionControls({
   // Single terminate shares the historical launching projection.
   const pending = useLifecyclePendingTracker();
   const { setAction: setPendingAction, clear: clearPending } = pending;
-  const launchingAgentIds = pending.recordOf('launching', 'terminating');
+  const launchingAgentIds = useMemo(() => pending.recordOf('launching', 'terminating'), [pending]);
   const restartingAgentId = pending.singleKeyOf('restarting');
   const restoringSessionIds = pending.recordOf('restoring');
   const savingSessionIds = pending.recordOf('saving');
   const forkingSessionIds = pending.recordOf('forking');
   const rollingBackSessionIds = pending.recordOf('rollingBack');
-  const [startingAll, setStartingAll] = useState(false);
   const [terminatingAll, setTerminatingAll] = useState(false);
 
   // MCP modal state
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
   const [pendingLaunchAgent, setPendingLaunchAgent] = useState<PendingLaunchAgent | null>(null);
+
+  const scopedPendingLaunchAgent =
+    pendingLaunchAgent?.projectId === projectId && pendingLaunchAgent.trackId === trackId
+      ? pendingLaunchAgent
+      : null;
 
   // Terminate confirm state
   const [terminateConfirm, setTerminateConfirm] = useState<{
@@ -165,30 +186,31 @@ export function useChatSessionControls({
   const [terminateAllConfirm, setTerminateAllConfirm] = useState(false);
 
   // Derived state
-  const offlineAgents = useMemo(
-    () => (presenceReady ? agents.filter((a) => !a.disabled && !agentPresence[a.id]?.online) : []),
-    [presenceReady, agents, agentPresence],
-  );
-
   const agentsWithSessions = useMemo(
     () =>
-      presenceReady
-        ? agents.filter((a) => agentPresence[a.id]?.online && agentPresence[a.id]?.sessionId)
+      projectId && presenceReady && agents
+        ? agents.filter(
+            (a) =>
+              a.type !== 'guest' && agentPresence[a.id]?.online && agentPresence[a.id]?.sessionId,
+          )
         : [],
-    [presenceReady, agents, agentPresence],
+    [projectId, presenceReady, agents, agentPresence],
   );
 
   const primeRunningSessionCache = useCallback(
     async (agentId: string, session: ActiveSession) => {
       if (!projectId) return;
 
+      const presenceKey = chatQueryKeys.agentPresence(projectId);
       await Promise.all([
-        queryClient.cancelQueries({ queryKey: chatQueryKeys.agentPresence(projectId) }),
+        queryClient.cancelQueries({ queryKey: presenceKey }),
         queryClient.cancelQueries({ queryKey: chatQueryKeys.activeSessions(projectId) }),
       ]);
 
+      // Allow immediate attach without marking a partial map as a full read.
+      const presence = queryClient.getQueryState(presenceKey);
       queryClient.setQueryData<AgentPresenceMap>(
-        chatQueryKeys.agentPresence(projectId),
+        presenceKey,
         (previous = {}) => ({
           ...previous,
           [agentId]: {
@@ -197,6 +219,10 @@ export function useChatSessionControls({
             sessionId: session.id,
           },
         }),
+        {
+          updatedAt:
+            presence?.status === 'success' ? presence.dataUpdatedAt : INCOMPLETE_PRESENCE_TIMESTAMP,
+        },
       );
 
       queryClient.setQueryData<ActiveSession[]>(
@@ -212,6 +238,93 @@ export function useChatSessionControls({
     },
     [projectId, queryClient],
   );
+
+  async function handleTrackFork(request: TrackForkRequest, isCurrent: () => boolean) {
+    const { sourceSessionId, expectedAgentId } = request;
+    if (
+      !projectId ||
+      trackId ||
+      projectId !== request.projectId ||
+      selectedAgentId !== expectedAgentId ||
+      !agentPresence[expectedAgentId]?.online ||
+      agentPresence[expectedAgentId]?.sessionId !== sourceSessionId ||
+      pending.actionFor(sourceSessionId) ||
+      pending.actionFor(expectedAgentId)
+    )
+      return null;
+
+    const listKey = tracksQueryKeys.list(projectId);
+    return runTrackedOperation<TrackForkOutcome>(pending, sourceSessionId, 'forking', {
+      run: async () => {
+        const result = await forkIntoTrack(apiFetch, request);
+        const { track, copiedAgentId, session } = result;
+        if (
+          track.projectId !== projectId ||
+          track.status !== 'active' ||
+          !track.id ||
+          track.id === 'main' ||
+          !copiedAgentId ||
+          copiedAgentId === expectedAgentId ||
+          session.agentId !== copiedAgentId ||
+          !session.id ||
+          session.id === sourceSessionId
+        ) {
+          throw new Error('Could not verify the fork destination.');
+        }
+        await queryClient.cancelQueries({ queryKey: listKey });
+        cacheCreatedTrack(queryClient, projectId, track);
+        if (!isCurrent()) return null;
+        if (session.status !== 'running') return 'inactive';
+
+        // A replay can find an old roster or a read started before the clone completed.
+        const roster = agentQueries.chatRoster(apiFetch, projectId, track.id);
+        await queryClient.cancelQueries({ queryKey: roster.queryKey });
+        const { items } = await queryClient.fetchQuery({ ...roster, staleTime: 0 });
+        if (
+          !items.some(
+            (agent) => agent.id === copiedAgentId && !agent.disabled && agent.type !== 'guest',
+          )
+        ) {
+          throw new Error('The copied agent is unavailable in the new track.');
+        }
+        if (!isCurrent()) return null;
+        // A stop or replacement may have overtaken the POST during the roster read.
+        // Refresh both project snapshots instead of writing the old child over them.
+        const presenceKey = chatQueryKeys.agentPresence(projectId);
+        const sessionsKey = chatQueryKeys.activeSessions(projectId);
+        await Promise.all(
+          [presenceKey, sessionsKey].map(async (queryKey) => {
+            await queryClient.cancelQueries({ queryKey, exact: true });
+            await queryClient.refetchQueries({ queryKey, exact: true }, { throwOnError: true });
+          }),
+        );
+        const presence = queryClient.getQueryData<AgentPresenceMap>(presenceKey);
+        const sessions = queryClient.getQueryData<ActiveSession[]>(sessionsKey);
+        if (
+          !isCurrent() ||
+          !presence?.[expectedAgentId]?.online ||
+          presence[expectedAgentId].sessionId !== sourceSessionId
+        )
+          return null;
+        if (
+          !presence[copiedAgentId]?.online ||
+          presence[copiedAgentId].sessionId !== session.id ||
+          !sessions?.some(
+            (child) =>
+              child.agentId === copiedAgentId &&
+              child.id === session.id &&
+              child.status === 'running',
+          )
+        )
+          return 'inactive';
+        return result;
+      },
+      onError: (error) => {
+        void queryClient.invalidateQueries({ queryKey: listKey });
+        throw error;
+      },
+    });
+  }
 
   // Launch session handler
   const handleLaunchSession = useCallback(
@@ -282,9 +395,12 @@ export function useChatSessionControls({
             });
           } else {
             setPendingLaunchAgent({
+              projectId,
+              trackId,
               agentId,
               providerId: details.providerId ?? '',
               providerName: details.providerName ?? 'Unknown',
+              mcpEndpoint: details.mcpEndpoint,
               options: { attach, silent },
             });
             setMcpModalOpen(true);
@@ -307,6 +423,7 @@ export function useChatSessionControls({
     },
     [
       projectId,
+      trackId,
       selectedAgentId,
       toast,
       queryClient,
@@ -328,7 +445,7 @@ export function useChatSessionControls({
           description: 'Choose a project before restarting a session.',
           variant: 'destructive',
         });
-        return;
+        return false;
       }
       const presence = agentPresence[agentId];
       const sessionId = presence?.sessionId ?? null;
@@ -366,12 +483,14 @@ export function useChatSessionControls({
         if (selectedAgentId === agentId) {
           onInlineTerminalAttach?.(agentId, session?.id ?? null);
         }
+        return true;
       } catch (error) {
         toast({
           title: sessionId ? 'Restart failed' : 'Launch failed',
           description: error instanceof Error ? error.message : 'Unable to start session',
           variant: 'destructive',
         });
+        return false;
       } finally {
         clearPending(agentId);
       }
@@ -628,7 +747,7 @@ export function useChatSessionControls({
           description: 'Choose a project before terminating a session.',
           variant: 'destructive',
         });
-        return;
+        return false;
       }
       setTerminateConfirm(null);
       setPendingAction(agentId, 'terminating');
@@ -637,12 +756,14 @@ export function useChatSessionControls({
         toast({ title: 'Session terminated', description: 'The session was terminated.' });
         queryClient.invalidateQueries({ queryKey: chatQueryKeys.agentPresence(projectId) });
         queryClient.invalidateQueries({ queryKey: chatQueryKeys.activeSessions(projectId) });
+        return true;
       } catch (error) {
         toast({
           title: 'Terminate failed',
           description: error instanceof Error ? error.message : 'Unable to terminate session',
           variant: 'destructive',
         });
+        return false;
       } finally {
         clearPending(agentId);
       }
@@ -650,54 +771,12 @@ export function useChatSessionControls({
     [projectId, queryClient, toast, apiFetch, setPendingAction, clearPending],
   );
 
-  // Start all agents handler
-  const handleStartAllAgents = useCallback(async () => {
-    if (!presenceReady || offlineAgents.length === 0) return;
-
-    setStartingAll(true);
-    let succeeded = 0;
-    let failed = 0;
-
-    try {
-      for (const agent of offlineAgents) {
-        try {
-          const session = await handleLaunchSession(agent.id, { attach: false, silent: true });
-          if (session) {
-            succeeded++;
-          } else {
-            failed++;
-          }
-        } catch {
-          failed++;
-        }
-      }
-    } finally {
-      setStartingAll(false);
-
-      queryClient.invalidateQueries({ queryKey: chatQueryKeys.agentPresence(projectId) });
-      queryClient.invalidateQueries({ queryKey: chatQueryKeys.activeSessions(projectId) });
-
-      if (failed === 0) {
-        toast({
-          title: 'All agents started',
-          description: `${succeeded} session${succeeded !== 1 ? 's' : ''} launched successfully.`,
-        });
-      } else {
-        toast({
-          title: 'Batch launch complete',
-          description: `${succeeded} started, ${failed} failed.`,
-          variant: failed > 0 ? 'destructive' : 'default',
-        });
-      }
-    }
-  }, [presenceReady, offlineAgents, handleLaunchSession, queryClient, projectId, toast]);
-
   // Terminate all agents handler
   const handleTerminateAllAgents = useCallback(async () => {
-    if (!presenceReady || agentsWithSessions.length === 0) return;
+    if (terminatingAll || agentsWithSessions.length === 0) return [];
 
     setTerminatingAll(true);
-    let succeeded = 0;
+    const stoppedAgentIds: string[] = [];
     let failed = 0;
 
     try {
@@ -706,19 +785,25 @@ export function useChatSessionControls({
         if (sessionId) {
           try {
             await terminateSession(sessionId, apiFetch, { expectedAgentId: agent.id });
-            succeeded++;
+            stoppedAgentIds.push(agent.id);
           } catch {
             failed++;
           }
         }
       }
     } finally {
+      // A read started before the last DELETE cannot establish which sessions remain.
+      const presenceKey = chatQueryKeys.agentPresence(projectId);
+      await queryClient.cancelQueries({ queryKey: presenceKey, exact: true });
+      queryClient.setQueryData<AgentPresenceMap>(presenceKey, (current) => current, {
+        updatedAt: INCOMPLETE_PRESENCE_TIMESTAMP,
+      });
+      void queryClient.invalidateQueries({ queryKey: presenceKey });
+      void queryClient.invalidateQueries({ queryKey: chatQueryKeys.activeSessions(projectId) });
       setTerminatingAll(false);
       setTerminateAllConfirm(false);
 
-      queryClient.invalidateQueries({ queryKey: chatQueryKeys.agentPresence(projectId) });
-      queryClient.invalidateQueries({ queryKey: chatQueryKeys.activeSessions(projectId) });
-
+      const succeeded = stoppedAgentIds.length;
       if (failed === 0) {
         toast({
           title: 'All sessions terminated',
@@ -732,21 +817,22 @@ export function useChatSessionControls({
         });
       }
     }
-  }, [presenceReady, agentsWithSessions, agentPresence, apiFetch, queryClient, projectId, toast]);
+    return stoppedAgentIds;
+  }, [terminatingAll, agentsWithSessions, agentPresence, apiFetch, queryClient, projectId, toast]);
 
   // MCP configured handler
   const handleMcpConfigured = useCallback(async () => {
     queryClient.invalidateQueries({ queryKey: ['preflight'] });
 
-    if (pendingLaunchAgent && projectId) {
-      const { agentId, options } = pendingLaunchAgent;
+    if (scopedPendingLaunchAgent) {
+      const { agentId, options } = scopedPendingLaunchAgent;
       const savedOptions = { ...options };
       setPendingLaunchAgent(null);
       await handleLaunchSession(agentId, savedOptions);
     } else {
       setPendingLaunchAgent(null);
     }
-  }, [queryClient, pendingLaunchAgent, projectId, handleLaunchSession]);
+  }, [queryClient, scopedPendingLaunchAgent, handleLaunchSession]);
 
   // Verify MCP handler
   const handleVerifyMcp = useCallback(async (): Promise<boolean> => {
@@ -760,13 +846,12 @@ export function useChatSessionControls({
     // Loading states
     launchingAgentIds,
     restartingAgentId,
-    startingAll,
     terminatingAll,
 
     // MCP modal state
     mcpModalOpen,
     setMcpModalOpen,
-    pendingLaunchAgent,
+    pendingLaunchAgent: scopedPendingLaunchAgent,
     setPendingLaunchAgent,
 
     // Terminate confirm state
@@ -776,18 +861,17 @@ export function useChatSessionControls({
     setTerminateAllConfirm,
 
     // Derived state
-    offlineAgents,
-    agentsWithSessions,
+    onlineCount: agentsWithSessions.length,
 
     // Handlers
     handleLaunchSession,
     handleRestartSession,
     handleRestoreSession,
     handleSavePoint,
+    handleTrackFork,
     handleStartFromSavePoint,
     handleRollbackSession,
     handleTerminateSession,
-    handleStartAllAgents,
     handleTerminateAllAgents,
     handleMcpConfigured,
     handleVerifyMcp,

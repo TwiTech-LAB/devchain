@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { BadRequestException, Body, Controller, HttpCode, Put, Req } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { FastifyRequest } from 'fastify';
@@ -13,6 +14,10 @@ import type { HostHandlerResponse } from '../contract/host-routes';
  * may push, so the host API key is required from loopback callers too.
  */
 @ApiTags('host')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Receives project integration state and credentials from home.',
+})
 @Controller('api/host/integrations')
 export class HostIntegrationsController {
   constructor(

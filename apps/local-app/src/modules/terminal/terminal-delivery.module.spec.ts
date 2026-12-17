@@ -59,6 +59,27 @@ describe('Terminal delivery wrappers', () => {
     });
   });
 
+  it('forwards a registered target and withholds private errors from the recipient result', async () => {
+    const registration = {
+      guestId: 'guest-1',
+      sessionIdentity: '100 $0 1700000000',
+      projectId: 'project-1',
+      tmuxSessionId: 'guest-tmux',
+      isCurrent: async () => true,
+    };
+    terminalIO.deliverImmediate.mockRejectedValue(new Error('private storage sentinel'));
+    const target = { name: 'guest-tmux', registration };
+    await expect(guestDelivery.deliverToGuest(target, 'hello')).resolves.toEqual({
+      delivered: false,
+      error: 'Guest delivery failed',
+    });
+    expect(terminalIO.deliverImmediate).toHaveBeenCalledWith(target, 'hello', {
+      submitKeys: ['Enter'],
+      confirm: false,
+      requireForegroundProgram: false,
+    });
+  });
+
   it('GuestDeliveryService maps terminal delivery errors to result objects', async () => {
     terminalIO.deliverImmediate.mockRejectedValue(new Error('tmux failed'));
 
@@ -76,14 +97,14 @@ describe('Terminal delivery wrappers', () => {
     expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
   });
 
-  it('TerminalDeliveryFacade delivers to an agent tmux session', async () => {
+  it('TerminalDeliveryFacade cannot promote agent options to human input', async () => {
+    const options = { submitKeys: ['Enter'], humanPrompt: true };
     await expect(
-      deliveryFacade.deliverToAgent({ tmuxSessionId: 'agent-tmux' }, 'hello', {
-        submitKeys: ['Enter'],
-      }),
+      deliveryFacade.deliverToAgent({ tmuxSessionId: 'agent-tmux' }, 'hello', options),
     ).resolves.toEqual({ delivered: true });
 
     expect(terminalIO.deliverImmediate).toHaveBeenCalledWith({ name: 'agent-tmux' }, 'hello', {
+      humanPrompt: false,
       submitKeys: ['Enter'],
       confirm: false,
     });

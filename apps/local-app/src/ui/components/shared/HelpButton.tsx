@@ -36,15 +36,7 @@ export interface HelpButtonProps {
   className?: string;
 }
 
-/**
- * HelpButton component
- *
- * Renders a help icon button that opens documentation for the specified feature.
- * Shows a pulsing indicator until the user opens the doc at least once.
- * Viewed state persists in localStorage across restarts.
- * Returns null if no documentation exists for the feature (graceful degradation).
- */
-export function HelpButton({ featureId, className }: HelpButtonProps) {
+export function useFeatureHelp(featureId: string) {
   const [open, setOpen] = useState(false);
   const [seen, setSeen] = useState(() => getViewedDocs()[featureId] === true);
 
@@ -62,6 +54,19 @@ export function HelpButton({ featureId, className }: HelpButtonProps) {
     [featureId, seen],
   );
 
+  return { open, seen, docSlug, handleOpenChange };
+}
+
+/**
+ * HelpButton component
+ *
+ * Renders a help icon button that opens documentation for the specified feature.
+ * Shows a pulsing indicator until the user opens the doc at least once.
+ * Viewed state persists in localStorage across restarts.
+ * Returns null if no documentation exists for the feature (graceful degradation).
+ */
+export function HelpButton({ featureId, className }: HelpButtonProps) {
+  const { open, seen, docSlug, handleOpenChange } = useFeatureHelp(featureId);
   if (!docSlug) return null;
 
   return (

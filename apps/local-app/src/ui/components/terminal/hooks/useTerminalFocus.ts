@@ -22,7 +22,13 @@ export function useTerminalFocus(
       if (!activeSocket.connected || !isSubscribedRef.current || isAuthorityRef.current) return;
 
       const gesture = terminalFocusIntent.recent();
-      if (!forInput && (!gesture || !isTerminalContainerVisible(terminalRef.current))) return;
+      if (
+        !forInput &&
+        (!gesture ||
+          !isTerminalContainerVisible(terminalRef.current) ||
+          (gesture.sessionId !== undefined && gesture.sessionId !== sessionId))
+      )
+        return;
       if (
         gesture &&
         gesture === lastClaim.current?.gesture &&

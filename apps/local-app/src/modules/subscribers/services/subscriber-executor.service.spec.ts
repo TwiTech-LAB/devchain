@@ -1,3 +1,4 @@
+import { createMockAgent, createMockEpic } from '../../../../test/factories';
 /**
  * Test layer: module unit.
  * Subscriber scheduling and execution require Nest wiring, while mocked storage and scheduler
@@ -8,11 +9,13 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ModuleRef } from '@nestjs/core';
 import {
   SubscriberExecutorService,
+  executionHandlerStatus,
   type SubscriberExecutionResult,
   type SubscribableEventPayload,
 } from './subscriber-executor.service';
 import { STORAGE_SERVICE, type StorageService } from '../../storage/interfaces/storage.interface';
 import type {
+  Epic,
   Subscriber,
   EventFilter,
   EventFilterCondition,
@@ -27,24 +30,29 @@ import { EventLogService } from '../../events/services/event-log.service';
 import { AutomationSchedulerService } from './automation-scheduler.service';
 import * as actionsRegistry from '../actions/actions.registry';
 import type { ActionContext, ActionDefinition, ActionResult } from '../actions/action.interface';
+import { skippedResult } from '../actions/epic-status-guard';
 import * as eventFieldsCatalog from '../events/event-fields-catalog';
 import * as eventsService from '../../events/services/events.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 import { HooksService } from '../../hooks/services/hooks.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { NotFoundError } from '../../../common/errors/error-types';
 
 describe('SubscriberExecutorService', () => {
   let service: SubscriberExecutorService;
   let mockStorage: jest.Mocked<
-    Pick<StorageService, 'findSubscribersByEventName' | 'getSubscriber' | 'getAgent'>
+    Pick<
+      StorageService,
+      'findSubscribersByEventName' | 'getSubscriber' | 'getAgent' | 'getAgentByName' | 'getEpic'
+    >
   >;
   let mockTerminalIO: jest.Mocked<Partial<TerminalIOService>>;
   let mockSessionsService: jest.Mocked<Pick<SessionsService, 'getSession'>>;
   let mockSessionCoordinator: jest.Mocked<Pick<SessionCoordinatorService, 'withAgentLock'>>;
   let mockAmd: jest.Mocked<Pick<AgentMessageDeliveryService, 'deliver'>>;
   let mockEventLogService: jest.Mocked<
-    Pick<EventLogService, 'recordHandledOk' | 'recordHandledFail'>
+    Pick<EventLogService, 'recordHandledOk' | 'recordHandledFail' | 'recordHandled'>
   >;
   let mockEventEmitter: jest.Mocked<Pick<EventEmitter2, 'onAny' | 'offAny'>>;
   let mockScheduler: jest.Mocked<Pick<AutomationSchedulerService, 'schedule'>>;
@@ -106,6 +114,8 @@ describe('SubscriberExecutorService', () => {
     mockStorage = {
       findSubscribersByEventName: jest.fn().mockResolvedValue([]),
       getSubscriber: jest.fn().mockResolvedValue(null),
+      getAgentByName: jest.fn(),
+      getEpic: jest.fn(),
       getAgent: jest.fn().mockResolvedValue({
         id: 'agent-456',
         projectId: 'project-789',
@@ -156,6 +166,7 @@ describe('SubscriberExecutorService', () => {
     mockEventLogService = {
       recordHandledOk: jest.fn().mockResolvedValue({ id: 'handler-1' }),
       recordHandledFail: jest.fn().mockResolvedValue({ id: 'handler-2' }),
+      recordHandled: jest.fn().mockResolvedValue({ id: 'handler-3' }),
     };
 
     mockTeamsService = {
@@ -319,6 +330,7 @@ describe('SubscriberExecutorService', () => {
       mockStorage.getAgent.mockResolvedValue({
         id: 'agent-456',
         projectId: 'resolved-project-id',
+        trackId: null,
         isProjectOwner: false,
         disabled: false,
         profileId: 'profile-1',
@@ -878,58 +890,72 @@ describe('SubscriberExecutorService', () => {
   describe('cooldown tracking', () => {
     describe('isOnCooldown', () => {
       it('should return false when cooldownMs is 0', () => {
-        expect(service.isOnCooldown('sub-1', 'session-1', 0)).toBe(false);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 0)).toBe(false);
       });
 
       it('should return false when no previous execution', () => {
-        expect(service.isOnCooldown('sub-1', 'session-1', 5000)).toBe(false);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 5000)).toBe(false);
       });
 
       it('should return true when within cooldown period', () => {
-        service.setCooldown('sub-1', 'session-1');
+        service.setCooldown('sub-1', { sessionId: 'session-1' });
 
-        expect(service.isOnCooldown('sub-1', 'session-1', 60000)).toBe(true);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 60000)).toBe(true);
       });
 
       it('should return false when cooldown has expired', async () => {
         // Use fake timers to test cooldown expiry
         jest.useFakeTimers();
 
-        service.setCooldown('sub-1', 'session-1');
+        service.setCooldown('sub-1', { sessionId: 'session-1' });
 
         // Advance time past cooldown
         jest.advanceTimersByTime(5001);
 
-        expect(service.isOnCooldown('sub-1', 'session-1', 5000)).toBe(false);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 5000)).toBe(false);
 
         jest.useRealTimers();
       });
 
       it('should track cooldown per subscriber+session pair', () => {
-        service.setCooldown('sub-1', 'session-1');
-        service.setCooldown('sub-1', 'session-2');
-        service.setCooldown('sub-2', 'session-1');
+        service.setCooldown('sub-1', { sessionId: 'session-1' });
+        service.setCooldown('sub-1', { sessionId: 'session-2' });
+        service.setCooldown('sub-2', { sessionId: 'session-1' });
 
-        expect(service.isOnCooldown('sub-1', 'session-1', 60000)).toBe(true);
-        expect(service.isOnCooldown('sub-1', 'session-2', 60000)).toBe(true);
-        expect(service.isOnCooldown('sub-2', 'session-1', 60000)).toBe(true);
-        expect(service.isOnCooldown('sub-2', 'session-2', 60000)).toBe(false);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 60000)).toBe(true);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-2' }, 60000)).toBe(true);
+        expect(service.isOnCooldown('sub-2', { sessionId: 'session-1' }, 60000)).toBe(true);
+        expect(service.isOnCooldown('sub-2', { sessionId: 'session-2' }, 60000)).toBe(false);
       });
+    });
+
+    it('keeps session, Main and track cooldowns in separate namespaces', () => {
+      service.setCooldown('sub-1', { sessionId: 'main' });
+      service.setCooldown('sub-1', { sessionId: 'track-a' });
+
+      expect(service.isOnCooldown('sub-1', { trackId: null }, 60000)).toBe(false);
+      expect(service.isOnCooldown('sub-1', { trackId: 'track-a' }, 60000)).toBe(false);
+
+      service.setCooldown('sub-1', { trackId: null });
+
+      expect(service.isOnCooldown('sub-1', { trackId: null }, 60000)).toBe(true);
+      expect(service.isOnCooldown('sub-1', { trackId: 'track-a' }, 60000)).toBe(false);
+      expect(service.isOnCooldown('sub-2', { trackId: null }, 60000)).toBe(false);
     });
 
     describe('setCooldown', () => {
       it('should update existing cooldown', () => {
         jest.useFakeTimers();
 
-        service.setCooldown('sub-1', 'session-1');
+        service.setCooldown('sub-1', { sessionId: 'session-1' });
         jest.advanceTimersByTime(3000);
 
         // Update cooldown
-        service.setCooldown('sub-1', 'session-1');
+        service.setCooldown('sub-1', { sessionId: 'session-1' });
 
         // Should still be on cooldown from the new timestamp
         jest.advanceTimersByTime(3000);
-        expect(service.isOnCooldown('sub-1', 'session-1', 5000)).toBe(true);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 5000)).toBe(true);
 
         jest.useRealTimers();
       });
@@ -937,21 +963,21 @@ describe('SubscriberExecutorService', () => {
 
     describe('clearCooldown', () => {
       it('should clear cooldown for subscriber+session', () => {
-        service.setCooldown('sub-1', 'session-1');
-        expect(service.isOnCooldown('sub-1', 'session-1', 60000)).toBe(true);
+        service.setCooldown('sub-1', { sessionId: 'session-1' });
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 60000)).toBe(true);
 
-        service.clearCooldown('sub-1', 'session-1');
-        expect(service.isOnCooldown('sub-1', 'session-1', 60000)).toBe(false);
+        service.clearCooldown('sub-1', { sessionId: 'session-1' });
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 60000)).toBe(false);
       });
 
       it('should not affect other subscriber+session pairs', () => {
-        service.setCooldown('sub-1', 'session-1');
-        service.setCooldown('sub-1', 'session-2');
+        service.setCooldown('sub-1', { sessionId: 'session-1' });
+        service.setCooldown('sub-1', { sessionId: 'session-2' });
 
-        service.clearCooldown('sub-1', 'session-1');
+        service.clearCooldown('sub-1', { sessionId: 'session-1' });
 
-        expect(service.isOnCooldown('sub-1', 'session-1', 60000)).toBe(false);
-        expect(service.isOnCooldown('sub-1', 'session-2', 60000)).toBe(true);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-1' }, 60000)).toBe(false);
+        expect(service.isOnCooldown('sub-1', { sessionId: 'session-2' }, 60000)).toBe(true);
       });
     });
   });
@@ -977,13 +1003,108 @@ describe('SubscriberExecutorService', () => {
       jest.restoreAllMocks();
     });
 
+    it('passes the triggering session’s track to a subscriber action', async () => {
+      mockStorage.getAgent.mockResolvedValue({
+        ...createMockAgent({ id: 'agent-456', projectId: 'project-789' }),
+        trackId: 'session-track',
+      });
+
+      await service.executeSubscriber(createMockSubscriber(), 'test.event', createMockPayload());
+
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.objectContaining({ agentId: 'agent-456', trackId: 'session-track' }),
+        expect.any(Object),
+      );
+    });
+
+    it.each(['deleted-agent-track', null])(
+      'keeps the scope of a deleted agent (%s)',
+      async (trackId) => {
+        await service.executeSubscriber(createMockSubscriber(), 'agent.deleted', {
+          projectId: 'project-789',
+          agentId: 'deleted-agent',
+          trackId,
+        });
+
+        expect(mockStorage.getAgent).not.toHaveBeenCalled();
+        expect(mockExecute).toHaveBeenCalledWith(
+          expect.objectContaining({ trackId }),
+          expect.any(Object),
+        );
+      },
+    );
+
+    it('resolves an agent message event from its sender', async () => {
+      mockStorage.getAgent.mockResolvedValue(
+        createMockAgent({
+          id: 'sender',
+          projectId: 'project-789',
+          trackId: 'sender-track',
+        }),
+      );
+      await service.executeSubscriber(createMockSubscriber(), 'agent.message.sent', {
+        projectId: 'project-789',
+        senderAgentId: 'sender',
+      });
+
+      expect(mockStorage.getAgent).toHaveBeenCalledWith('sender');
+      expect(mockExecute).toHaveBeenCalledWith(
+        expect.objectContaining({ trackId: 'sender-track' }),
+        expect.any(Object),
+      );
+    });
+
+    it('skips a session event when its agent disappeared even if its epic still exists', async () => {
+      mockStorage.getAgent.mockRejectedValue(new NotFoundError('Agent', 'agent-456'));
+      mockStorage.getEpic.mockResolvedValue(
+        createMockEpic({
+          id: 'main-epic',
+          projectId: 'project-789',
+          trackId: null,
+        }),
+      );
+      await expect(
+        service.executeSubscriber(createMockSubscriber(), 'session.started', {
+          ...createMockPayload(),
+          epicId: 'main-epic',
+        }),
+      ).resolves.toMatchObject({ skipped: true, skipReason: 'event_origin_unavailable' });
+      expect(mockStorage.getEpic).not.toHaveBeenCalled();
+      expect(mockExecute).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { eventName: 'epic.updated', payload: { epicId: 'main-epic', trackId: null } },
+      { eventName: 'scheduled_epic.executed', payload: { scheduleId: 'schedule-1' } },
+    ])(
+      'runs genuine Main or project-only $eventName events in Main',
+      async ({ eventName, payload }) => {
+        mockStorage.getEpic.mockResolvedValue(
+          createMockEpic({
+            id: 'main-epic',
+            projectId: 'project-789',
+            trackId: null,
+          }),
+        );
+        await service.executeSubscriber(createMockSubscriber(), eventName, {
+          ...payload,
+          projectId: 'project-789',
+        });
+
+        expect(mockExecute).toHaveBeenCalledWith(
+          expect.objectContaining({ trackId: null }),
+          expect.any(Object),
+        );
+      },
+    );
+
     describe('cooldown checking', () => {
       it('should skip execution when subscriber is on cooldown', async () => {
         const subscriber = createMockSubscriber({ cooldownMs: 60000 });
         const payload = createMockPayload();
 
         // Set cooldown
-        service.setCooldown(subscriber.id, payload.sessionId);
+        service.setCooldown(subscriber.id, { sessionId: payload.sessionId });
 
         await service.executeSubscriber(subscriber, 'test.event', payload);
 
@@ -996,7 +1117,9 @@ describe('SubscriberExecutorService', () => {
 
         await service.executeSubscriber(subscriber, 'test.event', payload);
 
-        expect(service.isOnCooldown(subscriber.id, payload.sessionId, 5000)).toBe(true);
+        expect(service.isOnCooldown(subscriber.id, { sessionId: payload.sessionId }, 5000)).toBe(
+          true,
+        );
       });
 
       it('should set cooldown even on action failure', async () => {
@@ -1006,7 +1129,428 @@ describe('SubscriberExecutorService', () => {
 
         await service.executeSubscriber(subscriber, 'test.event', payload);
 
-        expect(service.isOnCooldown(subscriber.id, payload.sessionId, 5000)).toBe(true);
+        expect(service.isOnCooldown(subscriber.id, { sessionId: payload.sessionId }, 5000)).toBe(
+          true,
+        );
+      });
+    });
+
+    // Sessionless epic events resolve their scope from the epic, so the stored epics decide
+    // which cooldown each event is charged to.
+    describe('cooldown scope', () => {
+      const PROJECT = 'project-789';
+      const epics = {
+        'main-epic': createMockEpic({ id: 'main-epic', projectId: PROJECT, trackId: null }),
+        'a-epic-1': createMockEpic({ id: 'a-epic-1', projectId: PROJECT, trackId: 'track-a' }),
+        'a-epic-2': createMockEpic({ id: 'a-epic-2', projectId: PROJECT, trackId: 'track-a' }),
+        'b-epic': createMockEpic({ id: 'b-epic', projectId: PROJECT, trackId: 'track-b' }),
+      };
+      const epicEvent = (epicId: keyof typeof epics, withSnapshot = true) => ({
+        projectId: PROJECT,
+        epicId,
+        ...(withSnapshot && { trackId: epics[epicId].trackId }),
+      });
+      const blocked = skippedResult([{ statusId: 's-1', label: 'Review', count: 3 }]);
+
+      beforeEach(() => {
+        jest.useFakeTimers();
+        mockStorage.getEpic.mockImplementation(async (id: string) => {
+          const epic = epics[id as keyof typeof epics];
+          if (!epic) throw new NotFoundError('Epic', id);
+          return epic;
+        });
+      });
+
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      it('charges a sessionless event to its track and leaves Main, other tracks and sessions free', async () => {
+        const subscriber = createMockSubscriber({ cooldownMs: 5000 });
+        const run = (eventName: string, payload: SubscribableEventPayload) =>
+          service.executeSubscriber(subscriber, eventName, payload);
+
+        await expect(run('epic.updated', epicEvent('a-epic-1'))).resolves.toMatchObject({
+          success: true,
+          trackId: 'track-a',
+        });
+        jest.advanceTimersByTime(4999);
+
+        // No track snapshot: the scope comes from the stored epic.
+        await expect(run('epic.updated', epicEvent('a-epic-2', false))).resolves.toEqual({
+          subscriberId: subscriber.id,
+          subscriberName: subscriber.name,
+          actionType: subscriber.actionType,
+          success: false,
+          durationMs: expect.any(Number),
+          skipped: true,
+          skipReason: 'cooldown',
+          trackId: 'track-a',
+        });
+        await expect(run('epic.updated', epicEvent('main-epic'))).resolves.toMatchObject({
+          success: true,
+          trackId: null,
+        });
+        await expect(run('epic.updated', epicEvent('b-epic'))).resolves.toMatchObject({
+          success: true,
+          trackId: 'track-b',
+        });
+        await expect(
+          run('test.event', createMockPayload({ sessionId: 'session-123' })),
+        ).resolves.toMatchObject({ success: true });
+        await expect(
+          run('test.event', createMockPayload({ sessionId: 'session-123' })),
+        ).resolves.toMatchObject({ skipReason: 'cooldown' });
+        mockSessionsService.getSession.mockReturnValue({
+          ...mockSessionsService.getSession('session-123')!,
+          id: 'session-other',
+        });
+        await expect(
+          run('test.event', createMockPayload({ sessionId: 'session-other' })),
+        ).resolves.toMatchObject({ success: true });
+
+        expect(
+          mockExecute.mock.calls.map(([context]) => (context as ActionContext).trackId),
+        ).toEqual(['track-a', null, 'track-b', null, null]);
+        jest.advanceTimersByTime(1);
+        await expect(run('epic.updated', epicEvent('a-epic-2'))).resolves.toMatchObject({
+          success: true,
+        });
+      });
+
+      it('lets the next local event run after an epic status skip and forwards only typed fields', async () => {
+        const subscriber = createMockSubscriber({ cooldownMs: 5000, retryOnError: true });
+        mockExecute.mockResolvedValueOnce(blocked).mockResolvedValueOnce({ success: true });
+
+        const skipped = await service.executeSubscriber(
+          subscriber,
+          'epic.updated',
+          epicEvent('main-epic'),
+        );
+
+        expect(skipped).toEqual({
+          subscriberId: subscriber.id,
+          subscriberName: subscriber.name,
+          actionType: subscriber.actionType,
+          success: true,
+          message: 'Skipped: 3 epic(s) still in Review',
+          error: undefined,
+          durationMs: expect.any(Number),
+          skipped: true,
+          skipReason: 'epic_status',
+          skipCount: 3,
+          trackId: null,
+        });
+        expect(jest.getTimerCount()).toBe(0);
+        expect(service.isOnCooldown(subscriber.id, { trackId: null }, 5000)).toBe(false);
+
+        await expect(
+          service.executeSubscriber(subscriber, 'epic.updated', epicEvent('main-epic')),
+        ).resolves.toMatchObject({ success: true, trackId: null });
+        expect(mockExecute).toHaveBeenCalledTimes(2);
+        expect(service.isOnCooldown(subscriber.id, { trackId: null }, 5000)).toBe(true);
+      });
+
+      it.each([
+        { attempt: 'success', outcome: () => mockExecute.mockResolvedValue({ success: true }) },
+        {
+          attempt: 'failure',
+          outcome: () => mockExecute.mockResolvedValue({ success: false, error: 'failed' }),
+        },
+        {
+          attempt: 'exception',
+          outcome: () => mockExecute.mockRejectedValue(new Error('boom')),
+        },
+        {
+          attempt: 'busy skip',
+          outcome: () =>
+            mockExecute.mockResolvedValue({
+              success: true,
+              retryable: false,
+              skipReason: 'busy',
+              skipCount: 2,
+            }),
+        },
+      ])('charges the cooldown of the event scope after a $attempt', async ({ outcome }) => {
+        outcome();
+        const subscriber = createMockSubscriber({ cooldownMs: 5000 });
+
+        await service.executeSubscriber(subscriber, 'epic.updated', epicEvent('a-epic-1'));
+
+        expect(service.isOnCooldown(subscriber.id, { trackId: 'track-a' }, 5000)).toBe(true);
+        expect(service.isOnCooldown(subscriber.id, { trackId: null }, 5000)).toBe(false);
+      });
+
+      it('reports a busy skip with its count', async () => {
+        mockExecute.mockResolvedValue({
+          success: true,
+          message: 'Skipped: 2 target agent(s) not idle',
+          data: { skipped: true, busy: [{ agentId: 'secret' }] },
+          retryable: false,
+          skipReason: 'busy',
+          skipCount: 2,
+        });
+
+        const result = await service.executeSubscriber(
+          createMockSubscriber(),
+          'epic.updated',
+          epicEvent('b-epic'),
+        );
+
+        expect(result).toMatchObject({
+          success: true,
+          skipped: true,
+          skipReason: 'busy',
+          skipCount: 2,
+          trackId: 'track-b',
+        });
+        expect(result).not.toHaveProperty('data');
+      });
+
+      it.each([{ count: -1 }, { count: 1.5 }, { count: Number.NaN }, { count: undefined }])(
+        'omits an unsafe skip count ($count)',
+        async ({ count }) => {
+          mockExecute.mockResolvedValue({ ...blocked, skipCount: count });
+
+          const result = await service.executeSubscriber(
+            createMockSubscriber(),
+            'epic.updated',
+            epicEvent('main-epic'),
+          );
+
+          expect(result).toMatchObject({ skipped: true, skipReason: 'epic_status' });
+          expect(result).not.toHaveProperty('skipCount');
+        },
+      );
+
+      describe('retry after the origin changes during the delay', () => {
+        const moveTo = (epicId: keyof typeof epics, trackId: string | null) => () =>
+          mockStorage.getEpic.mockResolvedValue({ ...epics[epicId], trackId });
+
+        it.each([
+          {
+            change: 'removed',
+            epicId: 'a-epic-1' as const,
+            snapshot: true,
+            apply: () => mockStorage.getEpic.mockRejectedValue(new NotFoundError('Epic', 'x')),
+          },
+          {
+            change: 'unverifiable',
+            epicId: 'a-epic-1' as const,
+            snapshot: true,
+            apply: () => mockStorage.getEpic.mockRejectedValue(new Error('database is locked')),
+          },
+          {
+            change: 'moved with a snapshot',
+            epicId: 'a-epic-1' as const,
+            snapshot: true,
+            apply: moveTo('a-epic-1', 'track-b'),
+          },
+          {
+            change: 'moved without a snapshot',
+            epicId: 'a-epic-1' as const,
+            snapshot: false,
+            apply: moveTo('a-epic-1', 'track-b'),
+          },
+          {
+            change: 'moved to Main without a snapshot',
+            epicId: 'a-epic-1' as const,
+            snapshot: false,
+            apply: moveTo('a-epic-1', null),
+          },
+          {
+            change: 'moved from Main without a snapshot',
+            epicId: 'main-epic' as const,
+            snapshot: false,
+            apply: moveTo('main-epic', 'track-a'),
+          },
+        ])(
+          'skips the retry and keeps the first failure when the origin is $change',
+          async ({ epicId, snapshot, apply }) => {
+            const subscriber = createMockSubscriber({ cooldownMs: 5000, retryOnError: true });
+            const firstTrack = epics[epicId].trackId;
+            mockExecute.mockImplementationOnce(async () => {
+              apply();
+              return { success: false, error: 'transient' };
+            });
+
+            const pending = service.executeSubscriber(
+              subscriber,
+              'epic.updated',
+              epicEvent(epicId, snapshot),
+            );
+            await jest.advanceTimersByTimeAsync(1000);
+
+            await expect(pending).resolves.toEqual({
+              subscriberId: subscriber.id,
+              subscriberName: subscriber.name,
+              actionType: subscriber.actionType,
+              success: false,
+              message: undefined,
+              error: 'transient',
+              durationMs: expect.any(Number),
+              trackId: firstTrack,
+            });
+            expect(mockExecute).toHaveBeenCalledTimes(1);
+            expect(service.isOnCooldown(subscriber.id, { trackId: firstTrack }, 5000)).toBe(true);
+            for (const other of [null, 'track-a', 'track-b'].filter((t) => t !== firstTrack)) {
+              expect(service.isOnCooldown(subscriber.id, { trackId: other }, 5000)).toBe(false);
+            }
+          },
+        );
+
+        it.each([
+          { origin: 'track A', epicId: 'a-epic-1' as const, snapshot: false },
+          { origin: 'Main', epicId: 'main-epic' as const, snapshot: true },
+        ])('retries in $origin when the origin is unchanged', async ({ epicId, snapshot }) => {
+          const subscriber = createMockSubscriber({ cooldownMs: 5000, retryOnError: true });
+          mockExecute
+            .mockResolvedValueOnce({ success: false, error: 'transient' })
+            .mockResolvedValueOnce({ success: true, message: 'sent' });
+
+          const pending = service.executeSubscriber(
+            subscriber,
+            'epic.updated',
+            epicEvent(epicId, snapshot),
+          );
+          await jest.advanceTimersByTimeAsync(1000);
+
+          await expect(pending).resolves.toMatchObject({
+            success: true,
+            message: 'sent',
+            trackId: epics[epicId].trackId,
+          });
+          expect(mockStorage.getEpic).toHaveBeenCalledTimes(2);
+          expect(mockExecute).toHaveBeenCalledTimes(2);
+          expect(mockExecute.mock.calls[1][0]).toMatchObject({ trackId: epics[epicId].trackId });
+        });
+
+        it('checks the hook fence after the retry revalidation', async () => {
+          const subscriber = createMockSubscriber({ retryOnError: true });
+          const agent = createMockAgent({ id: 'agent-456', projectId: 'project-789' });
+          mockExecute.mockImplementationOnce(async () => {
+            // A rollback lands while the retry revalidates the session's agent.
+            mockStorage.getAgent.mockImplementation(async () => {
+              hooks.fenceRuntime('session-123');
+              return agent;
+            });
+            return { success: false, error: 'transient' };
+          });
+
+          const pending = service.executeSubscriber(subscriber, 'claude.hooks.session.started', {
+            ...createMockPayload(),
+            firedAtMs: Date.now() - 1000,
+          });
+          await jest.advanceTimersByTimeAsync(1000);
+
+          await expect(pending).resolves.toMatchObject({ success: false, error: 'transient' });
+          expect(mockStorage.getAgent).toHaveBeenCalledTimes(2);
+          expect(mockExecute).toHaveBeenCalledTimes(1);
+        });
+
+        // The session's agent still exists in every case, so only a fresh session read stops these.
+        const reowned = () => ({
+          ...mockSessionsService.getSession('session-123')!,
+          agentId: 'agent-other',
+          tmuxSessionId: 'tmux-session-other',
+        });
+        it.each([
+          {
+            change: 'deleted during the delay',
+            duringDelivery: false,
+            apply: () => mockSessionsService.getSession.mockReturnValue(null),
+          },
+          {
+            change: 'restored under another agent during the delay',
+            duringDelivery: false,
+            apply: () => mockSessionsService.getSession.mockReturnValue(reowned()),
+          },
+          {
+            change: 'restored under another agent during the first delivery',
+            duringDelivery: true,
+            apply: () => mockSessionsService.getSession.mockReturnValue(reowned()),
+          },
+          {
+            change: 'unreadable during the delay',
+            duringDelivery: false,
+            apply: () =>
+              mockSessionsService.getSession.mockImplementation(() => {
+                throw new Error('database is locked');
+              }),
+          },
+        ])(
+          'skips the retry and keeps the first failure when the session is $change',
+          async ({ duringDelivery, apply }) => {
+            const subscriber = createMockSubscriber({ cooldownMs: 5000, retryOnError: true });
+            mockExecute.mockImplementationOnce(async () => {
+              if (duringDelivery) apply();
+              return { success: false, error: 'transient' };
+            });
+
+            const pending = service.executeSubscriber(
+              subscriber,
+              'test.event',
+              createMockPayload(),
+            );
+            await jest.advanceTimersByTimeAsync(0);
+            expect(mockExecute).toHaveBeenCalledTimes(1);
+            if (!duringDelivery) apply();
+            await jest.advanceTimersByTimeAsync(1000);
+
+            await expect(pending).resolves.toEqual({
+              subscriberId: subscriber.id,
+              subscriberName: subscriber.name,
+              actionType: subscriber.actionType,
+              success: false,
+              message: undefined,
+              error: 'transient',
+              durationMs: expect.any(Number),
+              trackId: null,
+            });
+            expect(mockExecute).toHaveBeenCalledTimes(1);
+            expect(service.isOnCooldown(subscriber.id, { sessionId: 'session-123' }, 5000)).toBe(
+              true,
+            );
+          },
+        );
+
+        it('retries when the session keeps its owner and tmux session', async () => {
+          const subscriber = createMockSubscriber({ cooldownMs: 5000, retryOnError: true });
+          mockExecute
+            .mockResolvedValueOnce({ success: false, error: 'transient' })
+            .mockResolvedValueOnce({ success: true, message: 'sent' });
+
+          const pending = service.executeSubscriber(subscriber, 'test.event', createMockPayload());
+          await jest.advanceTimersByTimeAsync(1000);
+
+          await expect(pending).resolves.toMatchObject({ success: true, message: 'sent' });
+          expect(mockSessionsService.getSession).toHaveBeenCalledTimes(2);
+          expect(mockExecute).toHaveBeenCalledTimes(2);
+        });
+      });
+
+      it('keeps the cooldown of a failed first attempt and surfaces a skip from the retry', async () => {
+        const subscriber = createMockSubscriber({ cooldownMs: 5000, retryOnError: true });
+        mockExecute
+          .mockResolvedValueOnce({ success: false, error: 'transient' })
+          .mockResolvedValueOnce(blocked);
+
+        const pending = service.executeSubscriber(
+          subscriber,
+          'epic.updated',
+          epicEvent('a-epic-1'),
+        );
+        await jest.advanceTimersByTimeAsync(1000);
+
+        await expect(pending).resolves.toMatchObject({
+          success: true,
+          skipped: true,
+          skipReason: 'epic_status',
+          skipCount: 3,
+          trackId: 'track-a',
+        });
+        expect(mockExecute).toHaveBeenCalledTimes(2);
+        expect(service.isOnCooldown(subscriber.id, { trackId: 'track-a' }, 5000)).toBe(true);
       });
     });
 
@@ -1132,6 +1676,7 @@ describe('SubscriberExecutorService', () => {
         mockStorage.getAgent.mockResolvedValue({
           id: 'agent-456',
           projectId: 'resolved-project-id',
+          trackId: null,
           isProjectOwner: false,
           disabled: false,
           profileId: 'profile-1',
@@ -1767,6 +2312,7 @@ describe('SubscriberExecutorService', () => {
         mockStorage.getAgent.mockResolvedValue({
           id: 'agent-456',
           projectId: 'project-789',
+          trackId: null,
           isProjectOwner: false,
           disabled: false,
           profileId: 'profile-1',
@@ -1806,6 +2352,237 @@ describe('SubscriberExecutorService', () => {
     });
   });
 
+  describe('execute diagnostic status', () => {
+    const base = { subscriberId: 's', subscriberName: 'S', actionType: 'a', durationMs: 1 };
+
+    it.each([
+      { reason: 'cooldown', success: false },
+      { reason: 'deleted', success: false },
+      { reason: 'disabled', success: false },
+      { reason: 'filter_not_matched', success: false },
+      { reason: 'superseded_runtime', success: false },
+      { reason: 'epic_status', success: true },
+      { reason: 'busy', success: true },
+    ] as const)('records an intentional $reason skip as skipped', ({ reason, success }) => {
+      expect(executionHandlerStatus({ ...base, success, skipped: true, skipReason: reason })).toBe(
+        'skipped',
+      );
+    });
+
+    it.each([
+      { name: 'action_not_found', result: { skipped: true, skipReason: 'action_not_found' } },
+      { name: 'session_error', result: { skipped: true, skipReason: 'session_error' } },
+      {
+        name: 'event_origin_unavailable',
+        result: { skipped: true, skipReason: 'event_origin_unavailable', error: 'gone' },
+      },
+      {
+        name: 'an allowlisted reason with an error',
+        result: { skipped: true, skipReason: 'cooldown', error: 'x' },
+      },
+      { name: 'a skipped flag without a reason', result: { skipped: true } },
+      { name: 'a reason without the skipped flag', result: { skipReason: 'cooldown' } },
+      { name: 'a failed action', result: { error: 'Unknown status label(s)' } },
+      { name: 'a success that reports an error', result: { success: true, error: 'partial' } },
+      {
+        name: 'an inherited Object key as reason',
+        result: { skipped: true, skipReason: 'toString' as 'cooldown' },
+      },
+      {
+        name: 'a prototype key as reason',
+        result: { skipped: true, skipReason: '__proto__' as 'cooldown' },
+      },
+    ] as const)('records $name as failure', ({ result }) => {
+      expect(executionHandlerStatus({ ...base, success: false, ...result })).toBe('failure');
+    });
+
+    it('records a guard skip message without a typed reason as success', () => {
+      expect(
+        executionHandlerStatus({
+          ...base,
+          success: true,
+          message: 'Skipped: 3 epic(s) still in Review',
+        }),
+      ).toBe('success');
+    });
+
+    describe('through a scheduled task', () => {
+      let execute: jest.Mock<Promise<ActionResult>>;
+
+      beforeEach(() => {
+        jest.spyOn(eventsService, 'getEventMetadata').mockReturnValue({ id: 'event-1' });
+        execute = jest.fn();
+        jest
+          .spyOn(actionsRegistry, 'getAction')
+          .mockReturnValue({ ...actionsRegistry.getAction('send_agent_message')!, execute });
+      });
+
+      afterEach(() => {
+        jest.restoreAllMocks();
+      });
+
+      async function runOnce(subscriber: Subscriber): Promise<void> {
+        mockScheduler.schedule.mockClear();
+        mockStorage.findSubscribersByEventName.mockResolvedValue([subscriber]);
+        mockStorage.getSubscriber.mockResolvedValue(subscriber);
+        await service.handleEvent('terminal.watcher.triggered', createMockPayload());
+        await mockScheduler.schedule.mock.calls[0][0].execute();
+      }
+
+      function executeRows() {
+        return mockEventLogService.recordHandled.mock.calls
+          .map(([row]) => row)
+          .filter((row) => row.handler === 'SubscriberExecutorService:execute');
+      }
+
+      it('writes one skipped row with the reason, count and scope for an epic status skip', async () => {
+        execute.mockResolvedValue(skippedResult([{ statusId: 's-1', label: 'Review', count: 3 }]));
+
+        await runOnce(createMockSubscriber());
+
+        expect(executeRows()).toEqual([
+          expect.objectContaining({
+            eventId: 'event-1',
+            status: 'skipped',
+            detail: expect.objectContaining({
+              success: true,
+              skipped: true,
+              skipReason: 'epic_status',
+              skipCount: 3,
+              trackId: null,
+              message: 'Skipped: 3 epic(s) still in Review',
+            }),
+          }),
+        ]);
+        expect(executeRows()[0].detail).not.toHaveProperty('data');
+      });
+
+      it('writes skipped for a cooldown skip and failure for a real failure', async () => {
+        const subscriber = createMockSubscriber({ cooldownMs: 60000 });
+        execute.mockResolvedValue({ success: false, error: 'Delivery failed' });
+
+        await runOnce(subscriber);
+        await runOnce(subscriber);
+
+        expect(
+          executeRows().map((row) => [
+            row.status,
+            (row.detail as { skipReason?: string }).skipReason,
+          ]),
+        ).toEqual([
+          ['failure', undefined],
+          ['skipped', 'cooldown'],
+        ]);
+        expect(mockEventLogService.recordHandledOk).not.toHaveBeenCalledWith(
+          expect.objectContaining({ handler: 'SubscriberExecutorService:execute' }),
+        );
+        expect(mockEventLogService.recordHandledFail).not.toHaveBeenCalled();
+      });
+
+      it('writes one failure and runs no action when the fresh config read rejects', async () => {
+        const subscriber = createMockSubscriber({ name: 'Scheduled name' });
+        mockStorage.findSubscribersByEventName.mockResolvedValue([subscriber]);
+        await service.handleEvent('terminal.watcher.triggered', createMockPayload());
+        mockStorage.getSubscriber.mockRejectedValue(new Error('database is locked'));
+
+        const result = await mockScheduler.schedule.mock.calls[0][0].execute();
+
+        expect(result).toMatchObject({
+          subscriberName: 'Scheduled name',
+          success: false,
+          error: 'Subscriber task failed: database is locked',
+        });
+        expect(executeRows()).toEqual([
+          expect.objectContaining({
+            status: 'failure',
+            detail: expect.objectContaining({
+              subscriberName: 'Scheduled name',
+              actionType: subscriber.actionType,
+              error: 'Subscriber task failed: database is locked',
+            }),
+          }),
+        ]);
+        expect(execute).not.toHaveBeenCalled();
+      });
+
+      it('records an unexpected execution error once under the fresh config name', async () => {
+        jest
+          .spyOn(service, 'executeSubscriber')
+          .mockRejectedValue(new Error('session runtime unavailable'));
+        const fresh = createMockSubscriber({ name: 'Fresh name' });
+        mockStorage.findSubscribersByEventName.mockResolvedValue([
+          createMockSubscriber({ name: 'Scheduled name' }),
+        ]);
+        await service.handleEvent('terminal.watcher.triggered', createMockPayload());
+        mockStorage.getSubscriber.mockResolvedValue(fresh);
+
+        await mockScheduler.schedule.mock.calls[0][0].execute();
+
+        expect(executeRows()).toEqual([
+          expect.objectContaining({
+            status: 'failure',
+            detail: expect.objectContaining({
+              subscriberName: 'Fresh name',
+              error: 'Subscriber task failed: session runtime unavailable',
+            }),
+          }),
+        ]);
+      });
+
+      it('does not write a second row when the diagnostic write fails', async () => {
+        mockEventLogService.recordHandled.mockRejectedValue(new Error('insert failed'));
+        execute.mockResolvedValue({ success: true });
+        mockStorage.findSubscribersByEventName.mockResolvedValue([createMockSubscriber()]);
+        mockStorage.getSubscriber.mockResolvedValue(createMockSubscriber());
+        await service.handleEvent('terminal.watcher.triggered', createMockPayload());
+
+        await expect(mockScheduler.schedule.mock.calls[0][0].execute()).rejects.toThrow(
+          'insert failed',
+        );
+        expect(mockEventLogService.recordHandled).toHaveBeenCalledTimes(1);
+        expect(execute).toHaveBeenCalledTimes(1);
+      });
+
+      it('keeps a deleted subscriber classified as a skip under its scheduled name', async () => {
+        mockStorage.findSubscribersByEventName.mockResolvedValue([
+          createMockSubscriber({ name: 'Scheduled name' }),
+        ]);
+        await service.handleEvent('terminal.watcher.triggered', createMockPayload());
+        mockStorage.getSubscriber.mockResolvedValue(null);
+
+        await mockScheduler.schedule.mock.calls[0][0].execute();
+
+        expect(executeRows()).toEqual([
+          expect.objectContaining({
+            status: 'skipped',
+            detail: expect.objectContaining({
+              subscriberName: 'Scheduled name',
+              skipReason: 'deleted',
+            }),
+          }),
+        ]);
+      });
+
+      it('writes failure for an unavailable origin even though it is flagged skipped', async () => {
+        mockStorage.getAgent.mockRejectedValue(new NotFoundError('Agent', 'agent-456'));
+
+        await runOnce(createMockSubscriber());
+
+        expect(executeRows()).toEqual([
+          expect.objectContaining({
+            status: 'failure',
+            detail: expect.objectContaining({
+              skipped: true,
+              skipReason: 'event_origin_unavailable',
+              error: 'The event origin is unavailable or its track changed.',
+            }),
+          }),
+        ]);
+        expect(execute).not.toHaveBeenCalled();
+      });
+    });
+  });
+
   // Scheduling and execution are separated by a configurable delay, and the
   // subscriber's stored config can change in between. executeSubscriberForTask
   // re-loads the subscriber at execution time and re-applies the enabled and
@@ -1813,10 +2590,114 @@ describe('SubscriberExecutorService', () => {
   // scheduling is honored. This matrix locks that schedule→mutate→execute
   // freshness contract end-to-end through the real scheduling path.
   describe('schedule → config-mutation → execute freshness contract', () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
     const captureScheduledTask = () => {
       expect(mockScheduler.schedule).toHaveBeenCalledTimes(1);
       return mockScheduler.schedule.mock.calls[0][0];
     };
+
+    it.each([
+      {
+        change: 'removed',
+        snapshot: false,
+        apply: (epic: Epic) =>
+          mockStorage.getEpic.mockRejectedValue(new NotFoundError('Epic', epic.id)),
+      },
+      {
+        change: 'removed with a snapshot',
+        snapshot: true,
+        apply: (epic: Epic) =>
+          mockStorage.getEpic.mockRejectedValue(new NotFoundError('Epic', epic.id)),
+      },
+      {
+        change: 'moved to Main',
+        snapshot: true,
+        apply: (epic: Epic) => mockStorage.getEpic.mockResolvedValue({ ...epic, trackId: null }),
+      },
+      {
+        change: 'moved to another track',
+        snapshot: true,
+        apply: (epic: Epic) =>
+          mockStorage.getEpic.mockResolvedValue({ ...epic, trackId: 'other-track' }),
+      },
+      {
+        change: 'unverifiable',
+        snapshot: true,
+        apply: () => mockStorage.getEpic.mockRejectedValue(new Error('database is locked')),
+      },
+      {
+        change: 'in another project',
+        snapshot: true,
+        apply: (epic: Epic) =>
+          mockStorage.getEpic.mockResolvedValue({ ...epic, projectId: 'project-other' }),
+      },
+    ])(
+      'neither runs nor charges a cooldown when a delayed track epic update origin is $change',
+      async ({ snapshot, apply }) => {
+        const projectId = 'project-789';
+        const epic = createMockEpic({ id: 'epic-1', projectId, trackId: 'feature-track' });
+        const mainPlanner = createMockAgent({ id: 'main-planner', projectId, name: 'Planner' });
+        const subscriber = createMockSubscriber({
+          eventName: 'epic.updated',
+          delayMs: 5000,
+          cooldownMs: 60000,
+          actionInputs: {
+            agentName: { source: 'custom', customValue: mainPlanner.name },
+            text: { source: 'custom', customValue: 'Epic updated' },
+          },
+        });
+        mockStorage.findSubscribersByEventName.mockResolvedValue([subscriber]);
+        mockStorage.getSubscriber.mockResolvedValue(subscriber);
+        mockStorage.getEpic.mockResolvedValue(epic);
+        mockStorage.getAgentByName.mockResolvedValue(mainPlanner);
+
+        await service.handleEvent('epic.updated', {
+          projectId,
+          epicId: epic.id,
+          agentId: mainPlanner.id,
+          ...(snapshot && { trackId: epic.trackId }),
+        });
+        const task = captureScheduledTask();
+        apply(epic);
+
+        await expect(task.execute()).resolves.toMatchObject({
+          success: false,
+          skipped: true,
+          skipReason: 'event_origin_unavailable',
+        });
+        expect(mockStorage.getAgentByName).not.toHaveBeenCalled();
+        expect(mockAmd.deliver).not.toHaveBeenCalled();
+        for (const trackId of [null, 'feature-track', 'other-track']) {
+          expect(service.isOnCooldown(subscriber.id, { trackId }, 60000)).toBe(false);
+        }
+      },
+    );
+
+    it('checks the hook fence after the origin lookup, right before the action', async () => {
+      const subscriber = createMockSubscriber({ cooldownMs: 60000 });
+      mockStorage.findSubscribersByEventName.mockResolvedValue([subscriber]);
+      mockStorage.getSubscriber.mockResolvedValue(subscriber);
+      const agent = await mockStorage.getAgent('agent-456');
+      // A rollback lands while the executor waits for the origin.
+      mockStorage.getAgent.mockImplementation(async () => {
+        hooks.fenceRuntime('session-123');
+        return agent;
+      });
+
+      await service.handleEvent('claude.hooks.session.started', {
+        ...createMockPayload(),
+        source: 'clear',
+        firedAtMs: Date.now() - 1000,
+      });
+      const result = await captureScheduledTask().execute();
+
+      expect(result).toMatchObject({ skipped: true, skipReason: 'superseded_runtime' });
+      expect(mockAmd.deliver).not.toHaveBeenCalled();
+      expect(service.isOnCooldown(subscriber.id, { sessionId: 'session-123' }, 60000)).toBe(false);
+    });
 
     it('skips with filter_not_matched when the filter is narrowed after scheduling', async () => {
       const atSchedule = createMockSubscriber({

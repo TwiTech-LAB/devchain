@@ -14,6 +14,7 @@ function makeTeam(overrides: Partial<Team> = {}): Team {
   return {
     id: 'team-1',
     projectId: PROJECT_ID,
+    trackId: null,
     name: 'Test Team',
     description: null,
     teamLeadAgentId: AGENT_A,
@@ -34,6 +35,7 @@ function makeAgent(id: string): Agent {
   return {
     id,
     projectId: PROJECT_ID,
+    trackId: null,
     isProjectOwner: false,
     disabled: false,
     profileId: 'profile-1',
@@ -79,6 +81,13 @@ describe('TeamsController', () => {
   });
 
   describe('GET /api/teams', () => {
+    it('passes an explicit all-tracks scope', async () => {
+      await controller.listTeams(PROJECT_ID, undefined, undefined, 'all');
+      expect(teamsService.listTeams).toHaveBeenCalledWith(PROJECT_ID, 'all', {
+        limit: undefined,
+        offset: undefined,
+      });
+    });
     it('passes limit and offset as numbers', async () => {
       teamsService.listTeams.mockResolvedValue({
         items: [],
@@ -89,7 +98,7 @@ describe('TeamsController', () => {
 
       await controller.listTeams(PROJECT_ID, '10', '5');
 
-      expect(teamsService.listTeams).toHaveBeenCalledWith(PROJECT_ID, {
+      expect(teamsService.listTeams).toHaveBeenCalledWith(PROJECT_ID, 'main', {
         limit: 10,
         offset: 5,
       });

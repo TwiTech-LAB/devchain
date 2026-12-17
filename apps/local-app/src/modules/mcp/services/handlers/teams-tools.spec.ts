@@ -35,7 +35,7 @@ function makeAgentSessionContext(): AgentSessionContext {
       status: 'active',
       startedAt: new Date().toISOString(),
     },
-    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID },
+    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID, trackId: null },
     project: { id: PROJECT_ID, name: 'Test Project', rootPath: '/tmp/test' },
   };
 }
@@ -211,7 +211,7 @@ describe('handleTeamsList', () => {
 
     expect(
       (ctx.teamsService as unknown as { listTeams: jest.Mock }).listTeams,
-    ).toHaveBeenCalledWith(PROJECT_ID, {
+    ).toHaveBeenCalledWith(PROJECT_ID, 'main', {
       limit: 2,
       offset: 0,
       q: 'team',

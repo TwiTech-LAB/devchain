@@ -43,6 +43,7 @@ function makeAgent(id: string, projectId: string = PROJECT_ID): Agent {
   return {
     id,
     projectId,
+    trackId: null,
     isProjectOwner: false,
     disabled: false,
     profileId: 'profile-1',
@@ -75,6 +76,7 @@ function makeTeam(overrides: Partial<Team> = {}): Team {
   return {
     id: 'team-1',
     projectId: PROJECT_ID,
+    trackId: null,
     name: 'Test Team',
     description: null,
     teamLeadAgentId: AGENT_A,
@@ -673,14 +675,14 @@ describe('TeamsService', () => {
         offset: 0,
       });
 
-      const result = await service.listTeams(PROJECT_ID);
+      const result = await service.listTeams(PROJECT_ID, 'main');
 
       expect(result.items).toHaveLength(2);
       expect(result.items[0].teamLeadAgentName).toBe(`Agent-${AGENT_A}`);
       expect(result.items[1].teamLeadAgentName).toBe(`Agent-${AGENT_B}`);
       // Single listAgents call instead of per-lead getAgent calls
       expect(storageService.listAgents).toHaveBeenCalledTimes(1);
-      expect(storageService.listAgents).toHaveBeenCalledWith(PROJECT_ID, { limit: 1000 });
+      expect(storageService.listAgents).toHaveBeenCalledWith(PROJECT_ID, 'main', { limit: 1000 });
       expect(storageService.getAgent).not.toHaveBeenCalled();
     });
 
@@ -699,7 +701,7 @@ describe('TeamsService', () => {
         offset: 0,
       });
 
-      const result = await service.listTeams(PROJECT_ID);
+      const result = await service.listTeams(PROJECT_ID, 'main');
 
       expect(result.items[0].teamLeadAgentName).toBeNull();
     });
@@ -712,7 +714,7 @@ describe('TeamsService', () => {
         offset: 0,
       });
 
-      const result = await service.listTeams(PROJECT_ID);
+      const result = await service.listTeams(PROJECT_ID, 'main');
 
       expect(result.items[0].teamLeadAgentName).toBeNull();
       expect(storageService.listAgents).toHaveBeenCalledTimes(1);
@@ -724,10 +726,10 @@ describe('TeamsService', () => {
       const expected = makeTeam({ name: 'Platform' });
       teamsStore.findTeamByExactName.mockResolvedValue(expected);
 
-      const result = await service.findTeamByExactName(PROJECT_ID, '  Platform  ');
+      const result = await service.findTeamByExactName(PROJECT_ID, '  Platform  ', 'main');
 
       expect(result).toEqual(expected);
-      expect(teamsStore.findTeamByExactName).toHaveBeenCalledWith(PROJECT_ID, 'Platform');
+      expect(teamsStore.findTeamByExactName).toHaveBeenCalledWith(PROJECT_ID, 'Platform', 'main');
     });
   });
 
@@ -993,7 +995,7 @@ describe('TeamsService', () => {
       };
       storageService.createAgentInTransaction.mockReturnValue(createdAgent);
       teamsStore.createTeamAgentAtomicCapped.mockImplementation(async (opts) =>
-        opts.createAgentFn(),
+        opts.createAgentFn(null),
       );
     });
 
@@ -1513,7 +1515,7 @@ describe('TeamsService', () => {
       teamsStore.listProfilesForTeam.mockResolvedValue([PROFILE_A]);
       storageService.listAgents.mockResolvedValue({ items: [] });
       teamsStore.createTeamAgentAtomicCapped.mockImplementation(async (opts) =>
-        opts.createAgentFn(),
+        opts.createAgentFn(null),
       );
       storageService.createAgentInTransaction.mockImplementation((data) => ({
         id: 'created-1',

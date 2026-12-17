@@ -37,17 +37,17 @@ it('lowers the window layer until the last caller releases it', () => {
   );
   const { rerender } = render(layer(false, false), { wrapper });
   const portal = document.body.querySelector(':scope > .fixed.inset-0.pointer-events-none');
-  expect(portal).toHaveClass('z-[80]');
+  expect(portal).toHaveClass('z-40');
 
   rerender(layer(true, true));
   expect(portal).toHaveClass('z-30');
-  expect(portal).not.toHaveClass('z-[80]');
+  expect(portal).not.toHaveClass('z-40');
 
   rerender(layer(false, true));
   expect(portal).toHaveClass('z-30');
 
   rerender(layer(false, false));
-  expect(portal).toHaveClass('z-[80]');
+  expect(portal).toHaveClass('z-40');
   expect(portal).not.toHaveClass('z-30');
 });
 
@@ -186,7 +186,6 @@ describe('TerminalWindowsContext — updateWindowMeta short-circuit', () => {
         subtitle: 'Sub',
         details: details,
         menuItems: menuItems,
-        sessionId: 'session-1',
       });
     });
 
@@ -198,7 +197,6 @@ describe('TerminalWindowsContext — updateWindowMeta short-circuit', () => {
         subtitle: 'Sub',
         details: details,
         menuItems: menuItems,
-        sessionId: 'session-1',
       });
     });
 

@@ -98,6 +98,17 @@ describe('useEpicRelationCountsBatch', () => {
       total: 4,
     });
     expect(first.result.current.counts?.get('epic-3')).toBeUndefined();
+
+    const unchanged = first.result.current.counts.get('epic-2');
+    fetchMock.mockResolvedValue(
+      batchResponse([
+        { epicId: 'epic-1', related: 1, blocks: 0, blockedBy: 1, total: 2 },
+        { epicId: 'epic-2', related: 0, blocks: 4, blockedBy: 0, total: 4 },
+      ]),
+    );
+    await first.result.current.query.refetch();
+    await waitFor(() => expect(first.result.current.counts.get('epic-1')?.total).toBe(2));
+    expect(first.result.current.counts.get('epic-2')).toBe(unchanged);
   });
 
   it('warms the active cache, then leaks no stale data to a disabled observer', async () => {

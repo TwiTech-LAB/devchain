@@ -7,7 +7,7 @@ import {
 } from '../../storage/interfaces/storage.interface';
 import { EpicsService } from '../../epics/services/epics.service';
 import { NotFoundError } from '../../../common/errors/error-types';
-import type { Epic, EpicComment } from '../../storage/models/domain.models';
+import type { EpicComment } from '../../storage/models/domain.models';
 import type { ListResult } from '../../storage/interfaces/storage.interface';
 import { toEpicDto, toStatusMap } from './epic-dto.util';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
@@ -16,17 +16,13 @@ import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
  * Single composition point for the mobile `board.*` MUTATION + comment RPCs
  * (parallel to {@link MobileChatRpcService}). All mutations go through
  * {@link EpicsService} so domain events/invariants fire (never raw storage);
- * reads go to storage ONLY after project validation.
- *
- * Every method is PROJECT-SCOPED: it loads the epic and asserts
- * `epic.projectId === projectId` first (the bridge proves instance ownership,
- * not per-project — the local-app holds many projects). A cross-project epic is
- * reported as a clean not-found so existence is never leaked.
+ * reads go to storage after validating that the epic belongs to the
+ * requested project. Inaccessible epics return the same not-found error.
  *
  * Errors propagate as-is to `toJsonRpcError`, preserving the domain code under
  * `error.data.code`:
- *  - assignee ∈ project is enforced by the storage `updateEpic` path
- *    (`ensureValidAgent`) → `ValidationError` (`validation_error`); NOT duplicated here.
+ *  - Storage validates the assignee’s project and track in `updateEpic`
+ *    and raises `ValidationError` (`validation_error`) for a mismatch.
  *  - version conflicts → `OptimisticLockError` (`optimistic_lock_error`); NOT remapped.
  */
 @Injectable()
@@ -42,7 +38,7 @@ export class MobileBoardRpcService {
 
   /**
    * `board.updateEpicAssignment({ projectId, epicId, agentId, version })` — set or
-   * clear (`agentId: null`) the MAIN epic's assignee under optimistic lock.
+   * clear (`agentId: null`) the epic's assignee under optimistic lock.
    * Routes through `EpicsService.updateEpic` (publishes `epic.updated`, enforces
    * assignee∈project). Returns the updated epic DTO — shape-identical to the
    * read path (`board.getEpicDetail`): resolved status fields (statusName/Color/
@@ -118,20 +114,16 @@ export class MobileBoardRpcService {
     const commentId = params['commentId'] as string;
 
     this.assertProjectNotRemoteOwned(projectId);
+    await this.assertEpicInProject(epicId, projectId);
     await this.epicsService.deleteEpicComment(projectId, epicId, commentId);
     return { deleted: true };
   }
 
-  /**
-   * Load the epic and enforce it belongs to `projectId`. Cross-project (or
-   * unknown) → `NotFoundError` (`not_found`), never leaking the epic's existence.
-   */
-  private async assertEpicInProject(epicId: string, projectId: string): Promise<Epic> {
+  private async assertEpicInProject(epicId: string, projectId: string): Promise<void> {
     const epic = await this.storage.getEpic(epicId);
     if (epic.projectId !== projectId) {
       throw new NotFoundError('Epic', epicId);
     }
-    return epic;
   }
 
   /**

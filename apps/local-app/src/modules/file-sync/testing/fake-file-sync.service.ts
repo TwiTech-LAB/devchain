@@ -78,6 +78,7 @@ export class FakeFileSyncService
       | 'updateFolder'
       | 'setFolderType'
       | 'folderConfiguration'
+      | 'localGitConfiguration'
       | 'installedIgnores'
       | 'folderPath'
       | 'removeFolder'
@@ -290,6 +291,15 @@ export class FakeFileSyncService
       type: folder.type,
       paused: folder.paused,
       devices: [{ deviceID: this.deviceId }, { deviceID: folder.peerDeviceId }],
+    };
+  }
+
+  async localGitConfiguration(projectId: string) {
+    const folderId = projectFolderId(projectId, 'git');
+    return {
+      ...(await this.folderConfiguration(folderId)),
+      path: await this.folderPath(projectId, 'git'),
+      versioning: { type: this.require(folderId).backupPath ? 'trashcan' : '' },
     };
   }
 

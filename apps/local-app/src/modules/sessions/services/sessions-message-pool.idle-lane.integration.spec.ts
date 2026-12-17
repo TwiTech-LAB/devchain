@@ -13,6 +13,8 @@ import { MessageLogService } from './message-log.service';
 import { DeliveryFailureNotifierService } from './delivery-failure-notifier.service';
 import type { SessionDto } from '../dtos/sessions.dto';
 import { HumanPromptStateService } from '../../terminal/services/human-prompt-state.service';
+import { HumanPromptInputService } from '../../terminal/services/human-prompt-input.service';
+import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import { TerminalSession } from '../../terminal/services/terminal-session/terminal-session';
 import { emitHumanPromptStateChangedBarrier } from '../../events/catalog/session.human-prompt-state-changed';
 
@@ -85,6 +87,16 @@ describe('SessionsMessagePoolService idle lifecycle integration', () => {
         SessionCoordinatorService,
         MessageLogService,
         HumanPromptStateService,
+        {
+          provide: TerminalSessionRegistry,
+          inject: [HumanPromptStateService],
+          useFactory: (state: HumanPromptStateService) => {
+            const registry = new TerminalSessionRegistry(undefined, state);
+            registry.create('session-1', 'tmux-1');
+            return registry;
+          },
+        },
+        HumanPromptInputService,
         {
           provide: SessionsService,
           useValue: {
@@ -239,6 +251,57 @@ describe('SessionsMessagePoolService idle lifecycle integration', () => {
     ]);
     expect(terminalIO.deliver).not.toHaveBeenCalled();
   });
+
+  // The actual Nest listener must pass disposal to the lock before a reused ID can match its lane.
+  it.each([false, true])(
+    'applies a queued TTY Enter publication only to its live session (restored: %s)',
+    async (restore) => {
+      const input = moduleRef.get(HumanPromptInputService);
+      const registry = new TerminalSessionRegistry(undefined, humanPromptState);
+      const session = registry.create('session-1', 'tmux-1');
+      const draft = humanPromptState.recordPromptText('tmux-1');
+
+      const pending = await coordinator.withAgentLock('agent-1', async () => {
+        // Queue the idle lane first. Both operations will see the session present at unlock.
+        const queued = service.enqueue('agent-1', 'waiting for provider idle', {
+          source: 'integration',
+          deliveryMode: 'on_idle',
+          projectId: 'project-1',
+          agentName: 'Agent One',
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        const enter = input.run(
+          session,
+          {
+            kind: 'control',
+            tmuxKey: 'Enter',
+            expectedGeneration: draft.generation,
+            signal: session.disposedSignal,
+          },
+          async () => undefined,
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        expect(humanPromptState.getState('tmux-1').phase).toBe('awaiting_stable_idle');
+        if (restore) {
+          registry.dispose('session-1');
+          registry.create('session-1', 'tmux-1');
+        }
+        return { queued, enter };
+      });
+      await expect(pending.queued).resolves.toMatchObject({ status: 'queued' });
+      await pending.enter;
+
+      await coordinator.withAgentLock('agent-1', async () => {
+        expect(service.getPoolDetails()).toEqual([
+          expect.objectContaining({
+            activeSessionId: 'session-1',
+            humanHeldMessageCount: restore ? 0 : 1,
+          }),
+        ]);
+      });
+      registry.dispose('session-1');
+    },
+  );
 
   it('delivers deferred messages after Enter while the provider keeps printing output', async () => {
     const tmuxName = 'tmux-1';

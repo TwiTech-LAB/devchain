@@ -413,6 +413,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       decision.cursorSnapshot.currentSequence,
       decision.replayStatus,
       decision.cursorSnapshot.sequenceEpoch,
+      session.lifetimeId,
     );
     clientSession.subscriptions.add(`terminal/${sessionId}`);
     client.join(`terminal:${sessionId}`);
@@ -531,9 +532,11 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     currentSequence: number,
     replayStatus: SubscribedPayload['replayStatus'],
     sequenceEpoch: string,
+    terminalLifetimeId?: string,
   ): void {
     const payload = SubscribedPayloadSchema.parse({
       sessionId,
+      ...(terminalLifetimeId && { terminalLifetimeId }),
       currentSequence,
       sequenceEpoch,
       replayStatus,
@@ -1051,6 +1054,23 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     payload: TerminalInputPayload,
   ): Promise<void | TerminalPromptPasteAck | ImagePasteAck | FormSendAck> {
     const { sessionId } = payload;
+    if (payload.kind === undefined && payload.ttyMode === true) {
+      const { data } = payload;
+      if (typeof data !== 'string') throw new WsException('Invalid TTY input');
+      // Authority can move while earlier input waits. Bind accepted keys to this session now.
+      const session = this.admitInput(client, sessionId, data);
+      if (!session) return;
+      const { disposedSignal } = session;
+      return this.enqueueInput(sessionId, async (retired) => {
+        if (retired || disposedSignal.aborted) return;
+        if (data.includes('\0')) throw new WsException('Invalid TTY input');
+        try {
+          await this.processKeys(client, session, data, disposedSignal);
+        } catch {
+          if (!disposedSignal.aborted) throw new WsException('TTY input failed');
+        }
+      });
+    }
     const formSend =
       payload.kind === 'form-send'
         ? this.imageInput.prepareFormSend(client.id, payload)
@@ -1109,7 +1129,11 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       return this.handlePromptPasteInput(client, payload);
     }
 
-    const { sessionId, data, ttyMode = false } = payload;
+    const session = this.admitInput(client, payload.sessionId, payload.data);
+    if (session) await this.processKeys(client, session, payload.data);
+  }
+
+  private admitInput(client: Socket, sessionId: string, data: string): TerminalSession | undefined {
     const session = this.registry.get(sessionId);
     if (!session) {
       logger.warn({ sessionId }, 'Input for unknown session');
@@ -1127,18 +1151,29 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
 
     this.trackInputRate(client.id, sessionId, data.length);
+    return session;
+  }
 
+  private async processKeys(
+    client: Socket,
+    session: TerminalSession,
+    data: string,
+    ttyLifetime?: AbortSignal,
+  ): Promise<void> {
+    const { sessionId } = session;
+    const target = { name: session.tmuxSessionName };
     const expectedGeneration = this.humanPromptInput.observe(session.tmuxSessionName);
     const providerName =
       data === '\x03' ? this.sessionTerminalRuntime.getProviderNameAtLaunch(sessionId) : null;
 
-    const tmuxAlive = await this.terminalIO.sessionExists({ name: session.tmuxSessionName });
+    const tmuxAlive = ttyLifetime
+      ? await this.terminalIO.ttySessionExists(target, ttyLifetime)
+      : await this.terminalIO.sessionExists(target);
+    ttyLifetime?.throwIfAborted();
     if (!tmuxAlive) {
       await this.handleDeadTmuxSession(sessionId, client);
       return;
     }
-
-    const target = { name: session.tmuxSessionName };
 
     if (isControlKey(data)) {
       const tmuxKeys = toTmuxKeys(data);
@@ -1149,26 +1184,36 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
           tmuxKey: tmuxKeys[0]!,
           expectedGeneration,
           providerName,
+          signal: ttyLifetime,
         },
-        () => this.terminalIO.sendControl(target, tmuxKeys),
+        () =>
+          ttyLifetime
+            ? this.terminalIO.sendControl(target, tmuxKeys, ttyLifetime)
+            : this.terminalIO.sendControl(target, tmuxKeys),
       );
-    } else if (ttyMode) {
+    } else if (ttyLifetime) {
       await this.humanPromptInput.run(
         session,
         hasPrintableTerminalInput(data)
-          ? { kind: 'text', characterCount: countPlainTerminalInputCharacters(data) ?? undefined }
+          ? {
+              kind: 'text',
+              characterCount: countPlainTerminalInputCharacters(data) ?? undefined,
+              signal: ttyLifetime,
+            }
           : {
               kind: 'control',
               tmuxKey: 'Unknown',
               expectedGeneration,
               providerName,
+              signal: ttyLifetime,
             },
-        () => this.terminalIO.sendLiteralText(target, data),
+        () => this.terminalIO.sendLiteralText(target, data, ttyLifetime),
       );
     } else {
       try {
         await this.humanPromptInput.run(session, { kind: 'submit-text' }, () =>
           this.terminalIO.deliverImmediate(target, data, {
+            humanPrompt: true,
             bracketed: true,
             requireForegroundProgram: false,
           }),
@@ -1275,6 +1320,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
 
       await this.humanPromptInput.run(session, { kind: 'paste' }, () =>
         this.terminalIO.deliverImmediate(target, payload.data, {
+          humanPrompt: true,
           bracketed: true,
           submitKeys: [],
           requireForegroundProgram: false,

@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Body, Controller, HttpCode, Param, Post, Req } from '@nestjs/common';
 import { ApiNoContentResponse, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { FastifyRequest } from 'fastify';
@@ -8,6 +9,10 @@ import { GitCoordinatorService } from './git-coordinator.service';
 import { assertLoopback } from './loopback';
 
 @ApiTags('VM Git coordinator')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Receives Git write permit requests from the VM Git shim and supervised Git processes.',
+})
 @Controller('api/git-coordinator/projects/:id')
 export class VmGitCoordinatorController {
   constructor(private readonly coordinator: GitCoordinatorService) {}

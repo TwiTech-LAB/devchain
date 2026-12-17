@@ -1,3 +1,4 @@
+import { useCallback, useMemo } from 'react';
 import { useQuery, type QueryObserverResult } from '@tanstack/react-query';
 import { profileQueries, type ProfileListItem } from '@/ui/lib/profiles';
 import { agentQueries, type AgentOrGuestItem as AgentOrGuest } from '@/ui/lib/agents';
@@ -10,7 +11,7 @@ import {
 import { fetchPreflightChecks, type PreflightResult } from '@/ui/lib/preflight';
 import { fetchProviders, providersQueryKeys } from '@/ui/lib/providers-query-keys';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
-import { compareCanonicalAgents } from '@/ui/lib/agent-ordering';
+import { trackAgentOrder } from '@/ui/lib/agent-ordering';
 
 // ============================================
 // Types
@@ -18,16 +19,10 @@ import { compareCanonicalAgents } from '@/ui/lib/agent-ordering';
 
 export type { AgentOrGuestItem as AgentOrGuest } from '@/ui/lib/agents';
 
-export interface PendingLaunchAgent {
-  agentId: string;
-  providerId: string;
-  providerName: string;
-  options: { attach?: boolean; silent?: boolean };
-}
-
 export interface UseChatQueriesOptions {
   projectId: string | null;
-  projectRootPath?: string;
+  trackId?: string;
+  ownerAgentId?: string | null;
 }
 
 export interface UseChatQueriesResult {
@@ -35,18 +30,12 @@ export interface UseChatQueriesResult {
   agentPresence: AgentPresenceMap;
   agentPresenceLoading: boolean;
   presenceReady: boolean;
-  /**
-   * The last presence fetch succeeded, the roster has rows, and neither has a
-   * request in flight, so a team or roster change is never judged against a
-   * presence map that is about to be replaced. Unlike `presenceReady`, this
-   * stays false after a failed presence load, whose empty map would make every
-   * agent look offline. A failed roster refresh keeps its rows and leaves this
-   * true; a consumer that needs a fresh roster checks its update count.
-   */
-  presenceSettled: boolean;
+  /** The latest presence read succeeded and a roster is available. */
+  hasPresenceSnapshot: boolean;
 
   // Active sessions
   activeSessions: ActiveSession[];
+  isSessionRunning: (id: string | null) => boolean | undefined;
 
   // Agents and guests
   agents: AgentOrGuest[];
@@ -77,29 +66,74 @@ export interface UseChatQueriesResult {
 // ============================================
 
 export const chatQueryKeys = {
-  agentPresence: (projectId: string | null) => ['agent-presence', projectId] as const,
-  activeSessions: (projectId: string | null) => ['active-sessions', projectId] as const,
+  agentPresence: <T extends string | null>(projectId: T) => ['agent-presence', projectId] as const,
+  activeSessions: <T extends string | null>(projectId: T) =>
+    ['active-sessions', projectId] as const,
   providers: () => providersQueryKeys.list(),
-  preflight: (rootPath?: string) => ['preflight', 'chat-page', rootPath ?? 'global'] as const,
+  preflight: (projectId: string | null, trackId: string) =>
+    ['preflight', 'chat-page', projectId, trackId] as const,
 };
+
+// Local session writes can update the map before a full presence read succeeds.
+export const INCOMPLETE_PRESENCE_TIMESTAMP = 0;
 
 // ============================================
 // Hook
 // ============================================
 
+const EMPTY_PRESENCE: AgentPresenceMap = {};
+const EMPTY_SESSIONS: ActiveSession[] = [];
+const EMPTY_PROFILES: ProfileListItem[] = [];
+const EMPTY_PROVIDERS: Array<{ id: string; name: string }> = [];
+
+export function hasRunningSession(sessions: ActiveSession[], id: string): boolean {
+  return (
+    Array.isArray(sessions) &&
+    sessions.some((session) => session.id === id && session.status === 'running')
+  );
+}
+
+export function hasOnlineSession(presence: AgentPresenceMap, id: string): boolean {
+  return Object.values(presence).some((entry) => entry?.online && entry.sessionId === id);
+}
+
 export function useChatQueries({
   projectId,
-  projectRootPath,
+  trackId = 'main',
+  ownerAgentId,
 }: UseChatQueriesOptions): UseChatQueriesResult {
   const apiFetch = useFetchFactory();
   const hasSelectedProject = Boolean(projectId);
+  const isMain = trackId === 'main';
 
-  // Agent presence query
   const {
-    data: agentPresence = {},
+    data: agentsResponse,
+    isLoading: agentsLoading,
+    isError: agentsQueryError,
+    isSuccess: agentsQuerySuccess,
+  } = useQuery({
+    ...agentQueries.chatRoster(apiFetch, projectId, trackId),
+    enabled: hasSelectedProject,
+    // Refresh when another tab has changed the roster.
+    refetchOnWindowFocus: true,
+  });
+
+  const { agents, guests, allAgentsAndGuests, rosterIds } = useMemo(() => {
+    const roster = (agentsResponse?.items ?? []).filter((item) => isMain || item.type !== 'guest');
+    const order = trackAgentOrder(ownerAgentId);
+    return {
+      agents: roster.filter((item) => item.type !== 'guest').sort(order),
+      guests: roster.filter((item) => item.type === 'guest').sort(order),
+      allAgentsAndGuests: roster,
+      rosterIds: new Set(roster.map((item) => item.id)),
+    };
+  }, [agentsResponse, isMain, ownerAgentId]);
+
+  const {
+    data: projectPresence = EMPTY_PRESENCE,
     isLoading: agentPresenceLoading,
     isSuccess: agentPresenceSuccess,
-    isFetching: agentPresenceFetching,
+    dataUpdatedAt: presenceUpdatedAt,
   } = useQuery({
     queryKey: chatQueryKeys.agentPresence(projectId),
     queryFn: () => fetchAgentPresence(projectId!, apiFetch),
@@ -107,45 +141,64 @@ export function useChatQueries({
     refetchInterval: 10000,
   });
 
-  // Active sessions query
-  const { data: activeSessions = [] } = useQuery({
+  const completePresence =
+    agentPresenceSuccess && presenceUpdatedAt > INCOMPLETE_PRESENCE_TIMESTAMP;
+
+  const { data: projectSessions = EMPTY_SESSIONS, isSuccess: sessionsSuccess } = useQuery({
     queryKey: chatQueryKeys.activeSessions(projectId),
     queryFn: () => fetchActiveSessions(projectId!, apiFetch),
     enabled: hasSelectedProject,
     refetchInterval: 10000,
   });
 
-  // Agents query
-  const {
-    data: agentsResponse,
-    isLoading: agentsLoading,
-    isError: agentsQueryError,
-    isSuccess: agentsQuerySuccess,
-    isFetching: agentsFetching,
-  } = useQuery({
-    ...agentQueries.withGuests(apiFetch, projectId),
-    enabled: hasSelectedProject,
-    // The roster does not poll. Another tab can disable, enable or rename an
-    // agent, so a tab that becomes visible again reads the roster again.
-    refetchOnWindowFocus: true,
-  });
+  const agentPresence = useMemo(
+    () => Object.fromEntries(Object.entries(projectPresence).filter(([id]) => rosterIds.has(id))),
+    [projectPresence, rosterIds],
+  );
+  const activeSessions = useMemo(
+    () =>
+      Array.isArray(projectSessions)
+        ? projectSessions.filter(
+            (session) => session.agentId !== null && rosterIds.has(session.agentId),
+          )
+        : EMPTY_SESSIONS,
+    [projectSessions, rosterIds],
+  );
+
+  // A family transcript can belong to a running agent outside the selected roster.
+  const isSessionRunning = useCallback(
+    (id: string | null) => {
+      if (!id) return undefined;
+      if (hasRunningSession(projectSessions, id) || hasOnlineSession(projectPresence, id)) {
+        return true;
+      }
+      return completePresence && sessionsSuccess ? false : undefined;
+    },
+    [projectSessions, projectPresence, completePresence, sessionsSuccess],
+  );
 
   // Profiles query
-  const { data: profilesResponse = [] } = useQuery({
+  const { data: profilesResponse = EMPTY_PROFILES } = useQuery({
     ...profileQueries.list(apiFetch, projectId),
     enabled: hasSelectedProject,
   });
 
   // Providers query
-  const { data: providersResponse = [] } = useQuery({
+  const { data: providersResponse = EMPTY_PROVIDERS } = useQuery({
     queryKey: chatQueryKeys.providers(),
     queryFn: () => fetchProviders(apiFetch),
   });
 
   // Preflight query
   const { data: preflightResult, refetch: refetchPreflight } = useQuery({
-    queryKey: chatQueryKeys.preflight(projectRootPath),
-    queryFn: () => fetchPreflightChecks(projectRootPath),
+    queryKey: chatQueryKeys.preflight(projectId, trackId),
+    queryFn: () =>
+      fetchPreflightChecks(
+        undefined,
+        projectId
+          ? { project: { projectId, trackId: isMain ? undefined : trackId, fetchFn: apiFetch } }
+          : undefined,
+      ),
     staleTime: 30000,
     refetchInterval: 60000,
   });
@@ -154,77 +207,49 @@ export function useChatQueries({
   // Derived Data
   // ============================================
 
-  const allAgentsAndGuests = agentsResponse?.items ?? [];
-
-  const agents = allAgentsAndGuests
-    .filter((item) => item.type !== 'guest')
-    .sort(compareCanonicalAgents);
-  const guests = allAgentsAndGuests
-    .filter((item) => item.type === 'guest')
-    .sort(compareCanonicalAgents);
-
   const profiles: ProfileListItem[] = Array.isArray(profilesResponse)
     ? profilesResponse
-    : (profilesResponse?.items ?? []);
+    : (profilesResponse?.items ?? EMPTY_PROFILES);
+  const providers: Array<{ id: string; name: string }> = Array.isArray(providersResponse)
+    ? providersResponse
+    : (providersResponse?.items ?? EMPTY_PROVIDERS);
 
-  // Normalize providers response
-  const providers: Array<{ id: string; name: string }> = (() => {
-    if (Array.isArray(providersResponse)) {
-      return providersResponse as Array<{ id: string; name: string }>;
-    }
-    if (providersResponse && Array.isArray((providersResponse as { items?: unknown[] }).items)) {
-      return (providersResponse as { items: Array<{ id: string; name: string }> }).items;
-    }
-    return [];
-  })();
-
-  // Build agent → provider lookup maps
-  // Uses agent.providerConfig.providerId first (from providerConfigId), falls back to profile.providerId
-  const agentToProviderMap = new Map<string, string>();
-  const agentToProviderIdMap = new Map<string, string>();
-  const profileMap = new Map(profiles.map((profile) => [profile.id, profile.provider?.id]));
-  const providerMap = new Map(providers.map((p) => [p.id, p.name]));
-
-  for (const agent of agents) {
-    // Try providerConfig.providerId first (new model)
-    let providerId = agent.providerConfig?.providerId;
-
-    // Fall back to profile.providerId (legacy)
-    if (!providerId && agent.profileId) {
-      providerId = profileMap.get(agent.profileId);
-    }
-
-    if (providerId) {
+  const { agentToProviderMap, agentToProviderIdMap } = useMemo(() => {
+    const agentToProviderMap = new Map<string, string>();
+    const agentToProviderIdMap = new Map<string, string>();
+    const profileMap = new Map(profiles.map((profile) => [profile.id, profile.provider?.id]));
+    const providerMap = new Map(providers.map((provider) => [provider.id, provider.name]));
+    for (const agent of agents) {
+      const providerId =
+        agent.providerConfig?.providerId ??
+        (agent.profileId ? profileMap.get(agent.profileId) : null);
+      if (!providerId) continue;
       agentToProviderIdMap.set(agent.id, providerId);
       const providerName = providerMap.get(providerId);
-      if (providerName) {
-        agentToProviderMap.set(agent.id, providerName);
-      }
+      if (providerName) agentToProviderMap.set(agent.id, providerName);
     }
-  }
-
-  const getProviderForAgent = (agentId: string | null | undefined): string | null => {
-    if (!agentId) return null;
-    return agentToProviderMap.get(agentId) ?? null;
-  };
-
-  const getProviderIdForAgent = (agentId: string): string | null => {
-    return agentToProviderIdMap.get(agentId) ?? null;
-  };
+    return { agentToProviderMap, agentToProviderIdMap };
+  }, [agents, profiles, providers]);
+  const getProviderForAgent = useCallback(
+    (agentId: string | null | undefined) =>
+      agentId ? (agentToProviderMap.get(agentId) ?? null) : null,
+    [agentToProviderMap],
+  );
+  const getProviderIdForAgent = useCallback(
+    (agentId: string) => agentToProviderIdMap.get(agentId) ?? null,
+    [agentToProviderIdMap],
+  );
 
   return {
     // Agent presence
     agentPresence,
     agentPresenceLoading,
-    presenceReady: !agentPresenceLoading,
-    presenceSettled:
-      agentPresenceSuccess &&
-      !agentPresenceFetching &&
-      agentsResponse !== undefined &&
-      !agentsFetching,
+    presenceReady: !agentPresenceLoading && !agentsLoading,
+    hasPresenceSnapshot: completePresence && agentsResponse !== undefined,
 
     // Active sessions
     activeSessions,
+    isSessionRunning,
 
     // Agents and guests
     agents,

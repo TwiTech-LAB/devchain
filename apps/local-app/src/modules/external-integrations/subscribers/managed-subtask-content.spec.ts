@@ -58,6 +58,140 @@ describe('redactManagedSubtaskContent', () => {
     ],
   };
 
+  it.each([
+    '/home/user',
+    '/vm/home/agent',
+    '/vm/home/alice(test)',
+    '/vm/home/alice,ops',
+    '~',
+    '$HOME',
+    '${HOME}',
+    '/Users/A User',
+  ])('redacts track and lane paths under %s while preserving surrounding text', (home) => {
+    const prefix = `${home}/.devchain/worktrees/project-owner`;
+    expect(
+      redactManagedSubtaskContent(
+        { title: `Open (${prefix}/topic2/src/a.ts)`, description: `See ${prefix}/lane-1` },
+        '/work/project',
+        { ...sources, system: '/Users/A User' },
+        projectAliases,
+      ),
+    ).toEqual({
+      title: 'Open ({project:DevChain}/src/a.ts)',
+      description: 'See {project:DevChain}',
+    });
+  });
+
+  it.each(['Open [/docs](', '(https://example.com),('])(
+    'preserves the separate text token %s before a checkout',
+    (before) => {
+      const title = `${before}/vm/.devchain/worktrees/project-app/topic/README.md)`;
+      expect(
+        redactManagedSubtaskContent({ title, description: null }, '/work', sources, projectAliases)
+          .title,
+      ).toBe(`${before}{project:Local App}/README.md)`);
+    },
+  );
+
+  // An earlier path or URL ends at its own delimiter, so only the checkout token changes.
+  describe.each(['/tmp/in', 'https://example.com'])('with %s before a checkout', (before) => {
+    const checkout = '/vm/user/.devchain/worktrees/project-app/topic/README.md';
+    const alias = '{project:Local App}/README.md';
+    it.each([
+      ['a compact JSON record', `{"source":"${before}","target":"${checkout}"}`],
+      ['adjacent code spans', `\`${before}\`,\`${checkout}\``],
+      ['a table row of code spans', `|\`${before}\`|\`${checkout}\`|`],
+      ['a table row with a link', `|[ref](${before})|\`${checkout}\`|`],
+      ['adjacent Markdown links', `[ref](${before}),[${checkout}](https://example.com)`],
+    ])('replaces only the checkout in %s', (_form, title) => {
+      expect(
+        redactManagedSubtaskContent({ title, description: null }, '/work', sources, projectAliases)
+          .title,
+      ).toBe(title.replace(checkout, alias));
+    });
+  });
+
+  it.each(['/vm/user(alice)(ops)', '/vm/org(1)(2)/user', '/vm/a](b)', '/vm/a)b'])(
+    'covers the whole VM home %s in plain text and in a Markdown link',
+    (home) => {
+      const checkout = `${home}/.devchain/worktrees/project-app/topic/README.md`;
+      expect(
+        redactManagedSubtaskContent(
+          { title: `See ${checkout}`, description: `Open [/docs](${checkout})` },
+          '/work',
+          sources,
+          projectAliases,
+        ),
+      ).toEqual({
+        title: 'See {project:Local App}/README.md',
+        description: 'Open [/docs]({project:Local App}/README.md)',
+      });
+    },
+  );
+
+  it('resolves checkout IDs before shared home roots and includes projects without valid roots', () => {
+    const prefix = '/home/user/.devchain/worktrees';
+    expect(
+      redactManagedSubtaskContent(
+        { title: `${prefix}/a/topic ${prefix}/b/topic`, description: `${prefix}/c/lane-2/file` },
+        '/home/user',
+        sources,
+        {
+          owningProjectId: 'a',
+          projects: [
+            { id: 'a', name: 'Owner', rootPath: '/home/user' },
+            { id: 'b', name: 'Shared', rootPath: '/home/user' },
+            { id: 'c', name: 'Other', rootPath: '' },
+          ],
+        },
+      ),
+    ).toEqual({ title: '{project:Owner} {project:Shared}', description: '{project:Other}/file' });
+  });
+
+  it.each(['https://example.com/', 'https://example.com/.devchain/worktrees/app/topic'])(
+    'redacts a project root in the query string of %s',
+    (base) => {
+      const title = `${base}?file=/work/project/README.md`;
+      expect(
+        redactManagedSubtaskContent({ title, description: null }, '/work/project', sources, {
+          owningProjectId: 'app',
+          projects: [{ id: 'app', name: 'App', rootPath: '/work/project' }],
+        }).title,
+      ).toBe(`${base}?file={project:App}/README.md`);
+    },
+  );
+
+  it.each([
+    'https://example.com',
+    'https://example.com/a/b',
+    'https://[2001:db8::1]/vm',
+    'https://example.com/a(b)(c)/vm/user',
+  ])('preserves checkout-shaped URL paths under %s', (base) => {
+    const content = {
+      title: `${base}/.devchain/worktrees/project-app/topic/README.md`,
+      description: null,
+    };
+    expect(redactManagedSubtaskContent(content, '/work', sources, projectAliases)).toEqual(content);
+  });
+
+  it('leaves unknown IDs, saved folders and invalid checkout names alone', () => {
+    const prefix = '/.devchain/worktrees/project-owner';
+    const content = {
+      title: `~user${prefix}/topic /vm/.devchain/worktrees/other/topic`,
+      description: [
+        '',
+        '/topic.',
+        '/topic.leftover-123/file',
+        '/topic_extra',
+        '/topicA',
+        '/' + 'a'.repeat(41),
+      ]
+        .map((suffix) => `/vm${prefix}${suffix}`)
+        .join(' '),
+    };
+    expect(redactManagedSubtaskContent(content, '/work', sources, projectAliases)).toEqual(content);
+  });
+
   it('redacts all valid title and description occurrences without mutating the input', () => {
     const content = {
       title: '/home/user/project and /Users/user/project',

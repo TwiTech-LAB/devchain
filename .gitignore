@@ -4,7 +4,6 @@ dev-flow/
 .gemini/
 opencode.json
 .aider*
-apps/mcp-server/dist/
 dist/
 .idea/
 .env.local

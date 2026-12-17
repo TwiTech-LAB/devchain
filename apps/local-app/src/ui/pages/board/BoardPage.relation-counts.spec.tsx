@@ -1,8 +1,30 @@
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RuntimeProvider } from '@/ui/hooks/useRuntime';
+
+import { boardCacheKeys } from '@/ui/lib/board-cache';
+import { HOME_BACKEND } from '@/ui/lib/api-transport';
+import { toast } from '@/ui/hooks/use-toast';
+import * as tooltips from '@/ui/components/shared/EpicTooltipWrapper';
+import type { EpicPreviewProps } from '@/ui/components/shared/EpicPreview';
+
+const mockPreviewCommit = jest.fn();
+jest.mock('@/ui/components/shared/EpicPreview', () => {
+  const actual = jest.requireActual<typeof import('@/ui/components/shared/EpicPreview')>(
+    '@/ui/components/shared/EpicPreview',
+  );
+  return {
+    ...actual,
+    __esModule: true,
+    default: (props: EpicPreviewProps) => (
+      <React.Profiler id="preview" onRender={mockPreviewCommit}>
+        <actual.EpicPreview {...props} />
+      </React.Profiler>
+    ),
+  };
+});
 
 // Layer: page integration. The board data hooks are stubbed at the fetch
 // boundary so this spec owns the controller's relation-batch wiring: root
@@ -96,6 +118,7 @@ describe('BoardPage relation count batch read', () => {
   let relationsBatch: RelationsBatchHandler;
 
   beforeEach(() => {
+    localStorage.clear();
     runtimeAllowed.runtimeInfo = {
       integrationAdmission: { allowed: true, reason: null },
     };
@@ -135,8 +158,8 @@ describe('BoardPage relation count batch read', () => {
           }),
         } as Response;
       }
-      if (url.endsWith('/sub-epics/counts')) {
-        return { ok: true, json: async () => ({}) } as Response;
+      if (url.endsWith('/sub-epics/counts/batch')) {
+        return { ok: true, json: async () => ({ items: [] }) } as Response;
       }
       if (url === '/api/epics/relations/batch') {
         return relationsBatch() as Response;
@@ -155,6 +178,210 @@ describe('BoardPage relation count batch read', () => {
       .filter(([url, _init]) => String(url) === '/api/epics/relations/batch')
       .map(([_url, init]) => String((init as RequestInit | undefined)?.body));
   }
+
+  // The page supplies the real action bindings and query sharing to both column layouts.
+  it('only renders the affected rows and preserves focus and actions across Board updates', async () => {
+    const { queryClient } = renderBoard('/board');
+    await screen.findByText('Epic root-2');
+    const list = boardCacheKeys.list('project-1', 'active');
+    const items = ['a', 'b', 'c', 'd'].map((id, i) =>
+      epicFixture(id, { statusId: i < 2 ? 's1' : 's2' }),
+    );
+    act(() => {
+      queryClient.setQueryData(list, { items: [...items] });
+    });
+    await screen.findByText('Epic d');
+    fireEvent.doubleClick(screen.getByRole('heading', { name: 'Done' }));
+    await screen.findByRole('button', { name: /Done column/ });
+    const focused = screen.getByRole('group', { name: /^Epic: Epic b/ });
+    act(() => focused.focus());
+    const rows = jest.spyOn(tooltips, 'EpicTooltipWrapper');
+    const titles = () => rows.mock.calls.map(([props]) => props.title);
+    try {
+      mockPreviewCommit.mockClear();
+      act(() => {
+        toast({ title: 'Board notice' });
+        queryClient.setQueryData(list, { items: items.map((item) => ({ ...item })) });
+      });
+      expect(titles()).toEqual([]);
+      expect(mockPreviewCommit).not.toHaveBeenCalled();
+
+      const counts = boardCacheKeys.counts('project-1', HOME_BACKEND, 'active', [
+        'a',
+        'b',
+        'c',
+        'd',
+      ]);
+      act(() => {
+        queryClient.setQueryData(counts, { a: { s1: 7 } });
+      });
+      expect(await screen.findByTitle('Sub-epics')).toHaveTextContent('7');
+      expect(titles()).toEqual(['Epic a']);
+      expect(mockPreviewCommit).toHaveBeenCalledTimes(1);
+
+      rows.mockClear();
+      mockPreviewCommit.mockClear();
+      items[2] = epicFixture('c', { statusId: 's2', title: 'Updated compact' });
+      act(() => {
+        queryClient.setQueryData(list, { items: [...items] });
+      });
+      await screen.findByText('Updated compact');
+      expect(titles()).toEqual(['Updated compact']);
+      expect(mockPreviewCommit).not.toHaveBeenCalled();
+
+      rows.mockClear();
+      items[0] = epicFixture('a', { title: 'Updated expanded', version: 2 });
+      act(() => {
+        queryClient.setQueryData(list, { items: [...items] });
+      });
+      await screen.findByText('Updated expanded');
+      expect(titles()).toEqual(['Updated expanded']);
+      expect(focused).toHaveFocus();
+      fireEvent.keyDown(screen.getByRole('group', { name: /^Epic: Updated expanded/ }), {
+        key: 'Delete',
+      });
+      expect(await screen.findByRole('dialog')).toHaveTextContent('Updated expanded');
+    } finally {
+      rows.mockRestore();
+    }
+  });
+
+  function badgeBatches() {
+    const a = epicFixture('a'),
+      b = epicFixture('b'),
+      c = epicFixture('c', { statusId: 's2' }),
+      d = epicFixture('d', { statusId: 's2' });
+    const child = epicFixture('child', { parentId: 'c' });
+    const base = fetchMock.getMockImplementation()!;
+    const state = { fail: false, clear: false, delay: undefined as Promise<void> | undefined };
+    function hold() {
+      let release!: () => void;
+      state.delay = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return release;
+    }
+    const calls: string[] = [];
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/epics?projectId='))
+        return { ok: true, json: async () => ({ items: [a, b, c, child] }) };
+      if (!url.endsWith('/batch')) return base(input, init);
+      const { parentIds, epicIds } = JSON.parse(String(init?.body)) as {
+        parentIds?: string[];
+        epicIds: string[];
+      };
+      const ids = parentIds ?? epicIds;
+      calls.push(url);
+      await state.delay;
+      if (state.fail) return { ok: false, status: 503 };
+      const items = ids
+        .filter((id) => id !== 'd' && !(state.clear && id === 'b' && !parentIds))
+        .map((epicId) => {
+          if (parentIds)
+            return { parentId: epicId, counts: state.clear && epicId === 'b' ? {} : { s1: 7 } };
+          if (url.includes('/relations/'))
+            return { epicId, related: 2, blocks: 0, blockedBy: 0, total: 2 };
+          if (url.includes('/time-summary/')) return { epicId, totalMinutes: 45 };
+          return {
+            epicId,
+            provider: 'jira',
+            remoteTaskId: epicId,
+            remoteKey: 'ENG-' + epicId,
+            title: 'Remote',
+            workAreaName: 'Delivery',
+            statusName: 'Open',
+            webUrl: null,
+            linkedAt: '2026-08-19T10:00:00.000Z',
+          };
+        });
+      return { ok: true, json: async () => ({ items }) };
+    });
+    return { b, c, d, child, state, hold, calls };
+  }
+
+  it('does not show old badges while a new archive mode loads the same IDs', async () => {
+    const { hold, calls } = badgeBatches();
+    renderBoard('/board');
+    await screen.findByRole('link', { name: 'Open linked task ENG-b in DevChain' });
+    const release = hold();
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Filter epics' }));
+      fireEvent.click(await screen.findByRole('switch', { name: 'Show archived epics' }));
+      await waitFor(() => expect(calls).toHaveLength(8));
+      expect(screen.getByText('Epic b')).toBeInTheDocument();
+      expect(screen.queryByTitle('Sub-epics')).toBeNull();
+      expect(screen.queryByTestId('epic-time-badge')).toBeNull();
+      expect(screen.queryByText('Related 2')).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Open linked task ENG-b in DevChain' })).toBeNull();
+    } finally {
+      release();
+    }
+    await screen.findByRole('link', { name: 'Open linked task ENG-b in DevChain' });
+  });
+
+  it('keeps both row layouts stable through membership changes, failure and a fresh batch', async () => {
+    const list = boardCacheKeys.list('project-1', 'active');
+    const { b, c, d, child, state, hold, calls } = badgeBatches();
+    const { queryClient } = renderBoard('/board');
+    await screen.findByRole('link', { name: 'Open linked task ENG-b in DevChain' });
+    fireEvent.doubleClick(screen.getByRole('heading', { name: 'Done' }));
+    await screen.findByRole('button', { name: /Done column/ });
+    const rows = jest.spyOn(tooltips, 'EpicTooltipWrapper');
+    const retained = () => {
+      expect(screen.getByTitle('Sub-epics')).toHaveTextContent('7');
+      expect(screen.getByText('Related 2')).toBeInTheDocument();
+      expect(screen.getByTestId('epic-relation-total-badge')).toHaveTextContent('2');
+      expect(screen.getAllByTestId('epic-time-badge')).toHaveLength(2);
+      expect(
+        screen.getByRole('link', { name: 'Open linked task ENG-b in DevChain' }),
+      ).toBeInTheDocument();
+      expect(rows.mock.calls.map(([props]) => props.title)).not.toContain('Epic c');
+      expect(mockPreviewCommit).not.toHaveBeenCalled();
+    };
+    let release = hold();
+    try {
+      mockPreviewCommit.mockClear();
+      calls.length = 0;
+      act(() => {
+        queryClient.setQueryData(list, { items: [b, c, child] });
+      });
+      await waitFor(() => expect(calls).toHaveLength(4));
+      retained();
+      state.fail = true;
+      release();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      retained();
+      state.fail = false;
+      await act(async () => {
+        await queryClient.refetchQueries({
+          type: 'active',
+          predicate: (q) => q.state.status === 'error',
+        });
+      });
+      expect(calls).toHaveLength(8);
+      retained();
+
+      release = hold();
+      act(() => {
+        queryClient.setQueryData(list, { items: [b, c, d, child] });
+      });
+      await waitFor(() => expect(calls).toHaveLength(12));
+      retained();
+      state.clear = true;
+      release();
+      await waitFor(() => expect(screen.queryByTitle('Sub-epics')).toBeNull());
+      await waitFor(() => expect(screen.queryByText('Related 2')).toBeNull());
+      expect(screen.getAllByTestId('epic-time-badge')).toHaveLength(1);
+      expect(screen.queryByRole('link', { name: 'Open linked task ENG-b in DevChain' })).toBeNull();
+      expect(screen.getByTestId('epic-relation-total-badge')).toHaveTextContent('2');
+      expect(rows.mock.calls.map(([props]) => props.title)).not.toContain('Epic c');
+      expect(mockPreviewCommit).toHaveBeenCalled();
+    } finally {
+      release();
+      rows.mockRestore();
+    }
+  });
 
   it('performs one batch read of the loaded root Epics and renders typed badges', async () => {
     relationsBatch = () => ({

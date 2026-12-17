@@ -72,13 +72,16 @@ describe('LocalStorageService project write admission', () => {
       tags: [],
     });
     const tag = await storage.createTag({ projectId: project.id, name });
-    const guest = await storage.createGuest({
-      projectId: project.id,
-      name: `guest-${name}`,
-      description: null,
-      tmuxSessionId: `guest-${name}`,
-      lastSeenAt: frozenAt,
-    });
+    const guest = await storage.createGuest(
+      {
+        projectId: project.id,
+        name: `guest-${name}`,
+        description: null,
+        tmuxSessionId: `guest-${name}`,
+        lastSeenAt: frozenAt,
+      },
+      '123 $0 1700000000',
+    );
     const watcher = await storage.createWatcher({
       projectId: project.id,
       name,
@@ -205,6 +208,32 @@ describe('LocalStorageService project write admission', () => {
 
   afterEach(() => database.sqlite.close());
 
+  it('gates the old guest owner even when the new project is writable', async () => {
+    const old = (await storage.getGuestRegistration(blocked.guest.id))!;
+    await expect(storage.applyGuestHealth(old, 'refresh')).rejects.toBeInstanceOf(
+      ProjectFrozenError,
+    );
+    await expect(storage.applyGuestHealth(old, 'retire')).rejects.toBeInstanceOf(
+      ProjectFrozenError,
+    );
+    const data = {
+      projectId: writable.project.id,
+      name: blocked.guest.name,
+      description: null,
+      tmuxSessionId: blocked.guest.tmuxSessionId,
+      lastSeenAt: frozenAt,
+    };
+    await expect(storage.createGuest(data, '124 $0 1700000000', old)).rejects.toBeInstanceOf(
+      ProjectFrozenError,
+    );
+    expect(await storage.getGuestRegistration(blocked.guest.id)).toEqual(old);
+    expect(await storage.listGuests(writable.project.id)).toEqual([writable.guest]);
+    gate.markThawed(blocked.project.id);
+    const fresh = await storage.createGuest(data, '124 $0 1700000000', old);
+    expect(fresh.projectId).toBe(writable.project.id);
+    expect(await storage.getGuestRegistration(blocked.guest.id)).toBeNull();
+  });
+
   function snapshot(): unknown[] {
     return [
       'projects',
@@ -281,13 +310,16 @@ describe('LocalStorageService project write admission', () => {
     [
       'object project field',
       () =>
-        storage.createGuest({
-          projectId: blocked.project.id,
-          name: 'New guest',
-          description: null,
-          tmuxSessionId: 'new-guest',
-          lastSeenAt: frozenAt,
-        }),
+        storage.createGuest(
+          {
+            projectId: blocked.project.id,
+            name: 'New guest',
+            description: null,
+            tmuxSessionId: 'new-guest',
+            lastSeenAt: frozenAt,
+          },
+          '123 $0 1700000000',
+        ),
     ],
     [
       'epic field hop',

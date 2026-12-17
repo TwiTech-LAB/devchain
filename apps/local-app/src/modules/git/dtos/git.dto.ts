@@ -37,6 +37,7 @@ export type GetChangedFilesQueryDto = z.infer<typeof GetChangedFilesQuerySchema>
 
 export const WorkingTreeQuerySchema = z.object({
   projectId: z.string().uuid(),
+  trackId: z.string().uuid().optional(),
   filter: z.enum(['all', 'staged', 'unstaged']).optional().default('all'),
 });
 export type WorkingTreeQueryDto = z.infer<typeof WorkingTreeQuerySchema>;

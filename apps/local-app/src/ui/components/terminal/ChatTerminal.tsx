@@ -41,7 +41,7 @@ import type { TerminalHistorySync } from './terminal-history-sync';
 import type { ScrollIntentController } from './scroll-intent-binding';
 import { resolveTerminalTheme } from './terminal-themes';
 import { normalizeTerminalEnvelopeForTheme } from './terminal-output-theme';
-import type { ChatTerminalProps } from './types';
+import type { ChatTerminalProps, SessionStatePayload } from './types';
 import type {
   TerminalResyncAbortPayload,
   TerminalResyncCompletePayload,
@@ -52,6 +52,12 @@ import type {
 } from '@/modules/terminal/dtos/ws-envelope.dto';
 import { TerminalPromptPasteAckSchema } from '@/modules/terminal/dtos/ws-envelope.dto';
 import { createPasteRequestId, createTtyImagePaste } from './tty-image-paste';
+import {
+  isTerminalControl,
+  retiresTerminalRun,
+  terminalBlockedByDialog,
+} from './terminal-controls';
+import { QuestionOverlay } from './questions/QuestionOverlay';
 import { useFormImageDraft } from './useFormImageDraft';
 import type { FormEditSelection } from './form-image-draft';
 import { useOptionalBackend } from '@/ui/lib/backend-context';
@@ -86,6 +92,7 @@ export class TerminalPromptInsertError extends Error {
 export interface ChatTerminalHandle {
   clear: () => void;
   focus: () => void;
+  hasDraft?: () => boolean;
   fit: () => void;
   insertPromptText: (text: string) => Promise<void>;
 }
@@ -94,7 +101,9 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
   {
     sessionId,
     projectId,
+    agentId,
     visible = true,
+    canAutoFocus,
     className,
     chrome = 'default',
     ariaLabel = 'Agent terminal',
@@ -140,7 +149,16 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
   const socket = useSocket({}, []);
   const formProject =
     inputMode === 'form' && imageTargetReady && socketTarget === 'project' ? projectId : null;
-  const form = useFormImageDraft(inputRef, sessionId, projectId, projectBackend, socket, fetchFn);
+  const form = useFormImageDraft(
+    inputRef,
+    sessionId,
+    projectId,
+    projectBackend,
+    socket,
+    fetchFn,
+    socketTarget,
+    agentId,
+  );
   const liveForm = useRef(form);
   liveForm.current = form;
   const livePromptInsertRef = useRef({ inputMode, sessionId, socket });
@@ -148,9 +166,25 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
   const onClipboardImagePasteRef = useRef(onClipboardImagePaste);
   onClipboardImagePasteRef.current = onClipboardImagePaste;
 
+  const mayFocus = useCallback(
+    () =>
+      visible &&
+      !terminalBlockedByDialog() &&
+      !isTerminalControl(document.activeElement) &&
+      canAutoFocus?.() !== false,
+    [visible, canAutoFocus],
+  );
+  const focusInput = useCallback(() => {
+    if (inputRef.current) inputRef.current.focus();
+    else xtermRef.current?.focus?.();
+  }, []);
+  useLayoutEffect(() => {
+    if (inputMode === 'form' && mayFocus()) inputRef.current?.focus();
+  }, [inputMode, mayFocus]);
+
   const handleClipboardFiles = useCallback(
     (paste: ClipboardFilePaste) => {
-      if (!inputMode) return;
+      if (!inputMode || (inputMode === 'form' && liveForm.current.waiting)) return;
       const consume = onClipboardImagePasteRef.current;
       const readResult = readClipboardImages(paste);
       const event = { inputMode, browserFileCount: paste.browserFileCount, readResult };
@@ -199,7 +233,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     const rememberSelection = () => {
       const { value, selectionStart: start, selectionEnd: end } = textarea;
       selection =
-        start !== end && liveForm.current.draft.images.length
+        !liveForm.current.waiting && start !== end && liveForm.current.draft.images.length
           ? { text: value, start, end }
           : undefined;
     };
@@ -207,7 +241,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     const applySelection = () => {
       const previous = selection;
       selection = undefined;
-      if (previous) liveForm.current.changeText(textarea, previous);
+      if (previous && !liveForm.current.waiting) liveForm.current.changeText(textarea, previous);
     };
     textarea.addEventListener('paste', rememberSelection);
     textarea.addEventListener('beforeinput', rememberSelection);
@@ -312,6 +346,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     ttyImages.current = delivery;
     const cancel = () => delivery.cancel();
     const onFocusIn = (event: FocusEvent) => {
+      if (isTerminalControl(event.target)) return;
       // Two mounted terminals on the same socket can each still own their session's writer.
       const terminal =
         event.target instanceof Element && event.target.closest('[data-terminal-status]');
@@ -476,8 +511,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
       setIsTerminalReady(true);
       reportTerminalSize();
       claimFromGesture();
-      // Auto-focus terminal after seed is ready
-      xtermRef.current?.focus?.();
+      if (mayFocus()) focusInput();
       // Post-seed viewport-mode restore: the seed (capture-pane) replays cells but NOT DEC
       // private modes, and any redraw emitted DURING seed was discarded. Now that the seed
       // has settled (frames hit the normal write path), ask the server to re-emit alt-screen
@@ -518,12 +552,13 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
     socket,
   });
   const handleSubscribed = useCallback(
-    (screenReady: boolean) => {
+    (screenReady: boolean, terminalLifetimeId?: string) => {
+      if (socketTarget === 'project') liveForm.current.subscribed(terminalLifetimeId);
       if (screenReady) reportTerminalSize();
       claimFromGesture();
       notifySubscribed();
     },
-    [reportTerminalSize, claimFromGesture, notifySubscribed],
+    [reportTerminalSize, claimFromGesture, notifySubscribed, socketTarget],
   );
 
   // Message handling
@@ -568,6 +603,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
       },
       disconnect: () => {
         termLog('socket_disconnect_event', { sessionId });
+        liveForm.current.disconnect();
         isAuthorityRef.current = false;
         dispatchConn({ type: 'SOCKET_DISCONNECT' });
         endSubscription('disconnect');
@@ -580,8 +616,16 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
         pendingHistoryFramesRef.current = [];
         resetRecoveryTimeoutEpisode();
       },
-      message: (envelope: WsEnvelope) =>
-        handleMessage(normalizeTerminalEnvelopeForTheme(envelope, appTheme)),
+      message: (envelope: WsEnvelope) => {
+        if (
+          envelope.topic === `session/${sessionId}` &&
+          envelope.type === 'state_change' &&
+          retiresTerminalRun((envelope.payload as SessionStatePayload)?.status)
+        ) {
+          liveForm.current.retire();
+        }
+        handleMessage(normalizeTerminalEnvelopeForTheme(envelope, appTheme));
+      },
     };
     for (const [event, handler] of Object.entries(handlers)) socket.on(event, handler);
     return () => {
@@ -642,7 +686,8 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
   const insertPromptText = useCallback(async (text: string): Promise<void> => {
     const live = livePromptInsertRef.current;
     if (live.inputMode === 'form') {
-      if (!liveForm.current.insertText(text)) throw new TerminalPromptInsertError('NOT_READY', '');
+      if (liveForm.current.waiting || !liveForm.current.insertText(text))
+        throw new TerminalPromptInsertError('NOT_READY', '');
       return;
     }
 
@@ -703,19 +748,25 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
       clear: () => {
         if (xtermRef.current) resetTerminal(xtermRef.current, 'keep');
       },
-      focus: () => {
-        xtermRef.current?.focus?.();
-      },
+      focus: focusInput,
+      hasDraft: () =>
+        Boolean(
+          liveForm.current.waiting ||
+            liveForm.current.draft.text ||
+            liveForm.current.draft.images.length ||
+            liveForm.current.attempt,
+        ),
       fit: () => {
         fitAddonRef.current?.fit();
       },
       insertPromptText,
     }),
-    [insertPromptText],
+    [insertPromptText, focusInput],
   );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (form.waiting) return;
     if (form.draft.images.length || form.attempt) {
       if (formProject && visible) void form.send(isSubscribedRef.current, isAuthorityRef.current);
       return;
@@ -739,6 +790,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
       ref={containerRef}
       role="region"
       aria-label={ariaLabel}
+      data-terminal-session={visible && socketTarget === 'project' ? sessionId : undefined}
       data-terminal-status={
         conn.status === 'subscribing' || conn.status === 'seeding' ? 'connected' : conn.status
       }
@@ -747,12 +799,15 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
       <span className="sr-only" aria-live="polite">
         {conn.srAnnouncement}
       </span>
-      <div className="relative flex-1 min-h-0">
+      <div className="relative flex-1 min-h-0 [container-type:inline-size]">
         <div
           ref={terminalRef}
           className="h-full overflow-auto"
           {...((inputMode ?? 'form') === 'form' && { 'data-radix-scroll-area-viewport': '' })}
         />
+        {visible && socketTarget === 'project' && projectId && (
+          <QuestionOverlay sessionId={sessionId} focusInput={focusInput} />
+        )}
         {/* Overlay to hide terminal flickering during seed/jiggle */}
         {!isTerminalReady && (
           <div
@@ -778,13 +833,17 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
                     <span role="status">Preparing…</span>
                   )}
                   {image.stage === 'failed' && (
-                    <button type="button" onClick={() => form.retryUpload(image.number)}>
+                    <button
+                      type="button"
+                      disabled={form.waiting}
+                      onClick={() => form.retryUpload(image.number)}
+                    >
                       Retry upload
                     </button>
                   )}
                   <button
                     type="button"
-                    disabled={Boolean(form.attempt)}
+                    disabled={form.waiting || Boolean(form.attempt)}
                     aria-label={`Remove image ${image.number}`}
                     onClick={() => {
                       form.remove(image.number);
@@ -810,11 +869,21 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
                 Inspect terminal
               </button>
               {form.attempt.state === 'retryable' && form.attempt.confirmed === 0 && (
-                <button type="button" className="underline" onClick={form.edit}>
+                <button
+                  type="button"
+                  className="underline"
+                  disabled={form.waiting}
+                  onClick={form.edit}
+                >
                   Edit draft
                 </button>
               )}
-              <button type="button" className="underline" onClick={form.clear}>
+              <button
+                type="button"
+                className="underline"
+                disabled={form.waiting}
+                onClick={form.clear}
+              >
                 Discard form draft
               </button>
             </div>
@@ -823,11 +892,12 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
             <Textarea
               ref={inputRef}
               value={form.draft.text}
-              readOnly={Boolean(form.attempt)}
-              onChange={(e) => form.changeText(e.target)}
+              readOnly={form.waiting || Boolean(form.attempt)}
+              onChange={(e) => {
+                if (!form.waiting) form.changeText(e.target);
+              }}
               onKeyDown={handleInputKeyDown}
               placeholder="Type command..."
-              autoFocus
               rows={1}
               className="min-h-7 max-h-32 resize-y py-1.5 font-mono text-xs"
             />
@@ -835,6 +905,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
               type="submit"
               disabled={
                 !socket.connected ||
+                form.waiting ||
                 !form.draft.text.trim() ||
                 (form.draft.images.length > 0 && (!formProject || !isSubscribedRef.current)) ||
                 form.draft.images.some((image) => image.stage !== 'ready') ||

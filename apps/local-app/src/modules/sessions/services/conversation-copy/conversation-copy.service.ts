@@ -7,12 +7,14 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   AgentDisabledError,
   ConflictError,
-  ForbiddenError,
   NotFoundError,
   ValidationError,
 } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import { pickAgentProviderConfig } from '../../../profiles/services/profile-config-ownership';
+import { assertTrackMcpVersion, requireTrackLaunch } from '../../../providers/adapters/track-mcp';
+import { parseProfileOptions } from '../../../providers/utils/profile-options';
+import { assertLaunchEnvAccepted } from '../../../providers/utils/launch-env-rules';
 import { ProviderAdapterFactory } from '../../../providers/adapters/provider-adapter.factory';
 import { isSessionForkCapable } from '../../../providers/adapters/capabilities/type-guards';
 import type {
@@ -38,8 +40,19 @@ import {
   type ProfileProviderConfigStorage,
   type ProjectStorage,
   type ProviderStorage,
+  type TrackStorage,
+  type TransactionalStorage,
 } from '../../../storage/interfaces/storage.interface';
-import type { Agent } from '../../../storage/models/domain.models';
+import type {
+  Agent,
+  TrackForkRequest,
+  TrackForkSource,
+} from '../../../storage/models/domain.models';
+import {
+  resolveAgentWorkingFolder,
+  TrackWorkingFolderError,
+  type WorkingFolderStorage,
+} from '../../../storage/models/agent-working-folder';
 import {
   SessionRowStore,
   type RestoreSourceRow,
@@ -120,6 +133,12 @@ interface ForkSettingsSnapshot extends CopySettingsSnapshot {
   source: ForkSource;
 }
 
+interface TrackForkSnapshot extends ForkSettingsSnapshot {
+  request: TrackForkRequest;
+  trackId: string;
+  main: { session: SessionDto; target: SessionLaunchTarget } | null;
+}
+
 export interface RollbackRequest extends RollbackSessionDto {
   sessionId: string;
   /** Checked after readiness and again in the commit transaction. */
@@ -158,9 +177,18 @@ export class ConversationCopyService {
         ProfileProviderConfigStorage,
         'getProfileProviderConfig' | 'listProfileProviderConfigsByProfile'
       > &
-      Pick<ProjectStorage, 'getProject'> &
+      Pick<ProjectStorage, 'getProject' | 'runInSyncTransaction'> &
+      Pick<
+        TransactionalStorage,
+        | 'getAgentSync'
+        | 'getProviderSync'
+        | 'listProfileProviderConfigsByProfileSync'
+        | 'bindTrackForkChildInTransaction'
+      > &
       Pick<ProviderStorage, 'getProvider'> &
       Pick<AgentStorage, 'getAgent'> &
+      WorkingFolderStorage &
+      Pick<TrackStorage, 'isForkTrack'> &
       Pick<ProviderStorage, 'listProviderSettingsSources' | 'getProviderEnvForProject'>,
     private readonly sessions: SessionsService,
     private readonly sessionRows: SessionRowStore,
@@ -210,7 +238,9 @@ export class ConversationCopyService {
     return this.readForkSnapshot(source, agentId, request.projectId);
   }
 
-  async assertCopySettingsUnchanged({ target }: CopySettingsSnapshot): Promise<void> {
+  async assertCopySettingsUnchanged({
+    target,
+  }: Pick<CopySettingsSnapshot, 'target'>): Promise<void> {
     let current: SessionLaunchTarget;
     try {
       const agent = await this.storage.getAgent(target.agent.id);
@@ -292,6 +322,216 @@ export class ConversationCopyService {
       this.sessionRows.markLaunchFailed(sessionId, new Date().toISOString());
       throw error;
     }
+  }
+
+  async preflightTrackFork({ projectId, sourceSessionId, expectedAgentId }: TrackForkSource) {
+    const session = await this.sessions.validateSessionInProject(sourceSessionId, projectId);
+    if (session.agentId !== expectedAgentId) throw sessionOwnerChanged();
+    this.assertLiveSource(session, expectedAgentId);
+    if (this.storage.getAgentSync(expectedAgentId).trackId) throw sessionOwnerChanged();
+    const source = this.requireForkSource(sourceSessionId, expectedAgentId, sourceSessionId);
+    if (!(await this.sessions.hasLiveTerminal(session))) throw sessionNotRunning();
+    const { target, fork } = await this.readForkSnapshot(
+      source,
+      expectedAgentId,
+      projectId,
+      'new-track',
+    );
+    if (target.agent.trackId) throw sessionOwnerChanged();
+    this.assertTrackSupport(target, fork);
+    if (
+      !(await resolveExecutableEntry(
+        fork.providerBinPath,
+        fork.helperEnv.PATH,
+        target.project.rootPath,
+      ))
+    ) {
+      throw binaryNotFound(target.provider, fork.providerBinPath);
+    }
+    await this.readableForkSource(source, fork.adapter, target.provider.name);
+    this.assertLiveSource(session, expectedAgentId);
+    return { session, target, source };
+  }
+
+  private assertTrackSupport(
+    target: SessionLaunchTarget,
+    { adapter, cliVersion }: ForkLaunchProvider,
+  ): void {
+    const policy = requireTrackLaunch(adapter, parseProfileOptions(target.options));
+    assertTrackMcpVersion(policy, cliVersion);
+    if (!adapter.buildForkResumeArgs) {
+      throw new ValidationError(
+        'The provider or profile cannot launch an independent track fork.',
+        { code: 'TRACK_FORK_UNSUPPORTED' },
+      );
+    }
+    assertLaunchEnvAccepted(adapter, { ...target.providerEnv, ...target.configEnv });
+  }
+
+  private assertLiveSource(session: SessionDto, agentId: string): void {
+    const current = this.sessionRows.getSession(session.id);
+    assertRunningIdle(current, agentId);
+    if (current.busySince !== session.busySince) throw sessionBusy();
+    if (
+      this.sessionRows.getActiveSessionForAgent(agentId)?.id !== session.id ||
+      this.sessionRows.getSessionTreeRow(session.id)?.kind !== 'session' ||
+      current.tmuxSessionId !== session.tmuxSessionId ||
+      current.providerSessionId !== session.providerSessionId ||
+      current.transcriptPath !== session.transcriptPath ||
+      current.providerNameAtLaunch !== session.providerNameAtLaunch
+    )
+      throw runningSessionChanged();
+  }
+
+  async checkTrackFork(
+    request: TrackForkRequest,
+    trackId: string,
+    copiedAgentId: string,
+    childSessionId: string | null,
+  ): Promise<TrackForkSnapshot | { replay: SessionDto }> {
+    const { projectId } = request;
+    const agent = await this.storage.getAgent(copiedAgentId).catch((error) => {
+      if (!(error instanceof NotFoundError)) throw error;
+      return null;
+    });
+    if (!agent || agent.projectId !== projectId || agent.trackId !== trackId || agent.disabled)
+      throw invalidTrackTarget();
+    const child = childSessionId ? this.sessionRows.getSession(childSessionId) : null;
+    if (childSessionId && !child)
+      throw new ConflictError('The original child session was removed.', {
+        code: 'TRACK_FORK_CHILD_MISSING',
+      });
+    if (child && child.agentId !== agent.id) throw sessionOwnerChanged();
+    if (child && child.status !== 'failed') return { replay: child };
+    if (this.sessionRows.getActiveSessionForAgent(agent.id)) throw agentSessionRunning(false);
+    const main = child ? null : await this.preflightTrackFork(request);
+    const source = main ? main.source : this.requireForkSource(child!.id, agent.id);
+    const { target, fork } = await this.readForkSnapshot(source, agent.id, projectId);
+    if (target.forkTrackId !== trackId) throw invalidTrackTarget();
+    if (
+      main &&
+      !isDeepStrictEqual(
+        copySettings({ ...main.target, project: target.project, forkTrackId: trackId }),
+        copySettings(target),
+      )
+    ) {
+      throw providerSettingsChanged();
+    }
+    this.assertTrackSupport(target, fork);
+    return { request, trackId, target, fork, source, main };
+  }
+
+  /** Settings and team membership can change outside the agent lifecycle locks. */
+  private assertTrackSettings(target: SessionLaunchTarget): void {
+    const agent = this.storage.getAgentSync(target.agent.id);
+    if (
+      agent.disabled ||
+      agent.trackId !== target.agent.trackId ||
+      agent.projectId !== target.project.id
+    )
+      throw sessionOwnerChanged();
+    const config = pickAgentProviderConfig(
+      this.storage.listProfileProviderConfigsByProfileSync(agent.profileId),
+      agent.providerConfigId,
+    );
+    if (!config) throw providerSettingsChanged();
+    const provider = this.storage.getProviderSync(config.providerId);
+    const current = copySettings({
+      ...target,
+      agent,
+      provider,
+      configId: config.id,
+      options: config.options,
+      configEnv: config.env,
+      configModel: config.model,
+      configEffort: config.effort,
+      providerEnv: this.storage.getProviderEnvForProject(provider.id, agent.projectId),
+    });
+    if (!isDeepStrictEqual(current, copySettings(target))) throw providerSettingsChanged();
+    if (isMemberOnly(this.teams.listTeamsByAgentSync(agent.id), agent.id, agent.projectId))
+      throw savePointsTeamMember();
+  }
+
+  async prepareTrackFork(
+    snapshot: TrackForkSnapshot,
+    admit: () => void,
+  ): Promise<PreparedForkLaunch> {
+    const { main, request, trackId, target, fork, source } = snapshot;
+    const { agent, project, provider } = target;
+    const { adapter } = fork;
+    const sessionId = main ? randomUUID() : source.id;
+    const tmuxSessionName = buildTmuxSessionName(project.name, null, agent.id, sessionId);
+    const check = () => {
+      admit();
+      if (main) {
+        this.assertLiveSource(main.session, request.expectedAgentId);
+        this.assertTrackSettings(main.target);
+      }
+      this.assertTrackSettings(target);
+      if (this.sessionRows.getActiveSessionForAgent(agent.id)) throw agentSessionRunning(false);
+    };
+    const recheck = async () => {
+      await this.assertCopySettingsUnchanged(snapshot);
+      if (main) {
+        await this.assertCopySettingsUnchanged(main);
+        if (!(await this.sessions.hasLiveTerminal(main.session))) throw sessionNotRunning();
+      }
+      check();
+    };
+    const binding = await this.readableForkSource(
+      { providerSessionId: source.providerSessionId, transcriptPath: source.transcriptPath },
+      adapter,
+      provider.name,
+    );
+    const plan = await this.createForkPlan(snapshot, binding, sessionId, tmuxSessionName, recheck, {
+      sourceProjectPath: main?.target.project.rootPath,
+      resumeBoundFork: !main,
+    });
+    const startedAt = new Date().toISOString();
+    try {
+      const copy = plan.fork;
+      if (
+        !copy?.providerSessionId ||
+        !copy.transcriptPath ||
+        (main && copy.providerSessionId === binding.providerSessionId)
+      ) {
+        throw new ValidationError('Provider returned no independent fork binding.');
+      }
+      await recheck();
+      await this.storage.runInSyncTransaction(() => {
+        check();
+        if (
+          !this.sessionRows.startTrackForkInTransaction({
+            ...request,
+            ...copy,
+            trackId,
+            checkoutPath: project.rootPath,
+            agentId: agent.id,
+            sessionId,
+            providerName: provider.name,
+            tmuxSessionName,
+            now: startedAt,
+            retry: !main,
+          })
+        )
+          throw invalidTrackTarget();
+        if (main) this.storage.bindTrackForkChildInTransaction(trackId, sessionId);
+      });
+    } catch (error) {
+      if (main) await this.discardUnboundTranscript(plan, sessionId);
+      throw error;
+    }
+    await plan.commitBoundTranscript?.();
+    return {
+      sessionId,
+      tmuxSessionName,
+      startedAt,
+      agent,
+      project,
+      provider,
+      adapter,
+      plan: plan as PreparedForkLaunch['plan'],
+    };
   }
 
   async preflightRollback(request: RollbackRequest): Promise<RollbackSnapshot> {
@@ -382,13 +622,7 @@ export class ConversationCopyService {
     for (const owner of [request.expectedAgentId, ownerId]) {
       if (owner !== undefined && session.agent_id !== owner) throw sessionOwnerChanged();
     }
-    const agent = await this.storage.getAgent(session.agent_id);
-    if (agent.projectId !== request.projectId) {
-      throw new ForbiddenError('Agent does not belong to the specified project', {
-        agentId: session.agent_id,
-        projectId: request.projectId,
-      });
-    }
+    const agent = await getLaunchAgentInProject(this.storage, session.agent_id, request.projectId);
     const savePoint = this.sessionRows.getRestoreSourceRow(request.savePointId);
     if (
       savePoint?.kind !== 'save_point' ||
@@ -518,10 +752,12 @@ export class ConversationCopyService {
     sessionId: string,
     tmuxSessionName: string,
     admitCopy?: () => Promise<void>,
+    track?: { sourceProjectPath?: string; resumeBoundFork: boolean },
   ): Promise<ProviderRuntimePlan> {
     const { agent, project, provider, providerEnv, configEnv } = target;
     return this.providerRuntimePreparation.createPlan({
       mode: 'fork',
+      ...track,
       adapter: fork.adapter,
       savePoint,
       cliVersion: fork.cliVersion,
@@ -533,6 +769,7 @@ export class ConversationCopyService {
       projectId: project.id,
       projectName: project.name,
       projectRootPath: project.rootPath,
+      ...(target.forkTrackId && { forkTrackId: target.forkTrackId }),
       agentId: agent.id,
       agentModelOverride: agent.modelOverride,
       agentEffortOverride: agent.effortOverride,
@@ -557,6 +794,7 @@ export class ConversationCopyService {
     source: ForkSource,
     agentId: string,
     projectId: string,
+    destination: 'local' | 'new-track' = 'local',
   ): Promise<ForkSettingsSnapshot> {
     const agent = await getLaunchAgentInProject(this.storage, agentId, projectId);
     const target = await resolveSessionLaunchTarget(this.storage, agent, {
@@ -564,7 +802,7 @@ export class ConversationCopyService {
         ConversationCopyService.assertProviderMatch(source.providerNameAtLaunch, name, 'fork');
       },
     });
-    const fork = await this.requireForkSupport(target);
+    const fork = await this.requireForkSupport(target, destination);
     await this.assertTeamEligibility(agentId, projectId);
     return { source, target, fork };
   }
@@ -614,18 +852,15 @@ export class ConversationCopyService {
 
       const providerName = source.providerNameAtLaunch?.toLowerCase();
       if (!providerName) throw savePointsUnsupportedProvider();
+      const agent = await getLaunchAgentInProject(this.storage, agentId, projectId);
+      const project = await this.storage.getProject(projectId);
+      const projectPath = await resolveAgentWorkingFolder(this.storage, project, agent.trackId);
       const { providerBinPath: configuredBinPath, env } = await this.resolveSourceProvider(
-        agentId,
+        agent,
         projectId,
         providerName,
       );
-      const project = await this.storage.getProject(projectId);
-      const support = await this.getForkSupport(
-        providerName,
-        configuredBinPath,
-        env,
-        project.rootPath,
-      );
+      const support = await this.getForkSupport(providerName, configuredBinPath, env, projectPath);
       if (!support) throw savePointsUnsupportedProvider();
       await this.assertTeamEligibility(agentId, projectId);
       const { adapter, providerBinPath, cliVersion, helperEnv } = this.resolveForkExecutable(
@@ -647,7 +882,7 @@ export class ConversationCopyService {
           providerSessionId: source.providerSessionId,
           transcriptPath,
           projectId,
-          projectPath: project.rootPath,
+          projectPath,
           providerBinPath,
           sessionId: id,
           cliVersion,
@@ -695,12 +930,7 @@ export class ConversationCopyService {
   }
 
   private async isTeamMember(agentId: string, projectId: string): Promise<boolean> {
-    const projectTeams = (await this.teams.listTeamsByAgent(agentId)).filter(
-      (team) => team.projectId === projectId,
-    );
-    return (
-      projectTeams.length > 0 && !projectTeams.some((team) => team.teamLeadAgentId === agentId)
-    );
+    return isMemberOnly(await this.teams.listTeamsByAgent(agentId), agentId, projectId);
   }
 
   async getAvailability(agent: Agent, projectId: string): Promise<SavePointAvailabilityDto> {
@@ -710,12 +940,19 @@ export class ConversationCopyService {
     const config = await this.getCurrentProviderConfig(agent);
     const provider = config ? await this.storage.getProvider(config.providerId) : null;
     const project = await this.storage.getProject(projectId);
+    let projectPath: string;
+    try {
+      projectPath = await resolveAgentWorkingFolder(this.storage, project, agent.trackId);
+    } catch (error) {
+      if (error instanceof TrackWorkingFolderError) return { available: false, reason: error.code };
+      throw error;
+    }
     const support = provider
       ? await this.getForkSupport(
           provider.name,
           provider.binPath,
           { ...this.storage.getProviderEnvForProject(provider.id, projectId), ...config?.env },
-          project.rootPath,
+          projectPath,
         ).catch(() => null)
       : null;
     if (!support) {
@@ -729,6 +966,7 @@ export class ConversationCopyService {
     binPath: string | null,
     env: Readonly<Record<string, string>>,
     projectPath: string,
+    trackOptions?: string | null,
   ): Promise<ForkProviderSupport | null> {
     if (!this.adapters.isSupported(providerName)) return null;
     const adapter = this.adapters.getAdapter(providerName);
@@ -736,6 +974,8 @@ export class ConversationCopyService {
     if (!adapter.requiresCliVersion && !adapter.supportsForkForVersion) return { adapter };
     if (!binPath) return null;
 
+    // Reject a directory selector before even starting the provider version probe.
+    if (trackOptions) requireTrackLaunch(adapter, parseProfileOptions(trackOptions));
     const helperEnv = buildForkHelperEnv(adapter, env);
     const executable = await this.cliVersionProbe.probeForFork(
       providerName.toLowerCase(),
@@ -749,21 +989,28 @@ export class ConversationCopyService {
     return { adapter, executable: { ...executable, helperEnv } };
   }
 
-  async requireForkSupport({
-    provider,
-    project,
-    configEnv,
-    providerEnv,
-  }: Pick<
-    SessionLaunchTarget,
-    'provider' | 'project' | 'configEnv' | 'providerEnv'
-  >): Promise<ForkLaunchProvider> {
+  async requireForkSupport(
+    {
+      provider,
+      project,
+      configEnv,
+      providerEnv,
+      options,
+      forkTrackId,
+    }: Pick<
+      SessionLaunchTarget,
+      'provider' | 'project' | 'configEnv' | 'providerEnv' | 'forkTrackId'
+    > &
+      Partial<Pick<SessionLaunchTarget, 'options'>>,
+    destination: 'local' | 'new-track' = 'local',
+  ): Promise<ForkLaunchProvider> {
     const env = { ...providerEnv, ...configEnv };
     const support = await this.getForkSupport(
       provider.name,
       provider.binPath,
       env,
       project.rootPath,
+      forkTrackId || destination === 'new-track' ? options : undefined,
     );
     if (!support) throw savePointsUnsupportedProvider();
     const fork = this.resolveForkExecutable(
@@ -838,8 +1085,7 @@ export class ConversationCopyService {
     return pickAgentProviderConfig(configs, agent.providerConfigId);
   }
 
-  private async resolveSourceProvider(agentId: string, projectId: string, providerName: string) {
-    const agent = await this.storage.getAgent(agentId);
+  private async resolveSourceProvider(agent: Agent, projectId: string, providerName: string) {
     const config = await this.getCurrentProviderConfig(agent);
     let provider = config ? await this.storage.getProvider(config.providerId) : null;
     const matches = provider?.name.toLowerCase() === providerName;
@@ -883,6 +1129,21 @@ export class ConversationCopyService {
   }
 }
 
+function isMemberOnly(
+  teams: ReturnType<TeamsStore['listTeamsByAgentSync']>,
+  agentId: string,
+  projectId: string,
+): boolean {
+  const projectTeams = teams.filter((team) => team.projectId === projectId);
+  return projectTeams.length > 0 && !projectTeams.some((team) => team.teamLeadAgentId === agentId);
+}
+
+function invalidTrackTarget() {
+  return new ConflictError('The original copied agent is unavailable.', {
+    code: 'TRACK_FORK_TARGET_INVALID',
+  });
+}
+
 function copySettings(target: SessionLaunchTarget) {
   const {
     agent,
@@ -904,6 +1165,7 @@ function copySettings(target: SessionLaunchTarget) {
       modelOverride: agent.modelOverride,
       effortOverride: agent.effortOverride,
     },
+    forkTrackId: target.forkTrackId,
     project: { name: project.name, rootPath: project.rootPath },
     provider: {
       id: provider.id,

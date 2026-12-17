@@ -9,7 +9,10 @@ import type {
   RemoteOperationDto,
   SshCredentials,
 } from './lib/remote-vm-contracts';
+import type { TrackLoss } from '@/modules/remotes/operations/track-handoff';
+import type { DetachDetails } from '@/modules/remotes/operations/detach.operation';
 import type { ForceSyncOperationDetails } from '@/modules/remotes/operations/force-sync.operation';
+import { forceSyncCopyBlocksCancel } from '@/modules/remotes/operations/force-sync-cancellation';
 import type { ShareFolderOperationDetails } from '@/modules/remotes/operations/share-folder.operation';
 import type { DockerTransferDetails } from '@/modules/remotes/docker/docker-plan.dto';
 import type { DockerCopyBackResult } from '@/modules/remotes/docker/docker-copy-back.dto';
@@ -345,6 +348,21 @@ function AlreadyTargetOwners({ count }: { count?: number }) {
   );
 }
 
+function TrackLossItems({ loss }: { loss: TrackLoss }) {
+  return (
+    <>
+      {loss.trackWork?.length ? (
+        <li>Uncommitted or unsynced work on {loss.trackWork.join(', ')} may be lost.</li>
+      ) : null}
+      {loss.incompleteTracks?.map(({ name, reason }) => (
+        <li key={name}>
+          {name} is {reason}. It has no teams on this PC.
+        </li>
+      ))}
+    </>
+  );
+}
+
 /** Everything an operation's details report beyond its steps. */
 function OperationNotes({
   operation,
@@ -356,12 +374,12 @@ function OperationNotes({
   const { details, state, kind } = operation;
   const loss = !Array.isArray(details.forcedLoss)
     ? (details.forcedLoss as
-        | {
+        | (TrackLoss & {
             mirrorAgeMs?: number | null;
             fileSync?: { folders: FolderNeed[] } | string;
             teamLanes?: string;
             transcripts?: string;
-          }
+          })
         | undefined)
     : undefined;
   const lossFolders =
@@ -369,9 +387,20 @@ function OperationNotes({
   const resetLosses = Array.isArray(details.forcedLoss)
     ? (details.forcedLoss as Array<{
         projectId?: string;
-        detach?: { transcripts?: string } | null;
+        detach?: (TrackLoss & { transcripts?: string }) | null;
       }>)
     : [];
+  const trackWarnings = [
+    ...((details as DetachDetails).trackWarnings ?? []),
+    ...[details.detachDetails, details.attachDetails].flatMap((group) =>
+      Object.entries((group ?? {}) as Record<string, Pick<DetachDetails, 'trackWarnings'>>).flatMap(
+        ([id, nested]) =>
+          (nested.trackWarnings ?? []).map(
+            (warning) => `${names.projects.get(id) ?? id}: ${warning}`,
+          ),
+      ),
+    ),
+  ];
   const checkWarnings = Array.isArray(details.checkWarnings)
     ? details.checkWarnings.filter((warning): warning is string => typeof warning === 'string')
     : [];
@@ -540,6 +569,13 @@ function OperationNotes({
           </p>
         </Note>
       )}
+      {trackWarnings.length > 0 && (
+        <Note label="Track warnings" title="Check your tracks">
+          {trackWarnings.map((warning, index) => (
+            <p key={index}>{warning}</p>
+          ))}
+        </Note>
+      )}
       {laneWarnings.size > 0 && (
         <Note label="VM lanes" title="Forced handoff">
           {[...laneWarnings].map((warning) => (
@@ -624,6 +660,7 @@ function OperationNotes({
             {loss.transcripts === 'remote-changes' && (
               <li>Claude and Codex transcripts changed on the VM.</li>
             )}
+            <TrackLossItems loss={loss} />
             {loss.teamLanes === 'unfinalized' && <li>Agent time may include unfinalized work.</li>}
           </ul>
         </Note>
@@ -694,6 +731,11 @@ function OperationNotes({
                   Unsynced project changes or unfinalized agent time may have been lost.
                   {item.detach?.transcripts === 'remote-changes' &&
                     ' Claude and Codex transcripts changed on the VM may have been lost.'}
+                  {item.detach?.trackWork?.length ? (
+                    <ul className="list-disc pl-5">
+                      <TrackLossItems loss={item.detach} />
+                    </ul>
+                  ) : null}
                 </li>
               ))}
             </ul>
@@ -740,10 +782,6 @@ function stepStarted(operation: RemoteOperationDto, stepId: string): boolean {
   );
 }
 
-function forceCopyStarted(operation: RemoteOperationDto): boolean {
-  return stepStarted(operation, 'force_copy');
-}
-
 /**
  * Mirrors ShareFolderOperation.assertCancellable: a running share stops accepting Cancel at the
  * end of the copy (applied in runningCancelAllowed); a failed share always accepts it.
@@ -759,7 +797,7 @@ function shareCopied(operation: RemoteOperationDto): boolean {
 function cancelAllowed(operation: RemoteOperationDto, recovery: RecoveryAction[] | null): boolean {
   // No server code runs a Git switch any more; its row is history.
   if (operation.kind === 'git_owner') return false;
-  if (operation.kind === 'force_sync' && forceCopyStarted(operation)) return false;
+  if (operation.kind === 'force_sync' && forceSyncCopyBlocksCancel(operation)) return false;
   if (operation.state === 'failed') return recovery ? recovery.includes('cancel') : true;
   if (operation.state === 'running') return runningCancelAllowed(operation);
   return false;
@@ -917,9 +955,11 @@ export function OperationDetail({
         </p>
       )}
 
-      {state === 'failed' && operation.kind === 'force_sync' && forceCopyStarted(operation) && (
-        <p className="text-sm">Retry, or force a disconnect from the project row.</p>
-      )}
+      {state === 'failed' &&
+        operation.kind === 'force_sync' &&
+        forceSyncCopyBlocksCancel(operation) && (
+          <p className="text-sm">Retry, or force a disconnect from the project row.</p>
+        )}
       {operation.kind === 'disconnect_all' &&
         failedStep?.error?.code === 'DOCKER_COPY_BACK_CHOICE_REQUIRED' && (
           <p className="text-sm">

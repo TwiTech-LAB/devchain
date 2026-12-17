@@ -1,6 +1,6 @@
-import { EventEmitter } from 'events';
+import { EventEmitter, getEventListeners } from 'events';
 import { PassThrough } from 'stream';
-import { spawn } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
 import { ChildProcessExecutor } from '../child-process-executor';
 import type { ExecutorResult } from '../process-executor.port';
 
@@ -46,7 +46,7 @@ class StubChild extends EventEmitter {
   }
 }
 
-describe('ChildProcessExecutor when signal delivery fails', () => {
+describe('ChildProcessExecutor process errors', () => {
   const executor = new ShortGraceExecutor();
   let child: StubChild;
 
@@ -114,6 +114,65 @@ describe('ChildProcessExecutor when signal delivery fails', () => {
     await jest.advanceTimersByTimeAsync(GRACE_MS);
     expect(child.kill.mock.calls).toEqual([['SIGTERM']]);
   });
+
+  it('returns the same failure when spawn throws synchronously', async () => {
+    jest.mocked(spawn).mockImplementationOnce(() => {
+      throw new Error('spawn failed');
+    });
+    await expect(executor.run({ argv: ['tmux', 'has-session'], mode: 'pipe' })).resolves.toEqual({
+      success: false,
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      truncated: false,
+    });
+  });
+
+  // Node can return a child with no PID or streams, then report EMFILE on the next tick.
+  it.each(['all', 'stdin', 'stdout', 'stderr'])(
+    'settles a failed start without %s pipes',
+    async (missing) => {
+      const failed = new ChildProcess();
+      const pipes = {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+      };
+      for (const [name, stream] of Object.entries(pipes)) {
+        if (missing !== 'all' && missing !== name) Object.assign(failed, { [name]: stream });
+      }
+      jest.mocked(spawn).mockReturnValueOnce(failed);
+      const { signal } = new AbortController();
+      const result = executor.run({
+        argv: ['tmux', 'load-buffer', '-'],
+        mode: 'pipe',
+        input: 'test',
+        signal,
+        timeout: TIMEOUT_MS,
+      });
+      const check = expect(result).resolves.toEqual({
+        success: false,
+        exitCode: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        truncated: false,
+      });
+      try {
+        failed.emit('error', new Error('spawn tmux EMFILE'));
+        failed.emit('close', -24);
+      } finally {
+        await check;
+      }
+      expect(failed.listenerCount('error')).toBe(0);
+      expect(failed.listenerCount('close')).toBe(0);
+      expect(getEventListeners(signal, 'abort')).toHaveLength(0);
+      expect(jest.getTimerCount()).toBe(0);
+      for (const pipe of [failed.stdin, failed.stdout, failed.stderr])
+        if (pipe) expect(pipe.destroyed).toBe(true);
+    },
+  );
 
   it('settles a spawn error before the timeout as a failure that did not time out', async () => {
     const run = start();

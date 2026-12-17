@@ -1,8 +1,12 @@
+import type { RemotePollListener } from '../ports/remote-health.port';
+import { FakeFileSyncService } from '../../file-sync/testing/fake-file-sync.service';
+import { FolderPairs } from './folder-pair';
 import type { ProjectReplicaChanges } from '@devchain/shared';
 import { resetEnvConfig } from '../../../common/config/env.config';
 import { ReplicaApplyError } from '../../../common/errors/error-types';
 import type { RemoteProjectBinding } from '../../storage/models/domain.models';
 import { RemoteHostRequestError } from '../operations/remote-host.client';
+import { RemoteRoutineScheduler, type VmRead } from './remote-routine-scheduler.service';
 import { RemoteLiveSyncService } from './remote-live-sync.service';
 import { RemoteFileSyncService } from './remote-file-sync.service';
 
@@ -57,6 +61,13 @@ describe('RemoteLiveSyncService', () => {
   let binding: RemoteProjectBinding;
   let online: boolean;
   let apiKeyRejected: boolean;
+  let versionMatches: boolean;
+  const listeners = new Set<RemotePollListener>();
+  const registerPollListener = (listener: RemotePollListener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const health = { getState: jest.fn(), registerPollListener };
   let homeEpicIds: string[];
   let bindings: { list: jest.Mock; get: jest.Mock; update: jest.Mock };
   let host: { changes: jest.Mock; exportReplica: jest.Mock };
@@ -91,7 +102,9 @@ describe('RemoteLiveSyncService', () => {
       }),
     };
     host = {
-      changes: jest.fn(async () => changes('2026-09-22T10:00:05.000Z')),
+      changes: jest.fn(async (_r: string, _p: string, { full }: { full: boolean }) =>
+        changes('2026-09-22T10:00:05.000Z', full ? { idSets: [] } : undefined),
+      ),
       exportReplica: jest.fn(async () => ({ generatedAt: '2026-09-22T10:01:00.000Z' })),
     };
     applier = { apply: jest.fn(async () => []) };
@@ -106,7 +119,14 @@ describe('RemoteLiveSyncService', () => {
         },
       })),
     };
-    const health = { getState: jest.fn(() => ({ online, apiKeyRejected })) };
+    versionMatches = true;
+    health.getState
+      .mockReset()
+      .mockImplementation((remoteId: string) =>
+        remoteId === REMOTE
+          ? { online, apiKeyRejected, versionMatches }
+          : { online: true, versionMatches: true },
+      );
     files = { tick: jest.fn(async () => undefined), forget: jest.fn() };
     service = new RemoteLiveSyncService(
       health as never,
@@ -115,11 +135,13 @@ describe('RemoteLiveSyncService', () => {
       applier as never,
       builder as never,
       files as never,
+      new RemoteRoutineScheduler(),
     );
   });
 
   afterEach(async () => {
     await service.onApplicationShutdown();
+    listeners.clear();
     jest.useRealTimers();
     delete process.env.REMOTES_SYNC_INTERVAL_MS;
     delete process.env.REMOTES_RECONCILE_INTERVAL_MS;
@@ -144,7 +166,10 @@ describe('RemoteLiveSyncService', () => {
       const index = { refreshIndexFromHead: jest.fn() };
       for (let boot = 0; boot < 2; boot++) {
         await service.onApplicationShutdown();
-        const health = { getState: () => ({ online: true, versionMatches: true }) };
+        const health = {
+          getState: () => ({ online: true, versionMatches: true }),
+          registerPollListener,
+        };
         const upkeep = new RemoteFileSyncService(
           fileBoundary as never,
           host as never,
@@ -169,6 +194,7 @@ describe('RemoteLiveSyncService', () => {
           applier as never,
           builder as never,
           upkeep,
+          new RemoteRoutineScheduler(),
         );
         await service.onApplicationBootstrap();
         await service.syncNow(PROJECT);
@@ -279,6 +305,248 @@ describe('RemoteLiveSyncService', () => {
     expect(applier.apply).not.toHaveBeenCalled();
   });
 
+  function notifyLoss() {
+    for (const listener of listeners) listener.lost(REMOTE);
+  }
+
+  function outage() {
+    online = false;
+    notifyLoss();
+    online = true;
+    for (const listener of listeners) listener.polled(REMOTE);
+  }
+
+  const fullFlags = () => host.changes.mock.calls.map(([, , options]) => options.full);
+
+  it.each(['offline', 'rejected', 'unknown'] as const)(
+    'remembers %s initial health before the first slot or bootstrap',
+    async (state) => {
+      online = state === 'rejected';
+      apiKeyRejected = state === 'rejected';
+      if (state === 'unknown') health.getState.mockReturnValueOnce(undefined);
+      service.start(PROJECT, REMOTE);
+      online = true;
+      apiKeyRejected = false;
+      await service.syncNow(PROJECT);
+      await service.pullNow(PROJECT);
+      expect(fullFlags()).toEqual([true, false]);
+    },
+  );
+
+  it('keeps the listener synchronous and conservative if cached health cannot be read', async () => {
+    service.start(PROJECT, REMOTE);
+    health.getState.mockImplementationOnce(() => {
+      throw new Error('cache unavailable');
+    });
+    notifyLoss();
+    expect(bindings.get).not.toHaveBeenCalled();
+    expect(host.changes).not.toHaveBeenCalled();
+    expect(bindings.update).not.toHaveBeenCalled();
+    await service.syncNow(PROJECT);
+    await service.syncNow(PROJECT);
+    expect(fullFlags()).toEqual([true, false]);
+  });
+
+  it('keeps an ID reconciliation due if the host omitted complete IDs', async () => {
+    service.start(PROJECT, REMOTE);
+    await service.syncNow(PROJECT);
+    outage();
+    host.changes.mockResolvedValueOnce(changes('2026-09-22T10:00:06.000Z'));
+    await service.syncNow(PROJECT);
+    await service.syncNow(PROJECT);
+    await service.syncNow(PROJECT);
+    expect(fullFlags()).toEqual([false, true, true, false]);
+    expect(binding.hostCursor).toBe('2026-09-22T10:00:05.000Z');
+  });
+
+  it('ignores repeated version-only loss and unregisters at shutdown', async () => {
+    service.start(PROJECT, REMOTE);
+    await service.onApplicationBootstrap();
+    expect(listeners.size).toBe(1);
+    await service.syncNow(PROJECT);
+    versionMatches = false;
+    notifyLoss();
+    notifyLoss();
+    await service.pullNow(PROJECT);
+    notifyLoss();
+    await service.pullNow(PROJECT);
+    expect(fullFlags()).toEqual([true, false, false]);
+    await service.onApplicationShutdown();
+    expect(listeners.size).toBe(0);
+  });
+
+  it('retires the missed outage when the same project starts a new lifetime on the same VM', async () => {
+    service.start(PROJECT, REMOTE);
+    outage();
+    await service.stop(PROJECT);
+    service.start(PROJECT, REMOTE);
+    await service.syncNow(PROJECT);
+    expect(fullFlags()).toEqual([false]);
+  });
+
+  it.each(['offline', 'key rejection'])(
+    'observes 20 seconds of %s behind saturated reads at the default cadence',
+    async (reason) => {
+      jest.useFakeTimers().setSystemTime(0);
+      await service.onApplicationShutdown();
+      process.env.REMOTES_SYNC_INTERVAL_MS = '5000';
+      resetEnvConfig();
+      service = new RemoteLiveSyncService(
+        health as never,
+        bindings as never,
+        host as never,
+        applier as never,
+        builder as never,
+        files as never,
+        new RemoteRoutineScheduler(),
+      );
+      const projects = Array.from({ length: 16 }, (_, i) => 'p' + i);
+      const gate = deferred();
+      bindings.get.mockImplementation(async (projectId: string) => ({
+        ...binding,
+        projectId,
+        remoteId: projectId.startsWith('healthy') ? 'other' : REMOTE,
+      }));
+      const calls: string[] = [];
+      host.changes.mockImplementation(
+        async (remoteId: string, id: string, { full }: { full: boolean }) => {
+          if (remoteId === REMOTE && calls.length < 3) {
+            calls.push(id);
+            await gate.promise;
+          }
+          return changes('2026-09-22T10:00:05.000Z', full ? { idSets: [] } : undefined);
+        },
+      );
+      for (const id of projects) {
+        service.start(id, REMOTE);
+        service.start('healthy' + id, 'other');
+      }
+      const attempts = (id: string) =>
+        host.changes.mock.calls.filter(([, p]) => p === id).map(([, , options]) => options.full);
+      try {
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(calls).toHaveLength(3);
+        online = reason !== 'offline';
+        apiKeyRejected = reason === 'key rejection';
+        notifyLoss();
+        notifyLoss();
+        await jest.advanceTimersByTimeAsync(20000);
+        expect(host.changes.mock.calls.filter(([r]) => r === REMOTE)).toHaveLength(3);
+        online = true;
+        apiKeyRejected = false;
+        for (const listener of listeners) listener.polled(REMOTE);
+      } finally {
+        gate.resolve();
+      }
+      await jest.advanceTimersByTimeAsync(10000);
+      for (const id of projects) {
+        const held = calls.includes(id) ? 1 : 0;
+        expect(attempts(id).slice(held, held + 2)).toEqual([true, false]);
+        expect(attempts('healthy' + id)).toEqual(Array(7).fill(false));
+      }
+    },
+  );
+
+  it.each(['binding', 'upkeep'])(
+    'captures an outage during %s preparation at the first changes dispatch',
+    async (boundary) => {
+      const gate = deferred(),
+        started = deferred();
+      const held = async () => {
+        started.resolve();
+        await gate.promise;
+        return binding;
+      };
+      if (boundary === 'binding') bindings.get.mockImplementationOnce(held);
+      else files.tick.mockImplementationOnce(held);
+      service.start(PROJECT, REMOTE);
+      const first = service.syncNow(PROJECT);
+      await started.promise;
+      outage();
+      expect(host.changes).not.toHaveBeenCalled();
+      gate.resolve();
+      await first;
+      await service.pullNow(PROJECT);
+      expect(fullFlags()).toEqual([true, false]);
+    },
+  );
+
+  it.each([
+    'incremental',
+    'full',
+    'apply',
+    'cursor',
+    'ID check',
+    'export',
+    'snapshot apply',
+    'snapshot cursor',
+  ] as const)('preserves a newer reconciliation request across an older %s', async (boundary) => {
+    const snapshot = boundary === 'export' || boundary.startsWith('snapshot');
+    if (snapshot) binding.syncError = 'retry';
+    service.start(PROJECT, REMOTE);
+    if (boundary === 'ID check') {
+      await service.syncNow(PROJECT);
+      host.changes.mockClear();
+      applier.apply.mockClear();
+      bindings.update.mockClear();
+    }
+    if (boundary !== 'incremental') outage();
+    if (boundary === 'ID check') service.start(PROJECT, REMOTE, { full: true });
+    const entered = deferred(),
+      gate = deferred();
+    const hold = async () => {
+      entered.resolve();
+      await gate.promise;
+    };
+    if (boundary === 'incremental' || boundary === 'full')
+      host.changes.mockImplementationOnce(async () => {
+        await hold();
+        return changes('2026-09-22T10:00:05.000Z', { epics: 1, idSets: [] });
+      });
+    if (boundary === 'apply' || boundary === 'snapshot apply')
+      applier.apply.mockImplementationOnce(async () => {
+        await hold();
+        return [];
+      });
+    if (boundary === 'cursor' || boundary === 'snapshot cursor') {
+      const update = bindings.update.getMockImplementation()!;
+      bindings.update.mockImplementationOnce(async (...args) => {
+        await hold();
+        return update(...args);
+      });
+    }
+    if (boundary === 'ID check') {
+      const build = builder.build.getMockImplementation()!;
+      builder.build.mockImplementationOnce(async () => {
+        await hold();
+        return build();
+      });
+    }
+    if (boundary === 'export')
+      host.exportReplica.mockImplementationOnce(async () => {
+        await hold();
+        return { generatedAt: '2026-09-22T10:01:00.000Z' };
+      });
+    const old = service.syncNow(PROJECT);
+    await entered.promise;
+    if (['full', 'cursor', 'snapshot apply'].includes(boundary))
+      service.start(PROJECT, REMOTE, { full: true });
+    else outage();
+    gate.resolve();
+    await old;
+    if (boundary === 'ID check') {
+      expect(applier.apply).not.toHaveBeenCalled();
+      expect(bindings.update).not.toHaveBeenCalled();
+    }
+    await service.pullNow(PROJECT);
+    await service.syncNow(PROJECT);
+    expect(fullFlags()).toEqual([...(snapshot ? [] : [boundary !== 'incremental']), true, false]);
+    expect(binding.syncError).toBeNull();
+    expect(binding.hostCursor).toBe(
+      snapshot ? '2026-09-22T10:01:00.000Z' : '2026-09-22T10:00:05.000Z',
+    );
+  });
+
   it('pulls nothing while the remote is offline and reconciles fully once it is back', async () => {
     service.start(PROJECT, REMOTE);
     online = false;
@@ -315,11 +583,15 @@ describe('RemoteLiveSyncService', () => {
       }),
     );
     service.start(PROJECT, REMOTE);
+    outage();
 
     await service.syncNow(PROJECT);
 
     expect(applier.apply).not.toHaveBeenCalled();
     expect(bindings.update).not.toHaveBeenCalled();
+    await service.syncNow(PROJECT);
+    await service.syncNow(PROJECT);
+    expect(fullFlags()).toEqual([true, true, false]);
   });
 
   it('records a failed apply, re-snapshots with home env kept, then clears the failure', async () => {
@@ -348,7 +620,23 @@ describe('RemoteLiveSyncService', () => {
     expect(binding.syncError).toBeNull();
   });
 
+  it('uses the full requirement at recovery export when a loss follows failed apply', async () => {
+    service.start(PROJECT, REMOTE);
+    applier.apply.mockRejectedValueOnce(new ReplicaApplyError('epics', 'epic-0', 'conflict'));
+    const update = bindings.update.getMockImplementation()!;
+    bindings.update.mockImplementationOnce(async (...args) => {
+      outage();
+      return update(...args);
+    });
+    await service.syncNow(PROJECT);
+    expect(host.exportReplica).toHaveBeenCalledTimes(1);
+    expect(binding.syncError).toBeNull();
+    await service.syncNow(PROJECT);
+    expect(fullFlags()).toEqual([false, false]);
+  });
+
   it('keeps the failure and waits a reconcile interval before retrying a failed re-snapshot', async () => {
+    jest.useFakeTimers();
     host.changes.mockResolvedValueOnce(changes('2026-09-22T10:00:05.000Z', { epics: 1 }));
     applier.apply.mockRejectedValueOnce(new ReplicaApplyError('epics', 'epic-0', 'boom'));
     host.exportReplica.mockRejectedValueOnce(new Error('export failed'));
@@ -360,6 +648,15 @@ describe('RemoteLiveSyncService', () => {
     expect(binding.syncError).toBe('Replica apply failed at epics row epic-0: boom');
     expect(host.exportReplica).toHaveBeenCalledTimes(1);
     expect(host.changes).toHaveBeenCalledTimes(1);
+    expect(binding.hostCursor).toBe('2026-09-22T10:00:00.000Z');
+    outage();
+    jest.setSystemTime(Date.now() + 60_000);
+    await service.syncNow(PROJECT);
+    expect(host.exportReplica).toHaveBeenCalledTimes(2);
+    expect(binding.syncError).toBeNull();
+    expect(binding.hostCursor).toBe('2026-09-22T10:01:00.000Z');
+    await service.syncNow(PROJECT);
+    expect(fullFlags()).toEqual([false, false]);
   });
 
   it('resumes a persisted failure with a re-snapshot after a restart, not an incremental pull', async () => {
@@ -375,6 +672,410 @@ describe('RemoteLiveSyncService', () => {
       { syncError: null, hostCursor: '2026-09-22T10:01:00.000Z' },
     ]);
     expect(binding.syncError).toBeNull();
+  });
+
+  it.each([true, false])(
+    'completes multi-read turns under sustained 200 ms jitter (ownership registered first: %s)',
+    async (first) => {
+      jest.useFakeTimers().setSystemTime(0);
+      const interval = 5000;
+      process.env.REMOTES_SYNC_INTERVAL_MS = String(interval);
+      resetEnvConfig();
+      const scheduler = new RemoteRoutineScheduler();
+      const targets = Array.from({ length: 16 }, (_, i) => 'p' + i);
+      const complete = new Map<string, number>();
+      const last = new Map<string, number>();
+      let peak = 0,
+        peakSync = 0,
+        sync = 0,
+        active = 0,
+        calls = 0,
+        gap = 0;
+      const finish = (key: string) => {
+        if (!key.startsWith('file')) gap = Math.max(gap, Date.now() - (last.get(key) ?? 0));
+        last.set(key, Date.now());
+        complete.set(key, (complete.get(key) ?? 0) + 1);
+      };
+      const vm = async (ownership = false) => {
+        peak = Math.max(peak, ++active);
+        if (!ownership) peakSync = Math.max(peakSync, ++sync);
+        await new Promise((resolve) => setTimeout(resolve, 188 + ((calls++ * 13) % 25)));
+        active--;
+        if (!ownership) sync--;
+      };
+      const register = () =>
+        scheduler.registerOwnership(interval, async ({ read, projectId }) => {
+          await read(() => vm(true));
+          finish('git' + projectId);
+        });
+      if (first) register();
+      bindings.get.mockImplementation(async (projectId: string) => ({ ...binding, projectId }));
+      const home = new FakeFileSyncService();
+      const peer = new FakeFileSyncService();
+      await home.addPeer(peer.device());
+      for (const id of targets) {
+        home.gitProjects.add(id);
+        for (const kind of ['code', 'git'] as const) {
+          await home.ensureFolder({
+            projectId: id,
+            kind,
+            type: kind === 'code' ? 'sendreceive' : 'receiveonly',
+            peerDeviceId: peer.deviceId,
+            ignores: [],
+          });
+          await peer.ensureFolder({
+            projectId: id,
+            kind,
+            type: kind === 'code' ? 'sendreceive' : 'sendonly',
+            peerDeviceId: home.deviceId,
+            ignores: [],
+          });
+        }
+      }
+      const folders = home.projectFolders.bind(home);
+      home.projectFolders = async (id) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return folders(id);
+      };
+      const client = {
+        ...host,
+        gitCoordinatorStatus: async () => {
+          await vm();
+          return {
+            owner: 'vm',
+            generation: 0,
+            homeWrites: {},
+            vmHolds: {},
+            transition: null,
+            worktreeBranches: [],
+          };
+        },
+        syncDevice: async () => {
+          await vm();
+          return peer.device();
+        },
+        syncFolderIgnores: async (_r: string, id: string) => {
+          await vm();
+          return peer.installedIgnores(id);
+        },
+        syncFolderConfiguration: async (_r: string, id: string) => {
+          await vm();
+          return peer.folderConfiguration(id);
+        },
+        syncStatus: async (_r: string, ...args: Parameters<typeof peer.status>) => {
+          await vm();
+          return peer.status(...args);
+        },
+        syncPeer: async () => new Promise((resolve) => setTimeout(resolve, 200)),
+        syncFolders: (_r: string, req: Parameters<typeof peer.ensureFolder>[0]) =>
+          peer.ensureFolder(req),
+        syncFolderType: (_r: string, ...args: Parameters<typeof peer.updateFolder>) =>
+          peer.updateFolder(...args),
+        syncScan: (_r: string, id: string) => peer.rescan(id),
+      };
+      const owners = {
+        get: () => 'vm',
+        revision: () => 0,
+        verdict: () => 'in_sync',
+        fence: () => ({ expectedGeneration: 0, transitionId: null }),
+      };
+      const health = {
+        getState: () => ({ online: true, versionMatches: true }),
+        registerPollListener,
+      };
+      const upkeep = new RemoteFileSyncService(
+        home as never,
+        client as never,
+        bindings as never,
+        health as never,
+        { get: () => [] } as never,
+        {
+          headReflogSignature: async () => null,
+          mirroredHead: async (id: string) => {
+            finish('file' + id);
+            return null;
+          },
+        } as never,
+        { install: async () => null } as never,
+        { listRemoteOperations: async () => [] } as never,
+        { get: () => ({ enabled: false }) } as never,
+        {} as never,
+        owners as never,
+        {} as never,
+        { evaluate: async () => [] } as never,
+        {} as never,
+        new FolderPairs(home as never, client as never, owners as never),
+      );
+      service = new RemoteLiveSyncService(
+        health as never,
+        bindings as never,
+        host as never,
+        applier as never,
+        builder as never,
+        upkeep,
+        scheduler,
+      );
+      host.changes.mockImplementation(async (_remote: string, id: string) => {
+        await vm();
+        finish('pull' + id);
+        return changes('2026-09-22T10:00:05.000Z');
+      });
+      for (const id of targets.slice(0, 12)) service.start(id, REMOTE);
+      if (!first) register();
+      for (const id of targets.slice(12)) service.start(id, REMOTE);
+      try {
+        await jest.advanceTimersByTimeAsync(8 * interval);
+        for (const id of targets)
+          expect(upkeep.upkeepState(id)).toMatchObject({ done: true, problem: null });
+        await jest.advanceTimersByTimeAsync(112 * interval);
+        expect(peak).toBeLessThanOrEqual(4);
+        expect(peakSync).toBeLessThanOrEqual(3);
+        for (const id of targets)
+          for (const op of ['file', 'pull', 'git']) {
+            expect(complete.get(op + id) ?? 0).toBeGreaterThanOrEqual(60);
+            expect(Date.now() - (last.get(op + id) ?? 0)).toBeLessThanOrEqual(2 * interval);
+          }
+        expect(gap).toBeLessThanOrEqual(2 * interval);
+      } finally {
+        const stop = service.onApplicationShutdown();
+        await jest.advanceTimersByTimeAsync(1000);
+        await stop;
+      }
+    },
+    30000,
+  );
+
+  it('keeps denied file work eligible after a joined replica and waits outside the exclusive queue', async () => {
+    const start = deferred();
+    const scan = deferred();
+    const exclusive = deferred();
+    const events: string[] = [];
+    const gate = deferred();
+    files.tick.mockImplementation(
+      async (id: string, _r: string, _active: unknown, _signal: unknown, read: VmRead) => {
+        if (id !== PROJECT) return;
+        await read(async () => {
+          events.push('status');
+        });
+        start.resolve();
+        await scan.promise;
+        await read(async () => {
+          events.push('maintained');
+        });
+      },
+    );
+    jest.useFakeTimers().setSystemTime(0);
+    bindings.get.mockImplementation(async (projectId: string) => ({ ...binding, projectId }));
+    host.changes.mockImplementation(async (_remote: string, id: string) => {
+      if (id !== PROJECT && id !== 'other') await gate.promise;
+      events.push(id);
+      return changes('2026-09-22T10:00:05.000Z');
+    });
+    for (const id of ['one', 'two', PROJECT, 'three']) service.start(id, REMOTE);
+    await jest.advanceTimersByTimeAsync(1000);
+    await start.promise;
+    try {
+      const joined = service.syncNow(PROJECT);
+      scan.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(events).toEqual(['status', PROJECT]);
+      await joined;
+      const save = service.runExclusive(PROJECT, () => exclusive.promise);
+      service.start('other', REMOTE);
+      gate.resolve();
+      await jest.advanceTimersByTimeAsync(180);
+      expect(events).toContain('other');
+      expect(events).not.toContain('maintained');
+      exclusive.resolve();
+      await save;
+      await jest.advanceTimersByTimeAsync(20);
+      expect(events.filter((e) => e === 'maintained')).toHaveLength(1);
+      expect(events.filter((e) => e === PROJECT)).toHaveLength(1);
+    } finally {
+      gate.resolve();
+      scan.resolve();
+      exclusive.resolve();
+    }
+  });
+
+  async function saturate(projects = [PROJECT, 'snapshot', 'second', 'third']) {
+    jest.useFakeTimers().setSystemTime(0);
+    const gate = deferred();
+    bindings.get.mockImplementation(async (projectId: string) => ({
+      ...binding,
+      projectId,
+      syncError: projectId === 'snapshot' ? 'failed' : null,
+    }));
+    host.exportReplica.mockImplementation(async () => {
+      await gate.promise;
+      return { generatedAt: '2026-09-22T10:01:00.000Z' };
+    });
+    host.changes.mockImplementation(async (_: string, projectId: string) => {
+      if (projectId !== PROJECT) await gate.promise;
+      return changes('2026-09-22T10:00:05.000Z');
+    });
+    for (const id of projects) service.start(id, REMOTE);
+    await jest.advanceTimersByTimeAsync(1000);
+    return gate;
+  }
+
+  it.each([
+    { join: false, outcome: 'yields the queue and resumes when capacity returns' },
+    { join: true, outcome: 'serves both syncNow callers before capacity returns' },
+  ])('when reads fill during upkeep, $outcome', async ({ join }) => {
+    const scan = deferred();
+    const replica = deferred();
+    files.tick.mockImplementationOnce(() => scan.promise);
+    const gate = await saturate(['second', 'snapshot', PROJECT, 'third']);
+    let synced = 0;
+    let saved = false;
+    const projectReads = () => host.changes.mock.calls.filter(([, id]) => id === PROJECT);
+    try {
+      expect(files.tick.mock.calls[0][0]).toBe(PROJECT);
+      expect(host.changes).toHaveBeenCalledTimes(2);
+      expect(host.exportReplica).toHaveBeenCalledTimes(1);
+      host.changes.mockImplementationOnce(async () => {
+        await replica.promise;
+        return changes('2026-09-22T10:00:05.000Z');
+      });
+      const callers = join
+        ? [1, 2].map(async () => {
+            await service.syncNow(PROJECT);
+            synced++;
+          })
+        : [];
+      outage();
+      scan.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+      const save = service.runExclusive(PROJECT, async () => {
+        saved = true;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(projectReads()).toHaveLength(join ? 1 : 0);
+      expect(synced).toBe(0);
+      expect(saved).toBe(!join);
+      replica.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(synced).toBe(callers.length);
+      expect(saved).toBe(true);
+      await Promise.all([...callers, save]);
+    } finally {
+      scan.resolve();
+      replica.resolve();
+      gate.resolve();
+    }
+    await jest.advanceTimersByTimeAsync(0);
+    expect(projectReads()).toHaveLength(1);
+    expect(projectReads()[0][2].full).toBe(true);
+    expect(files.tick).toHaveBeenCalledTimes(4);
+  });
+
+  it('queues an explicit refresh behind an exclusive save even if the routine turn is still waiting', async () => {
+    const gate = await saturate();
+    const exclusive = deferred();
+    try {
+      const save = service.runExclusive(PROJECT, () => exclusive.promise);
+      const joined = [service.syncNow(PROJECT), service.syncNow(PROJECT)];
+      await jest.advanceTimersByTimeAsync(0);
+      expect(host.changes.mock.calls.filter(([, id]) => id === PROJECT)).toHaveLength(0);
+      exclusive.resolve();
+      await Promise.all([save, ...joined]);
+      expect(host.changes.mock.calls.filter(([, id]) => id === PROJECT)).toHaveLength(1);
+    } finally {
+      exclusive.resolve();
+      gate.resolve();
+    }
+    await jest.advanceTimersByTimeAsync(1);
+    expect(host.changes.mock.calls.filter(([, id]) => id === PROJECT)).toHaveLength(1);
+  });
+
+  it('leaves explicit pulls and exclusive work free while a routine pull waits and skips a now busy project', async () => {
+    const gate = await saturate();
+    const exclusive = deferred();
+    const events: string[] = [];
+    try {
+      expect(files.tick).toHaveBeenCalledTimes(3);
+      expect(host.exportReplica).toHaveBeenCalledTimes(1);
+      const sync = service.syncNow(PROJECT);
+      await jest.advanceTimersByTimeAsync(0);
+      const pull = service.pullNow(PROJECT);
+      const save = service.runExclusive(PROJECT, async () => {
+        events.push('saving');
+        await exclusive.promise;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(events).toEqual(['saving']);
+      expect(host.changes.mock.calls.filter(([, id]) => id === PROJECT)).toHaveLength(2);
+      gate.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+      exclusive.resolve();
+      await Promise.all([sync, pull, save]);
+      expect(files.tick).toHaveBeenCalledTimes(5);
+    } finally {
+      gate.resolve();
+      exclusive.resolve();
+    }
+  });
+
+  it.each(['stop and reattach', 'replace', 'shutdown'])(
+    'drops pending pulls on %s',
+    async (action) => {
+      const gate = await saturate();
+      let shutdown: Promise<void> | undefined;
+      try {
+        if (action === 'shutdown') shutdown = service.onApplicationShutdown();
+        else if (action === 'replace') service.start(PROJECT, 'new-vm');
+        else {
+          await service.stop(PROJECT);
+          service.start(PROJECT, REMOTE);
+        }
+      } finally {
+        gate.resolve();
+      }
+      await shutdown;
+      await jest.advanceTimersByTimeAsync(0);
+      expect(files.tick).toHaveBeenCalledTimes(3);
+      if (action === 'stop and reattach') {
+        await service.pullNow(PROJECT);
+        expect(host.changes.mock.calls.filter(([, id]) => id === PROJECT)).toHaveLength(1);
+      }
+    },
+  );
+
+  it('rechecks the binding and active queue after admission before starting file upkeep', async () => {
+    jest.useFakeTimers();
+    const gate = deferred();
+    bindings.get.mockImplementationOnce(async () => {
+      await gate.promise;
+      return binding;
+    });
+    service.start(PROJECT, REMOTE);
+    await jest.advanceTimersByTimeAsync(1000);
+    const save = service.runExclusive(PROJECT, async () => gate.promise);
+    gate.resolve();
+    await save;
+    binding.state = 'detaching';
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(files.tick).not.toHaveBeenCalled();
+  });
+
+  it('rejects the old replica after an immediate reattach to the same VM', async () => {
+    jest.useFakeTimers();
+    const gate = deferred();
+    host.changes.mockImplementationOnce(async () => {
+      await gate.promise;
+      return changes('2026-09-22T10:01:00.000Z', { epics: 1 });
+    });
+    service.start(PROJECT, REMOTE);
+    await jest.advanceTimersByTimeAsync(1000);
+    const stop = service.stop(PROJECT);
+    service.start(PROJECT, REMOTE);
+    gate.resolve();
+    await stop;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(host.changes).toHaveBeenCalledTimes(2);
+    expect(applier.apply).toHaveBeenCalledTimes(1);
+    expect(binding.hostCursor).toBe('2026-09-22T10:00:05.000Z');
   });
 
   it('runs one pull per project at a time', async () => {

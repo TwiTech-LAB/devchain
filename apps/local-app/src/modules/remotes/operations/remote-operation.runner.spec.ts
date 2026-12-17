@@ -395,9 +395,12 @@ describe('RemoteOperationRunner', () => {
     expect(skipped.run).not.toHaveBeenCalled();
   });
 
-  it('resumes a running operation at startup from its in-flight step', async () => {
+  it('resumes the in-flight step and only adds new steps ahead of it at startup', async () => {
     const steps = [step('one'), step('two'), step('three')];
-    const runner = runnerFor(definition(steps));
+    const past = { ...step('past'), backfillAfter: 'one' };
+    const next = { ...step('next'), backfillAfter: 'two' };
+    const skipped = { ...step('skipped', undefined, () => true), backfillAfter: 'three' };
+    const runner = runnerFor(definition([steps[0], past, steps[1], next, steps[2], skipped]));
     storage.rows.set('op-9', {
       id: 'op-9',
       kind: 'attach',
@@ -427,7 +430,18 @@ describe('RemoteOperationRunner', () => {
     expect(steps[0].run).not.toHaveBeenCalled();
     expect(steps[1].run).toHaveBeenCalledTimes(1);
     expect(steps[2].run).toHaveBeenCalledTimes(1);
-    expect((await storage.getRemoteOperation('op-9')).state).toBe('done');
+    expect(past.run).not.toHaveBeenCalled();
+    expect(next.run).toHaveBeenCalledTimes(1);
+    expect(skipped.run).not.toHaveBeenCalled();
+    const done = await storage.getRemoteOperation('op-9');
+    expect(done.state).toBe('done');
+    expect(done.steps.map(({ id, state }) => [id, state])).toEqual([
+      ['one', 'done'],
+      ['two', 'done'],
+      ['next', 'done'],
+      ['three', 'done'],
+      ['skipped', 'skipped'],
+    ]);
   });
 
   it('resumes the other operations at startup when one row cannot be prepared', async () => {

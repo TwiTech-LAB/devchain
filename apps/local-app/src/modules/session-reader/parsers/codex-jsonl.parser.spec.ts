@@ -252,6 +252,65 @@ function contextCompacted(ts = '2026-02-24T10:01:00.000Z'): object {
 // ---------------------------------------------------------------------------
 
 describe('CodexJsonlParser', () => {
+  // The parser sees the original event types, before summaries and calls are folded.
+  it.each([
+    ['public heading', reasoning('**Checking    the build**'), 'Checking the build'],
+    ['long heading', reasoning('**' + 'a'.repeat(79) + '📄extra**'), 'a'.repeat(79) + '📄'],
+    [
+      'malformed summary and raw content',
+      {
+        type: 'response_item',
+        payload: {
+          type: 'reasoning',
+          summary: [null, { type: 'summary_text', text: 10 }],
+          raw_content: '**Private**',
+        },
+      },
+      undefined,
+    ],
+    ['summary prose', reasoning('Private summary with **bold** text'), undefined],
+    ['inline bold text', reasoning('**A detail** about private data'), undefined],
+    ['assistant text', assistantMessage('**Not a heading**'), undefined],
+    ['function call', functionCall('1', 'read_file', { path: '/private' }), 'Reading files'],
+    [
+      'custom patch',
+      {
+        type: 'response_item',
+        payload: { type: 'custom_tool_call', name: 'apply_patch', input: 'private' },
+      },
+      'Editing files',
+    ],
+    [
+      'web search',
+      { type: 'response_item', payload: { type: 'web_search_call', action: { query: 'private' } } },
+      'Searching the web',
+    ],
+    [
+      'unknown tool',
+      { type: 'response_item', payload: { type: 'custom_tool_call', name: 'private' } },
+      'Using a tool',
+    ],
+    [
+      'MCP result',
+      {
+        type: 'event_msg',
+        payload: { type: 'item_completed', item: { type: 'McpToolCall', tool: 'private' } },
+      },
+      'Using a tool',
+    ],
+    [
+      'file change',
+      {
+        type: 'event_msg',
+        payload: { type: 'item_completed', item: { type: 'FileChange', changes: 'private' } },
+      },
+      'Editing files',
+    ],
+  ] as const)('uses only status data for %s', async (_name, entry, expected) => {
+    const result = await parseCodexJsonl(tmpFile([taskStarted(), entry]));
+    expect(result.endTokenSnapshot.activity?.title).toBe(expected);
+  });
+
   it('parses session metadata and extracts session ID', async () => {
     const file = tmpFile([sessionMeta('my-session-uuid'), turnContext()]);
     const result = await parseCodexJsonl(file);
@@ -1333,6 +1392,7 @@ describe('CodexJsonlParser', () => {
     });
 
     it('returns a warning when oversized lines are skipped', async () => {
+      mockLoggerWarn.mockClear();
       const hugeText = 'X'.repeat(11 * 1024 * 1024);
       const lines = [
         sessionMeta(),
@@ -1350,6 +1410,12 @@ describe('CodexJsonlParser', () => {
       expect(result.warnings).toBeDefined();
       expect(result.warnings).toHaveLength(1);
       expect(result.warnings![0]).toMatch(/Skipped 1 oversized line/);
+
+      await parseCodexJsonl(filePath, { byteOffset: result.bytesRead });
+      expect(mockLoggerWarn.mock.calls.map(([metadata]) => metadata)).toEqual([
+        { filePath, lineBytes: expect.any(Number), byteOffset: expect.any(Number) },
+        { filePath, lineBytes: expect.any(Number) },
+      ]);
     });
   });
 

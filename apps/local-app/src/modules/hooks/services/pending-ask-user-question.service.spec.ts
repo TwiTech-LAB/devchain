@@ -41,7 +41,7 @@ describe('PendingAskUserQuestionService', () => {
   });
 
   it('stores and retrieves a pending entry by session', () => {
-    const entry = service.set(input());
+    const entry = service.set(input())!;
     expect(entry.status).toBe('pending');
     expect(entry.expiresAt).toBe(1000 + PENDING_ASK_QUESTION_TTL_MS);
 
@@ -59,13 +59,18 @@ describe('PendingAskUserQuestionService', () => {
     expect(service.getBySession(SESSION_B, 2000).map((e) => e.toolUseId)).toEqual(['b']);
   });
 
-  it('clears a single entry by toolUseId', () => {
+  it('ignores late closes and duplicate opens when a replacement supersedes a missed close', () => {
     service.set(input({ toolUseId: 'a' }));
     service.set(input({ toolUseId: 'b' }));
 
-    expect(service.clearByToolUseId(SESSION_A, 'a')).toBe(true);
+    service.set(input({ toolUseId: 'a' }));
+    expect(service.find(SESSION_A, 'a')).toBeUndefined();
+    expect(service.clearByToolUseId(SESSION_A, 'a')).toBe(false);
     expect(service.getBySession(SESSION_A, 2000).map((e) => e.toolUseId)).toEqual(['b']);
-    // clearing a missing key is a no-op
+    expect(service.clearByToolUseId(SESSION_A, 'b')).toBe(true);
+    expect(service.getBySession(SESSION_A, 2000)).toEqual([]);
+    expect(service.hasPendingQuestion(SESSION_A)).toBe(false);
+    expect(service.oldestPendingAgeMs(new Set([SESSION_A]), 2000)).toBeNull();
     expect(service.clearByToolUseId(SESSION_A, 'missing')).toBe(false);
   });
 
@@ -74,7 +79,7 @@ describe('PendingAskUserQuestionService', () => {
     service.set(input({ toolUseId: 'b' }));
     service.set(input({ sessionId: SESSION_B, toolUseId: 'c' }));
 
-    expect(service.clearBySession(SESSION_A)).toBe(2);
+    expect(service.clearBySession(SESSION_A)).toBe(1);
     expect(service.getBySession(SESSION_A, 2000)).toHaveLength(0);
     expect(service.getBySession(SESSION_B, 2000)).toHaveLength(1);
   });
@@ -90,13 +95,13 @@ describe('PendingAskUserQuestionService', () => {
     expect(service.size()).toBe(1);
   });
 
-  it('never deletes an entry because of time, including when new ones are stored', () => {
+  it('supersedes even an expired wait when the next picker arrives', () => {
     service.set(input({ toolUseId: 'old', now: 1000 }));
     service.set(input({ toolUseId: 'new', now: 1000 + PENDING_ASK_QUESTION_TTL_MS + 5 }));
 
     const found = service.getBySession(SESSION_A, 1000 + PENDING_ASK_QUESTION_TTL_MS + 10);
     expect(found.map((e) => e.toolUseId)).toEqual(['new']);
-    expect(service.size()).toBe(2);
+    expect(service.size()).toBe(1);
   });
 
   it('reports a pending question per session until it is cleared', () => {
@@ -107,6 +112,19 @@ describe('PendingAskUserQuestionService', () => {
 
     service.clearByToolUseId(SESSION_A, 'a');
     expect(service.hasPendingQuestion(SESSION_A)).toBe(false);
+  });
+
+  // The in-memory store is sufficient to check age against a deterministic clock.
+  it('finds the oldest pending entry in the supplied sessions, including expired entries', () => {
+    service.set(input({ toolUseId: 'earlier', now: 3000 }));
+    service.set(input({ toolUseId: 'later', now: 5000 }));
+    service.set(input({ sessionId: SESSION_B, now: 1000 }));
+    const now = PENDING_ASK_QUESTION_TTL_MS + 8000;
+    const sessions = new Set([SESSION_A]);
+
+    expect(service.oldestPendingAgeMs(sessions, now)).toBe(now - 5000);
+    service.clearBySession(SESSION_A);
+    expect(service.oldestPendingAgeMs(sessions, now)).toBeNull();
   });
 
   it('clears the session on session.stopped', () => {

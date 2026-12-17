@@ -102,6 +102,7 @@ describe('Project template backup API', () => {
     },
   );
 
+  // Large team and schedule reads are covered in large-project.integration.spec.ts.
   it.each([
     {
       table: 'prompts',
@@ -132,12 +133,12 @@ describe('Project template backup API', () => {
     {
       table: 'teams',
       nameColumn: 'name',
-      count: 10001,
+      count: 2,
     },
     {
       table: 'scheduled_epics',
       nameColumn: 'name',
-      count: 10001,
+      count: 2,
       columns: 'cron_expression, timezone, enabled, title_template',
       values: "'0 0 * * *', 'UTC', 0, 'Saved scheduled epic'",
     },
@@ -222,7 +223,7 @@ describe('Project template backup API', () => {
       await linkTemplate(projectId);
       const backupId = await api.app.get(ProjectTemplateUpgradeService).createBackup(projectId);
 
-      if (table === 'statuses' || table === 'scheduled_epics') {
+      if (table === 'statuses' || table === 'teams' || table === 'scheduled_epics') {
         // A row that survives replacement would mask an omission from the backup.
         api.sqlite
           .prepare(`DELETE FROM ${table} WHERE project_id = ? AND ${nameColumn} = ?`)
@@ -274,17 +275,21 @@ describe('Project template backup API', () => {
       code: 'SETTINGS_UNREADABLE',
       details: { key: 'projectActivePresets' },
     });
-    await expect(api.storage.getAgentByName(project.id, agent.name)).resolves.toMatchObject({
-      id: agent.id,
-      description: 'Edited description',
-    });
+    await expect(api.storage.getAgentByName(project.id, agent.name, 'main')).resolves.toMatchObject(
+      {
+        id: agent.id,
+        description: 'Edited description',
+      },
+    );
     expect(templateUpgrade.getBackupInfo(backupId)).toMatchObject({ projectId: project.id });
 
     writeRawSettingValue(api.sqlite, 'projectActivePresets', '{}');
     expect((await restore(project.id, backupId)).statusCode).toBe(200);
-    await expect(api.storage.getAgentByName(project.id, agent.name)).resolves.toMatchObject({
-      description: 'Original description',
-    });
+    await expect(api.storage.getAgentByName(project.id, agent.name, 'main')).resolves.toMatchObject(
+      {
+        description: 'Original description',
+      },
+    );
     expect(templateUpgrade.getBackupInfo(backupId)).toBeNull();
   });
 
@@ -348,15 +353,10 @@ describe('Project template backup API', () => {
     return { id: referenceRowId('a', count), name: nameAt(count) };
   }
 
-  function seedProfileRows(
-    projectId: string,
-    providerId: string,
-    count: number,
-    familySlug?: string,
-  ) {
+  function seedProfileRows(projectId: string, providerId: string, count: number) {
     const insertProfile = api.sqlite.prepare(`
-      INSERT INTO agent_profiles (id, project_id, name, family_slug, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO agent_profiles (id, project_id, name, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
     `);
     const insertConfig = api.sqlite.prepare(`
       INSERT INTO profile_provider_configs (id, profile_id, provider_id, name, created_at, updated_at)
@@ -366,14 +366,7 @@ describe('Project template backup API', () => {
     api.sqlite.transaction(() => {
       for (let index = 1; index <= count; index++) {
         const id = referenceRowId('b', index);
-        insertProfile.run(
-          id,
-          projectId,
-          nameAt(index),
-          index === count ? (familySlug ?? null) : null,
-          referenceTimestamp,
-          referenceTimestamp,
-        );
+        insertProfile.run(id, projectId, nameAt(index), referenceTimestamp, referenceTimestamp);
         insertConfig.run(
           referenceRowId('c', index),
           id,
@@ -390,32 +383,6 @@ describe('Project template backup API', () => {
     };
   }
 
-  async function seedEpicRows(projectId: string, assignedAgentId: string | null = null) {
-    const count = 100001;
-    const {
-      items: [status],
-    } = await api.storage.listStatuses(projectId);
-    const insert = api.sqlite.prepare(`
-      INSERT INTO epics (id, project_id, title, status_id, agent_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    const titleAt = (index: number) => `Epic ${index}`;
-    api.sqlite.transaction(() => {
-      for (let index = 1; index <= count; index++) {
-        insert.run(
-          referenceRowId('e', index),
-          projectId,
-          titleAt(index),
-          status.id,
-          index === count ? assignedAgentId : null,
-          referenceTimestamp,
-          referenceTimestamp,
-        );
-      }
-    })();
-    return { id: referenceRowId('e', count), title: titleAt(count) };
-  }
-
   async function restoreSeededProject(projectId: string) {
     const backupId = await api.app.get(ProjectTemplateUpgradeService).createBackup(projectId);
     const response = await restore(projectId, backupId);
@@ -423,9 +390,8 @@ describe('Project template backup API', () => {
     expect({ success, message }).toMatchObject({ success: true });
   }
 
-  it('restores a team whose member and lead are agent 10,001', async () => {
-    const { project, profile, config } = await seedUpgradeProject();
-    const lead = seedAgentRows(project.id, profile.id, config.id, 10000);
+  it('restores team membership and leadership using the recreated agent ID', async () => {
+    const { project, agent: lead } = await seedUpgradeProject();
     const teams = api.app.get(TeamsService);
     await teams.createTeam({
       projectId: project.id,
@@ -436,15 +402,16 @@ describe('Project template backup API', () => {
 
     await restoreSeededProject(project.id);
 
-    const restoredLead = await api.storage.getAgentByName(project.id, lead.name);
+    const restoredLead = await api.storage.getAgentByName(project.id, lead.name, 'main');
+    expect(restoredLead.id).not.toBe(lead.id);
     const {
       items: [team],
-    } = await teams.listTeams(project.id);
+    } = await teams.listTeams(project.id, 'main');
     expect(await teams.getTeam(team.id)).toMatchObject({
       teamLeadAgentId: restoredLead.id,
       members: [{ agentId: restoredLead.id }],
     });
-  }, 120_000);
+  });
 
   it('restores a team link and config selection for profile 101', async () => {
     const { project, provider, agent } = await seedUpgradeProject();
@@ -462,7 +429,7 @@ describe('Project template backup API', () => {
 
     const {
       items: [team],
-    } = await teams.listTeams(project.id);
+    } = await teams.listTeams(project.id, 'main');
     const restored = await teams.getTeam(team.id);
     expect(restored?.profileIds).toHaveLength(1);
     const [profileId] = restored?.profileIds ?? [];
@@ -473,26 +440,39 @@ describe('Project template backup API', () => {
     });
   });
 
-  it('restores Vault access for a family that only profile 10,001 has', async () => {
-    const { project, provider } = await seedUpgradeProject();
-    const familySlug = 'boundary-family';
-    seedProfileRows(project.id, provider.id, 10000, familySlug);
+  it('restores family-specific Vault access after it was disabled', async () => {
+    const { project, profile } = await seedUpgradeProject();
+    const familySlug = 'worker-family';
+    await api.storage.updateAgentProfile(profile.id, { familySlug });
     await api.storage.setVaultFamilyAccess(project.id, {
       mode: 'families',
       familySlugs: [familySlug],
     });
+    const backupId = await api.app.get(ProjectTemplateUpgradeService).createBackup(project.id);
+    await api.storage.setVaultFamilyAccess(project.id, { mode: 'none' });
+    expect(await api.storage.listVaultFamilyAccess({ projectId: project.id })).toEqual([]);
 
-    await restoreSeededProject(project.id);
+    const response = await restore(project.id, backupId);
 
+    expect(response.json()).toMatchObject({ success: true });
     expect(await api.storage.listVaultFamilyAccess({ projectId: project.id })).toMatchObject([
       { familySlug, familyMatched: true },
     ]);
-  }, 120_000);
+  });
 
-  it('restores a schedule whose parent is epic 100,001', async () => {
+  it('recreates a deleted schedule with its original parent epic', async () => {
     const { project } = await seedUpgradeProject();
-    const parent = await seedEpicRows(project.id);
-    await api.storage.createScheduledEpic({
+    const [status] = (await api.storage.listStatuses(project.id)).items;
+    const parent = await api.storage.createEpic({
+      projectId: project.id,
+      title: 'Linked epic',
+      statusId: status.id,
+      agentId: null,
+      description: null,
+      tags: [],
+      data: null,
+    });
+    const schedule = await api.storage.createScheduledEpic({
       projectId: project.id,
       name: 'Boundary schedule',
       cronExpression: '0 0 * * *',
@@ -508,12 +488,15 @@ describe('Project template backup API', () => {
       missedRunPolicy: 'skip',
     });
 
-    await restoreSeededProject(project.id);
+    const backupId = await api.app.get(ProjectTemplateUpgradeService).createBackup(project.id);
+    await api.storage.deleteScheduledEpic(schedule.id);
+    const response = await restore(project.id, backupId);
 
+    expect(response.json()).toMatchObject({ success: true });
     expect((await api.storage.listScheduledEpics(project.id)).items).toMatchObject([
       { name: 'Boundary schedule', templateParentEpicId: parent.id },
     ]);
-  }, 120_000);
+  });
 
   it.each(['agent', 'profile'] as const)(
     'applies a preset past the first 1,000 %s rows',
@@ -617,7 +600,7 @@ describe('Project template backup API', () => {
       newVersion: targetVersion,
       warnings: [{ effect: 'providerModels', message: expect.any(String) }],
     });
-    expect((await api.storage.listAgents(project.id)).items).toEqual([]);
+    expect((await api.storage.listAgents(project.id, 'main')).items).toEqual([]);
     expect(service.getProjectBackups(project.id)).toEqual([]);
     expect(restoreBackup).not.toHaveBeenCalled();
   });
@@ -970,7 +953,7 @@ describe('Project template backup API', () => {
           expect(result.json()).toMatchObject({ success: true, newVersion: targetVersion });
           const {
             items: [worker],
-          } = await api.storage.listAgents(project.id);
+          } = await api.storage.listAgents(project.id, 'main');
           expect(await api.storage.getProfileProviderConfig(worker.providerConfigId)).toMatchObject(
             {
               name: 'Standard',
@@ -1041,7 +1024,7 @@ describe('Project template backup API', () => {
         expect((await api.storage.listAgentProfiles({ projectId: project.id })).items).toEqual([
           profile,
         ]);
-        expect((await api.storage.listAgents(project.id)).items).toEqual([agent]);
+        expect((await api.storage.listAgents(project.id, 'main')).items).toEqual([agent]);
         expect(api.app.get(SettingsService).getProjectTemplateMetadata(project.id)).toMatchObject({
           installedVersion: '1.0.0',
         });
@@ -1091,18 +1074,53 @@ describe('Project template backup API', () => {
 
     const controls = { preserveTeamSetup: {}, selectedProviderNames: ['codex'] };
 
-    it('remaps the assignment of epic 100,001 during a Keep upgrade', async () => {
-      const { project, agent } = await seedKeepProject('codex');
-      const epic = await seedEpicRows(project.id, agent.id);
+    it('links a schedule and remaps the assignment of epic 100,001 during a Keep upgrade', async () => {
+      const count = 100_001;
+      const { project, agent, profile } = await seedUpgradeProject();
+      const [status] = (await api.storage.listStatuses(project.id)).items;
+      const insert = api.sqlite.prepare(`
+        WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < @count)
+        INSERT INTO epics (id, project_id, title, status_id, created_at, updated_at)
+        SELECT printf('e0000000-0000-4000-8000-%012d', i), @projectId, 'Epic ' || i, @statusId,
+               @timestamp, @timestamp FROM seq
+      `);
+      insert.run({
+        count,
+        projectId: project.id,
+        statusId: status.id,
+        timestamp: referenceTimestamp,
+      });
+
+      // Use the last epic in storage order for both reads during the same upgrade.
+      const [epic] = (await api.storage.listEpics(project.id, { offset: count - 1, limit: 1 }))
+        .items;
+      await api.storage.updateEpic(epic.id, { agentId: agent.id }, epic.version);
+      await cacheUpgradeTemplate({
+        profiles: [{ id: targetProfileId, name: profile.name, provider: { name: 'codex' } }],
+        agents: [{ name: agent.name, profileId: targetProfileId }],
+        scheduledEpics: [
+          {
+            name: 'Incoming schedule',
+            enabled: false,
+            cronExpression: '0 0 * * *',
+            timezone: 'UTC',
+            titleTemplate: 'Scheduled epic',
+            templateParentEpicTitle: epic.title,
+          },
+        ],
+      });
 
       const response = await upgrade(project.id, controls);
 
       expect(response.statusCode).toBe(200);
       expect(response.json()).toMatchObject({ success: true, newVersion: targetVersion });
-      const retained = await api.storage.getAgentByName(project.id, agent.name);
+      const retained = await api.storage.getAgentByName(project.id, agent.name, 'main');
       expect(retained.id).not.toBe(agent.id);
       expect(await api.storage.getEpic(epic.id)).toMatchObject({ agentId: retained.id });
-    }, 120_000);
+      expect((await api.storage.listScheduledEpics(project.id)).items).toMatchObject([
+        { name: 'Incoming schedule', templateParentEpicId: epic.id },
+      ]);
+    }, 30_000);
 
     it('upgrades when the only unbindable agent belongs to an excluded addition', async () => {
       const { project } = await seedKeepProject('codex');
@@ -1111,9 +1129,9 @@ describe('Project template backup API', () => {
 
       expect(result.statusCode).toBe(200);
       expect(result.json()).toMatchObject({ success: true, newVersion: targetVersion });
-      expect((await api.storage.listAgents(project.id)).items.map(({ name }) => name)).toEqual([
-        'Worker',
-      ]);
+      expect(
+        (await api.storage.listAgents(project.id, 'main')).items.map(({ name }) => name),
+      ).toEqual(['Worker']);
     });
 
     it.each([
@@ -1132,7 +1150,7 @@ describe('Project template backup API', () => {
           mutationStarted: false,
           readiness: { ready: false, issues: [{ code, details: { agentName: 'Worker' } }] },
         });
-        expect((await api.storage.listAgents(project.id)).items).toEqual([agent]);
+        expect((await api.storage.listAgents(project.id, 'main')).items).toEqual([agent]);
       },
     );
   });
@@ -1192,7 +1210,7 @@ describe('Project template backup API', () => {
       success: true,
       warnings: [{ effect: 'provisioning', message: expect.any(String) }],
     });
-    const restored = await api.storage.getAgentByName(project.id, agent.name);
+    const restored = await api.storage.getAgentByName(project.id, agent.name, 'main');
     expect(restored.description).toBe(agent.description);
     expect(settings.getProjectTemplateMetadata(project.id)).toEqual(metadata);
     expect(settings.readStoredProjectPresets(project.id)).toEqual(originalPresets);

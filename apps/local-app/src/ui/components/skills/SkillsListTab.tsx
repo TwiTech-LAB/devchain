@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, ArrowUpDown, Loader2, Search } from 'lucide-react';
 import {
@@ -43,9 +44,12 @@ import { isAlwaysEnabledSkillSource } from '@/common/constants/built-in-skill-so
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 
 export interface SkillsListTabProps {
+  /** Omit for an inline toolbar. Null waits for the page's ref to attach. */
+  toolbarTarget?: HTMLElement | null;
   onSelectSkill?: (skillId: string) => void;
 }
 
+type SkillToggle = { skillId: string; nextEnabled: boolean };
 type SkillSortField = 'name' | 'category' | 'source' | 'enabled';
 type SortDirection = 'asc' | 'desc';
 
@@ -56,7 +60,7 @@ function getSearchValue(skill: SkillListItem): string {
     .toLowerCase();
 }
 
-export function SkillsListTab({ onSelectSkill }: SkillsListTabProps) {
+export function SkillsListTab({ toolbarTarget, onSelectSkill }: SkillsListTabProps) {
   const fetchFn = useFetchFactory();
   const queryClient = useQueryClient();
   const { toast } = useToast();
@@ -156,7 +160,7 @@ export function SkillsListTab({ onSelectSkill }: SkillsListTabProps) {
   );
 
   const toggleDisableMutation = useMutation({
-    mutationFn: async ({ skillId, nextEnabled }: { skillId: string; nextEnabled: boolean }) => {
+    mutationFn: async ({ skillId, nextEnabled }: SkillToggle) => {
       if (!selectedProjectId) {
         throw new Error('Please select a project first');
       }
@@ -248,191 +252,116 @@ export function SkillsListTab({ onSelectSkill }: SkillsListTabProps) {
     );
   }
 
+  const emptyMessage = search.trim() ? 'No skills match your search.' : 'No skills available.';
   const hasSkills = (skills?.length ?? 0) > 0;
   const hasPendingBulkMutation = disableAllMutation.isPending || enableAllMutation.isPending;
 
+  const toolbar = (
+    <>
+      <div className="relative min-w-0 flex-1 basis-52">
+        <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          placeholder="Search by name or description"
+          className="pl-8"
+          aria-label="Search skills"
+        />
+      </div>
+
+      <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          className="px-2 sm:px-4"
+          onClick={() => setIsDisableAllDialogOpen(true)}
+          disabled={!hasSkills || hasPendingBulkMutation}
+        >
+          {disableAllMutation.isPending ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              Disabling...
+            </>
+          ) : (
+            'Disable All'
+          )}
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          className="px-2 sm:px-4"
+          onClick={() => setIsEnableAllDialogOpen(true)}
+          disabled={!hasSkills || hasPendingBulkMutation}
+        >
+          {enableAllMutation.isPending ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              Enabling...
+            </>
+          ) : (
+            'Enable All'
+          )}
+        </Button>
+        <SyncButton className="px-2 sm:px-4" />
+      </div>
+    </>
+  );
+
   return (
     <>
-      <div className="space-y-4">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative w-full max-w-sm">
-            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-            <Input
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search skills by name or description"
-              className="pl-8"
-              aria-label="Search skills"
-            />
-          </div>
+      {toolbarTarget === undefined ? (
+        <div className="mb-3 flex flex-wrap items-center gap-2">{toolbar}</div>
+      ) : (
+        toolbarTarget && createPortal(toolbar, toolbarTarget)
+      )}
 
-          <div className="flex items-center justify-end gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setIsDisableAllDialogOpen(true)}
-              disabled={!hasSkills || hasPendingBulkMutation}
-            >
-              {disableAllMutation.isPending ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  Disabling...
-                </>
-              ) : (
-                'Disable All'
-              )}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setIsEnableAllDialogOpen(true)}
-              disabled={!hasSkills || hasPendingBulkMutation}
-            >
-              {enableAllMutation.isPending ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  Enabling...
-                </>
-              ) : (
-                'Enable All'
-              )}
-            </Button>
-            <SyncButton />
+      <div
+        className={cn(
+          'flex flex-col rounded-md border',
+          toolbarTarget ? 'max-h-full' : 'max-h-[620px]',
+        )}
+      >
+        <Table className="min-w-[800px] table-fixed">
+          <TableHeader>
+            <TableRow>
+              {renderSortHeader('name', 'Name')}
+              <TableHead>Description</TableHead>
+              {renderSortHeader('category', 'Category', 'w-40')}
+              {renderSortHeader('source', 'Source', 'w-36')}
+              {renderSortHeader('enabled', 'Enabled', 'w-32 text-right', 'shrink-0')}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {!skillsLoading && (
+              <SkillRows
+                skills={filteredAndSortedSkills}
+                onSelectSkill={onSelectSkill}
+                onToggle={toggleDisableMutation.mutate}
+                pendingSkillId={
+                  toggleDisableMutation.isPending
+                    ? toggleDisableMutation.variables.skillId
+                    : undefined
+                }
+                hasPendingBulkMutation={hasPendingBulkMutation}
+              />
+            )}
+          </TableBody>
+        </Table>
+        {(skillsLoading || filteredAndSortedSkills.length === 0) && (
+          <div
+            role="status"
+            className="flex shrink-0 items-center justify-center gap-2 p-6 text-center text-sm text-muted-foreground"
+          >
+            {skillsLoading ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Loading skills...
+              </>
+            ) : (
+              emptyMessage
+            )}
           </div>
-        </div>
-
-        <div className="rounded-md border">
-          <div className="max-h-[620px] overflow-auto">
-            <Table className="table-fixed">
-              <TableHeader>
-                <TableRow>
-                  {renderSortHeader('name', 'Name')}
-                  <TableHead>Description</TableHead>
-                  {renderSortHeader('category', 'Category', 'w-[120px]')}
-                  {renderSortHeader('source', 'Source', 'w-[120px]')}
-                  {renderSortHeader('enabled', 'Enabled', 'w-[80px] text-right', 'shrink-0')}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {skillsLoading ? (
-                  <TableRow>
-                    <TableCell colSpan={5} className="py-10 text-center text-muted-foreground">
-                      <div className="inline-flex items-center gap-2">
-                        <Loader2 className="h-4 w-4 animate-spin" />
-                        Loading skills...
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ) : filteredAndSortedSkills.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={5} className="py-10 text-center text-muted-foreground">
-                      {search.trim() ? 'No skills match your search.' : 'No skills available.'}
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  filteredAndSortedSkills.map((skill) => {
-                    const sourceDisplay = getSourceDisplay(skill.source);
-                    const SourceIcon = sourceDisplay.icon;
-                    const alwaysOn = isAlwaysEnabledSkillSource(skill.source);
-                    const isDisabled = skill.disabled && !alwaysOn;
-                    const descriptionText =
-                      skill.shortDescription || skill.description || 'No description';
-                    const isMutatingThisSkill =
-                      toggleDisableMutation.isPending &&
-                      toggleDisableMutation.variables?.skillId === skill.id;
-
-                    return (
-                      <TableRow
-                        key={skill.id}
-                        className={cn(
-                          'cursor-pointer',
-                          isDisabled && 'bg-muted/30 text-muted-foreground',
-                        )}
-                        onClick={() => onSelectSkill?.(skill.id)}
-                        onKeyDown={(event) => {
-                          if (event.currentTarget !== event.target) {
-                            return;
-                          }
-                          if (event.key === 'Enter' || event.key === ' ') {
-                            event.preventDefault();
-                            onSelectSkill?.(skill.id);
-                          }
-                        }}
-                        tabIndex={0}
-                      >
-                        <TableCell className="font-medium">
-                          <div className="flex flex-col">
-                            <span className="max-w-[200px] truncate">
-                              {skill.displayName || skill.name}
-                            </span>
-                            {skill.status !== 'available' ? (
-                              <OpaqueBadge
-                                wrapperClassName="mt-1"
-                                variant="outline"
-                                className={cn(
-                                  'text-[10px]',
-                                  SKILL_STATUS_BADGES[skill.status].className,
-                                )}
-                              >
-                                {SKILL_STATUS_BADGES[skill.status].label}
-                              </OpaqueBadge>
-                            ) : null}
-                            {isDisabled ? (
-                              <Badge variant="secondary" className="mt-1 w-fit">
-                                Disabled
-                              </Badge>
-                            ) : null}
-                          </div>
-                        </TableCell>
-                        <TableCell className={cn(!isDisabled && 'text-muted-foreground')}>
-                          <span className="line-clamp-1 max-w-[300px]" title={descriptionText}>
-                            {descriptionText}
-                          </span>
-                        </TableCell>
-                        <TableCell>
-                          <CategoryBadge category={skill.category} />
-                        </TableCell>
-                        <TableCell>
-                          <span
-                            className={cn(
-                              'inline-flex items-center gap-2 text-sm',
-                              sourceDisplay.className,
-                            )}
-                          >
-                            <SourceIcon className="h-4 w-4" aria-hidden="true" />
-                            {sourceDisplay.label}
-                          </span>
-                        </TableCell>
-                        <TableCell
-                          className="text-right"
-                          onClick={(event) => event.stopPropagation()}
-                        >
-                          {alwaysOn ? (
-                            <AlwaysOnSwitch
-                              label={`Skill ${skill.displayName || skill.name} is always on`}
-                            />
-                          ) : (
-                            <Switch
-                              checked={!isDisabled}
-                              onCheckedChange={(checked) =>
-                                toggleDisableMutation.mutate({
-                                  skillId: skill.id,
-                                  nextEnabled: checked,
-                                })
-                              }
-                              disabled={isMutatingThisSkill || hasPendingBulkMutation}
-                              aria-label={`Enable or disable skill ${skill.displayName || skill.name}`}
-                            />
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })
-                )}
-              </TableBody>
-            </Table>
-          </div>
-        </div>
+        )}
       </div>
 
       <AlertDialog open={isDisableAllDialogOpen} onOpenChange={setIsDisableAllDialogOpen}>
@@ -478,3 +407,99 @@ export function SkillsListTab({ onSelectSkill }: SkillsListTabProps) {
     </>
   );
 }
+
+// Attaching the toolbar portal should not rebuild a cached catalog.
+const SkillRows = memo(function SkillRows({
+  skills,
+  onSelectSkill,
+  onToggle,
+  pendingSkillId,
+  hasPendingBulkMutation,
+}: {
+  skills: SkillListItem[];
+  onSelectSkill?: SkillsListTabProps['onSelectSkill'];
+  onToggle: (change: SkillToggle) => void;
+  pendingSkillId?: string;
+  hasPendingBulkMutation: boolean;
+}) {
+  return skills.map((skill) => {
+    const sourceDisplay = getSourceDisplay(skill.source);
+    const SourceIcon = sourceDisplay.icon;
+    const alwaysOn = isAlwaysEnabledSkillSource(skill.source);
+    const isDisabled = skill.disabled && !alwaysOn;
+    const descriptionText = skill.shortDescription || skill.description || 'No description';
+    return (
+      <TableRow
+        key={skill.id}
+        className={cn('cursor-pointer', isDisabled && 'bg-muted/30 text-muted-foreground')}
+        onClick={() => onSelectSkill?.(skill.id)}
+        onKeyDown={(event) => {
+          if (event.currentTarget !== event.target) {
+            return;
+          }
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            onSelectSkill?.(skill.id);
+          }
+        }}
+        tabIndex={0}
+      >
+        <TableCell className="font-medium">
+          <div className="flex flex-col">
+            <span className="max-w-[200px] truncate">{skill.displayName || skill.name}</span>
+            {skill.status !== 'available' ? (
+              <OpaqueBadge
+                wrapperClassName="mt-1"
+                variant="outline"
+                className={cn('text-[10px]', SKILL_STATUS_BADGES[skill.status].className)}
+              >
+                {SKILL_STATUS_BADGES[skill.status].label}
+              </OpaqueBadge>
+            ) : null}
+            {isDisabled ? (
+              <Badge variant="secondary" className="mt-1 w-fit">
+                Disabled
+              </Badge>
+            ) : null}
+          </div>
+        </TableCell>
+        <TableCell className={cn(!isDisabled && 'text-muted-foreground')}>
+          <span className="line-clamp-1 max-w-[300px]" title={descriptionText}>
+            {descriptionText}
+          </span>
+        </TableCell>
+        <TableCell>
+          <CategoryBadge category={skill.category} />
+        </TableCell>
+        <TableCell>
+          <span className="flex items-center gap-2">
+            <SourceIcon
+              className={cn('h-4 w-4 shrink-0', sourceDisplay.className)}
+              aria-hidden="true"
+            />
+            <span className="truncate" title={sourceDisplay.label}>
+              {sourceDisplay.label}
+            </span>
+          </span>
+        </TableCell>
+        <TableCell className="text-right" onClick={(event) => event.stopPropagation()}>
+          {alwaysOn ? (
+            <AlwaysOnSwitch label={`Skill ${skill.displayName || skill.name} is always on`} />
+          ) : (
+            <Switch
+              checked={!isDisabled}
+              onCheckedChange={(checked) =>
+                onToggle({
+                  skillId: skill.id,
+                  nextEnabled: checked,
+                })
+              }
+              disabled={pendingSkillId === skill.id || hasPendingBulkMutation}
+              aria-label={`Enable or disable skill ${skill.displayName || skill.name}`}
+            />
+          )}
+        </TableCell>
+      </TableRow>
+    );
+  });
+});

@@ -1,7 +1,6 @@
+import { HOW_IT_WORKS_TAG } from '@devchain/shared';
 import { MarkdownRenderer } from '@/ui/components/shared/MarkdownRenderer';
 import type { SetupPreviewResponse } from '@/ui/pages/projects/lib/project-contracts';
-
-export const HOW_IT_WORKS_TAG = 'template:how-it-works';
 
 /**
  * The content of the template's first prompt tagged {@link HOW_IT_WORKS_TAG}, or null when there is

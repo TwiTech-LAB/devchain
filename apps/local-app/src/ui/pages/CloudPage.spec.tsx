@@ -1,15 +1,8 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { CloudPage } from './CloudPage';
-
-// Mock hooks
-const mockSetActiveSection = jest.fn();
-const mockUseSubNavSearchParam = jest.fn();
-jest.mock('@/ui/hooks/useSubNavSearchParam', () => ({
-  useSubNavSearchParam: (...args: unknown[]) => mockUseSubNavSearchParam(...args),
-}));
 
 jest.mock('@/ui/hooks/useCloudConnection', () => ({
   useCloudConnection: () => ({
@@ -35,43 +28,37 @@ jest.mock('./cloud/RemoteVmSection', () => ({
   RemoteVmSection: () => <div data-testid="remote-vm-section">Remote VM</div>,
 }));
 
-// NotificationsSection is NOT mocked for disconnected-path tests — we want real rendering.
-// Import it explicitly for the disconnection tests below.
-
-jest.mock('@/ui/components/shared', () => ({
-  PageHeader: ({ title }: { title: string }) => <h1>{title}</h1>,
-}));
+function CurrentSearch() {
+  return <output data-testid="search">{useLocation().search}</output>;
+}
 
 function renderCloudPage(initialPath = '/cloud') {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
 
-  return render(
+  render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[initialPath]}>
-        <Routes>
-          <Route path="/cloud" element={<CloudPage />} />
-        </Routes>
+        <CloudPage />
+        <CurrentSearch />
       </MemoryRouter>
     </QueryClientProvider>,
   );
 }
 
 describe('CloudPage', () => {
-  beforeEach(() => {
-    mockUseSubNavSearchParam.mockReset();
-    mockSetActiveSection.mockReset();
-  });
-
   it.each([
     { section: 'account', tab: 'Account', testId: 'account-section' },
     { section: 'notifications', tab: 'Notifications', testId: null },
     { section: 'remote-vm', tab: 'Remote VMs', testId: 'remote-vm-section' },
   ])('renders the active $section section', ({ section, tab, testId }) => {
-    mockUseSubNavSearchParam.mockReturnValue([section, jest.fn()]);
-    renderCloudPage();
-    expect(screen.getByRole('tab', { name: tab })).toHaveAttribute('aria-selected', 'true');
+    renderCloudPage(`/cloud?section=${section}`);
+    const navigation = screen.getByRole('navigation', { name: 'Cloud navigation' });
+    expect(navigation).not.toHaveTextContent('Cloud');
+    const activeTab = screen.getByRole('tab', { name: tab, selected: true });
+    const panel = screen.getByRole('tabpanel', { name: tab });
+    expect(activeTab).toHaveAttribute('aria-controls', panel.id);
     if (testId) expect(screen.getByTestId(testId)).toBeInTheDocument();
     if (section === 'account')
       expect(screen.getByRole('tab', { name: 'Notifications' })).toHaveAttribute(
@@ -92,41 +79,30 @@ describe('CloudPage', () => {
   });
 
   it('sidebar tabs are keyboard reachable and activate on Enter', async () => {
-    const setActiveSection = jest.fn();
-    mockUseSubNavSearchParam.mockReturnValue(['account', setActiveSection]);
     renderCloudPage();
-
-    const notificationsTab = screen.getByRole('tab', { name: 'Notifications' });
-    notificationsTab.focus();
-    expect(notificationsTab).toHaveFocus();
-
     const user = userEvent.setup();
+    await user.tab();
+    expect(screen.getByRole('tab', { name: 'Account' })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('tab', { name: 'Remote VMs' })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('tab', { name: 'Notifications' })).toHaveFocus();
     await user.keyboard('{Enter}');
-
-    expect(setActiveSection).toHaveBeenCalledWith('notifications');
+    expect(screen.getByTestId('search')).toHaveTextContent('?section=notifications');
+    expect(screen.getByRole('tabpanel', { name: 'Notifications' })).toBeInTheDocument();
   });
 
-  it('switches to Remote VMs with the section=remote-vm key', async () => {
-    const setActiveSection = jest.fn();
-    mockUseSubNavSearchParam.mockReturnValue(['account', setActiveSection]);
-    renderCloudPage();
-
+  it('switches to Remote VMs without losing the requested VM tab', async () => {
+    renderCloudPage('/cloud?tab=logins');
     await userEvent.click(screen.getByRole('tab', { name: 'Remote VMs' }));
-    expect(setActiveSection).toHaveBeenCalledWith('remote-vm');
-  });
-});
-
-describe('CloudPage — notifications disconnected path', () => {
-  beforeEach(() => {
-    mockUseSubNavSearchParam.mockReset();
-    mockSetActiveSection.mockReset();
-    mockUseSubNavSearchParam.mockReturnValue(['notifications', mockSetActiveSection]);
+    expect(screen.getByTestId('search')).toHaveTextContent('?tab=logins&section=remote-vm');
+    expect(screen.getByTestId('remote-vm-section')).toBeInTheDocument();
   });
 
-  it('invokes setActiveSection with "account" when Go to Account button is clicked', async () => {
-    renderCloudPage();
+  it('returns to Account from disconnected Notifications', async () => {
+    renderCloudPage('/cloud?section=notifications');
     await userEvent.click(screen.getByRole('button', { name: /Go to Account/i }));
-    expect(mockSetActiveSection).toHaveBeenCalledTimes(1);
-    expect(mockSetActiveSection).toHaveBeenCalledWith('account');
+    expect(screen.getByTestId('search')).toHaveTextContent('?section=account');
+    expect(screen.getByTestId('account-section')).toBeInTheDocument();
   });
 });

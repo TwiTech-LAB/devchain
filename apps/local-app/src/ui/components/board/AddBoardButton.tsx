@@ -81,7 +81,7 @@ export function AddBoardButton({
         type="button"
         variant="ghost"
         size="sm"
-        className="ml-1 h-8 gap-1 px-2 text-sm"
+        className="gap-1 px-2"
         onClick={openDialog}
         aria-haspopup="dialog"
       >

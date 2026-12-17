@@ -1,3 +1,4 @@
+import { trackScopeFor } from '../../storage/models/track-scope';
 import type { ActionDefinition, ActionContext, ActionResult } from './action.interface';
 import {
   deliveryModeFromLegacyImmediate,
@@ -104,9 +105,14 @@ export const sendMessageAction: ActionDefinition = {
 
       if (inputAgentName) {
         try {
-          const agent = await storage.getAgentByName(projectId, inputAgentName, {
-            excludeDisabled: true,
-          });
+          const agent = await storage.getAgentByName(
+            projectId,
+            inputAgentName,
+            trackScopeFor(context.trackId),
+            {
+              excludeDisabled: true,
+            },
+          );
           if (agent.projectId !== projectId) {
             return {
               success: false,

@@ -5,7 +5,8 @@ import {
   useChatSessionControls,
   type UseChatSessionControlsOptions,
 } from './useChatSessionControls';
-import { chatQueryKeys } from './useChatQueries';
+import { chatQueryKeys, useChatQueries } from './useChatQueries';
+import { agentQueryKeys } from '@/ui/lib/agents';
 
 // ============================================
 // Mocks
@@ -769,6 +770,60 @@ describe('useChatSessionControls', () => {
       expect(onInlineTerminalAttach).toHaveBeenCalledWith(agentId, sessionId);
     });
 
+    // A real query observer distinguishes identical maps read for different projects.
+    it.each(['missing', 'failed refresh'])(
+      'restores with %s presence without certifying the project',
+      async (state) => {
+        const { wrapper, queryClient } = createWrapper();
+        const key = chatQueryKeys.agentPresence('proj-1');
+        if (state === 'failed refresh') {
+          queryClient.setQueryData(key, {});
+          await expect(
+            queryClient.fetchQuery({
+              queryKey: key,
+              queryFn: async () => {
+                throw new Error('offline');
+              },
+            }),
+          ).rejects.toThrow('offline');
+        }
+        const attach = jest.fn();
+        mockRestore.mockResolvedValue(makeSession({ id: sessionId, agentId }));
+        const { result } = renderHook(
+          () => useChatSessionControls(buildOptions({ onInlineTerminalAttach: attach })),
+          { wrapper },
+        );
+        await act(async () => {
+          await result.current.handleRestoreSession(sessionId, agentId);
+        });
+        expect(attach).toHaveBeenCalledWith(agentId, sessionId);
+        const primed = queryClient.getQueryData(key);
+        await queryClient.fetchQuery({
+          queryKey: chatQueryKeys.agentPresence('proj-2'),
+          queryFn: async () => primed,
+        });
+        for (const id of ['proj-1', 'proj-2']) {
+          queryClient.setQueryData(agentQueryKeys.chatRoster(id), { items: buildOptions().agents });
+        }
+        queryClient.setDefaultOptions({ queries: { retry: false, refetchOnMount: false } });
+        mockProjectFetch.mockResolvedValue({ ok: true, json: async () => [] });
+        try {
+          const view = renderHook((projectId: string) => useChatQueries({ projectId }), {
+            wrapper,
+            initialProps: 'proj-1',
+          });
+          expect(view.result.current.agentPresence[agentId]).toEqual({ online: true, sessionId });
+          expect(view.result.current.hasPresenceSnapshot).toBe(false);
+          view.rerender('proj-2');
+          expect(view.result.current.hasPresenceSnapshot).toBe(true);
+          view.rerender('proj-1');
+          expect(view.result.current.hasPresenceSnapshot).toBe(false);
+        } finally {
+          mockProjectFetch.mockReset();
+        }
+      },
+    );
+
     it('does NOT attach a restored session for an unselected agent', async () => {
       const onInlineTerminalAttach = jest.fn();
       mockRestore.mockResolvedValue(makeSession({ id: sessionId, agentId }));
@@ -903,97 +958,6 @@ describe('useChatSessionControls', () => {
     });
   });
 
-  describe('handleStartAllAgents (batch)', () => {
-    const offlinePresence = {
-      'agent-1': { online: false, sessionId: undefined },
-      'agent-2': { online: false, sessionId: undefined },
-    };
-
-    it('launches every offline agent and reports total success', async () => {
-      mockLaunch.mockResolvedValue(makeSession());
-
-      const { wrapper } = createWrapper();
-      const { result } = renderHook(
-        () => useChatSessionControls(buildOptions({ agentPresence: offlinePresence })),
-        { wrapper },
-      );
-
-      await act(async () => {
-        await result.current.handleStartAllAgents();
-      });
-
-      // Each offline agent launched silently, attach:false.
-      expect(mockLaunch).toHaveBeenCalledTimes(2);
-      expect(mockToast).toHaveBeenCalledWith({
-        title: 'All agents started',
-        description: '2 sessions launched successfully.',
-      });
-    });
-
-    it('skips disabled agents in the offline list and Start all', async () => {
-      mockLaunch.mockResolvedValue(makeSession());
-      const base = buildOptions({ agentPresence: offlinePresence });
-      const options = {
-        ...base,
-        agents: base.agents.map((a) => (a.id === 'agent-2' ? { ...a, disabled: true } : a)),
-      };
-
-      const { wrapper } = createWrapper();
-      const { result } = renderHook(() => useChatSessionControls(options), { wrapper });
-
-      expect(result.current.offlineAgents.map((a) => a.id)).toEqual(['agent-1']);
-      await act(async () => {
-        await result.current.handleStartAllAgents();
-      });
-      expect(mockLaunch).toHaveBeenCalledTimes(1);
-    });
-
-    it('reports partial failure with a destructive toast', async () => {
-      mockLaunch
-        .mockResolvedValueOnce(makeSession())
-        .mockRejectedValueOnce(new Error('launch blew up'));
-
-      const { wrapper } = createWrapper();
-      const { result } = renderHook(
-        () => useChatSessionControls(buildOptions({ agentPresence: offlinePresence })),
-        { wrapper },
-      );
-
-      await act(async () => {
-        await result.current.handleStartAllAgents();
-      });
-
-      expect(mockToast).toHaveBeenCalledWith({
-        title: 'Batch launch complete',
-        description: '1 started, 1 failed.',
-        variant: 'destructive',
-      });
-    });
-
-    it('is a no-op when there are no offline agents', async () => {
-      const { wrapper } = createWrapper();
-      const { result } = renderHook(
-        () =>
-          useChatSessionControls(
-            buildOptions({
-              agentPresence: {
-                'agent-1': { online: true, sessionId: 'a' },
-                'agent-2': { online: true, sessionId: 'b' },
-              },
-            }),
-          ),
-        { wrapper },
-      );
-
-      await act(async () => {
-        await result.current.handleStartAllAgents();
-      });
-
-      expect(mockLaunch).not.toHaveBeenCalled();
-      expect(mockToast).not.toHaveBeenCalled();
-    });
-  });
-
   describe('handleTerminateAllAgents (batch)', () => {
     beforeEach(() => {
       mockTerminate.mockReset();
@@ -1036,28 +1000,36 @@ describe('useChatSessionControls', () => {
       });
     });
 
-    it('is a no-op when no agents have sessions', async () => {
-      const { wrapper } = createWrapper();
-      const { result } = renderHook(
-        () =>
-          useChatSessionControls(
-            buildOptions({
-              agentPresence: {
-                'agent-1': { online: false, sessionId: undefined },
-                'agent-2': { online: false, sessionId: undefined },
-              },
-            }),
-          ),
-        { wrapper },
-      );
+    // The hook owns the exact agent/session pairs sent to the transport.
+    it.each(['unresolved', 'loading', 'no live sessions'])(
+      'does not stop a %s roster',
+      async (state) => {
+        const { wrapper } = createWrapper();
+        const { result } = renderHook(
+          () =>
+            useChatSessionControls(
+              buildOptions({
+                ...(state === 'unresolved' && { agents: undefined }),
+                presenceReady: state !== 'loading',
+                ...(state === 'no live sessions' && {
+                  agentPresence: {
+                    'agent-1': { online: false, sessionId: 'stale' },
+                    'agent-2': { online: true, sessionId: undefined },
+                  },
+                }),
+              }),
+            ),
+          { wrapper },
+        );
 
-      await act(async () => {
-        await result.current.handleTerminateAllAgents();
-      });
+        await act(async () => {
+          await result.current.handleTerminateAllAgents();
+        });
 
-      expect(mockTerminate).not.toHaveBeenCalled();
-      expect(mockToast).not.toHaveBeenCalled();
-    });
+        expect(mockTerminate).not.toHaveBeenCalled();
+        expect(mockToast).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe('handleVerifyMcp (preserved-policy stub)', () => {

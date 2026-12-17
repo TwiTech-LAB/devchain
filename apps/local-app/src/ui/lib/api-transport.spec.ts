@@ -13,6 +13,13 @@ const REMOTE_B = '22222222-2222-4222-8222-222222222222';
 const BOUND_ACTIVE = 'project-active';
 const BOUND_OTHER = 'project-other';
 const LOCAL_PROJECT = 'project-local';
+const projectRoutes = [
+  ['GET', '/presets'],
+  ['POST', '/presets/apply'],
+  ['GET', '/questions'],
+  ['GET', '/questions/request-1'],
+  ['POST', '/questions/request-1/action'],
+];
 
 const context: BackendResolutionContext = {
   bindings: new Map([
@@ -76,13 +83,25 @@ describe('resolveBackend', () => {
     );
   });
 
-  // The pure resolver covers route precedence without a fetch or a mounted UI.
-  it.each(['/presets', '/presets/apply'])('routes %s to the named project backend', (suffix) => {
+  it('keeps Operator MCP settings at home with a remote active project', () => {
+    expect(resolveBackend('/api/operator-mcp/config', undefined, undefined, context)).toBe(
+      HOME_BACKEND,
+    );
     expect(
-      resolveBackend(`/api/projects/${BOUND_OTHER}${suffix}`, undefined, undefined, context),
+      resolveBackend('/api/operator-mcp/enable-public', { method: 'POST' }, undefined, context),
+    ).toBe(HOME_BACKEND);
+    expect(resolveBackend('/api/operator-mcp/token', { method: 'POST' }, undefined, context)).toBe(
+      HOME_BACKEND,
+    );
+  });
+
+  // The pure resolver covers route precedence without a fetch or a mounted UI.
+  it.each(projectRoutes)('routes %s %s to the named project backend', (method, suffix) => {
+    expect(
+      resolveBackend(`/api/projects/${BOUND_OTHER}${suffix}`, { method }, undefined, context),
     ).toBe(REMOTE_B);
     expect(
-      resolveBackend(`/api/projects/${LOCAL_PROJECT}${suffix}`, undefined, undefined, context),
+      resolveBackend(`/api/projects/${LOCAL_PROJECT}${suffix}`, { method }, undefined, context),
     ).toBe(HOME_BACKEND);
   });
 
@@ -97,16 +116,19 @@ describe('resolveBackend', () => {
     ).toBe(HOME_BACKEND);
   });
 
-  it('keeps a project route with a similar preset path segment on home', () => {
-    expect(
-      resolveBackend(
-        `/api/projects/${BOUND_OTHER}/presetsx?projectId=${BOUND_OTHER}`,
-        { method: 'POST', body: JSON.stringify({ projectId: BOUND_OTHER }) },
-        undefined,
-        context,
-      ),
-    ).toBe(HOME_BACKEND);
-  });
+  it.each(['presetsx', 'questionsx'])(
+    'keeps a similar project path segment %s on home',
+    (segment) => {
+      expect(
+        resolveBackend(
+          `/api/projects/${BOUND_OTHER}/${segment}?projectId=${BOUND_OTHER}`,
+          { method: 'POST', body: JSON.stringify({ projectId: BOUND_OTHER }) },
+          undefined,
+          context,
+        ),
+      ).toBe(HOME_BACKEND);
+    },
+  );
 
   it('sends entity-id routes to the active project backend', () => {
     expect(resolveBackend('/api/epics/e1', undefined, undefined, context)).toBe(REMOTE_A);
@@ -163,6 +185,27 @@ describe('resolveBackend', () => {
     );
   });
 
+  it.each(['', '&trackId=track-1'])(
+    'routes named project preflight to the project backend (%s)',
+    (track) => {
+      expect(
+        resolveBackend(
+          `/api/preflight?projectId=${BOUND_OTHER}${track}`,
+          undefined,
+          {},
+          localActiveContext,
+        ),
+      ).toBe(REMOTE_B);
+    },
+  );
+
+  it.each(['/api/preflight', '/api/preflight?projectPath=%2Ftmp%2Fx&all=1'])(
+    'routes instance preflight %s home even when a bound project is active',
+    (path) => {
+      expect(resolveBackend(path, undefined, {}, context)).toBe(HOME_BACKEND);
+    },
+  );
+
   it('reads the project id from the settings autoclean path', () => {
     expect(
       resolveBackend(
@@ -199,7 +242,6 @@ describe('resolveBackend', () => {
     '/api/fs/browse',
     '/api/templates',
     '/api/registry/check-updates/p1',
-    '/api/preflight',
     '/api/epics/import-external-task',
     '/api/epics/external-sources',
     '/api/epics/external-sources/batch',
@@ -279,9 +321,9 @@ describe('resolveBackend', () => {
 describe('resolveBackend with unknown routing authority', () => {
   const unknown: BackendResolutionContext = { ...context, authority: 'unknown' };
 
-  it.each(['/presets', '/presets/apply'])('refuses %s until project routing is known', (suffix) => {
+  it.each(projectRoutes)('refuses %s %s until project routing is known', (method, suffix) => {
     expect(() =>
-      resolveBackend(`/api/projects/${BOUND_OTHER}${suffix}`, undefined, undefined, unknown),
+      resolveBackend(`/api/projects/${BOUND_OTHER}${suffix}`, { method }, undefined, unknown),
     ).toThrow(RoutingUnknownError);
   });
 

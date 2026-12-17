@@ -14,13 +14,17 @@ RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 
 # Workspace manifests for dependency resolution/cache
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
+# pnpm-workspace.yaml names this folder in patchedDependencies, and pnpm install
+# fails without it, even when the image does not use the patched package.
+COPY patches ./patches
 COPY apps/local-app/package.json ./apps/local-app/
 COPY packages/shared/package.json ./packages/shared/
 COPY packages/proxmox-client/package.json ./packages/proxmox-client/
+COPY packages/operator-helper/package.json ./packages/operator-helper/
 
-# Install only the dependency graph required by local-app.
+# Install the dependency graphs for local-app and the helper build.
 # Ignore scripts here because the root postinstall script is not needed in this image.
-RUN pnpm install --frozen-lockfile --ignore-scripts --filter local-app...
+RUN pnpm install --frozen-lockfile --ignore-scripts --filter local-app... --filter devchain-operator-helper...
 
 # Ensure node-pty is built in the Debian/glibc image
 RUN pnpm --filter local-app... rebuild node-pty
@@ -30,9 +34,16 @@ COPY packages/shared/tsconfig.json ./packages/shared/
 COPY packages/shared/src ./packages/shared/src
 COPY packages/proxmox-client/tsconfig.json ./packages/proxmox-client/
 COPY packages/proxmox-client/src ./packages/proxmox-client/src
+COPY packages/operator-helper/tsconfig.json packages/operator-helper/install.sh ./packages/operator-helper/
+COPY packages/operator-helper/src ./packages/operator-helper/src
+COPY packages/operator-helper/scripts ./packages/operator-helper/scripts
+COPY apps/host-image/versions.env ./apps/host-image/
 
 COPY apps/local-app/nest-cli.json ./apps/local-app/
 COPY apps/local-app/tsconfig.json ./apps/local-app/
+# nest build reads tsconfig.build.json when it exists and falls back to tsconfig.json.
+# Only the build file keeps test fixtures out and the server entry at dist/main.js.
+COPY apps/local-app/tsconfig.build.json ./apps/local-app/
 COPY apps/local-app/vite.config.ts ./apps/local-app/
 COPY apps/local-app/postcss.config.js ./apps/local-app/
 COPY apps/local-app/tailwind.config.js ./apps/local-app/

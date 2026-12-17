@@ -68,6 +68,8 @@ export interface BuildLaunchArgsInput {
   sessionId?: string;
   /** The project this launch runs in. */
   projectId?: string;
+  /** Set on every managed launch in a fork-created track, independently of copying. */
+  trackCheckoutPath?: string;
   profileOptionArgs: string[];
   /**
    * Pre-rendered initial prompt, supplied ONLY for adapters that declare an
@@ -96,7 +98,15 @@ export interface BuildLaunchArgsResult {
   env?: Record<string, string>;
 }
 
+export interface TrackMcpPolicy {
+  readonly registration: 'launch' | 'relay';
+  readonly conflicts: (args: string[]) => boolean;
+  readonly supportsVersion?: (version: string) => boolean;
+  readonly apply: (url: string, args: BuildLaunchArgsResult) => BuildLaunchArgsResult;
+}
+
 export interface ProviderAdapter {
+  readonly trackMcp?: TrackMcpPolicy;
   readonly providerName: string;
   readonly traits?: ProviderTraits;
   readonly launchInitialPromptBehavior?: LaunchInitialPromptBehavior;

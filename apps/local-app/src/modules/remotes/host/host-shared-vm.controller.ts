@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Body, Controller, Get, HttpCode, Post, Req } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { FastifyRequest } from 'fastify';
@@ -16,6 +17,10 @@ import {
 } from './shared-vm.contract';
 
 @ApiTags('host')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Coordinates shared VM membership, notices, and handoff fencing between DevChain instances.',
+})
 @Controller('api/host/shared-vm')
 export class HostSharedVmController {
   constructor(

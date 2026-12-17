@@ -1,4 +1,6 @@
-export type EventHandlerStatus = 'success' | 'failure';
+/** Diagnostic outcome of a handler. `skipped` is an intentional no-op, never an error. */
+export const EVENT_HANDLER_STATUSES = ['success', 'failure', 'skipped'] as const;
+export type EventHandlerStatus = (typeof EVENT_HANDLER_STATUSES)[number];
 
 export interface EventHandlerLogDto {
   id: string;

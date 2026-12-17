@@ -182,6 +182,14 @@ function holdNextCapture(terminalIO: Partial<TerminalIOService>) {
   return { started, capture };
 }
 
+// Real TerminalSession input starts activity timers that outlive the socket fixture.
+const registries: TerminalSessionRegistry[] = [];
+afterEach(() => {
+  for (const registry of registries.splice(0)) {
+    for (const sessionId of registry.list()) registry.dispose(sessionId);
+  }
+});
+
 const createGateway = (options?: {
   seedMaxBytes?: number;
   seedSettleMs?: number;
@@ -333,6 +341,7 @@ const createGateway = (options?: {
     sendLiteralText: jest.fn().mockResolvedValue(undefined),
     deliverImmediate: jest.fn().mockResolvedValue({ confirmed: true }),
     sessionExists: jest.fn().mockResolvedValue(true),
+    ttySessionExists: jest.fn().mockResolvedValue(true),
     applyWindowTheme: jest.fn().mockResolvedValue(undefined),
   };
 
@@ -347,6 +356,7 @@ const createGateway = (options?: {
   const humanPromptState = new HumanPromptStateService();
   const eventEmitter = new EventEmitter2();
   const registry = new TerminalSessionRegistry(undefined, humanPromptState);
+  registries.push(registry);
   const originalGet = registry.get.bind(registry);
   registry.get = (sessionId: string) => {
     let session = originalGet(sessionId);
@@ -1254,6 +1264,13 @@ describe('TerminalGateway.handleSubscribe', () => {
       cols: 80,
     });
 
+    const lifetime = findSubscribed(firstClient)?.payload.terminalLifetimeId;
+    expect(lifetime).toEqual(expect.any(String));
+    const returningClient = createMockSocket('client-return');
+    gateway.handleConnection(returningClient);
+    await gateway.handleSubscribe(returningClient, { sessionId: 'session-restore' });
+    expect(findSubscribed(returningClient)?.payload.terminalLifetimeId).toBe(lifetime);
+
     const oldSession = registry.get('session-restore')!;
     registry.dispose('session-restore');
     const newSession = registry.create('session-restore', 'tmux_session-restore-new');
@@ -1264,6 +1281,10 @@ describe('TerminalGateway.handleSubscribe', () => {
       rows: 24,
       cols: 80,
     });
+
+    const replacement = findSubscribed(secondClient)?.payload.terminalLifetimeId;
+    expect(replacement).toEqual(expect.any(String));
+    expect(replacement).not.toBe(lifetime);
 
     roomEmit.mockClear();
     oldSession.stream.emit('frame', {
@@ -1395,6 +1416,7 @@ describe('TerminalGateway.handleSubscribe', () => {
     });
 
     expect(seedService.emitSeedToClient).toHaveBeenCalled();
+    expect(findSubscribed(client)?.payload).not.toHaveProperty('terminalLifetimeId');
     expect(client.emit).toHaveBeenCalledWith(
       'message',
       expect.objectContaining({
@@ -3391,7 +3413,8 @@ describe('TerminalGateway.handleInput authority guard', () => {
       data: '\r',
     });
 
-    expect(terminalIO.sendControl).toHaveBeenCalled();
+    expect(terminalIO.sendControl).toHaveBeenCalledWith({ name: 'tmux_auth-session' }, ['Enter']);
+    expect(terminalIO.ttySessionExists).not.toHaveBeenCalled();
   });
 
   it('allows input from subscribed authority client (non-control)', async () => {
@@ -3411,15 +3434,16 @@ describe('TerminalGateway.handleInput authority guard', () => {
       data: 'hello',
     });
 
+    expect(terminalIO.ttySessionExists).not.toHaveBeenCalled();
     expect(terminalIO.deliverImmediate).toHaveBeenCalledWith(
       { name: 'tmux_auth-session-nc' },
       'hello',
-      { bracketed: true, requireForegroundProgram: false },
+      { bracketed: true, requireForegroundProgram: false, humanPrompt: true },
     );
   });
 
   it('routes TTY paste text with a leading dash to literal delivery', async () => {
-    const { gateway, terminalIO } = createGateway();
+    const { gateway, terminalIO, registry } = createGateway();
     const client = createMockSocket('authority-client-tty-dash');
 
     gateway.handleConnection(client as unknown as Socket);
@@ -3439,13 +3463,14 @@ describe('TerminalGateway.handleInput authority guard', () => {
     expect(terminalIO.sendLiteralText).toHaveBeenCalledWith(
       { name: 'tmux_auth-session-tty-dash' },
       '- leading dash paste',
+      registry.get('auth-session-tty-dash')!.disposedSignal,
     );
     expect(terminalIO.sendControl).not.toHaveBeenCalled();
     expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
   });
 
   it('keeps Backspace behind blocked text and clears the draft after both writes', async () => {
-    const { gateway, terminalIO, humanPromptState, eventEmitter } = createGateway();
+    const { gateway, terminalIO, registry, humanPromptState, eventEmitter } = createGateway();
     const client = createMockSocket('authority-client-pending-text-backspace');
     gateway.handleConnection(client as unknown as Socket);
     await gateway.handleSubscribe(client as unknown as Socket, {
@@ -3482,8 +3507,9 @@ describe('TerminalGateway.handleInput authority guard', () => {
     release();
     await Promise.all([text, backspace]);
     const target = { name: 'tmux_pending-text-backspace' };
-    expect(terminalIO.sendLiteralText).toHaveBeenCalledWith(target, 'a');
-    expect(terminalIO.sendControl).toHaveBeenCalledWith(target, ['BSpace']);
+    const signal = registry.get('pending-text-backspace')!.disposedSignal;
+    expect(terminalIO.sendLiteralText).toHaveBeenCalledWith(target, 'a', signal);
+    expect(terminalIO.sendControl).toHaveBeenCalledWith(target, ['BSpace'], signal);
     expect((terminalIO.sendLiteralText as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
       (terminalIO.sendControl as jest.Mock).mock.invocationCallOrder[0],
     );
@@ -3493,7 +3519,7 @@ describe('TerminalGateway.handleInput authority guard', () => {
   });
 
   it('captures the Enter generation before delayed liveness so newer text keeps its draft', async () => {
-    const { gateway, terminalIO, humanPromptState } = createGateway();
+    const { gateway, terminalIO, registry, humanPromptState } = createGateway();
     const client = createMockSocket('authority-client-enter-liveness-race');
     gateway.handleConnection(client as unknown as Socket);
     await gateway.handleSubscribe(client as unknown as Socket, {
@@ -3506,7 +3532,7 @@ describe('TerminalGateway.handleInput authority guard', () => {
 
     // Delay only Enter's liveness check.
     let releaseLiveness!: (alive: boolean) => void;
-    (terminalIO.sessionExists as jest.Mock).mockImplementationOnce(
+    (terminalIO.ttySessionExists as jest.Mock).mockImplementationOnce(
       () =>
         new Promise<boolean>((resolve) => {
           releaseLiveness = resolve;
@@ -3535,13 +3561,15 @@ describe('TerminalGateway.handleInput authority guard', () => {
       expect.objectContaining({ phase: 'draft_active', generation: 2 }),
     );
 
-    expect(terminalIO.sendControl).toHaveBeenCalledWith({ name: 'tmux_enter-liveness-race' }, [
-      'Enter',
-    ]);
+    expect(terminalIO.sendControl).toHaveBeenCalledWith(
+      { name: 'tmux_enter-liveness-race' },
+      ['Enter'],
+      registry.get('enter-liveness-race')!.disposedSignal,
+    );
   });
 
   it('leaves the observed draft unchanged when Enter liveness fails', async () => {
-    const { gateway, terminalIO, humanPromptState } = createGateway();
+    const { gateway, terminalIO, sessionTerminalRuntime, humanPromptState } = createGateway();
     const client = createMockSocket('authority-client-enter-dead');
     gateway.handleConnection(client as unknown as Socket);
     await gateway.handleSubscribe(client as unknown as Socket, {
@@ -3551,7 +3579,7 @@ describe('TerminalGateway.handleInput authority guard', () => {
     });
     gateway.handleFocus(client as unknown as Socket, { sessionId: 'enter-dead' });
     humanPromptState.recordPromptText('tmux_enter-dead');
-    (terminalIO.sessionExists as jest.Mock).mockResolvedValueOnce(false);
+    (terminalIO.ttySessionExists as jest.Mock).mockResolvedValueOnce(false);
 
     await gateway.handleInput(client as unknown as Socket, {
       sessionId: 'enter-dead',
@@ -3560,6 +3588,7 @@ describe('TerminalGateway.handleInput authority guard', () => {
     });
 
     expect(terminalIO.sendControl).not.toHaveBeenCalled();
+    expect(sessionTerminalRuntime.retireConfirmedLoss).toHaveBeenCalledTimes(1);
     // Dead-session cleanup owns state removal here; Enter itself must never
     // transition the draft to awaiting_stable_idle.
     expect(humanPromptState.getState('tmux_enter-dead').phase).toBe('inactive');
@@ -3622,7 +3651,12 @@ describe('TerminalGateway.handleInput authority guard', () => {
         ttyMode,
       });
 
-      expect(run).toHaveBeenCalledWith(registry.get('input-routing'), input, expect.any(Function));
+      const session = registry.get('input-routing')!;
+      expect(run).toHaveBeenCalledWith(
+        session,
+        ttyMode ? { ...input, signal: session.disposedSignal } : input,
+        expect.any(Function),
+      );
     },
   );
 
@@ -3677,7 +3711,7 @@ describe('TerminalGateway.handleInput authority guard', () => {
     expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
   });
 
-  it('rejects input from non-subscriber', async () => {
+  it.each([false, true])('rejects input from non-subscriber (ttyMode %s)', async (ttyMode) => {
     const { gateway, terminalIO, registry } = createGateway();
     const client = createMockSocket('unsubscribed-client');
 
@@ -3688,8 +3722,11 @@ describe('TerminalGateway.handleInput authority guard', () => {
     await gateway.handleInput(client as unknown as Socket, {
       sessionId: 'nosub-session',
       data: 'x',
+      ttyMode,
     });
 
+    expect(terminalIO.ttySessionExists).not.toHaveBeenCalled();
+    expect(terminalIO.sendLiteralText).not.toHaveBeenCalled();
     expect(terminalIO.sendControl).not.toHaveBeenCalled();
     expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
   });
@@ -3727,7 +3764,7 @@ describe('TerminalGateway prompt-paste acknowledgement and idempotency', () => {
     expect(terminalIO.deliverImmediate).toHaveBeenCalledWith(
       { name: 'tmux_prompt-success' },
       'selected prompt',
-      { bracketed: true, submitKeys: [], requireForegroundProgram: false },
+      { bracketed: true, submitKeys: [], requireForegroundProgram: false, humanPrompt: true },
     );
     expect(result).toEqual({ ok: true, code: 'OK', requestId: payload.requestId });
     expect(result).not.toHaveProperty('event');
@@ -4473,38 +4510,194 @@ describe('TerminalGateway viewport-mode restore (Task 2)', () => {
 });
 
 describe('TerminalGateway input arrival order', () => {
+  const gateways: TerminalGateway[] = [];
+
+  afterEach(() => {
+    for (const gateway of gateways.splice(0)) gateway.onModuleDestroy();
+  });
+
   // Gateway unit tests control the awaits before pane admission, where keys can be reordered.
   async function setup() {
     const context = createGateway({ autoCreateRegistrySessions: false });
+    gateways.push(context.gateway);
     const client = createMockSocket('ordered-client');
     for (const id of ['ordered', 'independent']) {
       const session = context.registry.create(id, `tmux_${id}`);
       session.subscribe(client.id);
       session.claimAuthority(client.id);
     }
-    return { ...context, client };
+    return { ...context, client, signal: context.registry.get('ordered')!.disposedSignal };
   }
 
   it('writes the first key first even when the second liveness result is ready sooner', async () => {
-    const { gateway, client, terminalIO } = await setup();
+    const { gateway, client, terminalIO, signal } = await setup();
     const firstAlive = deferred<boolean>();
     const secondAlive = deferred<boolean>();
-    (terminalIO.sessionExists as jest.Mock)
+    (terminalIO.ttySessionExists as jest.Mock)
       .mockReturnValueOnce(firstAlive.promise)
       .mockReturnValueOnce(secondAlive.promise);
     const first = gateway.handleInput(client, { sessionId: 'ordered', data: 'a', ttyMode: true });
     const second = gateway.handleInput(client, { sessionId: 'ordered', data: 'b', ttyMode: true });
     secondAlive.resolve(true);
     await Promise.resolve();
-    expect(terminalIO.sessionExists).toHaveBeenCalledTimes(1);
+    expect(terminalIO.ttySessionExists).toHaveBeenCalledTimes(1);
+    expect(terminalIO.ttySessionExists).toHaveBeenCalledWith({ name: 'tmux_ordered' }, signal);
+    expect(terminalIO.sessionExists).not.toHaveBeenCalled();
     expect(terminalIO.sendLiteralText).not.toHaveBeenCalled();
     firstAlive.resolve(true);
     await Promise.all([first, second]);
     expect((terminalIO.sendLiteralText as jest.Mock).mock.calls).toEqual([
-      [{ name: 'tmux_ordered' }, 'a'],
-      [{ name: 'tmux_ordered' }, 'b'],
+      [{ name: 'tmux_ordered' }, 'a', signal],
+      [{ name: 'tmux_ordered' }, 'b', signal],
     ]);
-    gateway.onModuleDestroy();
+  });
+
+  it('checks focus on arrival and keeps already admitted keys when authority moves', async () => {
+    const { gateway, client, terminalIO, registry, signal } = await setup();
+    const session = registry.get('ordered')!;
+    const next = createMockSocket('next-owner');
+    session.subscribe(next.id);
+    const alive = deferred<boolean>();
+    jest.mocked(terminalIO.ttySessionExists!).mockReturnValueOnce(alive.promise);
+    const send = (socket: Socket, data: string) =>
+      gateway.handleInput(socket, { sessionId: 'ordered', data, ttyMode: true });
+    const first = send(client, 'a');
+    const accepted = send(client, 'b');
+    const early = send(next, 'early');
+    session.claimAuthority(next.id);
+    const late = send(client, 'late');
+    const last = send(next, 'c');
+    alive.resolve(true);
+    await Promise.all([first, accepted, early, late, last]);
+    expect(jest.mocked(terminalIO.sendLiteralText!).mock.calls).toEqual(
+      ['a', 'b', 'c'].map((key) => [{ name: 'tmux_ordered' }, key, signal]),
+    );
+  });
+
+  it.each([true, false])(
+    'ignores a stale liveness result (%s) and queued keys after restore',
+    async (alive) => {
+      const { gateway, client, terminalIO, registry, humanPromptState, sessionTerminalRuntime } =
+        await setup();
+      const probe = deferred<boolean>();
+      jest.mocked(terminalIO.ttySessionExists!).mockReturnValueOnce(probe.promise);
+      const payload = { sessionId: 'ordered', data: 'a', ttyMode: true };
+      const first = gateway.handleInput(client, payload);
+      const queued = gateway.handleInput(client, { ...payload, data: '\r' });
+      registry.dispose('ordered');
+      const current = registry.create('ordered', 'tmux_ordered');
+      current.subscribe(client.id);
+      current.claimAuthority(client.id);
+      const draft = humanPromptState.recordPromptText('tmux_ordered');
+      probe.resolve(alive);
+      await Promise.all([first, queued]);
+      expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+      expect(registry.get('ordered')).toBe(current);
+      expect(terminalIO.ttySessionExists).toHaveBeenCalledTimes(1);
+      expect(terminalIO.sendLiteralText).not.toHaveBeenCalled();
+      expect(terminalIO.sendControl).not.toHaveBeenCalled();
+      expect(humanPromptState.getState('tmux_ordered')).toEqual(draft);
+    },
+  );
+
+  it('stops a draft activation before signaling or writing when its session ends', async () => {
+    const { gateway, client, terminalIO, registry, humanPromptState, eventEmitter } = await setup();
+    const started = deferred<void>();
+    const barrier = deferred<void>();
+    eventEmitter.once(sessionHumanPromptStateChangedEvent.name, () => {
+      started.resolve();
+      return barrier.promise;
+    });
+    const old = registry.get('ordered')!;
+    const signalInput = jest.spyOn(old, 'signalInput');
+    const write = gateway.handleInput(client, { sessionId: 'ordered', data: 'x', ttyMode: true });
+    await started.promise;
+    registry.dispose('ordered');
+    registry.create('ordered', 'tmux_ordered');
+    const draft = humanPromptState.recordPromptText('tmux_ordered');
+    barrier.resolve();
+    await expect(write).resolves.toBeUndefined();
+    expect(signalInput).not.toHaveBeenCalled();
+    expect(terminalIO.sendLiteralText).not.toHaveBeenCalled();
+    expect(humanPromptState.getState('tmux_ordered')).toEqual(draft);
+  });
+
+  it.each(['x', '\r', '\x7f'])(
+    'does not apply late completion of %j to a restored draft at the same generation',
+    async (data) => {
+      const { gateway, client, terminalIO, registry, humanPromptState } = await setup();
+      const started = deferred<void>();
+      const finish = deferred<void>();
+      const hold = () => {
+        started.resolve();
+        return finish.promise;
+      };
+      jest.mocked(terminalIO.sendLiteralText!).mockImplementation(hold);
+      jest.mocked(terminalIO.sendControl!).mockImplementation(hold);
+      if (data !== 'x') humanPromptState.recordPromptText('tmux_ordered', 1);
+      const write = gateway.handleInput(client, { sessionId: 'ordered', data, ttyMode: true });
+      await started.promise;
+      registry.dispose('ordered');
+      registry.create('ordered', 'tmux_ordered');
+      const draft = humanPromptState.recordPromptText('tmux_ordered', 1, data === 'x');
+      finish.resolve();
+      await expect(write).resolves.toBeUndefined();
+      expect(humanPromptState.getState('tmux_ordered')).toEqual(draft);
+      if (data === 'x')
+        expect(
+          humanPromptState.transitionToAwaiting('tmux_ordered', draft.generation).accepted,
+        ).toBe(false);
+    },
+  );
+
+  // Only the gateway routes raw cursor sequences to both the named and literal transports.
+  it.each([
+    { key: 'acknowledged Left', data: '\x1b[D', failedWrite: null },
+    { key: 'unconfirmed Left', data: '\x1b[D', failedWrite: 'sendControl' },
+    { key: 'unconfirmed unmapped Home', data: '\x1b[H', failedWrite: 'sendLiteralText' },
+  ] as const)('keeps the draft after $key and Backspace', async ({ data, failedWrite }) => {
+    const { gateway, client, terminalIO, humanPromptState } = await setup();
+    const send = (data: string) =>
+      gateway.handleInput(client, { sessionId: 'ordered', data, ttyMode: true });
+    await send('x');
+    if (failedWrite) {
+      jest.mocked(terminalIO[failedWrite]!).mockRejectedValueOnce(new Error('lost reply'));
+      await expect(send(data)).rejects.toThrow(/^TTY input failed$/);
+    } else {
+      await send(data);
+    }
+    await send('\x7f');
+    expect(humanPromptState.getState('tmux_ordered').phase).toBe('draft_active');
+    expect(humanPromptState.getQuietSnapshot('tmux_ordered')).toBeNull();
+  });
+
+  it('sanitizes an unconfirmed text write and keeps the draft through Enter and later edits', async () => {
+    const { gateway, client, terminalIO, humanPromptState } = await setup();
+    jest.mocked(terminalIO.sendLiteralText!).mockRejectedValueOnce(new Error('private command'));
+    const send = (data: string) =>
+      gateway.handleInput(client, { sessionId: 'ordered', data, ttyMode: true });
+    const failed = send('x');
+    const next = send('\r');
+    await expect(failed).rejects.toThrow(/^TTY input failed$/);
+    await next;
+    expect(terminalIO.sendLiteralText).toHaveBeenCalledTimes(1);
+    expect(terminalIO.sendControl).toHaveBeenCalledTimes(1);
+    expect(humanPromptState.getState('tmux_ordered').phase).toBe('draft_active');
+
+    // A confirmed text write lifts the pending flag, but cannot prove what the first write did.
+    await send('y');
+    await send('\x7f');
+    await send('\x7f');
+    expect(humanPromptState.getQuietSnapshot('tmux_ordered')).toBeNull();
+  });
+
+  it('rejects embedded NUL before activating a draft', async () => {
+    const { gateway, client, terminalIO, humanPromptState } = await setup();
+    await expect(
+      gateway.handleInput(client, { sessionId: 'ordered', data: 'x\0y', ttyMode: true }),
+    ).rejects.toThrow(WsException);
+    expect(terminalIO.sendLiteralText).not.toHaveBeenCalled();
+    expect(humanPromptState.getState('tmux_ordered').phase).toBe('inactive');
   });
 
   it('binds a pending image gesture to the draft after an earlier Enter while allowing immediate cancellation', async () => {
@@ -4523,7 +4716,7 @@ describe('TerminalGateway input arrival order', () => {
     (terminalIO.sendControl as jest.Mock).mockImplementation(paneIO.sendControl.bind(paneIO));
     terminalIO.withComposer = paneIO.withComposer.bind(paneIO);
     const alive = deferred<boolean>();
-    (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
+    (terminalIO.ttySessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
     const enter = gateway.handleInput(client, { sessionId, data: '\r', ttyMode: true });
     const gesture = { projectId, sessionId, gestureId: randomUUID() };
     const cancelled = { ...gesture, gestureId: randomUUID() };
@@ -4554,7 +4747,7 @@ describe('TerminalGateway input arrival order', () => {
   });
 
   it('keeps Ctrl+C behind printable input waiting for prompt activation', async () => {
-    const { gateway, client, terminalIO, eventEmitter } = await setup();
+    const { gateway, client, terminalIO, eventEmitter, signal } = await setup();
     const promotion = deferred<void>();
     const started = deferred<void>();
     eventEmitter.once(sessionHumanPromptStateChangedEvent.name, () => {
@@ -4570,19 +4763,18 @@ describe('TerminalGateway input arrival order', () => {
     promotion.resolve();
     await Promise.all([first, second]);
     const target = { name: 'tmux_ordered' };
-    expect(terminalIO.sendLiteralText).toHaveBeenCalledWith(target, 'a');
+    expect(terminalIO.sendLiteralText).toHaveBeenCalledWith(target, 'a', signal);
     expect(terminalIO.sendControl).toHaveBeenCalledWith(target, ['C-c']);
     expect((terminalIO.sendLiteralText as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
       (terminalIO.sendControl as jest.Mock).mock.invocationCallOrder[0],
     );
-    gateway.onModuleDestroy();
   });
 
   it.each(['throw', 'reject'] as const)(
     'continues after a handler dependency can %s',
     async (failure) => {
-      const { gateway, client, terminalIO } = await setup();
-      (terminalIO.sessionExists as jest.Mock).mockImplementationOnce(() => {
+      const { gateway, client, terminalIO, signal } = await setup();
+      (terminalIO.ttySessionExists as jest.Mock).mockImplementationOnce(() => {
         if (failure === 'throw') throw new Error('liveness failed');
         return Promise.reject(new Error('liveness failed'));
       });
@@ -4592,13 +4784,86 @@ describe('TerminalGateway input arrival order', () => {
         data: 'b',
         ttyMode: true,
       });
-      await expect(first).rejects.toThrow('liveness failed');
+      await expect(first).rejects.toThrow('TTY input failed');
       await second;
       expect(terminalIO.sendLiteralText).toHaveBeenCalledTimes(1);
-      expect(terminalIO.sendLiteralText).toHaveBeenCalledWith({ name: 'tmux_ordered' }, 'b');
-      gateway.onModuleDestroy();
+      expect(terminalIO.sendLiteralText).toHaveBeenCalledWith(
+        { name: 'tmux_ordered' },
+        'b',
+        signal,
+      );
     },
   );
+
+  // Keep the real TTY fallback and registry so a CLI failure can expose an erroneous retirement.
+  it('keeps the session and draft after an unanswered CLI probe and checks again on the next key', async () => {
+    const {
+      gateway,
+      client,
+      terminalIO,
+      registry,
+      humanPromptState,
+      sessionTerminalRuntime,
+      signal,
+    } = await setup();
+    const executor = new CliForegroundExecutor();
+    const io = new TerminalIOService(executor, {} as never, humanPromptState, {} as never);
+    terminalIO.ttySessionExists = io.ttySessionExists.bind(io);
+    const session = registry.get('ordered')!;
+    const draft = humanPromptState.recordPromptText(session.tmuxSessionName, 1);
+    const input = { sessionId: 'ordered', data: '\r', ttyMode: true };
+    executor.enqueueResponse({ type: 'failure', stderr: 'private diagnostic' });
+    await expect(gateway.handleInput(client, input)).rejects.toThrow(/^TTY input failed$/);
+    expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+    expect(signal.aborted).toBe(false);
+    expect(registry.get('ordered')).toBe(session);
+    expect(humanPromptState.getState(session.tmuxSessionName)).toEqual(draft);
+    expect(terminalIO.sendControl).not.toHaveBeenCalled();
+    await gateway.handleInput(client, input);
+    expect(executor.calls.map(({ argv }) => argv)).toEqual([
+      ['tmux', 'has-session', '-t', '=tmux_ordered'],
+      ['tmux', 'has-session', '-t', '=tmux_ordered'],
+    ]);
+    expect(terminalIO.sendControl).toHaveBeenCalledTimes(1);
+    expect(humanPromptState.getState(session.tmuxSessionName).phase).toBe('awaiting_stable_idle');
+  });
+
+  it('does not reactivate the cleared draft when a fallback probe answers after shutdown', async () => {
+    const { gateway, client, terminalIO, humanPromptState, sessionTerminalRuntime, signal } =
+      await setup();
+    const executor = new CliForegroundExecutor();
+    const io = new TerminalIOService(executor, {} as never, humanPromptState, {} as never);
+    terminalIO.ttySessionExists = io.ttySessionExists.bind(io);
+    const started = deferred<void>();
+    const resumed = deferred<void>();
+    const run = executor.run.bind(executor);
+    jest.spyOn(executor, 'run').mockImplementationOnce(async (options) => {
+      started.resolve();
+      await resumed.promise;
+      return run(options);
+    });
+    const input = gateway.handleInput(client, { sessionId: 'ordered', data: 'x', ttyMode: true });
+    const outcome = input.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await started.promise;
+    gateway.onModuleDestroy();
+    jest.useFakeTimers();
+    try {
+      const shutdown = io.beforeApplicationShutdown();
+      await jest.advanceTimersByTimeAsync(5000);
+      await shutdown;
+    } finally {
+      jest.useRealTimers();
+      resumed.resolve();
+    }
+    expect(await outcome).toBeInstanceOf(WsException);
+    expect(signal.aborted).toBe(false);
+    expect(humanPromptState.getState('tmux_ordered').phase).toBe('inactive');
+    expect(terminalIO.sendLiteralText).not.toHaveBeenCalled();
+    expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+  });
 
   it('shares one order for typed input, prompt paste, and the following Enter', async () => {
     const { gateway, client, terminalIO } = await setup();
@@ -4606,7 +4871,7 @@ describe('TerminalGateway input arrival order', () => {
     const paste = deferred<void>();
     const pasteStarted = deferred<void>();
     const writes: string[] = [];
-    (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
+    (terminalIO.ttySessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
     (terminalIO.sendLiteralText as jest.Mock).mockImplementation(async (_target, data) => {
       writes.push(data);
     });
@@ -4620,7 +4885,7 @@ describe('TerminalGateway input arrival order', () => {
     });
     const first = gateway.handleInput(client, { sessionId: 'ordered', data: 'a', ttyMode: true });
     const second = gateway.handleInput(client, promptPastePayload('ordered'));
-    const third = gateway.handleInput(client, { sessionId: 'ordered', data: '\r' });
+    const third = gateway.handleInput(client, { sessionId: 'ordered', data: '\r', ttyMode: true });
     expect(writes).toEqual([]);
     alive.resolve(true);
     await pasteStarted.promise;
@@ -4628,26 +4893,28 @@ describe('TerminalGateway input arrival order', () => {
     paste.resolve();
     await Promise.all([first, second, third]);
     expect(writes).toEqual(['a', 'paste', 'Enter']);
-    gateway.onModuleDestroy();
   });
 
   it('allows another session to finish while one session is blocked', async () => {
-    const { gateway, client, terminalIO } = await setup();
+    const { gateway, client, terminalIO, registry } = await setup();
     const alive = deferred<boolean>();
-    (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
+    (terminalIO.ttySessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
     const blocked = gateway.handleInput(client, { sessionId: 'ordered', data: 'a', ttyMode: true });
     await gateway.handleInput(client, { sessionId: 'independent', data: 'b', ttyMode: true });
     expect(terminalIO.sendLiteralText).toHaveBeenCalledTimes(1);
-    expect(terminalIO.sendLiteralText).toHaveBeenCalledWith({ name: 'tmux_independent' }, 'b');
+    expect(terminalIO.sendLiteralText).toHaveBeenCalledWith(
+      { name: 'tmux_independent' },
+      'b',
+      registry.get('independent')!.disposedSignal,
+    );
     alive.resolve(true);
     await blocked;
-    gateway.onModuleDestroy();
   });
 
   it('retires queued input when a session is removed and releases idle queues', async () => {
     const { gateway, client, terminalIO, registry } = await setup();
     const alive = deferred<boolean>();
-    (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
+    (terminalIO.ttySessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
     const first = gateway.handleInput(client, { sessionId: 'ordered', data: 'a', ttyMode: true });
     const queued = gateway.handleInput(client, promptPastePayload('ordered'));
     gateway.endStandaloneTerminal('ordered', 'Ended');
@@ -4662,6 +4929,5 @@ describe('TerminalGateway input arrival order', () => {
     expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
     await gateway.handleInput(client, { sessionId: 'ordered', data: 'b', ttyMode: true });
     expect(queues.size).toBe(0);
-    gateway.onModuleDestroy();
   });
 });

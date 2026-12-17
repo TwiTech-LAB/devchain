@@ -232,7 +232,7 @@ describe('TeamsStore', () => {
 
         expect(planning.createdAt).toBe('2026-10-02T08:00:00.000Z');
         expect(builders.createdAt).toBe('2026-10-02T08:00:00.001Z');
-        const result = await store.listTeams(projectId);
+        const result = await store.listTeams(projectId, 'main');
         expect(result.items.map((team) => [team.name, team.createdAt])).toEqual([
           ['Planning', '2026-10-02T08:00:00.000Z'],
           ['Builders', '2026-10-02T08:00:00.001Z'],
@@ -340,7 +340,7 @@ describe('TeamsStore', () => {
       (sqlite.prepare as jest.Mock).mockRestore();
 
       // Team should NOT exist (transaction rolled back)
-      const listed = await store.listTeams(projectId);
+      const listed = await store.listTeams(projectId, 'main');
       expect(listed.items).toHaveLength(0);
     });
   });
@@ -367,7 +367,7 @@ describe('TeamsStore', () => {
         memberAgentIds: [agentC],
       });
 
-      const result = await store.listTeams(projectId);
+      const result = await store.listTeams(projectId, 'main');
 
       expect(result.total).toBe(2);
       expect(result.items).toHaveLength(2);
@@ -401,7 +401,7 @@ describe('TeamsStore', () => {
         });
       }
 
-      const result = await store.listTeams(projectId);
+      const result = await store.listTeams(projectId, 'main');
 
       expect(result.items.map((team) => team.id)).toEqual([earlier.id, later.id]);
     });
@@ -418,7 +418,7 @@ describe('TeamsStore', () => {
         await db.insert(teams).values({ ...team, projectId, createdAt, updatedAt: createdAt });
       }
 
-      const result = await store.listTeams(projectId);
+      const result = await store.listTeams(projectId, 'main');
 
       expect(result.items.map((team) => team.name)).toEqual(['Planning', 'Builders']);
     });
@@ -436,7 +436,7 @@ describe('TeamsStore', () => {
         memberAgentIds: [agentA, agentB],
       });
 
-      const result = await store.listTeams(projectId);
+      const result = await store.listTeams(projectId, 'main');
 
       expect(result.items).toEqual(
         expect.arrayContaining([
@@ -466,8 +466,8 @@ describe('TeamsStore', () => {
         memberAgentIds: [],
       });
 
-      const page1 = await store.listTeams(projectId, { limit: 2, offset: 0 });
-      const page2 = await store.listTeams(projectId, { limit: 2, offset: 2 });
+      const page1 = await store.listTeams(projectId, 'main', { limit: 2, offset: 0 });
+      const page2 = await store.listTeams(projectId, 'main', { limit: 2, offset: 2 });
 
       expect(page1.items).toHaveLength(2);
       expect(page1.total).toBe(3);
@@ -495,7 +495,7 @@ describe('TeamsStore', () => {
         memberAgentIds: [agentC],
       });
 
-      const result = await store.listTeams(projectId, { q: 'team' });
+      const result = await store.listTeams(projectId, 'main', { q: 'team' });
       expect(result.items).toHaveLength(2);
       expect(result.total).toBe(2);
       expect(result.items.map((t) => t.name).sort()).toEqual(['Backend Team', 'Frontend Team']);
@@ -528,11 +528,11 @@ describe('TeamsStore', () => {
       });
 
       // q matches 3 teams ("Alpha Team", "Beta Team", "Gamma Team"), page size 2
-      const page1 = await store.listTeams(projectId, { q: 'team', limit: 2, offset: 0 });
+      const page1 = await store.listTeams(projectId, 'main', { q: 'team', limit: 2, offset: 0 });
       expect(page1.items).toHaveLength(2);
       expect(page1.total).toBe(3);
 
-      const page2 = await store.listTeams(projectId, { q: 'team', limit: 2, offset: 2 });
+      const page2 = await store.listTeams(projectId, 'main', { q: 'team', limit: 2, offset: 2 });
       expect(page2.items).toHaveLength(1);
       expect(page2.total).toBe(3);
     });
@@ -545,14 +545,14 @@ describe('TeamsStore', () => {
         memberAgentIds: [agentA],
       });
 
-      const result = await store.listTeams(projectId, { q: 'zzz-no-match' });
+      const result = await store.listTeams(projectId, 'main', { q: 'zzz-no-match' });
       expect(result.items).toHaveLength(0);
       expect(result.total).toBe(0);
     });
 
     it('returns empty result for project with no teams', async () => {
       const otherProjectId = await seedProject(db, 'other-project');
-      const result = await store.listTeams(otherProjectId);
+      const result = await store.listTeams(otherProjectId, 'main');
 
       expect(result.items).toHaveLength(0);
       expect(result.total).toBe(0);
@@ -577,10 +577,10 @@ describe('TeamsStore', () => {
         await db.insert(teams).values({ ...team, projectId, updatedAt: team.createdAt });
       }
 
-      const result = await store.listTeamsWithMembers(projectId);
+      const result = await store.listTeamsWithMembers(projectId, 'main');
 
       expect(result.map(({ team }) => team.name)).toEqual(['Planning', 'Builders']);
-      const listed = await store.listTeams(projectId);
+      const listed = await store.listTeams(projectId, 'main');
       expect(result.map(({ team }) => team.id)).toEqual(listed.items.map((team) => team.id));
     });
   });
@@ -606,8 +606,12 @@ describe('TeamsStore', () => {
         memberAgentIds: [agentC],
       });
 
-      const fuzzyPage = await store.listTeams(projectId, { q: 'team', limit: 2, offset: 0 });
-      const exactMatch = await store.findTeamByExactName(projectId, 'platform');
+      const fuzzyPage = await store.listTeams(projectId, 'main', {
+        q: 'team',
+        limit: 2,
+        offset: 0,
+      });
+      const exactMatch = await store.findTeamByExactName(projectId, 'platform', 'main');
 
       expect(fuzzyPage.items).toHaveLength(2);
       expect(fuzzyPage.items.some((team) => team.name === 'Platform')).toBe(false);
@@ -631,7 +635,7 @@ describe('TeamsStore', () => {
         memberAgentIds: [otherAgent],
       });
 
-      const result = await store.findTeamByExactName(otherProjectId, 'platform');
+      const result = await store.findTeamByExactName(otherProjectId, 'platform', 'main');
 
       expect(result).toBeNull();
     });
@@ -1519,13 +1523,14 @@ describe('TeamsStore', () => {
       );
 
       const listed = (options: { excludeDisabledMembers?: boolean }) =>
-        store.listTeams(projectId, { q: 'Disabled Team', ...options });
+        store.listTeams(projectId, 'main', { q: 'Disabled Team', ...options });
       expect((await listed({})).items[0].memberCount).toBe(4);
       expect((await listed({ excludeDisabledMembers: true })).items[0].memberCount).toBe(3);
 
       const withMembers = async (options: { excludeDisabledMembers?: boolean }) =>
-        (await store.listTeamsWithMembers(projectId, options)).find((r) => r.team.id === teamId)!
-          .memberAgentIds;
+        (await store.listTeamsWithMembers(projectId, 'main', options)).find(
+          (r) => r.team.id === teamId,
+        )!.memberAgentIds;
       expect((await withMembers({})).sort()).toEqual([lead, enabled, enabled2, disabled].sort());
       expect((await withMembers({ excludeDisabledMembers: true })).sort()).toEqual(
         [lead, enabled, enabled2].sort(),
@@ -1721,7 +1726,7 @@ describe('TeamsStore', () => {
         }),
       ).rejects.toThrow(ConflictError);
 
-      const all = await store.listTeams(projectId);
+      const all = await store.listTeams(projectId, 'main');
       const matches = all.items.filter((t) => t.name === 'ConflictRollback');
       expect(matches).toHaveLength(1);
       expect(matches[0].memberCount).toBe(1);

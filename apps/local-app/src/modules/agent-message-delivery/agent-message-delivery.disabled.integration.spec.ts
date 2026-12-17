@@ -19,6 +19,7 @@ import { SessionsMessagePoolService } from '../sessions/services/sessions-messag
 import { SessionCoordinatorService } from '../sessions/services/session-coordinator.service';
 import { SessionLifecycleFacade } from '../sessions/services/session-lifecycle-facade.service';
 import { MessageLogService } from '../sessions/services/message-log.service';
+import { TerminalSessionRegistry } from '../terminal/services/terminal-session/terminal-session-registry';
 import { HumanPromptStateService } from '../terminal/services/human-prompt-state.service';
 import { TerminalIOService } from '../terminal/services/terminal-io/terminal-io.service';
 import { CliForegroundExecutor } from '../terminal/services/process-executor/fake-process-executor';
@@ -72,6 +73,8 @@ function buildChain(poolEnabled = true) {
   );
   let behaviorGate: Promise<void> = Promise.resolve();
   const coordinator = new SessionCoordinatorService();
+  const registry = new TerminalSessionRegistry(undefined, humanPromptState);
+  registry.create(state.activeSession!.id, state.activeSession!.tmuxSessionId!);
   const pool = new SessionsMessagePoolService(
     sessions as never,
     coordinator,
@@ -97,6 +100,7 @@ function buildChain(poolEnabled = true) {
     new MessageLogService(),
     { notifySendersOfFailure: jest.fn().mockResolvedValue(undefined) } as never,
     humanPromptState,
+    registry,
   );
   const facade = new SessionLifecycleFacade(
     {} as never,

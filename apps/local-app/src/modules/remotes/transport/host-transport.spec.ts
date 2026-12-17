@@ -30,6 +30,28 @@ const route = {
 } as const satisfies HostRoute;
 const params = { id: 'a/b' };
 
+it('declares the Operator public settings push and status routes', () => {
+  const { putOperatorPublicSettings: push, getOperatorPublicSettingsStatus: status } = hostRoutes;
+  expect([push.method, push.path({}), Object.keys(push.statuses)]).toEqual([
+    'PUT',
+    '/api/host/operator-public-settings',
+    ['202'],
+  ]);
+  expect([status.method, status.path({}), Object.keys(status.statuses)]).toEqual([
+    'GET',
+    '/api/host/operator-public-settings/status',
+    ['200'],
+  ]);
+  expect(
+    status.statuses[200].safeParse({
+      appliedRevision: null,
+      version: null,
+      cloudInstanceId: null,
+      lastConnection: null,
+    }).success,
+  ).toBe(true);
+});
+
 /** Stubs the network seam to hang until the request's signal aborts; returns that signal once seen. */
 function hangUntilAborted(): () => AbortSignal | undefined {
   let signal: AbortSignal | undefined;

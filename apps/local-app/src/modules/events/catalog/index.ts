@@ -37,6 +37,7 @@ import { sessionRuntimeContextUpdatedEvent } from './session.runtime-context.upd
 import { teamConfigUpdatedEvent } from './team.config.updated';
 import { teamMemberAddedEvent } from './team.member.added';
 import { teamMemberRemovedEvent } from './team.member.removed';
+import { trackCreatedEvent, trackUpdatedEvent, trackRemovedEvent } from './track';
 import { sessionActivityChangedEvent } from './session.activity.changed';
 import { sessionCloudConnectedEvent } from './session.cloud-connected';
 import { sessionCloudDisconnectedEvent } from './session.cloud-disconnected';
@@ -53,6 +54,11 @@ import { remoteBindingChangedEvent } from './remote.binding.changed';
 import { providerUsageUpdatedEvent } from './provider-usage.updated';
 import { vaultRequestPendingEvent } from './vault.request.pending';
 import { vaultRequestResolvedEvent } from './vault.request.resolved';
+import {
+  operatorHelperPendingEvent,
+  operatorHelperResolvedEvent,
+  operatorHelperRevokedEvent,
+} from './operator.helper';
 
 // Re-export individual event definitions for direct import
 export { settingsTerminalChangedEvent } from './settings.terminal.changed';
@@ -118,6 +124,9 @@ export const eventCatalog = {
   [teamConfigUpdatedEvent.name]: teamConfigUpdatedEvent.schema,
   [teamMemberAddedEvent.name]: teamMemberAddedEvent.schema,
   [teamMemberRemovedEvent.name]: teamMemberRemovedEvent.schema,
+  [trackCreatedEvent.name]: trackCreatedEvent.schema,
+  [trackUpdatedEvent.name]: trackUpdatedEvent.schema,
+  [trackRemovedEvent.name]: trackRemovedEvent.schema,
   [sessionActivityChangedEvent.name]: sessionActivityChangedEvent.schema,
   [sessionCloudConnectedEvent.name]: sessionCloudConnectedEvent.schema,
   [sessionCloudDisconnectedEvent.name]: sessionCloudDisconnectedEvent.schema,
@@ -134,6 +143,9 @@ export const eventCatalog = {
   [providerUsageUpdatedEvent.name]: providerUsageUpdatedEvent.schema,
   [vaultRequestPendingEvent.name]: vaultRequestPendingEvent.schema,
   [vaultRequestResolvedEvent.name]: vaultRequestResolvedEvent.schema,
+  [operatorHelperPendingEvent.name]: operatorHelperPendingEvent.schema,
+  [operatorHelperResolvedEvent.name]: operatorHelperResolvedEvent.schema,
+  [operatorHelperRevokedEvent.name]: operatorHelperRevokedEvent.schema,
 } as const;
 
 export type EventName = keyof typeof eventCatalog;
@@ -145,11 +157,15 @@ export const eventNames = Object.keys(eventCatalog) as EventName[];
 // bypass it.
 export const transientEventNames = [
   'agent.updated',
+  'claude.hooks.ask_user_question.pending',
   'epic.relations.invalidated',
   'epic.time.scope.invalidated',
   'provider-usage.updated',
   'settings.activity.changed',
   'session.transcript.updated',
+  'operator.helper.pending',
+  'operator.helper.resolved',
+  'operator.helper.revoked',
 ] as const satisfies readonly EventName[];
 
 const transientEventNameSet: ReadonlySet<EventName> = new Set(transientEventNames);

@@ -3,6 +3,7 @@ import type { RemoteOperation } from '../../storage/models/domain.models';
 import type { SyncPathInspection } from '../../file-sync/sync-path-inspection.dto';
 import { ForceSyncOperation } from './force-sync.operation';
 import type { RemoteOperationStepRun } from './remote-operation.types';
+import { RemoteWorktreeGuard } from './remote-worktree-guard';
 
 function setup(source: 'home' | 'vm' = 'home', homeRepository = true, vmRepository = true) {
   const home: SyncPathInspection = {
@@ -18,13 +19,14 @@ function setup(source: 'home' | 'vm' = 'home', homeRepository = true, vmReposito
   const vm = { ...home, repository: vmRepository };
   const binding = { state: 'remote', remoteId: 'r' };
   const healthState = { online: true, versionMatches: true, apiKeyRejected: false };
-  const health = { refresh: jest.fn(async () => healthState) };
+  const health = { refresh: jest.fn(async () => healthState), getState: () => healthState };
   const bindings = { get: jest.fn(async () => binding) };
   const host = {
     gitCoordinatorRecord: jest.fn(),
     gitCoordinatorReopen: jest.fn(),
     syncDevice: jest.fn(async () => ({ deviceId: 'VM' })),
     syncInspect: jest.fn(async () => vm),
+    listWorktrees: jest.fn(async () => ({ lanes: [] })),
     freeze: jest.fn(),
     stopSessions: jest.fn(),
     thaw: jest.fn(),
@@ -56,6 +58,13 @@ function setup(source: 'home' | 'vm' = 'home', homeRepository = true, vmReposito
     handoff as never,
     live as never,
     upkeep as never,
+    new RemoteWorktreeGuard(
+      {} as never,
+      host as never,
+      health as never,
+      files as never,
+      {} as never,
+    ),
   );
   const operation: RemoteOperation = {
     id: 'op',

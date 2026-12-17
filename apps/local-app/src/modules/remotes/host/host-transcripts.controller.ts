@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import {
   BadRequestException,
   Body,
@@ -22,6 +23,10 @@ import { hostRoutes } from '../contract/host-routes';
 import type { HostHandlerResponse } from '../contract/host-routes';
 
 @ApiTags('Host transcripts')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Transfers session transcript inventories and files during project handoffs.',
+})
 @Controller('api/host/transcripts')
 export class HostTranscriptsController {
   constructor(private readonly files: TranscriptFilesService) {}

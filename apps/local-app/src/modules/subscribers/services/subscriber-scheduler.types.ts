@@ -1,3 +1,5 @@
+import type { ActionSkipReason } from '../actions/action.interface';
+
 export interface SubscriberExecutionResult {
   subscriberId: string;
   subscriberName: string;
@@ -14,7 +16,13 @@ export interface SubscriberExecutionResult {
     | 'cooldown'
     | 'action_not_found'
     | 'session_error'
-    | 'superseded_runtime';
+    | 'event_origin_unavailable'
+    | 'superseded_runtime'
+    | ActionSkipReason;
+  /** With an action skip reason: the non-negative integer count the action reported. */
+  skipCount?: number;
+  /** The verified origin's track (null for Main); absent when no origin was resolved. */
+  trackId?: string | null;
 }
 
 export interface ScheduledTask {

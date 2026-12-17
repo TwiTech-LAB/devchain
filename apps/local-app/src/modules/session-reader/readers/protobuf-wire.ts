@@ -55,6 +55,43 @@ function readVarint(buf: Uint8Array, pos: number): [number, number] {
  */
 export function decodeMessage(buf: Uint8Array): WireMessage {
   const out: WireMessage = new Map();
+  visitFields(buf, (field, entry) => {
+    const bucket = out.get(field);
+    if (bucket) bucket.push(entry);
+    else out.set(field, [entry]);
+  });
+  return out;
+}
+
+/** Preserve the original wire bytes of every field the caller does not replace. */
+export function rewriteMessageBytes(
+  buf: Uint8Array,
+  replace: (field: number, bytes: Uint8Array) => Uint8Array | undefined,
+): Buffer {
+  const parts: Uint8Array[] = [];
+  let start = 0;
+  visitFields(buf, (field, entry, afterKey, end) => {
+    if (!entry.bytes) return;
+    const value = replace(field, entry.bytes);
+    if (value === undefined) return;
+    const length = [];
+    let n = value.length;
+    while (n >= 128) {
+      length.push((n & 127) | 128);
+      n = Math.floor(n / 128);
+    }
+    length.push(n);
+    parts.push(buf.subarray(start, afterKey), Buffer.from(length), value);
+    start = end;
+  });
+  parts.push(buf.subarray(start));
+  return Buffer.concat(parts);
+}
+
+function visitFields(
+  buf: Uint8Array,
+  visit: (field: number, entry: WireField, afterKey: number, end: number) => void,
+): void {
   let i = 0;
   while (i < buf.length) {
     const [key, afterKey] = readVarint(buf, i);
@@ -95,11 +132,8 @@ export function decodeMessage(buf: Uint8Array): WireMessage {
         throw new ProtobufDecodeError(`unsupported wire type ${wireType}`);
     }
 
-    const bucket = out.get(field);
-    if (bucket) bucket.push(entry);
-    else out.set(field, [entry]);
+    visit(field, entry, afterKey, i);
   }
-  return out;
 }
 
 /** First varint value for `field`, or `undefined` when absent/not a varint. */

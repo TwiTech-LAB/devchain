@@ -124,15 +124,27 @@ export async function destroyExpectedSession(
   };
 }
 
-function isAuthoritativeMissingTmuxResponse(
+export function isAuthoritativeMissingTmuxResponse(
   result: ExecutorResult,
   target: SessionTarget,
 ): boolean {
-  if (result.timedOut || result.truncated || result.exitCode === null) return false;
+  if (
+    result.success ||
+    result.timedOut ||
+    result.truncated ||
+    result.exitCode !== 1 ||
+    result.stdout !== ''
+  )
+    return false;
 
-  const stderr = result.stderr.trim();
+  // A stopped server may leave its socket behind or remove it completely.
+  // Accept one exact diagnostic, without swallowing extra output.
+  const stderr = result.stderr.replace(/\n$/, '');
   return (
-    stderr === `can't find session: ${target.name}` || /^no server running on \S+$/.test(stderr)
+    stderr === `can't find session: ${target.name}` ||
+    stderr === `can't find session ${target.name}` ||
+    /^no server running on \S+$/.test(stderr) ||
+    /^error connecting to \/[^\r\n()]*[^\s/()] \(No such file or directory\)$/.test(stderr)
   );
 }
 
@@ -173,6 +185,30 @@ export async function sessionExists(
   signal?.throwIfAborted();
   if (result.timedOut) throw new TimeoutError('tmux session liveness check timed out');
   return result.success;
+}
+
+// A false TTY result authorizes durable retirement and provider cleanup.
+export async function ttySessionExists(
+  executor: ProcessExecutor,
+  target: SessionTarget,
+  signal: AbortSignal,
+): Promise<boolean> {
+  let result: ExecutorResult | undefined;
+  try {
+    result = await executor.run({
+      argv: ['tmux', 'has-session', '-t', `=${target.name}`],
+      mode: 'pipe',
+      signal,
+    });
+  } catch {
+    // Executor errors can contain private paths. Treat them like a missing reply.
+  }
+
+  signal.throwIfAborted();
+  if (result?.success && !result.timedOut && !result.truncated && result.exitCode === 0)
+    return true;
+  if (result && !result.success && isAuthoritativeMissingTmuxResponse(result, target)) return false;
+  throw new Error('TTY session check failed');
 }
 
 /**

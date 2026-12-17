@@ -62,6 +62,11 @@ const RawNeedSequenceSchema = z.object({
 
 const RawStatusSchema = FolderSyncStatusSchema.omit({ folderId: true, peer: true });
 
+const LocalFolderConfigurationSchema = SyncFolderConfigurationSchema.extend({
+  path: z.string(),
+  versioning: z.object({ type: z.string() }),
+});
+
 const FolderErrorsSchema = z.object({
   errors: z.array(z.object({ path: z.string(), error: z.string() })).nullable(),
 });
@@ -657,6 +662,14 @@ export class FileSyncService {
 
   async folderConfiguration(folderId: string) {
     return SyncFolderConfigurationSchema.parse(
+      await this.client().request('GET', `/rest/config/folders/${enc(folderId)}`),
+    );
+  }
+
+  /** Keep local paths out of the host's folder configuration response. */
+  async localGitConfiguration(projectId: string) {
+    const folderId = projectFolderId(projectId, 'git');
+    return LocalFolderConfigurationSchema.parse(
       await this.client().request('GET', `/rest/config/folders/${enc(folderId)}`),
     );
   }

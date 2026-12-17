@@ -9,7 +9,8 @@ import { pipeline } from 'node:stream/promises';
 import { eq } from 'drizzle-orm';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
-import { sessions, agents, projects } from '../../storage/db/schema';
+import { isWorktreeName, managedWorktreePath } from '../../worktrees/worktree-path';
+import { sessions, agents, projects, tracks } from '../../storage/db/schema';
 import {
   encodeClaudeProjectPath,
   readClaudeToolResultPaths,
@@ -302,7 +303,16 @@ export class TranscriptFilesService {
       .get();
     if (!project || !isAbsolute(project.rootPath)) return new Set();
     const root = resolve(project.rootPath);
-    return new Set([root, await realpath(root).catch(() => root)]);
+    const paths = new Set([root, await realpath(root).catch(() => root)]);
+    // The host may have released its checkouts before it lists transcript dependencies.
+    for (const { slug } of this.db
+      .select({ slug: tracks.slug })
+      .from(tracks)
+      .where(eq(tracks.projectId, projectId))
+      .all()) {
+      if (isWorktreeName(slug)) paths.add(managedWorktreePath(projectId, slug));
+    }
+    return paths;
   }
 
   private claudeDependency(

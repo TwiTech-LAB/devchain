@@ -3,6 +3,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const { randomBytes } = require("node:crypto");
 const { homedir, constants } = require("node:os");
 const { delimiter, join, resolve } = require("node:path");
+const { setImmediate: nextTurn } = require("node:timers/promises");
 
 const QUEUE_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
@@ -44,13 +45,13 @@ function readOwner(file) {
 }
 
 function isStale(owner) {
-  // An unpublished pgid cannot prove that a crashed owner never spawned a child.
+  // Only a gated launcher guarantees that an unpublished child cannot run.
   return (
     owner &&
     isPid(owner.pid) &&
-    isPid(owner.pgid) &&
     !isAlive(owner.pid) &&
-    !isAlive(-owner.pgid)
+    ((owner.gated === true && owner.pgid === null) ||
+      (isPid(owner.pgid) && !isAlive(-owner.pgid)))
   );
 }
 
@@ -117,13 +118,13 @@ function reclaim(dir, previousOwner) {
 }
 
 function signalState() {
-  const state = { signal: null, pgid: null, wake: null };
+  const state = { signal: null, target: null, wake: null };
   const handlers = SIGNALS.map((signal) => {
     const handler = () => {
       state.signal = state.signal || signal;
-      if (state.pgid) {
+      if (state.target) {
         try {
-          process.kill(-state.pgid, signal);
+          process.kill(state.target, signal);
         } catch (error) {
           if (error.code !== "ESRCH") throw error;
         }
@@ -162,6 +163,14 @@ function formatWait(ms) {
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
+// Keep the wait summary in the log tail, after the command and any worker tip.
+function reportWait(name, waited) {
+  if (waited === null) return;
+  process.stderr.write(
+    `Queue "${name}" waited ${formatWait(waited)} before this run.\n`,
+  );
+}
+
 function findExecutable(command, env) {
   const candidates = command.includes("/")
     ? [resolve(command)]
@@ -197,11 +206,30 @@ function scopedSpawnArgs(command, args, env) {
     : [command, args];
 }
 
-async function spawnAndForward({ command, args, env, pollMs, name }, state, onSpawn) {
+async function spawnAndForward(
+  { command, args, env, pollMs, name, gated, inherited },
+  state,
+  onSpawn,
+) {
   if (state.signal) return signalCode(state.signal);
   const [file, argv] = scopedSpawnArgs(command, args, env);
-  const child = spawn(file, argv, { env, stdio: "inherit", detached: true });
-  state.pgid = child.pid || null;
+  const child = gated
+    ? spawn(
+        process.execPath,
+        [require.resolve("./exclusive-run-gate"), command, file, ...argv],
+        {
+          env,
+          stdio: ["inherit", "inherit", "inherit", "pipe"],
+          detached: true,
+        },
+      )
+    : spawn(file, argv, { env, stdio: "inherit", detached: !inherited });
+  // An inherited command stays in its parent's already reserved group.
+  const pgid = !inherited && child.pid;
+  state.target = pgid ? -pgid : child.pid;
+  const gate = child.stdio[3];
+  // Cancellation can close the reader while permission is in flight.
+  gate?.on("error", () => gate.destroy());
   const result = new Promise((done) => {
     child.once("error", (error) => {
       process.stderr.write(
@@ -209,32 +237,193 @@ async function spawnAndForward({ command, args, env, pollMs, name }, state, onSp
       );
       done(1);
     });
-    child.once("exit", (code, signal) =>
-      done(signal ? signalCode(signal) : code),
-    );
+    child.once("exit", (code, signal) => {
+      if (inherited) state.target = null;
+      done(signal ? signalCode(signal) : code);
+    });
   });
   let publishError;
   try {
-    if (state.pgid && onSpawn) onSpawn(state.pgid);
+    if (pgid && onSpawn) onSpawn(pgid);
+    if (gate) {
+      // Service signals queued during synchronous admission and publication.
+      await nextTurn();
+      if (state.signal || !pgid) gate.destroy();
+      else gate.end(Buffer.from([1]));
+    }
   } catch (error) {
     publishError = error;
-    process.kill(-state.pgid, "SIGTERM");
+    if (gate) gate.destroy();
+    else process.kill(-pgid, "SIGTERM");
   }
   const code = await result;
   // The launcher may exit before its descendants; group liveness owns the lock.
-  while (state.pgid && isAlive(-state.pgid)) await pause(pollMs, state);
-  state.pgid = null;
+  while (pgid && isAlive(-pgid)) await pause(pollMs, state);
+  state.target = null;
   if (publishError) throw publishError;
   return state.signal ? signalCode(state.signal) : code;
 }
 
-async function runCommand({ command, args = [], env = process.env, pollMs = 2000 }) {
+async function runCommand({
+  command,
+  args = [],
+  env = process.env,
+  pollMs = 2000,
+  inherited = false,
+}) {
   const state = signalState();
   try {
-    return await spawnAndForward({ command, args, env, pollMs }, state);
+    return await spawnAndForward(
+      { command, args, env, pollMs, inherited },
+      state,
+    );
   } finally {
     state.dispose();
   }
+}
+
+function queueRoot(lockRoot, env) {
+  return resolve(
+    lockRoot || env.DEVCHAIN_QUEUE_DIR || join(homedir(), ".devchain", "locks"),
+  );
+}
+
+function rejectNested() {
+  process.stderr.write(
+    "Cannot start a nested full-tests run that would wait for its shared parent.\n",
+  );
+  return 1;
+}
+
+async function runScheduled(options) {
+  const state = signalState();
+  try {
+    return await schedule(options, state);
+  } finally {
+    state.dispose();
+  }
+}
+
+async function schedule(
+  {
+    command,
+    args = [],
+    env = process.env,
+    lockRoot,
+    pollMs = 2000,
+    onRefused,
+    onComplete,
+    parentToken = env.DEVCHAIN_TEST_QUEUE_TOKEN,
+    ...request
+  },
+  state,
+  publish,
+) {
+  if (!Number.isFinite(pollMs) || pollMs <= 0)
+    throw new Error("Queue pollMs must be positive.");
+  const { openTestCapacity, createOwner } = require("./test-capacity");
+  const root = queueRoot(lockRoot, env);
+  const owner = createOwner();
+  const queue = openTestCapacity(root);
+  let waitStart;
+  let lastNotice;
+  try {
+    while (!state.signal) {
+      const decision = queue.admit({ ...request, owner, parentToken });
+      if (decision.status === "nested") return rejectNested();
+      if (decision.status === "refused") {
+        onRefused?.(decision);
+        return 2;
+      }
+      if (decision.status === "wait") {
+        const now = Date.now();
+        waitStart ??= now;
+        if (lastNotice === undefined || now - lastNotice >= 60000) {
+          process.stderr.write('Queue "full-tests" waiting for capacity.\n');
+          lastNotice = now;
+        }
+        await pause(pollMs, state);
+        continue;
+      }
+
+      const waited = waitStart === undefined ? null : Date.now() - waitStart;
+      const code = await spawnAndForward(
+        {
+          name: "full-tests",
+          command,
+          args: typeof args === "function" ? args(decision) : args,
+          env: {
+            ...env,
+            DEVCHAIN_QUEUE_DIR: root,
+            DEVCHAIN_TEST_QUEUE_TOKEN: decision.token ?? parentToken,
+          },
+          pollMs,
+          gated: !decision.inherited,
+          inherited: decision.inherited,
+        },
+        state,
+        (pgid) => {
+          if (!queue.publishGroup(owner, pgid))
+            throw new Error("Lost full-tests reservation before launch.");
+          publish?.(pgid);
+        },
+      );
+      onComplete?.(decision, code);
+      reportWait("full-tests", waited);
+      return code;
+    }
+    return signalCode(state.signal);
+  } finally {
+    try {
+      queue.release(owner);
+    } finally {
+      queue.close();
+    }
+  }
+}
+
+function delegatesAdmission(command, [filter, project, script]) {
+  if (
+    command !== "pnpm" ||
+    filter !== "--filter" ||
+    project !== "local-app" ||
+    !["test", "test:affected"].includes(script)
+  )
+    return false;
+  const manifest = readOwner(
+    join(process.cwd(), "apps/local-app/package.json"),
+  );
+  return (
+    manifest?.name === project &&
+    manifest.scripts?.[script] === `node scripts/test-queue.mjs ${script}`
+  );
+}
+
+async function runQueue(options) {
+  if (options.name !== "full-tests") return runExclusive(options);
+  const { command, args = [], env = process.env } = options;
+  const root = queueRoot(options.lockRoot, env);
+  const token = env.DEVCHAIN_TEST_QUEUE_TOKEN;
+  let parent;
+  if (token) {
+    const queue = require("./test-capacity").openTestCapacity(root);
+    try {
+      parent = queue.parentMode(token);
+    } finally {
+      queue.close();
+    }
+  }
+  if (parent === "exclusive" || delegatesAdmission(command, args)) {
+    return runCommand({
+      ...options,
+      env: { ...env, DEVCHAIN_QUEUE_DIR: root },
+      inherited: parent === "exclusive",
+    });
+  }
+  if (parent === "shared") return rejectNested();
+  // Older wrappers may acquire the directory themselves. Always take it
+  // before requesting capacity so that they can reuse our directory token.
+  return runExclusive({ ...options, scheduled: true });
 }
 
 async function runExclusive({
@@ -244,14 +433,13 @@ async function runExclusive({
   env = process.env,
   lockRoot,
   pollMs = 2000,
+  scheduled = false,
 }) {
   if (!QUEUE_NAME.test(name))
     throw new Error(`Queue name must match ${QUEUE_NAME.source}.`);
   if (!Number.isFinite(pollMs) || pollMs <= 0)
     throw new Error("Queue pollMs must be positive.");
-  const root = resolve(
-    lockRoot || env.DEVCHAIN_QUEUE_DIR || join(homedir(), ".devchain", "locks"),
-  );
+  const root = queueRoot(lockRoot, env);
   const dir = join(root, name);
   const file = join(dir, "owner.json");
   const markers = (env.DEVCHAIN_QUEUE_HELD || "").split(",").filter(Boolean);
@@ -264,6 +452,15 @@ async function runExclusive({
     isPid(inherited.pid) &&
     isAlive(inherited.pid)
   ) {
+    if (scheduled)
+      return runScheduled({
+        mode: "exclusive",
+        command,
+        args,
+        env,
+        lockRoot: root,
+        pollMs,
+      });
     return runCommand({ command, args, env, pollMs });
   }
 
@@ -273,10 +470,13 @@ async function runExclusive({
     pgid: null,
     token: randomBytes(16).toString("hex"),
     name,
-    command: [command, ...args]
-      .map((arg) => (/\s/.test(arg) ? JSON.stringify(arg) : arg))
-      .join(" "),
-    cwd: process.cwd(),
+    gated: scheduled || undefined,
+    command: scheduled
+      ? name
+      : [command, ...args]
+          .map((arg) => (/\s/.test(arg) ? JSON.stringify(arg) : arg))
+          .join(" "),
+    cwd: scheduled ? undefined : process.cwd(),
     startedAt: null,
   };
   let acquired = false;
@@ -301,8 +501,11 @@ async function runExclusive({
       if (lastNotice === null || now - lastNotice >= 60000) {
         const waited =
           now > waitStart ? ` Waited ${formatWait(now - waitStart)}.` : "";
+        const description = scheduled
+          ? name
+          : (holder?.command ?? "unknown command");
         process.stderr.write(
-          `Queue "${name}" waiting for pid ${holder?.pid ?? "unknown"}: ${holder?.command ?? "unknown command"} (started ${holder?.startedAt ?? "unknown"}).${waited}\n`,
+          `Queue "${name}" waiting for pid ${holder?.pid ?? "unknown"}: ${description} (started ${holder?.startedAt ?? "unknown"}).${waited}\n`,
         );
         lastNotice = now;
       }
@@ -318,21 +521,21 @@ async function runExclusive({
         `${name}@${owner.token}`,
       ].join(","),
     };
-    const code = await spawnAndForward(
-      { name, command, args, env: childEnv, pollMs },
-      state,
-      (pgid) => {
-        owner.pgid = pgid;
-        const tempFile = join(dir, `owner-${owner.token}.tmp`);
-        fs.writeFileSync(tempFile, JSON.stringify(owner), { mode: 0o600 });
-        fs.renameSync(tempFile, file);
-      },
-    );
-    // The last line reaches a caller that only reads the tail of its log.
-    if (waited !== null)
-      process.stderr.write(
-        `Queue "${name}" waited ${formatWait(waited)} before this run.\n`,
-      );
+    const publish = (pgid) => {
+      owner.pgid = pgid;
+      const tempFile = join(dir, `owner-${owner.token}.tmp`);
+      fs.writeFileSync(tempFile, JSON.stringify(owner), { mode: 0o600 });
+      fs.renameSync(tempFile, file);
+    };
+    const launch = { command, args, env: childEnv, pollMs };
+    const code = scheduled
+      ? await schedule(
+          { ...launch, mode: "exclusive", directoryWaited: waited !== null },
+          state,
+          publish,
+        )
+      : await spawnAndForward({ ...launch, name }, state, publish);
+    reportWait(name, waited);
     return code;
   } finally {
     if (acquired) {
@@ -344,4 +547,12 @@ async function runExclusive({
   }
 }
 
-module.exports = { QUEUE_NAME, runExclusive, runCommand, signalCode };
+module.exports = {
+  QUEUE_NAME,
+  runQueue,
+  runExclusive,
+  runCommand,
+  runScheduled,
+  signalCode,
+  isAlive,
+};

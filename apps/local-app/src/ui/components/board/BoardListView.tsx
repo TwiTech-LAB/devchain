@@ -13,6 +13,8 @@ import { Checkbox } from '@/ui/components/ui/checkbox';
 import { Button } from '@/ui/components/ui/button';
 import { Skeleton } from '@/ui/components/ui/skeleton';
 import { cn } from '@/ui/lib/utils';
+import type { BoardMembership } from '@/ui/lib/board-membership';
+import { useBoardAccess } from './BoardVerification';
 import { EpicTableRow } from './EpicTableRow';
 import { PaginationControls } from '@/ui/components/shared/PaginationControls';
 import type { Epic, Status, Agent } from './types';
@@ -51,8 +53,8 @@ export interface BoardListViewProps {
   onToggleParentFilter?: (epic: Epic) => void;
   /** Handler for bulk edit - receives selected epics */
   onBulkEdit?: (epics: Epic[]) => void;
-  /** Handler for bulk delete - receives selected epic IDs */
-  onBulkDelete?: (epicIds: string[]) => void;
+  /** Handler for bulk delete - receives the selected row snapshots. */
+  onBulkDelete?: (epics: Epic[]) => void;
   /** Handler when status changes (inline editing) */
   onStatusChange?: (epic: Epic, statusId: string) => Promise<void> | void;
   /** Handler when agent changes (inline editing) */
@@ -63,22 +65,25 @@ export interface BoardListViewProps {
   externalSources?: ReadonlyMap<string, ExternalTaskSourceSummary>;
   /** Estimated-time totals in whole minutes by Epic ID (root epics only). */
   timeTotals?: ReadonlyMap<string, number>;
+  trackNames?: ReadonlyMap<string, string>;
   /** Optional className for container */
   className?: string;
 }
 
-/**
- * BoardListView - Table view for epics on the Board page
- *
- * Displays epics in a table format with columns for:
- * - Selection checkbox (placeholder)
- * - Expand/collapse toggle (placeholder)
- * - Title
- * - Status
- * - Agent
- * - Tags
- * - Actions
- */
+// A page alone cannot establish membership for collapsed children or rows on other pages.
+function reconcileSelection(selection: ReadonlyMap<string, Epic>, membership?: BoardMembership) {
+  if (!membership) return selection;
+  let updated: Map<string, Epic> | undefined;
+  for (const [id, row] of selection) {
+    const current = membership(row);
+    if (current === row) continue;
+    updated ??= new Map(selection);
+    if (current) updated.set(id, current);
+    else updated.delete(id);
+  }
+  return updated ?? selection;
+}
+
 export function BoardListView({
   epics,
   statuses,
@@ -100,13 +105,16 @@ export function BoardListView({
   onAgentChange,
   subEpicCounts,
   externalSources,
+  trackNames,
   timeTotals,
   className,
 }: BoardListViewProps) {
+  const { canAct, membership } = useBoardAccess();
   // Track which epics are expanded (by epic ID)
   const [expandedEpics, setExpandedEpics] = useState<Set<string>>(new Set());
-  // Track selected epics (by epic ID) - persists across pagination
-  const [selectedEpics, setSelectedEpics] = useState<Set<string>>(new Set());
+  const [selection, setSelection] = useState<ReadonlyMap<string, Epic>>(() => new Map());
+  const selectedEpics = reconcileSelection(selection, membership);
+  if (selectedEpics !== selection) setSelection(selectedEpics);
   // Ref for header checkbox to set indeterminate state
   const headerCheckboxRef = useRef<HTMLButtonElement>(null);
 
@@ -150,62 +158,30 @@ export function BoardListView({
     });
   }, []);
 
-  // Toggle selection for a single epic
-  const handleToggleSelect = useCallback((epicId: string) => {
-    setSelectedEpics((prev) => {
-      const next = new Set(prev);
-      if (next.has(epicId)) {
-        next.delete(epicId);
-      } else {
-        next.add(epicId);
-      }
-      return next;
-    });
-  }, []);
+  function toggleSelection(rows: Epic[]) {
+    if (!canAct()) return;
+    const next = new Map(selectedEpics);
+    const remove = rows.every((row) => next.has(row.id));
+    for (const row of rows) {
+      if (remove) next.delete(row.id);
+      else next.set(row.id, row);
+    }
+    setSelection(next);
+  }
 
-  // Select/deselect all visible epics (on current page)
-  // Note: visibleIds is computed from paginatedEpics after the pagination calculation
-  const handleSelectAll = useCallback(
-    (paginatedIds: string[]) => {
-      const allSelected = paginatedIds.every((id) => selectedEpics.has(id));
+  function clearSelection() {
+    setSelection(new Map());
+  }
 
-      if (allSelected) {
-        // Deselect all visible
-        setSelectedEpics((prev) => {
-          const next = new Set(prev);
-          paginatedIds.forEach((id) => next.delete(id));
-          return next;
-        });
-      } else {
-        // Select all visible
-        setSelectedEpics((prev) => {
-          const next = new Set(prev);
-          paginatedIds.forEach((id) => next.add(id));
-          return next;
-        });
-      }
-    },
-    [selectedEpics],
-  );
+  function handleBulkEdit() {
+    if (canAct() && selectedEpics.size) onBulkEdit?.(Array.from(selectedEpics.values()));
+  }
 
-  // Clear all selections
-  const clearSelection = useCallback(() => {
-    setSelectedEpics(new Set());
-  }, []);
-
-  // Handle bulk edit
-  const handleBulkEdit = useCallback(() => {
-    const selected = epics.filter((e) => selectedEpics.has(e.id));
-    onBulkEdit?.(selected);
-  }, [epics, selectedEpics, onBulkEdit]);
-
-  // Handle bulk delete
-  const handleBulkDelete = useCallback(() => {
-    const selectedIds = Array.from(selectedEpics);
-    onBulkDelete?.(selectedIds);
-    // Clear selection after triggering delete
+  function handleBulkDelete() {
+    if (!canAct() || !selectedEpics.size) return;
+    onBulkDelete?.(Array.from(selectedEpics.values()));
     clearSelection();
-  }, [selectedEpics, onBulkDelete, clearSelection]);
+  }
 
   // Pagination calculations (use sortedEpics for consistent ordering)
   const totalItems = sortedEpics.length;
@@ -224,10 +200,9 @@ export function BoardListView({
   const endItem = endIndex;
 
   // Calculate header checkbox state (based on paginated epics)
-  const visibleIds = paginatedEpics.map((e) => e.id);
-  const selectedVisibleCount = visibleIds.filter((id) => selectedEpics.has(id)).length;
-  const allVisibleSelected = visibleIds.length > 0 && selectedVisibleCount === visibleIds.length;
-  const someVisibleSelected = selectedVisibleCount > 0 && selectedVisibleCount < visibleIds.length;
+  const selectedVisibleCount = paginatedEpics.filter((row) => selectedEpics.has(row.id)).length;
+  const allVisibleSelected = displayedCount > 0 && selectedVisibleCount === displayedCount;
+  const someVisibleSelected = selectedVisibleCount > 0 && !allVisibleSelected;
 
   // Set indeterminate state on header checkbox
   useEffect(() => {
@@ -265,7 +240,7 @@ export function BoardListView({
           {isLoading ? (
             <Skeleton className="h-4 w-32" />
           ) : selectedEpics.size > 0 ? (
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-medium text-foreground">{selectedEpics.size} selected</span>
               <div className="flex items-center gap-1">
                 <Button
@@ -307,7 +282,7 @@ export function BoardListView({
       </div>
 
       {/* Scrollable table container */}
-      <div className="flex-1 overflow-auto rounded-lg border bg-card">
+      <div className="min-h-48 flex-1 overflow-auto rounded-lg border bg-card">
         <Table>
           <TableHeader className="bg-muted">
             <TableRow className="hover:bg-transparent">
@@ -315,7 +290,7 @@ export function BoardListView({
                 <Checkbox
                   ref={headerCheckboxRef}
                   checked={allVisibleSelected}
-                  onCheckedChange={() => handleSelectAll(visibleIds)}
+                  onCheckedChange={() => toggleSelection(paginatedEpics)}
                   aria-label={allVisibleSelected ? 'Deselect all' : 'Select all'}
                   disabled={paginatedEpics.length === 0}
                 />
@@ -384,12 +359,13 @@ export function BoardListView({
                   epic={epic}
                   statuses={statuses}
                   agents={agents}
+                  trackNames={trackNames}
                   statusMap={statusMap}
                   agentMap={agentMap}
                   isExpanded={expandedEpics.has(epic.id)}
                   onToggleExpand={handleToggleExpand}
                   selectedEpics={selectedEpics}
-                  onToggleSelect={handleToggleSelect}
+                  onToggleSelect={(row) => toggleSelection([row])}
                   onEditEpic={onEditEpic}
                   onDeleteEpic={onDeleteEpic}
                   onViewDetails={onViewDetails}
@@ -411,6 +387,7 @@ export function BoardListView({
       {!isLoading && totalItems > 0 && (
         <div className="mt-4">
           <PaginationControls
+            className="flex-wrap gap-2 [&>div]:flex-wrap"
             page={validPage}
             pageSize={pageSize}
             totalItems={totalItems}

@@ -1320,8 +1320,9 @@ describe('composition', () => {
       unused,
       copyBack,
       {} as never,
-      { assertRemoteEmpty: jest.fn().mockResolvedValue(null) } as never,
+      { assertRemoteHandoff: jest.fn().mockResolvedValue(null) } as never,
       {} as never,
+      unused,
     );
 
   it('does not copy home during Reset without the optional Disconnect flag', async () => {
@@ -1333,7 +1334,7 @@ describe('composition', () => {
       { steps: [] } as never,
       { steps: [] } as never,
       unused,
-      { assertRemoteEmpty: jest.fn().mockResolvedValue(null) } as never,
+      { assertRemoteHandoff: jest.fn().mockResolvedValue(null) } as never,
       sharedVmGuardStub(),
     );
     const resetDetails = { projectIds: [PROJECT], force: false };

@@ -43,6 +43,7 @@ jest.mock('../../utils/tmux-naming.util', () => ({
 
 // ── Imports ────────────────────────────────────────────────────────────
 
+import { codexTrackMcp } from '../../../providers/adapters/track-mcp';
 import {
   createRestorePipelineHarness,
   fakeAgent,
@@ -57,6 +58,7 @@ import {
 } from '../../../../common/errors/error-types';
 import { TerminalStreamService } from '../../../terminal/services/terminal-stream.service';
 import type { MetricsService } from '../../../metrics/services/metrics.service';
+import { createTrackCheckoutFixture } from '../../../../../test/factories/track';
 
 // ── Tests ──────────────────────────────────────────────────────────────
 
@@ -68,6 +70,9 @@ function setsStopped(args: unknown[]): boolean {
 }
 
 describe('SessionRestorePipeline', () => {
+  const trackCheckout = createTrackCheckoutFixture();
+  afterEach(trackCheckout.cleanup);
+
   const sessionId = 'session-1';
   const projectId = 'project-1';
   const restoreRequest = {
@@ -76,6 +81,30 @@ describe('SessionRestorePipeline', () => {
     admit: () => undefined,
     stopReplacement: async () => undefined,
   };
+
+  it('restores a track session in its checkout', async () => {
+    const checkout = await trackCheckout.create();
+    const { pipeline, mocks } = createRestorePipelineHarness();
+    const trackId = 'track-1';
+    mocks.storage.getAgent.mockResolvedValue(fakeAgent({ trackId }));
+    mocks.storage.isForkTrack.mockResolvedValue(true);
+    Object.assign(mocks.adapter, { trackMcp: codexTrackMcp });
+    mocks.storage.getTrack.mockResolvedValue({ id: trackId, projectId, status: 'active' });
+    mocks.storage.listWorktrees.mockResolvedValue([{ trackId, path: checkout }]);
+
+    await expect(pipeline.restore(restoreRequest)).resolves.toMatchObject({
+      project: { rootPath: checkout },
+    });
+    expect(mocks.providerRuntimePreparation.createPlan).toHaveBeenCalledWith(
+      expect.objectContaining({ forkTrackId: trackId, sessionId }),
+    );
+    expect(mocks.preflightService.runChecks).toHaveBeenCalledWith(checkout, {
+      session: expect.objectContaining({ forkTrackId: trackId }),
+    });
+    expect(mocks.terminalIO.createEmptySession).toHaveBeenCalledWith(expect.any(String), {
+      cwd: checkout,
+    });
+  });
 
   // The pipeline owns the conflict response for both transports.
   it('rejects restore of a save point before starting a runtime', async () => {
@@ -451,6 +480,7 @@ describe('SessionRestorePipeline', () => {
           sessionId,
           transcriptPath: '/tmp/project/.devchain/transcripts/ses_agy.db',
           providerSessionId: sesId,
+          restored: true,
           providerName: 'test-provider',
         }),
       );
@@ -652,7 +682,7 @@ describe('SessionRestorePipeline', () => {
       );
       expect(mocks.eventsService.publish).toHaveBeenCalledWith(
         'session.transcript.discovered',
-        expect.objectContaining({ sessionId, ...copy }),
+        expect.objectContaining({ sessionId, ...copy, restored: true }),
       );
       expect(result).toMatchObject({
         id: sessionId,

@@ -192,9 +192,11 @@ describe('ViewportStreamerService', () => {
         scope: { sessionId: SESSION_ID, agentId: null, projectId: 'other-project' },
         channelMode: 'encrypted',
       });
-      await expect(
-        h.service.subscribe({ sessionId: SESSION_ID, projectId: PROJECT_ID }),
-      ).rejects.toBeInstanceOf(ForbiddenError);
+      const subscription = h.service.subscribe({ sessionId: SESSION_ID, projectId: PROJECT_ID });
+      await expect(subscription).rejects.toBeInstanceOf(ForbiddenError);
+      await expect(subscription).rejects.toMatchObject({
+        details: { code: 'SESSION_PROJECT_MISMATCH', sessionId: SESSION_ID, projectId: PROJECT_ID },
+      });
       expect(h.viewportCrypto.resolveViewportChannel).not.toHaveBeenCalled();
       expect(h.sealScreen).not.toHaveBeenCalled();
       expect(h.sink.sendViewport).not.toHaveBeenCalled();

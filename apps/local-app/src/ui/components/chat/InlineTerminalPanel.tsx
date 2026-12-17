@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, type MutableRefObject, type Ref } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type MutableRefObject,
+  type Ref,
+  type RefObject,
+} from 'react';
 import { Terminal as InlineTerminal, type TerminalHandle } from '@/ui/components/Terminal';
 import { Button } from '@/ui/components/ui/button';
 import { useTerminalAttachRevision } from '@/ui/lib/terminal-attach-revision';
@@ -8,6 +16,7 @@ import type { InlineTerminalTab } from './InlineTerminalHeader';
 interface InlineTerminalPanelProps {
   sessionId: string | null;
   projectId?: string | null;
+  agentId?: string | null;
   agentName?: string | null;
   isWindowOpen: boolean;
   emptyState?: React.ReactNode;
@@ -16,6 +25,8 @@ interface InlineTerminalPanelProps {
   activeTab?: InlineTerminalTab;
   /** Content to render when Session tab is active */
   sessionContent?: React.ReactNode;
+  /** The control that explicitly requested terminal focus, until it loses focus. */
+  focusSource?: RefObject<Element>;
   /** Mounted inline terminal handle */
   terminalRef?: Ref<TerminalHandle>;
 }
@@ -23,6 +34,7 @@ interface InlineTerminalPanelProps {
 export function InlineTerminalPanel({
   sessionId,
   projectId,
+  agentId,
   agentName,
   isWindowOpen,
   emptyState,
@@ -30,6 +42,7 @@ export function InlineTerminalPanel({
   activeTab = 'terminal',
   sessionContent,
   terminalRef,
+  focusSource,
 }: InlineTerminalPanelProps) {
   const handleRef = useRef<TerminalHandle | null>(null);
   const setTerminalHandle = useCallback(
@@ -43,21 +56,34 @@ export function InlineTerminalPanel({
     },
     [terminalRef],
   );
-  const { closeWindow } = useTerminalWindows();
+  const { closeWindow, registerInline } = useTerminalWindows();
+  useLayoutEffect(() => {
+    if (sessionId && !isWindowOpen && activeTab === 'terminal') {
+      return registerInline(sessionId, handleRef);
+    }
+  }, [activeTab, isWindowOpen, registerInline, sessionId]);
   const attachRevision = useTerminalAttachRevision(sessionId);
   const targetWindowId = windowId ?? sessionId;
 
-  // Auto-focus inline terminal when it is rendered as the active view
+  // The roster, input mode and seed can resolve separately. Recheck ownership at each write.
+  const canAutoFocus = useCallback(() => {
+    const active = document.activeElement;
+    return (
+      activeTab === 'terminal' &&
+      (!active || active === document.body || active === focusSource?.current)
+    );
+  }, [activeTab, focusSource]);
+
   useEffect(() => {
     if (sessionId && !isWindowOpen && activeTab === 'terminal') {
       const t = setTimeout(() => {
         handleRef.current?.fit();
-        handleRef.current?.focus();
+        if (canAutoFocus()) handleRef.current?.focus();
       }, 0);
       return () => clearTimeout(t);
     }
     return;
-  }, [sessionId, isWindowOpen, activeTab, attachRevision]);
+  }, [sessionId, isWindowOpen, activeTab, attachRevision, canAutoFocus]);
 
   if (!sessionId) {
     return (
@@ -83,7 +109,6 @@ export function InlineTerminalPanel({
             try {
               closeWindow(targetWindowId);
             } catch {}
-            setTimeout(() => handleRef.current?.focus(), 0);
           }}
           aria-label="Reopen terminal in chat"
         >
@@ -99,13 +124,15 @@ export function InlineTerminalPanel({
       <div
         className="flex-1 min-h-0"
         style={{ display: activeTab === 'terminal' ? 'flex' : 'none' }}
-        data-inline-terminal-input
+        data-inline-terminal-input={activeTab === 'terminal' ? sessionId : undefined}
       >
         <InlineTerminal
           ref={setTerminalHandle}
           key={`${sessionId}:${attachRevision}`}
           sessionId={sessionId}
           projectId={projectId}
+          agentId={agentId}
+          canAutoFocus={canAutoFocus}
           visible={activeTab === 'terminal'}
           chrome="none"
           className="flex-1"

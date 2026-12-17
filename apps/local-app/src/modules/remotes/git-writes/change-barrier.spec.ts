@@ -152,6 +152,20 @@ describe('waitForChangeBarrier sibling failures', () => {
     expect(home.statusReads).toEqual([]);
   });
 
+  it('propagates an unreadable Git error list before any Revert', async () => {
+    const { home, wait } = await setup();
+    const paused = new SyncthingRestError('folder is paused', {
+      path: '/rest/folder/errors',
+      status: 404,
+    });
+    home.scriptStatus(gitId, () => {
+      throw paused;
+    });
+    await expect(wait(async (id) => (id === gitId ? [drift] : []))).rejects.toBe(paused);
+    expect(home.statusReads).toEqual([{ folderId: gitId, options: { allErrors: true } }]);
+    expect(home.mutations).toEqual([]);
+  });
+
   it('keeps siblings polling when the Revert request is refused', async () => {
     const { home, wait } = await setup();
     const refused = gate();

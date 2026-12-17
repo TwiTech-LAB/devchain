@@ -188,6 +188,8 @@ export function SharedVmGuardDialog({
                     : 'This VM is unreachable.'}{' '}
                 The latest provider logins cannot be pulled; DevChain uses their last saved copies.
                 Your unsynced changes may be lost.
+                {action === 'reset' &&
+                  ' Uncommitted or unsynced track work may be lost. Tracks without teams on this PC will be marked as failed.'}
               </p>
             )}
             {occupied && (

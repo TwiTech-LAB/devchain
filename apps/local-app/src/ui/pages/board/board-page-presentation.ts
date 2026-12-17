@@ -1,8 +1,9 @@
-import type { FormEvent } from 'react';
-import type { EpicFormData } from '@/ui/components/board/EpicFormDialog';
+import type { BoardAccess } from '@/ui/components/board/BoardVerification';
+import type { EpicFormData, EpicFormDialogProps } from '@/ui/components/board/EpicFormDialog';
 import type { EpicExternalSourceMap } from '@/ui/hooks/useEpicExternalSourcesBatch';
 import type { EpicTimeTotalsMap } from '@/ui/hooks/useEpicTimeSummariesBatch';
 import type { EpicRelationCountsMap } from '@/ui/hooks/useEpicRelationCountsBatch';
+import type { HeaderTrackSwitcherProps } from '@/ui/components/shared/HeaderTrackSwitcher';
 import type { BoardFilterParams } from '@/ui/lib/url-filters';
 import type { Agent, Epic, Status } from '@/ui/types';
 import type { BoardBulkEditController } from '@/ui/types/board-bulk-edit';
@@ -26,11 +27,6 @@ export type BoardEpicTimeTotalsMap = EpicTimeTotalsMap;
  * it empty and Epics without relations have no entry.
  */
 export type BoardRelationCountsMap = EpicRelationCountsMap;
-
-export interface BoardHeaderModel {
-  readonly hasProject: boolean;
-  readonly projectName: string | null;
-}
 
 export interface BoardToolbarModel {
   readonly projectId: string;
@@ -63,6 +59,7 @@ export interface BoardParentBannerModel {
 interface BoardKanbanColumnBase {
   readonly status: Status;
   readonly epics: Epic[];
+  readonly trackNames?: ReadonlyMap<string, string>;
   readonly activeParentId: string | null;
   readonly draggedEpic: Epic | null;
   readonly statusOrder: Status[];
@@ -110,9 +107,12 @@ export interface BoardKanbanContentModel {
 
 export interface BoardListContentModel {
   readonly kind: 'list';
+  /** The project and the track filter. A new value starts the list with no row selected. */
+  readonly scopeKey: string;
   readonly epics: Epic[];
   readonly statuses: Status[];
   readonly agents: Agent[];
+  readonly trackNames?: ReadonlyMap<string, string>;
   readonly pageSize: number;
   readonly currentPage: number;
   readonly subEpicCounts: Readonly<Record<string, number>>;
@@ -120,9 +120,9 @@ export interface BoardListContentModel {
   changePageSize(pageSize: number): void;
   editEpic(epic: Epic): void;
   deleteEpic(epic: Epic): void;
-  deleteEpics(epicIds: string[]): void;
+  deleteEpics(epics: Epic[]): void;
   openEpicDetails(epic: Epic): void;
-  openBulkEdit(epic: Epic): void;
+  openBulkEdit(target: Epic | Epic[]): void;
   toggleParentFilter(epic: Epic): void;
   changeStatus(epic: Epic, statusId: string): Promise<void>;
   changeAgent(epic: Epic, agentId: string | null): Promise<void>;
@@ -140,17 +140,20 @@ export type BoardContentModel =
   | BoardListContentModel;
 
 export interface BoardCreateDialogModel {
-  readonly isOpen: boolean;
+  readonly draftId: number | null;
   readonly activeProjectName: string | undefined;
-  readonly formData: EpicFormData;
+  readonly parentId: string;
+  readonly isTrackLoading?: boolean;
+  readonly parentNotice?: EpicFormDialogProps['parentNotice'];
+  readonly destinationNotice?: EpicFormDialogProps['destinationNotice'];
   readonly parentCandidates: Epic[];
   readonly hasParentFilter: boolean;
   readonly activeParent: Epic | null;
   readonly isSubmitting: boolean;
   changeOpen(open: boolean): void;
-  changeForm(data: EpicFormData): void;
+  changeParent(parentId: string): void;
   cancel(): void;
-  submit(event: FormEvent): void;
+  submit(data: EpicFormData): void;
 }
 
 export interface BoardDeleteDialogModel {
@@ -182,7 +185,8 @@ export interface BoardDialogsModel {
 }
 
 export interface BoardPagePresentation {
-  readonly header: BoardHeaderModel;
+  readonly access?: BoardAccess;
+  readonly trackSwitcher: HeaderTrackSwitcherProps | null;
   readonly toolbar: BoardToolbarModel | null;
   readonly parentBanner: BoardParentBannerModel | null;
   readonly content: BoardContentModel;

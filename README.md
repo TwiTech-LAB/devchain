@@ -10,12 +10,16 @@
   <b><a href="#quick-start">Quick Start</a></b> · <b><a href="#remote-vms">Remote VMs</a></b> · <b><a href="https://devchain.cc/docs/quick-start-guide/">Docs</a></b> · <b><a href="#mobile-app">Mobile App</a></b> · <b><a href="https://github.com/twitech-lab/devchain/releases">Releases</a></b>
 </p>
 
-DevChain runs a team of AI coding agents on your own hardware. Claude Code, Codex, OpenCode, Antigravity, GitHub Copilot, and Devin work as coordinated teams, each agent in its own real terminal, with a shared board, chat, and code review.
+DevChain runs teams of AI coding agents in parallel on your own hardware. Claude Code, Codex, OpenCode, Antigravity, GitHub Copilot, and Devin work together, each agent in its own real terminal.
 
 You describe the work. The agents plan it, build it in parallel, and hand it to you for review. Run them on your PC, or move a project to your own VM and let your laptop sleep.
 
 ## Key features
 
+- **Tracks.** Give each feature its own Git branch, worktree, team, board and code review. Switch tracks without stopping the others.
+- **Fork into a new track.** Continue a copy of a live conversation on another branch while the original stays open in Main.
+- **Operator MCP.** Connect Codex, ChatGPT, Dot or another compatible app to check progress and coordinate teams across projects. Choose which workspaces it can access and what it can do.
+- **Live agent questions.** Answer in the web terminal or mobile Chat. You can also let the Operator answer an individual question.
 - **Self-managing teams.** The Planning team researches a plan from several angles before you approve it. The Builders team adds Coders when work piles up and picks a cheaper or stronger model for each task.
 - **Real terminals, live.** Every agent runs in its own tmux session, streamed to your browser. Watch it work, scroll back, or take over at any time.
 - **A board agents use.** Agents pick up epics and sub-epics and update their status themselves through MCP tools.
@@ -45,7 +49,22 @@ DevChain opens in your browser:
 2. Import the `teams-dev` template: a Planning team (Brainstormer and Architects), a Builders team (Epic Manager and Coders), and a Code Review team (Code Reviewer, with optional Peer Reviewers).
 3. Start the Brainstormer and describe what you want to build.
 
-`devchain start --help` lists the port, host, and foreground options. `devchain stop` stops the server. The install checks that SQLite loads on your platform and stops if it does not; `DEVCHAIN_SKIP_POSTINSTALL=1` skips that check.
+- `devchain start --help` lists the port, host, and foreground options.
+- `devchain stop` stops the server.
+- The install checks that SQLite loads on your platform. If SQLite does not load, the install stops. `DEVCHAIN_SKIP_POSTINSTALL=1` skips all install steps, including this check.
+
+## Supported providers
+
+| Provider                                                | CLI        |
+| ------------------------------------------------------- | ---------- |
+| [Claude Code](https://claude.ai/claude-code)            | `claude`   |
+| [Codex](https://github.com/openai/codex)                | `codex`    |
+| [OpenCode](https://opencode.ai)                         | `opencode` |
+| [Antigravity](https://antigravity.google)               | `agy`      |
+| [GitHub Copilot](https://github.com/github/copilot-cli) | `copilot`  |
+| [Devin CLI](https://github.com/CognitionAI/devin-cli)   | `devin`    |
+
+Every provider gets live terminal sessions and full transcripts. Provider configs give access to other model families, such as GLM. You can change the provider or the model of any agent at any time.
 
 ## Remote VMs
 
@@ -63,19 +82,6 @@ Before you start:
 - For your own VM, use a dedicated headless VM: Ubuntu 22.04+ or Debian 12+, amd64, and at least 4 GiB of RAM.
 - To follow a VM's projects in the mobile app, sign the VM in to DevChain Cloud from the **Cloud** page.
 
-## Supported providers
-
-| Provider                                                | CLI        |
-| ------------------------------------------------------- | ---------- |
-| [Claude Code](https://claude.ai/claude-code)            | `claude`   |
-| [Codex](https://github.com/openai/codex)                | `codex`    |
-| [OpenCode](https://opencode.ai)                         | `opencode` |
-| [Antigravity](https://antigravity.google)               | `agy`      |
-| [GitHub Copilot](https://github.com/github/copilot-cli) | `copilot`  |
-| [Devin CLI](https://github.com/CognitionAI/devin-cli)      | `devin`    |
-
-Every provider gets live terminal sessions and full transcripts. Model families such as GLM are available through provider configs, and you can switch the provider or model of any agent at any time.
-
 ## How it works
 
 ```mermaid
@@ -89,7 +95,11 @@ graph LR
     App <-->|pinned TLS + Syncthing| VM["Remote VM<br/>(DevChain host)"]
 ```
 
-The Local App serves the web UI and keeps all state in a local SQLite database. Agents run as provider CLIs in tmux sessions and coordinate through DevChain's MCP tools: epics, chat, reviews, skills, and team management. A Remote VM runs its own DevChain. The Local App sends a connected project's requests to it over TLS pinned to the VM's certificate, and Syncthing keeps the project files in sync over its own encrypted connection. The optional mobile app connects through an end-to-end-encrypted relay that only forwards sealed data it cannot read.
+- The Local App serves the web UI and keeps all state in a local SQLite database.
+- Agents run as provider CLIs in tmux sessions. They coordinate through DevChain's MCP tools: epics, chat, reviews, skills, and team management.
+- A Remote VM runs its own DevChain. The Local App sends a connected project's requests to it over TLS that is pinned to the VM's certificate.
+- Syncthing keeps the project files in sync over its own encrypted connection.
+- The optional mobile app connects through an end-to-end-encrypted relay. The relay forwards only sealed data, and it cannot read that data.
 
 ## Mobile app
 
@@ -104,7 +114,12 @@ The Local App serves the web UI and keeps all state in a local SQLite database. 
 
 Follow and steer your agent teams from your phone, on iPhone and Android.
 
-Chat with agents, answer their questions as they ask, reassign epics, comment on the board, watch a live terminal, and get a push notification when a session stops or needs you. Review and merge stay on the web. Everything between your PC and your phone is end-to-end encrypted.
+- Chat with agents, and answer their questions when they ask.
+- Reassign epics and comment on the board.
+- Watch a live terminal.
+- Get a push notification when a session stops or needs you.
+
+Review and merge stay on the web. Everything between your PC and your phone is end-to-end encrypted.
 
 ## Resources
 

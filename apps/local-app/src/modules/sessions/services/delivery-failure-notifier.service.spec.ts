@@ -208,6 +208,25 @@ describe('DeliveryFailureNotifierService', () => {
     );
   });
 
+  it('skips the pending and remaining senders if shutdown starts during provider lookup', async () => {
+    const shutdown = new AbortController();
+    mockProviderAdapterFactory.getRuntimePromptBehaviorForAgent.mockImplementationOnce(async () => {
+      shutdown.abort();
+      return { followNote: true };
+    });
+    await notifier.notifySendersOfFailure(
+      [
+        makeMessage({ senderAgentId: 'sender-1' }),
+        makeMessage({ senderAgentId: 'sender-2', logEntryId: 'log-2' }),
+      ],
+      'recipient-1',
+      'Delivery failed',
+      { signal: shutdown.signal },
+    );
+    expect(mockTerminalIO.deliverImmediate).not.toHaveBeenCalled();
+    expect(mockSessions.listActiveSessions).toHaveBeenCalledTimes(1);
+  });
+
   it('does nothing when no sender agent IDs in messages', async () => {
     await notifier.notifySendersOfFailure([makeMessage()], 'recipient-1', 'No active session');
 

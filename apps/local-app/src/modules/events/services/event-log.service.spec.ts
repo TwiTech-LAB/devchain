@@ -73,6 +73,16 @@ describe('EventLogService', () => {
     sqlite.close();
   });
 
+  /** Writes an event row as stored history would hold it, bypassing the service. */
+  function insertEvent(id: string, name: string, publishedAt: string): void {
+    sqlite
+      .prepare(
+        `INSERT INTO events (id, name, payload_json, request_id, published_at)
+         VALUES (?, ?, '{}', NULL, ?)`,
+      )
+      .run(id, name, publishedAt);
+  }
+
   it('records events and handler results then lists them with filters', async () => {
     const { id: eventId, publishedAt } = await service.recordPublished({
       name: 'epic.assigned',
@@ -187,6 +197,35 @@ describe('EventLogService', () => {
 
     expect(filtered.total).toBe(1);
     expect(filtered.items[0]?.id).toBe('evt-owner-a');
+  });
+
+  it('matches current and historical owners without accepting ambiguous payloads', async () => {
+    const insert = sqlite.prepare(
+      "INSERT INTO events(id,name,payload_json,published_at) VALUES (?, 'epic.created', ?, ?)",
+    );
+    const rows = [
+      '{"projectId":"a"}',
+      '{"ownerProjectId":"a"}',
+      '{"projectId":"a","ownerProjectId":"a"}',
+      '{"projectId":"a","ownerProjectId":"b"}',
+      '{"projectId":"b","ownerProjectId":"a"}',
+      '{"projectId":null,"ownerProjectId":"a"}',
+      '{"projectId":"a","projectId":"b"}',
+      '{"projectId":"a","ownerProjectId":42}',
+      '{"projectId":["a"]}',
+      '{}',
+      'not json',
+    ];
+    rows.forEach((value, i) => insert.run(String(i), value, new Date(i).toISOString()));
+    expect(await service.listEvents({ ownerProjectId: 'a', limit: 2, offset: 1 })).toMatchObject({
+      total: 3,
+      items: [{ id: '1' }, { id: '0' }],
+    });
+    expect(await service.listEvents({ ownerProjectId: 'b' })).toMatchObject({
+      total: 0,
+      items: [],
+    });
+    expect((await service.listEvents({})).total).toBe(rows.length);
   });
 
   it('does not throw on malformed payload_json when filtering by ownerProjectId', async () => {
@@ -347,18 +386,223 @@ describe('EventLogService', () => {
     expect(filtered.items[0]?.id).toBe('evt-valid-actor-filter');
   });
 
+  describe('skipped handler status', () => {
+    const EXECUTE = 'SubscriberExecutorService:execute';
+    let clock = 0;
+
+    /** Inserts an epic.updated event one second after the previous one. */
+    function insertNextEvent(id: string): void {
+      clock += 1;
+      insertEvent(id, 'epic.updated', new Date(Date.UTC(2026, 0, 1, 0, 0, clock)).toISOString());
+    }
+
+    /** Writes a row as stored history would hold it, bypassing the service. */
+    function insertHandler(
+      eventId: string,
+      row: { id: string; handler?: string; status: string; detail: string | null; key?: string },
+    ): void {
+      clock += 1;
+      sqlite
+        .prepare(
+          `INSERT INTO event_handlers (id, event_id, handler, status, delivery_key, detail, started_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          row.id,
+          eventId,
+          row.handler ?? EXECUTE,
+          row.status,
+          row.key ?? null,
+          row.detail,
+          new Date(Date.UTC(2026, 0, 1, 0, 0, clock)).toISOString(),
+        );
+    }
+
+    const legacyCooldown = JSON.stringify({
+      subscriberId: 'sub-1',
+      success: false,
+      skipped: true,
+      skipReason: 'cooldown',
+    });
+
+    async function ids(status: 'success' | 'failure' | 'skipped', handler?: string) {
+      const result = await service.listEvents({ status, handler, limit: 100 });
+      return result.items.map((item) => item.id).sort();
+    }
+
+    function storedStatus(id: string): string {
+      return (
+        sqlite.prepare('SELECT status FROM event_handlers WHERE id = ?').get(id) as {
+          status: string;
+        }
+      ).status;
+    }
+
+    it('persists a skipped row before it broadcasts the same status', async () => {
+      const { id: eventId } = await service.recordPublished({ name: 'epic.updated', payload: {} });
+      const storedAtBroadcast: string[] = [];
+      eventsStreamService.broadcastHandlerResult.mockImplementation(({ id }: { id: string }) => {
+        storedAtBroadcast.push(storedStatus(id));
+      });
+
+      const { id } = await service.recordHandled({
+        eventId,
+        handler: EXECUTE,
+        status: 'skipped',
+        detail: { skipped: true, skipReason: 'epic_status', skipCount: 3, trackId: null },
+      });
+
+      expect(storedAtBroadcast).toEqual(['skipped']);
+      expect(eventsStreamService.broadcastHandlerResult).toHaveBeenCalledWith(
+        expect.objectContaining({ id, eventId, handler: EXECUTE, status: 'skipped' }),
+      );
+      const [event] = (await service.listEvents({ status: 'skipped' })).items;
+      expect(event.handlers).toEqual([
+        expect.objectContaining({
+          id,
+          status: 'skipped',
+          detail: { skipped: true, skipReason: 'epic_status', skipCount: 3, trackId: null },
+        }),
+      ]);
+    });
+
+    it('separates skipped from failure unless the event has its own failing handler', async () => {
+      insertNextEvent('only-skip');
+      insertHandler('only-skip', {
+        id: 'h-sched',
+        handler: 'SubscriberExecutorService:schedule',
+        status: 'success',
+        detail: '{}',
+      });
+      insertHandler('only-skip', {
+        id: 'h-skip',
+        status: 'skipped',
+        detail: JSON.stringify({ skipped: true, skipReason: 'busy', error: undefined }),
+      });
+      insertNextEvent('skip-and-fail');
+      insertHandler('skip-and-fail', { id: 'h-skip-2', status: 'skipped', detail: '{}' });
+      insertHandler('skip-and-fail', {
+        id: 'h-fail-2',
+        handler: 'OtherNotifier',
+        status: 'failure',
+        detail: JSON.stringify({ error: 'boom' }),
+      });
+      insertNextEvent('error-with-skip-flag');
+      insertHandler('error-with-skip-flag', {
+        id: 'h-origin',
+        status: 'failure',
+        detail: JSON.stringify({
+          skipped: true,
+          skipReason: 'event_origin_unavailable',
+          error: 'The event origin is unavailable or its track changed.',
+        }),
+      });
+
+      expect(await ids('skipped')).toEqual(['only-skip', 'skip-and-fail']);
+      expect(await ids('failure')).toEqual(['error-with-skip-flag', 'skip-and-fail']);
+      expect(await ids('success')).toEqual(['only-skip']);
+      // Handler and status must hold on the same row.
+      expect(await ids('failure', EXECUTE)).toEqual(['error-with-skip-flag']);
+      expect(await ids('skipped', 'OtherNotifier')).toEqual([]);
+    });
+
+    it('reads a legacy cooldown failure as skipped without changing stored history', async () => {
+      insertNextEvent('legacy');
+      insertHandler('legacy', { id: 'h-legacy', status: 'failure', detail: legacyCooldown });
+
+      expect(await ids('skipped')).toEqual(['legacy']);
+      expect(await ids('failure')).toEqual([]);
+      const [event] = (await service.listEvents({})).items;
+      expect(event.handlers[0]).toMatchObject({ id: 'h-legacy', status: 'skipped' });
+      expect(storedStatus('h-legacy')).toBe('failure');
+    });
+
+    it.each([
+      { name: 'invalid JSON', detail: '{"skipped": true, "skipReason": "cooldown"' },
+      { name: 'no detail', detail: null },
+      { name: 'a JSON array', detail: '[true]' },
+      { name: 'skipped as number 1', detail: '{"skipped":1,"skipReason":"cooldown"}' },
+      { name: 'skipped as string "true"', detail: '{"skipped":"true","skipReason":"cooldown"}' },
+      { name: 'skipped false', detail: '{"skipped":false,"skipReason":"cooldown"}' },
+      { name: 'another skip reason', detail: '{"skipped":true,"skipReason":"session_error"}' },
+      {
+        name: 'an error',
+        detail: '{"skipped":true,"skipReason":"cooldown","error":"Session not found"}',
+      },
+      { name: 'a null error', detail: '{"skipped":true,"skipReason":"cooldown","error":null}' },
+      {
+        name: 'only an unstructured skip message',
+        detail: '{"success":false,"message":"Skipped: 3 epic(s) still in Review"}',
+      },
+    ])('keeps a legacy failure with $name as failure', async ({ detail }) => {
+      insertNextEvent('kept');
+      insertHandler('kept', { id: 'h-kept', status: 'failure', detail });
+
+      expect(await ids('failure')).toEqual(['kept']);
+      expect(await ids('skipped')).toEqual([]);
+      expect((await service.listEvents({})).items[0].handlers[0].status).toBe('failure');
+    });
+
+    it.each([
+      { name: 'another handler', row: { handler: 'OtherNotifier', status: 'failure' } },
+      { name: 'a success row', row: { status: 'success' } },
+    ])('does not project a cooldown-shaped row from $name', async ({ row }) => {
+      insertNextEvent('unrelated');
+      insertHandler('unrelated', { id: 'h-unrelated', detail: legacyCooldown, ...row });
+
+      expect(await ids('skipped')).toEqual([]);
+      expect((await service.listEvents({})).items[0].handlers[0].status).toBe(row.status);
+    });
+
+    it('keeps an old guard skip recorded as success', async () => {
+      insertNextEvent('guard');
+      insertHandler('guard', {
+        id: 'h-guard',
+        status: 'success',
+        detail: JSON.stringify({ success: true, message: 'Skipped: 3 epic(s) still in Review' }),
+      });
+
+      expect(await ids('success')).toEqual(['guard']);
+      expect(await ids('skipped')).toEqual([]);
+    });
+
+    it('ignores delivery rows and counts and pages events, listing every diagnostic row', async () => {
+      insertNextEvent('delivery-only');
+      insertHandler('delivery-only', {
+        id: 'h-delivery',
+        status: 'failure',
+        detail: legacyCooldown,
+        key: 'delivery-1',
+      });
+      for (const id of ['older', 'newer']) {
+        insertNextEvent(id);
+        insertHandler(id, { id: `${id}-a`, status: 'skipped', detail: '{}' });
+        insertHandler(id, { id: `${id}-b`, status: 'skipped', detail: '{}' });
+        insertHandler(id, {
+          id: `${id}-c`,
+          handler: 'OtherNotifier',
+          status: 'success',
+          detail: '{}',
+        });
+        insertHandler(id, { id: `${id}-d`, status: 'skipped', detail: '{}', key: 'delivery-2' });
+      }
+
+      const page = await service.listEvents({ status: 'skipped', limit: 1, offset: 1 });
+
+      expect(page.total).toBe(2);
+      expect(page.items.map((item) => item.id)).toEqual(['older']);
+      expect(page.items[0].handlers.map((handler) => handler.id)).toEqual([
+        'older-a',
+        'older-b',
+        'older-c',
+      ]);
+      expect(await ids('failure')).toEqual([]);
+    });
+  });
+
   describe('event retention cleanup', () => {
     const dayMs = 86_400_000;
     const nowIso = '2026-08-03T12:00:00.000Z';
-
-    function insertEvent(id: string, name: string, publishedAt: string): void {
-      sqlite
-        .prepare(
-          `INSERT INTO events (id, name, payload_json, request_id, published_at)
-           VALUES (?, ?, '{}', NULL, ?)`,
-        )
-        .run(id, name, publishedAt);
-    }
 
     beforeEach(() => {
       jest.useFakeTimers().setSystemTime(new Date(nowIso));

@@ -85,9 +85,10 @@ export function validateSelectionsAgainstProfiles(
   }
 }
 
-export function validateAgentsInProject(
+export function validateAgentsInTrack(
   storage: Pick<TransactionalStorage, 'getAgentSync'>,
   projectId: string,
+  trackId: string | null,
   agentIds: string[],
 ): void {
   for (const agentId of agentIds) {
@@ -97,6 +98,13 @@ export function validateAgentsInProject(
         agentId,
         expectedProjectId: projectId,
         actualProjectId: agent.projectId,
+      });
+    }
+    if (agent.trackId !== trackId) {
+      throw new ValidationError(`Agent "${agent.name}" belongs to a different track`, {
+        agentId,
+        expectedTrackId: trackId,
+        actualTrackId: agent.trackId,
       });
     }
   }

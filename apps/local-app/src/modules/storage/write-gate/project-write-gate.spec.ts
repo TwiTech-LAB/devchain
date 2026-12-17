@@ -81,6 +81,17 @@ describe('ProjectWriteGate', () => {
     expect(gate.getFrozenAt('frozen')).toBe(frozenAt);
     expect(() => gate.assertWritable('frozen')).toThrow(ProjectFrozenError);
     expect(gate.isWritable('frozen')).toBe(false);
+    expect(() => gate.assertTrackReleaseAllowed('local', 'remote-1')).toThrow('binding is missing');
+    expect(() => gate.assertTrackReleaseAllowed('attaching', 'remote-1')).not.toThrow();
+    expect(() => gate.assertWritable('attaching')).toThrow(ProjectRemoteError);
+    expect(() => gate.assertTrackReleaseAllowed('attaching', 'other')).toThrow(ProjectRemoteError);
+    expect(() => gate.assertTrackReleaseAllowed('detaching', 'remote-1')).toThrow(
+      ProjectRemoteError,
+    );
+    gate.markFrozen('attaching', frozenAt);
+    expect(() => gate.assertTrackReleaseAllowed('attaching', 'remote-1')).toThrow(
+      ProjectRemoteError,
+    );
   });
 
   it('reports remote ownership before a simultaneous freeze', async () => {

@@ -1,3 +1,4 @@
+import { ApiContract } from '../../common/http/api-contract';
 import { Body, Controller, HttpCode, Post } from '@nestjs/common';
 import { z } from 'zod';
 import { createLogger } from '../../common/logging/logger';
@@ -13,6 +14,13 @@ const StatPathSchema = z.object({
 @Controller('api/fs')
 export class FsController {
   @Post('stat')
+  @ApiContract({
+    id: 'fs.stat',
+    summary: 'Check whether a path exists on this PC and whether it is a file or directory.',
+    effect: 'read',
+    routing: 'home',
+    body: StatPathSchema,
+  })
   async statPath(@Body() body: unknown) {
     logger.info('POST /api/fs/stat');
     const { path } = StatPathSchema.parse(body);
@@ -35,6 +43,14 @@ export class FsController {
 
   /** This PC only; the UI calls it as a home request, never through the `/r` proxy. */
   @Post('list')
+  @ApiContract({
+    id: 'fs.list',
+    summary:
+      "List subfolders of a directory under this PC's home folder. Omit the body to list home.",
+    effect: 'read',
+    routing: 'home',
+    body: ListFoldersSchema.nullish(),
+  })
   @HttpCode(200)
   list(@Body() body: unknown): Promise<FolderList> {
     logger.info('POST /api/fs/list');

@@ -71,6 +71,8 @@ export interface ImportContextValues {
 
 export type ImportContextKey = keyof ImportContextValues;
 
+export type VaultAccessPolicy = 'apply' | 'preserve';
+
 /**
  * Named storage-state preconditions/products. These model observable side effects on
  * storage (rows persisted, data cleared) rather than in-memory data products, so codecs
@@ -100,7 +102,11 @@ export class ImportContext {
    * orchestrator) so downstream codecs may legally read them. Used both by the pipeline's
    * topology validation (as pre-satisfied producers) and at runtime.
    */
-  constructor(seed?: Partial<ImportContextValues>, seedStates?: readonly StorageStateFlag[]) {
+  constructor(
+    seed?: Partial<ImportContextValues>,
+    seedStates?: readonly StorageStateFlag[],
+    readonly vaultAccess: VaultAccessPolicy = 'apply',
+  ) {
     if (seed) {
       for (const [key, value] of Object.entries(seed) as [ImportContextKey, unknown][]) {
         if (value !== undefined) this.values.set(key, value);

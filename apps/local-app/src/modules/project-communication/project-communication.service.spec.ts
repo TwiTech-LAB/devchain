@@ -214,11 +214,10 @@ describe('ProjectCommunicationService', () => {
         offset: 3,
       });
       expect(storage.listProjectOwners).toHaveBeenCalledTimes(1);
-      expect(storage.listProjectOwners).toHaveBeenCalledWith([
-        ownerless.id,
-        alphaHighId.id,
-        alphaLowId.id,
-      ]);
+      expect(storage.listProjectOwners).toHaveBeenCalledWith(
+        [ownerless.id, alphaHighId.id, alphaLowId.id],
+        'main',
+      );
       expect(result).toEqual({
         result: {
           projects: [
@@ -365,7 +364,7 @@ describe('ProjectCommunicationService', () => {
 
       const result = await send(TARGET_ID.slice(0, 8), 'project hello');
 
-      expect(storage.listProjectOwners).toHaveBeenCalledWith([TARGET_ID]);
+      expect(storage.listProjectOwners).toHaveBeenCalledWith([TARGET_ID], 'main');
       expect(storage.listProjectOwners.mock.invocationCallOrder[0]).toBeLessThan(
         delivery.deliverAgentMessage.mock.invocationCallOrder[0],
       );

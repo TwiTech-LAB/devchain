@@ -427,9 +427,9 @@ function ValidExternalBoardKanbanPage({ provider, workAreaId }: ValidExternalBoa
   const handleImported = (epicId: string) => navigate(`/epics/${epicId}`);
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full flex-col gap-3">
       <ExternalBoardNav />
-      <div className="flex min-h-0 flex-1 flex-col px-4 py-4">
+      <div className="flex min-h-0 flex-1 flex-col">
         <Breadcrumbs
           className="mb-3"
           items={[

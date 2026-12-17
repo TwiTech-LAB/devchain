@@ -394,6 +394,18 @@ describe('HooksService', () => {
       );
     });
 
+    it('never publishes a stale open after another picker replaces it', async () => {
+      const pending = new PendingAskUserQuestionService();
+      mockPending.set.mockImplementation(pending.set.bind(pending));
+      await service.handleHookEvent(prePayload);
+      pending.clearBySession(SESSION_ID, 'turn-ended');
+      await service.handleHookEvent({ ...prePayload, toolUseId: 'next' });
+      mockEvents.publish.mockClear();
+      await expect(service.handleHookEvent(prePayload)).resolves.toMatchObject({ handled: false });
+      expect(mockEvents.publish).not.toHaveBeenCalled();
+      expect(pending.getBySession(SESSION_ID).map((item) => item.toolUseId)).toEqual(['next']);
+    });
+
     it('ignores PreToolUse for other tools', async () => {
       const result = await service.handleHookEvent({
         ...prePayload,

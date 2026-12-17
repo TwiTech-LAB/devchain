@@ -12,6 +12,7 @@ import { RemoteFileSyncService } from '../sync/remote-file-sync.service';
 import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
 import { HOST_API_KEY_REJECTED, HOST_API_KEY_REJECTED_MESSAGE } from '../host-api-key';
 import { FileSyncHandoff, reopenVmGitAdmission, type ForceSyncDetails } from './file-sync-handoff';
+import { forceSyncCopyBlocksCancel } from './force-sync-cancellation';
 import { RemoteHostClient } from './remote-host.client';
 import { ForceSyncSourceSchema, type ForceSyncSource } from './remote-operation.dto';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
@@ -22,6 +23,7 @@ import {
   type RemoteOperationStepDefinition,
   type RemoteOperationStepRun,
 } from './remote-operation.types';
+import { RemoteWorktreeGuard } from './remote-worktree-guard';
 
 export interface ForceSyncOperationDetails {
   source: ForceSyncSource;
@@ -53,6 +55,7 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
     private readonly handoff: FileSyncHandoff,
     private readonly live: RemoteLiveSyncService,
     private readonly upkeep: RemoteFileSyncService,
+    private readonly worktrees: RemoteWorktreeGuard,
   ) {
     this.steps = [
       { id: 'preflight', label: 'Check the VM and the project', run: (run) => this.preflight(run) },
@@ -73,30 +76,54 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
       {
         id: 'close_git_admission',
         label: 'Wait for Git on the VM',
-        run: (run) => this.reopenOnPreCopyFailure(run, () => this.handoff.prepareForceSyncGit(run)),
+        run: (run) =>
+          this.reopenOnPreCopyFailure(run, async () => {
+            await this.handoff.prepareForceSyncGit(run);
+            if (run.details.source === 'home') {
+              await this.assertVmWorktreesEmpty(run.operation);
+              await run.progress({ forceSyncVmWorktreesChecked: true }, { durable: true });
+            }
+          }),
       },
       {
         id: 'force_copy',
         label: 'Copy files',
         detailsBeforeStart: (operation) => {
+          const started = stepStarted(operation, 'force_copy');
+          const details: Record<string, boolean> = {};
+          // A saved attempt with no checkpoint may already have reached the handoff.
           if (
-            operation.details.forceSyncSharesMayBeRemoved !== undefined ||
-            operation.steps.some((step) => step.id === 'close_git_admission')
-          )
-            return;
+            operation.details.source === 'home' &&
+            operation.details.forceSyncCopyStarted === undefined
+          ) {
+            details.forceSyncCopyStarted = started;
+          }
           // Legacy copies could remove shares without writing their own checkpoint.
-          return { forceSyncSharesMayBeRemoved: stepStarted(operation, 'force_copy') };
+          if (
+            operation.details.forceSyncSharesMayBeRemoved === undefined &&
+            !operation.steps.some((step) => step.id === 'close_git_admission')
+          ) {
+            details.forceSyncSharesMayBeRemoved = started;
+          }
+          return details;
         },
         run: (run) =>
           this.reopenOnPreCopyFailure(run, async () => {
+            const source = ForceSyncSourceSchema.parse(run.details.source);
+            const worktreeCheckCurrent =
+              run.details.forceSyncVmWorktreesChecked === true &&
+              run.details.gitAdmissionClosed === true;
             // Legacy plans omit the close step. A refused attempt can also reopen admission.
             await this.handoff.prepareForceSyncGit(run);
-            await this.handoff.forceCopy(
-              run,
-              requireProjectId(run.operation),
-              ForceSyncSourceSchema.parse(run.details.source),
-              KindsSchema.parse(run.details.kinds),
-            );
+            if (source === 'home' && !worktreeCheckCurrent) {
+              await this.assertVmWorktreesEmpty(run.operation);
+            }
+            const projectId = requireProjectId(run.operation);
+            const kinds = KindsSchema.parse(run.details.kinds);
+            if (source === 'home' && run.details.forceSyncCopyStarted !== true) {
+              await run.progress({ forceSyncCopyStarted: true }, { durable: true });
+            }
+            await this.handoff.forceCopy(run, projectId, source, kinds);
           }),
       },
       {
@@ -130,7 +157,7 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
   }
 
   assertCancellable(operation: RemoteOperation): void {
-    if (stepStarted(operation, 'force_copy'))
+    if (forceSyncCopyBlocksCancel(operation))
       throw new ConflictError('Force sync is copying; retry it, or force a disconnect.', {
         code: 'REMOTE_OPERATION_NOT_CANCELLABLE',
         operationId: operation.id,
@@ -198,6 +225,7 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
       const record = await this.host.gitCoordinatorRecord(remoteId, projectId);
       await this.handoff.assertForceSyncRecoveryComplete(remoteId, projectId, record);
       const source = ForceSyncSourceSchema.parse(run.details.source);
+      if (source === 'home') await this.assertVmWorktreesEmpty(run.operation);
       const project = await this.storage.getProject(projectId);
       const homeRoot = await this.files.folderPath(projectId);
       const [home, vm] = await Promise.all([
@@ -237,6 +265,15 @@ export class ForceSyncOperation implements RemoteOperationDefinition {
       }
       const kinds: ProjectFolder['kind'][] = hasRepository ? ['code', 'git'] : ['code'];
       await run.progress({ kinds, forceSync: { ...forceSync, kinds } }, { durable: true });
+    });
+  }
+
+  private async assertVmWorktreesEmpty(operation: RemoteOperation): Promise<void> {
+    await this.worktrees.assertRemoteEmpty(operation.remoteId, requireProjectId(operation), {
+      existing: (names) =>
+        `Remove the VM lanes or tracks (${names.join(', ')}), or use the VM as the source.`,
+      unknown:
+        'Could not check the VM for lanes or tracks. Restore access to the worktree list and retry, or use the VM as the source.',
     });
   }
 }

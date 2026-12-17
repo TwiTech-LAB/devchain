@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { PricingServiceInterface } from '../services/pricing.interface';
+import { readTurnSteps } from '../adapters/utils/turn-steps';
 
 const mockLoggerWarn = jest.fn();
 jest.mock('../../../common/logging/logger', () => ({
@@ -303,8 +304,19 @@ describe('ClaudeJsonlParser', () => {
   });
 
   describe('tool calls and results', () => {
-    it('folds a standalone user(tool_result) into the preceding assistant turn (ID linking preserved)', async () => {
-      const filePath = writeTempJsonl([userEntry, toolUseAssistantEntry, toolResultUserEntry]);
+    // The parser test uses the raw tool_use entry to cover the actual transcript name.
+    it.each([
+      { name: 'Bash', input: { command: 'ls -la' }, label: 'Bash' },
+      { name: 'mcp__review__lookup', input: { path: '/work/private.txt' }, label: 'lookup' },
+    ])('folds the result and labels the $name tool call', async ({ name, input, label }) => {
+      const toolEntry = {
+        ...toolUseAssistantEntry,
+        message: {
+          ...toolUseAssistantEntry.message,
+          content: [{ type: 'tool_use', id: 'tool-1', name, input }],
+        },
+      };
+      const filePath = writeTempJsonl([userEntry, toolEntry, toolResultUserEntry]);
       try {
         const result = await parseClaudeJsonl(filePath);
 
@@ -320,10 +332,11 @@ describe('ClaudeJsonlParser', () => {
         expect(toolMsg.toolCalls).toHaveLength(1);
         expect(toolMsg.toolCalls[0]).toMatchObject({
           id: 'tool-1',
-          name: 'Bash',
-          input: { command: 'ls -la' },
+          name,
+          input,
           isTask: false,
         });
+        expect(readTurnSteps(result.messages, 'claude')).toEqual([{ toolCallId: 'tool-1', label }]);
 
         // Tool result folded ONTO the assistant message (toolResults + a tool_result block).
         expect(toolMsg.toolResults).toHaveLength(1);

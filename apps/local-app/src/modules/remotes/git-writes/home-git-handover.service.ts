@@ -107,7 +107,9 @@ export class HomeGitHandoverService extends HomeGitTransitions {
   }
 
   async stepDown(context: HomeGitStepDownContext): Promise<void> {
-    await this.live.runExclusive(context.projectId, () => this.runStepDown(context));
+    const settle = () => this.runStepDown(context);
+    if (context.runInTarget) await context.runInTarget(settle);
+    else await this.live.runExclusive(context.projectId, settle);
   }
 
   private async runHandover(context: HomeGitTransitionContext): Promise<void> {
@@ -332,6 +334,7 @@ export class HomeGitHandoverService extends HomeGitTransitions {
     settled,
     signal,
   }: HomeGitStepDownContext) {
+    signal.throwIfAborted();
     const steps = new StepTimer('step-down', projectId);
     const gitId = projectFolderId(projectId, 'git');
     const pair = this.folderPairs.for(remoteId);
@@ -359,7 +362,7 @@ export class HomeGitHandoverService extends HomeGitTransitions {
     // An active receive-only share can already have received the VM's files on a retry.
     const readDigest = !backup || compareSnapshot;
     if (repository === 'repository')
-      await steps.run('guard', () => this.installStepDownGuard(projectId, remoteId));
+      await steps.run('guard', () => this.installStepDownGuard(projectId, remoteId, signal));
     const digest =
       readDigest && repository === 'repository'
         ? await refsDigest(this.executor, root).catch((error: unknown) => {
@@ -376,6 +379,7 @@ export class HomeGitHandoverService extends HomeGitTransitions {
     }
     const preserve = async (trackPaused: boolean) => {
       if (!(await exists(directory))) return;
+      signal.throwIfAborted();
       const saved = await steps.run('backup', () =>
         this.backup(
           backups,
@@ -419,7 +423,10 @@ export class HomeGitHandoverService extends HomeGitTransitions {
     await steps.run('receiveonly', async () => {
       if (repair) {
         const peerDeviceId = (await this.host.syncDevice(remoteId)).deviceId;
+        // A replacement uses the same home folder, even when it connects to a different VM.
+        signal.throwIfAborted();
         await pair.remove('home', gitId);
+        signal.throwIfAborted();
         await this.files.ensureFolder({
           projectId,
           kind: 'git',
@@ -436,11 +443,15 @@ export class HomeGitHandoverService extends HomeGitTransitions {
       }
     });
     // The cache follows the VM only after the step-down settles.
-    const override = () => pair.override('vm', gitId, fence);
+    const override = () => {
+      signal.throwIfAborted();
+      return pair.override('vm', gitId, fence);
+    };
     if (backup || repair) {
       // Revert cannot remove changes this PC already advertised while it was send-only.
       await steps.run('override', override);
     }
+    signal.throwIfAborted();
     let lastOverrideAt = Date.now();
     await steps.run('settle', () =>
       this.files.waitForComplete(gitId, {
@@ -453,7 +464,6 @@ export class HomeGitHandoverService extends HomeGitTransitions {
             status.needTotalItems > 0 &&
             Date.now() - lastOverrideAt >= this.timings.retryMs
           ) {
-            signal.throwIfAborted();
             lastOverrideAt = Date.now();
             await override();
           }
@@ -462,7 +472,10 @@ export class HomeGitHandoverService extends HomeGitTransitions {
         receiver: async () => {
           const receiverStatus = await pair.status('home', gitId);
           signal.throwIfAborted();
-          if (!backup && revertibleReceiveOnlyCount(receiverStatus)) await preserve(false);
+          if (!backup && revertibleReceiveOnlyCount(receiverStatus)) {
+            await preserve(false);
+            signal.throwIfAborted();
+          }
           await pair.revertReceiver('home', gitId, { receiverStatus, stop: signal });
           return receiverStatus;
         },
@@ -473,10 +486,11 @@ export class HomeGitHandoverService extends HomeGitTransitions {
         sides: { sender: 'the VM', receiver: 'this PC' },
       }),
     );
+    signal.throwIfAborted();
     if (repair) {
       if ((await projectRepository(root, { allowUnbornHeadLink: true })) !== 'repository')
         throw new Error('The repaired Git share has no repository yet');
-      await steps.run('guard', () => this.installStepDownGuard(projectId, remoteId));
+      await steps.run('guard', () => this.installStepDownGuard(projectId, remoteId, signal));
     }
     await steps.run('index', async () => {
       if (backup && (await readBackupState(backup)).rawIndex) {
@@ -484,8 +498,10 @@ export class HomeGitHandoverService extends HomeGitTransitions {
         signal.throwIfAborted();
         await rm(join(directory, 'index'), { force: true });
       }
+      signal.throwIfAborted();
       await this.git.refreshIndexFromHead(projectId, root);
     });
+    signal.throwIfAborted();
     this.upkeep.gitReceiverReady(projectId, repair);
     settled?.();
     this.owners.commitSettled(projectId, record);
@@ -498,6 +514,7 @@ export class HomeGitHandoverService extends HomeGitTransitions {
     fence: GitFence,
     signal: AbortSignal,
   ): Promise<boolean> {
+    signal.throwIfAborted();
     await Promise.all([pair.scan('home', gitId, { signal }), pair.scan('vm', gitId, { fence })]);
     const [home, vm] = await Promise.all([
       pair.status('home', gitId, { peer: true }),
@@ -512,7 +529,12 @@ export class HomeGitHandoverService extends HomeGitTransitions {
     );
   }
 
-  private async installStepDownGuard(projectId: string, remoteId: string): Promise<void> {
+  private async installStepDownGuard(
+    projectId: string,
+    remoteId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
     const warning = await this.guard.install(projectId, remoteId);
     if (warning) logger.warn({ projectId }, warning);
   }
@@ -529,6 +551,7 @@ export class HomeGitHandoverService extends HomeGitTransitions {
       if (storage !== undefined)
         throw new Error(`Git backup does not support ref storage ${JSON.stringify(storage)}`);
     }
+    signal.throwIfAborted();
     await mkdir(backups, { recursive: true, mode: 0o700 });
     const staging = await mkdtemp(join(backups, '.backup-'));
     try {

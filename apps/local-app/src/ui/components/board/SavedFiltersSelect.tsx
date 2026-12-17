@@ -1,3 +1,4 @@
+import { useBoardAccess, BoardVerificationNotice } from './BoardVerification';
 import { useState, useCallback, useEffect, useMemo } from 'react';
 import { Bookmark, Plus, Pencil, Trash2, Check, ChevronDown, Star } from 'lucide-react';
 import { Button } from '@/ui/components/ui/button';
@@ -64,6 +65,7 @@ export function SavedFiltersSelect({
   className,
 }: SavedFiltersSelectProps) {
   const { toast } = useToast();
+  const { canAct, verification } = useBoardAccess();
   const [open, setOpen] = useState(false);
   const [filters, setFilters] = useState<SavedFilter[]>([]);
 
@@ -90,6 +92,13 @@ export function SavedFiltersSelect({
   const [editingFilter, setEditingFilter] = useState<SavedFilter | null>(null);
   const [filterName, setFilterName] = useState('');
   const [nameError, setNameError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (verification) {
+      setDeleteDialogOpen(false);
+      setOpen(false);
+    }
+  }, [verification]);
 
   // Load filters from localStorage
   const loadFilters = useCallback(() => {
@@ -136,6 +145,7 @@ export function SavedFiltersSelect({
   // Handle apply filter
   const handleApply = useCallback(
     (filter: SavedFilter) => {
+      if (!canAct()) return;
       onApply(filter.qs);
       setOpen(false);
       toast({
@@ -143,7 +153,7 @@ export function SavedFiltersSelect({
         description: `"${filter.name}" applied`,
       });
     },
-    [onApply, toast],
+    [canAct, onApply, toast],
   );
 
   // Handle save new filter
@@ -162,6 +172,7 @@ export function SavedFiltersSelect({
   }, [hasActiveFilters, toast]);
 
   const handleSave = useCallback(() => {
+    if (!canAct()) return;
     const error = validateName(filterName);
     if (error) {
       setNameError(error);
@@ -183,7 +194,7 @@ export function SavedFiltersSelect({
     } catch (err) {
       setNameError(err instanceof Error ? err.message : 'Failed to save filter');
     }
-  }, [filterName, validateName, currentFilters, projectId, loadFilters, toast]);
+  }, [canAct, filterName, validateName, currentFilters, projectId, loadFilters, toast]);
 
   // Handle rename filter
   const handleOpenRenameDialog = useCallback((filter: SavedFilter) => {
@@ -194,7 +205,7 @@ export function SavedFiltersSelect({
   }, []);
 
   const handleRename = useCallback(() => {
-    if (!editingFilter) return;
+    if (!canAct() || !editingFilter) return;
 
     const error = validateName(filterName, editingFilter.id);
     if (error) {
@@ -214,7 +225,7 @@ export function SavedFiltersSelect({
     } catch (err) {
       setNameError(err instanceof Error ? err.message : 'Failed to rename filter');
     }
-  }, [editingFilter, filterName, validateName, projectId, loadFilters, toast]);
+  }, [canAct, editingFilter, filterName, validateName, projectId, loadFilters, toast]);
 
   // Handle delete filter
   const handleOpenDeleteDialog = useCallback((filter: SavedFilter) => {
@@ -223,7 +234,7 @@ export function SavedFiltersSelect({
   }, []);
 
   const handleDelete = useCallback(() => {
-    if (!editingFilter) return;
+    if (!canAct() || !editingFilter) return;
 
     try {
       deleteFilter(projectId, editingFilter.id);
@@ -242,16 +253,17 @@ export function SavedFiltersSelect({
         variant: 'destructive',
       });
     }
-  }, [editingFilter, projectId, loadFilters, reloadDefaultId, toast]);
+  }, [canAct, editingFilter, projectId, loadFilters, reloadDefaultId, toast]);
 
   return (
     <>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open && !verification} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <Button
             variant="outline"
             size="sm"
             className={cn('gap-1.5', className)}
+            disabled={!!verification}
             aria-label="Saved filters"
           >
             <Bookmark className="h-4 w-4" />
@@ -261,7 +273,10 @@ export function SavedFiltersSelect({
             <ChevronDown className="h-3 w-3 opacity-50" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent className="w-64 p-0" align="start">
+        <PopoverContent
+          className="max-h-[var(--radix-popover-content-available-height)] w-64 overflow-y-auto p-0"
+          align="start"
+        >
           <div className="flex flex-col">
             {/* Header with save button */}
             <div className="flex items-center justify-between border-b px-3 py-2">
@@ -301,6 +316,7 @@ export function SavedFiltersSelect({
                           className="h-5 w-5 shrink-0 flex items-center justify-center rounded-sm hover:bg-muted"
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (!canAct()) return;
                             if (isDefault) {
                               clearDefaultFilterId(projectId);
                             } else {
@@ -376,6 +392,7 @@ export function SavedFiltersSelect({
               Save the current filter configuration for quick access later.
             </DialogDescription>
           </DialogHeader>
+          <BoardVerificationNotice />
           <div className="space-y-4 py-2">
             <div className="space-y-2">
               <Label htmlFor="filter-name">Name</Label>
@@ -392,6 +409,8 @@ export function SavedFiltersSelect({
                 autoFocus
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
                     handleSave();
                   }
                 }}
@@ -403,7 +422,7 @@ export function SavedFiltersSelect({
             <Button variant="outline" onClick={() => setSaveDialogOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={handleSave} disabled={!filterName.trim()}>
+            <Button onClick={handleSave} disabled={!!verification || !filterName.trim()}>
               Save
             </Button>
           </DialogFooter>
@@ -417,6 +436,7 @@ export function SavedFiltersSelect({
             <DialogTitle>Rename Filter</DialogTitle>
             <DialogDescription>Enter a new name for this saved filter.</DialogDescription>
           </DialogHeader>
+          <BoardVerificationNotice />
           <div className="space-y-4 py-2">
             <div className="space-y-2">
               <Label htmlFor="rename-filter-name">Name</Label>
@@ -433,6 +453,8 @@ export function SavedFiltersSelect({
                 autoFocus
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
                     handleRename();
                   }
                 }}
@@ -444,7 +466,7 @@ export function SavedFiltersSelect({
             <Button variant="outline" onClick={() => setRenameDialogOpen(false)}>
               Cancel
             </Button>
-            <Button onClick={handleRename} disabled={!filterName.trim()}>
+            <Button onClick={handleRename} disabled={!!verification || !filterName.trim()}>
               Rename
             </Button>
           </DialogFooter>
@@ -452,7 +474,7 @@ export function SavedFiltersSelect({
       </Dialog>
 
       {/* Delete Confirmation Dialog */}
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+      <Dialog open={!verification && deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Delete Filter</DialogTitle>

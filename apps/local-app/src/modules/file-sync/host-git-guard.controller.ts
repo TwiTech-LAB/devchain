@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../common/http/api-contract';
 import { Body, Controller, Delete, HttpCode, Param, Post } from '@nestjs/common';
 import { ApiOperation, ApiOkResponse, ApiTags } from '@nestjs/swagger';
 import { HostProjectIdSchema } from '../remotes/host/host.dto';
@@ -7,6 +8,10 @@ import { hostRoutes } from '../remotes/contract/host-routes';
 import type { HostHandlerResponse } from '../remotes/contract/host-routes';
 
 @ApiTags('Host git guard')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Installs and removes the project Git write guard during VM ownership handoffs.',
+})
 @Controller('api/host/projects/:id/git-guard')
 export class HostGitGuardController {
   constructor(

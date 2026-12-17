@@ -1,3 +1,7 @@
+import {
+  operatorExecution,
+  publishCommittedOperatorDirectory,
+} from '../../../common/http/operator-request';
 import { Injectable, Inject, Optional } from '@nestjs/common';
 import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { DB_CONNECTION } from '../db/db.provider';
@@ -28,6 +32,7 @@ import { RecordStorageDelegate } from './delegates/record.delegate';
 import { WatcherStorageDelegate } from './delegates/watcher.delegate';
 import { SubscriberStorageDelegate } from './delegates/subscriber.delegate';
 import { GuestStorageDelegate } from './delegates/guest.delegate';
+import { TrackStorageDelegate } from './delegates/track.delegate';
 import { WorktreeStorageDelegate } from './delegates/worktree.delegate';
 import { ReviewStorageDelegate } from './delegates/review.delegate';
 import { ProviderModelStorageDelegate } from './delegates/provider-model.delegate';
@@ -41,6 +46,11 @@ import { ExternalEstimateLogStorageDelegate } from './delegates/external-estimat
 import { IntegrationCredentialCipher } from './integration-credential-cipher';
 import { StoredSecretCodec } from './stored-secret-codec';
 import { VaultStoreKey } from './vault-store-key';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import {
+  REMOTE_REGISTRATIONS_CHANGED_EVENT,
+  OPERATOR_DIRECTORY_CHANGED_EVENT,
+} from '../remote-registration-events';
 import { CommittedEventStore } from '../../events/services/committed-event.store';
 import { DurableEventRegistryService } from '../../events/services/durable-event-registry.service';
 import { STORAGE_ROUTES } from './storage-routes';
@@ -63,6 +73,7 @@ export class LocalStorageService {
     @Optional() committedEventStore?: CommittedEventStore,
     @Optional() gate?: ProjectWriteGate,
     @Optional() vaultStoreKey?: VaultStoreKey,
+    @Optional() eventEmitter?: EventEmitter2,
   ) {
     const context = createStorageDelegateContext(db, gate);
     const eventStore =
@@ -73,10 +84,22 @@ export class LocalStorageService {
       vaultStoreKey ?? new VaultStoreKey(),
     );
     const createTag = (data: CreateTag): Tag => delegates.tag.createTagSync(data);
+    const notifyDirectory = (): undefined => {
+      publishCommittedOperatorDirectory(() => eventEmitter?.emit(OPERATOR_DIRECTORY_CHANGED_EVENT));
+    };
     const delegates: LocalStorageDelegates = {
-      project: new ProjectStorageDelegate(context),
-      projectWorkspace: new ProjectWorkspaceStorageDelegate(context),
-      remote: new RemoteStorageDelegate(context, credentialCipher, storedSecrets),
+      project: new ProjectStorageDelegate(context, notifyDirectory),
+      projectWorkspace: new ProjectWorkspaceStorageDelegate(context, notifyDirectory),
+      remote: new RemoteStorageDelegate(
+        context,
+        credentialCipher,
+        storedSecrets,
+        () => {
+          eventEmitter?.emit(REMOTE_REGISTRATIONS_CHANGED_EVENT);
+          return undefined;
+        },
+        notifyDirectory,
+      ),
       providerAuth: new ProviderAuthStorageDelegate(context, storedSecrets),
       vaultKeySlot: new VaultKeySlotStorageDelegate(context),
       vaultEntry: new VaultEntryStorageDelegate(context),
@@ -93,8 +116,8 @@ export class LocalStorageService {
       epic: new EpicStorageDelegate(context, {
         createTag,
         getAgent: (id) => delegates.agent.getAgentSync(id),
-        getAgentByName: (projectId, name, options) =>
-          delegates.agent.getAgentByName(projectId, name, options),
+        getAgentByName: (projectId, name, scope, options) =>
+          delegates.agent.getAgentByName(projectId, name, scope, options),
         getStatus: (id) => delegates.status.getStatus(id),
         appendEvent: (event) => eventStore.appendInCurrentTransaction(event),
       }),
@@ -119,6 +142,7 @@ export class LocalStorageService {
       watcher: new WatcherStorageDelegate(context),
       subscriber: new SubscriberStorageDelegate(context),
       guest: new GuestStorageDelegate(context),
+      track: new TrackStorageDelegate(context),
       worktree: new WorktreeStorageDelegate(context),
       review: new ReviewStorageDelegate(context),
       scheduledEpic: new ScheduledEpicStorageDelegate(context),
@@ -158,7 +182,7 @@ export class LocalStorageService {
       const value =
         resolve && gate
           ? (...args: unknown[]): unknown => {
-              if (!gate.hasBlockedProjects()) return bound(...args);
+              if (!gate.hasBlockedProjects() && !operatorExecution()) return bound(...args);
               try {
                 for (const projectId of resolve(args, lookup)) {
                   if (projectId !== null) gate.assertWritable(projectId);

@@ -52,10 +52,14 @@ export interface E2eeEnvelope {
 }
 
 /** Transport lane a message rides — part of the AAD so a ciphertext can't be replayed across lanes. */
-export type E2eeLane = 'rpc' | 'push' | 'viewport';
+export type E2eeLane = 'rpc' | 'push' | 'viewport' | 'operator';
 
 /** Travel direction — part of the AAD so a message can't be reflected back the other way. */
-export type E2eeDirection = 'pc-to-mobile' | 'mobile-to-pc';
+export type E2eeDirection =
+  | 'pc-to-mobile'
+  | 'mobile-to-pc'
+  | 'helper-to-instance'
+  | 'instance-to-helper';
 
 /**
  * Cleartext routing context bound into the AEAD's AAD. The SAME context must be
@@ -71,9 +75,9 @@ export type E2eeDirection = 'pc-to-mobile' | 'mobile-to-pc';
 export interface E2eeContext {
   lane: E2eeLane;
   direction: E2eeDirection;
-  /** The PC instance the tunnel belongs to. */
+  /** The PC instance for mobile lanes, or the receiving/responding instance for operator. */
   instanceId: string;
-  /** topic (push) | method (rpc) | sessionId (viewport). */
+  /** topic (push) | method (rpc) | sessionId (viewport) | request routing (operator). */
   routeKey: string;
   /** Optional per-stream monotonic sequence; bound when present. */
   seq?: number;

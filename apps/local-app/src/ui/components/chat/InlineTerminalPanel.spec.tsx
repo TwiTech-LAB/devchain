@@ -8,6 +8,7 @@ const closeWindowMock = jest.fn();
 jest.mock('@/ui/terminal-windows', () => ({
   useTerminalWindows: () => ({
     closeWindow: closeWindowMock,
+    registerInline: jest.fn(),
   }),
 }));
 
@@ -113,6 +114,30 @@ describe('InlineTerminalPanel', () => {
     expect(lastTerminalHandle?.fit).toHaveBeenCalled();
     expect(lastTerminalHandle?.focus).toHaveBeenCalled();
     jest.useRealTimers();
+  });
+
+  // The queued fit must still run if focus changed between render and the timer.
+  it('refits without taking focus from a newer choice', () => {
+    jest.useFakeTimers();
+    try {
+      const terminalRef = React.createRef<NonNullable<typeof lastTerminalHandle>>();
+      render(
+        <>
+          <button>Track</button>
+          <InlineTerminalPanel
+            sessionId="session-1"
+            isWindowOpen={false}
+            terminalRef={terminalRef}
+          />
+        </>,
+      );
+      screen.getByRole('button', { name: 'Track' }).focus();
+      jest.runOnlyPendingTimers();
+      expect(terminalRef.current?.fit).toHaveBeenCalledTimes(1);
+      expect(terminalRef.current?.focus).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   // A session that restarts on the same ID needs a new terminal mount to subscribe again.

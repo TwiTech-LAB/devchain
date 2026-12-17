@@ -99,7 +99,7 @@ function createContext(): SkillToolContext {
       data: {
         type: 'agent',
         session: { id: SESSION_ID, agentId: 'agent-1', status: 'running', startedAt: '' },
-        agent: { id: 'agent-1', name: 'Coder', projectId: 'project-1' },
+        agent: { id: 'agent-1', name: 'Coder', projectId: 'project-1', trackId: null },
         project: { id: 'project-1', name: 'Project', rootPath: '/project' },
       },
     }),

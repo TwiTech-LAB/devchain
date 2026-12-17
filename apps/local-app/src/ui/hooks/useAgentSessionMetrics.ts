@@ -1,10 +1,5 @@
 import { useMemo } from 'react';
-import { useQueries, useQueryClient } from '@tanstack/react-query';
-import { fetchTranscriptSummary } from '@/ui/lib/sessions';
-import { transcriptQueryKeys } from '@/ui/hooks/useSessionTranscript';
-import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
-import { useRealtimeDispatch } from '@/ui/hooks/useRealtimeDispatch';
-import type { RealtimeInvalidationRegistry } from '@/ui/lib/realtime-invalidation-registry';
+import { BACKGROUND_INTERVAL_MS, useTranscriptSummaries } from './useTranscriptSummaries';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -49,82 +44,40 @@ export function getMetricsWatchdogInterval(entry: AgentSessionEntry): number {
 export function useAgentSessionMetrics(
   entries: AgentSessionEntry[],
 ): Map<string, AgentContextMetrics> {
-  const apiFetch = useFetchFactory();
-  const queryClient = useQueryClient();
-  const localSessionIds = useMemo(
-    () => new Set(entries.map((entry) => entry.sessionId)),
+  const interests = useMemo(
+    () =>
+      entries.map((entry, index) => ({
+        sessionId: entry.sessionId,
+        running: true,
+        backgroundOffset: Math.floor((index * BACKGROUND_INTERVAL_MS) / entries.length),
+        watchdogMs: getMetricsWatchdogInterval(entry),
+      })),
     [entries],
   );
-  const realtimeRegistry = useMemo<RealtimeInvalidationRegistry>(() => {
-    const invalidateVisibleSummary = (payload: Record<string, unknown>) => {
-      const sessionId = payload.sessionId;
-      if (typeof sessionId !== 'string' || !localSessionIds.has(sessionId)) return;
-      queryClient.invalidateQueries({
-        queryKey: transcriptQueryKeys.summary(sessionId),
-        exact: true,
-      });
-    };
-    const entriesForEvent: RealtimeInvalidationRegistry[number]['entries'] = [
-      { kind: 'custom-handler', handler: invalidateVisibleSummary },
-    ];
-    const transcriptEntries = ['discovered', 'updated', 'ended'].map((type) => ({
-      match: (topic: string) => topic.startsWith('session/') && topic.endsWith('/transcript'),
-      type,
-      entries: entriesForEvent,
-    }));
-    return [
-      ...transcriptEntries,
-      {
-        match: (topic: string) =>
-          topic.startsWith('session/') && topic.endsWith('/runtime-context'),
-        type: 'updated',
-        entries: entriesForEvent,
-      },
-    ];
-  }, [localSessionIds, queryClient]);
-  useRealtimeDispatch(realtimeRegistry);
+  const summaries = useTranscriptSummaries(interests);
 
-  const queries = useQueries({
-    queries: entries.map((entry) => {
-      const watchdogInterval = getMetricsWatchdogInterval(entry);
-      return {
-        queryKey: transcriptQueryKeys.summary(entry.sessionId),
-        queryFn: () => fetchTranscriptSummary(entry.sessionId, apiFetch),
-        staleTime: 10_000,
-        retry: false,
-        refetchInterval: (query: { state: { data?: { isOngoing: boolean } } }) => {
-          const data = query.state.data;
-          if (data && !data.isOngoing) return false as const;
-          return watchdogInterval;
-        },
-      };
-    }),
+  const map = new Map<string, AgentContextMetrics>();
+
+  entries.forEach((entry, index) => {
+    const summary = summaries[index];
+    if (!summary?.metrics) return;
+
+    const { totalContextTokens, contextWindowTokens } = summary.metrics;
+    if (!contextWindowTokens) return;
+
+    const contextPercent = Math.max(
+      0,
+      Math.min((totalContextTokens / contextWindowTokens) * 100, 100),
+    );
+
+    if (contextPercent > 0) {
+      map.set(getMetricsKey(entry.agentId), {
+        contextPercent,
+        totalContextTokens,
+        contextWindowTokens,
+      });
+    }
   });
 
-  return useMemo(() => {
-    const map = new Map<string, AgentContextMetrics>();
-
-    entries.forEach((entry, index) => {
-      const result = queries[index];
-      if (!result?.data?.metrics) return;
-
-      const { totalContextTokens, contextWindowTokens } = result.data.metrics;
-      if (!contextWindowTokens) return;
-
-      const contextPercent = Math.max(
-        0,
-        Math.min((totalContextTokens / contextWindowTokens) * 100, 100),
-      );
-
-      if (contextPercent > 0) {
-        map.set(getMetricsKey(entry.agentId), {
-          contextPercent,
-          totalContextTokens,
-          contextWindowTokens,
-        });
-      }
-    });
-
-    return map;
-  }, [entries, queries]);
+  return map;
 }

@@ -42,6 +42,7 @@ import { MessageActivityStreamService } from '../sessions/services/message-activ
 import { MessageEnqueueService } from '../sessions/services/message-enqueue.service';
 import { MessageLogService } from '../sessions/services/message-log.service';
 import { SessionsMessagePoolService } from '../sessions/services/sessions-message-pool.service';
+import { TerminalSessionRegistry } from '../terminal/services/terminal-session/terminal-session-registry';
 import { HumanPromptStateService } from '../terminal/services/human-prompt-state.service';
 import { createMockAgent } from '../../../test/factories/agent';
 import { createMockProject } from '../../../test/factories/project';
@@ -185,6 +186,8 @@ describe('project delivery failure redaction workflow', () => {
       sessions as never,
       providerAdapterFactory as never,
     );
+    const registry = new TerminalSessionRegistry();
+    registry.create('target-session', 'tmux-target');
     pool = new SessionsMessagePoolService(
       sessions as never,
       coordinator as never,
@@ -196,6 +199,7 @@ describe('project delivery failure redaction workflow', () => {
       messageLog,
       notifier,
       new HumanPromptStateService(),
+      registry,
     );
     messageEnqueue = new MessageEnqueueService(pool);
 

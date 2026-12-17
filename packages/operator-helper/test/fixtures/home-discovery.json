@@ -1,0 +1,16 @@
+{
+  "supportedVersions": ["2026-07-28"],
+  "capabilities": {
+    "tools": {}
+  },
+  "instructions": "Use devchain_operations_find to discover operations and devchain_operations_describe for inputs. Call the read, write, or destroy tool that matches the operation effect. Use the described target rule to name a project or VM for the initial call. Continue a large read with only operation, resultId, and nextOffset as resultOffset.",
+  "resultType": "complete",
+  "ttlMs": 0,
+  "cacheScope": "private",
+  "_meta": {
+    "io.modelcontextprotocol/serverInfo": {
+      "name": "devchain-operator-mcp",
+      "version": "0.1.0"
+    }
+  }
+}

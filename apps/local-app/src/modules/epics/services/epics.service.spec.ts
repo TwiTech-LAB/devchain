@@ -73,6 +73,7 @@ describe('EpicsService', () => {
   const baseEpic: Epic = {
     id: 'epic-1',
     projectId: 'project-1',
+    trackId: null,
     title: 'Initial Epic',
     description: null,
     statusId: 'status-1',
@@ -950,6 +951,7 @@ describe('EpicsService', () => {
         expect.objectContaining({
           epicId: baseEpic.id,
           projectId: baseEpic.projectId,
+          trackId: null,
           title: baseEpic.title,
           statusId: baseEpic.statusId,
           agentId: null,
@@ -1269,8 +1271,9 @@ describe('EpicsService', () => {
 
   describe('epic.updated event', () => {
     it('publishes epic.updated with status change and resolved names', async () => {
-      storage.getEpic.mockResolvedValue({ ...baseEpic, statusId: 'status-old' });
-      storage.updateEpic.mockResolvedValue({ ...baseEpic, statusId: 'status-new', version: 2 });
+      const trackedEpic = { ...baseEpic, trackId: 'feature-track' };
+      storage.getEpic.mockResolvedValue({ ...trackedEpic, statusId: 'status-old' });
+      storage.updateEpic.mockResolvedValue({ ...trackedEpic, statusId: 'status-new', version: 2 });
       storage.getProject.mockResolvedValue({ id: 'project-1', name: 'Demo Project' });
       storage.getStatus
         .mockResolvedValueOnce({ id: 'status-old', label: 'Backlog' })
@@ -1280,6 +1283,7 @@ describe('EpicsService', () => {
         'epic.updated',
         expect.objectContaining({
           epicId: baseEpic.id,
+          trackId: trackedEpic.trackId,
           parentId: null,
           changes: expect.objectContaining({
             statusId: expect.objectContaining({
@@ -1684,8 +1688,8 @@ describe('EpicsService', () => {
     expect(eventsService.publish).not.toHaveBeenCalledWith('epic.assigned', expect.anything());
   });
 
-  it('publishes epic.deleted event on delete', async () => {
-    storage.getEpic.mockResolvedValue(baseEpic);
+  it('publishes epic.deleted with the deleted epic track', async () => {
+    storage.getEpic.mockResolvedValue({ ...baseEpic, trackId: 'track-1' });
     storage.deleteEpic.mockResolvedValue(undefined);
     await service.deleteEpic(baseEpic.id);
     expect(storage.deleteEpic).toHaveBeenCalledWith(baseEpic.id, expect.any(Function));
@@ -1694,6 +1698,7 @@ describe('EpicsService', () => {
       expect.objectContaining({
         epicId: baseEpic.id,
         projectId: baseEpic.projectId,
+        trackId: 'track-1',
         title: baseEpic.title,
         parentId: baseEpic.parentId ?? null,
         actor: null,
@@ -1926,8 +1931,8 @@ describe('EpicsService', () => {
     };
 
     it('prepares the exact-agent comment fact inside the storage transaction and emits it after commit', async () => {
-      storage.getEpic.mockResolvedValue(baseEpic);
-      storage.getAgent.mockResolvedValue({ id: 'agent-1', name: 'Test Agent' });
+      storage.getEpic.mockResolvedValue({ ...baseEpic, trackId: 'track-1' });
+      storage.getAgent.mockResolvedValue({ id: 'agent-1', name: 'Test Agent', trackId: 'track-1' });
       storage.getProject.mockResolvedValue({ id: 'project-1', name: 'Test Project' });
       storage.createEpicComment.mockResolvedValue(storedAgentComment);
       const result = await service.addEpicComment(
@@ -1948,6 +1953,7 @@ describe('EpicsService', () => {
           commentId: 'comment-1',
           epicId: 'epic-1',
           projectId: 'project-1',
+          trackId: 'track-1',
           parentId: null,
           authorName: 'Test Agent',
           content: 'Hello world',
@@ -2051,6 +2057,7 @@ describe('EpicsService', () => {
         'epic.comment.created',
         expect.objectContaining({
           commentId: 'comment-2',
+          trackId: null,
           actor: { type: 'guest', id: 'guest-1' },
         }),
       );
@@ -2085,13 +2092,14 @@ describe('EpicsService', () => {
   });
 
   describe('addEpicCommentFromRest', () => {
-    it('persists REST comment and publishes epic.comment.created with parentId context', async () => {
+    it('persists REST comment and publishes epic.comment.created with parent and track context', async () => {
       storage.getEpic.mockResolvedValue({
         ...baseEpic,
         id: 'sub-epic-1',
         parentId: 'parent-1',
         title: 'Sub Epic',
         projectId: 'project-1',
+        trackId: 'track-1',
       });
       storage.getProject.mockResolvedValue({ id: 'project-1', name: 'Test Project' });
       storage.createEpicComment.mockResolvedValue({
@@ -2116,6 +2124,7 @@ describe('EpicsService', () => {
           commentId: 'comment-rest-1',
           epicId: 'sub-epic-1',
           projectId: 'project-1',
+          trackId: 'track-1',
           parentId: 'parent-1',
           authorName: 'REST User',
           content: 'REST comment',

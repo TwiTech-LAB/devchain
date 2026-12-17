@@ -79,6 +79,7 @@ import type { GitGuardRemoveResult, VmGitGuardRequest } from '../../file-sync/gi
 import type { ProviderAuthClaimBundle } from '../../provider-auth/provider-auth-adapters';
 import type { HostProviderApplyInput } from '../host/host-provider-auth.dto';
 import { RemoteApiKeyService, remoteAuthorization } from '../auth/remote-api-key.service';
+import { certificateFingerprint } from '../../../common/tls/certificate';
 import {
   pinnedTlsOptions,
   remoteFetch,
@@ -99,6 +100,8 @@ import type {
   HostExternalTaskImportResult,
   HostProviderUsageSettings,
   HostProviderUsageSettingsStatus,
+  HostOperatorPublicSettings,
+  HostOperatorPublicSettingsStatus,
   HostProviderSettings,
   HostProviderSettingsStatus,
   HostProviderVerify,
@@ -691,6 +694,35 @@ export class RemoteHostClient {
     return (await this.call(remoteId, hostRoutes.worktrees, { projectId })).body;
   }
 
+  private async trackHandoffFence(remoteId: string, projectId: string): Promise<GitFence> {
+    const record = await this.gitCoordinatorRecord(remoteId, projectId);
+    return { expectedGeneration: record.generation, transitionId: record.transition?.id ?? null };
+  }
+
+  async releaseTrackCheckouts(remoteId: string, projectId: string): Promise<void> {
+    const body = await this.trackHandoffFence(remoteId, projectId);
+    const response = await this.call(
+      remoteId,
+      hostRoutes.releaseTrackCheckouts,
+      { projectId },
+      { body },
+    );
+    if (response.status === 409) {
+      const { message, code, details } = response.body;
+      throw new AppError(message, code, 409, details);
+    }
+  }
+
+  async materializeTrackCheckouts(remoteId: string, projectId: string, recover = false) {
+    const body = {
+      ...(await this.trackHandoffFence(remoteId, projectId)),
+      ...(recover && { recover }),
+    };
+    return (
+      await this.call(remoteId, hostRoutes.materializeTrackCheckouts, { projectId }, { body })
+    ).body;
+  }
+
   async setLaneAdmission(remoteId: string, projectId: string, frozen: boolean): Promise<void> {
     await this.call(remoteId, hostRoutes.laneAdmission, { projectId }, { body: { frozen } });
   }
@@ -1255,6 +1287,37 @@ export class RemoteHostClient {
 
   async putProviderUsageSettings(remoteId: string, body: HostProviderUsageSettings): Promise<void> {
     const route = hostRoutes.putProviderUsageSettings;
+    const response = await this.call(remoteId, route, {}, { body });
+    checkSettingsRevision(remoteId, route.path({}), response, body.revision);
+  }
+
+  async getOperatorPublicSettingsStatus(
+    remoteId: string,
+  ): Promise<{ status: HostOperatorPublicSettingsStatus; certificateFingerprint: string }> {
+    const route = hostRoutes.getOperatorPublicSettingsStatus;
+    const target = await this.target(remoteId);
+    if (!target.apiKey) {
+      throw new RemoteHostRequestError(
+        'The VM API key is required to read public settings status.',
+        {
+          remoteId,
+          path: route.path({}),
+          status: null,
+          hostCode: null,
+        },
+      );
+    }
+    return {
+      status: (await send(target, route, { progress: 2, permissions: 1 })).body,
+      certificateFingerprint: certificateFingerprint(target.certificate),
+    };
+  }
+
+  async putOperatorPublicSettings(
+    remoteId: string,
+    body: HostOperatorPublicSettings,
+  ): Promise<void> {
+    const route = hostRoutes.putOperatorPublicSettings;
     const response = await this.call(remoteId, route, {}, { body });
     checkSettingsRevision(remoteId, route.path({}), response, body.revision);
   }

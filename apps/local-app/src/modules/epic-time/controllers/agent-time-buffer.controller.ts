@@ -1,4 +1,5 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import type {
   AgentTimeBufferAssignmentResult,
@@ -31,11 +32,25 @@ export class AgentTimeBufferController {
   constructor(private readonly epicTimeService: EpicTimeService) {}
 
   @Get()
+  @ApiContract({
+    id: 'agent-time-buffers.list',
+    summary: 'Get the current agent time buffer snapshots for a project.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({ projectId: ProjectIdSchema }),
+  })
   getAgentTimeBuffers(@Query('projectId') projectId: string | undefined): AgentTimeBufferSnapshot {
     return this.epicTimeService.getAgentTimeBuffers(ProjectIdSchema.parse(projectId));
   }
 
   @Post(':agentId/assign')
+  @ApiContract({
+    id: 'agent-time-buffers.assign',
+    summary: 'Assign an agent’s captured time buffer to an epic.',
+    effect: 'write',
+    routing: 'project',
+    body: AssignAgentTimeBufferSchema,
+  })
   @HttpCode(HttpStatus.OK)
   assignAgentTimeBuffer(
     @Param('agentId') agentId: string,
@@ -49,6 +64,13 @@ export class AgentTimeBufferController {
   }
 
   @Post(':agentId/reset')
+  @ApiContract({
+    id: 'agent-time-buffers.reset',
+    summary: 'Delete the captured rows of an agent time buffer.',
+    effect: 'destructive',
+    routing: 'project',
+    body: ResetAgentTimeBufferSchema,
+  })
   @HttpCode(HttpStatus.OK)
   resetAgentTimeBuffer(
     @Param('agentId') agentId: string,

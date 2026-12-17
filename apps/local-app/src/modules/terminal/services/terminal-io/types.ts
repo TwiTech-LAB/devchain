@@ -53,6 +53,16 @@ export interface WaitForOutputOptions {
 export interface DeliveryOptions {
   readonly agentId: string;
   readonly requireForegroundProgram?: boolean;
+  /** Set only by internal human input paths. Guests also bypass the foreground check. */
+  readonly humanPrompt?: boolean;
+  /** Opts a protected send into one pre-input recovery. The check must never release a draft. */
+  readonly protectedDelivery?: {
+    readonly signal: AbortSignal;
+    /** Mixed batches, notices and shutdown flushes still require the draft check. */
+    readonly allowRecovery?: boolean;
+    /** After a possible write, validate session identity without treating the input as deferred. */
+    readonly isCurrent: (writePossible: boolean) => boolean;
+  };
   readonly bracketed?: boolean;
   readonly submitKeys?: readonly string[];
   readonly preKeys?: readonly string[];
@@ -61,6 +71,12 @@ export interface DeliveryOptions {
   readonly confirm?: boolean;
   readonly confirmTimeoutMs?: number;
   readonly maxAttempts?: number;
+  /** A warning cannot replay a paste or submit another caller's paste-only input. */
+  readonly failureNotice?: boolean;
+  /** Recheck access before each write. Neither the paste nor the submit may be replayed. */
+  readonly authorizeNonReplayableWrite?: () => Promise<void>;
+  /** Only explicit false establishes trusted origin for an unsent automated paste. */
+  readonly outsideText?: boolean;
   readonly followNote?: boolean;
   /** Line prefix of the provider's input box; enables the after-submit check in `delivery.ts`. */
   readonly inputPromptMarker?: string;

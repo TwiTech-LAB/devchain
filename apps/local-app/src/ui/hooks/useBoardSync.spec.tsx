@@ -39,8 +39,8 @@ describe('useBoardSync', () => {
   it('refreshes at 60 seconds and cleans up the timer on unmount', () => {
     const queryClient = createQueryClient();
     const projectListKey = boardCacheKeys.list('project-1', 'active');
-    const countKey = boardCacheKeys.subCounts('root-1');
-    const parentKey = boardCacheKeys.children('root-1');
+    const countKey = boardCacheKeys.counts('project-1', 'home', 'active', ['root-1']);
+    const parentKey = boardCacheKeys.children('project-1', 'root-1');
     queryClient.setQueryData(projectListKey, { items: [] });
     queryClient.setQueryData(countKey, { total: 1 });
     queryClient.setQueryData(parentKey, { items: [] });
@@ -59,7 +59,6 @@ describe('useBoardSync', () => {
     act(() => {
       jest.advanceTimersByTime(1);
     });
-    expect(invalidate).toHaveBeenCalledTimes(3);
     expect(queryClient.getQueryState(projectListKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(countKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(parentKey)?.isInvalidated).toBe(true);

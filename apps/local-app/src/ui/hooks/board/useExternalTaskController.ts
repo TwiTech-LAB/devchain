@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  onlineManager,
   useMutation,
+  type UseMutationOptions,
   useQuery,
   useQueryClient,
   useInfiniteQuery,
@@ -11,8 +13,10 @@ import type {
   ExternalTaskComment,
   ExternalTaskCommentInput,
   ExternalTaskCommentPage,
+  ExternalTaskDetail,
   ExternalTaskStatusInput,
 } from '@/modules/external-integrations/models/external-provider.models';
+import type { LinkedTaskComment } from './useLinkedTaskComment';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import type { ExternalBoardProvider } from '@/ui/lib/external-board';
 import { externalMyWorkQueryKeys } from '@/ui/lib/external-my-work';
@@ -32,6 +36,8 @@ export type ExternalTaskMutation =
 
 export interface ExternalTaskMutationVariables {
   operationId: number;
+  checkComment?: () => Error | null;
+  settleComment?: (error: Error | null) => void;
   scope: IntegrationPresentationScope;
   request: ExternalTaskMutation;
   identityAccepted: boolean;
@@ -116,32 +122,37 @@ export function useExternalTaskController(
     connectionEpoch,
     projectId,
     expectedLinkedEpicId,
+    linkedComment,
   }: {
     enabled: boolean;
     connectionEpoch: IntegrationConnectionEpoch | null;
     projectId: string | null;
     expectedLinkedEpicId?: string | null;
+    linkedComment?: LinkedTaskComment;
   },
 ) {
   const apiFetch = useFetchFactory();
   const queryClient = useQueryClient();
   const scopedProjectId = validIntegrationProjectId(projectId);
   const admitted = enabled && scopedProjectId !== null;
-  const presentationScope: IntegrationPresentationScope | null =
-    admitted && connectionEpoch !== null && taskId !== null
-      ? { projectId: scopedProjectId, provider, connectionEpoch, taskId }
-      : null;
+  const presentationScope = useMemo<IntegrationPresentationScope | null>(
+    () =>
+      admitted && connectionEpoch !== null && taskId !== null
+        ? { projectId: scopedProjectId, provider, connectionEpoch, taskId }
+        : null,
+    [admitted, connectionEpoch, provider, scopedProjectId, taskId],
+  );
   const presentationScopeRef = useRef(presentationScope);
   presentationScopeRef.current = presentationScope;
   const nextOperationIdRef = useRef(1);
   const currentOperationIdRef = useRef<number | null>(null);
   const encodedTaskId = taskId ? encodeURIComponent(taskId) : '';
-  const [commentText, setCommentText] = useState('');
+  const [localText, setLocalText] = useState('');
   const [commentsMessage, setCommentsMessage] = useState<string | null>(null);
 
   useEffect(() => {
     currentOperationIdRef.current = null;
-    setCommentText('');
+    setLocalText('');
     setCommentsMessage(null);
   }, [enabled, provider, taskId, connectionEpoch, scopedProjectId, expectedLinkedEpicId]);
 
@@ -156,28 +167,79 @@ export function useExternalTaskController(
     ),
   );
 
-  // A replaced connection can reuse a remote task ID inside another account.
-  // When an expected Epic is supplied, nothing beyond this detail read may be
-  // exposed until its linkState resolves to exactly that Epic — not even
-  // comments already sitting in the query cache. Derived during render so a
-  // stale acceptance can never survive a detail update.
-  const identityAccepted =
-    expectedLinkedEpicId == null ||
-    (detail.data !== undefined &&
-      detail.data.linkState.linked &&
-      detail.data.linkState.epicId === expectedLinkedEpicId);
-  const identityMismatch =
-    expectedLinkedEpicId != null && detail.data !== undefined && !identityAccepted;
-  useEffect(() => {
-    if (!identityAccepted) currentOperationIdRef.current = null;
-  }, [identityAccepted]);
   const submissionRef = useRef<{
     scope: IntegrationPresentationScope;
     identityAccepted: boolean;
     apiFetch: FetchFn;
+    linkedComment?: LinkedTaskComment;
+    linkedOwner: {
+      epicId: string;
+      scope: IntegrationPresentationScope | null;
+      identityAccepted: boolean;
+    } | null;
   } | null>(null);
-  submissionRef.current =
-    presentationScope === null ? null : { scope: presentationScope, identityAccepted, apiFetch };
+
+  // A connection can reuse a task ID with a different Epic. A newly opened or
+  // re-enabled composer must wait for live detail. An uninterrupted editor can
+  // stay focused during a background refetch of the same task.
+  const sameOpenTask =
+    submissionRef.current?.identityAccepted &&
+    isSameIntegrationPresentationScope(submissionRef.current.scope, presentationScope);
+  const verified =
+    !linkedComment ||
+    (admitted &&
+      detail.isFetchedAfterMount &&
+      detail.isSuccess &&
+      (detail.fetchStatus === 'idle' || sameOpenTask === true));
+  const identityAccepted =
+    verified &&
+    (expectedLinkedEpicId == null ||
+      (detail.data !== undefined &&
+        (!linkedComment || detail.data.remoteId === taskId) &&
+        detail.data.linkState.linked &&
+        detail.data.linkState.epicId === expectedLinkedEpicId));
+  const identityMismatch =
+    verified && expectedLinkedEpicId != null && detail.data !== undefined && !identityAccepted;
+  // A stale event handler must never borrow a later editor's verified task.
+  const linkedOwner = useMemo(
+    () =>
+      expectedLinkedEpicId == null
+        ? null
+        : { epicId: expectedLinkedEpicId, scope: presentationScope, identityAccepted },
+    [expectedLinkedEpicId, presentationScope, identityAccepted],
+  );
+
+  // A brief outage can begin and end between capture and the mutation body.
+  // Wait for a new successful detail read even if the cached data is identical.
+  const disconnect = useRef<{ updates: number } | null>(null);
+  useLayoutEffect(() => {
+    disconnect.current = null;
+    if (!linkedOwner?.scope) return;
+    const { provider, connectionEpoch, taskId } = linkedOwner.scope;
+    const key = externalMyWorkQueryKeys.taskDetail(provider, connectionEpoch, taskId);
+    const markOffline = (online: boolean) => {
+      if (!online)
+        disconnect.current = { updates: queryClient.getQueryState(key)?.dataUpdateCount ?? 0 };
+    };
+    markOffline(onlineManager.isOnline());
+    return onlineManager.subscribe(markOffline);
+  }, [linkedOwner, queryClient]);
+  const clearComment = linkedComment?.clear;
+  useLayoutEffect(() => {
+    if (identityMismatch) clearComment?.();
+  }, [identityMismatch, clearComment]);
+  useEffect(() => {
+    if (!identityAccepted) currentOperationIdRef.current = null;
+  }, [identityAccepted]);
+  useLayoutEffect(() => {
+    submissionRef.current =
+      presentationScope === null
+        ? null
+        : { scope: presentationScope, identityAccepted, apiFetch, linkedComment, linkedOwner };
+    return () => {
+      submissionRef.current = null;
+    };
+  });
 
   const isCurrentOperation = useCallback(
     (variables: ExternalTaskMutationVariables) =>
@@ -253,12 +315,18 @@ export function useExternalTaskController(
     setCommentsMessage(COMMENTS_CHANGED_WHILE_LOADING_MESSAGE);
   }, [identityAccepted, commentsQuery.isFetchingNextPage, fetchNextPage, commentsKey, queryClient]);
 
-  const mutation = useMutation<ExternalTaskActionResult, Error, ExternalTaskMutationVariables>({
+  const options: UseMutationOptions<
+    ExternalTaskActionResult,
+    Error,
+    ExternalTaskMutationVariables
+  > = {
     mutationFn: async (variables): Promise<ExternalTaskActionResult> => {
       const { scope, request, apiFetch: capturedFetch } = variables;
       if (!variables.identityAccepted) {
         throw new Error('Linked task unavailable for the current connection.');
       }
+      const blocked = variables.checkComment?.();
+      if (blocked) throw blocked;
       const target = mutationRequest(request);
       return fetchJsonOrThrow<ExternalTaskActionResult>(
         withIntegrationProjectId(
@@ -274,12 +342,15 @@ export function useExternalTaskController(
         capturedFetch,
       );
     },
+    // Observer callbacks disappear with the dialog. This mutation still
+    // settles the exact submission captured by its route.
+    onSettled: (_result, error, variables) => variables.settleComment?.(error),
     onSuccess: async (_result, variables) => {
       const { request, cacheKeys } = variables;
       if (request.action === 'add_comment') {
         // Reset to the initial page only: a full infinite refetch would replay
         // every older cursor the user already paged through.
-        if (isCurrentOperation(variables)) setCommentText('');
+        if (!variables.settleComment && isCurrentOperation(variables)) setLocalText('');
         await queryClient.cancelQueries({ queryKey: cacheKeys.comments, exact: true });
         queryClient.resetQueries({ queryKey: cacheKeys.comments, exact: true });
       }
@@ -293,18 +364,68 @@ export function useExternalTaskController(
         }),
       ]);
     },
-  });
+  };
+  const taskMutation = useMutation(options);
+  // Online-mode mutations resume before queries revalidate. Only linked
+  // comments must fail immediately instead of waiting for reconnect.
+  const commentMutation = useMutation({ ...options, networkMode: 'always', retry: false });
 
   const captureMutation = useCallback(
     (request: ExternalTaskMutation): ExternalTaskMutationVariables | null => {
       const submission = submissionRef.current;
       if (submission === null) return null;
+      if (request.action === 'add_comment' && submission.linkedOwner !== linkedOwner) return null;
+      let settleComment: ExternalTaskMutationVariables['settleComment'];
+      if (submission.linkedComment && request.action === 'add_comment') {
+        if (!submission.identityAccepted) return null;
+        const finish = submission.linkedComment.begin();
+        if (!finish) return null;
+        settleComment = finish;
+      }
       const operationId = nextOperationIdRef.current;
       nextOperationIdRef.current += 1;
       currentOperationIdRef.current = operationId;
       const { scope } = submission;
+      const detailKey = externalMyWorkQueryKeys.taskDetail(
+        scope.provider,
+        scope.connectionEpoch,
+        scope.taskId,
+      );
+      let checkComment: ExternalTaskMutationVariables['checkComment'];
+      if (linkedOwner && request.action === 'add_comment') {
+        const interruption = disconnect.current;
+        checkComment = () => {
+          if (!onlineManager.isOnline()) {
+            return new Error(
+              'The browser was offline. Reconnect, wait for the task check, then submit again.',
+            );
+          }
+          const current = queryClient.getQueryState<ExternalTaskDetail>(detailKey);
+          if (
+            submissionRef.current?.linkedOwner !== linkedOwner ||
+            !linkedOwner.identityAccepted ||
+            currentOperationIdRef.current !== operationId ||
+            disconnect.current !== interruption ||
+            current?.status !== 'success' ||
+            current.fetchStatus !== 'idle' ||
+            current.isInvalidated ||
+            (interruption && current.dataUpdateCount <= interruption.updates) ||
+            current.data?.remoteId !== scope.taskId ||
+            !current.data.linkState.linked ||
+            current.data.linkState.epicId !== linkedOwner.epicId
+          )
+            return new Error('Wait for the linked task to be verified, then submit again.');
+          return null;
+        };
+        // A reconnect in TanStack's asynchronous onMutate gap must not
+        // turn an offline click into a valid submission.
+        const blocked = checkComment();
+        if (blocked) checkComment = () => blocked;
+      }
       return {
         operationId,
+        checkComment,
+        settleComment,
         scope,
         request: copyMutationRequest(request),
         identityAccepted: submission.identityAccepted,
@@ -314,24 +435,21 @@ export function useExternalTaskController(
             scope.connectionEpoch,
             scope.taskId,
           ),
-          detail: externalMyWorkQueryKeys.taskDetail(
-            scope.provider,
-            scope.connectionEpoch,
-            scope.taskId,
-          ),
+          detail: detailKey,
           landing: externalMyWorkQueryKeys.landing(scope.provider, scope.connectionEpoch),
         },
         apiFetch: submission.apiFetch,
       };
     },
-    [],
+    [linkedOwner, queryClient],
   );
 
   const mutate = useCallback(
     (request: ExternalTaskMutation, callbacks?: ExternalTaskMutationCallbacks) => {
       const variables = captureMutation(request);
       if (variables === null) return;
-      mutation.mutate(variables, {
+      const target = variables.checkComment ? commentMutation : taskMutation;
+      target.mutate(variables, {
         onSuccess: (result, settledVariables) => {
           if (isCurrentOperation(settledVariables)) callbacks?.onSuccess?.(result);
         },
@@ -343,7 +461,7 @@ export function useExternalTaskController(
         },
       });
     },
-    [captureMutation, isCurrentOperation, mutation],
+    [captureMutation, isCurrentOperation, taskMutation, commentMutation],
   );
 
   const mutateAsync = useCallback(
@@ -351,17 +469,23 @@ export function useExternalTaskController(
       const variables = captureMutation(request);
       return variables === null
         ? Promise.reject(new Error('Integration requests are unavailable.'))
-        : mutation.mutateAsync(variables);
+        : (variables.checkComment ? commentMutation : taskMutation).mutateAsync(variables);
     },
-    [captureMutation, mutation],
+    [captureMutation, taskMutation, commentMutation],
   );
 
-  const { reset: resetQueryMutation } = mutation;
+  const { reset: resetQueryMutation } = taskMutation;
+  const { reset: resetCommentMutation } = commentMutation;
   const resetMutation = useCallback(() => {
     currentOperationIdRef.current = null;
     resetQueryMutation();
-  }, [resetQueryMutation]);
+    resetCommentMutation();
+  }, [resetQueryMutation, resetCommentMutation]);
 
+  const mutation =
+    commentMutation.variables && isCurrentOperation(commentMutation.variables)
+      ? commentMutation
+      : taskMutation;
   const mutationPresentationCurrent =
     mutation.variables === undefined || isCurrentOperation(mutation.variables);
   const presentedMutation = {
@@ -383,9 +507,7 @@ export function useExternalTaskController(
     submittedAt: mutationPresentationCurrent ? mutation.submittedAt : 0,
   };
 
-  // The composer's draft lives in this hook, so this runs on every keystroke
-  // without the memo. `mergeExternalTaskCommentPages` returns a private array,
-  // making the in-place reverse safe.
+  // Avoid merging every history page on each keystroke. The merged array is private.
   const chronologicalComments = useMemo(
     () =>
       identityAccepted && commentsQuery.data
@@ -394,13 +516,15 @@ export function useExternalTaskController(
     [identityAccepted, commentsQuery.data],
   );
 
+  const activeComment = identityAccepted ? linkedComment : undefined;
   return {
     detail: identityAccepted ? detail : { ...detail, data: undefined },
     comments: identityAccepted ? commentsQuery : { ...commentsQuery, data: undefined },
     chronologicalComments,
     loadEarlier,
-    commentText,
-    setCommentText,
+    commentText: activeComment?.text ?? localText,
+    setCommentText: activeComment?.setText ?? setLocalText,
+    linkedComment: activeComment,
     commentsMessage,
     mutation: presentedMutation,
     identityAccepted,

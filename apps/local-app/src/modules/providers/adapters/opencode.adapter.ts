@@ -1,3 +1,13 @@
+import { opencodeTrackMcp } from './track-mcp';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { OPENCODE_IMPORT_PREFIX } from '../../../common/opencode-import';
+import { parseSessionExport, retargetSessionExport } from './opencode-session-export';
+import { stripPositionalPrompt } from './fork-profile-options';
+import { beforePrompt, forkDestination } from './fork-destination';
 import { getProviderCliNoUpdateOptions, opencodeV2CommandArgs } from './provider-cli-policy';
 import { Injectable } from '@nestjs/common';
 import { OPENCODE_TRAITS } from './opencode.traits';
@@ -12,6 +22,7 @@ import type {
 import type { EffortCapability } from './capabilities';
 import type {
   CreateSessionSavePointInput,
+  ForkResumeInput,
   PrepareSessionForkLaunchInput,
   ProviderSessionTranscript,
   SessionSavePointCopy,
@@ -34,6 +45,7 @@ const FORK_MAX_OUTPUT_BYTES = 1024 * 1024;
 @Injectable()
 export class OpencodeAdapter implements ProviderAdapter, EffortCapability, SessionForkCapability {
   readonly providerName = 'opencode';
+  readonly trackMcp = opencodeTrackMcp;
   readonly traits = OPENCODE_TRAITS;
   readonly launchEnv = getProviderCliNoUpdateOptions(this.providerName).env;
   readonly mcpMode = 'project_config' as const;
@@ -143,32 +155,111 @@ export class OpencodeAdapter implements ProviderAdapter, EffortCapability, Sessi
     return { providerSessionId: childId, transcriptPath };
   }
 
+  readonly trackPathOptions = {
+    afterSeparator: 'directory' as const,
+    valueFlags: ['--model', '-m', '--log-level', '--prompt', '--completions'],
+  };
+  readonly trackForkConflicts = /^(?:-s|-c$|--(?:server|session|continue)(?:=|$))/;
+
+  buildForkResumeArgs(
+    input: ForkResumeInput,
+    providerSessionId: string,
+    destination = input.trackCheckoutPath,
+  ) {
+    const options = beforePrompt(input.profileOptionArgs);
+    return this.buildLaunchArgs({
+      mode: 'restore',
+      providerSessionId,
+      sessionId: input.sessionId,
+      projectId: input.projectId,
+      profileOptionArgs: destination
+        ? stripPositionalPrompt(stripFlag(options, '--prompt'), {
+            valueFlags: ['--model', '-m', '--log-level'],
+          })
+        : [...stripFlag(options, '--prompt'), ...input.profileOptionArgs.slice(options.length)],
+      env: input.env,
+      cliVersion: input.cliVersion,
+      providerBinPath: input.providerBinPath,
+    });
+  }
+
   async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
-    const child = await this.forkSession(input);
-    const discardUnboundTranscript = () => this.deleteSession(input, child.providerSessionId);
-    const separator = input.profileOptionArgs.indexOf('--');
-    const options =
-      separator === -1 ? input.profileOptionArgs : input.profileOptionArgs.slice(0, separator);
+    const destination = await forkDestination(input, this.trackForkConflicts);
+    const child = destination
+      ? await this.importSession(input, destination)
+      : await this.forkSession(input);
+    const discardUnboundTranscript = () =>
+      this.deleteSession(
+        destination ? { ...input, projectPath: destination } : input,
+        child.providerSessionId,
+      );
     let launch: BuildLaunchArgsResult;
     try {
-      launch = this.buildLaunchArgs({
-        mode: 'restore',
-        providerSessionId: child.providerSessionId,
-        sessionId: input.sessionId,
-        projectId: input.projectId,
-        profileOptionArgs: [
-          ...stripFlag(options, '--prompt'),
-          ...input.profileOptionArgs.slice(options.length),
-        ],
-        env: input.env,
-        cliVersion: input.cliVersion,
-        providerBinPath: input.providerBinPath,
-      });
+      launch = this.buildForkResumeArgs(input, child.providerSessionId, destination);
     } catch (error) {
       await discardUnboundTranscript().catch(() => undefined);
       throw error;
     }
     return { ...child, ...launch, discardUnboundTranscript };
+  }
+
+  private async importSession(
+    input: PrepareSessionForkLaunchInput,
+    destination: string,
+  ): Promise<ProviderSessionTranscript> {
+    if (!input.cliVersion || !this.supportsForkForVersion(input.cliVersion)) {
+      throw new ValidationError('OpenCode save points and forks require OpenCode 2.');
+    }
+    const childId = OPENCODE_IMPORT_PREFIX + randomUUID().replaceAll('-', '');
+    const target = { ...input, projectPath: destination };
+    const folder = await mkdtemp(join(tmpdir(), 'devchain-opencode-'));
+    const file = join(folder, 'session.json');
+    // Export directly to a private file to avoid the helper's diagnostic output limit.
+    const readExport = async (sessionId: string, projectPath: string) => {
+      const handle = await open(file, 'w', 0o600);
+      try {
+        const result = await this.runHelper(
+          { ...input, projectPath },
+          ['session', 'export', sessionId],
+          handle.fd,
+        );
+        if (!result.success) throw new IOError('OpenCode could not export the session.');
+      } finally {
+        await handle.close();
+      }
+      return parseSessionExport(await readFile(file, 'utf8'), sessionId);
+    };
+    try {
+      const copy = await readExport(input.providerSessionId, input.projectPath);
+      retargetSessionExport(copy, childId, destination);
+      await writeFile(file, JSON.stringify(copy));
+      try {
+        const result = await this.runHelper(target, [
+          'session',
+          'import',
+          file,
+          '--directory',
+          destination,
+        ]);
+        if (!result.success) throw new IOError('OpenCode import failed.');
+        const actual = await readExport(childId, destination);
+        const location = actual.info.location;
+        if (
+          !isRecord(location) ||
+          location.directory !== destination ||
+          !isDeepStrictEqual(actual.info.revert, copy.info.revert) ||
+          !isDeepStrictEqual(actual.messages, copy.messages)
+        ) {
+          throw new IOError('OpenCode import verification failed.');
+        }
+      } catch {
+        await this.deleteSession(target, childId).catch(() => undefined);
+        throw new IOError('OpenCode could not establish the destination conversation.');
+      }
+      return { providerSessionId: childId, transcriptPath: input.transcriptPath };
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
   }
 
   /** Deletes a copy that no DevChain row owns. The v2 API has no delete operation. */
@@ -185,12 +276,14 @@ export class OpencodeAdapter implements ProviderAdapter, EffortCapability, Sessi
   private runHelper(
     input: Pick<CreateSessionSavePointInput, 'providerBinPath' | 'projectPath' | 'helperEnv'>,
     args: string[],
+    stdoutFd?: number,
   ) {
     return this.executor.run({
       argv: opencodeV2CommandArgs([input.providerBinPath, ...args]),
       cwd: input.projectPath,
       env: getProviderCliNoUpdateOptions(this.providerName, input.helperEnv).env,
       mode: 'pipe',
+      stdoutFd,
       timeout: FORK_TIMEOUT_MS,
       outputLimits: { maxBytes: FORK_MAX_OUTPUT_BYTES },
     });

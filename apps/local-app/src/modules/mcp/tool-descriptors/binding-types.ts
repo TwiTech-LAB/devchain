@@ -3,6 +3,8 @@ import type { AgentMessageDeliveryService } from '../../agent-message-delivery/a
 import type { EpicsService } from '../../epics/services/epics.service';
 import type { EpicRelationsService } from '../../epics/services/epic-relations.service';
 import type { GuestsService } from '../../guests/services/guests.service';
+import type { QuestionsService } from '../../questions/questions.service';
+import type { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import type { ProjectCommunicationService } from '../../project-communication/project-communication.service';
 import type { ReviewsService } from '../../reviews/services/reviews.service';
 import type { ReviewSuggestionApplier } from '../../reviews/services/review-suggestion-applier.service';
@@ -22,7 +24,9 @@ import type {
   ProviderStorage,
   RecordStorage,
   ReviewStorage,
+  SessionStorage,
   StatusStorage,
+  TrackStorage,
   WorktreeStorage,
 } from '../../storage/interfaces/storage.interface';
 import type { TeamsService } from '../../teams/services/teams.service';
@@ -40,7 +44,10 @@ export type ContextualMcpToolHandler<TContext> = (
   params: unknown,
 ) => Promise<McpResponse>;
 
-export type BoundMcpToolHandler = (params: unknown) => Promise<McpResponse>;
+export type BoundMcpToolHandler = (
+  params: unknown,
+  resolveCaller?: McpBindingRuntime['resolveSessionContext'],
+) => Promise<McpResponse>;
 
 export interface McpBindingRuntime {
   readonly storage: AgentProfileStorage &
@@ -54,9 +61,13 @@ export interface McpBindingRuntime {
     PromptStorage &
     RecordStorage &
     ReviewStorage &
+    Pick<SessionStorage, 'getRunningForkTrackSession'> &
     StatusStorage &
+    Pick<TrackStorage, 'getTrack'> &
     WorktreeStorage;
   readonly sessionsService?: SessionsService;
+  readonly questionsService?: QuestionsService;
+  readonly terminals?: TerminalSessionRegistry;
   readonly epicsService?: EpicsService;
   readonly epicRelationsService?: EpicRelationsService;
   readonly settingsService?: SettingsService;
@@ -95,8 +106,13 @@ export function defineToolGroup<TContext>(
         name,
         bind:
           (runtime: McpBindingRuntime): BoundMcpToolHandler =>
-          async (params: unknown): Promise<McpResponse> =>
-            handler(createContext(runtime), params),
+          async (params, resolveCaller): Promise<McpResponse> =>
+            handler(
+              createContext(
+                resolveCaller ? { ...runtime, resolveSessionContext: resolveCaller } : runtime,
+              ),
+              params,
+            ),
       }),
     ),
   );

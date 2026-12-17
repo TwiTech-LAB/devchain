@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   chmodSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -13,6 +14,7 @@ import {
 import os from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { resetEnvConfig } from '../../../common/config/env.config';
+import { hasHeadCommit } from '../../../../test/helpers/git-head.fixture';
 import { seedRemoteProject } from '../../../common/test/remote-project.fixture';
 import {
   startTwoInstances,
@@ -20,9 +22,9 @@ import {
   type TestInstance,
   type TwoInstances,
 } from '../../../common/test/two-instance.fixture';
-import { DEFAULT_FILE_SYNC_IGNORES } from '../../file-sync/file-sync.dto';
+import { DEFAULT_FILE_SYNC_IGNORES, type FolderSyncStatus } from '../../file-sync/file-sync.dto';
 import { FILE_SYNC_PATHS, type FileSyncPaths } from '../../file-sync/file-sync-paths';
-import { FileSyncService } from '../../file-sync/file-sync.service';
+import { FileSyncService, receiverIdle } from '../../file-sync/file-sync.service';
 import { projectRepository } from '../../file-sync/project-repository';
 import { SyncPathInspector } from '../../file-sync/sync-path-inspector';
 import { SyncthingManager } from '../../file-sync/syncthing-manager.service';
@@ -91,6 +93,11 @@ const readSynced = (path: string): string | null => {
     throw error;
   }
 };
+
+function idleWithoutErrors(status: FolderSyncStatus): boolean {
+  return receiverIdle(status) && !status.error;
+}
+
 const git = (root: string, ...args: string[]) =>
   execFileSync(
     'git',
@@ -135,6 +142,9 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
   let statusObservers: jest.SpyInstance[] = [];
   const codeId = () => `code:${projectId}`;
   const gitId = () => `git:${projectId}`;
+  const peerConnected = () => home.isConnected(vm.device().deviceId);
+  // Live upkeep can briefly pause the VM folders while restoring their configuration.
+  const rescanVm = (folderId: string) => live.runExclusive(projectId, () => vm.rescan(folderId));
   const tick = () =>
     live.runExclusive(projectId, (active) => maintenance.tick(projectId, remoteId, active));
   const vmGit = () => pair.host.app.get(GitCoordinatorStore).read(projectId);
@@ -295,11 +305,24 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
       await tick();
       elapsed += 150_000;
       await tick();
-      expect(['error', 'setup']).toContain(maintenance.problem(projectId));
-      expect(await maintenance.forceSyncOffer(projectId)).toMatchObject({ offered: true });
     } finally {
       clock.mockRestore();
     }
+    // Syncthing can reconnect while the folders are paused. Retry only the
+    // connection probe. Check the warning and offer once in the same upkeep turn.
+    await waitForValue(
+      () =>
+        live.runExclusive(projectId, async () => {
+          if (!(await peerConnected())) return false;
+          expect(['error', 'setup']).toContain(maintenance.problem(projectId));
+          expect(await maintenance.forceSyncOffer(projectId)).toMatchObject({
+            offered: true,
+            reason: null,
+          });
+          return true;
+        }),
+      30_000,
+    );
   }
 
   beforeAll(async () => {
@@ -307,6 +330,7 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     resetEnvConfig();
     pair = await startTwoInstances({
       syncIntervalMs: 200,
+      fastSyncthingPulls: true,
       configureModule: (builder, side) =>
         side === 'home'
           ? builder.overrideProvider(HOME_GIT_WRITE_TIMINGS).useValue({
@@ -384,6 +408,7 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     git(homeRoot, 'init', '-b', 'main');
     git(homeRoot, 'add', '.');
     git(homeRoot, 'commit', '-m', 'source baseline');
+    const sourceHead = git(homeRoot, 'rev-parse', 'HEAD');
     const response = await pair.home.app.inject({
       method: 'POST',
       url: `/api/remotes/${remoteId}/attach`,
@@ -393,17 +418,15 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     await operation(response.json<RemoteOperation>().id);
     await waitForValue(async () => {
       await live.syncNow(projectId);
+      // Folders can report idle while initial Git setup is still settling.
+      if (!maintenance.upkeepState(projectId)?.done || !(await peerConnected())) return false;
       const statuses = await Promise.all([
         home.status(codeId()),
         home.status(gitId()),
         vm.status(codeId()),
         vm.status(gitId()),
       ]);
-      return (
-        statuses.every(
-          (status) => status.state === 'idle' && status.needTotalItems === 0 && !status.error,
-        ) && git(homeRoot, 'rev-parse', 'HEAD') === git(vmRoot, 'rev-parse', 'HEAD')
-      );
+      return statuses.every(idleWithoutErrors) && hasHeadCommit(vmRoot, sourceHead);
     }, 30_000);
     await live.syncNow(projectId);
     await connectedConfiguration();
@@ -677,9 +700,29 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     const done = await start('home');
 
     expect(done.details.forceSync).toMatchObject({ verified: true });
-    expect(readSynced(join(vmRoot, 'receiver-only/keep.txt'))).toBe('ignored receiver file\n');
-    expect(readSynced(join(vmRoot, 'receiver-only/remove.txt'))).toBeNull();
-    expect(existsSync(join(homeRoot, 'receiver-only'))).toBe(false);
+    const checkVmFiles = () => {
+      expect(readSynced(join(vmRoot, 'receiver-only/keep.txt'))).toBe('ignored receiver file\n');
+      expect(readSynced(join(vmRoot, 'receiver-only/remove.txt'))).toBeNull();
+    };
+    checkVmFiles();
+
+    // Idle peers can still describe the one-way copy until a new VM edit reaches Home.
+    const edit = 'VM edit after restoring two-way sync\n';
+    write(vmRoot, 'file.txt', edit);
+    await rescanVm(codeId());
+    await waitForValue(async () => {
+      if (readSynced(join(homeRoot, 'file.txt')) !== edit) return false;
+      const statuses = await Promise.all([home.status(codeId()), vm.status(codeId())]);
+      return statuses.every(idleWithoutErrors);
+    }, 30_000);
+
+    checkVmFiles();
+    const directory = join(homeRoot, 'receiver-only');
+    const entry = lstatSync(directory, { throwIfNoEntry: false });
+    if (entry) {
+      expect(entry.isDirectory()).toBe(true);
+      expect(readdirSync(directory)).toEqual([]);
+    }
   });
 
   it('finishes when a receiver-only directory blocks the source file at the same path', async () => {
@@ -768,7 +811,7 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     for (const value of [vmHeadFile, vmRef, vmIndex]) expect(savedGit).toContainEqual(value);
     await connectedConfiguration();
     write(vmRoot, 'file.txt', 'VM edit after repair\n');
-    await vm.rescan(codeId());
+    await rescanVm(codeId());
     await waitForValue(
       async () => readSynced(join(homeRoot, 'file.txt')) === 'VM edit after repair\n',
       30_000,
@@ -776,14 +819,10 @@ real('Force sync through two DevChain apps and private Syncthing peers', () => {
     git(vmRoot, 'add', 'file.txt');
     git(vmRoot, 'commit', '-m', 'VM owns Git after repair');
     const head = git(vmRoot, 'rev-parse', 'HEAD');
-    await vm.rescan(gitId());
+    await rescanVm(gitId());
     await waitForValue(async () => {
       const status = await home.status(gitId());
-      return (
-        status.state === 'idle' &&
-        status.needTotalItems === 0 &&
-        git(homeRoot, 'rev-parse', 'HEAD') === head
-      );
+      return receiverIdle(status) && hasHeadCommit(homeRoot, head);
     }, 30_000);
     expect(git(homeRoot, 'show', 'HEAD:file.txt')).toBe('VM edit after repair');
   });

@@ -16,16 +16,27 @@ import {
   ProjectWriteGate,
   type RemoteOwnedProject,
 } from '../../storage/write-gate/project-write-gate';
-import { ProjectRemoteError, ValidationError } from '../../../common/errors/error-types';
+import {
+  NotFoundError,
+  ProjectRemoteError,
+  ValidationError,
+} from '../../../common/errors/error-types';
 import {
   STORAGE_SERVICE,
   type StorageService,
   type ProjectStorage,
 } from '../../storage/interfaces/storage.interface';
 import type { Provider, UpdateProviderMcpMetadata } from '../../storage/models/domain.models';
+import {
+  resolveAgentWorkingFolder,
+  TrackWorkingFolderError,
+  type WorkingFolderStorage,
+} from '../../storage/models/agent-working-folder';
 import { KeyedSerialQueue } from '../../../common/keyed-serial-queue';
 
 const logger = createLogger('ProviderMcpEnsureService');
+
+type EnsureContext = ProjectProvisioningContext & { requireSessionRelay?: boolean };
 
 export type EnsureMcpAction =
   | 'already_configured'
@@ -74,7 +85,9 @@ export class ProviderMcpEnsureService {
 
   constructor(
     @Inject(STORAGE_SERVICE)
-    private readonly storage: ProjectStorage & Pick<StorageService, 'updateProviderMcpMetadata'>,
+    private readonly storage: ProjectStorage &
+      WorkingFolderStorage &
+      Pick<StorageService, 'updateProviderMcpMetadata' | 'findTrackWorktreeByPath'>,
     private readonly mcpRegistration: McpProviderRegistrationService,
     private readonly adapterFactory: ProviderAdapterFactory,
     private readonly gate: ProjectWriteGate,
@@ -87,7 +100,7 @@ export class ProviderMcpEnsureService {
   async ensureMcp(
     provider: Provider,
     projectPath?: string,
-    context?: ProjectProvisioningContext,
+    context?: EnsureContext,
   ): Promise<EnsureMcpResult> {
     // Check if provider is supported
     if (!this.adapterFactory.isSupported(provider.name)) {
@@ -105,7 +118,7 @@ export class ProviderMcpEnsureService {
     // Joins an ensure in flight only for the same provider, project and environment: another
     // environment (for example another CODEX_HOME) has other registrations, so it runs its own
     // ensure. The key holds a digest of the environment, never its values.
-    const lockKey = `${provider.id}:${projectPath ?? 'global'}:${envDigest(context?.env)}`;
+    const lockKey = `${provider.id}:${projectPath ?? 'global'}:${envDigest(context?.env)}:${!!context?.requireSessionRelay}`;
 
     const existingLock = this.ensureLocks.get(lockKey);
     if (existingLock) {
@@ -252,7 +265,7 @@ export class ProviderMcpEnsureService {
   private async doEnsureMcp(
     provider: Provider,
     projectPath?: string,
-    context?: ProjectProvisioningContext,
+    context?: EnsureContext,
   ): Promise<EnsureMcpResult> {
     try {
       return await this.doEnsureMcpInternal(provider, projectPath, context);
@@ -272,7 +285,7 @@ export class ProviderMcpEnsureService {
   private async doEnsureMcpInternal(
     provider: Provider,
     projectPath?: string,
-    context?: ProjectProvisioningContext,
+    context?: EnsureContext,
   ): Promise<EnsureMcpResult> {
     const adapter = this.adapterFactory.getAdapter(provider.name);
     if (!isMcpCli(adapter) && !projectPath) {
@@ -332,7 +345,11 @@ export class ProviderMcpEnsureService {
     const ensureResult = await this.mcpRegistration.ensureRegistration(
       provider,
       { endpoint: expectedEndpoint, alias: expectedAlias },
-      { cwd: projectPath, env: context?.env },
+      {
+        cwd: projectPath,
+        env: context?.env,
+        ...(context?.requireSessionRelay && { requireSessionRelay: true }),
+      },
     );
 
     if (!ensureResult.success) {
@@ -410,7 +427,7 @@ export class ProviderMcpEnsureService {
    * Security checks:
    * 1. Must be an absolute path
    * 2. Must not contain path traversal sequences (..)
-   * 3. Must match a registered project's rootPath
+   * 3. Must match a registered project root or an active track's local checkout
    */
   private async validateProjectPath(
     projectPath: string,
@@ -437,7 +454,25 @@ export class ProviderMcpEnsureService {
 
     // Check 3: Validate against registered projects
     const projects = await this.storage.listProjects({ limit: 1000 });
-    const matchingProject = projects.items.find((p) => p.rootPath === normalized);
+    let matchingProject = projects.items.find((p) => p.rootPath === normalized);
+    if (!matchingProject) {
+      const checkout = await this.storage.findTrackWorktreeByPath(normalized);
+      if (checkout?.trackId) {
+        try {
+          const project = await this.storage.getProject(checkout.projectId);
+          const workingFolder = await resolveAgentWorkingFolder(
+            this.storage,
+            project,
+            checkout.trackId,
+          );
+          if (workingFolder === normalized) matchingProject = project;
+        } catch (error) {
+          if (!(error instanceof TrackWorkingFolderError || error instanceof NotFoundError))
+            throw error;
+          return { valid: false, message: error.message };
+        }
+      }
+    }
 
     if (!matchingProject) {
       logger.warn({ projectPath, normalized }, 'Rejected unregistered project path');

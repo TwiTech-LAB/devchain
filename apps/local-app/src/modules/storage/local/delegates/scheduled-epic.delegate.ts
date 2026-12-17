@@ -28,8 +28,14 @@ import {
   NotFoundError,
   ConflictError,
   OptimisticLockError,
+  ValidationError,
 } from '../../../../common/errors/error-types';
-import { scheduledEpicRuns, scheduledEpics as scheduledEpicsTable } from '../../db/schema';
+import {
+  agents,
+  epics,
+  scheduledEpicRuns,
+  scheduledEpics as scheduledEpicsTable,
+} from '../../db/schema';
 import { normalizeListOptions } from '../helpers/storage-helpers';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 
@@ -60,6 +66,8 @@ export class ScheduledEpicStorageDelegate
 
   createScheduledEpicInTransaction(data: CreateScheduledEpic): ScheduledEpic {
     this.txRunner.assertActiveOwnership();
+    this.assertMainAssignee(data.templateAgentId);
+    this.assertMainParent(data.templateParentEpicId);
     const now = new Date().toISOString();
 
     const id = randomUUID();
@@ -203,16 +211,24 @@ export class ScheduledEpicStorageDelegate
         expectedVersion,
         loadCurrent: () => this.getScheduledEpicSync(id),
         versionOf: (current) => current.configVersion,
-        prepare: () => ({
-          kind: 'write',
-          state: {
-            updateData: {
-              ...data,
-              ...(options?.derivedRuntimeState ?? {}),
+        prepare: ({ current }) => {
+          this.assertMainAssignee(data.templateAgentId);
+          this.assertMainParent(
+            data.templateParentEpicId === undefined
+              ? current.templateParentEpicId
+              : data.templateParentEpicId,
+          );
+          return {
+            kind: 'write',
+            state: {
+              updateData: {
+                ...data,
+                ...(options?.derivedRuntimeState ?? {}),
+              },
+              now: new Date().toISOString(),
             },
-            now: new Date().toISOString(),
-          },
-        }),
+          };
+        },
         write: (context, state) =>
           this.db
             .update(scheduledEpicsTable)
@@ -250,6 +266,30 @@ export class ScheduledEpicStorageDelegate
       `ScheduledEpic version conflict: expected ${expectedVersion}, current ${currentVersion}`,
       { id, expectedVersion, currentVersion },
     );
+  }
+
+  private assertMainAssignee(agentId: string | null | undefined): void {
+    if (!agentId) return;
+    const agent = this.db
+      .select({ trackId: agents.trackId })
+      .from(agents)
+      .where(eqSync(agents.id, agentId))
+      .get();
+    if (agent?.trackId != null) {
+      throw new ValidationError('Scheduled epics can only assign agents in Main.', { agentId });
+    }
+  }
+
+  private assertMainParent(epicId: string | null): void {
+    if (!epicId) return;
+    const parent = this.db
+      .select({ trackId: epics.trackId })
+      .from(epics)
+      .where(eqSync(epics.id, epicId))
+      .get();
+    if (parent?.trackId != null) {
+      throw new ValidationError('Scheduled epics can only use parent epics in Main.', { epicId });
+    }
   }
 
   async deleteScheduledEpic(id: string): Promise<void> {

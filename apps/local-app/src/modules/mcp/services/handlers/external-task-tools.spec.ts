@@ -48,7 +48,7 @@ function ctxWith(overrides: Partial<ExternalTaskToolContext> = {}): ExternalTask
       data: {
         type: 'agent',
         session: { id: SESSION_ID, agentId: AGENT_ID, status: 'running', startedAt: '' },
-        agent: { id: AGENT_ID, name: 'Coder', projectId: PROJECT_ID },
+        agent: { id: AGENT_ID, name: 'Coder', projectId: PROJECT_ID, trackId: null },
         project: { id: PROJECT_ID, name: 'Project', rootPath: '/p' },
       },
     }),

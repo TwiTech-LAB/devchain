@@ -1,3 +1,9 @@
+import {
+  releaseTracks,
+  TrackHandoff,
+  type TrackHandoffDetails,
+  type TrackLoss,
+} from './track-handoff';
 import { RemoteWorktreeGuard } from './remote-worktree-guard';
 import { TranscriptHandoff } from './transcript-handoff';
 import { GitOwnerStore } from '../git-owner.store';
@@ -28,7 +34,7 @@ import {
 } from './remote-operation.types';
 
 /** Values the detach steps keep in `operation.details`. */
-export interface DetachDetails {
+export interface DetachDetails extends TrackHandoffDetails {
   /** Keep home's mirror as is; an online host must still close lane admission. */
   force?: boolean;
   lanesFrozen?: boolean;
@@ -51,7 +57,7 @@ export interface DetachDetails {
   finalCursor?: string;
   laneWarning?: string | null;
   /** What a forced detach may have lost, measured when it began. */
-  forcedLoss?: {
+  forcedLoss?: TrackLoss & {
     hostCursor: string | null;
     /** `now - hostCursor` in ms; null when home never pulled. */
     mirrorAgeMs: number | null;
@@ -78,6 +84,7 @@ const DOCKER_COPY_STEPS: readonly string[] = ['docker_exclude_copy_home', 'docke
 const HOST_STEPS = new Set([
   'freeze_host',
   'stop_host_sessions',
+  'release_tracks',
   'docker_stop_host',
   ...DOCKER_COPY_STEPS,
   'wait_time_batches',
@@ -110,6 +117,7 @@ export class DetachOperation implements RemoteOperationDefinition {
     private readonly gitOwner: GitOwnerStore,
     private readonly worktrees: RemoteWorktreeGuard,
     private readonly forcedDetach: RemoteForcedDetachService,
+    private readonly tracks: TrackHandoff,
   ) {
     const skipOnForce = (details: Record<string, unknown>) =>
       (details as DetachDetails).force === true;
@@ -120,6 +128,12 @@ export class DetachOperation implements RemoteOperationDefinition {
         id: 'stop_host_sessions',
         label: 'Stop agent sessions on the VM',
         run: (c) => this.stopHostSessions(c),
+      },
+      {
+        id: 'release_tracks',
+        backfillAfter: 'stop_host_sessions',
+        label: 'Release tracks on the VM',
+        run: (c) => this.releaseTracks(c),
       },
       {
         id: 'docker_stop_host',
@@ -182,6 +196,12 @@ export class DetachOperation implements RemoteOperationDefinition {
       },
       { id: 'unbind', label: 'Make this PC the project owner', run: (c) => this.unbind(c) },
       { id: 'thaw_home', label: 'Unlock the project on this PC', run: (c) => this.thawHome(c) },
+      {
+        id: 'materialize_tracks',
+        backfillAfter: 'thaw_home',
+        label: 'Build tracks on this PC',
+        run: (c) => this.tracks.buildHome(requireProjectId(c.operation), c.details),
+      },
       { id: 'thaw_lanes', label: 'Allow lane operations on the VM', run: (c) => this.thawLanes(c) },
     ];
     this.steps = steps.map((step) => ({
@@ -259,20 +279,22 @@ export class DetachOperation implements RemoteOperationDefinition {
   async rollback(operation: RemoteOperation): Promise<Record<string, unknown>> {
     try {
       const projectId = requireProjectId(operation);
-      const details = { ...operation.details };
+      const details: DetachDetails & Record<string, unknown> = { ...operation.details };
       const partial = await this.dockerCopyBack.partialGroups(operation.id);
       // DevChain 0.28 wrote the binding before the flag, so a Disconnect that stopped between
       // the two has no flag. The binding of this remote shows the same thing.
       const binding = await this.bindings.get(projectId);
-      const detaching = binding?.remoteId === operation.remoteId && binding.state === 'detaching';
-      if (details.markedDetaching || detaching)
-        await this.restoreShares(operation, projectId, details as DetachDetails);
+      const state = binding?.remoteId === operation.remoteId ? binding.state : null;
+      const detaching = details.markedDetaching === true || state === 'detaching';
+      if (detaching) await this.restoreShares(operation, projectId, details);
       await reopenVmGitAdmission(this.host, operation, details);
-      if (details.markedDetaching || detaching) await this.giveBack(operation, projectId);
+      if (detaching || state === 'remote')
+        await this.giveBack(operation, projectId, details, detaching);
       // Kept until here, so a rollback that failed can name the groups when it runs again.
       await this.dockerCopyBack.finish(operation.id);
       return {
         ...(operation.details.gitAdmissionClosed === true && { gitAdmissionClosed: false }),
+        ...(details.trackWarnings && { trackWarnings: details.trackWarnings }),
         ...(partial.length ? { dockerCopyBackPartial: partial } : {}),
       };
     } finally {
@@ -299,10 +321,29 @@ export class DetachOperation implements RemoteOperationDefinition {
     }
   }
 
-  private async giveBack(operation: RemoteOperation, projectId: string): Promise<void> {
-    if (stepStarted(operation, 'freeze_host')) {
-      await this.host.thaw(operation.remoteId, projectId);
-    }
+  private async giveBack(
+    operation: RemoteOperation,
+    projectId: string,
+    details: DetachDetails,
+    restoreBinding: boolean,
+  ): Promise<void> {
+    const frozen = stepStarted(operation, 'freeze_host');
+    if (frozen) await this.host.thaw(operation.remoteId, projectId);
+    const warnings = await this.tracks.recover(projectId, {
+      hasActiveTracks: async () =>
+        this.health.getState(operation.remoteId).online &&
+        (await this.host.listWorktrees(operation.remoteId, projectId)).hasActiveTracks === true,
+      build: async () => {
+        // A superseded Connect may have left the VM frozen before this Disconnect began.
+        if (!frozen) await this.host.thaw(operation.remoteId, projectId);
+        if (!(await this.worktrees.thawRemoteAdmission(operation.remoteId, projectId)))
+          throw new Error('Lane admission on the VM may still be closed.');
+        operation.details.lanesFrozen = false;
+        return this.host.materializeTrackCheckouts(operation.remoteId, projectId, true);
+      },
+    });
+    if (warnings.length) details.trackWarnings = warnings;
+    if (!restoreBinding) return;
     const binding = await this.bindings.get(projectId);
     if (binding && binding.remoteId === operation.remoteId) {
       await this.bindings.update(projectId, { state: 'remote' });
@@ -356,8 +397,8 @@ export class DetachOperation implements RemoteOperationDefinition {
     const target = details as DetachDetails;
     if (force) await this.protectForcedLanes(run);
     else {
+      await this.worktrees.assertRemoteHandoff(remoteId, projectId);
       await this.fileSync.prepareGitDisconnect(projectId, remoteId, binding.state === 'detaching');
-      await this.worktrees.assertRemoteEmpty(remoteId, projectId);
       target.laneWarning = null;
     }
     if (binding.state === 'remote') {
@@ -395,10 +436,24 @@ export class DetachOperation implements RemoteOperationDefinition {
     };
   }
 
-  private async freezeHost({ operation }: RemoteOperationStepRun): Promise<void> {
+  private async freezeHost({ operation, details }: RemoteOperationStepRun): Promise<void> {
     await this.host.freeze(operation.remoteId, requireProjectId(operation));
     // The host lane query drains its Git lock after project admission closes.
-    await this.worktrees.assertRemoteEmpty(operation.remoteId, requireProjectId(operation));
+    details.hasTracks = await this.worktrees.assertRemoteHandoff(
+      operation.remoteId,
+      requireProjectId(operation),
+    );
+  }
+
+  private async releaseTracks(run: RemoteOperationStepRun): Promise<void> {
+    const { operation, details } = run;
+    const projectId = requireProjectId(operation);
+    // A saved freeze may predate the track inspection.
+    details.hasTracks ??= await this.worktrees.assertRemoteHandoff(operation.remoteId, projectId);
+    if (details.hasTracks)
+      await releaseTracks(run, () =>
+        this.host.releaseTrackCheckouts(operation.remoteId, projectId),
+      );
   }
 
   private async protectForcedLanes(run: RemoteOperationStepRun): Promise<void> {

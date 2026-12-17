@@ -9,7 +9,7 @@ function agentContext(): AgentSessionContext {
   return {
     type: 'agent',
     session: { id: SESSION_ID, agentId: AGENT_ID, status: 'active', startedAt: '2026-01-01' },
-    agent: { id: AGENT_ID, name: 'Owner', projectId: 'source-project' },
+    agent: { id: AGENT_ID, name: 'Owner', projectId: 'source-project', trackId: null },
     project: { id: 'source-project', name: 'Source', rootPath: '/private/source' },
   };
 }

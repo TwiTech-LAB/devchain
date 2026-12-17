@@ -2,13 +2,24 @@ import React from 'react';
 import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import { TerminalWindowsProvider } from '@/ui/terminal-windows';
+import {
+  TerminalWindowsProvider,
+  useTerminalWindows as useWindowLayer,
+} from '@/ui/terminal-windows/TerminalWindowsContext';
 import type { SavePointAvailability, SessionTreeNode } from '@/ui/lib/sessions';
 import { chatQueryKeys } from '@/ui/hooks/useChatQueries';
+import { HeaderTrackTarget } from '@/ui/components/shared/HeaderTrackSwitcher';
+import { tracksQueryKeys, type MainGitStatus } from '@/ui/lib/tracks';
+import { restartKeyForMain } from '@/ui/lib/restart-keys';
 import { teamsQueryKeys } from '@/ui/lib/teams';
+import type { ChatSidebarData, ChatSidebarProps } from '@/ui/components/chat/ChatSidebar';
+import { openTrackActions, selectTrackAction } from '@/ui/components/chat/ChatSidebar.test-helpers';
 import { TEAM_FOLD_OVERRIDES_KEY } from '@/ui/components/chat/team-fold';
 import { createAppQueryClient } from '@/ui/lib/query-client';
 import { agentQueryKeys } from '@/ui/lib/agents';
+import { useAppSocket } from '@/ui/hooks/useAppSocket';
+import { buildApiUrl, createApiFetch } from '@/ui/lib/api-transport';
+import { BackendContext, type BackendContextValue } from '@/ui/lib/backend-context';
 import { installIntersectionObserver } from '../../../test/helpers/intersection-observer';
 
 // Polyfill DOMRect for floating-ui positioning used by the context menu
@@ -64,6 +75,24 @@ if (!(global as unknown as { ResizeObserver?: typeof ResizeObserver }).ResizeObs
     }
   ).ResizeObserver = ResizeObserverMock as unknown as typeof ResizeObserver;
 }
+
+const mockSidebarData = jest.fn<void, [ChatSidebarData, ChatSidebarProps['sessionController']]>();
+
+jest.mock('@/ui/hooks/useRuntime', () => ({
+  useRuntime: () => ({ runtimeInfo: { bootId: 'test-boot' } }),
+}));
+
+jest.mock('@/ui/components/chat/ChatSidebar', () => {
+  const { ChatSidebar } = jest.requireActual<typeof import('@/ui/components/chat/ChatSidebar')>(
+    '@/ui/components/chat/ChatSidebar',
+  );
+  return {
+    ChatSidebar: (props: ChatSidebarProps) => {
+      React.useLayoutEffect(() => mockSidebarData(props.data, props.sessionController));
+      return <ChatSidebar {...props} />;
+    },
+  };
+});
 
 // Import as ComponentType for isolated JSX typing.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -162,16 +191,16 @@ jest.mock('@/ui/components/chat/InlineTerminalPanel', () => ({
   },
 }));
 
-// Terminal windows hooks rely on provider; mock to avoid provider wiring
+// Keep layer requests real because the portaled selector and Chat can independently lower terminals.
 jest.mock('@/ui/terminal-windows', () => ({
-  useLowerTerminalWindows: jest.fn(),
+  useLowerTerminalWindows: jest.requireActual('@/ui/terminal-windows/TerminalWindowsContext')
+    .useLowerTerminalWindows,
   useTerminalWindowManager: () => openTerminalWindowMock,
   useTerminalWindows: () => ({
     windows: terminalWindowsMock,
     closeWindow: closeWindowMock,
     focusedWindowId: focusedWindowIdMock.value,
   }),
-  TerminalWindowsProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 jest.mock('@/ui/hooks/use-toast', () => ({
   useToast: () => ({ toast: toastSpy }),
@@ -201,6 +230,9 @@ jest.mock('@/ui/lib/socket', () => ({
   releaseAppSocket: jest.fn(),
 }));
 
+const statusPath = '/api/tracks/main-status';
+const emptyMainStatus = { ok: true, json: async () => ({ status: null }) } as Response;
+
 function renderWithClient(
   ui: React.ReactNode,
   initialEntries: string[] = ['/chat'],
@@ -222,6 +254,12 @@ beforeEach(() => {
   selectedProjectRootPathMock = '/tmp/project-1';
 });
 
+function held() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  return { gate, release };
+}
+
 describe('ChatPage agent list without teams', () => {
   const originalFetch = global.fetch;
   let requestedUrls: string[] = [];
@@ -230,6 +268,7 @@ describe('ChatPage agent list without teams', () => {
     requestedUrls = [];
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       requestedUrls.push(url);
       if (url.startsWith('/api/agents?projectId=')) {
         return {
@@ -318,6 +357,7 @@ describe('ChatPage team fold readiness', () => {
 
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       if (url.startsWith('/api/agents?projectId=')) {
         server.rosterRequests += 1;
         const agentIds = server.agentIds;
@@ -385,7 +425,7 @@ describe('ChatPage team fold readiness', () => {
       'aria-expanded',
       'false',
     );
-    await screen.findByRole('button', { name: /Stop \(1\)/ });
+    await screen.findByText('1 online');
     return { ...utils, server };
   }
 
@@ -406,12 +446,6 @@ describe('ChatPage team fold readiness', () => {
       ).toBe(true);
     });
     await act(async () => {});
-  }
-
-  function held() {
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    return { gate, release };
   }
 
   const refetch = (queryClient: QueryClient, key: readonly unknown[]) => () =>
@@ -450,7 +484,7 @@ describe('ChatPage team fold readiness', () => {
 
     // The UI now shows the confirmed presence: two sessions, the new member active.
     act(() => releasePresence());
-    await screen.findByRole('button', { name: /Stop \(2\)/ });
+    await screen.findByText('2 online');
     expectFoldKept();
   });
 
@@ -491,7 +525,7 @@ describe('ChatPage team fold readiness', () => {
       server.disabledIds = ['agent-m1'];
       await untilAnswered(
         queryClient,
-        agentQueryKeys.withGuests('project-1'),
+        agentQueryKeys.chatRoster('project-1'),
         setVisibility('visible'),
       );
 
@@ -548,6 +582,7 @@ describe('ChatPage team fold readiness', () => {
     await untilAnswered(queryClient, presenceKey, refetch(queryClient, presenceKey));
 
     expect(queryClient.getQueryState(presenceKey)?.status).toBe('error');
+    await waitFor(() => expect(screen.queryByText('1 online')).toBeNull());
     expectFoldKept();
   });
 
@@ -580,7 +615,7 @@ describe('ChatPage team fold readiness', () => {
     server.failRoster = true;
     const rosterRequests = server.rosterRequests;
     await untilAnswered(queryClient, presenceKey, refetch(queryClient, presenceKey));
-    const rosterKey = agentQueryKeys.withGuests('project-1');
+    const rosterKey = agentQueryKeys.chatRoster('project-1');
     await waitFor(() => expect(queryClient.getQueryState(rosterKey)?.status).toBe('error'));
     await act(async () => {});
     expect(server.rosterRequests).toBe(rosterRequests + 1);
@@ -596,7 +631,7 @@ describe('ChatPage team fold readiness', () => {
 
   it('keeps a saved fold when a later roster refresh fails after an earlier one succeeded', async () => {
     const { queryClient, server } = await renderFoldedTeam();
-    const rosterKey = agentQueryKeys.withGuests('project-1');
+    const rosterKey = agentQueryKeys.chatRoster('project-1');
     await untilAnswered(queryClient, detailKey, refetch(queryClient, detailKey));
     await untilAnswered(queryClient, rosterKey, refetch(queryClient, rosterKey));
 
@@ -604,6 +639,7 @@ describe('ChatPage team fold readiness', () => {
     server.failRoster = true;
     await untilAnswered(queryClient, rosterKey, refetch(queryClient, rosterKey));
     expect(queryClient.getQueryState(rosterKey)?.status).toBe('error');
+    await waitFor(() => expect(screen.queryByText('1 online')).toBeNull());
     server.presence = online();
     const rosterRequests = server.rosterRequests;
     await untilAnswered(queryClient, presenceKey, refetch(queryClient, presenceKey));
@@ -693,6 +729,7 @@ describe('ChatPage agent context menu', () => {
     terminalWindowsMock.splice(0, terminalWindowsMock.length);
     global.fetch = jest.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       if (url.startsWith('/api/agents?projectId=')) {
         return {
           ok: true,
@@ -836,6 +873,7 @@ describe('ChatPage agent selection transport invariant', () => {
   it('updates selected agent state without calling the chat API', async () => {
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
 
       if (url.startsWith('/api/agents?projectId=')) {
         return {
@@ -972,6 +1010,7 @@ describe('ChatPage custom prompt Escape handling', () => {
     terminalWindowsMock.splice(0, terminalWindowsMock.length);
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
 
       if (url === '/api/runtime') {
         return {
@@ -1151,6 +1190,7 @@ describe('ChatPage agent Overrides dialog', () => {
 
     global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
 
       if (url === '/api/runtime') {
         return { ok: true, json: async () => ({ mode: 'main', version: '1.0.0' }) } as Response;
@@ -1352,129 +1392,46 @@ describe('Mass agent controls', () => {
     }
   });
 
-  it('disables Start All while presence is loading', async () => {
-    // Mock presence query to never resolve (simulate loading)
-    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.startsWith('/api/agents?projectId=')) {
-        return {
-          ok: true,
-          json: async () => ({
-            items: [{ id: 'agent-1', name: 'Alpha', projectId: 'project-1', profileId: 'p1' }],
-          }),
-        } as Response;
-      }
-      if (url.startsWith('/api/sessions/agents/presence')) {
-        // Never resolve - keep loading
-        return new Promise(() => {});
-      }
-      if (url.startsWith('/api/threads?projectId=')) {
+  // Only ChatPage joins these independent requests with the sidebar and confirmation.
+  it.each(['loading', 'empty', 'missing session ID'])(
+    'keeps Stop unavailable with %s presence',
+    async (state) => {
+      global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.startsWith(statusPath)) return emptyMainStatus;
+        if (url.startsWith('/api/agents?projectId=')) {
+          return {
+            ok: true,
+            json: async () => ({
+              items: [{ id: 'agent-1', name: 'Alpha', projectId: 'project-1', profileId: 'p1' }],
+            }),
+          } as Response;
+        }
+        if (url.startsWith('/api/sessions/agents/presence')) {
+          if (state === 'loading') return new Promise<Response>(() => {});
+          return {
+            ok: true,
+            json: async () =>
+              state === 'empty' ? {} : { 'agent-1': { online: true, sessionId: null } },
+          } as Response;
+        }
         return { ok: true, json: async () => ({ items: [] }) } as Response;
-      }
-      return { ok: true, json: async () => ({ items: [] }) } as Response;
-    }) as unknown as typeof fetch;
-
-    renderWithClient(<ChatPage />);
-
-    // Wait for agents to load
-    await waitFor(() => {
-      expect(screen.getByText('Alpha')).toBeInTheDocument();
-    });
-
-    // Start button should be disabled while presence is loading
-    const startButton = screen.getByRole('button', { name: /^start/i });
-    expect(startButton).toBeDisabled();
-  });
-
-  it('enables Start All after presence loads with offline agents', async () => {
-    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.startsWith('/api/agents?projectId=')) {
-        return {
-          ok: true,
-          json: async () => ({
-            items: [
-              { id: 'agent-1', name: 'Alpha', projectId: 'project-1', profileId: 'p1' },
-              { id: 'agent-2', name: 'Beta', projectId: 'project-1', profileId: 'p1' },
-            ],
-          }),
-        } as Response;
-      }
-      if (url.startsWith('/api/sessions/agents/presence')) {
-        return {
-          ok: true,
-          json: async () => ({
-            'agent-1': { online: false, sessionId: null },
-            'agent-2': { online: false, sessionId: null },
-          }),
-        } as Response;
-      }
-      if (url.startsWith('/api/threads?projectId=')) {
-        return { ok: true, json: async () => ({ items: [] }) } as Response;
-      }
-      return { ok: true, json: async () => ({ items: [] }) } as Response;
-    }) as unknown as typeof fetch;
-
-    renderWithClient(<ChatPage />);
-
-    // Wait for presence to load (agents show offline state)
-    await waitFor(() => {
-      expect(screen.getByLabelText(/Open terminal for Alpha \(offline\)/i)).toBeInTheDocument();
-    });
-
-    // Start button should be enabled when there are offline agents
-    const startButton = screen.getByRole('button', { name: /^start/i });
-    expect(startButton).not.toBeDisabled();
-
-    {
-      await waitFor(() => {
-        expect(screen.getByLabelText(/Open terminal for Alpha \(offline\)/i)).toBeInTheDocument();
       });
-      const stopButton = screen.getByRole('button', { name: /^stop/i });
-      expect(stopButton).toBeDisabled();
-    }
-  });
 
-  it('disables Start All when all agents are online', async () => {
-    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.startsWith('/api/agents?projectId=')) {
-        return {
-          ok: true,
-          json: async () => ({
-            items: [
-              { id: 'agent-1', name: 'Alpha', projectId: 'project-1', profileId: 'p1' },
-              { id: 'agent-2', name: 'Beta', projectId: 'project-1', profileId: 'p1' },
-            ],
-          }),
-        } as Response;
-      }
-      if (url.startsWith('/api/sessions/agents/presence')) {
-        return {
-          ok: true,
-          json: async () => ({
-            'agent-1': { online: true, sessionId: 'session-1' },
-            'agent-2': { online: true, sessionId: 'session-2' },
-          }),
-        } as Response;
-      }
-      if (url.startsWith('/api/threads?projectId=')) {
-        return { ok: true, json: async () => ({ items: [] }) } as Response;
-      }
-      return { ok: true, json: async () => ({ items: [] }) } as Response;
-    }) as unknown as typeof fetch;
-
-    renderWithClient(<ChatPage />);
-
-    // Wait for presence to load (agents show online state)
-    await waitFor(() => {
-      expect(screen.getByLabelText(/Open terminal for Alpha \(online\)/i)).toBeInTheDocument();
-    });
-
-    // Start button should be disabled when no offline agents
-    const startButton = screen.getByRole('button', { name: /^start/i });
-    expect(startButton).toBeDisabled();
-  });
+      renderWithClient(<ChatPage />);
+      await screen.findByText('Alpha');
+      if (state !== 'loading')
+        await waitFor(() =>
+          expect(mockSidebarData.mock.lastCall?.[0].hasPresenceSnapshot).toBe(true),
+        );
+      expect(screen.queryByText(/^\d+ online$/)).toBeNull();
+      fireEvent.keyDown(screen.getByRole('button', { name: 'More actions' }), { key: 'Enter' });
+      const stop = await screen.findByRole('menuitem', { name: 'Stop all sessions…' });
+      expect(stop).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(stop);
+      expect(screen.queryByRole('dialog')).toBeNull();
+    },
+  );
 });
 
 describe('ChatPage context bar integration', () => {
@@ -1496,6 +1453,7 @@ describe('ChatPage context bar integration', () => {
   it('renders context bar for online agent with active session and context data', async () => {
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       if (url.startsWith('/api/agents?projectId=')) {
         return {
           ok: true,
@@ -1596,6 +1554,7 @@ describe('ChatPage context bar integration', () => {
   it('does not render context bar for offline agents', async () => {
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       if (url.startsWith('/api/agents?projectId=')) {
         return {
           ok: true,
@@ -1675,6 +1634,7 @@ describe('ChatPage context bar toggle', () => {
 
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       if (url.startsWith('/api/agents?projectId=')) {
         return { ok: true, json: async () => ({ items: agents }) } as Response;
       }
@@ -1878,6 +1838,7 @@ describe('ChatPage unlogged agent time', () => {
     ];
     global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       if (url.startsWith('/api/agent-time-buffers?')) {
         return {
           ok: true,
@@ -2333,6 +2294,7 @@ describe('ChatPage Escape handler emit ordering (RTL)', () => {
     };
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       const data = url.startsWith('/api/agents?')
         ? { items: [agent] }
         : url.startsWith('/api/sessions/agents/presence')
@@ -2363,6 +2325,7 @@ describe('ChatPage Escape handler emit ordering (RTL)', () => {
   it('lets the Sessions modal close on Escape before forwarding later Escape keys', async () => {
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       const agent = { id: 'agent-1', name: 'Alpha', projectId: 'project-1', profileId: 'p1' };
       const data = url.startsWith('/api/agents?')
         ? { items: [agent] }
@@ -2416,6 +2379,7 @@ describe('ChatPage Escape handler emit ordering (RTL)', () => {
     ];
     global.fetch = jest.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.startsWith(statusPath)) return emptyMainStatus;
       const agent = { id: 'agent-1', name: 'Alpha', projectId: 'project-1', profileId: 'p1' };
       const data = url.startsWith('/api/agents?')
         ? { items: [agent] }
@@ -2522,6 +2486,7 @@ describe('ChatPage Sessions modal', () => {
     global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), 'http://localhost');
       const path = url.pathname;
+      if (path === statusPath) return emptyMainStatus;
       const activeSession = (node: SessionTreeNode) => ({
         ...node,
         agentId,
@@ -3009,6 +2974,64 @@ describe('ChatPage Sessions modal', () => {
     expect(appSocketEmitMock).not.toHaveBeenCalledWith('terminal:input', expect.anything());
   });
 
+  // The actual page owns both the project lifecycle queries and the family Read dialog.
+  it('keeps an idle family transcript current until the project confirms a missed stop', async () => {
+    const original = global.fetch;
+    const reads: boolean[] = [];
+    let running = true;
+    const id = 'origin-session';
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      const respond = (body: unknown) => ({ ok: true, json: async () => body }) as Response;
+      if (url.pathname === '/api/sessions') {
+        const sessions = await (await original(input, init)).json();
+        return respond(
+          running ? [...sessions, { id, agentId: 'outside-roster', status: 'running' }] : sessions,
+        );
+      }
+      if (url.pathname === '/api/sessions/' + id + '/transcript/index') {
+        const window = url.searchParams.has('pageSize');
+        reads.push(window);
+        return respond({
+          cursor: running ? 'idle' : 'final',
+          totals: { messageCount: 0, chunkCount: 0 },
+          chunkIds: [],
+          isOngoing: false,
+          ...(window ? { pages: [] } : {}),
+        });
+      }
+      return original(input, init);
+    });
+    const { queryClient } = renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
+    const sessions = await openSwitcher();
+    const read = within(await sessionRow(sessions, 'Original session')).getByRole('button', {
+      name: 'Read transcript',
+    });
+    jest.useFakeTimers();
+    try {
+      fireEvent.click(read);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(reads).toEqual([true]);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(5000);
+      });
+      expect(reads).toEqual([true, false]);
+      running = false;
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: chatQueryKeys.activeSessions(projectId) });
+        await jest.advanceTimersByTimeAsync(5);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(15000);
+      });
+      expect(reads).toEqual([true, false, false, true]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   // ChatPage is the smallest layer with the Read dialog, bar trigger, and terminal Escape handler.
   it('hands focus directly to the transcript and reopens Sessions on dismissal', async () => {
     renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
@@ -3334,7 +3357,10 @@ describe('ChatPage Sessions modal', () => {
   it('confirms a Fork of the live session from the bar and keeps Escape from the terminal', async () => {
     renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
     const openConfirmation = async () => {
-      fireEvent.click(await screen.findByRole('button', { name: 'Fork' }));
+      await screen.findByRole('button', { name: 'Fork' });
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Fork' })).toBeEnabled());
+      fireEvent.keyDown(screen.getByRole('button', { name: 'Fork' }), { key: 'Enter' });
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Fork session' }));
       return screen.findByRole('dialog', { name: 'Fork current session?' });
     };
 
@@ -3349,7 +3375,7 @@ describe('ChatPage Sessions modal', () => {
       key: 'Escape',
       code: 'Escape',
     });
-    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Fork' })).toHaveFocus());
     expect(appSocketEmitMock).not.toHaveBeenCalledWith('terminal:input', expect.anything());
     expect(requests).toHaveLength(0);
 
@@ -3372,7 +3398,10 @@ describe('ChatPage Sessions modal', () => {
     focusedWindowIdMock.value = 'focused-terminal-session';
     try {
       const { queryClient } = renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
-      fireEvent.click(await screen.findByRole('button', { name: 'Fork' }));
+      await screen.findByRole('button', { name: 'Fork' });
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Fork' })).toBeEnabled());
+      fireEvent.keyDown(screen.getByRole('button', { name: 'Fork' }), { key: 'Enter' });
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Fork session' }));
       await screen.findByRole('dialog', { name: 'Fork current session?' });
 
       history = history.map((node) =>
@@ -3395,5 +3424,1526 @@ describe('ChatPage Sessions modal', () => {
     } finally {
       focusedWindowIdMock.value = null;
     }
+  });
+});
+
+describe('ChatPage tracks on a connected project', () => {
+  const originalUrl = window.location.href;
+  const projectId = 'project-1';
+  const remoteId = 'vm-1';
+  const date = '2026-03-21T12:34:00Z';
+  const mainAgent = { id: 'main-agent', name: 'Main Agent', type: 'agent', isProjectOwner: true };
+  const mainGuest = { id: 'main-guest', name: 'Main Guest', type: 'guest' };
+  const owner = { id: 'track-owner', name: 'Zulu Owner', type: 'agent', isProjectOwner: false };
+  const worker = { id: 'track-worker', name: 'Alpha Worker', type: 'agent', isProjectOwner: false };
+  const track = {
+    projectId,
+    id: 'track-1',
+    name: 'Parallel work',
+    branch: 'devchain/parallel-work',
+    checkoutPath: '/srv/worktrees/parallel-work',
+    checkoutState: 'clean',
+    status: 'active',
+    baseBranch: 'develop',
+    headSha: 'a'.repeat(40),
+    uncommittedFileCount: 0,
+    ahead: 2,
+    behind: 1,
+    ownerAgentId: owner.id,
+  };
+  const createdTrack = { ...track, id: 'track-2', name: 'New track' };
+  const bindings = new Map([[projectId, remoteId]]);
+  const backend: BackendContextValue = {
+    activeBackend: remoteId,
+    activeRemote: null,
+    ready: true,
+    bindingsError: null,
+    bindings,
+    retry: jest.fn(),
+    buildApiUrl,
+    apiFetch: createApiFetch(() => ({ activeProjectId: projectId, bindings, authority: 'known' })),
+  };
+
+  let forkFailure: 'partial' | 'lost' | 'busy' | 'stopped' | undefined;
+  let mainStatus: MainGitStatus | null;
+  let activePreset: string | null;
+  const forkPath = '/api/tracks/fork-session';
+  const forkTitle = 'Fork into new track';
+  let mainRoster: (typeof mainAgent & { profileId?: string })[];
+  let tracks: (typeof track)[];
+  let online: Map<string, string>;
+  let rejectLaunch: boolean;
+  let rejectPresence: boolean;
+  let presenceGate: Promise<void> | undefined;
+  let sessionsGate: Promise<void> | undefined;
+  let trackListGate: Promise<void> | undefined;
+  let rosterGate: Promise<void> | undefined;
+  let ownerDisabled: boolean;
+  let rejectTrackList: boolean;
+  let failedAgentId: string | null;
+  let requests: {
+    path: string;
+    backend: string;
+    method: string;
+    params: URLSearchParams;
+    body: Record<string, unknown>;
+  }[];
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    mainStatus = null;
+    activePreset = null;
+    forkFailure = undefined;
+    mainRoster = [mainAgent];
+    tracks = [track];
+    online = new Map([
+      [mainAgent.id, 'main-live'],
+      [worker.id, 'worker-live'],
+    ]);
+    rejectLaunch = false;
+    rejectPresence = false;
+    presenceGate = undefined;
+    sessionsGate = undefined;
+    trackListGate = undefined;
+    rosterGate = undefined;
+    ownerDisabled = false;
+    rejectTrackList = false;
+    failedAgentId = null;
+    toastSpy.mockClear();
+    requests = [];
+    jest.mocked(useAppSocket).mockClear();
+    mockSidebarData.mockClear();
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      const [, destination] = /^\/r\/([^/]+)\//.exec(url.pathname) ?? [];
+      const path = destination ? url.pathname.slice(`/r/${destination}`.length) : url.pathname;
+      const params = url.searchParams;
+      const method = init?.method ?? 'GET';
+      const body =
+        typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      requests.push({ path, backend: destination ?? 'home', method, params, body });
+      const json = (data: unknown, status = 200) =>
+        ({ status, ok: status < 400, json: async () => data }) as Response;
+      const session = (agentId: string, id: string) => ({
+        id,
+        agentId,
+        status: 'running',
+        startedAt: date,
+        createdAt: date,
+        updatedAt: date,
+      });
+
+      if (path === `/api/sessions/agents/${mainAgent.id}/tree`) {
+        const id = online.get(mainAgent.id);
+        return json({
+          items: id
+            ? [
+                {
+                  ...session(mainAgent.id, id),
+                  kind: 'session',
+                  providerSessionId: 'native',
+                  transcriptAvailable: true,
+                },
+              ]
+            : [],
+          total: 1,
+          hasMore: false,
+          nextCursor: null,
+          savePoints: { available: true },
+        });
+      }
+      if (path === forkPath + '/availability')
+        return json(
+          forkFailure === 'busy'
+            ? { available: false, reason: 'SESSION_BUSY' }
+            : { available: true },
+        );
+      if (path === forkPath) {
+        if (forkFailure === 'lost') throw new TypeError('Response lost');
+        if (forkFailure === 'partial')
+          return json(
+            {
+              code: 'track_fork_incomplete',
+              message: 'The track was kept.',
+              details: { code: 'TRACK_FORK_INCOMPLETE', trackId: track.id, retryable: true },
+            },
+            409,
+          );
+        const child = session(worker.id, 'fork-child');
+        if (forkFailure === 'stopped') child.status = 'stopped';
+        else online.set(worker.id, child.id);
+        return json({ track, copiedAgentId: worker.id, session: child }, 201);
+      }
+      if (path === statusPath) return json({ status: mainStatus });
+      if (path === `/api/projects/${projectId}/presets`)
+        return json({
+          presets: [
+            {
+              name: 'Focused',
+              agentConfigs: [{ agentName: mainAgent.name, providerConfigName: 'Fast' }],
+            },
+          ],
+          activePreset,
+        });
+      if (path === '/api/profiles/studio/provider-configs') return json([{ name: 'Fast' }]);
+      if (path === `/api/projects/${projectId}/presets/apply`) {
+        activePreset = String(body.presetName);
+        return json({
+          applied: 1,
+          warnings: [],
+          agents: [{ id: mainAgent.id, providerConfigId: 'fast' }],
+        });
+      }
+      if (path === '/api/tracks/epic-summary') {
+        const removed = !tracks.some(({ id }) => id === track.id);
+        return json({
+          items: [
+            {
+              id: 'epic-1',
+              title: 'Review search',
+              statusId: 'review',
+              statusLabel: 'Review',
+              statusPosition: 2,
+              statusColor: '#ffc107',
+              doneChildren: 2,
+              totalChildren: 3,
+              trackId: removed ? null : track.id,
+              agentId: removed ? null : worker.id,
+            },
+          ],
+        });
+      }
+      if (path === '/api/tracks') {
+        if (method === 'POST') {
+          tracks = [...tracks, createdTrack];
+          return json({ ...createdTrack, launches: [] }, 201);
+        }
+        if (trackListGate) await trackListGate;
+        if (rejectTrackList) return json({ message: 'Unavailable' }, 503);
+        const offset = Number(params.get('offset'));
+        return json({ items: tracks.slice(offset, offset + 1), total: tracks.length });
+      }
+      if (path === `/api/tracks/${track.id}` && method === 'DELETE') {
+        return json(
+          { code: 'WORKTREE_DIRTY', message: 'Dirty checkout', details: { files: ['edit.ts'] } },
+          409,
+        );
+      }
+      if (path === `/api/tracks/${track.id}/merge` && method === 'POST') {
+        if (body.removeAfterMerge) tracks = tracks.filter(({ id }) => id !== track.id);
+        return json({
+          outcome: 'merged',
+          baseBranch: track.baseBranch,
+          oldSha: 'b'.repeat(40),
+          newSha: track.headSha,
+          removal: body.removeAfterMerge ? { outcome: 'removed', trackId: track.id } : undefined,
+        });
+      }
+      if (path === '/api/git/branches') {
+        return json([
+          { name: 'develop', isCurrent: true },
+          { name: 'release', isCurrent: false },
+        ]);
+      }
+      if (path === '/api/agents') {
+        if (params.get('track') === 'all') {
+          return json({
+            items: [
+              ...mainRoster.map((agent) => ({ ...agent, trackId: null })),
+              { ...worker, trackId: track.id },
+              { ...owner, trackId: track.id },
+            ],
+          });
+        }
+        if (rosterGate && params.get('track') === track.id) await rosterGate;
+        return json({
+          items:
+            params.get('track') === 'main'
+              ? [
+                  ...(params.get('completeRoster') === 'true'
+                    ? mainRoster
+                    : mainRoster.slice(0, 100)),
+                  mainGuest,
+                ]
+              : [worker, { ...owner, disabled: ownerDisabled }],
+        });
+      }
+      if (path === '/api/teams') {
+        const scope = params.get('track');
+        return json({
+          items: [
+            scope === 'main'
+              ? { id: 'main-team', name: 'Main Team', teamLeadAgentId: mainAgent.id }
+              : { id: 'track-team', name: 'Track Team', teamLeadAgentId: worker.id },
+          ],
+        });
+      }
+      if (path === '/api/teams/main-team') {
+        return json({ teamLeadAgentId: mainAgent.id, members: [{ agentId: mainAgent.id }] });
+      }
+      if (path === '/api/teams/track-team') {
+        return json({
+          teamLeadAgentId: worker.id,
+          members: [{ agentId: worker.id }, { agentId: owner.id }],
+        });
+      }
+      if (path === '/api/sessions/agents/presence') {
+        const response = rejectPresence
+          ? json({ message: 'Unavailable' }, 503)
+          : json(
+              Object.fromEntries(
+                [...online].map(([id, sessionId]) => [
+                  id,
+                  { online: true, sessionId, activityState: 'idle' },
+                ]),
+              ),
+            );
+        if (presenceGate) await presenceGate;
+        return response;
+      }
+      if (path === '/api/sessions/launch' && method === 'POST') {
+        if (rejectLaunch) {
+          return json(
+            {
+              message: 'Preflight checks failed',
+              details: {
+                code: 'MCP_NOT_CONFIGURED',
+                providerId: 'claude-id',
+                providerName: 'claude',
+                mcpEndpoint: 'http://127.0.0.1:3800/mcp',
+              },
+            },
+            400,
+          );
+        }
+        const id = String(body.agentId);
+        online.set(id, `${id}-live`);
+        return json(session(id, `${id}-live`));
+      }
+      if (path === '/api/sessions') {
+        if (sessionsGate) await sessionsGate;
+        return json([...online].map(([agentId, id]) => session(agentId, id)));
+      }
+      if (method === 'DELETE' && path.startsWith('/api/sessions/')) {
+        const agentId = params.get('expectedAgentId')!;
+        if (agentId === failedAgentId) return json({ message: 'Stop failed' }, 409);
+        online.delete(agentId);
+        return json(null, 204);
+      }
+      if (path === `/api/agents/${mainAgent.id}/restart` && method === 'POST') {
+        if (failedAgentId === mainAgent.id) return json({ message: 'Restart failed' }, 409);
+        online.set(mainAgent.id, 'main-restarted');
+        return json({ session: session(mainAgent.id, 'main-restarted') });
+      }
+      if (path === '/api/sessions/pools') return json({ pools: [] });
+      if (path.includes('/transcript')) return json({ message: 'Transcript unavailable' }, 404);
+      if (path === '/api/preflight') {
+        return json({
+          providers: [
+            {
+              id: 'claude-id',
+              mcpStatus: rejectLaunch ? 'fail' : 'pass',
+              mcpEndpoint: 'http://127.0.0.1:3000/mcp',
+            },
+          ],
+        });
+      }
+      return json({ items: [] });
+    });
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    sessionStorage.clear();
+    localStorage.clear();
+    window.history.replaceState(null, '', originalUrl);
+  });
+
+  function expectTerminalsLowered(lowered: boolean) {
+    expect(screen.getByRole('banner', { hidden: true })).toHaveAttribute(
+      'data-lowered',
+      String(lowered),
+    );
+  }
+
+  function ChatWithHeader() {
+    const { lowerWindowLayer } = useWindowLayer();
+    const [target, setTarget] = React.useState<HTMLElement | null>(null);
+    return (
+      <>
+        <header ref={setTarget} data-lowered={lowerWindowLayer} />
+        <HeaderTrackTarget.Provider value={target}>
+          <ChatPage />
+        </HeaderTrackTarget.Provider>
+      </>
+    );
+  }
+
+  function renderChat(url = '/chat') {
+    return renderWithClient(
+      <BackendContext.Provider value={backend}>
+        <ChatWithHeader />
+      </BackendContext.Provider>,
+      [url],
+    );
+  }
+
+  function picker() {
+    return screen.getByRole('combobox', { name: 'Track' });
+  }
+
+  async function openPicker() {
+    fireEvent.keyDown(await screen.findByRole('combobox', { name: 'Track' }), { key: 'ArrowDown' });
+    return screen.findByRole('listbox');
+  }
+
+  async function chooseTrack(name: string | RegExp) {
+    const list = await openPicker();
+    const option = await within(list).findByRole('option', { name });
+    fireEvent.keyDown(option, { key: 'Enter' });
+    await waitFor(() => expect(list).not.toBeInTheDocument());
+  }
+
+  async function switchToTrack() {
+    await chooseTrack(/^Parallel work/);
+    return screen.findByLabelText(/Open terminal for Zulu Owner/);
+  }
+
+  async function openForkMenu() {
+    fireEvent.keyDown(await screen.findByRole('button', { name: 'Fork' }), { key: 'Enter' });
+    return screen.findByRole('menuitem', { name: forkTitle });
+  }
+
+  async function openTrackFork() {
+    const item = await openForkMenu();
+    await waitFor(() => expect(item).not.toHaveAttribute('aria-disabled', 'true'));
+    fireEvent.click(item);
+    const dialog = within(await screen.findByRole('dialog', { name: forkTitle }));
+    await dialog.findByRole('option', { name: 'Current branch (develop)' });
+    fireEvent.change(dialog.getByLabelText('Name'), { target: { value: track.name } });
+    return dialog;
+  }
+
+  // Chat owns both the Escape listener and the terminal focus that Radix restores.
+  it('cancels a track fork with Escape and returns to Fork without terminal input', async () => {
+    renderChat();
+    const dialog = await openTrackFork();
+    appSocketEmitMock.mockClear();
+    fireEvent.keyDown(dialog.getByLabelText('Name'), { key: 'Escape' });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Fork' })).toHaveFocus());
+    expect(appSocketEmitMock).not.toHaveBeenCalledWith('terminal:input', expect.anything());
+    expect(requests.some((r) => r.path === forkPath)).toBe(false);
+  });
+
+  // Presence can lag behind the provider's own busy check.
+  it('blocks a track fork when the server reports an active turn', async () => {
+    forkFailure = 'busy';
+    renderChat();
+    const item = await openForkMenu();
+    await screen.findByText(/Wait until the agent completes its turn/);
+    expect(item).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(item);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  // Exercise the real transport, pending tracker and owner fallback across a delayed roster.
+  it.each(['partial', 'lost'] as const)(
+    'retries a %s track fork once and opens the copied non-owner',
+    async (failure) => {
+      forkFailure = failure;
+      tracks = [];
+      const { gate, release } = held();
+      rosterGate = gate;
+      const { queryClient } = renderChat();
+      const dialog = await openTrackFork();
+      fireEvent.change(dialog.getByLabelText('Base branch'), { target: { value: 'release' } });
+      fireEvent.click(dialog.getByRole('button', { name: forkTitle }));
+      await dialog.findByRole('alert');
+      expect(dialog.getByLabelText('Name')).toBeDisabled();
+      expect(dialog.getByLabelText('Base branch')).toBeDisabled();
+      forkFailure = undefined;
+      const retry = dialog.getByRole('button', { name: 'Retry' });
+      fireEvent.click(retry);
+      fireEvent.submit(retry.closest('form')!);
+      await waitFor(() =>
+        expect(
+          queryClient.isFetching({ queryKey: agentQueryKeys.chatRoster(projectId, track.id) }),
+        ).toBe(1),
+      );
+      expect(retry).toBeDisabled();
+      expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+      release();
+      await waitFor(() =>
+        expect(
+          screen.getByRole('region', { name: 'Inline terminal for Alpha Worker' }),
+        ).toHaveAttribute('data-session-id', 'fork-child'),
+      );
+      expect(picker()).toHaveTextContent(track.name);
+      expect(mockSidebarData.mock.calls.some(([data]) => data.selectedAgentId === owner.id)).toBe(
+        false,
+      );
+      const posts = requests.filter((r) => r.method === 'POST');
+      expect(posts).toHaveLength(2);
+      expect(posts[0]).toMatchObject({
+        backend: remoteId,
+        path: forkPath,
+        body: {
+          name: track.name,
+          projectId,
+          expectedAgentId: mainAgent.id,
+          sourceSessionId: 'main-live',
+          baseBranch: 'release',
+          requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+        },
+      });
+      expect(posts[1]).toEqual(posts[0]);
+      expect(queryClient.getQueryData(chatQueryKeys.activeSessions(projectId))).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'fork-child' }),
+          expect.objectContaining({ id: 'main-live' }),
+        ]),
+      );
+      await chooseTrack('Main');
+      expect(
+        await screen.findByRole('region', { name: 'Inline terminal for Main Agent' }),
+      ).toHaveAttribute('data-session-id', 'main-live');
+    },
+  );
+
+  // The page can receive newer session data while the scoped roster is still loading.
+  it.each(['stopped', 'replaced'])(
+    'keeps Main selected when the child is %s during the roster read',
+    async (change) => {
+      tracks = [];
+      online.delete(worker.id);
+      const { gate, release } = held();
+      rosterGate = gate;
+      const { queryClient } = renderChat();
+      const dialog = await openTrackFork();
+      fireEvent.click(dialog.getByRole('button', { name: forkTitle }));
+      await waitFor(() =>
+        expect(
+          queryClient.isFetching({ queryKey: agentQueryKeys.chatRoster(projectId, track.id) }),
+        ).toBe(1),
+      );
+
+      const presenceKey = chatQueryKeys.agentPresence(projectId);
+      const sessionsKey = chatQueryKeys.activeSessions(projectId);
+      if (change === 'replaced') {
+        online.set(worker.id, 'newer-child');
+        await act(async () => {
+          await Promise.all(
+            [presenceKey, sessionsKey].map((queryKey) => queryClient.refetchQueries({ queryKey })),
+          );
+        });
+      } else {
+        online.delete(worker.id);
+      }
+      release();
+      await dialog.findByRole('alert');
+      expect(dialog.getByRole('button', { name: 'Retry' })).toBeDisabled();
+      fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+      expect(picker()).toHaveTextContent('Main');
+      expect(
+        screen.getByRole('region', { name: 'Inline terminal for Main Agent' }),
+      ).toHaveAttribute('data-session-id', 'main-live');
+      expect(mockSidebarData.mock.calls.some(([data]) => data.selectedAgentId === worker.id)).toBe(
+        false,
+      );
+      const sessions =
+        queryClient.getQueryData<Array<{ agentId: string; id: string }>>(sessionsKey);
+      expect(sessions?.filter((s) => s.agentId === worker.id).map((s) => s.id)).toEqual(
+        change === 'replaced' ? ['newer-child'] : [],
+      );
+      expect(
+        queryClient.getQueryData<Record<string, { sessionId: string }>>(presenceKey)?.[worker.id]
+          ?.sessionId,
+      ).toBe(online.get(worker.id));
+      expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1);
+      expect(
+        await within(await openPicker()).findByRole('option', { name: /Parallel work/ }),
+      ).toBeVisible();
+    },
+  );
+
+  // Only the composed page sees the source replacement while the copy is resolving.
+  it('ignores a late track fork when Main has changed sessions', async () => {
+    const { gate, release } = held();
+    rosterGate = gate;
+    const { queryClient } = renderChat();
+    const dialog = await openTrackFork();
+    fireEvent.click(dialog.getByRole('button', { name: forkTitle }));
+    const rosterKey = agentQueryKeys.chatRoster(projectId, track.id);
+    await waitFor(() => expect(queryClient.isFetching({ queryKey: rosterKey })).toBe(1));
+    online.set(mainAgent.id, 'replacement');
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: chatQueryKeys.agentPresence(projectId) });
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await act(async () => {
+      release();
+      await rosterGate;
+    });
+    await waitFor(() => expect(queryClient.isFetching({ queryKey: rosterKey })).toBe(0));
+    expect(picker()).toHaveTextContent('Main');
+    expect(screen.getByRole('region', { name: 'Inline terminal for Main Agent' })).toHaveAttribute(
+      'data-session-id',
+      'replacement',
+    );
+  });
+
+  // The replay response controls whether Chat may attach without a new launch.
+  it('leaves a stopped track fork offline', async () => {
+    forkFailure = 'stopped';
+    renderChat();
+    const dialog = await openTrackFork();
+    fireEvent.click(dialog.getByRole('button', { name: forkTitle }));
+    await dialog.findByRole('alert');
+    expect(dialog.getByRole('button', { name: 'Retry' })).toBeDisabled();
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+    expect(picker()).toHaveTextContent('Main');
+    expect(requests.filter((r) => r.method === 'POST')).toHaveLength(1);
+  });
+
+  // ChatPage binds the selected VM and resolves Main before the picker has any tracks.
+  it('shows Main status from the project VM even without saved tracks', async () => {
+    tracks = [];
+    mainStatus = {
+      branch: 'feature/chat',
+      comparisonBranch: 'origin/develop',
+      ahead: 2,
+      behind: 0,
+      uncommittedFileCount: null,
+    };
+    renderChat();
+    const button = await screen.findByRole('button', { name: /Git details.*Commits ahead 2/ });
+    expect(button).not.toHaveTextContent(/behind|files/);
+    const read = requests.find(({ path }) => path === statusPath);
+    expect(read).toMatchObject({ method: 'GET', backend: remoteId });
+    expect(read?.params.get('projectId')).toBe(projectId);
+    fireEvent.click(button);
+    const details = within(await screen.findByRole('dialog', { name: 'Git details' }));
+    expect(details.getByText('Current branch').nextElementSibling).toHaveTextContent(
+      'feature/chat',
+    );
+    expect(details.getByText('Compared with').nextElementSibling).toHaveTextContent(
+      'origin/develop',
+    );
+    expect(details.getByText('Commits behind').nextElementSibling).toHaveTextContent('0');
+    expect(details.getByText('Uncommitted files').nextElementSibling).toHaveTextContent(
+      'Unavailable',
+    );
+  });
+
+  // Only the composed sidebar can show whether switching the keyed actions also replaced the trigger.
+  it('keeps focus on the same name-only trigger while switching between a track and Main', async () => {
+    renderChat();
+    const trigger = await within(screen.getByRole('banner')).findByRole('combobox', {
+      name: 'Track',
+    });
+    expect(
+      within(screen.getByTestId('chat-sidebar')).queryByRole('combobox', { name: 'Track' }),
+    ).toBeNull();
+    expect(trigger).toHaveTextContent(/^Main$/);
+    const more = screen.getByRole('button', { name: 'More actions' });
+    await chooseTrack(`${track.name} ${track.branch}`);
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(trigger).toHaveTextContent(/^Parallel work$/);
+    expect(screen.getByRole('button', { name: 'More actions' })).toBe(more);
+    await chooseTrack('Main');
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(trigger).toHaveTextContent(/^Main$/);
+    expect(screen.getByRole('button', { name: 'More actions' })).toBe(more);
+    fireEvent.keyDown(trigger, { key: 'p' });
+    await waitFor(() => expect(trigger).toHaveTextContent(track.name));
+  });
+
+  it('keeps recovery available when the only track failed', async () => {
+    tracks = [{ ...track, status: 'failed' }];
+    renderChat();
+    await chooseTrack(`${track.name} ${track.branch}`);
+    const controls = within(screen.getByRole('region', { name: 'Track controls' }));
+    expect(controls.getByText(track.name)).toBeVisible();
+    expect(controls.getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(screen.getByRole('heading', { name: 'All tracks (0)' })).toBeVisible();
+    expect(within(openTrackActions()).queryByRole('menuitem', { name: /Merge into/ })).toBeNull();
+  });
+
+  it('returns focus to Create track when a merge removes the last track', async () => {
+    await openLiveTrack();
+    await expandAllTracks();
+    const dialog = await openTrackDialog('Merge into develop');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Merge into develop' }));
+    await waitFor(() => expect(screen.queryByRole('combobox', { name: 'Track' })).toBeNull());
+    const footer = within(await screen.findByRole('region', { name: 'All tracks' }));
+    await waitFor(() => expect(footer.getByRole('button', { name: 'Create track' })).toHaveFocus());
+    expect(screen.getByRole('heading', { name: 'All tracks (0)' })).toBeVisible();
+    expect(sessionStorage.getItem(`chat-track:${projectId}`)).toBe('main');
+    expect(requests.find(({ path }) => path.endsWith('/merge'))?.path).toBe(
+      `/api/tracks/${track.id}/merge`,
+    );
+  });
+
+  it.each(['empty footer', 'footer', 'picker', 'online owner menu', 'offline owner button'])(
+    'creates and selects a track without starting agents from the %s',
+    async (entry) => {
+      if (entry === 'offline owner button') online.delete(mainAgent.id);
+      if (entry === 'empty footer') tracks = [];
+      renderChat();
+      if (entry === 'empty footer') {
+        await screen.findByLabelText(/Open terminal for Main Agent/);
+        expect(screen.queryByRole('combobox', { name: 'Track' })).toBeNull();
+      } else {
+        await screen.findByRole('region', { name: 'All tracks' });
+      }
+      if (entry === 'online owner menu') {
+        fireEvent.contextMenu(await screen.findByLabelText(/Open terminal for Main Agent/));
+        await screen.findByRole('menuitem', { name: 'Terminate session' });
+        fireEvent.click(screen.getByRole('menuitem', { name: 'Create track' }));
+      } else if (entry === 'offline owner button') {
+        fireEvent.click(await screen.findByText('Create track', { selector: 'button' }));
+      } else {
+        const name = entry === 'picker' ? 'Track controls' : 'All tracks';
+        const region = within(await screen.findByRole('region', { name }));
+        fireEvent.click(region.getByRole('button', { name: 'Create track' }));
+      }
+      const dialog = await screen.findByRole('dialog', { name: 'Create track' });
+      await within(dialog).findByRole('option', { name: 'Current branch (develop)' });
+      expect(within(dialog).getByLabelText('Base branch')).toHaveValue('');
+      expect(within(dialog).queryByRole('combobox', { name: 'Launch' })).toBeNull();
+      fireEvent.change(within(dialog).getByLabelText('Name'), {
+        target: { value: createdTrack.name },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Create' }));
+      await waitFor(() => expect(picker()).toHaveTextContent(createdTrack.name));
+      expect(sessionStorage.getItem(`chat-track:${projectId}`)).toBe(createdTrack.id);
+      expect(requests.some(({ path }) => path === '/api/sessions/launch')).toBe(false);
+      const create = requests.find(
+        ({ method, path }) => method === 'POST' && path === '/api/tracks',
+      );
+      expect(create?.backend).toBe(remoteId);
+      expect(create?.body).toEqual({ projectId, name: createdTrack.name });
+      expect(requests.find(({ path }) => path === '/api/git/branches')).toMatchObject({
+        backend: remoteId,
+      });
+      if (entry === 'empty footer') {
+        expect(within(screen.getByRole('banner')).getByRole('combobox', { name: 'Track' })).toBe(
+          picker(),
+        );
+        const controls = within(screen.getByRole('region', { name: 'Track controls' }));
+        expect(controls.getByText(createdTrack.name)).toBeVisible();
+        selectTrackAction('Remove track…');
+        expect(await screen.findByRole('dialog', { name: 'Remove New track?' })).toBeVisible();
+      } else {
+        expect(
+          within(await openPicker()).getByRole('option', { name: /^Parallel work/ }),
+        ).toBeInTheDocument();
+      }
+    },
+  );
+
+  async function expandAllTracks() {
+    const section = within(await screen.findByRole('region', { name: 'All tracks' }));
+    fireEvent.click(section.getByRole('button', { name: /^All tracks \(/, expanded: false }));
+    return section;
+  }
+
+  // The page connects the VM roster, sidebar selection, URL and inline terminal.
+  it.each([false, true])(
+    'switches directly to the VM track and back to Main (owner disabled: %s)',
+    async (disabled) => {
+      ownerDisabled = disabled;
+      online.set(owner.id, 'owner-live');
+      tracks = [track, createdTrack, { ...track, id: 'failed', name: 'Failed', status: 'failed' }];
+      renderChat();
+      await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+      const section = await expandAllTracks();
+      const main = section.getByRole('button', { name: /^Current track, Main,/ });
+      const row = await section.findByRole('button', {
+        name: 'Switch to Parallel work, 0 working',
+      });
+      const other = section.getByRole('button', { name: /Switch to New track/ });
+      const rows = () => section.getAllByRole('button', { name: /^(Current track,|Switch to)/ });
+      expect(rows()).toEqual([main, row, other]);
+      expect(main).toHaveAttribute('aria-current', 'true');
+      expect(other).toBeEnabled();
+      expect(
+        requests.filter(
+          ({ path, params }) => path === '/api/agents' && params.get('track') === 'all',
+        ),
+      ).toEqual([expect.objectContaining({ backend: remoteId })]);
+      fireEvent.click(row);
+      const expected = disabled ? worker : owner;
+      await screen.findByRole('region', { name: 'Inline terminal for ' + expected.name });
+      expect(picker()).toHaveTextContent(track.name);
+      expect(picker()).toHaveFocus();
+      expect(rows()).toEqual([main, row, other]);
+      expect(row).toHaveAttribute('aria-current', 'true');
+      expect(row).toBeDisabled();
+      expect(section.queryByText(mainGuest.name)).toBeNull();
+      expect(section.queryByText('Main Team')).toBeNull();
+      fireEvent.click(section.getByRole('button', { name: /Switch to Main/ }));
+      await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+      expect(picker()).toHaveTextContent(/^Main$/);
+      expect(rows()).toEqual([main, row, other]);
+      expect(main).toHaveAttribute('aria-current', 'true');
+      expect(screen.getByText(mainGuest.name)).toBeInTheDocument();
+    },
+  );
+
+  it('restores the selected worker when returning to a track and reopening Chat', async () => {
+    online.set(owner.id, 'owner-live');
+    const first = renderChat();
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+    await switchToTrack();
+    await screen.findByRole('region', { name: 'Inline terminal for Zulu Owner' });
+    fireEvent.click(screen.getByLabelText(/Open terminal for Alpha Worker/));
+    await screen.findByRole('region', { name: 'Inline terminal for Alpha Worker' });
+
+    await chooseTrack('Main');
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+    await switchToTrack();
+    await screen.findByRole('region', { name: 'Inline terminal for Alpha Worker' });
+    first.unmount();
+
+    renderChat();
+    await screen.findByRole('region', { name: 'Inline terminal for Alpha Worker' });
+    expect(picker()).toHaveTextContent(track.name);
+    expect(requests.some(({ path }) => path === '/api/sessions/launch')).toBe(false);
+  });
+
+  it('opens the Main owner beyond the first 100 agents when switching back from a track', async () => {
+    sessionStorage.setItem(`chat-track:${projectId}`, track.id);
+    for (let i = 2; i <= 101; i++) {
+      mainRoster.unshift({
+        ...mainAgent,
+        id: 'main-' + i,
+        name: 'Developer ' + i,
+        isProjectOwner: false,
+      });
+    }
+    renderChat();
+    await screen.findByLabelText(/Open terminal for Zulu Owner/);
+    const section = await expandAllTracks();
+    fireEvent.click(section.getByRole('button', { name: /Switch to Main/ }));
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+  });
+
+  it('skips the project-wide roster when the only track is still being created', async () => {
+    tracks = [{ ...track, status: 'creating' }];
+    renderChat();
+    await chooseTrack(/^Parallel work/);
+    await screen.findByText('Creating…');
+    expect(screen.getByRole('heading', { name: 'All tracks (0)' })).toBeVisible();
+    expect(requests.some(({ params }) => params.get('track') === 'all')).toBe(false);
+    expect(requests.some(({ path }) => path === '/api/tracks/epic-summary')).toBe(false);
+  });
+
+  function expectSnapshotUnavailable() {
+    expect(screen.queryByText(/^\d+ online$/)).toBeNull();
+    const menu = openTrackActions();
+    const stop = within(menu).getByRole('menuitem', { name: /^Stop/ });
+    expect(stop).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(stop);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    return menu;
+  }
+
+  // ChatPage must attach the new terminal without authorizing actions on a partial project map.
+  it('waits for complete presence after a failed read and an individual launch', async () => {
+    const second = { ...mainAgent, id: 'second', name: 'Second', isProjectOwner: false };
+    mainRoster = [{ ...mainAgent, profileId: 'studio' }, second];
+    rejectPresence = true;
+    const { queryClient } = renderChat('/chat?agent=second');
+    const presenceKey = chatQueryKeys.agentPresence(projectId);
+    await waitFor(() => expect(queryClient.getQueryState(presenceKey)?.status).toBe('error'));
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: presenceKey });
+    });
+    expect(queryClient.getQueryState(presenceKey)?.status).toBe('error');
+    rejectPresence = false;
+    const refresh = held();
+    presenceGate = refresh.gate;
+    fireEvent.click(await screen.findByRole('button', { name: 'Launch Session' }));
+    await screen.findByRole('region', { name: 'Inline terminal for Second' });
+    expect(queryClient.isFetching({ queryKey: presenceKey })).toBe(1);
+    const menu = expectSnapshotUnavailable();
+    const presets = within(menu).getByRole('menuitem', { name: 'Agent presets' });
+    expect(presets).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(presets);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    await act(async () => refresh.release());
+    await screen.findByText('2 online');
+    selectTrackAction('Agent presets');
+    fireEvent.click(await screen.findByRole('button', { name: 'Focused' }));
+    expect(
+      await screen.findByRole('dialog', { name: 'Active sessions detected' }),
+    ).toHaveTextContent(mainAgent.name);
+    expect(requests.some((r) => r.method === 'DELETE' || r.path.endsWith('/presets/apply'))).toBe(
+      false,
+    );
+  });
+
+  // Only ChatPage joins the preset choices, live sessions, confirmation and project transport.
+  it('returns focus and shows the active preset after confirming a change', async () => {
+    mainRoster = [{ ...mainAgent, profileId: 'studio' }];
+    renderChat();
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+    const trigger = screen.getByRole('button', { name: 'More actions' });
+    const posts = () => requests.filter(({ path }) => path.endsWith('/presets/apply'));
+    async function choosePreset() {
+      const item = within(openTrackActions()).getByRole('menuitem', { name: 'Agent presets' });
+      await waitFor(() => expect(item).not.toHaveAttribute('aria-disabled', 'true'));
+      fireEvent.click(item);
+      const dialog = within(await screen.findByRole('dialog', { name: 'Agent presets' }));
+      expectTerminalsLowered(true);
+      fireEvent.click(dialog.getByRole('button', { name: 'Focused' }));
+      const confirmation = await screen.findByRole('dialog', { name: 'Active sessions detected' });
+      await waitFor(() =>
+        expect(confirmation).toContainElement(document.activeElement as HTMLElement),
+      );
+      expectTerminalsLowered(true);
+      expect(posts()).toHaveLength(0);
+      return confirmation;
+    }
+    await escapeDialog(await choosePreset());
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expectTerminalsLowered(false);
+    fireEvent.click(within(await choosePreset()).getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(posts()).toEqual([
+      expect.objectContaining({
+        backend: remoteId,
+        method: 'POST',
+        body: { presetName: 'Focused' },
+      }),
+    ]);
+    selectTrackAction('Agent presets');
+    const reopened = within(await screen.findByRole('dialog', { name: 'Agent presets' }));
+    expect(await reopened.findByRole('button', { name: 'Focused Active' })).toBeVisible();
+  });
+
+  it('scopes teams, presence and batch actions while leaving Main sessions running', async () => {
+    renderChat();
+    const sidebar = screen.getByTestId('chat-sidebar');
+    await within(sidebar).findByText('Main Team');
+    expect(within(sidebar).getByText(mainGuest.name)).toBeInTheDocument();
+    const ownerRow = await switchToTrack();
+    await within(sidebar).findByText('Track Team');
+    expect(within(sidebar).queryByText('Main Team')).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText(mainGuest.name)).not.toBeInTheDocument();
+    expect(within(sidebar).getAllByLabelText(/^Open terminal for /)[0]).toBe(ownerRow);
+    const actions = openTrackActions();
+    expect(
+      within(actions)
+        .getAllByRole('menuitem')
+        .map((item) => item.textContent),
+    ).toEqual(['Merge into develop…', 'Remove track…', 'Stop 1 session…', 'Chat help']);
+    fireEvent.keyDown(actions, { key: 'Escape' });
+    fireEvent.contextMenu(ownerRow);
+    const menu = await screen.findByRole('menu');
+    expect(within(menu).queryByRole('menuitem', { name: 'Create track' })).toBeNull();
+    expect(within(menu).queryByRole('menuitem', { name: 'Disable' })).not.toBeInTheDocument();
+    expect(within(menu).queryByRole('menuitem', { name: 'Delete' })).not.toBeInTheDocument();
+    fireEvent.keyDown(menu, { key: 'Escape' });
+
+    fireEvent.click(ownerRow);
+    fireEvent.click(await screen.findByRole('button', { name: 'Launch Session' }));
+    await within(sidebar).findByText('2 online');
+    expect(
+      requests.filter(({ method, path }) => method === 'POST' && path === '/api/sessions/launch'),
+    ).toEqual([
+      expect.objectContaining({
+        backend: remoteId,
+        body: expect.objectContaining({ agentId: owner.id }),
+      }),
+    ]);
+
+    await chooseTrack('Main');
+    await within(sidebar).findByText('1 online');
+    selectTrackAction('Stop 1 session…');
+    const cancel = await screen.findByRole('dialog', { name: 'Terminate all sessions?' });
+    expect(cancel).toHaveTextContent('This will stop 1 running agent session in Main');
+    fireEvent.click(within(cancel).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'More actions' })).toHaveFocus());
+    expect(requests.some(({ method }) => method === 'DELETE')).toBe(false);
+    await switchToTrack();
+    await within(sidebar).findByText('2 online');
+    selectTrackAction('Stop all 2 sessions…');
+    const stop = await screen.findByRole('dialog', { name: 'Terminate all sessions?' });
+    expect(stop).toHaveTextContent('This will stop all 2 running agent sessions in Parallel work');
+    fireEvent.click(within(stop).getByRole('button', { name: 'Terminate All' }));
+    await waitFor(() => expect(online.size).toBe(1));
+    expect([...online]).toEqual([[mainAgent.id, 'main-live']]);
+    expect(requests.filter(({ method }) => method === 'DELETE')).toEqual([
+      expect.objectContaining({ backend: remoteId, path: `/api/sessions/${owner.id}-live` }),
+      expect.objectContaining({ backend: remoteId, path: '/api/sessions/worker-live' }),
+    ]);
+    const reads = requests.filter(({ path }) =>
+      ['/api/tracks', '/api/agents', '/api/teams', '/api/sessions/agents/presence'].includes(path),
+    );
+    expect(reads.every(({ backend: destination }) => destination === remoteId)).toBe(true);
+    expect(
+      reads.find(({ path, params }) => path === '/api/teams' && params.get('track') === track.id),
+    ).toBeDefined();
+    expect(
+      reads
+        .filter(({ path }) => path.endsWith('/presence'))
+        .every(({ params }) => !params.has('track')),
+    ).toBe(true);
+  });
+
+  it('updates the picker from track events and falls back when the selected track is removed', async () => {
+    renderChat();
+    await switchToTrack();
+    const publish = (type: string, trackId: string) => {
+      act(() => {
+        for (const [handlers] of jest.mocked(useAppSocket).mock.calls) {
+          handlers.message?.({
+            topic: `project/${projectId}/state`,
+            type,
+            payload: { trackId },
+            ts: date,
+          });
+        }
+      });
+    };
+    tracks = [track, createdTrack];
+    publish('track.created', createdTrack.id);
+    const list = await openPicker();
+    await within(list).findByRole('option', { name: /^New track/ });
+    tracks = [{ ...track, name: 'Renamed track', ahead: 3 }, createdTrack];
+    publish('track.updated', track.id);
+    const renamed = await within(list).findByRole('option', { name: /^Renamed track/ });
+    fireEvent.keyDown(renamed, { key: 'Escape' });
+    await waitFor(() => expect(picker()).toHaveTextContent('Renamed track'));
+    fireEvent.click(screen.getByRole('button', { name: /Git details.*Commits ahead 3/ }));
+    const details = await screen.findByRole('dialog', { name: 'Git details' });
+    tracks = [createdTrack];
+    publish('track.removed', track.id);
+    await waitFor(() => expect(picker()).toHaveTextContent(/^Main$/));
+    expect(details).not.toBeInTheDocument();
+    await waitFor(() => expectTerminalsLowered(false));
+    const remaining = await openPicker();
+    expect(within(remaining).queryByRole('option', { name: /^Renamed track/ })).toBeNull();
+    tracks = [];
+    publish('track.removed', createdTrack.id);
+    await waitFor(() => expect(remaining).not.toBeInTheDocument());
+    expect(screen.queryByRole('combobox', { name: 'Track' })).toBeNull();
+    await waitFor(() => expectTerminalsLowered(false));
+  });
+
+  async function openLiveTrack() {
+    online.set(owner.id, 'owner-live');
+    renderChat();
+    const row = await switchToTrack();
+    fireEvent.click(row);
+    await screen.findByRole('region', { name: 'Inline terminal for Zulu Owner' });
+  }
+
+  async function escapeDialog(dialog: HTMLElement) {
+    appSocketEmitMock.mockClear();
+    fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(appSocketEmitMock).not.toHaveBeenCalledWith('terminal:input', expect.anything());
+    expect(appSocketEmitMock).not.toHaveBeenCalledWith('terminal:focus', expect.anything());
+  }
+
+  // The connected page owns transport routing, document capture and terminal window stacking.
+  it.each(['Epic status key', 'Show parent epics for Parallel work'])(
+    'keeps %s above the live terminal and returns focus on Escape',
+    async (name) => {
+      renderChat();
+      await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+      const section = await screen.findByRole('region', { name: 'All tracks' });
+      await expandAllTracks();
+      await within(section).findByRole('button', { name: 'Show parent epics for Parallel work' });
+      const reads = requests.filter(({ path }) => path === '/api/tracks/epic-summary');
+      expect(reads).toEqual([expect.objectContaining({ method: 'GET', backend: remoteId })]);
+      expect(reads[0].params.toString()).toBe(`projectId=${projectId}`);
+      const trigger = within(section).getByRole('button', { name });
+      trigger.focus();
+      fireEvent.click(trigger);
+      const dialog = await screen.findByRole('dialog');
+      expect(section).not.toContainElement(dialog);
+      await waitFor(() => expect(dialog).toContainElement(document.activeElement as HTMLElement));
+      expect(picker()).toHaveTextContent(/^Main$/);
+      expectTerminalsLowered(true);
+      await escapeDialog(dialog);
+      await waitFor(() => expect(trigger).toHaveFocus());
+      expectTerminalsLowered(false);
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(appSocketEmitMock).toHaveBeenCalledWith('terminal:input', {
+        sessionId: 'main-live',
+        data: '\x1b',
+      });
+    },
+  );
+
+  // The page owns both document capture and terminal window stacking.
+  it('keeps the terminal lowered when Escape dismisses a tooltip above track details', async () => {
+    await openLiveTrack();
+    fireEvent.click(screen.getByRole('button', { name: /Git details/ }));
+    const details = await screen.findByRole('dialog', { name: 'Git details' });
+    fireEvent.pointerMove(
+      within(screen.getByRole('region', { name: 'Track controls' })).getByRole('button', {
+        name: 'Create track',
+      }),
+    );
+    await escapeDialog(await screen.findByRole('tooltip'));
+    expect(details).toBeInTheDocument();
+    expectTerminalsLowered(true);
+    await escapeDialog(details);
+    expectTerminalsLowered(false);
+  });
+
+  async function openTrackDialog(
+    name: string | RegExp,
+    confirm?: { result: string; keepTrack?: boolean },
+  ) {
+    const controls = within(screen.getByRole('region', { name: 'Track controls' }));
+    if (name === 'Remove') selectTrackAction('Remove track…');
+    else if (name === 'Merge into develop') selectTrackAction('Merge into develop…');
+    else fireEvent.click(controls.getByRole('button', { name }));
+    const dialog = await screen.findByRole('dialog');
+    if (confirm) {
+      if (confirm.keepTrack) fireEvent.click(within(dialog).getByRole('checkbox'));
+      fireEvent.click(within(dialog).getByRole('button', { name }));
+      await within(dialog).findByText(confirm.result);
+    }
+    return dialog;
+  }
+
+  it.each([
+    { surface: 'picker', open: openPicker },
+    { surface: 'actions', returnsToActions: true, open: openTrackActions },
+    {
+      surface: 'stop',
+      returnsToActions: true,
+      open: async () => {
+        selectTrackAction('Stop all 2 sessions…');
+        return screen.findByRole('dialog', { name: 'Terminate all sessions?' });
+      },
+    },
+    {
+      surface: 'help',
+      returnsToActions: true,
+      open: async () => {
+        selectTrackAction('Chat help');
+        expect(JSON.parse(localStorage.getItem('devchain:docs-viewed')!)).toMatchObject({
+          chat: true,
+        });
+        return screen.findByRole('dialog');
+      },
+    },
+    { surface: 'details', open: () => openTrackDialog(/Git details/) },
+    { surface: 'create', open: () => openTrackDialog('Create track') },
+    {
+      surface: 'tooltip',
+      open: () => {
+        const footer = within(screen.getByRole('region', { name: 'All tracks' }));
+        fireEvent.focus(footer.getByRole('button', { name: 'Create track' }));
+        return screen.findByRole('tooltip');
+      },
+    },
+    { surface: 'merge', returnsToActions: true, open: () => openTrackDialog('Merge into develop') },
+    {
+      surface: 'merge outcome',
+      returnsToActions: true,
+      open: () =>
+        openTrackDialog('Merge into develop', { result: 'Merged into develop.', keepTrack: true }),
+    },
+    { surface: 'remove', returnsToActions: true, open: () => openTrackDialog('Remove') },
+    {
+      surface: 'discard',
+      returnsToActions: true,
+      open: () => openTrackDialog('Remove', { result: 'edit.ts' }),
+    },
+  ])(
+    'keeps Escape in the $surface surface above the live terminal',
+    async ({ returnsToActions, open }) => {
+      await openLiveTrack();
+      const dialog = await open();
+      expectTerminalsLowered(true);
+      await escapeDialog(dialog);
+      if (returnsToActions) {
+        await waitFor(() =>
+          expect(screen.getByRole('button', { name: 'More actions' })).toHaveFocus(),
+        );
+      }
+      expectTerminalsLowered(false);
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(appSocketEmitMock).toHaveBeenCalledWith('terminal:input', {
+        sessionId: 'owner-live',
+        data: '\x1b',
+      });
+    },
+  );
+
+  it.each([
+    ['Terminate session', 'Terminate session?'],
+    ['Clone', 'Clone agent'],
+  ])('keeps Escape in the %s confirmation', async (action, name) => {
+    renderChat();
+    const row = await screen.findByLabelText(/Open terminal for Main Agent/);
+    fireEvent.click(row);
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+    fireEvent.contextMenu(row);
+    fireEvent.click(await screen.findByRole('menuitem', { name: action }));
+    await escapeDialog(await screen.findByRole('dialog', { name }));
+  });
+
+  it('returns to Main after merge removal without waiting for a socket event', async () => {
+    tracks = [track, createdTrack];
+    await openLiveTrack();
+    selectTrackAction('Merge into develop…');
+    expectTerminalsLowered(true);
+    const dialog = screen.getByRole('dialog', { name: 'Merge into develop' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Merge into develop' }));
+    await waitFor(() => expect(picker()).toHaveTextContent(/^Main$/));
+    await waitFor(() =>
+      expect(requests.filter(({ path }) => path === '/api/tracks/epic-summary')).toHaveLength(2),
+    );
+    const list = await openPicker();
+    expect(within(list).queryByRole('option', { name: /^Parallel work/ })).toBeNull();
+    await escapeDialog(list);
+    expectTerminalsLowered(false);
+    fireEvent.click(await screen.findByLabelText(/Open terminal for Main Agent/));
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+    appSocketEmitMock.mockClear();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(appSocketEmitMock).toHaveBeenCalledWith('terminal:input', {
+      sessionId: 'main-live',
+      data: '\x1b',
+    });
+    expect(requests.find(({ path }) => path.endsWith('/merge'))).toMatchObject({
+      backend: remoteId,
+      method: 'POST',
+      body: { projectId, expectedHead: track.headSha, removeAfterMerge: true },
+    });
+    await expandAllTracks();
+    fireEvent.click(screen.getByRole('button', { name: /Switch to New track/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Show parent epics for Main' }));
+    const preview = await screen.findByRole('dialog', { name: 'Main parent epics' });
+    expect(preview).toHaveTextContent('Review search');
+    expect(preview).toHaveTextContent('Unassigned');
+  });
+
+  it('uses the project backend and its MCP endpoint for Main launch repair', async () => {
+    online.delete(mainAgent.id);
+    rejectLaunch = true;
+    renderChat();
+    await waitFor(() => {
+      const preflight = requests.find(({ path }) => path === '/api/preflight');
+      expect(preflight?.backend).toBe(remoteId);
+      expect(preflight?.params.toString()).toBe(`projectId=${projectId}`);
+    });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Launch Session' }));
+    const repair = await screen.findByRole('dialog', { name: 'Manual MCP Configuration Required' });
+    expect(within(repair).getByText(/claude mcp add .*127.0.0.1:3800/)).toBeInTheDocument();
+
+    rejectLaunch = false;
+    const requestCount = requests.length;
+    fireEvent.click(within(repair).getByRole('button', { name: 'Verify Configuration' }));
+    await waitFor(() => expect(online.get(mainAgent.id)).toBe(`${mainAgent.id}-live`));
+    const verify = requests.slice(requestCount).filter(({ path }) => path === '/api/preflight');
+    expect(verify.length).toBeGreaterThan(0);
+    for (const request of verify) {
+      expect(request.backend).toBe(remoteId);
+      expect(request.params.toString()).toBe(`projectId=${projectId}`);
+    }
+  });
+
+  it('preserves the sidebar data bundle through an unchanged presence refresh', async () => {
+    const { queryClient } = renderChat();
+    await screen.findByText('Main Team');
+    await waitFor(() => {
+      expect(mockSidebarData.mock.lastCall?.[0].selectedAgentId).toBe(mainAgent.id);
+    });
+    const presenceKey = chatQueryKeys.agentPresence(projectId);
+    const data = mockSidebarData.mock.lastCall?.[0];
+    const presenceCount = queryClient.getQueryState(presenceKey)?.dataUpdateCount ?? 0;
+    mockSidebarData.mockClear();
+
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: presenceKey, exact: true });
+    });
+    expect(queryClient.getQueryState(presenceKey)?.dataUpdateCount).toBe(presenceCount + 1);
+    expect(queryClient.getQueryState(presenceKey)?.data).toEqual({
+      [mainAgent.id]: { online: true, sessionId: 'main-live', activityState: 'idle' },
+      [worker.id]: { online: true, sessionId: 'worker-live', activityState: 'idle' },
+    });
+    // Force a parent render after the refresh so this also checks the memoized bundle.
+    await act(async () => {
+      queryClient.setQueryData(chatQueryKeys.preflight(projectId, 'main'), { providers: [] });
+    });
+    await waitFor(() => expect(mockSidebarData).toHaveBeenCalled());
+    for (const [bundle] of mockSidebarData.mock.calls) expect(bundle).toBe(data);
+  });
+
+  it.each([
+    [worker.id, worker.name],
+    ['removed-agent', owner.name],
+  ])('checks URL agent %s only after the saved track loads', async (agentId, expectedName) => {
+    sessionStorage.setItem(`chat-track:${projectId}`, track.id);
+    online.set(owner.id, 'owner-live');
+    let release!: () => void;
+    trackListGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { queryClient } = renderChat(`/chat?agent=${agentId}`);
+    await waitFor(() =>
+      expect(queryClient.getQueryState(agentQueryKeys.chatRoster(projectId))?.status).toBe(
+        'success',
+      ),
+    );
+    expect(screen.getByText('Loading track…')).toBeInTheDocument();
+    expect(requests.some(({ path }) => path === statusPath)).toBe(false);
+    release();
+    await screen.findByRole('region', { name: `Inline terminal for ${expectedName}` });
+    expect(picker()).toHaveTextContent(track.name);
+    expect(requests.some(({ path }) => path === statusPath)).toBe(false);
+  });
+
+  it('keeps the URL agent when the saved track list fails', async () => {
+    sessionStorage.setItem(`chat-track:${projectId}`, track.id);
+    rejectTrackList = true;
+    const { queryClient } = renderChat(`/chat?agent=${worker.id}`);
+    await screen.findByText('Unable to load tracks.');
+    await screen.findByLabelText(/Open terminal for Main Agent/);
+    expect(mockSidebarData.mock.lastCall?.[0].selectedAgentId).toBe(worker.id);
+    expect(sessionStorage.getItem(`chat-track:${projectId}`)).toBe(track.id);
+    expect(requests.some(({ path }) => path === statusPath)).toBe(false);
+    await screen.findByLabelText(/Open terminal for Main Agent .*online/);
+    expect(screen.queryByText(/^\d+ online$/)).toBeNull();
+    const menu = openTrackActions();
+    for (const name of ['Stop all sessions…', 'Agent presets']) {
+      const item = within(menu).getByRole('menuitem', { name });
+      expect(item).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(item);
+    }
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(
+      requests.some(({ method, path }) => method === 'DELETE' || path.endsWith('/presets')),
+    ).toBe(false);
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    rejectTrackList = false;
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: tracksQueryKeys.list(projectId) });
+    });
+    await screen.findByRole('region', { name: 'Inline terminal for Alpha Worker' });
+  });
+
+  it('falls back to Main when the saved track no longer exists', async () => {
+    sessionStorage.setItem(`chat-track:${projectId}`, 'deleted-track');
+    renderChat(`/chat?agent=${worker.id}`);
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+    expect(picker()).toHaveTextContent(/^Main$/);
+    expect(sessionStorage.getItem(`chat-track:${projectId}`)).toBe('main');
+  });
+
+  function controls() {
+    return mockSidebarData.mock.lastCall![1];
+  }
+
+  // Only the page can verify the URL selection while the new scoped request is pending.
+  it('waits for the selected track roster before choosing the owner', async () => {
+    let release!: () => void;
+    rosterGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    online.set(owner.id, 'owner-live');
+    const { queryClient } = renderChat();
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+    await expandAllTracks();
+    fireEvent.click(await screen.findByRole('button', { name: /Switch to Parallel work/ }));
+    const rosterKey = agentQueryKeys.chatRoster(projectId, track.id);
+    await waitFor(() => expect(queryClient.isFetching({ queryKey: rosterKey })).toBe(1));
+    expect(picker()).toHaveTextContent(track.name);
+    expect(mockSidebarData.mock.lastCall?.[0].selectedAgentId).toBe(mainAgent.id);
+    release();
+    await screen.findByRole('region', { name: 'Inline terminal for Zulu Owner' });
+  });
+
+  async function changeConfig(agent: typeof mainAgent) {
+    const row = await screen.findByLabelText(
+      new RegExp(`Open terminal for ${agent.name} .*online`),
+    );
+    await act(async () => {
+      await controls().onSwitchConfig(agent.id, 'new-config');
+    });
+    expect(row.querySelector('svg.text-status-warn')).not.toBeNull();
+  }
+
+  async function stopBatch(count: number) {
+    await screen.findByText(`${count} online`);
+    selectTrackAction(count === 1 ? 'Stop 1 session…' : `Stop all ${count} sessions…`);
+    const dialog = await screen.findByRole('dialog', { name: 'Terminate all sessions?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Terminate All' }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  }
+
+  it('keeps the Main restart warning after stopping a track batch', async () => {
+    renderChat();
+    await changeConfig(mainAgent);
+    await switchToTrack();
+    await stopBatch(1);
+    expect(online.has(worker.id)).toBe(false);
+    await chooseTrack('Main');
+    const row = await screen.findByLabelText(/Open terminal for Main Agent .*online/);
+    expect(row.querySelector('svg.text-status-warn')).not.toBeNull();
+  });
+
+  // The dialog, result toast and per-agent restart cleanup share the page's batch completion.
+  it.each(['presence', 'sessions'])(
+    'finishes a mixed batch while the %s refresh is pending',
+    async (delayed) => {
+      online.set(owner.id, 'owner-live');
+      failedAgentId = worker.id;
+      const { queryClient } = renderChat();
+      await switchToTrack();
+      await changeConfig(owner);
+      await changeConfig(worker);
+      const presenceKey = chatQueryKeys.agentPresence(projectId);
+      const earlier = held();
+      const refresh = held();
+      if (delayed === 'presence') {
+        presenceGate = earlier.gate;
+        void queryClient.refetchQueries({ queryKey: presenceKey });
+        presenceGate = refresh.gate;
+        rejectPresence = true;
+      } else {
+        sessionsGate = refresh.gate;
+      }
+      await stopBatch(2);
+      expect(online.has(owner.id)).toBe(false);
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ description: '1 stopped, 1 failed.', variant: 'destructive' }),
+      );
+      expect(controls().pendingRestartAgentIds).toEqual(new Set([restartKeyForMain(worker.id)]));
+      if (delayed === 'presence') {
+        await act(async () => earlier.release());
+        expect(queryClient.isFetching({ queryKey: presenceKey })).toBe(1);
+        const menu = expectSnapshotUnavailable();
+        await act(async () => refresh.release());
+        await waitFor(() => expect(queryClient.getQueryState(presenceKey)?.status).toBe('error'));
+        expect(within(menu).getByRole('menuitem', { name: /^Stop/ })).toHaveAttribute(
+          'aria-disabled',
+          'true',
+        );
+        fireEvent.keyDown(menu, { key: 'Escape' });
+        rejectPresence = false;
+        await act(async () => {
+          await queryClient.refetchQueries({ queryKey: presenceKey });
+        });
+      } else {
+        expect(queryClient.isFetching({ queryKey: chatQueryKeys.activeSessions(projectId) })).toBe(
+          1,
+        );
+      }
+      failedAgentId = null;
+      await stopBatch(1);
+      refresh.release();
+      expect(controls().pendingRestartAgentIds.size).toBe(0);
+      expect(
+        requests
+          .filter(({ method }) => method === 'DELETE')
+          .map(({ params }) => params.get('expectedAgentId')),
+      ).toEqual([owner.id, worker.id, worker.id]);
+    },
+  );
+
+  // Real structural sharing can retain the exact map object when a new full read matches a restart.
+  it('requires a fresh identical response after a restart interrupts the post-Stop read', async () => {
+    failedAgentId = mainAgent.id;
+    const { queryClient } = renderChat();
+    await screen.findByRole('region', { name: 'Inline terminal for Main Agent' });
+    const interrupted = held();
+    presenceGate = interrupted.gate;
+    await stopBatch(1);
+    const fresh = held();
+    presenceGate = fresh.gate;
+    failedAgentId = null;
+    fireEvent.click(
+      within(screen.getByRole('group', { name: 'Session actions' })).getByRole('button', {
+        name: 'Restart',
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole('region', { name: 'Inline terminal for Main Agent' }),
+      ).toHaveAttribute('data-session-id', 'main-restarted'),
+    );
+    const key = chatQueryKeys.agentPresence(projectId);
+    const primed = queryClient.getQueryData(key);
+    await act(async () => interrupted.release());
+    const menu = expectSnapshotUnavailable();
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    await act(async () => fresh.release());
+    await screen.findByText('1 online');
+    expect(queryClient.getQueryData(key)).toBe(primed);
+    expect(
+      within(openTrackActions()).getByRole('menuitem', { name: 'Stop 1 session…' }),
+    ).not.toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it.each(['Stop', 'Restart'])(
+    'keeps the restart warning until a single %s succeeds',
+    async (action) => {
+      renderChat();
+      await changeConfig(mainAgent);
+      async function submit() {
+        const actions = await screen.findByRole('group', { name: 'Session actions' });
+        fireEvent.click(within(actions).getByRole('button', { name: action }));
+        if (action === 'Stop') {
+          const dialog = await screen.findByRole('dialog', { name: 'Terminate session?' });
+          fireEvent.click(within(dialog).getByRole('button', { name: 'Terminate' }));
+        }
+      }
+      failedAgentId = mainAgent.id;
+      await submit();
+      await waitFor(() =>
+        expect(toastSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            title: action === 'Stop' ? 'Terminate failed' : 'Restart failed',
+          }),
+        ),
+      );
+      expect(controls().pendingRestartAgentIds).toEqual(new Set([restartKeyForMain(mainAgent.id)]));
+      failedAgentId = null;
+      await submit();
+      await waitFor(() => expect(controls().pendingRestartAgentIds.size).toBe(0));
+    },
+  );
+
+  it('restores a tab selection and verifies MCP in the track checkout on the VM', async () => {
+    rejectLaunch = true;
+    const chat = renderChat();
+    await switchToTrack();
+    chat.unmount();
+    renderChat();
+    await waitFor(() => expect(picker()).toHaveTextContent(track.name));
+    const launch = await screen.findByRole('button', { name: 'Launch Session' });
+    expect(screen.queryByText('Create track', { selector: 'button' })).toBeNull();
+    fireEvent.click(launch);
+    const repair = await screen.findByRole('dialog', { name: 'Manual MCP Configuration Required' });
+    expect(within(repair).getByText(track.name)).toBeInTheDocument();
+    expect(within(repair).getByText(`Project ${projectId}`)).toBeInTheDocument();
+    expect(within(repair).getByText(track.checkoutPath)).toBeInTheDocument();
+    expect(within(repair).getByText(/claude mcp add .*127.0.0.1:3800/)).toBeInTheDocument();
+
+    rejectLaunch = false;
+    const requestCount = requests.length;
+    fireEvent.click(within(repair).getByRole('button', { name: 'Verify Configuration' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    const verify = requests
+      .slice(requestCount)
+      .find(({ path, params }) => path === '/api/preflight' && params.get('trackId') === track.id);
+    expect(verify).toMatchObject({ backend: remoteId });
+    expect(verify?.params.get('projectId')).toBe(projectId);
+    expect(verify?.params.has('projectPath')).toBe(false);
+    await waitFor(() => expect(online.get(owner.id)).toBe(`${owner.id}-live`));
   });
 });

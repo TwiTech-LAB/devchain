@@ -157,7 +157,7 @@ export interface ActionContext {
   storage: AgentProfileStorage &
     AgentStorage &
     StatusStorage &
-    Pick<StorageService, 'listProjectEpics'>;
+    Pick<StorageService, 'listProjectEpics' | 'getEpic' | 'getTrack'>;
 
   /** Teams facade for team-aware operations */
   teamsService: TeamsService;
@@ -167,6 +167,7 @@ export interface ActionContext {
 
   /** ID of the agent associated with the session (may be null) */
   agentId: string | null;
+  trackId?: string | null;
 
   /** ID of the project */
   projectId: string;
@@ -188,6 +189,10 @@ export interface ActionContext {
 // ACTION RESULT
 // ============================================
 
+/** Why an action intentionally changed nothing. */
+export const ACTION_SKIP_REASONS = ['epic_status', 'busy'] as const;
+export type ActionSkipReason = (typeof ACTION_SKIP_REASONS)[number];
+
 /**
  * Result of action execution.
  */
@@ -206,6 +211,12 @@ export interface ActionResult {
 
   /** Whether subscriber-level automatic retry may run after a failure */
   retryable?: boolean;
+
+  /** Set only on an intentional skip; success stays true and nothing changed */
+  skipReason?: ActionSkipReason;
+
+  /** With skipReason: blocking epics for epic_status, non-idle target sessions for busy */
+  skipCount?: number;
 }
 
 // ============================================

@@ -364,16 +364,17 @@ export function useAgentAdminActions({
     },
   });
 
+  const { mutate: createTeamAgent } = createTeamAgentMutation;
   const handleAddTeamAgent = useCallback(
     (payload: QuickAddPayload) => {
-      createTeamAgentMutation.mutate({
+      createTeamAgent({
         teamId: payload.teamId,
         teamName: payload.teamName,
         providerConfigId: payload.providerConfigId,
         name: payload.computedName,
       });
     },
-    [createTeamAgentMutation],
+    [createTeamAgent],
   );
 
   return {

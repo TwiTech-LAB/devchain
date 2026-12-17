@@ -13,8 +13,18 @@ import {
 import { GIT_SHIM_BIN, GIT_SHIM_ON_VM } from '../../../../common/git-shim-paths';
 import { ValidationError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
+import { beforePrompt } from '../../../providers/adapters/fork-destination';
+import {
+  assertTrackMcpVersion,
+  requireTrackLaunch,
+  trackMcpUnavailable,
+} from '../../../providers/adapters/track-mcp';
+import { McpRegistrationPort } from '../../../providers/services/mcp-registration/mcp-registration.port';
 import { isHookCapable } from '../../../providers/adapters/capabilities';
-import type { ProviderSessionTranscript } from '../../../providers/adapters/capabilities/session-fork.capability';
+import type {
+  ProviderSessionTranscript,
+  SessionForkLaunchResult,
+} from '../../../providers/adapters/capabilities/session-fork.capability';
 import { ProviderPluginPolicyService } from '../../../providers/services/provider-plugin-policy.service';
 import { ProviderCliVersionProbe } from '../../../providers/services/provider-cli-version-probe.service';
 import { ClaudeLaunchSettingsMaterializerService } from '../../../runtime-context-capture/claude-launch-settings-materializer.service';
@@ -159,6 +169,7 @@ export class ProviderRuntimePreparationService {
     @Inject(ProviderCliVersionProbe)
     private readonly cliVersionProbe: ProviderCliVersionProbe | null = null,
     @Optional() @Inject(DEVCHAIN_CLI_PATH) private readonly cliPath: string | null = null,
+    @Optional() private readonly registration?: McpRegistrationPort,
   ) {
     this.artifactOwners = [claudeLaunchSettings, codexPluginProfiles];
   }
@@ -187,8 +198,18 @@ export class ProviderRuntimePreparationService {
 
   async createPlan(input: ProviderRuntimePlanInput): Promise<ProviderRuntimePlan> {
     const profileOptionArgs = Object.freeze(parseProfileOptions(input.profileOptions));
+    if (input.mode === 'fork' && input.sourceProjectPath !== undefined && !input.forkTrackId) {
+      throw trackMcpUnavailable('A cross-worktree fork requires a bound destination track.');
+    }
+    const trackMcp = input.forkTrackId
+      ? requireTrackLaunch(input.adapter, profileOptionArgs)
+      : undefined;
     const effectiveModel =
-      input.agentModelOverride ?? input.configModel ?? extractModelFromArgs([...profileOptionArgs]);
+      input.agentModelOverride ??
+      input.configModel ??
+      extractModelFromArgs(
+        input.forkTrackId ? beforePrompt([...profileOptionArgs]) : [...profileOptionArgs],
+      );
     const effectiveEffort = input.agentEffortOverride ?? input.configEffort ?? null;
     const pluginPolicy = await this.providerPluginPolicy.resolveAll(
       input.projectId,
@@ -204,6 +225,7 @@ export class ProviderRuntimePreparationService {
       owner.assertNoPolicyConflict(profileOptionArgs, pluginPolicy.length > 0);
     }
     const cliVersion = await this.resolveCliVersion(input, providerName);
+    assertTrackMcpVersion(trackMcp, cliVersion);
 
     const environment = getEnvConfig();
     const { runtimeRoot, gitShimBin, cliBin } =
@@ -221,7 +243,7 @@ export class ProviderRuntimePreparationService {
       initialPrompt: input.initialPrompt,
       providerSessionId: input.providerSessionId,
       adapter: input.adapter,
-      profileOptions: input.profileOptions,
+      profileOptions: profileOptionArgs,
       modelOverride: effectiveModel,
       effortOverride: effectiveEffort,
       providerBinPath: input.providerBinPath,
@@ -232,11 +254,15 @@ export class ProviderRuntimePreparationService {
       gitShimBin,
       cliBin,
       sessionIdentity,
+      forkTrackId: input.forkTrackId,
+      projectRootPath: input.projectRootPath,
       hookContext: isHookCapable(input.adapter)
         ? Object.freeze({
             ...sessionIdentity,
             tmuxSessionName: input.tmuxSessionName,
-            ...(input.mode === 'fork' && { sessionStartSource: 'fork' as const }),
+            ...((input.mode === 'fork' || (input.mode === 'restore' && input.forkTrackId)) && {
+              sessionStartSource: 'fork' as const,
+            }),
           })
         : undefined,
     });
@@ -246,37 +272,58 @@ export class ProviderRuntimePreparationService {
     let commitBoundTranscript: (() => Promise<void>) | undefined;
     let config: LaunchConfig;
     if (input.mode === 'fork') {
+      const { sessionId, sourceProjectPath } = input;
       const options = resolveLaunchOptions(baseInput);
       if (input.admitCopy) await input.admitCopy();
-      const result = await input.adapter.prepareForkLaunch({
+      const launch = {
         ...input.savePoint,
         projectId: input.projectId,
-        projectPath: input.projectRootPath,
+        projectPath: sourceProjectPath ?? input.projectRootPath,
+        trackCheckoutPath: input.forkTrackId ? input.projectRootPath : undefined,
+        ...(sourceProjectPath !== undefined && { destinationPath: input.projectRootPath }),
         providerBinPath: input.providerBinPath,
-        sessionId: input.sessionId,
+        sessionId,
         cliVersion,
         profileOptionArgs: options.profileOptionArgs,
         env: options.env,
         helperEnv: input.helperEnv,
-      });
+      };
+      let result: SessionForkLaunchResult;
+      if (input.resumeBoundFork) {
+        const { adapter } = input;
+        if (!input.forkTrackId || !adapter.buildForkResumeArgs) {
+          throw new ValidationError('This provider cannot resume a bound track fork.');
+        }
+        result = {
+          ...input.savePoint,
+          ...adapter.buildForkResumeArgs(launch, launch.providerSessionId, input.projectRootPath),
+        };
+      } else {
+        result = await input.adapter.prepareForkLaunch(launch);
+      }
       fork = Object.freeze({
         providerSessionId: result.providerSessionId,
         transcriptPath: result.transcriptPath,
       });
-      const logFailure = (action: (() => Promise<void>) | undefined, message: string) =>
-        action &&
-        (async () => {
+      // A retry can still need the copy after launch fails. Only the first bind decision owns cleanup.
+      let settled = false;
+      const onBindingDecision = (action: (() => Promise<void>) | undefined, message: string) => {
+        if (!action && sourceProjectPath === undefined) return undefined;
+        return async () => {
+          if (settled) return;
+          settled = true;
           try {
-            await action();
+            await action?.();
           } catch (error: unknown) {
-            logger.warn({ sessionId: input.sessionId, error }, message);
+            logger.warn({ sessionId, error }, message);
           }
-        });
-      discardUnboundTranscript = logFailure(
+        };
+      };
+      discardUnboundTranscript = onBindingDecision(
         result.discardUnboundTranscript,
         'Failed to discard unbound fork transcript',
       );
-      commitBoundTranscript = logFailure(
+      commitBoundTranscript = onBindingDecision(
         result.commitBoundTranscript,
         'Failed to commit bound fork transcript',
       );
@@ -382,12 +429,38 @@ export class ProviderRuntimePreparationService {
           config = { ...config, commandArgs: handle.wrapCommand(config) };
         }
       }
+      if (
+        state.baseInput.forkTrackId &&
+        state.baseInput.adapter.trackMcp?.registration === 'relay'
+      ) {
+        const listed = await this.registration?.list(state.provider, {
+          cwd: state.projectRootPath,
+          env: { ...state.baseInput.providerEnv, ...state.baseInput.configEnv },
+          requireSessionRelay: true,
+        });
+        if (
+          !listed?.success ||
+          !listed.entries.some(
+            (entry) =>
+              entry.alias === 'devchain' &&
+              entry.transport === 'stdio' &&
+              entry.endpoint === state.baseInput.sessionIdentity?.apiUrl + '/mcp',
+          )
+        ) {
+          throw trackMcpUnavailable('The session MCP relay is missing or changed after preflight.');
+        }
+      }
       const finalConfig = this.freezeConfig(config);
       if (state.baseInput.cliBin && this.cliPath) {
         await writeDevchainCliLauncher(state.baseInput.cliBin, this.cliPath);
       }
       launchScript = launchScriptPath(state.runtimeRoot);
-      await writeLaunchScript(launchScript, finalConfig.commandArgs, finalConfig.pathPrependDirs);
+      await writeLaunchScript(
+        launchScript,
+        finalConfig.commandArgs,
+        finalConfig.pathPrependDirs,
+        state.baseInput.forkTrackId ? state.projectRootPath : undefined,
+      );
 
       return Object.freeze({
         config: finalConfig,
@@ -543,10 +616,14 @@ export class ProviderRuntimePreparationService {
 
     return this.freezeConfig(
       resolveLaunchConfig(
-        { ...state.baseInput, providerOptionArgs, runtimeEnv },
-        state.mode === 'fork'
-          ? { argv: state.baseConfig.argv, env: state.forkLaunchEnv }
-          : undefined,
+        {
+          ...state.baseInput,
+          providerOptionArgs,
+          runtimeEnv,
+          ...(state.fork &&
+            state.baseInput.forkTrackId && { providerSessionId: state.fork.providerSessionId }),
+        },
+        state.fork ? { argv: state.baseConfig.argv, env: state.forkLaunchEnv } : undefined,
       ),
     );
   }

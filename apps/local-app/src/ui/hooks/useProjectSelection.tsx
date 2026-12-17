@@ -8,6 +8,8 @@ import {
   useRef,
   useState,
 } from 'react';
+import { useInRouterContext } from 'react-router-dom';
+import { readProjectSelector, TrackRouteOwner } from './useTrackRoute';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { HOME_BACKEND, apiFetch } from '@/ui/lib/api-transport';
 import { projectsQueryKeys } from '@/ui/pages/projects/lib/project-query-keys';
@@ -74,6 +76,7 @@ interface ProjectSelectionContextValue {
   setSelectedWorkspaceId: (workspaceId: string) => void;
   projects: ProjectWithStats[];
   projectsLoading: boolean;
+  projectsRefreshing: boolean;
   projectsError: boolean;
   refetchProjects: () => Promise<void>;
   selectedProjectId?: string;
@@ -142,15 +145,19 @@ async function fetchProjectDetail(
   selector: { id?: string; path?: string },
   signal?: AbortSignal,
 ): Promise<ProjectWithStats> {
-  const urls = [
-    selector.id ? `/api/projects/${encodeURIComponent(selector.id)}` : undefined,
-    selector.path ? `/api/projects/by-path?path=${encodeURIComponent(selector.path)}` : undefined,
-  ].filter((url): url is string => Boolean(url));
-
-  for (const url of urls) {
+  async function lookup(url: string) {
     const response = await apiFetch(url, { signal }, { backend: HOME_BACKEND });
-    if (response.ok) return response.json() as Promise<ProjectWithStats>;
     if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    return response.ok ? ((await response.json()) as ProjectWithStats) : null;
+  }
+
+  if (selector.id) {
+    const project = await lookup(`/api/projects/${encodeURIComponent(selector.id)}`);
+    if (project?.id === selector.id) return project;
+  }
+  if (selector.path) {
+    const project = await lookup(`/api/projects/by-path?path=${encodeURIComponent(selector.path)}`);
+    if (project?.rootPath === selector.path) return project;
   }
 
   throw new Error('Failed to resolve project selection');
@@ -229,14 +236,6 @@ function persistSelectedProject(workspaceId: string, projectId?: string): void {
   writeProjectSelectionMap(window.localStorage, localSelections);
 }
 
-function readUrlProjectSelector(): { id?: string; path?: string } | null {
-  if (typeof window === 'undefined') return null;
-  const params = new URLSearchParams(window.location.search || '');
-  const id = params.get('projectId')?.trim() || undefined;
-  const path = params.get('projectPath')?.trim() || undefined;
-  return id || path ? { id, path } : null;
-}
-
 export function ProjectSelectionProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [selectedWorkspaceId, setSelectedWorkspaceIdState] = useState<string | undefined>(
@@ -245,8 +244,16 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
   const [selectedProjectsByWorkspace, setSelectedProjectsByWorkspace] =
     useState<ProjectSelectionsByWorkspace>(readSelectedProjectsByWorkspace);
   const legacySelectedProjectIdRef = useRef(readSelectedProjectId());
-  const urlSelectorRef = useRef(readUrlProjectSelector());
-  const [urlSelectionApplied, setUrlSelectionApplied] = useState(!urlSelectorRef.current);
+  const inRouter = useInRouterContext();
+  const urlSelectorRef = useRef(
+    typeof window === 'undefined' ? null : readProjectSelector(window.location.search),
+  );
+  const [selectionVersion, setSelectionVersion] = useState(0);
+  // A finished lookup can still lack authority over the initial history entry.
+  const [urlProjectId, setUrlProjectId] = useState<string | null | undefined>(() =>
+    urlSelectorRef.current ? undefined : null,
+  );
+  const urlSelectionApplied = urlProjectId !== undefined;
   const pendingActivationRef = useRef<PendingProjectActivation | null>(null);
   const [projectActivation, setProjectActivation] = useState<ProjectActivationState | null>(null);
 
@@ -279,9 +286,9 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
     if (!workspaces) return;
 
     if (urlSelectorRef.current && !urlSelectionApplied) {
-      if (urlProjectQuery.isLoading) return;
+      if (urlProjectQuery.fetchStatus !== 'idle') return;
 
-      const targetProject = urlProjectQuery.data;
+      const targetProject = urlProjectQuery.isSuccess ? urlProjectQuery.data : undefined;
       if (
         targetProject &&
         workspaces.some((workspace) => workspace.id === targetProject.workspaceId)
@@ -293,9 +300,10 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
           [targetProject.workspaceId]: targetProject.id,
         }));
         persistSelectedProject(targetProject.workspaceId, targetProject.id);
+        setUrlProjectId(targetProject.id);
+        return;
       }
-      setUrlSelectionApplied(true);
-      if (targetProject) return;
+      setUrlProjectId(null);
     }
 
     if (
@@ -313,7 +321,8 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
     selectedWorkspaceId,
     urlSelectionApplied,
     urlProjectQuery.data,
-    urlProjectQuery.isLoading,
+    urlProjectQuery.fetchStatus,
+    urlProjectQuery.isSuccess,
     workspacesQuery.data,
   ]);
 
@@ -402,19 +411,31 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
     workspacesQuery.data?.length,
   ]);
 
+  const retireUrlSelection = useCallback(() => {
+    urlSelectorRef.current = null;
+    setUrlProjectId(null);
+  }, []);
+
+  const manualSelection = useCallback(() => {
+    retireUrlSelection();
+    setSelectionVersion((version) => version + 1);
+  }, [retireUrlSelection]);
+
   const setSelectedWorkspaceId = useCallback(
     (workspaceId: string) => {
       if (!workspacesQuery.data?.some((workspace) => workspace.id === workspaceId)) return;
+      if (workspaceId !== effectiveSelectedWorkspaceId) manualSelection();
       pendingActivationRef.current = null;
       setSelectedWorkspaceIdState(workspaceId);
       persistSelectedWorkspace(workspaceId);
     },
-    [workspacesQuery.data],
+    [effectiveSelectedWorkspaceId, manualSelection, workspacesQuery.data],
   );
 
   const setSelectedProjectId = useCallback(
     (projectId?: string) => {
       if (!effectiveSelectedWorkspaceId) return;
+      if (projectId !== unlockedSelectedProjectId) manualSelection();
       pendingActivationRef.current = null;
       setSelectedProjectsByWorkspace((current) => ({
         ...current,
@@ -423,7 +444,7 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
       persistSelectedProject(effectiveSelectedWorkspaceId, projectId);
       legacySelectedProjectIdRef.current = projectId ?? null;
     },
-    [effectiveSelectedWorkspaceId],
+    [effectiveSelectedWorkspaceId, manualSelection, unlockedSelectedProjectId],
   );
 
   const activateProject = useCallback(
@@ -432,6 +453,11 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
         return;
       }
 
+      if (
+        project.id !== unlockedSelectedProjectId ||
+        project.workspaceId !== effectiveSelectedWorkspaceId
+      )
+        manualSelection();
       const targetQueryKey = projectsQueryKeys.available(project.workspaceId);
       pendingActivationRef.current = {
         workspaceId: project.workspaceId,
@@ -473,7 +499,13 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
         })
         .catch(() => settleActivation('failed'));
     },
-    [queryClient, workspacesQuery.data],
+    [
+      effectiveSelectedWorkspaceId,
+      manualSelection,
+      queryClient,
+      unlockedSelectedProjectId,
+      workspacesQuery.data,
+    ],
   );
 
   const effectiveSelectedProjectId = unlockedSelectedProjectId;
@@ -504,6 +536,12 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
     projectsQuery.isLoading ||
     (Boolean(urlSelectorRef.current) && !urlSelectionApplied);
 
+  const verifyingProject =
+    projectsLoading ||
+    projectsQuery.isError ||
+    projectsQuery.isRefetching ||
+    (!!effectiveSelectedProjectId && !selectedProject);
+
   const value = useMemo<ProjectSelectionContextValue>(
     () => ({
       workspaces: workspacesQuery.data ?? [],
@@ -514,6 +552,7 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
       setSelectedWorkspaceId,
       projects: projectsQuery.data?.items ?? [],
       projectsLoading,
+      projectsRefreshing: projectsQuery.isRefetching,
       projectsError: projectsQuery.isError,
       refetchProjects,
       selectedProjectId: effectiveSelectedProjectId,
@@ -529,6 +568,7 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
       projectsLoading,
       projectsQuery.data,
       projectsQuery.isError,
+      projectsQuery.isRefetching,
       projectActivation,
       refetchProjects,
       selectedProject,
@@ -542,7 +582,28 @@ export function ProjectSelectionProvider({ children }: { children: ReactNode }) 
   );
 
   return (
-    <ProjectSelectionContext.Provider value={value}>{children}</ProjectSelectionContext.Provider>
+    <ProjectSelectionContext.Provider value={value}>
+      {inRouter ? (
+        <TrackRouteOwner
+          project={verifyingProject ? undefined : selectedProject}
+          pendingProject={
+            verifyingProject
+              ? {
+                  projectId: effectiveSelectedProjectId,
+                  workspaceId: effectiveSelectedWorkspaceId,
+                }
+              : undefined
+          }
+          urlProjectId={urlProjectId}
+          retireUrlSelection={retireUrlSelection}
+          selectionVersion={selectionVersion}
+        >
+          {children}
+        </TrackRouteOwner>
+      ) : (
+        children
+      )}
+    </ProjectSelectionContext.Provider>
   );
 }
 

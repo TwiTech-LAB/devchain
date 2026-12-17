@@ -34,8 +34,10 @@ import type Database from 'better-sqlite3';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { applyExternalBoundaryMocks } from '../../common/test/app-bootstrap.helper';
 import { createTestDatabase } from '../../common/test/test-database.helper';
+import { waitForValue } from '../../common/test/two-instance.fixture';
 import { EventsService } from '../events/services/events.service';
 import { SettingsService } from '../settings/services/settings.service';
+import { toJsonRpcError } from '../cloud-tunnel/services/jsonrpc-error.util';
 import { MobileChatRpcService } from '../cloud-tunnel/services/mobile-chat-rpc.service';
 import { PROVIDER_CLI_INSTALL_ROOT } from '../providers/services/provider-cli-install-state.service';
 import {
@@ -46,6 +48,7 @@ import type { CreateSessionSavePointInput } from '../providers/adapters/capabili
 import { ProviderAdapterFactory } from '../providers/adapters';
 import type { AntigravityAdapter } from '../providers/adapters/antigravity.adapter';
 import { ClaudeAdapter } from '../providers/adapters/claude.adapter';
+import { TranscriptPersistenceListener } from '../session-reader/services/transcript-persistence.listener';
 import {
   PROVIDER_ROOTS,
   TranscriptPathValidator,
@@ -138,6 +141,10 @@ beforeAll(async () => {
   )
     .overrideProvider(ProviderAdapterFactory)
     .useClass(ProviderAdapterFactory)
+    // These tests seed the transcripts. Mock launches never produce another
+    // file, so automatic discovery would retry after the database closes.
+    .overrideProvider(TranscriptPersistenceListener)
+    .useValue({})
     .overrideProvider(TranscriptPathValidator)
     .useValue(
       new TranscriptPathValidator({
@@ -216,6 +223,15 @@ function uuid(n: number): string {
   return `00000000-0000-0000-0000-${String(n).padStart(12, '0')}`;
 }
 
+function seedProject(sqlite: Database.Database, projectId: string, name = 'Test Project'): void {
+  sqlite
+    .prepare(
+      `INSERT INTO projects (id, name, root_path, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .run(projectId, name, '/tmp/test', NOW, NOW);
+}
+
 /** Insert minimal rows required to satisfy FK constraints for an agent. */
 function seedAgent(sqlite: Database.Database, opts: { projectId: string; agentId: string }): void {
   const { projectId, agentId } = opts;
@@ -223,12 +239,7 @@ function seedAgent(sqlite: Database.Database, opts: { projectId: string; agentId
   const providerId = uuid(901);
   const ppcId = uuid(902);
 
-  sqlite
-    .prepare(
-      `INSERT INTO projects (id, name, root_path, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    )
-    .run(projectId, 'Test Project', '/tmp/test', NOW, NOW);
+  seedProject(sqlite, projectId);
 
   sqlite
     .prepare(
@@ -292,6 +303,32 @@ describe('GET /api/sessions/agents/:agentId/history', () => {
         url: `/api/sessions/agents/${agentId}/history?projectId=${otherProjectId}`,
       });
     expect(res.statusCode).toBe(403);
+    expect(res.json()).toMatchObject({
+      code: 'forbidden',
+      message: 'PROJECT_MISMATCH',
+      details: { code: 'AGENT_PROJECT_MISMATCH', agentId, projectId: otherProjectId },
+    });
+  });
+
+  // The mobile handler and a real agent row exercise the history ownership check without a tunnel.
+  it('maps a chat.listSessions project mismatch to the forbidden RPC domain error', async () => {
+    const agentId = uuid(10);
+    const projectId = uuid(2);
+    seedAgent(sqlite, { projectId: uuid(1), agentId });
+
+    const rpcResult = await app
+      .get(MobileChatRpcService)
+      .listSessions({ agentId, projectId })
+      .catch(toJsonRpcError);
+
+    expect(rpcResult).toEqual({
+      code: -32603,
+      message: 'PROJECT_MISMATCH',
+      data: {
+        code: 'forbidden',
+        details: { code: 'AGENT_PROJECT_MISMATCH', agentId, projectId },
+      },
+    });
   });
 
   // ────────────────────────────────────────────────────────────────
@@ -637,7 +674,31 @@ describe('session save points and tree API', () => {
     sqlite.prepare('UPDATE providers SET bin_path = ? WHERE id = ?').run('/bin/sh', providerId);
   });
 
+  // The mock terminal reports output immediately. Account for the launch
+  // settling time here while real CLI and tmux operations keep their timers.
+  function useLaunchClock() {
+    let elapsed = 0;
+    const advance = (ms: number) => {
+      elapsed += ms;
+    };
+    beforeEach(() => {
+      elapsed = 0;
+      const now = Date.now;
+      jest.spyOn(Date, 'now').mockImplementation(() => now() + elapsed);
+      mockTerminalIO.waitForOutput.mockImplementation(async () => {
+        advance(7_000);
+        return true;
+      });
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+      mockTerminalIO.waitForOutput.mockResolvedValue(true);
+    });
+    return advance;
+  }
+
   describe('provider entry for launch and restore', () => {
+    const advance = useLaunchClock();
     const relativeEntry = `bin/${projectBinaryName}`;
     const createProvider = (binPath: string, env: Record<string, string>, name = 'codex') =>
       inject().inject({
@@ -684,6 +745,7 @@ describe('session save points and tree API', () => {
     const switchConfigId = uuid(1801);
     const paneOutput = 'private-shell-output-for-binary-probe';
     const paneEnv = 'private-environment-for-binary-probe';
+    const slowStartup = '/bin/sleep 40';
 
     async function saveDestination(name: string, binPath: string, switching = false) {
       const response = await createProvider(binPath, {}, name);
@@ -797,6 +859,18 @@ describe('session save points and tree API', () => {
           directoryMode: (await stat(dirname(resultPath))).mode & 0o777,
         });
         await terminal.typeCommand(target, argv);
+        if (startup === slowStartup) {
+          // Wait for shell startup even on a busy runner. The next event
+          // loop turn crosses the deadline with the real lookup pending.
+          const ready = await terminal.waitForOutput(target, (text) => text.includes(paneOutput), {
+            pollIntervalMs: 25,
+            timeoutMs: 5_000,
+          });
+          if (!ready) throw new Error('Probe shell did not start');
+          const now = performance.now.bind(performance);
+          const clock = jest.spyOn(performance, 'now');
+          setImmediate(() => clock.mockImplementation(() => now() + 15_000));
+        }
       });
       try {
         await test({ project, terminal, probeResults });
@@ -1277,18 +1351,15 @@ describe('session save points and tree API', () => {
               await writeFile(pin, '1.0.12');
               const sessions = app.get(SessionsService);
               const terminate = sessions.terminateSession.bind(sessions);
-              const realNow = Date.now;
-              const clock = jest.spyOn(Date, 'now');
               const expireVersion = jest
                 .spyOn(sessions, 'terminateSession')
                 .mockImplementationOnce(async (...args) => {
                   const stopped = await terminate(...args);
                   await writeFile(pin, '3.0.1');
-                  clock.mockImplementation(() => realNow() + PROVIDER_CLI_VERSION_PROBE_TTL_MS + 1);
+                  advance(PROVIDER_CLI_VERSION_PROBE_TTL_MS + 1);
                   return stopped;
                 });
               const restarted = await withPreflight(restart).finally(() => {
-                clock.mockRestore();
                 expireVersion.mockRestore();
               });
 
@@ -1445,7 +1516,6 @@ describe('session save points and tree API', () => {
     );
 
     const missingBare = 'devchain-missing-pane-cli';
-    const slowStartup = '/bin/sleep 40';
     itWithTmux.each([
       { binPath: 'bin/cli', startup: '', probes: 0 },
       { binPath: missingBare, startup: '', probes: 1 },
@@ -1847,6 +1917,7 @@ describe('session save points and tree API', () => {
   }
 
   describe('start and restore with replacement', () => {
+    useLaunchClock();
     const savePointId = uuid(70);
     const runningId = uuid(71);
     const runningProviderId = uuid(72);
@@ -1871,19 +1942,6 @@ describe('session save points and tree API', () => {
         savePath,
         JSON.stringify({ sessionId: providerSessionId, type: 'user' }) + '\n',
       );
-
-      const now = Date.now();
-      let elapsed = 0;
-      jest.spyOn(Date, 'now').mockImplementation(() => now + elapsed);
-      mockTerminalIO.waitForOutput.mockImplementation(async () => {
-        elapsed += 7_000;
-        return true;
-      });
-    });
-
-    afterEach(() => {
-      jest.restoreAllMocks();
-      mockTerminalIO.waitForOutput.mockResolvedValue(true);
     });
 
     const row = (id: string) => sqlite.prepare('SELECT * FROM sessions WHERE id = ?').get(id);
@@ -3549,12 +3607,16 @@ describe('session save points and tree API', () => {
         run: async () => {
           const phone = app.get(MobileChatRpcService);
           const { operationId } = await phone.restartAgent({ agentId, projectId });
-          let operation = await phone.getOperationStatus({ operationId, projectId });
-          for (let attempt = 0; operation?.status === 'running' && attempt < 1000; attempt += 1) {
-            await new Promise((resolve) => setImmediate(resolve));
-            operation = await phone.getOperationStatus({ operationId, projectId });
-          }
-          return { status: operation?.status, code: operation?.errorCode };
+          // Keep the project frozen until the asynchronous restart has finished.
+          const operation = await waitForValue(
+            async () => {
+              const current = await phone.getOperationStatus({ operationId, projectId });
+              return current.status === 'running' ? null : current;
+            },
+            3_000,
+            10,
+          );
+          return { status: operation.status, code: operation.errorCode };
         },
         expected: { status: 'failed', code: 'PROJECT_FROZEN' },
       },
@@ -3771,9 +3833,51 @@ describe('session save points and tree API', () => {
     });
 
     it('uses the same project-mismatch error as flat history', async () => {
-      const response = await inject().inject({ url: treeUrl.replace(projectId, uuid(63)) });
+      const otherProjectId = uuid(63);
+      const response = await inject().inject({ url: treeUrl.replace(projectId, otherProjectId) });
       expect(response.statusCode).toBe(403);
-      expect(response.json()).toMatchObject({ message: 'PROJECT_MISMATCH' });
+      expect(response.json()).toMatchObject({
+        code: 'forbidden',
+        message: 'PROJECT_MISMATCH',
+        details: { code: 'AGENT_PROJECT_MISMATCH', agentId, projectId: otherProjectId },
+      });
     });
+  });
+
+  // Each of these routes compares the agent's project before it changes a session.
+  describe('an agent that the request names in another project', () => {
+    const otherProjectId = uuid(95);
+    const savePointId = uuid(96);
+    const post = (url: string, payload: Record<string, unknown> = {}) =>
+      inject().inject({ method: 'POST', url, payload: { projectId: otherProjectId, ...payload } });
+
+    it.each([
+      ['agent restart', () => post(`/api/agents/${agentId}/restart`)],
+      ['session launch', () => post('/api/sessions/launch', { agentId })],
+      ['session restore', () => post(`/api/sessions/${sourceId}/restore`)],
+      [
+        'session rollback',
+        () => post(`/api/sessions/${sourceId}/rollback`, { savePointId, keepCurrent: true }),
+      ],
+    ])(
+      'refuses the %s with AGENT_PROJECT_MISMATCH and changes no session',
+      async (_route, request) => {
+        seedProject(sqlite, otherProjectId, 'Other Project');
+        seedSession({ id: sourceId, status: 'stopped' });
+        seedSession({ id: savePointId, kind: 'save_point', status: 'stopped', parentId: sourceId });
+        const before = sessionRows();
+
+        const response = await request();
+
+        expect({ status: response.statusCode, body: response.json() }).toMatchObject({
+          status: 403,
+          body: {
+            code: 'forbidden',
+            details: { code: 'AGENT_PROJECT_MISMATCH', agentId, projectId: otherProjectId },
+          },
+        });
+        expect(sessionRows()).toEqual(before);
+      },
+    );
   });
 });

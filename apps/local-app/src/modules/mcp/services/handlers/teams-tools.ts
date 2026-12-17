@@ -19,7 +19,11 @@ import {
 } from '../../dtos/mcp.dto';
 import type { TeamsToolContext } from './teams-context';
 import { ServiceUnavailableError } from '../../../../common/errors/service-unavailable.error';
-import { resolveSessionContext } from '../utils/session-context-helpers';
+import {
+  getSessionTrackScope,
+  inSessionTrack,
+  resolveSessionContext,
+} from '../utils/session-context-helpers';
 import { resolveAgentNames } from '../utils/agent-name-resolver';
 import { requireProject } from '../utils/require-project';
 import { extractModelFromProfileOptions } from '../../../providers/utils/profile-options';
@@ -69,18 +73,22 @@ export async function handleTeamsList(
   const sessionCtxResult = await resolveSessionContext(ctx, validated.sessionId);
   const projectResult = requireProject(sessionCtxResult);
   if (!('project' in projectResult)) return projectResult;
-  const { project } = projectResult;
+  const { project, sessionContext } = projectResult;
 
   const limit = validated.limit ?? 100;
   const offset = validated.offset ?? 0;
 
   try {
-    const result = await ctx.teamsService.listTeams(project.id, {
-      limit,
-      offset,
-      q: validated.q,
-      excludeDisabledMembers: true,
-    });
+    const result = await ctx.teamsService.listTeams(
+      project.id,
+      getSessionTrackScope(sessionContext),
+      {
+        limit,
+        offset,
+        q: validated.q,
+        excludeDisabledMembers: true,
+      },
+    );
 
     const teams: TeamSummary[] = result.items.map((t) => ({
       id: t.id,
@@ -149,6 +157,15 @@ export async function handleTeamsMembersList(
           },
         };
       }
+      if (!inSessionTrack(team, sessionCtx)) {
+        return {
+          success: false,
+          error: {
+            code: 'TEAM_NOT_FOUND',
+            message: `Team ${validated.teamId} was not found in this track.`,
+          },
+        };
+      }
 
       const members = await buildTeamMembers(ctx, team.members, team.teamLeadAgentId);
 
@@ -193,7 +210,8 @@ export async function handleTeamsMembersList(
       const fullTeam = await ctx.teamsService.getTeam(team.id, {
         excludeDisabledMembers: true,
       });
-      if (!fullTeam) continue;
+      if (!fullTeam || fullTeam.projectId !== project.id || !inSessionTrack(fullTeam, sessionCtx))
+        continue;
 
       const members = await buildTeamMembers(ctx, fullTeam.members, fullTeam.teamLeadAgentId);
       teamsEntries.push({
@@ -486,7 +504,11 @@ export async function handleDevchainTeam(
     let teamId: string;
 
     if (validated.teamName) {
-      const team = await ctx.teamsService.findTeamByExactName(project.id, validated.teamName);
+      const team = await ctx.teamsService.findTeamByExactName(
+        project.id,
+        validated.teamName,
+        getSessionTrackScope(agentCtx),
+      );
       if (!team) {
         return {
           success: false,
@@ -530,7 +552,7 @@ export async function handleDevchainTeam(
     }
 
     const detail = await ctx.teamsService.getTeam(teamId, { excludeDisabledMembers: true });
-    if (!detail) {
+    if (!detail || !inSessionTrack(detail, agentCtx)) {
       return {
         success: false,
         error: { code: 'TEAM_NOT_FOUND', message: 'Team not found' },

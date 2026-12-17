@@ -27,3 +27,21 @@ it('keeps the document gesture available after it occurs and expires it after fi
     jest.useRealTimers();
   }
 });
+
+// Capture runs before React can stop propagation on a nested button or icon.
+it('excludes question gestures from current and delayed authority claims', () => {
+  const handlers = new Map<string, EventListener>();
+  const tracker = createFocusIntentTracker({
+    addEventListener: (type, listener) => handlers.set(type, listener as EventListener),
+  });
+  const control = document.createElement('button');
+  control.dataset.terminalControl = '';
+  const target = control.appendChild(document.createElement('span'));
+  handlers.get('pointerdown')!({ isTrusted: true } as Event);
+  const claim = jest.fn();
+  tracker.subscribe(claim);
+  for (const listener of handlers.values())
+    listener({ isTrusted: true, target } as unknown as Event);
+  expect(claim).not.toHaveBeenCalled();
+  expect(tracker.recent()).toBeNull();
+});

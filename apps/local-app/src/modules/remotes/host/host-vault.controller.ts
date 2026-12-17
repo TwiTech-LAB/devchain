@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { BadRequestException, Body, Controller, HttpCode, Put, Req } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { FastifyRequest } from 'fastify';
@@ -13,6 +14,10 @@ import type { HostHandlerResponse } from '../contract/host-routes';
  * the host API key is required from loopback callers too.
  */
 @ApiTags('host')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Receives the Vault data that home authorizes a VM to use.',
+})
 @Controller('api/host/vault')
 export class HostVaultController {
   constructor(

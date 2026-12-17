@@ -2,7 +2,9 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 
-export default defineConfig(({ mode }) => ({
+const apiOrigin = `http://127.0.0.1:${process.env.VITE_API_PORT || '3000'}`;
+
+export default defineConfig(({ command, isPreview }) => ({
   base: '/',
   plugins: [react()],
   resolve: {
@@ -10,25 +12,28 @@ export default defineConfig(({ mode }) => ({
       '@': path.resolve(__dirname, './src'),
     },
   },
+  define: {
+    __DEVCHAIN_DEV_API_ORIGIN__: JSON.stringify(command === 'serve' && !isPreview ? apiOrigin : ''),
+  },
   server: {
     port: 5175,
     strictPort: false,
     host: '127.0.0.1',
     proxy: {
       '/api': {
-        target: `http://127.0.0.1:${process.env.VITE_API_PORT || '3000'}`,
+        target: apiOrigin,
         changeOrigin: true,
       },
       '/health': {
-        target: `http://127.0.0.1:${process.env.VITE_API_PORT || '3000'}`,
+        target: apiOrigin,
         changeOrigin: true,
       },
       '/socket.io': {
-        target: `http://127.0.0.1:${process.env.VITE_API_PORT || '3000'}`,
+        target: apiOrigin,
         ws: true,
       },
       '^/r/': {
-        target: `http://127.0.0.1:${process.env.VITE_API_PORT || '3000'}`,
+        target: apiOrigin,
         changeOrigin: true,
         ws: true,
       },

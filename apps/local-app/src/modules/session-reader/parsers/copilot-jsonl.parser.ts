@@ -35,6 +35,7 @@ interface RawCopilotEvent {
 interface RawToolRequest {
   toolCallId?: string;
   name?: string;
+  mcpServerName?: string;
   arguments?: Record<string, unknown>;
   type?: string;
   intentionSummary?: string;
@@ -465,6 +466,7 @@ export async function parseCopilotJsonl(
               buf.toolCalls.push({
                 id: callId,
                 name,
+                ...(typeof tr.mcpServerName === 'string' ? { namespace: tr.mcpServerName } : {}),
                 input,
                 isTask: name === 'Task',
               });

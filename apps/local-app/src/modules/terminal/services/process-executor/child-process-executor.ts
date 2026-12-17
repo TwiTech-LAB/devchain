@@ -2,6 +2,8 @@ import { ChildProcess, spawn } from 'child_process';
 import { open } from 'fs/promises';
 import { StringDecoder } from 'string_decoder';
 import { Injectable } from '@nestjs/common';
+import { guardSpawnPipes } from './child-process-pipes';
+import type { PipeStdio } from './child-process-pipes';
 import {
   ProcessExecutor,
   ProcessExecutorOptions,
@@ -9,6 +11,7 @@ import {
   DaemonSpawnOptions,
   DaemonSpawnResult,
   validateEnv,
+  failedStart,
 } from './process-executor.port';
 
 @Injectable()
@@ -21,16 +24,25 @@ export class ChildProcessExecutor extends ProcessExecutor {
     if (options.env) validateEnv(options.env);
 
     const [command, ...args] = options.argv;
-    if (!command) {
-      return {
-        success: false,
-        exitCode: null,
-        stdout: '',
-        stderr: '',
-        timedOut: false,
-        truncated: false,
-      };
+    if (!command) return failedStart();
+
+    const stdio = [
+      options.input ? 'pipe' : 'ignore',
+      options.stdoutFd ?? 'pipe',
+      'pipe',
+    ] satisfies PipeStdio;
+    let child: ChildProcess;
+    try {
+      child = spawn(command, args, {
+        cwd: options.cwd,
+        env: options.env ? { ...options.env } : undefined,
+        stdio,
+        shell: false,
+      });
+    } catch {
+      return failedStart();
     }
+    if (!guardSpawnPipes(child, stdio)) return failedStart();
 
     return new Promise<ExecutorResult>((resolve) => {
       const maxBytes = options.outputLimits?.maxBytes;
@@ -50,13 +62,6 @@ export class ChildProcessExecutor extends ProcessExecutor {
       const stdoutDecoder = new StringDecoder('utf8');
       const stderrDecoder = new StringDecoder('utf8');
 
-      const child = spawn(command, args, {
-        cwd: options.cwd,
-        env: options.env ? { ...options.env } : undefined,
-        stdio: [options.input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-        shell: false,
-      });
-
       // A descendant can inherit a pipe and keep it open after this child exits, so `close`
       // would wait for it. Destroying the streams lets `close` fire. The descendant keeps running.
       const releaseStdio = () => {
@@ -69,7 +74,7 @@ export class ChildProcessExecutor extends ProcessExecutor {
         releaseStdio();
       };
       options.signal?.addEventListener('abort', abort, { once: true });
-      child.stdout!.on('data', (data: Buffer) => {
+      child.stdout?.on('data', (data: Buffer) => {
         const chunk = stdoutDecoder.write(data);
         if (maxBytes !== undefined) {
           const remaining = maxBytes - stdoutBytes;

@@ -1,4 +1,5 @@
 import { ValidationError } from '../../../common/errors/error-types';
+import { TRACK_MCP_ENV } from '../../../common/track-mcp';
 import type { ProviderAdapter } from '../adapters/provider-adapter.interface';
 
 /** The parts of a provider adapter that decide the environment a session's provider runs with. */
@@ -50,5 +51,7 @@ export function sessionLaunchEnv(
     if (value !== undefined) env[key] = value;
   }
   for (const key of adapter.launchUnsetEnv ?? []) delete env[key];
-  return Object.assign(env, sessionEnv);
+  Object.assign(env, sessionEnv);
+  delete env[TRACK_MCP_ENV];
+  return env;
 }

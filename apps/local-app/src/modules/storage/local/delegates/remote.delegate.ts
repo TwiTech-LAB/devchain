@@ -1,3 +1,4 @@
+import { ROUTED_BINDING_STATES } from '@devchain/shared';
 import type { RemoteStorage, ListOptions, ListResult } from '../../interfaces/storage.interface';
 import { randomUUID } from 'node:crypto';
 import {
@@ -7,6 +8,7 @@ import {
 } from '../../../../common/errors/error-types';
 import { certificateFingerprint, normalizeCertificate } from '../../../../common/tls/certificate';
 import { createLogger } from '../../../../common/logging/logger';
+import { OperatorVmBindingsDelegate } from '../../../settings/local/delegates/operator-vm-bindings.delegate';
 import type {
   CreateRemote,
   CreateVmProviderConnection,
@@ -117,6 +119,8 @@ const SELECT_REMOTE_COLUMNS =
   'id, name, base_url, kind, vm_provider_connection_id, vm_identity, vm_spec_json, tls_certificate, created_at, updated_at FROM remotes';
 
 export class RemoteStorageDelegate extends BaseStorageDelegate implements RemoteStorage {
+  private readonly operatorVmBindings: OperatorVmBindingsDelegate;
+
   /**
    * The VM API key stays on `cipher` (the integration credential key): the
    * `/r` proxy and the health poll need it while the Vault is locked.
@@ -125,30 +129,48 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
     context: StorageDelegateContext,
     private readonly cipher: IntegrationCredentialCipher,
     private readonly codec: StoredSecretCodec,
+    private readonly notifyRegistrationsChanged: () => undefined,
+    private readonly notifyDirectory: () => undefined,
   ) {
     super(context);
+    this.operatorVmBindings = new OperatorVmBindingsDelegate(this.rawClient);
   }
 
   async readRemoteApiKey(id: string): Promise<string | null> {
+    const ciphertext = this.readRemoteApiKeyCiphertext(id);
+    return ciphertext === null
+      ? null
+      : this.cipher.decryptValue(ciphertext, REMOTE_API_KEY_CONTEXT);
+  }
+
+  private readRemoteApiKeyCiphertext(id: string): string | null {
     const row = this.rawClient
       .prepare('SELECT credential_ciphertext FROM remotes WHERE id = ?')
       .get(id) as { credential_ciphertext: string | null } | undefined;
     if (!row) throw new NotFoundError('Remote', id);
-    return row.credential_ciphertext === null
-      ? null
-      : this.cipher.decryptValue(row.credential_ciphertext, REMOTE_API_KEY_CONTEXT);
+    return row.credential_ciphertext;
+  }
+
+  private matchesRemoteApiKey(ciphertext: string, key: string): boolean {
+    try {
+      return this.cipher.decryptValue(ciphertext, REMOTE_API_KEY_CONTEXT) === key;
+    } catch {
+      // Saving a replacement also recovers a registration whose old key is unreadable.
+      return false;
+    }
   }
 
   async saveRemoteApiKey(id: string, key: string, onlyIfAbsent = false): Promise<void> {
     const ciphertext = this.cipher.encryptValue(key, REMOTE_API_KEY_CONTEXT);
     await this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.getRemoteSync(id);
+      const previous = this.readRemoteApiKeyCiphertext(id);
+      if (onlyIfAbsent && previous !== null) return;
       this.rawClient
-        .prepare(
-          `UPDATE remotes SET credential_ciphertext = ?, updated_at = ?
-        WHERE id = ?${onlyIfAbsent ? ' AND credential_ciphertext IS NULL' : ''}`,
-        )
+        .prepare('UPDATE remotes SET credential_ciphertext = ?, updated_at = ? WHERE id = ?')
         .run(ciphertext, new Date().toISOString(), id);
+      if (previous === null || !this.matchesRemoteApiKey(previous, key)) {
+        this.invalidateOperatorVmBinding(id);
+      }
     });
   }
 
@@ -186,12 +208,59 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
       }
 
       logger.info({ remoteId: id }, 'Created remote');
+      this.txRunner.afterCommit(this.notifyRegistrationsChanged);
       return this.getRemoteSync(id);
     });
   }
 
   async getRemote(id: string): Promise<Remote> {
     return this.getRemoteSync(id);
+  }
+
+  listRemoteRegistrationIdentities(): Pick<Remote, 'id' | 'name'>[] {
+    return this.rawClient.prepare('SELECT id, name FROM remotes ORDER BY id').all() as Pick<
+      Remote,
+      'id' | 'name'
+    >[];
+  }
+
+  getOperatorPermissionDirectory() {
+    const states = [...ROUTED_BINDING_STATES];
+    const workspaces = this.rawClient
+      .prepare('SELECT id AS workspaceId, name FROM project_workspaces ORDER BY position, id')
+      .all() as { workspaceId: string; name: string }[];
+    const projects = this.rawClient
+      .prepare(
+        `SELECT p.id AS projectId,p.workspace_id AS workspaceId,b.remote_id AS remoteId
+       FROM projects p LEFT JOIN remote_project_bindings b ON b.project_id=p.id
+         AND b.state IN (${states.map(() => '?').join(',')})
+       ORDER BY p.id`,
+      )
+      .all(...states) as { projectId: string; workspaceId: string; remoteId: string | null }[];
+    return { workspaces, projects };
+  }
+
+  listOperatorProgressBindings(): { remoteId: string; projectId: string }[] {
+    const states = [...ROUTED_BINDING_STATES];
+    return this.rawClient
+      .prepare(
+        `SELECT b.remote_id AS remoteId, b.project_id AS projectId
+       FROM remote_project_bindings b JOIN projects p ON p.id = b.project_id
+       WHERE p.is_template = 0 AND b.state IN (${states.map(() => '?').join(',')})
+       ORDER BY b.project_id`,
+      )
+      .all(...states) as { remoteId: string; projectId: string }[];
+  }
+
+  listRemoteOperatorLinkRegistrations(): Pick<Remote, 'id' | 'name' | 'tlsFingerprint'>[] {
+    const rows = this.rawClient
+      .prepare('SELECT id, name, tls_certificate FROM remotes ORDER BY id')
+      .all() as Pick<RemoteRow, 'id' | 'name' | 'tls_certificate'>[];
+    return rows.map(({ id, name, tls_certificate }) => ({
+      id,
+      name,
+      tlsFingerprint: tls_certificate ? certificateFingerprint(tls_certificate) : null,
+    }));
   }
 
   async listRemotes(options: ListOptions = {}): Promise<ListResult<Remote>> {
@@ -256,12 +325,14 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
   async updateRemoteTlsCertificate(id: string, certificate: string | null): Promise<Remote> {
     const normalized = this.normalizeTlsCertificate(certificate);
     return this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.getRemoteSync(id);
+      const previous = this.getRemoteSync(id);
       this.rawClient
         .prepare('UPDATE remotes SET tls_certificate = ?, updated_at = ? WHERE id = ?')
         .run(normalized, new Date().toISOString(), id);
       logger.info({ remoteId: id, stored: normalized !== null }, 'Updated remote certificate');
-      return this.getRemoteSync(id);
+      const updated = this.getRemoteSync(id);
+      if (previous.tlsFingerprint !== updated.tlsFingerprint) this.invalidateOperatorVmBinding(id);
+      return updated;
     });
   }
 
@@ -358,8 +429,14 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
       }
 
       this.rawClient.prepare('DELETE FROM remotes WHERE id = ?').run(id);
+      this.invalidateOperatorVmBinding(id);
       logger.info({ remoteId: id }, 'Deleted remote');
     });
+  }
+
+  private invalidateOperatorVmBinding(id: string): void {
+    this.operatorVmBindings.update(id, () => null);
+    this.txRunner.afterCommit(this.notifyRegistrationsChanged);
   }
 
   async listRemoteProjectBindings(): Promise<RemoteProjectBinding[]> {
@@ -431,6 +508,8 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
           now,
           projectId,
         );
+      if (data.state && data.state !== current.state)
+        this.txRunner.afterCommit(this.notifyDirectory);
       return this.getBindingSync(projectId) as RemoteProjectBinding;
     });
   }
@@ -472,6 +551,7 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
         this.rawClient
           .prepare('DELETE FROM external_link_receipts WHERE project_id = ?')
           .run(projectId);
+        this.txRunner.afterCommit(this.notifyDirectory);
         forgetVmLinkOwner(this.rawClient, projectId);
         forgetLinkReleases(this.rawClient, projectId);
         logger.info({ projectId, remoteId: current.remoteId }, 'Deleted remote binding');

@@ -3,6 +3,7 @@ import { Loader2, Pencil, Smartphone } from 'lucide-react';
 import { Badge } from '@/ui/components/ui/badge';
 import { Button } from '@/ui/components/ui/button';
 import { Checkbox } from '@/ui/components/ui/checkbox';
+import { Switch } from '@/ui/components/ui/switch';
 import { ConfirmDialog } from '@/ui/components/shared/ConfirmDialog';
 import { cn } from '@/ui/lib/utils';
 import {
@@ -14,9 +15,8 @@ import type { BackendId } from '@/ui/lib/api-transport';
 
 /**
  * Desktop "Paired devices" card — lists the phones/devices paired with this account and lets
- * the user reveal each one's E2EE safety number on demand to compare with the phone's
- * "Validate this device" screen. Trust state remains read-only here, while the displayed
- * local alias can be edited without changing the phone-reported name.
+ * the user reveal each one's E2EE safety number, compare it with the number in the phone's
+ * Preferences, and confirm a match on the PC.
  */
 export function PairedDevicesCard({
   backend,
@@ -33,9 +33,11 @@ export function PairedDevicesCard({
     error,
     reload,
     fetchSafetyNumber,
+    verifyDevice,
     unpairDevice,
     updateLocalAlias,
     updateWorkspaceAccess,
+    setHelperApproval,
   } = usePairedDevices(backend);
   const [pendingRemoval, setPendingRemoval] = useState<PairedDevice | null>(null);
 
@@ -69,12 +71,14 @@ export function PairedDevicesCard({
         <div className="divide-y divide-border border-y border-border">
           {devices.map((device) => (
             <DeviceRow
-              key={device.kid}
+              key={JSON.stringify([backend, device.kid])}
               device={device}
               workspaces={workspaces}
               fetchSafetyNumber={fetchSafetyNumber}
+              verifyDevice={verifyDevice}
               updateLocalAlias={updateLocalAlias}
               updateWorkspaceAccess={updateWorkspaceAccess}
+              setHelperApproval={setHelperApproval}
               onUnpair={() => setPendingRemoval(device)}
             />
           ))}
@@ -145,23 +149,32 @@ function DeviceRow({
   device,
   workspaces,
   fetchSafetyNumber,
+  verifyDevice,
   updateLocalAlias,
   updateWorkspaceAccess,
+  setHelperApproval,
   onUnpair,
 }: {
   device: PairedDevice;
   workspaces: PairedDeviceWorkspace[];
   fetchSafetyNumber: (kid: string) => Promise<string>;
+  verifyDevice: (kid: string) => Promise<void>;
   updateLocalAlias: (kid: string, localAlias: string | null) => Promise<void>;
   updateWorkspaceAccess: (kid: string, workspaceIds: string[]) => Promise<void>;
+  setHelperApproval: (kid: string, canApproveHelpers: boolean) => Promise<void>;
   onUnpair: () => void;
 }) {
   const [shown, setShown] = useState(false);
   const [safetyNumber, setSafetyNumber] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmVerification, setConfirmVerification] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verificationError, setVerificationError] = useState<string | null>(null);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [helperApprovalBusy, setHelperApprovalBusy] = useState(false);
+  const [helperApprovalError, setHelperApprovalError] = useState<string | null>(null);
   const [editingAlias, setEditingAlias] = useState(false);
   const [aliasDraft, setAliasDraft] = useState('');
   const [aliasPending, setAliasPending] = useState(false);
@@ -246,6 +259,34 @@ function DeviceRow({
     },
     [device.kid, device.workspaceIds, updateWorkspaceAccess],
   );
+
+  const changeHelperApproval = async (checked: boolean) => {
+    setHelperApprovalBusy(true);
+    setHelperApprovalError(null);
+    try {
+      await setHelperApproval(device.kid, checked);
+    } catch {
+      setHelperApprovalError('Couldn’t update helper approval for this device.');
+    } finally {
+      setHelperApprovalBusy(false);
+    }
+  };
+  const helperApprovalId = `device-${device.kid}-helper-approval`;
+  const verified = device.trust === 'verified';
+  const canVerify = !verified && shown && safetyNumber !== null && !verifying;
+
+  const confirmSafetyNumber = useCallback(() => {
+    if (!canVerify) return;
+    setVerifying(true);
+    setVerificationError(null);
+    void verifyDevice(device.kid)
+      .catch((cause: unknown) => {
+        setVerificationError(
+          cause instanceof Error ? cause.message : 'Couldn’t verify this phone.',
+        );
+      })
+      .finally(() => setVerifying(false));
+  }, [canVerify, device.kid, verifyDevice]);
 
   return (
     <div className="py-4 space-y-2" data-testid={`paired-device-${device.kid}`}>
@@ -332,38 +373,89 @@ function DeviceRow({
             {safetyNumber}
           </code>
           <p className="text-xs text-muted-foreground">
-            Should match the “Validate this device” number on your phone.
+            On your phone, open Preferences and select “Show safety number” or “Validate this
+            device” to compare the numbers.
           </p>
+          {!verified && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmVerification(true)}
+              disabled={verifying}
+            >
+              Numbers match
+            </Button>
+          )}
         </div>
       )}
       {shown && error && <p className="text-xs text-destructive">{error}</p>}
+      {verificationError && (
+        <p className="text-xs text-destructive" role="alert">
+          {verificationError}
+        </p>
+      )}
+      <ConfirmDialog
+        open={confirmVerification && canVerify}
+        onOpenChange={setConfirmVerification}
+        onConfirm={confirmSafetyNumber}
+        title="Mark this phone as verified?"
+        description="Confirm only if the safety number on the phone is the same."
+      />
 
       {workspaces.length > 1 && (
-        <fieldset className="space-y-2 pt-2" disabled={workspaceBusy}>
-          <legend className="text-xs font-medium">Workspace access</legend>
-          <div className="flex flex-wrap gap-x-4 gap-y-2">
-            {workspaces.map((workspace) => {
-              const checked = device.workspaceIds.includes(workspace.id);
-              const isOnlySelection = checked && device.workspaceIds.length === 1;
-              const inputId = `device-${device.kid}-workspace-${workspace.id}`;
-              return (
-                <div key={workspace.id} className="flex items-center gap-2">
-                  <Checkbox
-                    id={inputId}
-                    checked={checked}
-                    disabled={workspaceBusy || isOnlySelection}
-                    onCheckedChange={(value) => void toggleWorkspace(workspace.id, value === true)}
-                  />
-                  <label htmlFor={inputId} className="text-xs">
-                    {workspace.name}
-                    {workspace.isDefault ? ' (Default)' : ''}
-                  </label>
-                </div>
-              );
-            })}
+        <>
+          <fieldset className="space-y-2 pt-2" disabled={workspaceBusy}>
+            <legend className="text-xs font-medium">Workspace access</legend>
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              {workspaces.map((workspace) => {
+                const checked = device.workspaceIds.includes(workspace.id);
+                const isOnlySelection = checked && device.workspaceIds.length === 1;
+                const inputId = `device-${device.kid}-workspace-${workspace.id}`;
+                return (
+                  <div key={workspace.id} className="flex items-center gap-2">
+                    <Checkbox
+                      id={inputId}
+                      checked={checked}
+                      disabled={workspaceBusy || isOnlySelection}
+                      onCheckedChange={(value) =>
+                        void toggleWorkspace(workspace.id, value === true)
+                      }
+                    />
+                    <label htmlFor={inputId} className="text-xs">
+                      {workspace.name}
+                      {workspace.isDefault ? ' (Default)' : ''}
+                    </label>
+                  </div>
+                );
+              })}
+            </div>
+            {workspaceError && <p className="text-xs text-destructive">{workspaceError}</p>}
+          </fieldset>
+          <div className="space-y-1 pt-2">
+            <div className="flex items-center gap-2">
+              <Switch
+                id={helperApprovalId}
+                checked={verified && device.canApproveHelpers === true}
+                disabled={!verified || helperApprovalBusy}
+                aria-describedby={`${helperApprovalId}-description`}
+                onCheckedChange={(checked) => void changeHelperApproval(checked)}
+              />
+              <label htmlFor={helperApprovalId} className="text-xs font-medium">
+                Can approve helpers
+              </label>
+            </div>
+            <p id={`${helperApprovalId}-description`} className="text-xs text-muted-foreground">
+              {verified
+                ? 'Allows this phone to manage helpers for the entire instance.'
+                : 'Verify this phone first: show its safety number and confirm that it matches the phone.'}
+            </p>
+            {helperApprovalError && (
+              <p className="text-xs text-destructive" role="alert">
+                {helperApprovalError}
+              </p>
+            )}
           </div>
-          {workspaceError && <p className="text-xs text-destructive">{workspaceError}</p>}
-        </fieldset>
+        </>
       )}
     </div>
   );

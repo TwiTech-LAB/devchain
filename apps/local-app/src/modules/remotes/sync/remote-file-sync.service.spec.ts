@@ -20,6 +20,11 @@ import { RemoteFileSyncService, fileSyncFailureDiagnostic } from './remote-file-
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import type { ProjectFileSyncFailures } from './remote-file-sync.dto';
 import { FolderPair } from './folder-pair';
+import {
+  RemoteRoutineScheduler,
+  RoutineCapacityBusy,
+  type VmRead,
+} from './remote-routine-scheduler.service';
 import { FakeFolderPairSide } from './testing/fake-folder-pair-side';
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
@@ -178,6 +183,159 @@ function exclusion(overrides: Partial<ExclusionSuggestion> = {}): ExclusionSugge
   };
 }
 
+it('counts Git status during upkeep against replica capacity and ignores a retired status result', async () => {
+  jest.useFakeTimers();
+  const scheduler = new RemoteRoutineScheduler();
+  const s = setup({ vmGitShare: true });
+  const gate = deferred();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const reads: string[] = [];
+  s.host.gitCoordinatorStatus.mockImplementation(async () => {
+    reads.push('git');
+    await gate.promise;
+    return { ...s.vmRecord(), generation: 1, worktreeBranches: [] };
+  });
+  try {
+    for (const projectId of ['first', 'second', 'third']) {
+      scheduler.track(
+        { projectId, remoteId: 'r', signal: new AbortController().signal },
+        1000,
+        async ({ read }) => {
+          await read(async () => {
+            reads.push(projectId);
+            await gate.promise;
+          });
+        },
+      );
+    }
+    scheduler.track({ projectId: 'p', remoteId: 'r', signal }, 1000, async ({ read }) => {
+      await s.service.tick('p', 'r', () => !signal.aborted, signal, read);
+    });
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(reads).toHaveLength(3);
+    expect(reads).toContain('git');
+    controller.abort();
+    gate.resolve();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(reads).toHaveLength(4);
+    expect(s.ownerCache.generation('p')).toBe(0);
+    expect(s.host.syncDevice).not.toHaveBeenCalled();
+  } finally {
+    gate.resolve();
+    scheduler.onApplicationShutdown();
+    jest.useRealTimers();
+  }
+});
+
+describe('deferred VM reads', () => {
+  function denyAt(n: number): VmRead {
+    return async (request) => {
+      if (--n === 0) throw new RoutineCapacityBusy();
+      return request();
+    };
+  }
+  it('keeps scan and peer progress through successive denials and refreshes the Git record', async () => {
+    const s = setup({ vmGitShare: true });
+    const initial = jest.spyOn(s.files, 'initialFolders');
+    const scan = jest.spyOn(s.vmSide, 'scan');
+    const attempt = (n: number) => s.service.tick('p', 'r', () => true, undefined, denyAt(n));
+    await expect(attempt(2)).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    await expect(attempt(3)).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    expect(s.service.warning('p')).toBeNull();
+    s.host.gitCoordinatorStatus.mockResolvedValueOnce({
+      ...s.vmRecord(),
+      homeWrites: { write: 1 },
+      worktreeBranches: [],
+    });
+    await s.tick();
+    expect(s.service.upkeepState('p')?.done).toBe(false);
+    await s.tick();
+    expect(s.service.upkeepState('p')?.done).toBe(true);
+    expect(initial).toHaveBeenCalledTimes(1);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(s.host.syncPeer).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a denied ignore repair and VM status due without a warning', async () => {
+    const s = setup();
+    await s.tick();
+    await expect(s.service.tick('p', 'r', () => true, undefined, denyAt(2))).rejects.toBeInstanceOf(
+      RoutineCapacityBusy,
+    );
+    expect(s.host.syncFolderIgnores).not.toHaveBeenCalled();
+    s.vmStatus.mockRejectedValueOnce(new RoutineCapacityBusy());
+    await expect(s.tick()).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    expect(s.service.warning('p')).toBeNull();
+    await s.tick();
+    expect(s.host.syncFolderIgnores).toHaveBeenCalledTimes(1);
+    expect(s.vmStatus.mock.calls.filter(([id]) => id === 'code:p')).toHaveLength(2);
+  });
+
+  it('retries the saved revision between VM and home without another scan or audit', async () => {
+    const s = setup();
+    s.files.gitProjects.clear();
+    s.files.setIgnores('p', []);
+    await s.tick();
+    const status = await s.hostFiles.status('code:p');
+    s.vmStatus.mockResolvedValue({ ...status, sequence: 1 });
+    s.suggestions.vmSuggestions.mockResolvedValue({ groups: [exclusion()] });
+    s.vmStatus
+      .mockResolvedValueOnce({ ...status, sequence: 1 })
+      .mockRejectedValueOnce(new RoutineCapacityBusy());
+    s.vmUpdate.mockClear();
+    await expect(s.tick()).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    expect(s.files.folders.get('code:p')!.ignores).not.toContain('(?d)/output');
+    expect(s.hostFiles.folders.get('code:p')!.ignores).toContain('(?d)/output');
+    expect(s.autoFix.record).toHaveBeenCalledTimes(1);
+    await s.tick();
+    await s.tick();
+    expect(s.files.folders.get('code:p')!.ignores).toContain('(?d)/output');
+    expect(s.vmUpdate.mock.calls.filter(([, patch]) => patch.ignores)).toHaveLength(1);
+    expect(s.suggestions.vmSuggestions).toHaveBeenCalledTimes(1);
+    expect(s.autoFix.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks the revision before resuming a partial automatic push', async () => {
+    const s = setup();
+    s.files.gitProjects.clear();
+    s.files.setIgnores('p', []);
+    await s.tick();
+    const status = await s.hostFiles.status('code:p');
+    s.vmStatus
+      .mockResolvedValueOnce({ ...status, sequence: 1 })
+      .mockRejectedValueOnce(new RoutineCapacityBusy());
+    s.suggestions.vmSuggestions.mockResolvedValue({ groups: [exclusion()] });
+    await expect(s.tick()).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    s.files.setIgnores('p', ['/manual']);
+    await s.tick();
+    for (const side of [s.files, s.hostFiles])
+      expect(side.folders.get('code:p')!.ignores).toEqual(['/.git', '/managed', '/manual']);
+    expect(s.autoFix.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a late ignore rejection out of a replacement target', async () => {
+    const s = setup();
+    await s.tick();
+    const gate = deferred(),
+      dispatched = deferred();
+    s.vmUpdate.mockImplementationOnce(async () => {
+      dispatched.resolve();
+      await gate.promise;
+      throw new Error('retired');
+    });
+    let active = true;
+    const save = s.service.saveIgnores('p', ['/saved'], () => active);
+    await dispatched.promise;
+    active = false;
+    s.service.forget('p');
+    await s.tick();
+    gate.resolve();
+    await save;
+    expect(s.service.upkeepState('p')?.done).toBe(true);
+  });
+});
+
 describe('VM ownership scans without failures', () => {
   const start = Date.UTC(2026, 9, 10);
   const at = (seconds: number) => jest.setSystemTime(start + seconds * 1000);
@@ -206,7 +364,7 @@ describe('VM ownership scans without failures', () => {
   it('scans sequence zero on Connect, saves the same checked rules and records only VM exclusions', async () => {
     const s = await ready([exclusion({ side: 'home' })]);
     await s.tick();
-    expect(s.suggestions.vmSuggestions).toHaveBeenCalledWith('p', 'r');
+    expect(s.suggestions.vmSuggestions).toHaveBeenCalledWith('p', 'r', [], expect.anything());
     expect(s.failures.failed).not.toHaveBeenCalled();
     expect(s.files.getIgnores('p')).toEqual(['(?d)/output']);
     expect(s.autoFix.record).toHaveBeenCalledTimes(1);
@@ -393,6 +551,16 @@ describe('automatic exclusions', () => {
       },
     };
   };
+
+  it('does not consume the automatic fix cooldown when failure inspection is denied', async () => {
+    const s = await ready([group()]);
+    s.failures.failed.mockRejectedValueOnce(new RoutineCapacityBusy());
+    at(120);
+    await expect(s.tick()).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    await s.tick();
+    expect(s.files.getIgnores('p')).toContain('(?d)/output');
+    expect(s.autoFix.record).toHaveBeenCalledTimes(1);
+  });
 
   it('reports persistent failed files during a pending PC write and applies the exclusion once released', async () => {
     const s = setup({ vmGitShare: true });
@@ -1240,13 +1408,124 @@ describe('remote file maintenance', () => {
     expect(s.service.warning('p')).toBeNull();
   });
 
-  it.each(['create', 'ignores', 'directions', 'guard'])(
+  // The fake peers expose the intermediate folder state without a running Syncthing pair.
+  it.each(['vm', 'home'] as const)(
+    'keeps the active receiver ready when the %s sender fails',
+    async (owner) => {
+      const s = setup();
+      const id = 'git:p';
+      const [receiver, sender] = owner === 'vm' ? [s.files, s.hostFiles] : [s.hostFiles, s.files];
+      s.ownerCache.commitSettled('p', { ...s.vmRecord(), owner, generation: 3 });
+      const ready = {
+        type: 'receiveonly' as const,
+        peerDeviceId: sender.deviceId,
+        ignores: ['*.lock', '/hooks', '/index', '/worktrees'],
+        paused: false,
+      };
+      const sending = { ...ready, type: 'sendonly' as const, peerDeviceId: receiver.deviceId };
+      receiver.folders.set(id, { ...ready, ignores: [] });
+      sender.folders.set(id, sending);
+      const failure = new AppError('Sender unavailable', 'SENDER_UNAVAILABLE');
+      if (owner === 'vm') s.host.syncFolders.mockRejectedValueOnce(failure);
+      else jest.spyOn(s.files, 'ensureFolder').mockRejectedValueOnce(failure);
+
+      await s.tick();
+      expect(s.service.upkeepState('p')).toMatchObject({
+        done: false,
+        problem: 'setup',
+        warning: expect.stringContaining('SENDER_UNAVAILABLE'),
+      });
+      expect(receiver.folders.get(id)).toEqual(ready);
+      expect(sender.folders.get(id)).toEqual(sending);
+      expect([...s.homeSide.mutations, ...s.vmSide.mutations]).toEqual([]);
+
+      receiver.need.set(id, { needItems: 1, needBytes: 1 });
+      await s.tick();
+      expect(s.host.syncFolders).toHaveBeenCalledTimes(2);
+      expect(receiver.folders.get(id)).toEqual(ready);
+      expect(sender.folders.get(id)).toEqual(sending);
+      const scan = { kind: 'scan', folderId: id };
+      const fence = { expectedGeneration: 3, transitionId: null };
+      expect(s.homeSide.mutations.at(-1)).toEqual(scan);
+      expect(s.vmSide.mutations.at(-1)).toEqual({ ...scan, fence });
+      expect(s.service.warning('p')).toContain('settling');
+      receiver.need.delete(id);
+      await s.tick();
+      expect(s.service.upkeepState('p')).toMatchObject({ done: true, warning: null });
+    },
+  );
+
+  it.each([
+    'new',
+    'paused',
+    'wrong peer',
+    'wrong path',
+    'old sender',
+    'backup',
+    'missing VM',
+    'paused VM',
+    'VM receiver',
+  ])('keeps a %s share paused at home until VM setup succeeds', async (layout) => {
+    const s = setup();
+    const id = 'git:p';
+    if (layout !== 'new') {
+      s.files.folders.set(id, {
+        type: layout === 'old sender' ? 'sendonly' : 'receiveonly',
+        paused: layout === 'paused',
+        peerDeviceId: layout === 'wrong peer' ? 'other' : s.hostFiles.deviceId,
+        ignores: [],
+        ...(layout === 'backup' && { backupPath: '/backup' }),
+      });
+      if (layout !== 'missing VM')
+        s.hostFiles.folders.set(id, {
+          type: layout === 'VM receiver' ? 'receiveonly' : 'sendonly',
+          paused: layout === 'paused VM',
+          peerDeviceId: s.files.deviceId,
+          ignores: [],
+        });
+      if (layout === 'wrong path')
+        jest.spyOn(s.files, 'localGitConfiguration').mockResolvedValueOnce({
+          ...(await s.files.localGitConfiguration('p')),
+          path: '/old/.git',
+        });
+    }
+    s.host.syncFolders.mockRejectedValueOnce(new Error('offline'));
+    await s.tick();
+    expect(s.files.folders.get(id)).toMatchObject({
+      type: 'receiveonly',
+      paused: true,
+      peerDeviceId: s.hostFiles.deviceId,
+    });
+    expect(s.service.problem('p')).toBe('setup');
+    await s.tick();
+    expect(s.files.folders.get(id)).toMatchObject({ type: 'receiveonly', paused: false });
+    expect(s.service.upkeepState('p')).toMatchObject({ done: true, warning: null });
+  });
+
+  it('keeps the home sender paused if VM reclaim invalidates its fence during setup', async () => {
+    const s = setup();
+    s.ownerCache.commitSettled('p', { ...s.vmRecord(), owner: 'home', generation: 3 });
+    s.vmUpdate.mockImplementationOnce(async () => {
+      await s.hostFiles.updateFolder('git:p', { type: 'sendonly' });
+      throw new AppError('VM reclaimed Git', 'GIT_GENERATION_MISMATCH', 409);
+    });
+    await s.tick();
+    expect(s.vmUpdate).toHaveBeenCalledWith(
+      'git:p',
+      { paused: false },
+      { expectedGeneration: 3, transitionId: null },
+    );
+    expect(s.hostFiles.folders.get('git:p')).toMatchObject({ type: 'sendonly', paused: false });
+    expect(s.files.folders.get('git:p')).toMatchObject({ type: 'sendonly', paused: true });
+    expect(s.service.warning('p')).toContain('GIT_GENERATION_MISMATCH');
+  });
+
+  it.each(['ignores', 'directions', 'guard'])(
     'retries failed %s without reverting code',
     async (step) => {
       const s = setup();
       const revert = jest.spyOn(s.files, 'revertLocalChanges');
-      if (step === 'create') s.host.syncFolders.mockRejectedValueOnce(new Error('offline'));
-      else if (step === 'guard') s.guard.install.mockRejectedValueOnce(new Error('filesystem'));
+      if (step === 'guard') s.guard.install.mockRejectedValueOnce(new Error('filesystem'));
       else {
         const update = s.vmUpdate.getMockImplementation()!;
         let failed = false;
@@ -1812,6 +2091,54 @@ describe('code folder watch heal', () => {
       expect(s.service.warning('p')).toBeNull();
     },
   );
+
+  it('retains the receiver restart when its VM status was deferred', async () => {
+    const s = await ready();
+    s.git.headReflogSignature.mockResolvedValue(signature(1));
+    await s.tick();
+    s.vmStatus.mockRejectedValueOnce(new RoutineCapacityBusy());
+    await expect(s.tick()).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    await s.tick();
+    expect(s.events).toEqual([...restart('vm'), ...restart('home')]);
+  });
+
+  it('cannot pay off a replacement target’s owed resume with a stale watcher restart', async () => {
+    const s = await ready();
+    s.git.headReflogSignature.mockResolvedValue(signature(1));
+    await s.tick();
+    const gate = deferred(),
+      started = deferred();
+    const config = s.vmSide.configuration.bind(s.vmSide);
+    jest.spyOn(s.vmSide, 'configuration').mockImplementationOnce(async (id) => {
+      const value = await config(id);
+      started.resolve();
+      await gate.promise;
+      return value;
+    });
+    let active = true;
+    const old = s.tick(() => active);
+    await started.promise;
+    active = false;
+    s.service.forget('p');
+    await s.tick();
+    s.vmStatus.mockResolvedValue({ ...(await s.hostFiles.status('code:p')), pullErrors: 1 });
+    const patch = s.vmUpdate.getMockImplementation()!;
+    let owed = true;
+    s.vmUpdate.mockImplementation(async (...args) => {
+      if (args[1].paused === false && owed) {
+        owed = false;
+        throw new Error('resume failed');
+      }
+      return patch(...args);
+    });
+    await s.service.saveIgnores('p', ['/changed'], () => true);
+    expect(s.hostFiles.folders.get('code:p')!.paused).toBe(true);
+    gate.resolve();
+    await old;
+    expect(s.hostFiles.folders.get('code:p')!.paused).toBe(true);
+    await s.tick();
+    expect(s.hostFiles.folders.get('code:p')!.paused).toBe(false);
+  });
 
   it('restarts nothing without a reflog', async () => {
     const s = await ready();

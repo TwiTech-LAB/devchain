@@ -225,7 +225,7 @@ describe('create and replace using the wizard family selection', () => {
         });
         expect(replacement.json()).toMatchObject({ success: true });
         for (const projectId of [created.project.id, target.id]) {
-          const agent = await api.storage.getAgentByName(projectId, 'Worker');
+          const agent = await api.storage.getAgentByName(projectId, 'Worker', 'main');
           expect(await api.storage.getAgentProfile(agent.profileId)).toMatchObject({
             name: expectedProfile,
           });

@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Controller, Get } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import * as os from 'node:os';
@@ -43,6 +44,10 @@ function busyPercentBetween(start: CpuTimeTotals, end: CpuTimeTotals): number | 
 }
 
 @ApiTags('host')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Supplies resource statistics to the home instance’s VM health poll.',
+})
 @Controller('api/host')
 export class HostStatsController {
   private previousCpuTotals: { totals: CpuTimeTotals; at: number } | null = null;

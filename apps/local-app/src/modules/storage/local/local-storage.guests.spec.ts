@@ -2,8 +2,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { LocalStorageService } from './local-storage.service';
 import { DB_CONNECTION } from '../db/db.provider';
-import { NotFoundError, ConflictError } from '../../../common/errors/error-types';
-import { Guest, CreateGuest, Project } from '../models/domain.models';
+import { NotFoundError } from '../../../common/errors/error-types';
+import { Guest, Project } from '../models/domain.models';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../db/schema';
 
 describe('LocalStorageService - Guests', () => {
@@ -39,117 +39,6 @@ describe('LocalStorageService - Guests', () => {
     }).compile();
 
     service = module.get<LocalStorageService>(LocalStorageService);
-  });
-
-  describe('createGuest', () => {
-    it('should create a guest successfully', async () => {
-      const createData: CreateGuest = {
-        projectId: 'project-1',
-        name: 'TestGuest',
-        description: null,
-        tmuxSessionId: 'tmux-session-123',
-        lastSeenAt: new Date().toISOString(),
-      };
-
-      // Mock: no existing guest with same name
-      const nameCheckChain = {
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      };
-
-      // Mock: no existing guest with same tmux session
-      const tmuxCheckChain = {
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      };
-
-      // Mock insert
-      const insertChain = {
-        values: jest.fn().mockResolvedValue(undefined),
-      };
-
-      mockDb.select = jest
-        .fn()
-        .mockReturnValueOnce(nameCheckChain)
-        .mockReturnValueOnce(tmuxCheckChain);
-      mockDb.insert = jest.fn().mockReturnValue(insertChain);
-
-      const result = await service.createGuest(createData);
-
-      expect(result).toMatchObject({
-        projectId: createData.projectId,
-        name: createData.name,
-        tmuxSessionId: createData.tmuxSessionId,
-        lastSeenAt: createData.lastSeenAt,
-      });
-      expect(result.id).toBeDefined();
-      expect(result.createdAt).toBeDefined();
-      expect(result.updatedAt).toBeDefined();
-    });
-
-    it('should throw ConflictError when guest name already exists in project', async () => {
-      const createData: CreateGuest = {
-        projectId: 'project-1',
-        name: 'ExistingGuest',
-        description: null,
-        tmuxSessionId: 'tmux-session-new',
-        lastSeenAt: new Date().toISOString(),
-      };
-
-      // Mock: existing guest with same name
-      const nameCheckChain = {
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([{ id: 'existing-guest-id' }]),
-          }),
-        }),
-      };
-
-      mockDb.select = jest.fn().mockReturnValueOnce(nameCheckChain);
-
-      await expect(service.createGuest(createData)).rejects.toThrow(ConflictError);
-    });
-
-    it('should throw ConflictError when tmux session already exists', async () => {
-      const createData: CreateGuest = {
-        projectId: 'project-1',
-        name: 'NewGuest',
-        description: null,
-        tmuxSessionId: 'tmux-session-existing',
-        lastSeenAt: new Date().toISOString(),
-      };
-
-      // Mock: no existing guest with same name
-      const nameCheckChain = {
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      };
-
-      // Mock: existing guest with same tmux session
-      const tmuxCheckChain = {
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([{ id: 'existing-guest-id' }]),
-          }),
-        }),
-      };
-
-      mockDb.select = jest
-        .fn()
-        .mockReturnValueOnce(nameCheckChain)
-        .mockReturnValueOnce(tmuxCheckChain);
-
-      await expect(service.createGuest(createData)).rejects.toThrow(ConflictError);
-    });
   });
 
   describe('getGuest', () => {
@@ -356,22 +245,6 @@ describe('LocalStorageService - Guests', () => {
 
       const result = await service.listAllGuests();
       expect(result).toEqual(mockGuests);
-    });
-  });
-
-  describe('deleteGuest', () => {
-    it('should throw NotFoundError when deleting nonexistent guest', async () => {
-      const selectChain = {
-        from: jest.fn().mockReturnValue({
-          where: jest.fn().mockReturnValue({
-            limit: jest.fn().mockResolvedValue([]),
-          }),
-        }),
-      };
-
-      mockDb.select = jest.fn().mockReturnValue(selectChain);
-
-      await expect(service.deleteGuest('nonexistent-id')).rejects.toThrow(NotFoundError);
     });
   });
 

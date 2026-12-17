@@ -53,23 +53,20 @@ export interface CompleteQrPairingInput {
 }
 
 export interface CompleteQrPairingResult {
-  /** The now-trusted device key id. */
   kid: string;
-  /** Resulting trust level (`'verified'` on the QR auto-verified path). */
   trust: E2eeTrustStatus;
 }
 
 /**
- * PC-side QR auto-verified key exchange (Phase-1 Task:4).
+ * PC-side QR key exchange.
  *
  * `beginQrPairing` mints a random `pairingSecret` and hands it + the PC public key to
  * the renderer to embed in the on-screen QR — the out-of-band visual channel the cloud
  * relay cannot observe. `completeQrPairing` takes the device key + MAC the relay carried
  * back and accepts the key ONLY if the MAC verifies under that secret. A relay that
  * substitutes the device key never learns `pairingSecret`, so it cannot forge a matching
- * MAC: verification fails and nothing is stored (fail-closed). On success the peer key
- * is recorded VERIFIED and the shared key is derived (re-derivable on demand from the
- * PC private key + the stored peer public key — the secret itself is never persisted).
+ * MAC. On success the shared key can be derived on demand from the device's stored
+ * public key. Only same-machine completion can mark a phone verified.
  */
 @Injectable()
 export class E2eePairingService {
@@ -107,11 +104,13 @@ export class E2eePairingService {
   }
 
   /**
-   * Finish a QR pairing: verify the device's MAC over the pairing transcript and, only
-   * if it holds, record the device key as VERIFIED. Throws (and stores nothing) on a
-   * missing/expired pairing, malformed input, or MAC failure.
+   * Record a device key only after validating the MAC over the pairing transcript.
+   * The controller supplies whether the request can establish verified trust.
    */
-  async completeQrPairing(input: CompleteQrPairingInput): Promise<CompleteQrPairingResult> {
+  async completeQrPairing(
+    input: CompleteQrPairingInput,
+    verifyOnThisMachine: boolean,
+  ): Promise<CompleteQrPairingResult> {
     this.evictExpired();
     const pending = this.pending.get(input.channelId);
     if (!pending) {
@@ -175,21 +174,22 @@ export class E2eePairingService {
       {
         kid: input.deviceEncKid,
         publicKeyB64: input.deviceEncPubKey,
-        trust: 'verified',
-        verifiedVia: 'qr',
-        verifiedAt: new Date().toISOString(),
+        ...(verifyOnThisMachine && {
+          trust: 'verified' as const,
+          verifiedVia: 'qr' as const,
+          verifiedAt: new Date().toISOString(),
+        }),
         ...(label ? { label } : {}),
         ...(input.installId !== undefined ? { installId: input.installId } : {}),
       },
-      // QR pairing is MAC-authenticated, so a re-pair may supersede the phone's prior rows
-      // EVEN if a stale one was verified — this device is the live, freshly-verified one.
-      { evictVerified: true },
+      // Only a same-machine re-pair may replace a previously verified device record.
+      { evictVerified: verifyOnThisMachine, preserveVerified: !verifyOnThisMachine },
     );
 
     this.pending.delete(input.channelId);
     logger.info(
-      { channelId: input.channelId, deviceKid: record.kid },
-      'E2EE QR pairing verified — peer device marked VERIFIED',
+      { channelId: input.channelId, deviceKid: record.kid, trust: record.trust },
+      'E2EE QR pairing completed',
     );
     return { kid: record.kid, trust: record.trust };
   }

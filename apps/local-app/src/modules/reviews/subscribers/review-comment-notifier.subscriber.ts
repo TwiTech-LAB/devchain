@@ -4,7 +4,12 @@ import { getEventMetadata } from '../../events/services/events.service';
 import { EventLogService } from '../../events/services/event-log.service';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { withoutDisabledRecipients } from '../../agent-message-delivery/delivery-outcome';
-import { STORAGE_SERVICE, type AgentStorage } from '../../storage/interfaces/storage.interface';
+import {
+  STORAGE_SERVICE,
+  type AgentStorage,
+  type ReviewStorage,
+  type TrackStorage,
+} from '../../storage/interfaces/storage.interface';
 import { TeamsService } from '../../teams/services/teams.service';
 import { renderTemplate } from '../../../common/template/handlebars-renderer';
 import type { ReviewCommentCreatedEventPayload } from '../../events/catalog/review.comment.created';
@@ -45,7 +50,7 @@ export class ReviewCommentNotifierSubscriber {
     private readonly eventLogService: EventLogService,
     private readonly messageDelivery: AgentMessageDeliveryService,
     private readonly teamsService: TeamsService,
-    @Inject(STORAGE_SERVICE) private readonly storage: AgentStorage,
+    @Inject(STORAGE_SERVICE) private readonly storage: AgentStorage & ReviewStorage & TrackStorage,
   ) {}
 
   @OnCatalogEvent('review.comment.created', { async: true })
@@ -72,12 +77,14 @@ export class ReviewCommentNotifierSubscriber {
     const handler = 'ReviewCommentNotifier';
     const startedAt = new Date().toISOString();
 
+    const trackName = await this.getTrackName(payload.reviewId);
+
     // Process each target agent
     const results: Array<{ agentId: string; success: boolean; error?: string }> = [];
 
     for (const agentId of targetAgentIds) {
       try {
-        await this.notifyAgent(agentId, payload);
+        await this.notifyAgent(agentId, payload, trackName);
         results.push({ agentId, success: true });
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
@@ -125,9 +132,21 @@ export class ReviewCommentNotifierSubscriber {
     );
   }
 
+  private async getTrackName(reviewId: string): Promise<string | null> {
+    try {
+      const { trackId } = await this.storage.getReview(reviewId);
+      return trackId ? (await this.storage.getTrack(trackId)).name : null;
+    } catch (error) {
+      // The review or track may be gone by the time the event is delivered.
+      this.logger.warn({ reviewId, error }, 'Could not resolve the review track');
+      return null;
+    }
+  }
+
   private async notifyAgent(
     agentId: string,
     payload: ReviewCommentCreatedEventPayload,
+    trackName: string | null,
   ): Promise<void> {
     // Resolve author name if available
     let authorName = 'User';
@@ -160,6 +179,8 @@ export class ReviewCommentNotifierSubscriber {
     } else {
       contextInfo = 'unknown';
     }
+
+    if (trackName) contextInfo += ` (track: ${trackName})`;
 
     const recipientContext = await this.teamsService.getRecipientContext(
       agentId,

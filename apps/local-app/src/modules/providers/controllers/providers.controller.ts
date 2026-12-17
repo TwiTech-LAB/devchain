@@ -11,6 +11,7 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { StorageService, STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { Provider, UpdateProviderMcpMetadata } from '../../storage/models/domain.models';
 import { z } from 'zod';
@@ -32,6 +33,7 @@ import { ProviderDiscoveryService } from '../services/provider-discovery.service
 import { ProviderEffortSeedingService } from '../services/provider-effort-seeding.service';
 
 const logger = createLogger('ProvidersController');
+const providerSecretPaths = ['env', 'claudeLaunchSettingsJson'];
 
 const CreateProviderSchema = z.object({
   name: z.string().min(1).max(100),
@@ -91,6 +93,13 @@ export class ProvidersController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'providers.list',
+    summary: 'List providers and their environment scopes on the selected instance.',
+    effect: 'read',
+    routing: 'instance',
+    secrets: { response: providerSecretPaths.map((path) => `items[].${path}`) },
+  })
   async listProviders() {
     logger.info('GET /api/providers');
     const result = await this.storage.listProviders();
@@ -102,6 +111,12 @@ export class ProvidersController {
   }
 
   @Post('rescan')
+  @ApiContract({
+    id: 'providers.rescan',
+    summary: 'Discover installed provider binaries and add them to the selected instance.',
+    effect: 'write',
+    routing: 'instance',
+  })
   async rescanProviders() {
     logger.info('POST /api/providers/rescan');
     const discovery = await this.providerDiscovery.discoverInstalledBinaries();
@@ -146,6 +161,13 @@ export class ProvidersController {
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'providers.get',
+    summary: 'Get a provider and its environment scopes by ID.',
+    effect: 'read',
+    routing: 'instance',
+    secrets: { response: providerSecretPaths },
+  })
   async getProvider(@Param('id') id: string) {
     logger.info({ id }, 'GET /api/providers/:id');
     const provider = await this.storage.getProvider(id);
@@ -154,6 +176,17 @@ export class ProvidersController {
   }
 
   @Post()
+  @ApiContract({
+    id: 'providers.create',
+    summary: 'Register a provider and sync its configuration to projects on the selected instance.',
+    effect: 'write',
+    routing: 'instance',
+    body: CreateProviderSchema,
+    secrets: {
+      request: providerSecretPaths,
+      response: providerSecretPaths.map((path) => `provider.${path}`),
+    },
+  })
   async createProvider(
     @Body() body: unknown,
   ): Promise<{ provider: Provider; sync: SyncResult | null; syncError?: string }> {
@@ -163,6 +196,12 @@ export class ProvidersController {
   }
 
   @Post(':id/sync-to-projects')
+  @ApiContract({
+    id: 'providers.sync-to-projects',
+    summary: 'Sync a provider to all eligible projects on the selected instance.',
+    effect: 'write',
+    routing: 'instance',
+  })
   async syncToProjects(@Param('id') id: string): Promise<SyncResult> {
     logger.info({ id }, 'POST /api/providers/:id/sync-to-projects');
     try {
@@ -174,6 +213,17 @@ export class ProvidersController {
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'providers.update',
+    summary:
+      'Update a provider by ID and keep stored environment values and launch settings when omitted.',
+    effect: 'write',
+    routing: 'instance',
+    description:
+      "For a VM project, the Providers page saves binPath to the VM provider and saves autoCompactThreshold, env, envScopes and claudeLaunchSettingsJson to home's provider row of the same name in a separate call. Target the VM for the binary path and use the home provider ID with no target for the threshold. Use the home Providers page to change environment values, scopes and launch settings.",
+    body: UpdateProviderSchema,
+    secrets: { response: providerSecretPaths, request: [...providerSecretPaths, 'envScopes'] },
+  })
   async updateProvider(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ id }, 'PUT /api/providers/:id');
     const parsed = UpdateProviderSchema.parse(body);
@@ -193,12 +243,26 @@ export class ProvidersController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'providers.delete',
+    summary: 'Delete a provider and its dependent configuration on the selected instance.',
+    effect: 'destructive',
+    routing: 'instance',
+  })
   async deleteProvider(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/providers/:id');
     await this.providerStateManager.deleteProvider(id);
   }
 
   @Post(':id/mcp/ensure')
+  @ApiContract({
+    id: 'providers.ensure-mcp',
+    summary:
+      'Ensure the provider has a DevChain MCP registration for an optional project directory.',
+    effect: 'write',
+    routing: 'instance',
+    body: EnsureMcpSchema,
+  })
   async ensureMcp(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ id }, 'POST /api/providers/:id/mcp/ensure');
     const parsed = EnsureMcpSchema.parse(body);
@@ -224,6 +288,12 @@ export class ProvidersController {
   }
 
   @Post(':id/auto-compact/disable')
+  @ApiContract({
+    id: 'providers.disable-auto-compact',
+    summary: 'Disable the provider CLI auto-compact setting on the selected instance.',
+    effect: 'write',
+    routing: 'instance',
+  })
   async disableAutoCompact(@Param('id') id: string) {
     logger.info({ id }, 'POST /api/providers/:id/auto-compact/disable');
     const result = await this.providerStateManager.disableAutoCompact(id);
@@ -239,6 +309,12 @@ export class ProvidersController {
   }
 
   @Post(':id/auto-compact/enable')
+  @ApiContract({
+    id: 'providers.enable-auto-compact',
+    summary: 'Enable the provider CLI auto-compact setting on the selected instance.',
+    effect: 'write',
+    routing: 'instance',
+  })
   async enableAutoCompact(@Param('id') id: string) {
     logger.info({ id }, 'POST /api/providers/:id/auto-compact/enable');
     const result = await this.providerStateManager.enableAutoCompact(id);
@@ -254,6 +330,13 @@ export class ProvidersController {
   }
 
   @Post(':id/mcp')
+  @ApiContract({
+    id: 'providers.configure-mcp',
+    summary: 'Register an MCP endpoint with a provider and save the connection metadata.',
+    effect: 'write',
+    routing: 'instance',
+    body: ConfigureMcpSchema,
+  })
   async configureMcp(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ id }, 'POST /api/providers/:id/mcp');
     const parsed = ConfigureMcpSchema.parse(body);

@@ -1,12 +1,17 @@
 /**
  * Terminal component types and interfaces
  */
+import type { SessionStatePayload } from '@/modules/terminal/dtos/ws-envelope.dto';
 import type { TerminalClipboardImagePaste } from './terminal-clipboard-paste';
+
+export type { SessionStatePayload };
 
 export interface ChatTerminalProps {
   sessionId: string;
   projectId?: string | null;
+  agentId?: string | null;
   visible?: boolean;
+  canAutoFocus?: () => boolean;
   className?: string;
   chrome?: 'default' | 'none';
   ariaLabel?: string;
@@ -18,12 +23,6 @@ export interface ChatTerminalProps {
    * defaults to the active project's socket. Fixed per call site.
    */
   socket?: 'project' | 'home';
-}
-
-export interface SessionStatePayload {
-  sessionId: string;
-  status: 'started' | 'ended' | 'crashed' | 'timeout' | 'restarted';
-  message?: string;
 }
 
 export type ConnStatus =

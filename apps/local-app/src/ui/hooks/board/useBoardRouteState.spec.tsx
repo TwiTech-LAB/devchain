@@ -50,6 +50,7 @@ function expectLocation(search: string, navigationType: 'PUSH' | 'REPLACE' | 'PO
 describe('useBoardRouteState', () => {
   beforeEach(() => {
     window.localStorage.clear();
+    window.sessionStorage.clear();
   });
 
   it('parses filters while keeping router objects behind its interface', () => {
@@ -70,6 +71,22 @@ describe('useBoardRouteState', () => {
     renderRoute('/board');
 
     await waitFor(() => expectLocation('?st=review', 'REPLACE'));
+  });
+
+  // An All tracks entry lacks tr, just like a fresh visit that restores the tab's selection.
+  it('keeps All tracks on Back without replacing the shared selection or unrelated params', () => {
+    sessionStorage.setItem('chat-track:project-1', 'main');
+    renderRoute('/board?keep=yes#anchor');
+    expect(routeState.filters.track).toBe('main');
+    act(() => routeState.setTrack('all'));
+    expectLocation('?keep=yes', 'PUSH');
+    act(() => routeState.setTrack('main'));
+    act(() => externalNavigate(-1));
+    expectLocation('?keep=yes', 'POP');
+    expect(routeState.filters.track).toBeUndefined();
+    expect(sessionStorage.getItem('chat-track:project-1')).toBe('main');
+    act(() => externalNavigate(1));
+    expectLocation('?tr=main&keep=yes', 'POP');
   });
 
   it('does not apply a default over explicit filters', async () => {

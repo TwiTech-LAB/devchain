@@ -15,6 +15,7 @@ export function fakeAgent(overrides: Record<string, unknown> = {}) {
   return {
     id: 'agent-1',
     projectId: 'project-1',
+    trackId: null,
     profileId: 'profile-1',
     providerConfigId: 'ppc-1',
     modelOverride: null,
@@ -172,6 +173,9 @@ export function createLaunchPipelineHarness() {
   const storage = {
     getAgent: jest.fn().mockResolvedValue(fakeAgent()),
     getProject: jest.fn().mockResolvedValue(fakeProject()),
+    getTrack: jest.fn(),
+    isForkTrack: jest.fn().mockResolvedValue(false),
+    listWorktrees: jest.fn().mockResolvedValue([]),
     getEpic: jest.fn().mockResolvedValue(fakeEpic()),
     getAgentProfile: jest.fn().mockResolvedValue(fakeProfile()),
     getProvider: jest.fn().mockResolvedValue(fakeProvider()),
@@ -402,6 +406,9 @@ export function createRestorePipelineHarness<
   const storage = {
     getAgent: jest.fn().mockResolvedValue(fakeAgent()),
     getProject: jest.fn().mockResolvedValue(fakeProject()),
+    getTrack: jest.fn(),
+    isForkTrack: jest.fn().mockResolvedValue(false),
+    listWorktrees: jest.fn().mockResolvedValue([]),
     getEpic: jest.fn().mockResolvedValue(fakeEpic()),
     getAgentProfile: jest.fn().mockResolvedValue(fakeProfile()),
     getProvider: jest.fn().mockResolvedValue(fakeProvider()),

@@ -17,6 +17,7 @@ export interface PairedDevice {
   kid: string;
   label?: string;
   localAlias?: string;
+  canApproveHelpers?: boolean;
   trust: 'verified' | 'unverified';
   adoptedVia?: 'qr' | 'email-tofu';
   verifiedVia?: 'qr' | 'email-tofu' | 'safety-number';
@@ -41,10 +42,12 @@ export interface UsePairedDevices {
   reload: () => Promise<void>;
   /** Fetch the safety number for one device on demand (computed by the backend per call). */
   fetchSafetyNumber: (kid: string) => Promise<string>;
+  verifyDevice: (kid: string) => Promise<void>;
   /** Un-pair (remove) a device, then refresh the list. */
   unpairDevice: (kid: string) => Promise<void>;
   updateLocalAlias: (kid: string, localAlias: string | null) => Promise<void>;
   updateWorkspaceAccess: (kid: string, workspaceIds: string[]) => Promise<void>;
+  setHelperApproval: (kid: string, canApproveHelpers: boolean) => Promise<void>;
 }
 
 export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDevices {
@@ -123,6 +126,22 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
     [backend],
   );
 
+  const verifyDevice = useCallback(
+    async (kid: string): Promise<void> => {
+      const response = await apiFetch(
+        `/api/e2ee/devices/${encodeURIComponent(kid)}/verify`,
+        { method: 'POST' },
+        { backend },
+      ).catch(() => null);
+      if (response?.status === 403) {
+        throw new Error('Verify this phone on the computer that runs DevChain.');
+      }
+      if (!response?.ok) throw new Error('Couldn’t verify this phone.');
+      await reload();
+    },
+    [backend, reload],
+  );
+
   const unpairDevice = useCallback(
     async (kid: string): Promise<void> => {
       const res = await apiFetch(
@@ -161,6 +180,7 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
                 ...device,
                 ...updated,
                 localAlias: updated.localAlias,
+                canApproveHelpers: device.canApproveHelpers,
                 workspaceIds: device.workspaceIds,
                 workspaceAccessExplicit: device.workspaceAccessExplicit,
               }
@@ -199,6 +219,28 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
     [backend],
   );
 
+  const setHelperApproval = useCallback(
+    async (kid: string, canApproveHelpers: boolean): Promise<void> => {
+      const response = await apiFetch(
+        `/api/e2ee/devices/${encodeURIComponent(kid)}/helper-approval`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ canApproveHelpers }),
+        },
+        { backend },
+      );
+      if (!response.ok) throw new Error(`helper-approval:${response.status}`);
+      const updated = (await response.json()) as Pick<PairedDevice, 'canApproveHelpers'>;
+      setDevices((current) =>
+        current.map((device) =>
+          device.kid === kid ? { ...device, canApproveHelpers: updated.canApproveHelpers } : device,
+        ),
+      );
+    },
+    [backend],
+  );
+
   return {
     devices,
     workspaces,
@@ -206,8 +248,10 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
     error,
     reload,
     fetchSafetyNumber,
+    verifyDevice,
     unpairDevice,
     updateLocalAlias,
     updateWorkspaceAccess,
+    setHelperApproval,
   };
 }

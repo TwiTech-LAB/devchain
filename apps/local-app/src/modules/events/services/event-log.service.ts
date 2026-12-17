@@ -1,11 +1,13 @@
+import { operatorExecution } from '../../../common/http/operator-request';
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'crypto';
-import type { SQL } from 'drizzle-orm';
+import { sql, type Column, type SQL } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { createLogger } from '../../../common/logging/logger';
 import type {
   EventHandlerLogDto,
+  EventHandlerStatus,
   EventLogDto,
   EventLogListFilters,
   EventLogListResult,
@@ -37,6 +39,39 @@ function safeStringify(value: unknown): string | null {
     logger.warn({ error }, 'Failed to serialize value for event log');
     return JSON.stringify({ error: 'unserializable', message: String(error) });
   }
+}
+
+type EventHandlerColumns = Record<'status' | 'handler' | 'deliveryKey' | 'detail', Column>;
+
+/**
+ * The status a diagnostic handler row is listed with. Before `skipped` existed, the executor
+ * stored a cooldown skip as `failure`; only such a row, with valid JSON detail holding boolean
+ * `skipped: true`, `skipReason: "cooldown"` and no `error`, reads as `skipped`. Stored rows are
+ * never rewritten. The inner CASE keeps `json_type` away from invalid JSON, which it rejects.
+ */
+function listedHandlerStatus(h: EventHandlerColumns): SQL<string> {
+  return sql<string>`CASE WHEN ${h.status} = 'failure'
+      AND ${h.handler} = 'SubscriberExecutorService:execute'
+      AND ${h.deliveryKey} IS NULL
+      AND CASE WHEN json_valid(${h.detail}) THEN
+        json_type(${h.detail}, '$.skipped') = 'true'
+        AND json_type(${h.detail}, '$.skipReason') = 'text'
+        AND json_extract(${h.detail}, '$.skipReason') = 'cooldown'
+        AND json_type(${h.detail}, '$.error') IS NULL
+      ELSE 0 END
+    THEN 'skipped' ELSE ${h.status} END`;
+}
+
+// Catalog events use projectId. Older records can use ownerProjectId. Inspect both
+// keys so duplicate keys and conflicting aliases cannot disagree with JSON.parse.
+function eventOwner(payload: Column): SQL<string | null> {
+  return sql<string | null>`(
+    SELECT CASE WHEN count(*) = count(DISTINCT key)
+      AND min(type = 'text') AND min(atom) = max(atom) AND length(trim(min(atom))) > 0
+      THEN min(atom) END
+    FROM json_each(CASE WHEN json_valid(${payload}) THEN ${payload} END)
+    WHERE key IN ('projectId', 'ownerProjectId')
+  )`;
 }
 
 function safeParse(value: string | null): unknown {
@@ -193,7 +228,7 @@ export class EventLogService implements OnModuleInit, OnModuleDestroy {
     startedAt?: string;
     endedAt?: string;
   }): Promise<{ id: string }> {
-    return this.recordHandler({
+    return this.recordHandled({
       ...params,
       status: 'success',
     });
@@ -206,16 +241,17 @@ export class EventLogService implements OnModuleInit, OnModuleDestroy {
     startedAt?: string;
     endedAt?: string;
   }): Promise<{ id: string }> {
-    return this.recordHandler({
+    return this.recordHandled({
       ...params,
       status: 'failure',
     });
   }
 
-  private async recordHandler(params: {
+  /** Stores one diagnostic handler row, then broadcasts the same status. */
+  async recordHandled(params: {
     eventId: string;
     handler: string;
-    status: 'success' | 'failure';
+    status: EventHandlerStatus;
     detail?: unknown;
     startedAt?: string;
     endedAt?: string;
@@ -255,20 +291,26 @@ export class EventLogService implements OnModuleInit, OnModuleDestroy {
 
   async listEvents(filters: EventLogListFilters): Promise<EventLogListResult> {
     const { events, eventHandlers } = await import('../../storage/db/schema');
-    const { and, eq, gte, lte, inArray, isNull, sql, desc } = await import('drizzle-orm');
+    const { and, eq, exists, gte, lte, inArray, isNull, desc } = await import('drizzle-orm');
+    const { alias } = await import('drizzle-orm/sqlite-core');
     const { safeJsonFieldEquals } = await import('../../storage/db/sqlite-json');
 
     const limit = filters.limit ?? 50;
     const offset = filters.offset ?? 0;
 
     const eventConditions: SQL<unknown>[] = [];
+    const execution = operatorExecution('events.list');
+    const scope = execution?.filter;
+    const owner = eventOwner(events.payloadJson);
+    if (filters.ownerProjectId) {
+      const allowed = !scope || scope.projectIds.includes(filters.ownerProjectId);
+      eventConditions.push(allowed ? eq(owner, filters.ownerProjectId) : sql`false`);
+    } else if (scope) {
+      const allowed = sql`(SELECT value FROM json_each(${JSON.stringify(scope.projectIds)}))`;
+      eventConditions.push(inArray(owner, allowed));
+    }
     if (filters.name) {
       eventConditions.push(eq(events.name, filters.name));
-    }
-    if (filters.ownerProjectId) {
-      eventConditions.push(
-        safeJsonFieldEquals(events.payloadJson, '$.ownerProjectId', filters.ownerProjectId),
-      );
     }
     if (filters.actorId) {
       eventConditions.push(safeJsonFieldEquals(events.payloadJson, '$.actor.id', filters.actorId));
@@ -280,73 +322,70 @@ export class EventLogService implements OnModuleInit, OnModuleDestroy {
       eventConditions.push(lte(events.publishedAt, filters.to));
     }
 
-    let handlerEventIds: string[] | undefined;
+    // One diagnostic row must match both the handler and the status filter.
     if (filters.handler || filters.status) {
-      const handlerConditions: SQL<unknown>[] = [];
-      handlerConditions.push(isNull(eventHandlers.deliveryKey));
+      const h = alias(eventHandlers, 'filtered_handler');
+      const handlerConditions: SQL<unknown>[] = [eq(h.eventId, events.id), isNull(h.deliveryKey)];
       if (filters.handler) {
-        handlerConditions.push(eq(eventHandlers.handler, filters.handler));
+        handlerConditions.push(eq(h.handler, filters.handler));
       }
       if (filters.status) {
-        handlerConditions.push(eq(eventHandlers.status, filters.status));
+        handlerConditions.push(sql`${listedHandlerStatus(h)} = ${filters.status}`);
       }
-      const handlerWhere =
-        handlerConditions.length > 1
-          ? and(...handlerConditions)
-          : (handlerConditions[0] ?? undefined);
-
-      const handlerQuery = this.db
-        .select({ eventId: eventHandlers.eventId })
-        .from(eventHandlers)
-        .groupBy(eventHandlers.eventId);
-      if (handlerWhere) {
-        handlerQuery.where(handlerWhere);
-      }
-      const handlerRows = await handlerQuery;
-
-      handlerEventIds = handlerRows.map((row) => row.eventId);
-      if (!handlerEventIds.length) {
-        return {
-          items: [],
-          total: 0,
-          limit,
-          offset,
-        };
-      }
+      eventConditions.push(
+        exists(
+          this.db
+            .select({ one: sql`1` })
+            .from(h)
+            .where(and(...handlerConditions)),
+        ),
+      );
     }
 
-    let whereClause =
+    const whereClause =
       eventConditions.length > 1 ? and(...eventConditions) : (eventConditions[0] ?? undefined);
 
-    if (handlerEventIds) {
-      whereClause = whereClause
-        ? and(whereClause, inArray(events.id, handlerEventIds))
-        : inArray(events.id, handlerEventIds);
+    const eventRows: (typeof events.$inferSelect)[] = [];
+    let total = 0;
+    if (execution) {
+      // Read bounded batches in stable order. Only eligible historical rows advance
+      // the public offset or contribute to the total.
+      const eligible = execution.eventFilter();
+      const batchSize = 256;
+      let cursor: SQL | undefined;
+      for (;;) {
+        const batch = this.db
+          .select()
+          .from(events)
+          .where(and(whereClause, cursor))
+          .orderBy(desc(events.publishedAt), desc(events.id))
+          .limit(batchSize)
+          .all();
+        for (const row of batch) {
+          if (!eligible(row.name, safeParse(row.payloadJson))) continue;
+          if (total >= offset && eventRows.length < limit) eventRows.push(row);
+          total++;
+        }
+        if (batch.length < batchSize) break;
+        const last = batch[batch.length - 1];
+        cursor = sql`(${events.publishedAt}, ${events.id}) < (${last.publishedAt}, ${last.id})`;
+      }
+    } else {
+      const result = await this.db
+        .select({ count: sql<number>`count(*)` })
+        .from(events)
+        .where(whereClause);
+      total = Number(result[0]?.count ?? 0);
+      eventRows.push(
+        ...(await this.db
+          .select()
+          .from(events)
+          .where(whereClause)
+          .orderBy(desc(events.publishedAt))
+          .limit(limit)
+          .offset(offset)),
+      );
     }
-
-    const totalQuery = this.db.select({ count: sql<number>`count(*)` }).from(events);
-    if (whereClause) {
-      totalQuery.where(whereClause);
-    }
-    const totalResult = await totalQuery;
-    const total = Number(totalResult[0]?.count ?? 0);
-
-    const eventsQuery = this.db
-      .select({
-        id: events.id,
-        name: events.name,
-        payloadJson: events.payloadJson,
-        requestId: events.requestId,
-        publishedAt: events.publishedAt,
-      })
-      .from(events);
-    if (whereClause) {
-      eventsQuery.where(whereClause);
-    }
-    const eventRows = await eventsQuery
-      .orderBy(desc(events.publishedAt))
-      .limit(limit)
-      .offset(offset);
 
     const eventIds = eventRows.map((row) => row.id);
     const handlerRows: {
@@ -364,7 +403,7 @@ export class EventLogService implements OnModuleInit, OnModuleDestroy {
               id: eventHandlers.id,
               eventId: eventHandlers.eventId,
               handler: eventHandlers.handler,
-              status: eventHandlers.status,
+              status: listedHandlerStatus(eventHandlers),
               detail: eventHandlers.detail,
               startedAt: eventHandlers.startedAt,
               endedAt: eventHandlers.endedAt,
@@ -380,7 +419,7 @@ export class EventLogService implements OnModuleInit, OnModuleDestroy {
         id: row.id,
         eventId: row.eventId,
         handler: row.handler,
-        status: row.status as 'success' | 'failure',
+        status: row.status as EventHandlerStatus,
         detail: safeParse(row.detail),
         startedAt: row.startedAt,
         endedAt: row.endedAt,

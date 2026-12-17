@@ -1,6 +1,6 @@
 import { useState, useCallback } from 'react';
 import { useSelectedProject } from '@/ui/hooks/useProjectSelection';
-import { PageHeader, EmptyState } from '@/ui/components/shared';
+import { EmptyState } from '@/ui/components/shared';
 import {
   CurrentPoolsPanel,
   MessageActivityList,
@@ -49,9 +49,7 @@ export function MessagesPage() {
   };
 
   return (
-    <div className="flex flex-col gap-6 h-full">
-      <PageHeader title="Messages" description="Monitor message pools and delivery activity" />
-
+    <div className="flex h-full flex-col gap-3">
       <CurrentPoolsPanel
         projectId={selectedProject.id}
         onAgentClick={handleAgentClick}

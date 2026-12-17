@@ -1,4 +1,9 @@
-import { boardReturnUrlFromState, hasInAppHistoryBack } from './external-board';
+import {
+  readBoardReturnState,
+  boardReturnUrlFromState,
+  externalLinkedTaskState,
+  hasInAppHistoryBack,
+} from './external-board';
 
 describe('boardReturnUrlFromState', () => {
   it('returns the validated native /board URL when state carries one', () => {
@@ -15,6 +20,51 @@ describe('boardReturnUrlFromState', () => {
     expect(boardReturnUrlFromState({ boardReturnUrl: '//host/board' })).toBeNull();
     expect(boardReturnUrlFromState({ boardReturnUrl: '/board#h' })).toBeNull();
     expect(boardReturnUrlFromState({ boardReturnUrl: '/board/sub' })).toBeNull();
+  });
+});
+
+describe('native Board return context', () => {
+  const boardReturnUrl = '/board?v=list&st=s1&pg=2';
+  it.each(['default', 'filters'])('copies only the confirmed owner and %s mode', (board) => {
+    const entry = { projectId: 'p1', board };
+    const expected = { boardReturnUrl, boardReturnEntry: entry };
+    const source = { ...entry, implicitMain: true, extra: 'private' };
+    expect(externalLinkedTaskState(boardReturnUrl, source)).toEqual(expected);
+    expect(readBoardReturnState({ boardReturnUrl, boardReturnEntry: source, other: 1 })).toEqual(
+      expected,
+    );
+    expect(readBoardReturnState({ boardReturnUrl, other: 1 })).toEqual({ boardReturnUrl });
+  });
+
+  it.each([
+    null,
+    'filters',
+    {},
+    { projectId: ' ', board: 'filters' },
+    { projectId: 1, board: 'filters' },
+    { projectId: 'p1', board: 'unknown' },
+  ])(
+    'rejects malformed entry %p instead of replaying its query as a fresh link',
+    (boardReturnEntry) => {
+      expect(readBoardReturnState({ boardReturnUrl, boardReturnEntry })).toBeUndefined();
+    },
+  );
+
+  it.each([
+    'https://host/board',
+    '//host/board',
+    '/board#fragment',
+    '/board?x=1#h',
+    '/board/jira',
+    '/board/jira/linked/e1',
+  ])('rejects a non-native target %s even with a valid entry', (url) => {
+    expect(boardReturnUrlFromState({ boardReturnUrl: url })).toBeNull();
+    expect(
+      readBoardReturnState({
+        boardReturnUrl: url,
+        boardReturnEntry: { projectId: 'p1', board: 'filters' },
+      }),
+    ).toBeUndefined();
   });
 });
 

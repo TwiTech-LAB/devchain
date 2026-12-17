@@ -1,10 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { asc, eq, sql } from 'drizzle-orm';
-import { statuses } from '../../db/schema';
-import type { StatusStorage, ListOptions, ListResult } from '../../interfaces/storage.interface';
+import { and, asc, count, eq, inArray, max, sql } from 'drizzle-orm';
+import { epics, statuses } from '../../db/schema';
+import type {
+  StatusStorage,
+  ListOptions,
+  ListResult,
+  ProjectStatusProgress,
+  ProjectStatusSummary,
+} from '../../interfaces/storage.interface';
 import type { CreateStatus, Status, UpdateStatus } from '../../models/domain.models';
 import { NotFoundError } from '../../../../common/errors/error-types';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
+
+const statusSummary = {
+  id: statuses.id,
+  label: statuses.label,
+  position: statuses.position,
+  hidden: statuses.mcpHidden,
+};
 
 export class StatusStorageDelegate extends BaseStorageDelegate implements StatusStorage {
   constructor(context: StorageDelegateContext) {
@@ -87,6 +100,49 @@ export class StatusStorageDelegate extends BaseStorageDelegate implements Status
       limit,
       offset,
     };
+  }
+
+  async listProjectStatusSummaries(projectId: string): Promise<ProjectStatusSummary[]> {
+    return this.db
+      .select(statusSummary)
+      .from(statuses)
+      .where(eq(statuses.projectId, projectId))
+      .orderBy(asc(statuses.position))
+      .all();
+  }
+
+  async listProjectStatusProgress(projectIds: string[]): Promise<ProjectStatusProgress[]> {
+    if (projectIds.length === 0) return [];
+
+    const counts = this.db
+      .select({
+        projectId: epics.projectId,
+        statusId: epics.statusId,
+        topLevel: sql<number>`count(*) - count(${epics.parentId})`.as('top_level'),
+        subEpics: count(epics.parentId).as('sub_epics'),
+        latestEpicUpdateAt: max(epics.updatedAt).as('latest_epic_update_at'),
+      })
+      .from(epics)
+      .where(inArray(epics.projectId, projectIds))
+      .groupBy(epics.projectId, epics.statusId)
+      .as('counts');
+
+    return this.db
+      .select({
+        ...statusSummary,
+        projectId: statuses.projectId,
+        topLevel: sql<number>`coalesce(${counts.topLevel}, 0)`,
+        subEpics: sql<number>`coalesce(${counts.subEpics}, 0)`,
+        latestEpicUpdateAt: counts.latestEpicUpdateAt,
+      })
+      .from(statuses)
+      .leftJoin(
+        counts,
+        and(eq(counts.statusId, statuses.id), eq(counts.projectId, statuses.projectId)),
+      )
+      .where(inArray(statuses.projectId, projectIds))
+      .orderBy(asc(statuses.projectId), asc(statuses.position))
+      .all();
   }
 
   async findStatusByName(projectId: string, name: string): Promise<Status | null> {

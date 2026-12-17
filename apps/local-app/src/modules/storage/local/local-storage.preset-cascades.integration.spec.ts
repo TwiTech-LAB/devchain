@@ -7,6 +7,7 @@ import { writeProjectPresetsMap } from '../../settings/local/project-preset-refe
 import { TeamsStore } from '../../teams/storage/teams.store';
 import { ProjectWriteGate } from '../write-gate/project-write-gate';
 import { LocalStorageService } from './local-storage.service';
+import { createTrackInput } from '../../../../test/factories/track';
 
 const frozenAt = '2026-11-29T12:00:00.000Z';
 const preset = {
@@ -190,6 +191,37 @@ describe('Preset cascade storage transactions', () => {
     expect(snapshot()).toEqual(before);
   });
 
+  function createTrack(projectId: string) {
+    return storage.createTrack(createTrackInput(projectId));
+  }
+
+  it('leaves the Main preset unchanged when a config of a track agent with the same name is renamed', async () => {
+    const { project } = await seed('Track roster');
+    const trackProfile = await storage.createAgentProfile({
+      projectId: project.id,
+      name: 'Track coder',
+    });
+    const trackConfig = await storage.createProfileProviderConfig({
+      profileId: trackProfile.id,
+      providerId,
+      name: 'Default',
+      options: null,
+      env: null,
+    });
+    const track = await createTrack(project.id);
+    await storage.createAgent({
+      projectId: project.id,
+      trackId: track.id,
+      name: 'Coder1',
+      profileId: trackProfile.id,
+      providerConfigId: trackConfig.id,
+    });
+
+    await storage.updateProfileProviderConfig(trackConfig.id, { name: 'Track only' });
+
+    expect(presets.getProjectPresets(project.id)).toEqual([preset]);
+  });
+
   describe('team selections for profiles with the same name key', () => {
     async function seedCaseVariants() {
       const seeded = await seed('Case variants');
@@ -243,6 +275,47 @@ describe('Preset cascade storage transactions', () => {
       });
       expect(settingsRow.get()).toEqual(before);
     });
+
+    it.each(kinds)(
+      'resolves the Main team on a %s rename when a track has a team with the same name',
+      async (kind) => {
+        const seeded = await seed('Track team copy');
+        const { project, profile } = seeded;
+        await storage.createAgentProfile({ projectId: project.id, name: 'coder' });
+        const track = await createTrack(project.id);
+        await teams.createTeam({
+          projectId: project.id,
+          trackId: track.id,
+          name: 'Builders',
+          memberAgentIds: [],
+          profileIds: [profile.id],
+        });
+        const ambiguous = { ...selection, profileName: ' CODER ' };
+        await presets.setProjectPresets(project.id, [
+          { ...saved, teamConfigs: [{ teamName: 'Builders', profileSelections: [ambiguous] }] },
+        ]);
+
+        await (kind === 'profile'
+          ? storage.updateAgentProfile(profile.id, { name: 'Other profile' })
+          : storage.updateProfileProviderConfig(seeded.config.id, { name: 'Fast' }));
+
+        expect(presets.getProjectPresets(project.id)).toEqual([
+          {
+            ...saved,
+            teamConfigs: [
+              {
+                teamName: 'Builders',
+                profileSelections: [
+                  kind === 'profile'
+                    ? { ...ambiguous, profileName: 'Other profile' }
+                    : { ...ambiguous, configNames: ['Fast'] },
+                ],
+              },
+            ],
+          },
+        ]);
+      },
+    );
 
     it.each(kinds)('resolves team links and exact selections on a %s rename', async (kind) => {
       const seeded = await seedCaseVariants();

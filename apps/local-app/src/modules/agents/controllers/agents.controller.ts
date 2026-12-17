@@ -1,3 +1,5 @@
+import { TrackQuerySchema, trackScopeFromQuery } from '../../storage/models/track-query';
+import { ALL_PROJECT_ROWS } from '../../projects/helpers/project-list-options';
 import {
   Controller,
   Get,
@@ -11,6 +13,8 @@ import {
   Inject,
   BadRequestException,
 } from '@nestjs/common';
+import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiContract } from '../../../common/http/api-contract';
 import {
   StorageService,
   STORAGE_SERVICE,
@@ -26,9 +30,14 @@ import { SessionDto } from '../../sessions/dtos/sessions.dto';
 import { AgentLifecycleService } from '../../teams/services/agent-lifecycle.service';
 import { TeamsService } from '../../teams/services/teams.service';
 import { AgentDisabledError } from '../../../common/errors/error-types';
+import { agentProjectMismatch } from '../../storage/models/agent-errors';
 import { z } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import {
+  UserAgentMessagingService,
+  type SendUserMessageResult,
+} from '../services/user-agent-messaging.service';
 
 const logger = createLogger('AgentsController');
 
@@ -87,6 +96,12 @@ const RestartAgentSchema = z.object({
   projectId: z.string().min(1, 'projectId is required'),
 });
 
+const SendUserMessageSchema = z.object({
+  projectId: z.string().min(1),
+  text: z.string().regex(/\S/, 'Message text must contain a non-whitespace character'),
+  clientMessageId: z.string().min(1).optional(),
+});
+
 const CreateAgentSchema = z.object({
   projectId: z.string().min(1, 'projectId is required'),
   profileId: z.string().min(1, 'profileId is required'),
@@ -110,6 +125,7 @@ const UpdateAgentSchema = z.object({
   effortOverride: z.string().min(1).nullable().optional(),
 });
 
+@ApiTags('Agents')
 @Controller('api/agents')
 export class AgentsController {
   constructor(
@@ -124,27 +140,69 @@ export class AgentsController {
     private readonly gate: ProjectWriteGate,
     private readonly teamsService: TeamsService,
     private readonly agentLifecycle: AgentLifecycleService,
+    private readonly userMessaging: UserAgentMessagingService,
   ) {}
 
+  @Post(':id/messages')
+  @ApiContract({
+    id: 'agents.send-message',
+    summary: 'Send a user message to a running agent session.',
+    effect: 'write',
+    routing: 'project',
+    body: SendUserMessageSchema,
+  })
+  @ApiOperation({ summary: 'Send a user message to a running agent session' })
+  @ApiResponse({ status: 201, description: 'Message delivery receipt' })
+  async sendMessage(
+    @Param('id') agentId: string,
+    @Body() body: unknown,
+  ): Promise<SendUserMessageResult> {
+    const message = SendUserMessageSchema.parse(body);
+    return this.userMessaging.sendMessage({ ...message, agentId, source: 'rest' }, () => ({
+      senderName: 'REST User',
+      framing: 'plain',
+    }));
+  }
+
   @Get()
+  @ApiContract({
+    id: 'agents.list',
+    summary: 'List the agents in a project and optionally include guests.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({
+      projectId: z.string().min(1),
+      includeGuests: z.string().optional(),
+      completeRoster: z.string().optional(),
+      track: TrackQuerySchema,
+    }),
+  })
   async listAgents(
     @Query('projectId') projectId: string,
     @Query('includeGuests') includeGuests?: string,
+    @Query('track') track?: string,
+    @Query('completeRoster') completeRoster?: string,
   ) {
     logger.info({ projectId, includeGuests }, 'GET /api/agents');
     if (!projectId) {
       throw new BadRequestException('projectId query parameter required');
     }
 
-    const agentsResult = await this.storage.listAgents(projectId);
+    const scope = trackScopeFromQuery(track);
+    // Track reads and the Chat roster (completeRoster) are not paged: their pickers and rosters need
+    // every agent. The default Main read keeps its 100-row page.
+    const completeMain = scope === 'main' && includeGuests === 'true' && completeRoster === 'true';
+    const agentsResult = await (typeof scope === 'object' || completeMain
+      ? this.storage.listAgents(projectId, scope, ALL_PROJECT_ROWS)
+      : this.storage.listAgents(projectId, scope));
 
     // If includeGuests is not 'true', return just agents (backward compatible)
     if (includeGuests !== 'true') {
       return agentsResult;
     }
 
-    // Fetch guests and combine with agents
-    const guests = await this.storage.listGuests(projectId);
+    // Track agents still need provider config details, while guests belong to Main.
+    const guests = typeof scope === 'object' ? [] : await this.storage.listGuests(projectId);
 
     // Batch-load provider configs for all agents to avoid N+1 queries
     const configIds = agentsResult.items
@@ -168,6 +226,7 @@ export class AgentsController {
       const provider = config ? providerMap.get(config.providerId) : null;
 
       return {
+        ...(typeof scope === 'object' ? agent : {}),
         id: agent.id,
         name: agent.name,
         isProjectOwner: agent.isProjectOwner,
@@ -216,6 +275,13 @@ export class AgentsController {
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'agents.get',
+    summary: 'Get an agent with information about its selected provider config.',
+    effect: 'read',
+    routing: 'project',
+    secrets: { response: ['providerConfig.options'] },
+  })
   async getAgent(@Param('id') id: string): Promise<AgentWithProvider> {
     logger.info({ id }, 'GET /api/agents/:id');
     const agent = await this.storage.getAgent(id);
@@ -252,6 +318,13 @@ export class AgentsController {
   }
 
   @Post()
+  @ApiContract({
+    id: 'agents.create',
+    summary: 'Create an agent with a profile and provider config.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateAgentSchema,
+  })
   async createAgent(@Body() body: unknown): Promise<Agent> {
     logger.info('POST /api/agents');
     const data = CreateAgentSchema.parse(body);
@@ -260,12 +333,26 @@ export class AgentsController {
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'agents.update',
+    summary: 'Update an agent and its provider or model selection.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateAgentSchema,
+  })
   async updateAgent(@Param('id') id: string, @Body() body: unknown): Promise<Agent> {
     logger.info({ id }, 'PUT /api/agents/:id');
     return this.applyAgentUpdate(id, body);
   }
 
   @Patch(':id')
+  @ApiContract({
+    id: 'agents.patch',
+    summary: 'Update selected fields of an agent.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateAgentSchema,
+  })
   async patchAgent(@Param('id') id: string, @Body() body: unknown): Promise<Agent> {
     logger.info({ id }, 'PATCH /api/agents/:id');
     return this.applyAgentUpdate(id, body);
@@ -277,6 +364,12 @@ export class AgentsController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'agents.delete',
+    summary: 'Delete an agent from a project.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteAgent(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/agents/:id');
     await this.agentLifecycle.delete(id, { actor: null });
@@ -284,6 +377,12 @@ export class AgentsController {
 
   /** Disable a team agent and stop its running session. Repeating it is allowed. */
   @Post(':id/disable')
+  @ApiContract({
+    id: 'agents.disable',
+    summary: 'Disable a team agent and stop its running session.',
+    effect: 'write',
+    routing: 'project',
+  })
   async disableAgent(@Param('id') agentId: string): Promise<Agent> {
     logger.info({ agentId }, 'POST /api/agents/:id/disable');
     return this.teamsService.disableAgent(agentId, 'web-api');
@@ -291,6 +390,12 @@ export class AgentsController {
 
   /** Clear the disabled flag. Starts no session. */
   @Post(':id/enable')
+  @ApiContract({
+    id: 'agents.enable',
+    summary: 'Enable a disabled agent.',
+    effect: 'write',
+    routing: 'project',
+  })
   async enableAgent(@Param('id') agentId: string): Promise<Agent> {
     logger.info({ agentId }, 'POST /api/agents/:id/enable');
     return this.teamsService.enableAgent(agentId);
@@ -301,6 +406,13 @@ export class AgentsController {
    * Each operation owns its per-agent lock acquisition.
    */
   @Post(':id/restart')
+  @ApiContract({
+    id: 'agents.restart',
+    summary: 'Restart an agent in a new session and report the prior stop outcome.',
+    effect: 'write',
+    routing: 'project',
+    body: RestartAgentSchema,
+  })
   async restartAgent(
     @Param('id') agentId: string,
     @Body() body: unknown,
@@ -317,7 +429,7 @@ export class AgentsController {
     // Verify agent exists and belongs to the project
     const agent = await this.storage.getAgent(agentId);
     if (agent.projectId !== projectId) {
-      throw new BadRequestException(`Agent ${agentId} does not belong to project ${projectId}`);
+      throw agentProjectMismatch(agentId, projectId);
     }
     // Refuse before the terminate so a refused launch never leaves the agent stopped.
     if (agent.disabled) {

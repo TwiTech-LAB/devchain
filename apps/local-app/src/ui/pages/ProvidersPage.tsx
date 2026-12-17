@@ -1349,15 +1349,9 @@ export function ProvidersPage() {
 
   return (
     <div>
-      <div className="mb-6">
-        <h1 className="text-3xl font-bold mb-2">Providers</h1>
-        <p className="text-muted-foreground">
-          Manage AI provider configurations for agent profiles
-        </p>
-      </div>
       <Tabs value={tab} onValueChange={(value) => setTab(value as TabKey)}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <TabsList className="h-auto flex-wrap">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <TabsList aria-label="Provider views" className="h-auto flex-wrap">
             <TabsTrigger value="providers">
               Providers
               {providersData && <CountBadge count={providersData.items.length} />}
@@ -1365,7 +1359,7 @@ export function ProvidersPage() {
             <TabsTrigger value="cli-versions">CLI versions</TabsTrigger>
           </TabsList>
           {tab === 'providers' && (
-            <div className="flex gap-2">
+            <div className="ml-auto flex flex-wrap justify-end gap-2">
               <Button
                 variant="outline"
                 onClick={() => rescanMutation.mutate()}
@@ -1386,7 +1380,7 @@ export function ProvidersPage() {
           )}
         </div>
 
-        <TabsContent value="providers" className="mt-4">
+        <TabsContent value="providers" className="mt-3">
           {isLoading && <p className="text-muted-foreground">Loading providers...</p>}
 
           {providersData && (
@@ -1600,7 +1594,7 @@ export function ProvidersPage() {
           )}
         </TabsContent>
 
-        <TabsContent value="cli-versions" className="mt-4">
+        <TabsContent value="cli-versions" className="mt-3">
           <ProviderCliVersionsSection />
           <ProviderUsageSettingsCard />
         </TabsContent>

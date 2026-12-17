@@ -1,5 +1,6 @@
 import { createLogger } from '../../../../common/logging/logger';
 import { ServiceUnavailableError } from '../../../../common/errors/service-unavailable.error';
+import { GUEST_DELIVERY_ERROR } from '../../../terminal/services/terminal-delivery.types';
 import {
   McpResponse,
   SendMessageResponse,
@@ -7,7 +8,12 @@ import {
   type SendMessageParams,
 } from '../../dtos/mcp.dto';
 import type { ChatToolContext } from './chat-context';
-import { resolveSessionContext, getActorFromContext } from '../utils/session-context-helpers';
+import {
+  getActorFromContext,
+  getSessionTrackId,
+  getSessionTrackScope,
+  resolveSessionContext,
+} from '../utils/session-context-helpers';
 import { redactParams } from '../utils/redact';
 import { toProjectAdmissionErrorResponse } from '../utils/project-admission-error';
 import {
@@ -71,6 +77,8 @@ export async function handleSendMessage(
 
     const sender = getActorFromContext(sessionCtx);
     const project = sessionCtx.project;
+    const trackId = getSessionTrackId(sessionCtx);
+    const scope = getSessionTrackScope(sessionCtx);
 
     if (!sender) {
       return {
@@ -152,7 +160,11 @@ export async function handleSendMessage(
       | undefined;
 
     if (effectiveTeamName) {
-      const matchedTeam = await ctx.teamsService.findTeamByExactName(project.id, effectiveTeamName);
+      const matchedTeam = await ctx.teamsService.findTeamByExactName(
+        project.id,
+        effectiveTeamName,
+        scope,
+      );
 
       if (!matchedTeam) {
         return {
@@ -167,7 +179,7 @@ export async function handleSendMessage(
       const fullTeam = await ctx.teamsService.getTeam(matchedTeam.id, {
         excludeDisabledMembers: true,
       });
-      if (!fullTeam) {
+      if (!fullTeam || (fullTeam.trackId ?? null) !== trackId) {
         return {
           success: false,
           error: {
@@ -190,6 +202,7 @@ export async function handleSendMessage(
         }
 
         const agent = await ctx.storage.getAgent(agentId);
+        if ((agent.trackId ?? null) !== trackId) continue;
         recipientCandidates.push({
           type: 'agent',
           id: agent.id,
@@ -210,9 +223,9 @@ export async function handleSendMessage(
       };
     } else if (validated.recipientAgentNames && validated.recipientAgentNames.length > 0) {
       for (const name of validated.recipientAgentNames) {
-        const recipient = await resolveRecipientByName(ctx, project.id, name);
+        const recipient = await resolveRecipientByName(ctx, project.id, name, scope);
         if (!recipient) {
-          const availableNames = await getAvailableRecipientNames(ctx, project.id);
+          const availableNames = await getAvailableRecipientNames(ctx, project.id, scope);
           return {
             success: false,
             error: {
@@ -318,12 +331,12 @@ export async function handleSendMessage(
     }
 
     for (const recipient of guestRecipients) {
-      if (!recipient.tmuxSessionId) {
+      if (!recipient.registration) {
         queued.push({
           name: recipient.name,
           type: 'guest',
           status: 'failed',
-          error: 'No session',
+          error: GUEST_DELIVERY_ERROR,
         });
         continue;
       }
@@ -338,7 +351,7 @@ export async function handleSendMessage(
           senderType: senderType as 'agent' | 'guest',
         });
         const result = await ctx.agentMessageDelivery.deliverToGuest(
-          recipient.tmuxSessionId,
+          recipient.registration,
           guestText,
           ['Enter'],
         );

@@ -1,3 +1,5 @@
+import type { ProjectCheckoutInspection } from '@/modules/worktrees/worktrees.types';
+import { fetchOrThrow, SessionApiError } from '@/ui/lib/http-json';
 import type {
   ConfiguredReplaceCommitInput,
   CreateFromTemplateInput,
@@ -65,6 +67,14 @@ async function postConfiguredReplace<T>(
     throw new Error(failureText(result, `Request failed with status ${response.status}`));
   }
   return response.json() as Promise<T>;
+}
+
+export function projectCheckoutRefusal(error: unknown): ProjectCheckoutInspection | undefined {
+  if (!(error instanceof SessionApiError) || error.payload?.code !== 'PROJECT_CHECKOUTS_NOT_CLEAN')
+    return;
+  const { checkouts, discardToken } = error.payload.details ?? {};
+  if (Array.isArray(checkouts) && typeof discardToken === 'string')
+    return { checkouts, discardToken };
 }
 
 export class ProjectsHttpApi implements ProjectsPageApi {
@@ -229,16 +239,14 @@ export class ProjectsHttpApi implements ProjectsPageApi {
     return response.json() as Promise<UpdateProjectResponse>;
   }
 
-  async deleteProject(projectId: string): Promise<void> {
-    const response = await apiFetch(
-      `/api/projects/${projectId}`,
+  async deleteProject(projectId: string, discardToken?: string): Promise<void> {
+    const query = discardToken ? `?discardToken=${encodeURIComponent(discardToken)}` : '';
+    await fetchOrThrow(
+      `/api/projects/${projectId}${query}`,
       { method: 'DELETE' },
-      { backend: HOME_BACKEND },
+      'Failed to delete project',
+      (input, init) => apiFetch(input, init, { backend: HOME_BACKEND }),
     );
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ message: 'Failed to delete project' }));
-      throw new Error(error.message || 'Failed to delete project');
-    }
   }
 
   async loadSetupPreview(

@@ -438,6 +438,9 @@ export class RemoteOperationsService {
       force,
       ...(dockerCopyBack && !force && { dockerCopyBack }),
       ...(needsGitReopen && { gitAdmissionClosed: true }),
+      ...(superseded?.kind === 'detach' &&
+        superseded.remoteId === remoteId &&
+        superseded.details.tracksReleased === true && { tracksReleased: true }),
     };
     const detach = await this.runner.start({
       kind: 'detach',

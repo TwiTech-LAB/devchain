@@ -12,9 +12,18 @@ import {
 } from '@nestjs/common';
 import { ApiBody, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
+import { ApiContract } from '../../../common/http/api-contract';
 import { IntegrationAdmissionGuard } from '../../../common/guards/integration-admission.guard';
 import type { IntegrationProvider } from '../../storage/models/domain.models';
-import { parseOrThrow as parseWithFallback } from '../request-validation';
+import {
+  connectionEpochHeaderSchema,
+  epochHeaders,
+  idempotencyKeyHeaderSchema,
+  parseOrThrow as parseWithFallback,
+  projectIdSchema,
+  projectQuerySchema,
+  timeMutationHeaders,
+} from '../request-validation';
 import type {
   ExternalMyWorkResult,
   ExternalTaskActionResult,
@@ -29,10 +38,7 @@ import type {
   ExternalTimeOperationReceiptView,
   ExternalTimeOperationVerifyResult,
 } from '../models/external-time-mutation.models';
-import {
-  MAX_TIME_OPERATION_ID_LENGTH,
-  TIME_OPERATION_ID_PATTERN,
-} from '../models/external-time-mutation.models';
+import { MAX_TIME_OPERATION_ID_LENGTH } from '../models/external-time-mutation.models';
 import type {
   ExternalCommentDeleteOutcome,
   ExternalEditSessionView,
@@ -77,7 +83,6 @@ import { ExternalMyWorkService } from './external-my-work.service';
 import { ExternalTimeMutationService } from './external-time-mutation.service';
 
 const providerSchema = z.enum(INTEGRATION_PROVIDER_IDS);
-const projectIdSchema = z.string().uuid('projectId must be a valid UUID.');
 const querySchema = z
   .object({
     projectId: projectIdSchema,
@@ -92,6 +97,10 @@ const taskCommentsQuerySchema = z
   .strict();
 const remoteTaskIdSchema = z.string().trim().min(1).max(MAX_REMOTE_TASK_ID_LENGTH);
 const remoteScopeKeySchema = z.string().trim().min(1).max(256);
+const timeEntryQuerySchema = projectQuerySchema.extend({
+  // Fastify supplies repeated query values as an array, which the handler stringifies.
+  scopeKey: remoteScopeKeySchema.or(z.array(z.string()).nonempty()),
+});
 const statusInputSchema = z
   .object({ status: z.string().trim().min(1).max(MAX_STATUS_LENGTH) })
   .strict();
@@ -138,17 +147,6 @@ const commentEditSessionInputSchema = z
     lookupToken: z.string().trim().min(1).max(1_024).nullable().optional(),
   })
   .strict();
-/** Connection epoch precondition: the generation the caller acts against. */
-const connectionEpochHeaderSchema = z
-  .string()
-  .trim()
-  .regex(/^\d{1,10}$/, 'Invalid connection epoch')
-  .transform(Number);
-const idempotencyKeyHeaderSchema = z
-  .string()
-  .trim()
-  .regex(TIME_OPERATION_ID_PATTERN, 'Invalid idempotency key')
-  .max(MAX_TIME_OPERATION_ID_LENGTH);
 const remoteEntryIdSchema = z.string().trim().min(1).max(256);
 const operationIdSchema = z.string().trim().min(1).max(MAX_TIME_OPERATION_ID_LENGTH);
 
@@ -177,6 +175,13 @@ export class ExternalMyWorkController {
   ) {}
 
   @Get(':provider')
+  @ApiContract({
+    id: 'integrations.list-my-work',
+    summary: 'List work assigned to the connected ClickUp or Jira account.',
+    effect: 'read',
+    routing: 'home',
+    query: querySchema,
+  })
   @ApiOperation({ summary: 'Load normalized assigned work from a connected provider' })
   @ApiParam({ name: 'provider', enum: [...INTEGRATION_PROVIDER_IDS] })
   @ApiQuery({ name: 'includeCompleted', required: false, type: Boolean })
@@ -200,6 +205,13 @@ export class ExternalMyWorkController {
   }
 
   @Get(':provider/tasks/:taskId')
+  @ApiContract({
+    id: 'integrations.get-task',
+    summary: 'Read a remote task and its DevChain link status and available actions.',
+    effect: 'read',
+    routing: 'home',
+    query: projectQuerySchema,
+  })
   @ApiOperation({ summary: 'Load normalized detail and action capabilities for a remote task' })
   @ApiParam({ name: 'provider', enum: [...INTEGRATION_PROVIDER_IDS] })
   @ApiParam({ name: 'taskId', type: String })
@@ -219,6 +231,13 @@ export class ExternalMyWorkController {
   }
 
   @Get(':provider/tasks/:taskId/comments')
+  @ApiContract({
+    id: 'integrations.list-comments',
+    summary: 'Read a page of remote task comments and its cursor for older comments.',
+    effect: 'read',
+    routing: 'home',
+    query: taskCommentsQuerySchema,
+  })
   @ApiOperation({ summary: 'Load normalized newest-first comment history for a remote task' })
   @ApiParam({ name: 'provider', enum: [...INTEGRATION_PROVIDER_IDS] })
   @ApiParam({ name: 'taskId', type: String })
@@ -240,6 +259,15 @@ export class ExternalMyWorkController {
   }
 
   @Get(':provider/tasks/:taskId/time-entries')
+  @ApiContract({
+    id: 'integrations.list-time-entries',
+    summary: "List the connected user's time entries on a remote task from the last 30 days.",
+    effect: 'read',
+    routing: 'home',
+    query: projectQuerySchema,
+    headers: epochHeaders,
+    description: 'Send x-devchain-connection-epoch with the connection generation you read.',
+  })
   @ApiOperation({
     summary: "Load the connected user's normalized 30-day time-entry history for a remote task",
     description:
@@ -272,6 +300,14 @@ export class ExternalMyWorkController {
   }
 
   @Put(':provider/tasks/:taskId/status')
+  @ApiContract({
+    id: 'integrations.change-task-status',
+    summary: 'Set a remote task to a status supported by its provider.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: statusInputSchema,
+  })
   @ApiOperation({ summary: 'Change a remote task status' })
   @ApiParam({ name: 'provider', enum: [...INTEGRATION_PROVIDER_IDS] })
   @ApiParam({ name: 'taskId', type: String })
@@ -297,6 +333,14 @@ export class ExternalMyWorkController {
   }
 
   @Post(':provider/tasks/:taskId/comments')
+  @ApiContract({
+    id: 'integrations.add-comment',
+    summary: 'Add a plain-text comment to a remote task.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: commentInputSchema,
+  })
   @ApiOperation({ summary: 'Add a plain-text remote task comment' })
   @ApiParam({ name: 'provider', enum: [...INTEGRATION_PROVIDER_IDS] })
   @ApiParam({ name: 'taskId', type: String })
@@ -321,6 +365,17 @@ export class ExternalMyWorkController {
   }
 
   @Post(':provider/tasks/:taskId/time-entries')
+  @ApiContract({
+    id: 'integrations.create-time-entry',
+    summary: 'Log a manual time entry on a remote task.',
+    effect: 'write',
+    routing: 'home',
+    query: timeEntryQuerySchema,
+    body: timeEntryInputSchema,
+    headers: timeMutationHeaders,
+    description:
+      'Send x-devchain-connection-epoch with the connection generation you read. The idempotency-key identifies this write so an exact repeat can return its recorded result. If the answer is lost, resend the same key with the same inputs. Use new keys only for new writes.',
+  })
   @ApiOperation({
     summary: 'Create a manual remote task time entry behind an operation receipt',
     description:
@@ -370,6 +425,17 @@ export class ExternalMyWorkController {
   }
 
   @Put(':provider/tasks/:taskId/time-entries/:entryId')
+  @ApiContract({
+    id: 'integrations.update-time-entry',
+    summary: 'Change the start, duration, or note of a time entry owned by the connected account.',
+    effect: 'write',
+    routing: 'home',
+    query: timeEntryQuerySchema,
+    body: timeEntryInputSchema,
+    headers: timeMutationHeaders,
+    description:
+      'Send x-devchain-connection-epoch with the connection generation you read. The idempotency-key identifies this write so an exact repeat can return its recorded result. If the answer is lost, resend the same key with the same inputs. Use new keys only for new writes.',
+  })
   @ApiOperation({
     summary: 'Update an owned remote time entry behind an operation receipt',
     description:
@@ -415,6 +481,16 @@ export class ExternalMyWorkController {
   }
 
   @Delete(':provider/tasks/:taskId/time-entries/:entryId')
+  @ApiContract({
+    id: 'integrations.delete-time-entry',
+    summary: 'Delete a remote time entry owned by the connected account.',
+    effect: 'destructive',
+    routing: 'home',
+    query: timeEntryQuerySchema,
+    headers: timeMutationHeaders,
+    description:
+      'Send x-devchain-connection-epoch with the connection generation you read. The idempotency-key identifies this write so an exact repeat can return its recorded result. If the answer is lost, resend the same key with the same inputs. Use new keys only for new writes.',
+  })
   @ApiOperation({
     summary: 'Delete an owned remote time entry behind an operation receipt',
     description:
@@ -461,6 +537,15 @@ export class ExternalMyWorkController {
   }
 
   @Get(':provider/time-operations/:operationId')
+  @ApiContract({
+    id: 'integrations.get-time-operation',
+    summary: 'Read the receipt and current outcome of a time-entry operation.',
+    effect: 'read',
+    routing: 'home',
+    query: projectQuerySchema,
+    headers: epochHeaders,
+    description: 'Send x-devchain-connection-epoch with the connection generation you read.',
+  })
   @ApiOperation({
     summary: 'Read one time-entry operation receipt',
     description: 'Requires the X-DevChain-Connection-Epoch precondition header.',
@@ -487,6 +572,16 @@ export class ExternalMyWorkController {
   }
 
   @Post(':provider/time-operations/:operationId/verify')
+  @ApiContract({
+    id: 'integrations.verify-time-operation',
+    summary:
+      'Verify an unknown time-entry outcome against the provider and update its receipt when resolved.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    headers: epochHeaders,
+    description: 'Send x-devchain-connection-epoch with the connection generation you read.',
+  })
   @ApiOperation({
     summary: 'Resolve an unknown time-entry operation from exact provider proof',
     description:
@@ -515,6 +610,16 @@ export class ExternalMyWorkController {
   }
 
   @Post(':provider/time-operations/:operationId/acknowledge')
+  @ApiContract({
+    id: 'integrations.acknowledge-time-operation',
+    summary:
+      'Acknowledge an unresolved time-entry outcome and release its local guard without recording success.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    headers: epochHeaders,
+    description: 'Send x-devchain-connection-epoch with the connection generation you read.',
+  })
   @ApiOperation({
     summary: 'Acknowledge the duplicate risk of an unknown time-entry operation',
     description:
@@ -543,6 +648,15 @@ export class ExternalMyWorkController {
   }
 
   @Post(':provider/links/batch')
+  @ApiContract({
+    id: 'integrations.list-task-links',
+    summary:
+      'Look up DevChain links for a batch of remote tasks and optionally include logged estimate minutes.',
+    effect: 'read',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: linkLookupBodySchema,
+  })
   @ApiOperation({ summary: 'Resolve DevChain link state for remote task cards' })
   @ApiParam({ name: 'provider', enum: [...INTEGRATION_PROVIDER_IDS] })
   async getTaskLinkStates(
@@ -561,6 +675,13 @@ export class ExternalMyWorkController {
   }
 
   @Post(':provider/tasks/:taskId/edit-sessions')
+  @ApiContract({
+    id: 'integrations.open-description-session',
+    summary: 'Open a session for editing a remote task description from its current content.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+  })
   @ApiOperation({
     summary: 'Open a bounded description-edit session from a fresh baseline read',
     description:
@@ -587,6 +708,15 @@ export class ExternalMyWorkController {
   }
 
   @Post(':provider/tasks/:taskId/comments/:commentId/delete-sessions')
+  @ApiContract({
+    id: 'integrations.open-comment-delete-session',
+    summary: 'Open a session for deleting a remote comment owned by the connected account.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: deleteSessionInputSchema.nullish(),
+    description: 'For ClickUp, send the comment’s lookupToken from the comments page as pageProof.',
+  })
   @ApiOperation({
     summary: 'Open an owner-validated comment-deletion session through a bounded lookup',
     description:
@@ -620,6 +750,13 @@ export class ExternalMyWorkController {
   }
 
   @Post('edit-sessions/:sessionId/touch')
+  @ApiContract({
+    id: 'integrations.touch-edit-session',
+    summary: 'Extend the idle lifetime of an active edit session.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+  })
   @ApiOperation({
     summary: 'Keep a dirty editor session active without contacting the provider',
   })
@@ -636,6 +773,13 @@ export class ExternalMyWorkController {
   }
 
   @Post('edit-sessions/:sessionId/verify')
+  @ApiContract({
+    id: 'integrations.verify-edit-session',
+    summary: 'Reconcile an edit or delete session after an uncertain remote outcome.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+  })
   @ApiOperation({
     summary: 'Verify a session against a fresh remote read after an unknown outcome',
     description:
@@ -654,6 +798,14 @@ export class ExternalMyWorkController {
   }
 
   @Post('edit-sessions/:sessionId/save')
+  @ApiContract({
+    id: 'integrations.save-edit-session',
+    summary: 'Save a rich description or comment using the current session revision.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: descriptionWriteSchema,
+  })
   @ApiOperation({
     summary: 'Save canonical rich content through a current editable session',
     description:
@@ -686,6 +838,13 @@ export class ExternalMyWorkController {
   }
 
   @Post('edit-sessions/:sessionId/reload')
+  @ApiContract({
+    id: 'integrations.reload-edit-session',
+    summary: 'Refresh an edit session baseline from the provider and update its revision.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+  })
   @ApiOperation({
     summary: 'Reload an editable or diverged session baseline from a fresh provider read',
     description:
@@ -704,6 +863,13 @@ export class ExternalMyWorkController {
   }
 
   @Get(':provider/tasks/:taskId/rich-description')
+  @ApiContract({
+    id: 'integrations.get-rich-description',
+    summary: 'Read the canonical rich description of a remote task.',
+    effect: 'read',
+    routing: 'home',
+    query: projectQuerySchema,
+  })
   @ApiOperation({
     summary: 'Stateless canonical rich-description read (allocates no session)',
     description:
@@ -726,6 +892,15 @@ export class ExternalMyWorkController {
   }
 
   @Post(':provider/tasks/:taskId/comments/:commentId/edit-sessions')
+  @ApiContract({
+    id: 'integrations.open-comment-edit-session',
+    summary: 'Open a session for editing a remote comment owned by the connected account.',
+    effect: 'write',
+    routing: 'home',
+    query: projectQuerySchema,
+    body: commentEditSessionInputSchema.nullish(),
+    description: 'For ClickUp, send the comment’s lookupToken from the comments page.',
+  })
   @ApiOperation({
     summary: 'Open an owner-validated comment-edit session through a bounded lookup',
     description:
@@ -759,6 +934,13 @@ export class ExternalMyWorkController {
   }
 
   @Delete('edit-sessions/:sessionId')
+  @ApiContract({
+    id: 'integrations.delete-comment',
+    summary: 'Delete the owned remote comment identified by a deletion session.',
+    effect: 'destructive',
+    routing: 'home',
+    query: projectQuerySchema,
+  })
   @ApiOperation({
     summary: 'Execute the owned comment deletion of a current session',
     description:

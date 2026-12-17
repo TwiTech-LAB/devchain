@@ -1,7 +1,8 @@
 import React from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { HeaderTrackSwitcher } from './shared/HeaderTrackSwitcher';
 import { Layout } from './Layout';
 import { RuntimeProvider } from '../hooks/useRuntime';
 import userEvent from '@testing-library/user-event';
@@ -27,15 +28,10 @@ jest.mock('../hooks/use-toast', () => ({
   useToast: () => ({ toast: jest.fn(), toasts: [], dismiss: jest.fn() }),
 }));
 
-jest.mock('../hooks/useBreadcrumbs', () => ({
-  BreadcrumbsProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  useBreadcrumbs: () => ({ items: [] }),
-}));
-
 jest.mock('./shared', () => ({
-  Breadcrumbs: () => null,
+  ...jest.requireActual('./shared/Breadcrumbs'),
   ToastHost: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  EpicSearchInput: () => null,
+  ...jest.requireActual('./shared/EpicSearchInput'),
 }));
 
 jest.mock('../hooks/useAppSocket', () => ({
@@ -46,6 +42,7 @@ jest.mock('../terminal-windows', () => ({
   TerminalWindowsProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   TerminalWindowsLayer: () => <div data-testid="terminal-layer" />,
   useTerminalWindowManager: () => jest.fn(),
+  useLowerTerminalWindows: jest.fn(),
   useTerminalWindows: () => ({
     windows: [],
     closeWindow: jest.fn(),
@@ -88,7 +85,7 @@ Object.defineProperty(window, 'matchMedia', {
 });
 
 describe('Board navigation', () => {
-  async function renderLayoutAt(initialEntry: string) {
+  async function renderLayoutAt(initialEntry: string, page = <div>Layout Test Content</div>) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -97,9 +94,7 @@ describe('Board navigation', () => {
       <QueryClientProvider client={queryClient}>
         <RuntimeProvider>
           <MemoryRouter initialEntries={[initialEntry]}>
-            <Layout>
-              <div>Layout Test Content</div>
-            </Layout>
+            <Layout>{page}</Layout>
           </MemoryRouter>
         </RuntimeProvider>
       </QueryClientProvider>,
@@ -115,7 +110,9 @@ describe('Board navigation', () => {
   }
 
   function boardLink(): HTMLElement {
-    return screen.getByRole('link', { name: 'Board' });
+    return within(screen.getByRole('navigation', { name: 'Main navigation' })).getByRole('link', {
+      name: 'Board',
+    });
   }
 
   describe('Board sidebar active state', () => {
@@ -139,25 +136,79 @@ describe('Board navigation', () => {
       cleanup();
     });
 
-    it.each([
-      { label: 'marks the Board item active on the native board route', path: '/board' },
-      {
-        label: 'marks the Board item active on a provider work-area route',
-        path: '/board/clickup/space-901',
-      },
-      { label: 'keeps the Board item active on epic detail routes', path: '/epics/epic-1' },
-    ] as const)('$label', async ({ path }) => {
-      await renderLayoutAt(path);
-
-      expect(boardLink()).toHaveAttribute('aria-current', 'page');
+    // Layout and the real portal must share a router for navigation to remove the control.
+    it('mounts one Track after Project, before search, only for the contributing page', async () => {
+      const triggerRef = React.createRef<HTMLButtonElement>();
+      const label = 'A long feature name '.repeat(5).trim();
+      const page = (
+        <Routes>
+          <Route
+            path="/board"
+            element={
+              <HeaderTrackSwitcher
+                triggerRef={triggerRef}
+                options={[{ value: 'feature', label }]}
+                value="feature"
+                onValueChange={jest.fn()}
+              />
+            }
+          />
+          <Route path="/projects" element={<div>Projects page</div>} />
+        </Routes>
+      );
+      await renderLayoutAt('/board', page);
+      const header = within(screen.getByRole('banner'));
+      const project = header.getByRole('combobox', { name: 'Selected project' });
+      const track = screen.getByRole('combobox', { name: 'Track' });
+      const search = header.getByRole('textbox', { name: 'Search epics in project' });
+      expect(triggerRef.current).toBe(track);
+      expect(track).toHaveAttribute('title', label);
+      expect(project).toAppearBefore(track);
+      expect(track).toAppearBefore(search);
+      track.focus();
+      await userEvent.keyboard('gp');
+      expect(track).toHaveFocus();
+      await userEvent.tab();
+      expect(search).toHaveFocus();
+      await userEvent.click(screen.getByRole('link', { name: 'Projects' }));
+      expect(screen.queryByRole('combobox', { name: 'Track' })).toBeNull();
+      expect(triggerRef.current).toBeNull();
     });
 
-    it.each(['/board/clickup'])(
-      'marks the Board item active on the %s provider route',
+    it('does not fall back to inline track controls when the project is unavailable', async () => {
+      useSelectedProjectMock.mockReturnValue({
+        projects: [],
+        selectedProjectId: null,
+        selectedProject: null,
+        setSelectedProjectId: jest.fn(),
+      });
+      await renderLayoutAt(
+        '/board',
+        <HeaderTrackSwitcher
+          options={[{ value: 'main', label: 'Main' }]}
+          value="main"
+          onValueChange={jest.fn()}
+        />,
+      );
+      expect(screen.queryByRole('combobox', { name: 'Track' })).toBeNull();
+    });
+
+    it('marks Board active and uses its label for the primary heading', async () => {
+      await renderLayoutAt('/board');
+
+      expect(boardLink()).toHaveAttribute('aria-current', 'page');
+      expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Board');
+    });
+
+    it.each(['/board/clickup', '/board/clickup/space-901', '/epics/epic-1'])(
+      'keeps Board active and links back to it without a primary heading on %s',
       async (path) => {
         await renderLayoutAt(path);
 
         expect(boardLink()).toHaveAttribute('aria-current', 'page');
+        const trail = within(screen.getByRole('navigation', { name: 'Breadcrumb' }));
+        expect(trail.getByRole('link', { name: 'Board' })).toHaveAttribute('href', '/board');
+        expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
       },
     );
 
@@ -170,7 +221,9 @@ describe('Board navigation', () => {
 });
 function LocationProbe() {
   const location = useLocation();
-  return <div data-testid="current-location">{`${location.pathname}${location.search}`}</div>;
+  return (
+    <div data-testid="current-location">{`${location.pathname}${location.search}${location.hash}`}</div>
+  );
 }
 
 async function renderLayout(initialEntries: string[] = ['/projects']) {
@@ -264,6 +317,86 @@ describe('Cloud sidebar navigation', () => {
     expect(screen.getByRole('link', { name: 'Settings' })).toBeInTheDocument();
   });
 
+  // A mounted shell observes both the link state and the real breadcrumb on query-only changes.
+  it('keeps the Cloud heading and current link in sync with the exact section', async () => {
+    cloudUiEnabled = true;
+    await renderLayout(['/cloud?othersection=notifications&section=remote-vm']);
+
+    const cloud = await screen.findByRole('link', { name: 'Cloud' });
+    const notifications = screen.getByRole('link', { name: 'Notifications' });
+    expect(cloud).toHaveAttribute('aria-current', 'page');
+    expect(notifications).not.toHaveAttribute('aria-current');
+    expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Cloud');
+
+    await userEvent.click(notifications);
+
+    expect(cloud).not.toHaveAttribute('aria-current');
+    expect(notifications).toHaveAttribute('aria-current', 'page');
+    const heading = screen.getByRole('heading', { level: 1 });
+    expect(heading).toHaveAccessibleName('Notifications');
+    expect(heading).toHaveAttribute('aria-current', 'page');
+  });
+
+  // Only the mounted shell ties the real Radix menu and router to the primary heading.
+  it('switches Settings destinations from the keyboard and keeps the sidebar active', async () => {
+    const user = userEvent.setup();
+    await renderLayout(['/settings?section=system&tab=operator-mcp&mcp=public&keep=1#focus']);
+    const trail = within(screen.getByRole('navigation', { name: 'Breadcrumb' }));
+    const sidebar = within(screen.getByRole('navigation', { name: 'Main navigation' }));
+    expect(sidebar.getByRole('link', { name: 'Settings', current: 'page' })).toHaveAttribute(
+      'href',
+      '/settings?keep=1#focus',
+    );
+    expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Operator MCP');
+    const trigger = trail.getByRole('button', { name: 'Operator MCP' });
+    trigger.focus();
+    await user.keyboard('{ArrowDown}');
+    const current = await screen.findByRole('menuitem', { current: 'page' });
+    expect(current).toHaveAttribute(
+      'href',
+      '/settings?section=system&tab=operator-mcp&mcp=public&keep=1#focus',
+    );
+    expect(screen.getAllByRole('menuitem')).toHaveLength(10);
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(trigger).toHaveFocus());
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByRole('menuitem', { name: 'Operator MCP' })).toHaveFocus(),
+    );
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(screen.getByTestId('current-location').textContent).toBe(
+      '/settings?section=system&tab=operator-mcp&mcp=public&keep=1#focus',
+    );
+    await user.keyboard('{Enter}');
+    await waitFor(() =>
+      expect(screen.getByRole('menuitem', { name: 'Operator MCP' })).toHaveFocus(),
+    );
+    await user.keyboard('{ArrowDown}');
+    const checks = screen.getByRole('menuitem', { name: 'Checks' });
+    await waitFor(() => expect(checks).toHaveFocus());
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Checks');
+    expect(screen.getByTestId('current-location').textContent).toBe(
+      '/settings?section=system&keep=1#focus',
+    );
+    expect(screen.getAllByRole('link', { name: /Preflight/ })).toHaveLength(2);
+    await user.click(trail.getByRole('link', { name: 'Settings' }));
+    expect(screen.getByTestId('current-location').textContent).toBe('/settings?keep=1#focus');
+    expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Settings');
+    expect(trail.queryByRole('button')).toBeNull();
+  });
+
+  it('mounts the plugin policy hint outside the heading only on Plugins', async () => {
+    await renderLayout(['/plugins']);
+    const hint = 'Policy changes don’t install plugins.';
+    expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Plugins');
+    expect(screen.getByText(hint)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('link', { name: 'Projects' }));
+    expect(screen.queryByText(hint)).not.toBeInTheDocument();
+  });
+
   it('mounts the activity reporter with the effective selected project', async () => {
     await renderLayout();
 
@@ -273,10 +406,13 @@ describe('Cloud sidebar navigation', () => {
   it('shows Cloud and Notifications nav items when Cloud UI is enabled', async () => {
     cloudUiEnabled = true;
 
-    await renderLayout();
+    await renderLayout(['/Cloud/?section=notifications']);
 
-    expect(await screen.findByRole('link', { name: 'Cloud' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Notifications' })).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: 'Cloud' })).not.toHaveAttribute('aria-current');
+    expect(
+      screen.getByRole('link', { name: 'Notifications', current: 'page' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Notifications');
     expect(screen.getByRole('link', { name: 'Cloud' })).toHaveAttribute('href', '/cloud');
     expect(screen.getByRole('link', { name: 'Settings' })).toBeInTheDocument();
   });

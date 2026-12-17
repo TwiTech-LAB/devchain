@@ -57,6 +57,7 @@ function makeEpic(): Epic {
   return {
     id: 'epic-1',
     projectId: 'proj-1',
+    trackId: null,
     title: 'Generated',
     description: null,
     statusId: 'status-1',
@@ -168,7 +169,7 @@ describe('ScheduledEpicRunnerService', () => {
 
       expect(epicsService.createEpicForProject).toHaveBeenCalledWith(
         'proj-1',
-        expect.objectContaining({ title: expect.any(String) }),
+        expect.objectContaining({ title: expect.any(String), trackId: null }),
         undefined,
         expect.any(Function),
       );

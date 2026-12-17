@@ -37,6 +37,7 @@ export const E2EE_SHARED_KEY_BYTES = 32;
  * other use of the same ECDH secret. Fixed and identical on both sides.
  */
 export const E2EE_HKDF_INFO = 'devchain-e2ee-v1';
+export const OPERATOR_E2EE_HKDF_INFO = 'devchain-operator-e2ee-v1';
 
 /**
  * HKDF `salt` for the shared-key derivation. A non-secret, fixed domain constant — the
@@ -52,6 +53,7 @@ export const PAIRING_SECRET_BYTES = 32;
 export const PAIRING_MAC_BYTES = 32;
 
 const TRANSCRIPT_DOMAIN = 'devchain/e2ee/pairing/transcript/v1';
+const OPERATOR_ENROLL_TRANSCRIPT_DOMAIN = 'devchain-operator-helper-enroll-v1';
 
 const utf8 = new TextEncoder();
 
@@ -62,6 +64,17 @@ const utf8 = new TextEncoder();
  * The raw ECDH secret is never returned (only its HKDF expansion).
  */
 export function deriveSharedKey(privateKey: Uint8Array, peerPublicKey: Uint8Array): Uint8Array {
+  return deriveKey(privateKey, peerPublicKey, E2EE_HKDF_INFO);
+}
+
+export function deriveOperatorSharedKey(
+  privateKey: Uint8Array,
+  peerPublicKey: Uint8Array,
+): Uint8Array {
+  return deriveKey(privateKey, peerPublicKey, OPERATOR_E2EE_HKDF_INFO);
+}
+
+function deriveKey(privateKey: Uint8Array, peerPublicKey: Uint8Array, info: string): Uint8Array {
   if (privateKey.length !== X25519_PRIVATE_KEY_BYTES) {
     throw new TypeError(
       `deriveSharedKey: privateKey must be ${X25519_PRIVATE_KEY_BYTES} bytes, got ${privateKey.length}`,
@@ -73,13 +86,7 @@ export function deriveSharedKey(privateKey: Uint8Array, peerPublicKey: Uint8Arra
     );
   }
   const ecdh = x25519.getSharedSecret(privateKey, peerPublicKey);
-  return hkdf(
-    sha256,
-    ecdh,
-    utf8.encode(E2EE_HKDF_SALT),
-    utf8.encode(E2EE_HKDF_INFO),
-    E2EE_SHARED_KEY_BYTES,
-  );
+  return hkdf(sha256, ecdh, utf8.encode(E2EE_HKDF_SALT), utf8.encode(info), E2EE_SHARED_KEY_BYTES);
 }
 
 /** Inputs that uniquely pin a pairing handshake — both ends must agree byte-for-byte. */
@@ -104,14 +111,35 @@ export interface PairingTranscriptInput {
  * cannot be replayed onto another pairing.
  */
 export function buildPairingTranscript(input: PairingTranscriptInput): Uint8Array {
-  return concat(
-    field(utf8.encode(TRANSCRIPT_DOMAIN)),
-    field(utf8.encode(input.channelId)),
-    field(utf8.encode(input.pcKid)),
-    field(input.pcPublicKey),
-    field(utf8.encode(input.mobileKid)),
-    field(input.mobilePublicKey),
+  return buildTranscript(
+    TRANSCRIPT_DOMAIN,
+    utf8.encode(input.channelId),
+    utf8.encode(input.pcKid),
+    input.pcPublicKey,
+    utf8.encode(input.mobileKid),
+    input.mobilePublicKey,
   );
+}
+
+export interface OperatorEnrollTranscriptInput {
+  homePublicKey: Uint8Array;
+  helperPublicKey: Uint8Array;
+  instanceId: string;
+  offerId: string;
+}
+
+export function buildOperatorEnrollTranscript(input: OperatorEnrollTranscriptInput): Uint8Array {
+  return buildTranscript(
+    OPERATOR_ENROLL_TRANSCRIPT_DOMAIN,
+    input.homePublicKey,
+    input.helperPublicKey,
+    utf8.encode(input.instanceId),
+    utf8.encode(input.offerId),
+  );
+}
+
+function buildTranscript(domain: string, ...fields: Uint8Array[]): Uint8Array {
+  return concat(field(utf8.encode(domain)), ...fields.map(field));
 }
 
 /**

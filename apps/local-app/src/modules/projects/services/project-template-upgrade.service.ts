@@ -1,3 +1,4 @@
+import { tracksExistRefusal } from '../helpers/project-import';
 import { ExportSchema } from '@devchain/shared';
 import type { PreservationReview } from '../../../common/project-preservation.contract';
 import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
@@ -22,6 +23,7 @@ import { UnifiedTemplateService } from '../../registry/services/unified-template
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { isUnreadableProjectMapError } from '../../settings/local/project-settings-slices';
 import { getTemplateProjectSettingsMapKeys } from '../template-codec/codecs/project-settings.codec';
+import type { VaultAccessPolicy } from '../template-codec/import-context';
 import { SettingsService } from '../../settings/services/settings.service';
 import { ProjectsService, type ImportProjectInput } from './projects.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
@@ -55,6 +57,7 @@ export interface UpgradeProjectInput
     | 'statusMappings'
     | 'preserveTeamSetup'
     | 'expectedDeletedScheduleIds'
+    | 'vaultAccess'
   > {
   projectId: string;
   targetVersion: string;
@@ -63,7 +66,7 @@ export interface UpgradeProjectInput
 export interface UpgradePreviewInput
   extends Pick<
     ImportProjectInput,
-    'preserveTeamSetup' | 'selectedProviderNames' | 'familyProviderMappings'
+    'preserveTeamSetup' | 'selectedProviderNames' | 'familyProviderMappings' | 'vaultAccess'
   > {
   projectId: string;
   targetVersion: string;
@@ -98,6 +101,7 @@ export interface UpgradeResult {
   mutationStarted?: false;
   /** Failed effects following a committed replace. */
   warnings?: ImportEffectWarning[];
+  vaultAccessSkipped?: 'operator';
   /** Actionable prompt references when a template would skip required prompts. */
   promptReferenceValidation?: PromptReferenceValidationFailure['promptReferenceValidation'];
   /** Structured replace-import readiness details for non-mutating failures. */
@@ -229,7 +233,9 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
    * Preview and commit both call this method, so neither can silently switch between registry
    * cache and bundled content for the same requested version.
    */
-  private async resolveUpgradeTarget(input: UpgradePreviewInput): Promise<UpgradeTargetResolution> {
+  private async resolveUpgradeTarget(
+    input: Pick<UpgradePreviewInput, 'projectId' | 'targetVersion'>,
+  ): Promise<UpgradeTargetResolution> {
     const { projectId, targetVersion } = input;
     const metadata = this.settingsService.getProjectTemplateMetadata(projectId);
     if (!metadata) {
@@ -335,6 +341,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
       preserveTeamSetup,
       selectedProviderNames,
       familyProviderMappings,
+      vaultAccess,
     } = input;
     logger.info({ projectId, targetVersion }, 'Resolving project upgrade preview');
     const resolution = await this.resolveUpgradeTarget(input);
@@ -344,6 +351,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
 
     const check = await this.projectsService.importProject({
       projectId,
+      vaultAccess,
       payload: content,
       dryRun: true,
       preserveTeamSetup,
@@ -371,11 +379,12 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
    * @see UpgradeResult for the response structure
    */
   async upgradeProject(input: UpgradeProjectInput): Promise<UpgradeResult> {
-    const { projectId, targetVersion } = input;
+    const { projectId, targetVersion, vaultAccess } = input;
 
     logger.info({ projectId, targetVersion }, 'Starting project upgrade');
     // Admit before template downloads and backup creation.
     this.gate.assertWritable(projectId);
+    if (this.projectsService.hasTracks(projectId)) return tracksExistRefusal();
 
     try {
       this.settingsService.assertProjectMapsReadable(RESTORE_PROJECT_SETTING_KEYS);
@@ -443,6 +452,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
       ) {
         const check = await this.projectsService.importProject({
           projectId,
+          vaultAccess,
           payload: backup.data,
           dryRun: true,
           reportPreMutationFailure: true,
@@ -467,6 +477,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
 
       const importResult = await this.projectsService.importProject({
         projectId,
+        vaultAccess,
         payload: templateContent,
         dryRun: false,
         reportPreMutationFailure: true,
@@ -545,6 +556,9 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
           ? { promptTransfer: importResult.promptTransfer }
           : {}),
         ...('warnings' in importResult ? { warnings: importResult.warnings } : {}),
+        ...(importResult.vaultAccessSkipped && {
+          vaultAccessSkipped: importResult.vaultAccessSkipped,
+        }),
       };
       this.backups.delete(backupId);
       return result;
@@ -559,13 +573,14 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
 
       // Attempt auto-restore
       try {
-        await this.restoreBackup(backupId);
+        const { vaultAccessSkipped } = await this.restoreBackup(backupId, vaultAccess);
         logger.info({ projectId, backupId }, 'Auto-restore succeeded after upgrade failure');
 
         return {
           success: false,
           error: errorMessage,
           restored: true,
+          ...(vaultAccessSkipped && { vaultAccessSkipped }),
         };
       } catch (restoreError) {
         const restoreErrorMessage =
@@ -593,7 +608,10 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
    * @throws {ValidationError} When a settings map needed by restore is unreadable (400)
    * @throws {Error} When project import fails (500)
    */
-  async restoreBackup(backupId: string): Promise<Pick<UpgradeResult, 'warnings'>> {
+  async restoreBackup(
+    backupId: string,
+    vaultAccess: VaultAccessPolicy,
+  ): Promise<Pick<UpgradeResult, 'warnings' | 'vaultAccessSkipped'>> {
     logger.info({ backupId }, 'Restoring from backup');
 
     const backup = this.backups.get(backupId);
@@ -605,6 +623,7 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
 
     const importResult = await this.projectsService.importProject({
       projectId: backup.projectId,
+      vaultAccess,
       payload: backup.data,
       dryRun: false,
       promptTransferPolicy: PROMPT_TRANSFER_POLICY.Snapshot,
@@ -630,7 +649,12 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
       { backupId, projectId: backup.projectId, restoredVersion: backup.metadata.installedVersion },
       'Backup restored successfully',
     );
-    return 'warnings' in importResult ? { warnings: importResult.warnings } : {};
+    return {
+      ...('warnings' in importResult ? { warnings: importResult.warnings } : {}),
+      ...(importResult.vaultAccessSkipped && {
+        vaultAccessSkipped: importResult.vaultAccessSkipped,
+      }),
+    };
   }
 
   /**

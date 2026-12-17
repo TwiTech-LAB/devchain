@@ -1,6 +1,7 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Inject } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { createLogger } from '../../../common/logging/logger';
+import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
   STORAGE_SERVICE,
@@ -20,9 +21,15 @@ import { SessionRuntime } from '../../sessions/services/session-runtime';
 import { SessionCoordinatorService } from '../../sessions/services/session-coordinator.service';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { getAction } from '../actions/actions.registry';
-import type { ActionContext, EventEnvelope } from '../actions/action.interface';
+import {
+  ACTION_SKIP_REASONS,
+  type ActionContext,
+  type ActionResult,
+  type EventEnvelope,
+} from '../actions/action.interface';
 import { isSubscribableEvent, getSubscribableEvents } from '../events/event-fields-catalog';
 import { EventLogService } from '../../events/services/event-log.service';
+import type { EventHandlerStatus } from '../../events/dtos/event-log.dto';
 import { getEventMetadata } from '../../events/services/events.service';
 import { AutomationSchedulerService } from './automation-scheduler.service';
 import type { ScheduledTask, SubscriberExecutionResult } from './subscriber-scheduler.types';
@@ -58,6 +65,69 @@ export interface EventScheduleResult {
 }
 
 /**
+ * What a subscriber cooldown is charged to: the triggering session, or for a sessionless event
+ * the verified origin's track (null for Main). Each kind has its own key namespace.
+ */
+export type CooldownScope = { sessionId: string } | { trackId: string | null };
+
+function cooldownKey(subscriberId: string, scope: CooldownScope): string {
+  if ('sessionId' in scope) return `${subscriberId}:session:${scope.sessionId}`;
+  return scope.trackId === null ? `${subscriberId}:main` : `${subscriberId}:track:${scope.trackId}`;
+}
+
+type ExecutionSkipReason = NonNullable<SubscriberExecutionResult['skipReason']>;
+
+/**
+ * Whether a skip reason means the subscriber intentionally did nothing. Every reason must be
+ * classified here. The others are failures: the event could not be handled as configured.
+ */
+const INTENTIONAL_SKIP = {
+  cooldown: true,
+  epic_status: true,
+  busy: true,
+  deleted: true,
+  disabled: true,
+  filter_not_matched: true,
+  superseded_runtime: true,
+  action_not_found: false,
+  session_error: false,
+  event_origin_unavailable: false,
+} as const satisfies Record<ExecutionSkipReason, boolean>;
+
+/** The diagnostic status of one execution. An error always stays a failure. */
+export function executionHandlerStatus(result: SubscriberExecutionResult): EventHandlerStatus {
+  if (result.error !== undefined) return 'failure';
+  const reason = result.skipReason;
+  // Own keys only, so a runtime value such as `toString` never counts as allowed.
+  if (
+    result.skipped === true &&
+    reason !== undefined &&
+    Object.hasOwn(INTENTIONAL_SKIP, reason) &&
+    INTENTIONAL_SKIP[reason] === true
+  ) {
+    return 'skipped';
+  }
+  return result.success ? 'success' : 'failure';
+}
+
+/** Only the typed skip fields of an action result reach the execution result. */
+function actionSkipFields(
+  result: ActionResult,
+): Pick<SubscriberExecutionResult, 'skipped' | 'skipReason' | 'skipCount'> {
+  const reason = result.skipReason;
+  if (!result.success || reason === undefined || !ACTION_SKIP_REASONS.includes(reason)) {
+    return {};
+  }
+  const count = result.skipCount;
+  const safeCount = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0;
+  return {
+    skipped: true,
+    skipReason: reason,
+    ...(safeCount && { skipCount: count }),
+  };
+}
+
+/**
  * Generic event payload type for subscribable events.
  * Must have at least projectId for subscriber lookup.
  */
@@ -77,7 +147,7 @@ export interface SubscribableEventPayload {
  *    - For 'terminal.watcher.triggered': matches by customEventName (user-defined)
  *    - For other events: matches by actual event name
  * 2. Filters by event filter if present
- * 3. Checks cooldown (per subscriber + session or event)
+ * 3. Checks cooldown (per subscriber + session, or + Main/track for a sessionless event)
  * 4. Executes subscriber actions with error isolation
  *
  * Supported events are defined in event-fields-catalog.ts
@@ -86,7 +156,7 @@ export interface SubscribableEventPayload {
 export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger('SubscriberExecutorService');
 
-  /** Cooldown tracking: key = `${subscriberId}:${sessionId}`, value = timestamp */
+  /** Cooldown tracking: key from `cooldownKey`, value = timestamp of the last charged attempt */
   private subscriberLastExec = new Map<string, number>();
 
   /** Event handler reference for cleanup */
@@ -114,6 +184,47 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
   private firedByReplacedRuntime(payload: SubscribableEventPayload): boolean {
     const firedAtMs = typeof payload.firedAtMs === 'number' ? payload.firedAtMs : undefined;
     return this.hooks.firedBeforeFence(payload.sessionId, firedAtMs);
+  }
+
+  private async resolveEventTrackId(
+    eventName: string,
+    payload: SubscribableEventPayload,
+    projectId: string,
+    session: ReturnType<SessionsService['getSession']>,
+  ): Promise<string | null | undefined> {
+    const snapshot =
+      payload.trackId === null || typeof payload.trackId === 'string' ? payload.trackId : undefined;
+    if (eventName === 'agent.deleted' && snapshot !== undefined) return snapshot;
+
+    const epicEvent = eventName.startsWith('epic.');
+    const senderId =
+      eventName === 'agent.message.sent' && typeof payload.senderAgentId === 'string'
+        ? payload.senderAgentId
+        : undefined;
+    const agentId = session?.agentId ?? senderId ?? payload.agentId;
+    const epicId = typeof payload.epicId === 'string' ? payload.epicId : session?.epicId;
+    const epicOrigin = epicEvent || (!agentId && !!epicId);
+    const originId = epicOrigin ? epicId : agentId;
+    if (!originId) {
+      return epicEvent || session || eventName.startsWith('agent.') ? undefined : null;
+    }
+
+    try {
+      const origin = epicOrigin
+        ? await this.storage.getEpic(originId)
+        : await this.storage.getAgent(originId);
+      if (!origin) return undefined;
+      if (origin.projectId !== projectId) {
+        throw new ValidationError('The event origin belongs to a different project.');
+      }
+      const trackId = origin.trackId ?? null;
+      // Removing a track can clear an epic's link while a subscriber is waiting.
+      if (epicEvent && snapshot !== undefined && snapshot !== trackId) return undefined;
+      return trackId;
+    } catch (error) {
+      if (error instanceof NotFoundError) return undefined;
+      throw error;
+    }
   }
 
   private getSessionRuntime(): SessionRuntime {
@@ -421,107 +532,92 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
     const executedAt = new Date(startTime).toISOString();
     const metadata = getEventMetadata(payload);
 
-    // Helper to record execute handler entry
-    const recordExecuteEntry = async (
-      result: SubscriberExecutionResult,
-      subscriberName: string,
-      actionType: string,
-    ) => {
-      if (!metadata?.id) return;
-
-      const detail = {
+    // The names of the latest loaded config, for a result built after an unexpected error.
+    let subscriberName = subscriberNameAtSchedule;
+    let actionType = actionTypeAtSchedule;
+    const run = async (): Promise<SubscriberExecutionResult> => {
+      const skip = (skipReason: ExecutionSkipReason): SubscriberExecutionResult => ({
         subscriberId,
         subscriberName,
         actionType,
-        success: result.success,
-        message: result.message,
-        error: result.error,
-        skipped: result.skipped,
-        skipReason: result.skipReason,
-        scheduledAt,
-        executedAt,
-        durationMs: result.durationMs,
-      };
+        success: false,
+        durationMs: Date.now() - startTime,
+        skipped: true,
+        skipReason,
+      });
 
-      if (result.success) {
-        await this.eventLogService.recordHandledOk({
-          eventId: metadata.id,
-          handler: 'SubscriberExecutorService:execute',
-          detail,
-          startedAt: executedAt,
-          endedAt: new Date().toISOString(),
-        });
-      } else {
-        await this.eventLogService.recordHandledFail({
-          eventId: metadata.id,
-          handler: 'SubscriberExecutorService:execute',
-          detail,
-          startedAt: executedAt,
-          endedAt: new Date().toISOString(),
-        });
+      // 1. Re-load subscriber by ID at execution time (freshness rule)
+      const subscriber = await this.storage.getSubscriber(subscriberId);
+
+      // 2. Handle deleted subscriber
+      if (!subscriber) {
+        this.logger.debug({ subscriberId }, 'Subscriber was deleted, skipping execution');
+        return skip('deleted');
       }
+      subscriberName = subscriber.name;
+      actionType = subscriber.actionType;
+
+      // 3. Handle disabled subscriber
+      if (!subscriber.enabled) {
+        this.logger.debug({ subscriberId }, 'Subscriber is now disabled, skipping execution');
+        return skip('disabled');
+      }
+
+      // 4. Re-check event filter at execution time (subscriber config may have changed)
+      if (subscriber.eventFilter && !this.matchesFilter(subscriber.eventFilter, payload)) {
+        this.logger.debug(
+          { subscriberId, filter: subscriber.eventFilter },
+          'Subscriber no longer matches event filter, skipping execution',
+        );
+        return skip('filter_not_matched');
+      }
+
+      // 5. Execute with latest subscriber config (cooldown, inputs, retry handled inside)
+      return this.executeSubscriber(subscriber, eventName, payload);
     };
 
-    // 1. Re-load subscriber by ID at execution time (freshness rule)
-    const subscriber = await this.storage.getSubscriber(subscriberId);
-
-    // 2. Handle deleted subscriber
-    if (!subscriber) {
-      this.logger.debug({ subscriberId }, 'Subscriber was deleted, skipping execution');
-      const result: SubscriberExecutionResult = {
+    let result: SubscriberExecutionResult;
+    try {
+      result = await run();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error({ subscriberId, error: message }, 'Subscriber task failed');
+      result = {
         subscriberId,
-        subscriberName: subscriberNameAtSchedule,
-        actionType: actionTypeAtSchedule,
+        subscriberName,
+        actionType,
         success: false,
+        error: `Subscriber task failed: ${message}`,
         durationMs: Date.now() - startTime,
-        skipped: true,
-        skipReason: 'deleted',
       };
-      await recordExecuteEntry(result, subscriberNameAtSchedule, actionTypeAtSchedule);
-      return result;
     }
 
-    // 3. Handle disabled subscriber
-    if (!subscriber.enabled) {
-      this.logger.debug({ subscriberId }, 'Subscriber is now disabled, skipping execution');
-      const result: SubscriberExecutionResult = {
-        subscriberId,
-        subscriberName: subscriber.name,
-        actionType: subscriber.actionType,
-        success: false,
-        durationMs: Date.now() - startTime,
-        skipped: true,
-        skipReason: 'disabled',
-      };
-      await recordExecuteEntry(result, subscriber.name, subscriber.actionType);
-      return result;
+    // 6. Record the one execute entry. It stays outside the catch above, so a failed write is not
+    // recorded a second time.
+    if (metadata?.id) {
+      await this.eventLogService.recordHandled({
+        eventId: metadata.id,
+        handler: 'SubscriberExecutorService:execute',
+        status: executionHandlerStatus(result),
+        detail: {
+          subscriberId,
+          subscriberName,
+          actionType,
+          success: result.success,
+          message: result.message,
+          error: result.error,
+          skipped: result.skipped,
+          skipReason: result.skipReason,
+          skipCount: result.skipCount,
+          trackId: result.trackId,
+          scheduledAt,
+          executedAt,
+          durationMs: result.durationMs,
+        },
+        startedAt: executedAt,
+        endedAt: new Date().toISOString(),
+      });
     }
-
-    // 4. Re-check event filter at execution time (subscriber config may have changed)
-    if (subscriber.eventFilter && !this.matchesFilter(subscriber.eventFilter, payload)) {
-      this.logger.debug(
-        { subscriberId, filter: subscriber.eventFilter },
-        'Subscriber no longer matches event filter, skipping execution',
-      );
-      const result: SubscriberExecutionResult = {
-        subscriberId,
-        subscriberName: subscriber.name,
-        actionType: subscriber.actionType,
-        success: false,
-        durationMs: Date.now() - startTime,
-        skipped: true,
-        skipReason: 'filter_not_matched',
-      };
-      await recordExecuteEntry(result, subscriber.name, subscriber.actionType);
-      return result;
-    }
-
-    // 5. Execute with latest subscriber config (cooldown, inputs, retry handled inside)
-    const result = await this.executeSubscriber(subscriber, eventName, payload);
-
-    // 6. Log to EventLogService with execute handler
-    await recordExecuteEntry(result, subscriber.name, subscriber.actionType);
-
     return result;
   }
 
@@ -822,26 +918,10 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
       'Executing subscriber',
     );
 
-    // 1. Check cooldown per subscriber+session (or subscriber-only if no session)
-    const cooldownKey = sessionId || 'no-session';
-    if (this.isOnCooldown(subscriber.id, cooldownKey, subscriber.cooldownMs)) {
-      this.logger.debug(
-        {
-          subscriberId: subscriber.id,
-          sessionId: sessionId || '(no session)',
-          cooldownMs: subscriber.cooldownMs,
-        },
-        'Subscriber is on cooldown, skipping execution',
-      );
-      return {
-        subscriberId: subscriber.id,
-        subscriberName: subscriber.name,
-        actionType: subscriber.actionType,
-        success: false,
-        durationMs: Date.now() - startTime,
-        skipped: true,
-        skipReason: 'cooldown',
-      };
+    // 1. A session event is charged to its session, so its cooldown is checked before any work.
+    // A sessionless event is checked once its origin's track is verified (step 7).
+    if (sessionId && this.isOnCooldown(subscriber.id, { sessionId }, subscriber.cooldownMs)) {
+      return this.cooldownSkip(subscriber, sessionId, startTime);
     }
 
     // 2. Get action definition from registry
@@ -914,9 +994,9 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
 
     // 5. Get session for context if sessionId is present
     // Some events may not have session context (e.g., epic.assigned)
-    let tmuxSessionName = '';
+    let session: ReturnType<SessionsService['getSession']> = null;
     if (sessionId) {
-      const session = this.sessionsService.getSession(sessionId);
+      session = this.sessionsService.getSession(sessionId);
       if (!session) {
         this.logger.error({ sessionId }, 'Session not found');
         return {
@@ -943,7 +1023,6 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
           skipReason: 'session_error',
         };
       }
-      tmuxSessionName = session.tmuxSessionId;
     }
 
     // 6. Build action context with standardized event envelope
@@ -959,9 +1038,9 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
       storage: this.storage,
       teamsService: this.teamsService,
       sessionId,
-      agentId: payload.agentId ?? null,
+      agentId: session?.agentId ?? payload.agentId ?? null,
       projectId,
-      tmuxSessionName,
+      tmuxSessionName: session?.tmuxSessionId ?? '',
       event,
       eventFieldInputs: new Set(
         Object.entries(subscriber.actionInputs)
@@ -971,25 +1050,55 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
       logger: this.logger,
     };
 
-    // 7. Execute the action. A task can wait for its delay across a rollback, so the hook fence
-    // is checked here, with nothing awaited before the action starts.
-    if (this.firedByReplacedRuntime(payload)) {
-      this.logger.debug(
-        { subscriberId: subscriber.id, sessionId },
-        'Event came from a hook of a replaced runtime, skipping execution',
-      );
+    // 7. Verify the event origin. A failure here is not an attempt, so it charges no cooldown.
+    const trackId = await this.verifyEventOrigin(
+      subscriber,
+      eventName,
+      payload,
+      projectId,
+      session,
+    );
+    if (trackId === undefined) {
       return {
         subscriberId: subscriber.id,
         subscriberName: subscriber.name,
         actionType: subscriber.actionType,
         success: false,
+        error: 'The event origin is unavailable or its track changed.',
         durationMs: Date.now() - startTime,
         skipped: true,
-        skipReason: 'superseded_runtime',
+        skipReason: 'event_origin_unavailable',
       };
     }
-    let actionResult;
+    context.trackId = trackId;
+    const cooldownScope: CooldownScope = sessionId ? { sessionId } : { trackId };
+
+    // From here to dispatch nothing is awaited, so the cooldown and hook fence decisions hold
+    // when the action starts.
+    if (!sessionId && this.isOnCooldown(subscriber.id, cooldownScope, subscriber.cooldownMs)) {
+      return { ...this.cooldownSkip(subscriber, sessionId, startTime), trackId };
+    }
+
+    let actionResult: ActionResult;
     try {
+      // 8. Execute the action. A task can wait for its delay across a rollback, so the hook fence
+      // is checked here.
+      if (this.firedByReplacedRuntime(payload)) {
+        this.logger.debug(
+          { subscriberId: subscriber.id, sessionId },
+          'Event came from a hook of a replaced runtime, skipping execution',
+        );
+        return {
+          subscriberId: subscriber.id,
+          subscriberName: subscriber.name,
+          actionType: subscriber.actionType,
+          success: false,
+          durationMs: Date.now() - startTime,
+          skipped: true,
+          skipReason: 'superseded_runtime',
+          trackId,
+        };
+      }
       actionResult = await action.execute(context, resolvedInputs);
     } catch (error) {
       this.logger.error(
@@ -997,7 +1106,7 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
         'Action execution threw an error',
       );
       // Update cooldown even on error to prevent spam
-      this.setCooldown(subscriber.id, cooldownKey);
+      this.setCooldown(subscriber.id, cooldownScope);
       return {
         subscriberId: subscriber.id,
         subscriberName: subscriber.name,
@@ -1005,11 +1114,15 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
         success: false,
         error: String(error),
         durationMs: Date.now() - startTime,
+        trackId,
       };
     }
 
-    // 8. Update cooldown AFTER execution (even on failure to prevent spam)
-    this.setCooldown(subscriber.id, cooldownKey);
+    // Every real attempt starts the cooldown, including a failure or a busy skip. An epic status
+    // skip does not: it waits for epics to leave a status, and the next event must recheck them.
+    if (!(actionResult.success && actionResult.skipReason === 'epic_status')) {
+      this.setCooldown(subscriber.id, cooldownScope);
+    }
 
     // 9. Handle retry on failure if configured
     if (!actionResult.success && subscriber.retryOnError && actionResult.retryable !== false) {
@@ -1019,8 +1132,22 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
       );
       await new Promise((resolve) => setTimeout(resolve, 1000));
 
-      // A rollback can set the hook fence during the delay.
-      if (this.firedByReplacedRuntime(payload)) {
+      // The origin can vanish or move during the delay. The retry runs only in the scope the first
+      // attempt verified and charged, and only for the session identity it read. The session
+      // check and the fence run after the last await, right before dispatch.
+      const retryTrackId = await this.verifyEventOrigin(
+        subscriber,
+        eventName,
+        payload,
+        projectId,
+        session,
+      );
+      if (retryTrackId !== trackId || (session && !this.sessionIdentityHolds(session))) {
+        this.logger.debug(
+          { subscriberId: subscriber.id, sessionId, trackId, retryTrackId },
+          'Event origin is unavailable or changed, skipping retry',
+        );
+      } else if (this.firedByReplacedRuntime(payload)) {
         this.logger.debug(
           { subscriberId: subscriber.id, sessionId },
           'Event came from a hook of a replaced runtime, skipping retry',
@@ -1064,47 +1191,94 @@ export class SubscriberExecutorService implements OnModuleInit, OnModuleDestroy 
       message: actionResult.message,
       error: actionResult.error,
       durationMs: Date.now() - startTime,
+      ...actionSkipFields(actionResult),
+      trackId,
     };
   }
 
+  /** The origin's track (null for Main), or undefined when it cannot be verified. */
+  private async verifyEventOrigin(
+    subscriber: Subscriber,
+    eventName: string,
+    payload: SubscribableEventPayload,
+    projectId: string,
+    session: ReturnType<SessionsService['getSession']>,
+  ): Promise<string | null | undefined> {
+    try {
+      return await this.resolveEventTrackId(eventName, payload, projectId, session);
+    } catch (error) {
+      this.logger.warn(
+        { subscriberId: subscriber.id, error: String(error) },
+        'Event origin could not be verified',
+      );
+      return undefined;
+    }
+  }
+
   /**
-   * Check if a subscriber is on cooldown for a specific session.
-   *
-   * @param subscriberId - The subscriber ID
-   * @param sessionId - The session ID
-   * @param cooldownMs - The cooldown duration in ms
-   * @returns true if the subscriber is on cooldown
+   * True while the session still exists with the owner and tmux session that an earlier read
+   * returned. A delete, or a restore under another agent, ends that identity. Synchronous, so the
+   * answer holds for a dispatch that follows it with no await.
    */
-  isOnCooldown(subscriberId: string, sessionId: string, cooldownMs: number): boolean {
+  private sessionIdentityHolds(
+    earlier: NonNullable<ReturnType<SessionsService['getSession']>>,
+  ): boolean {
+    try {
+      const current = this.sessionsService.getSession(earlier.id);
+      return (
+        !!current?.tmuxSessionId &&
+        current.agentId === earlier.agentId &&
+        current.tmuxSessionId === earlier.tmuxSessionId
+      );
+    } catch (error) {
+      this.logger.warn(
+        { sessionId: earlier.id, error: String(error) },
+        'Session could not be read again',
+      );
+      return false;
+    }
+  }
+
+  private cooldownSkip(
+    subscriber: Subscriber,
+    sessionId: string,
+    startTime: number,
+  ): SubscriberExecutionResult {
+    this.logger.debug(
+      {
+        subscriberId: subscriber.id,
+        sessionId: sessionId || '(no session)',
+        cooldownMs: subscriber.cooldownMs,
+      },
+      'Subscriber is on cooldown, skipping execution',
+    );
+    return {
+      subscriberId: subscriber.id,
+      subscriberName: subscriber.name,
+      actionType: subscriber.actionType,
+      success: false,
+      durationMs: Date.now() - startTime,
+      skipped: true,
+      skipReason: 'cooldown',
+    };
+  }
+
+  /** True while the last charged attempt of this subscriber in `scope` is within `cooldownMs`. */
+  isOnCooldown(subscriberId: string, scope: CooldownScope, cooldownMs: number): boolean {
     if (cooldownMs <= 0) return false;
 
-    const key = `${subscriberId}:${sessionId}`;
-    const lastExec = this.subscriberLastExec.get(key);
+    const lastExec = this.subscriberLastExec.get(cooldownKey(subscriberId, scope));
 
     if (!lastExec) return false;
 
     return Date.now() - lastExec < cooldownMs;
   }
 
-  /**
-   * Set the cooldown timestamp for a subscriber + session.
-   *
-   * @param subscriberId - The subscriber ID
-   * @param sessionId - The session ID
-   */
-  setCooldown(subscriberId: string, sessionId: string): void {
-    const key = `${subscriberId}:${sessionId}`;
-    this.subscriberLastExec.set(key, Date.now());
+  setCooldown(subscriberId: string, scope: CooldownScope): void {
+    this.subscriberLastExec.set(cooldownKey(subscriberId, scope), Date.now());
   }
 
-  /**
-   * Clear cooldown for a subscriber + session.
-   *
-   * @param subscriberId - The subscriber ID
-   * @param sessionId - The session ID
-   */
-  clearCooldown(subscriberId: string, sessionId: string): void {
-    const key = `${subscriberId}:${sessionId}`;
-    this.subscriberLastExec.delete(key);
+  clearCooldown(subscriberId: string, scope: CooldownScope): void {
+    this.subscriberLastExec.delete(cooldownKey(subscriberId, scope));
   }
 }

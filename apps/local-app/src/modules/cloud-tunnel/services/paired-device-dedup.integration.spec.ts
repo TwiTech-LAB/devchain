@@ -46,9 +46,12 @@ import { E2eePairingService } from '../../e2ee/services/e2ee-pairing.service';
 import { PairedDeviceWorkspaceAccessService } from '../../e2ee/services/paired-device-workspace-access.service';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../storage/db/schema';
 import { NotFoundError } from '../../../common/errors/error-types';
+import { AllExceptionsFilter } from '../../../common/filters/http-exception.filter';
 import { Test } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
+import { E2eePairingController } from '../../e2ee/controllers/e2ee-pairing.controller';
 import { E2eeTrustController } from '../../e2ee/controllers/e2ee-trust.controller';
+import * as hostApiKey from '../../remotes/host-api-key';
 
 const INSTANCE_ID = 'inst-dedup';
 
@@ -110,13 +113,12 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
     return { kid: mob.kid, publicKeyB64: bytesToBase64(mob.publicKey) };
   }
 
-  /** The renderer QR `complete` write: real `beginQrPairing` → valid MAC → `completeQrPairing`. */
-  async function qrComplete(
+  async function qrCompletionInput(
     channelId: string,
     phoneKid: string,
     phonePublicKeyB64: string,
     installId?: string,
-  ): Promise<void> {
+  ) {
     const pc = await keypair.getOrCreate();
     const begun = await pairing.beginQrPairing(channelId);
     expect(begun.pcEncKid).toBe(pc.kid);
@@ -128,13 +130,26 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
       channelId,
     });
     const mac = computePairingMac(base64ToBytes(begun.pairingSecret), transcript);
-    await pairing.completeQrPairing({
+    return {
       channelId,
       deviceEncPubKey: phonePublicKeyB64,
       deviceEncKid: phoneKid,
       pairingMac: bytesToBase64(mac),
       ...(installId !== undefined ? { installId } : {}),
-    });
+    };
+  }
+
+  /** The renderer QR `complete` write: real `beginQrPairing` → valid MAC → `completeQrPairing`. */
+  async function qrComplete(
+    channelId: string,
+    phoneKid: string,
+    phonePublicKeyB64: string,
+    installId?: string,
+  ): Promise<void> {
+    await pairing.completeQrPairing(
+      await qrCompletionInput(channelId, phoneKid, phonePublicKeyB64, installId),
+      true,
+    );
   }
 
   it('preserves signed enrollment when QR completion follows a signed adopt', async () => {
@@ -209,6 +224,140 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
   });
 
   afterEach(() => sqlite.close());
+
+  // HTTP with a real device directory verifies admission and persisted trust together.
+  describe('helper authority on the receiving machine', () => {
+    const nic = '192.0.2.10';
+    const lanPeer = '192.0.2.11';
+    const loopback = '127.0.0.1';
+    const host = `${nic}:3000`;
+    const origin = `http://${host}`;
+    const devicesUrl = '/api/e2ee/devices';
+    const completeUrl = '/api/e2ee/pairing/complete';
+    let app: NestFastifyApplication;
+
+    beforeEach(async () => {
+      const module = await Test.createTestingModule({
+        controllers: [E2eePairingController, E2eeTrustController],
+        providers: [
+          { provide: E2eePairingService, useValue: pairing },
+          { provide: E2eeTrustService, useValue: trust },
+          { provide: PairedDeviceWorkspaceAccessService, useValue: access },
+        ],
+      }).compile();
+      const adapter = new FastifyAdapter();
+      adapter.getInstance().addHook('onRequest', (request, _reply, done) => {
+        // Fastify's injection supplies the remote socket address but no local NIC address.
+        Object.defineProperty(request.raw.socket, 'localAddress', { value: nic });
+        done();
+      });
+      app = module.createNestApplication<NestFastifyApplication>(adapter, { logger: false });
+      app.useGlobalFilters(new AllExceptionsFilter());
+      await app.init();
+    });
+
+    afterEach(async () => {
+      await app.close();
+      jest.restoreAllMocks();
+    });
+
+    it.each([
+      ['loopback', loopback, origin, false, 200],
+      ['same-machine NIC', nic, origin, false, 200],
+      ['another machine', lanPeer, origin, false, 403],
+      ['cross-origin browser', nic, 'https://other.invalid', false, 403],
+      ['claimed host', nic, origin, true, 403],
+    ])(
+      'enforces access to helper grants from %s',
+      async (_label, remoteAddress, requestOrigin, claimed, status) => {
+        jest.spyOn(hostApiKey, 'isClaimedHost').mockReturnValue(claimed);
+        const phone = await mobileEnvelopeFor(100);
+        deviceStore.add({ ...phone, trust: 'verified' });
+        const grant = await app.inject({
+          method: 'PUT',
+          url: `${devicesUrl}/${phone.kid}/helper-approval`,
+          headers: { host, origin: requestOrigin },
+          remoteAddress,
+          payload: { canApproveHelpers: true },
+        });
+
+        expect(grant.statusCode).toBe(status);
+        expect(deviceStore.get(phone.kid)?.canApproveHelpers).toBe(
+          status === 200 ? true : undefined,
+        );
+      },
+    );
+
+    it.each([
+      ['another machine', lanPeer, origin, 403, 'unverified'],
+      ['cross-origin browser', nic, 'https://other.invalid', 403, 'unverified'],
+      ['same-machine NIC', nic, origin, 201, 'verified'],
+    ])(
+      'enforces access to safety-number verification from %s',
+      async (_label, remoteAddress, requestOrigin, status, expectedTrust) => {
+        const phone = await mobileEnvelopeFor(101);
+        deviceStore.add(phone);
+        const response = await app.inject({
+          method: 'POST',
+          url: `${devicesUrl}/${phone.kid}/verify`,
+          headers: { host, origin: requestOrigin },
+          remoteAddress,
+        });
+
+        expect(response.statusCode).toBe(status);
+        expect(deviceStore.get(phone.kid)?.trust).toBe(expectedTrust);
+      },
+    );
+
+    it.each([
+      ['loopback', loopback, origin, 201, 'verified'],
+      ['same-machine NIC', nic, origin, 201, 'verified'],
+      ['another machine', lanPeer, origin, 201, 'unverified'],
+      ['cross-origin browser', nic, 'https://other.invalid', 403, undefined],
+    ])(
+      'assigns the expected trust to a QR pairing completed from %s',
+      async (_label, remoteAddress, requestOrigin, status, expectedTrust) => {
+        const phone = await mobileEnvelopeFor(102);
+        const payload = await qrCompletionInput('pairing', phone.kid, phone.publicKeyB64);
+        const response = await app.inject({
+          method: 'POST',
+          url: completeUrl,
+          headers: { host, origin: requestOrigin },
+          remoteAddress,
+          payload,
+        });
+
+        expect(response.statusCode).toBe(status);
+        if (status === 201)
+          expect(response.json()).toEqual({ kid: phone.kid, trust: expectedTrust });
+        expect(deviceStore.get(phone.kid)?.trust).toBe(expectedTrust);
+      },
+    );
+
+    it('preserves verified pairings when QR completion arrives from another machine', async () => {
+      const verified = await mobileEnvelopeFor(103);
+      await qrComplete('local', verified.kid, verified.publicKeyB64, INSTALL_ID);
+      deviceStore.setHelperApproval(verified.kid, true);
+      const replacement = await mobileEnvelopeFor(104);
+
+      for (const phone of [verified, replacement]) {
+        const response = await app.inject({
+          method: 'POST',
+          url: completeUrl,
+          headers: { host, origin },
+          remoteAddress: lanPeer,
+          payload: await qrCompletionInput('remote', phone.kid, phone.publicKeyB64, INSTALL_ID),
+        });
+        expect(response.statusCode).toBe(201);
+      }
+
+      expect(deviceStore.get(replacement.kid)?.trust).toBe('unverified');
+      expect(deviceStore.get(verified.kid)).toMatchObject({
+        trust: 'verified',
+        canApproveHelpers: true,
+      });
+    });
+  });
 
   // ── 1. Old phone (no installId) + new PC: append behavior preserved (QR + email) ──────
   describe('old phone (no installId) + new PC — append preserved (backward compat)', () => {

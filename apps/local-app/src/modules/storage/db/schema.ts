@@ -575,6 +575,49 @@ export const profileProviderConfigs = sqliteTable(
   }),
 );
 
+export const tracks = sqliteTable(
+  'tracks',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    slug: text('slug').notNull(),
+    branch: text('branch').notNull(),
+    baseBranch: text('base_branch').notNull(),
+    baseSha: text('base_sha').notNull(),
+    status: text('status', { enum: ['creating', 'active', 'removing', 'failed'] }).notNull(),
+    ownerAgentId: text('owner_agent_id').references((): AnySQLiteColumn => agents.id, {
+      onDelete: 'set null',
+    }),
+    // Historical IDs must survive deletion and replication without session rows.
+    forkRequestId: text('fork_request_id'),
+    forkSourceSessionId: text('fork_source_session_id'),
+    forkSourceAgentId: text('fork_source_agent_id'),
+    forkRequestedName: text('fork_requested_name'),
+    forkRequestedBaseBranch: text('fork_requested_base_branch'),
+    forkCopiedAgentId: text('fork_copied_agent_id'),
+    forkChildSessionId: text('fork_child_session_id'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => ({
+    projectSlugUnique: uniqueIndex('tracks_project_slug_unique').on(
+      table.projectId,
+      sql`${table.slug} COLLATE NOCASE`,
+    ),
+    projectForkUnique: uniqueIndex('tracks_project_fork_request_unique').on(
+      table.projectId,
+      table.forkRequestId,
+    ),
+    statusCheck: check(
+      'tracks_status_check',
+      sql`${table.status} IN ('creating', 'active', 'removing', 'failed')`,
+    ),
+  }),
+);
+
 // Agents (project-specific instances)
 export const agents = sqliteTable(
   'agents',
@@ -584,6 +627,7 @@ export const agents = sqliteTable(
       .notNull()
       .references(() => projects.id, { onDelete: 'cascade' }),
     isProjectOwner: integer('is_project_owner', { mode: 'boolean' }).notNull().default(false),
+    trackId: text('track_id').references((): AnySQLiteColumn => tracks.id),
     profileId: text('profile_id')
       .notNull()
       .references(() => agentProfiles.id),
@@ -614,6 +658,7 @@ export const epics = sqliteTable(
       .notNull()
       .references(() => projects.id, { onDelete: 'cascade' }),
     title: text('title').notNull(),
+    trackId: text('track_id').references(() => tracks.id, { onDelete: 'set null' }),
     description: text('description'),
     statusId: text('status_id')
       .notNull()
@@ -1729,6 +1774,7 @@ export const worktrees = sqliteTable(
     baseBranch: text('base_branch').notNull(),
     baseSha: text('base_sha').notNull(),
     epicId: text('epic_id').references(() => epics.id, { onDelete: 'set null' }),
+    trackId: text('track_id').references(() => tracks.id, { onDelete: 'set null' }),
     createdByType: text('created_by_type', { enum: ['agent', 'user'] }).notNull(),
     createdByAgentId: text('created_by_agent_id').references(() => agents.id, {
       onDelete: 'set null',
@@ -1741,6 +1787,9 @@ export const worktrees = sqliteTable(
       table.projectId,
       sql`${table.name} COLLATE NOCASE`,
     ),
+    trackUnique: uniqueIndex('worktrees_track_unique')
+      .on(table.trackId)
+      .where(sql`${table.trackId} IS NOT NULL`),
     createdByTypeCheck: check(
       'worktrees_created_by_type_check',
       sql`${table.createdByType} IN ('agent', 'user')`,
@@ -1760,6 +1809,7 @@ export const teams = sqliteTable(
       .notNull()
       .references(() => projects.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
+    trackId: text('track_id').references(() => tracks.id, { onDelete: 'cascade' }),
     description: text('description'),
     teamLeadAgentId: text('team_lead_agent_id').references(() => agents.id, {
       onDelete: 'set null',
@@ -1773,12 +1823,12 @@ export const teams = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => ({
-    // Case-insensitive unique index on (project_id, name)
-    // Uses COLLATE NOCASE for SQLite case-insensitive comparison
-    projectNameUnique: uniqueIndex('teams_project_name_unique').on(
-      table.projectId,
-      sql`${table.name} COLLATE NOCASE`,
-    ),
+    mainNameUnique: uniqueIndex('teams_main_name_unique')
+      .on(table.projectId, sql`${table.name} COLLATE NOCASE`)
+      .where(sql`${table.trackId} IS NULL`),
+    trackNameUnique: uniqueIndex('teams_track_name_unique')
+      .on(table.projectId, table.trackId, sql`${table.name} COLLATE NOCASE`)
+      .where(sql`${table.trackId} IS NOT NULL`),
     projectIdIdx: index('teams_project_id_idx').on(table.projectId),
   }),
 );
@@ -1852,6 +1902,7 @@ export const reviews = sqliteTable(
     projectId: text('project_id')
       .notNull()
       .references(() => projects.id, { onDelete: 'cascade' }),
+    trackId: text('track_id').references(() => tracks.id, { onDelete: 'cascade' }),
     epicId: text('epic_id').references(() => epics.id, { onDelete: 'set null' }),
     title: text('title').notNull(),
     description: text('description'),
@@ -1870,6 +1921,12 @@ export const reviews = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => ({
+    mainActiveUnique: uniqueIndex('reviews_main_active_unique')
+      .on(table.projectId)
+      .where(sql`${table.status} != 'closed' AND ${table.trackId} IS NULL`),
+    trackActiveUnique: uniqueIndex('reviews_track_active_unique')
+      .on(table.projectId, table.trackId)
+      .where(sql`${table.status} != 'closed' AND ${table.trackId} IS NOT NULL`),
     projectIdIdx: index('reviews_project_id_idx').on(table.projectId),
     epicIdIdx: index('reviews_epic_id_idx').on(table.epicId),
     statusIdx: index('reviews_status_idx').on(table.status),

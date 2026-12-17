@@ -12,7 +12,7 @@ import {
   type ExclusionSuggestion,
 } from '../../file-sync/sync-path-inspection.dto';
 import { FileSyncFailuresService } from './file-sync-failures.service';
-import { FileSyncSuggestionsService } from './file-sync-suggestions.service';
+import { FileSyncSuggestionsService, type VmScanProgress } from './file-sync-suggestions.service';
 import { ManagedExclusionsCheckService } from './managed-exclusions-check.service';
 import { ManagedExclusionsRemovalStore } from './managed-exclusions-removal.store';
 import {
@@ -36,6 +36,12 @@ import {
   type RemoteStorage,
   type ProjectStorage,
 } from '../../storage/interfaces/storage.interface';
+import {
+  directRead,
+  RoutineCapacityBusy,
+  rethrowDeferred,
+  type VmRead,
+} from './remote-routine-scheduler.service';
 import { RemoteHostClient } from '../operations/remote-host.client';
 import { REMOTE_HEALTH_PORT, type RemoteHealthPort } from '../ports/remote-health.port';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
@@ -78,8 +84,19 @@ type MoveStep = (typeof MOVE_STEPS)[number];
 const stepIndex = (step: MoveStep) => MOVE_STEPS.indexOf(step);
 interface ProjectState {
   remoteId: string;
+  lifetime?: AbortSignal;
   step: MoveStep;
   hasGit: boolean;
+  initialFoldersChecked?: boolean;
+  paired?: { homeId: string; vmId: string };
+  pendingIgnores?: {
+    revision: number;
+    installed: string[];
+    next: 'vm' | 'vm-status' | 'home';
+    sequence?: number;
+  };
+  pendingScan?: { sequence: number; inputs: string; progress: VmScanProgress };
+  pendingDocker?: { candidates: ReadonlySet<string>; deferredAt: number };
   /** The PC's HEAD after its last receiver index rebuild. */
   homeHead?: string;
   /** The owner-cache revision that `homeHead` belongs to. */
@@ -286,17 +303,21 @@ export class RemoteFileSyncService {
     list: string[] | null,
     active: () => boolean,
     expectedRevision?: number,
+    read: VmRead = directRead,
   ): Promise<SaveProjectIgnoresResult> {
     const ignores = this.files.setIgnores(projectId, list, expectedRevision);
-    return this.applyIgnores(projectId, active, ignores);
+    return this.applyIgnores(projectId, active, read, ignores);
   }
 
   private async applyIgnores(
     projectId: string,
     active: () => boolean,
+    read: VmRead,
     ignores = this.files.getIgnores(projectId),
   ): Promise<SaveProjectIgnoresResult> {
     const revision = this.files.getIgnoresRevision(projectId);
+    const state = this.projects.get(projectId);
+    const current = () => active() && this.projects.get(projectId) === state;
     const notApplied = (reason: string): SaveProjectIgnoresResult => ({
       ignores,
       revision,
@@ -304,7 +325,6 @@ export class RemoteFileSyncService {
       message: `Saved, not applied yet: ${reason}; DevChain applies it automatically while the project stays connected.`,
     });
     const deferred = (reason: string): SaveProjectIgnoresResult => {
-      const state = this.projects.get(projectId);
       if (state && stepIndex(state.step) > stepIndex('ignores')) state.step = 'ignores';
       return notApplied(reason);
     };
@@ -320,12 +340,11 @@ export class RemoteFileSyncService {
           message: 'Saved. The list applies at the next Connect.',
         };
       }
-      if (!active()) return deferred('live sync is not running');
+      if (!current()) return deferred('live sync is not running');
       const health = this.health.getState(binding.remoteId);
       if (health.apiKeyRejected) return deferred("the VM rejected this PC's API key");
       if (!health.online) return deferred('the VM is offline');
       if (!health.versionMatches) return deferred('the VM runs a different DevChain version');
-      const state = this.projects.get(projectId);
       // Removing .git from the code share must wait for the separate git share to settle.
       if (
         !state ||
@@ -337,22 +356,51 @@ export class RemoteFileSyncService {
       reason = 'the ignore list could not be prepared';
       const installed = codeIgnores(this.exclusions.get(projectId), ignores);
       const codeId = projectFolderId(projectId, 'code');
-      const pair = this.folderPairs.for(binding.remoteId);
+      const pair = this.folderPairs.for(binding.remoteId, read);
+      let pending = state.pendingIgnores;
+      if (
+        pending &&
+        (pending.revision !== revision || pending.installed.join('\0') !== installed.join('\0'))
+      ) {
+        pending = state.pendingIgnores = { revision, installed, next: 'vm' };
+      }
       reason = 'the VM could not apply the list';
-      await pair.update('vm', codeId, { ignores: installed });
-      await this.retryPullErrors(projectId, 'vm', pair, active);
-      if (!active()) return deferred('the connection is changing');
+      if (!pending || pending.next === 'vm') {
+        await pair.update('vm', codeId, { ignores: installed });
+        if (!current()) return deferred('the connection is changing');
+        if (pending) pending.next = 'vm-status';
+      }
+      if (!pending || pending.next === 'vm-status') {
+        try {
+          await this.retryPullErrors(projectId, 'vm', pair, current, state);
+        } catch (error) {
+          if (error instanceof RoutineCapacityBusy) {
+            state.pendingIgnores ??= { revision, installed, next: 'vm-status' };
+            state.step = 'ignores';
+          }
+          throw error;
+        }
+        if (!current()) return deferred('the connection is changing');
+        if (pending) pending.next = 'home';
+      }
       reason = 'this PC could not apply the list';
       try {
         await pair.update('home', codeId, { ignores: installed });
-        await this.retryPullErrors(projectId, 'home', pair, active);
+        await this.retryPullErrors(projectId, 'home', pair, current, state);
       } catch (error) {
         if (error instanceof SyncthingRestError && error.status === 404)
           reason = 'the folder is not shared on this PC';
         throw error;
       }
+      if (pending && current()) {
+        if (pending.sequence !== undefined)
+          state.ownershipScan = { inspectedSequence: pending.sequence, attemptedAt: Date.now() };
+        state.pendingIgnores = undefined;
+        state.step = 'done';
+      }
       return { ignores, revision, applied: true, message: 'Applied to the VM and this PC.' };
     } catch (error) {
+      rethrowDeferred(error);
       logger.warn(failureFields(error, { projectId }), 'Saved file sync ignores will retry');
       return deferred(reason);
     }
@@ -363,14 +411,18 @@ export class RemoteFileSyncService {
     side: FolderSide,
     pair: FolderPair,
     active: () => boolean,
+    state: ProjectState,
   ): Promise<void> {
     const codeId = projectFolderId(projectId, 'code');
     try {
       if (!active()) return;
       const status = await pair.status(side, codeId);
       if (!active() || (status.pullErrors ?? 0) <= 0) return;
-      await this.restartCode(projectId, side, pair);
+      // Retrying publication does not own a pause set independently of the ignore change.
+      if (state.pendingIgnores && (await pair.configuration(side, codeId)).paused) return;
+      if (active()) await this.restartCode(projectId, side, pair, state);
     } catch (error) {
+      rethrowDeferred(error);
       logger.warn(
         failureFields(error, { projectId, side }),
         'File sync folder restart failed after applying ignores',
@@ -378,17 +430,22 @@ export class RemoteFileSyncService {
     }
   }
 
-  private async restartCode(projectId: string, side: FolderSide, pair: FolderPair): Promise<void> {
+  private async restartCode(
+    projectId: string,
+    side: FolderSide,
+    pair: FolderPair,
+    state: ProjectState,
+  ): Promise<void> {
     const codeId = projectFolderId(projectId, 'code');
-    const state = this.projects.get(projectId);
+    if (this.projects.get(projectId) !== state) return;
     // Owed until a resume succeeds; `tick` retries it, so a lost resume never strands a pause.
-    if (state) (state.resume ??= new Set()).add(side);
+    (state.resume ??= new Set()).add(side);
     // Resume even if pausing reports an error: the remote response may have been lost.
     try {
       await pair.update(side, codeId, { paused: true });
     } finally {
       await pair.update(side, codeId, { paused: false });
-      state?.resume?.delete(side);
+      state.resume?.delete(side);
     }
   }
 
@@ -422,7 +479,8 @@ export class RemoteFileSyncService {
       // else's to undo, so it leaves the due set without a restart.
       if (heal.has(owner)) {
         const { paused } = await pair.configuration(owner, codeId);
-        if (!paused) await this.restartCode(projectId, owner, pair);
+        if (!active()) return;
+        if (!paused) await this.restartCode(projectId, owner, pair, state);
         heal.delete(owner);
       }
       if (!heal.has(receiver) || !active()) return;
@@ -435,9 +493,10 @@ export class RemoteFileSyncService {
         pair.status(receiver, codeId),
       ]);
       if (!active() || ownerStatus.state !== 'idle' || !receiverIdle(receiverStatus)) return;
-      await this.restartCode(projectId, receiver, pair);
+      await this.restartCode(projectId, receiver, pair, state);
       heal.delete(receiver);
     } catch (error) {
+      rethrowDeferred(error);
       logger.warn(failureFields(error, { projectId }), 'File sync code folder restart will retry');
     }
   }
@@ -466,12 +525,13 @@ export class RemoteFileSyncService {
     projectId: string,
     remoteId: string,
     pair: FolderPair,
+    read: VmRead,
   ): Promise<void> {
     const id = projectFolderId(projectId, 'git');
     const ignores = gitIgnores(true);
     const [home, vm] = await Promise.all([
       this.files.installedIgnores(id),
-      this.host.syncFolderIgnores(remoteId, id),
+      read(() => this.host.syncFolderIgnores(remoteId, id)),
     ]);
     if (home.ignore.join('\0') !== ignores.join('\0')) await pair.update('home', id, { ignores });
     if (vm.ignore.join('\0') !== ignores.join('\0')) await pair.update('vm', id, { ignores });
@@ -482,6 +542,8 @@ export class RemoteFileSyncService {
     remoteId: string,
     active: () => boolean,
     signal?: AbortSignal,
+    read: VmRead = directRead,
+    scheduledAt: number | null = performance.now(),
   ): Promise<void> {
     const health = this.health.getState(remoteId);
     if (!active() || !health.online || health.apiKeyRejected || !health.versionMatches) return;
@@ -489,14 +551,31 @@ export class RemoteFileSyncService {
     const binding = await this.bindings.get(projectId);
     if (!active() || binding?.state !== 'remote' || binding.remoteId !== remoteId) return;
     let state = this.projects.get(projectId);
-    if (!state || state.remoteId !== remoteId) {
+    if (!state || state.remoteId !== remoteId || state.lifetime?.aborted) {
       state = { remoteId, step: 'create', hasGit: false, warning: null };
       this.projects.set(projectId, state);
     }
+    state.lifetime ??= signal;
+    // A capacity wake or an explicit replica pull must not repeat a long tree inspection.
+    if (
+      state.pendingDocker &&
+      (scheduledAt === null || scheduledAt <= state.pendingDocker.deferredAt)
+    )
+      return;
     try {
-      await this.runUpkeep(projectId, state, active, signal);
+      await this.runUpkeep(
+        projectId,
+        state,
+        () => active() && this.projects.get(projectId) === state,
+        read,
+        signal,
+      );
       state.retryWarning = undefined;
     } catch (error) {
+      if (!active() || this.projects.get(projectId) !== state) return;
+      rethrowDeferred(error);
+      state.initialFoldersChecked = false;
+      state.paired = undefined;
       const diagnostic = fileSyncFailureDiagnostic(error);
       const warning = retryWarningMessage(diagnostic.cause);
       const level = warning === state.retryWarning ? 'warn' : 'error';
@@ -509,53 +588,65 @@ export class RemoteFileSyncService {
     projectId: string,
     state: ProjectState,
     active: () => boolean,
+    read: VmRead,
     signal?: AbortSignal,
   ): Promise<void> {
     const { remoteId } = state;
-    const pair = this.folderPairs.for(remoteId);
-    if (state.step === 'create') {
+    const pair = this.folderPairs.for(remoteId, read);
+    if (state.step === 'create' && !state.initialFoldersChecked) {
       state.hasGit = (await this.files.initialFolders(projectId)).some(
         (folder) => folder.kind === 'git',
       );
+      state.initialFoldersChecked = true;
     }
     if (!active()) return;
-    const vmBeforeUpkeep = await sharedGitStatus(this.files, this.host, projectId, remoteId);
+    const vmBeforeUpkeep = await sharedGitStatus(this.files, this.host, projectId, remoteId, read);
+    if (!active()) return;
     const expectsGitShare = state.hasGit || vmBeforeUpkeep !== undefined;
     if (vmBeforeUpkeep && (await this.hasOpenHold(projectId, vmBeforeUpkeep))) {
-      await this.checkSync(projectId, state, pair, active, 'observe', expectsGitShare);
+      await this.checkSync(projectId, state, pair, active, read, 'observe', expectsGitShare);
       return;
     }
     if (!active()) return;
     if (state.resume?.size) await this.resumeOwed(projectId, state, pair);
     if (!active()) return;
     if (state.step !== 'done') {
-      await this.move(projectId, state, pair, active, state.hasGit ? vmBeforeUpkeep : undefined);
+      await this.move(
+        projectId,
+        state,
+        pair,
+        active,
+        read,
+        state.hasGit ? vmBeforeUpkeep : undefined,
+      );
       // Migration's revert and ordinary upkeep must never run in the same tick.
       return;
     }
     if (!state.dockerExclusionsChecked) {
-      const stateIsActive = () => active() && this.projects.get(projectId) === state;
       const proceed = await this.removePassedDockerExclusions(
         projectId,
         state,
-        stateIsActive,
+        active,
+        read,
+        vmBeforeUpkeep,
         signal,
       );
-      if (!proceed || !stateIsActive()) return;
+      if (!proceed || !active()) return;
     }
     const now = Date.now();
     if (
       state.hasGit &&
       (state.ignoresRepairedAt === undefined || now - state.ignoresRepairedAt >= CHECK_INTERVAL_MS)
     ) {
-      await this.repairGitIgnores(projectId, remoteId, pair);
+      await this.repairGitIgnores(projectId, remoteId, pair, read);
       state.ignoresRepairedAt = now;
     }
     if (!active()) return;
-    await this.checkSync(projectId, state, pair, active, 'maintain', expectsGitShare);
+    await this.checkSync(projectId, state, pair, active, read, 'maintain', expectsGitShare);
     if (!state.hasGit || !vmBeforeUpkeep || !active()) return;
-    const vm = await this.host.gitCoordinatorStatus(remoteId, projectId);
+    const vm = await read(() => this.host.gitCoordinatorStatus(remoteId, projectId));
     if (!active() || (await this.hasOpenHold(projectId, vm))) return;
+    if (!active()) return;
     const owner = this.followVmRecord(projectId, vm, state);
     if (owner === null || !active()) return;
     if (owner === 'home') {
@@ -640,6 +731,7 @@ export class RemoteFileSyncService {
     state: ProjectState,
     pair: FolderPair,
     active: () => boolean,
+    read: VmRead,
     mode: 'observe' | 'maintain',
     expectsGitShare: boolean,
   ): Promise<void> {
@@ -674,6 +766,7 @@ export class RemoteFileSyncService {
         ),
         code
           ? pair.status('vm', code.id).catch((error: unknown) => {
+              rethrowDeferred(error);
               logger.warn(
                 failureFields(error, { projectId }),
                 'VM file sync status could not be read',
@@ -798,11 +891,16 @@ export class RemoteFileSyncService {
           { home: homeCount, vm: vmCount },
           now,
           active,
+          read,
         );
       if (vmStatus?.sequence !== undefined && active())
-        await this.scanVmOwnership(projectId, state, vmStatus.sequence, now, active);
+        await this.scanVmOwnership(projectId, state, vmStatus.sequence, now, active, read);
     } catch (error) {
       if (!active()) return;
+      if (error instanceof RoutineCapacityBusy) {
+        state.lastCheck = undefined;
+        throw error;
+      }
       const diagnostic = fileSyncFailureDiagnostic(error);
       if (error instanceof AppError && error.code === FILE_SYNC_VM_DEVICE_COUNT) {
         state.checkProblem = 'setup';
@@ -821,6 +919,7 @@ export class RemoteFileSyncService {
     counts: FileSyncFailedCounts,
     now: number,
     active: () => boolean,
+    read: VmRead,
   ): Promise<void> {
     if (!this.autoFix.get(projectId).enabled) return;
     const previous = state.autoFixAttempt;
@@ -834,51 +933,94 @@ export class RemoteFileSyncService {
     state.autoFixAttempt = { ...counts, at: now };
     try {
       const revision = this.files.getIgnoresRevision(projectId);
-      const failed = await this.failures.failed(projectId);
+      const failed = await this.failures.failed(projectId, read);
       if (!active() || !this.autoFix.get(projectId).enabled) return;
-      await this.applyAutomaticExclusions(projectId, failed.groups, revision, now, active);
+      await this.applyAutomaticExclusions(projectId, failed.groups, revision, now, active, read);
     } catch (error) {
+      if (error instanceof RoutineCapacityBusy) {
+        state.autoFixAttempt = previous;
+        throw error;
+      }
       logger.warn(failureFields(error, { projectId }), 'Automatic file sync exclusions will retry');
     }
+  }
+
+  private scanInputs(
+    projectId: string,
+    revision = this.files.getIgnoresRevision(projectId),
+  ): string {
+    return JSON.stringify([
+      revision,
+      this.exclusions.get(projectId),
+      this.gitOwner.get(projectId),
+      this.gitOwner.fence(projectId),
+    ]);
+  }
+
+  private finishDockerCheck(state: ProjectState): void {
+    state.pendingDocker = undefined;
+    state.dockerExclusionsChecked = true;
   }
 
   private async removePassedDockerExclusions(
     projectId: string,
     state: ProjectState,
     active: () => boolean,
+    read: VmRead,
+    before: GitCoordinatorRecord | undefined,
     signal?: AbortSignal,
   ): Promise<boolean> {
     const { remoteId } = state;
-    const rows = await this.dockerChecks.evaluate(projectId, remoteId, signal);
-    state.dockerExclusionsChecked = true;
+    if (!this.exclusions.get(projectId).length) {
+      this.finishDockerCheck(state);
+      return true;
+    }
+    const { rootPath } = await this.storage.getProject(projectId);
+    if (!active()) return false;
+    const inputs = this.scanInputs(projectId);
+    const rows = await this.dockerChecks.evaluate(projectId, remoteId, signal, {
+      rootPath,
+      candidates: state.pendingDocker?.candidates,
+    });
     if (!active()) return false;
     const passed = rows.filter((row) => row.status === 'will-remove').map((row) => row.pattern);
-    if (!passed.length) return true;
-
-    let removed: boolean;
-    try {
-      const [root, vm] = await Promise.all([
-        this.files.folderPath(projectId),
-        sharedGitStatus(this.files, this.host, projectId, remoteId),
-      ]);
-      const [binding, held] = await Promise.all([
-        this.bindings.get(projectId),
-        this.hasOpenHold(projectId, vm),
-      ]);
-      // Disconnect invalidates the live target before it drains this tick and changes the binding.
-      if (!active() || held || binding?.state !== 'remote' || binding.remoteId !== remoteId)
-        return false;
-      removed = this.dockerRemovals.remove(projectId, remoteId, root, passed);
-    } catch (error) {
-      // Nothing committed: the next tick must repeat the safety checks before removal.
-      state.dockerExclusionsChecked = false;
-      throw error;
+    if (!passed.length) {
+      this.finishDockerCheck(state);
+      return true;
     }
+
+    // Only the candidate paths survive a wait. Even an unchanged Git fence and ignore
+    // revision say nothing about new binds or foreign-owned files.
+    state.pendingDocker = { candidates: new Set(passed), deferredAt: performance.now() };
+    const vm = await sharedGitStatus(this.files, this.host, projectId, remoteId, read);
+    if (!active()) return false;
+    const [root, binding, held] = await Promise.all([
+      this.files.folderPath(projectId),
+      this.bindings.get(projectId),
+      this.hasOpenHold(projectId, vm),
+    ]);
+    if (!active() || held || binding?.state !== 'remote' || binding.remoteId !== remoteId)
+      return false;
+    if (
+      root !== rootPath ||
+      (state.hasGit && !vm) ||
+      this.scanInputs(projectId) !== inputs ||
+      vm?.owner !== before?.owner ||
+      vm?.generation !== before?.generation
+    )
+      return false;
+    if (vm && this.gitOwner.verdict(projectId, vm) !== 'in_sync') return true;
+
+    const removed = this.dockerRemovals.remove(projectId, remoteId, root, passed);
+    this.finishDockerCheck(state);
     if (!removed) return true;
     state.step = 'ignores';
-    if (!(await this.applyIgnores(projectId, active)).applied) return false;
-    state.step = 'done';
-    return true;
+    state.pendingIgnores = {
+      revision: this.files.getIgnoresRevision(projectId),
+      installed: codeIgnores(this.exclusions.get(projectId), this.files.getIgnores(projectId)),
+      next: 'vm',
+    };
+    return (await this.applyIgnores(projectId, active, read)).applied;
   }
 
   private async scanVmOwnership(
@@ -887,6 +1029,7 @@ export class RemoteFileSyncService {
     sequence: number,
     now: number,
     active: () => boolean,
+    read: VmRead,
   ): Promise<void> {
     if (!this.autoFix.get(projectId).enabled) return;
     const previous = state.ownershipScan;
@@ -898,15 +1041,39 @@ export class RemoteFileSyncService {
       return;
     const scan = { ...previous, attemptedAt: now };
     state.ownershipScan = scan;
+    const revision = this.files.getIgnoresRevision(projectId);
+    const inputs = this.scanInputs(projectId, revision);
+    const progress =
+      state.pendingScan?.inputs === inputs && state.pendingScan.sequence === sequence
+        ? state.pendingScan.progress
+        : {};
+    state.pendingScan = undefined;
     try {
-      const revision = this.files.getIgnoresRevision(projectId);
-      const result = await this.suggestions.vmSuggestions(projectId, state.remoteId);
+      const result = await this.suggestions.vmSuggestions(projectId, state.remoteId, [], {
+        read,
+        progress,
+      });
+      if (this.scanInputs(projectId) !== inputs) return;
       if (!active() || !this.autoFix.get(projectId).enabled) return;
       if (
-        await this.applyAutomaticExclusions(projectId, result.groups, revision, now, active, 'vm')
+        await this.applyAutomaticExclusions(
+          projectId,
+          result.groups,
+          revision,
+          now,
+          active,
+          read,
+          'vm',
+        )
       )
         scan.inspectedSequence = sequence;
     } catch (error) {
+      if (error instanceof RoutineCapacityBusy) {
+        state.ownershipScan = previous;
+        if (state.pendingIgnores) state.pendingIgnores.sequence = sequence;
+        else state.pendingScan = { inputs, sequence, progress };
+        throw error;
+      }
       logger.warn(failureFields(error, { projectId }), 'VM ownership exclusions will retry');
     }
   }
@@ -917,6 +1084,7 @@ export class RemoteFileSyncService {
     revision: number,
     now: number,
     active: () => boolean,
+    read: VmRead,
     sourceSide?: 'vm',
   ): Promise<boolean> {
     const groups = suggestions.filter(
@@ -937,7 +1105,8 @@ export class RemoteFileSyncService {
     if (!IgnorePatternsSchema.safeParse(list).success) return false;
     if (await this.hasOpenHold(projectId)) return false;
     if (!active()) return false;
-    const saved = await this.saveIgnores(projectId, list, active, revision);
+    // Record the saved revision once, even if its second push must wait for another turn.
+    const ignores = this.files.setIgnores(projectId, list, revision);
     for (const side of ['home', 'vm'] as const) {
       const patterns = [
         ...new Set(
@@ -955,7 +1124,36 @@ export class RemoteFileSyncService {
           patterns,
         });
     }
-    return saved.applied;
+    return (await this.applyIgnores(projectId, active, read, ignores)).applied;
+  }
+
+  private async hasActiveGitPair(
+    projectId: string,
+    pair: FolderPair,
+    homeId: string,
+    vmId: string,
+  ): Promise<boolean> {
+    const id = projectFolderId(projectId, 'git');
+    const expectedDevices = (devices: { deviceID: string }[]) =>
+      devices.length === 2 &&
+      devices.some((d) => d.deviceID === homeId) &&
+      devices.some((d) => d.deviceID === vmId);
+    try {
+      const home = await this.files.localGitConfiguration(projectId);
+      if (
+        home.paused ||
+        home.type !== 'receiveonly' ||
+        !expectedDevices(home.devices) ||
+        home.versioning.type ||
+        home.path !== (await this.files.folderPath(projectId, 'git'))
+      )
+        return false;
+      const vm = await pair.configuration('vm', id);
+      return !vm.paused && vm.type === 'sendonly' && expectedDevices(vm.devices);
+    } catch (error) {
+      if (isMissingFolder(error)) return false;
+      throw error;
+    }
   }
 
   private async move(
@@ -963,6 +1161,7 @@ export class RemoteFileSyncService {
     state: ProjectState,
     pair: FolderPair,
     active: () => boolean,
+    read: VmRead,
     vm?: GitCoordinatorRecord,
   ): Promise<void> {
     const { remoteId } = state;
@@ -983,10 +1182,19 @@ export class RemoteFileSyncService {
     if (state.step === 'create') {
       if (state.hasGit) {
         const home = this.files.device();
-        const host = await this.host.syncDevice(remoteId);
+        const host = await read(() => this.host.syncDevice(remoteId));
         if (!active()) return;
-        await this.files.addPeer(host);
-        await this.host.syncPeer(remoteId, home);
+        if (state.paired?.homeId !== home.deviceId || state.paired.vmId !== host.deviceId) {
+          await this.files.addPeer(host);
+          if (!active()) return;
+          await this.host.syncPeer(remoteId, home);
+          state.paired = { homeId: home.deviceId, vmId: host.deviceId };
+        }
+        const resumeReceiver =
+          owner === 'vm' &&
+          vm?.owner === 'vm' &&
+          (await this.hasActiveGitPair(projectId, pair, home.deviceId, host.deviceId));
+        if (!active()) return;
         const ensureVm = () =>
           this.host.syncFolders(
             remoteId,
@@ -996,7 +1204,6 @@ export class RemoteFileSyncService {
               type: owner === 'vm' ? 'sendonly' : 'receiveonly',
               peerDeviceId: home.deviceId,
               ignores: gitIgnores(true),
-              paused: true,
             },
             fence,
           );
@@ -1007,20 +1214,22 @@ export class RemoteFileSyncService {
             type: owner === 'home' ? 'sendonly' : 'receiveonly',
             peerDeviceId: host.deviceId,
             ignores: gitIgnores(true),
-            paused: true,
+            paused: !resumeReceiver,
           });
-        // Configure the receiver first so a retry never leaves two send-only sides.
         if (owner === 'vm') {
+          // A hold can block the sender call, so restore an established receiver within ensure.
           await ensureHome();
           await ensureVm();
         } else {
           await ensureVm();
           await ensureHome();
+          // A VM reclaim during home configuration can turn the VM back into a sender.
+          await pair.update('vm', gitId, { paused: false }, { fence });
         }
-        await pair.update('vm', gitId, { paused: false });
-        await pair.update('home', gitId, { paused: false });
+        if (!resumeReceiver) await pair.update('home', gitId, { paused: false });
         await Promise.all([pair.scan('vm', gitId), pair.scan('home', gitId)]);
       }
+      state.paired = undefined;
       state.step = state.hasGit ? 'settle' : 'ignores';
     }
     if (!active()) return;
@@ -1044,8 +1253,13 @@ export class RemoteFileSyncService {
     }
     if (!active()) return;
     if (state.step === 'ignores') {
+      if (state.pendingIgnores) {
+        await this.applyIgnores(projectId, active, read);
+        return;
+      }
       const ignores = codeIgnores(this.exclusions.get(projectId), this.files.getIgnores(projectId));
       await pair.update('vm', codeId, { ignores });
+      if (!active()) return;
       await pair.update('home', codeId, { ignores });
       state.step = 'directions';
     }

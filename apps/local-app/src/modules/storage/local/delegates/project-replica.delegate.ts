@@ -4,6 +4,7 @@ import type {
   ProjectReplicaApplyMode,
   ProjectReplicaApplySummary,
 } from '../../interfaces/storage.interface';
+import { closeAndDetachTrackReviews } from '../helpers/track-reviews';
 import { mergeSourceSwitches } from '../helpers/skill-source-switches';
 import { readSettingValue } from '../../../settings/local/project-settings-slices';
 import { settingsCodecs } from '../../../settings/local/settings-codecs';
@@ -55,6 +56,7 @@ type LinkTask = Pick<HomeLinkRow, 'epic_id' | 'provider' | 'remote_scope_key' | 
 interface ReplicaSessionOwner {
   id: string;
   projectId: string;
+  trackId: string | null;
   nameKey: string;
   familyKey: string | null;
 }
@@ -201,7 +203,9 @@ class ReplicaApplyRun {
     const removedAgents = this.readSessionOwners().filter(({ id }) => !keptAgentIds.has(id));
     this.applyProfiles();
     this.applyProviderConfigs();
+    this.applyTracks();
     this.applyAgents();
+    this.applyTrackOwners();
     if (t.teams) this.applyTeams();
     if (t.terminal_watchers) {
       this.upsertAll(
@@ -421,6 +425,44 @@ class ReplicaApplyRun {
   private applyAgents(): void {
     this.inProjects('UPDATE agents SET is_project_owner = 0 WHERE project_id IN');
     this.upsertAll('agents', this.tables.agents);
+  }
+
+  private applyTracks(): void {
+    const { tracks } = this.tables;
+    if (!tracks?.length) return;
+    // Park existing slugs, including those of tracks that will be pruned,
+    // so swaps and recreation under the same slug can be applied in place.
+    this.inProjects('UPDATE tracks SET slug = slug || char(0) || rowid WHERE project_id IN');
+    // A replacement may reuse a removed track's request before the old row is pruned.
+    if (tracks.some((track) => track.fork_request_id != null)) {
+      const removed = this.missingIds(
+        'SELECT id FROM tracks WHERE fork_request_id IS NOT NULL AND project_id IN',
+        new Set(tracks.map((track) => track.id)),
+      );
+      this.inIds('UPDATE tracks SET fork_request_id = NULL WHERE id IN', removed);
+    }
+    this.upsertAll(
+      'tracks',
+      tracks.map((track) => ({ ...track, owner_agent_id: null })),
+    );
+  }
+
+  private applyTrackOwners(): void {
+    for (const track of this.tables.tracks ?? []) {
+      if (track.owner_agent_id === null) continue;
+      this.write('tracks', track.id, () =>
+        this.run(
+          `UPDATE tracks SET owner_agent_id = ?
+           WHERE id = ? AND EXISTS (
+             SELECT 1 FROM agents WHERE id = ? AND track_id = tracks.id
+               AND project_id = tracks.project_id
+           )`,
+          track.owner_agent_id,
+          track.id,
+          track.owner_agent_id,
+        ),
+      );
+    }
   }
 
   private applyTeams(): void {
@@ -1217,7 +1259,7 @@ class ReplicaApplyRun {
     this.upsertAll('epic_relations', this.tables.epic_relations);
   }
 
-  /** Partial unique index: one non-closed review per project. */
+  /** Free the open review slot on Main and each track before incoming reviews claim them. */
   private applyReviews(): void {
     this.inProjects(
       "UPDATE reviews SET status = 'closed' WHERE status != 'closed' AND project_id IN",
@@ -1360,6 +1402,16 @@ class ReplicaApplyRun {
     }
 
     this.pruneAgents(removedAgents, keptAgentIds);
+    if (t.tracks) {
+      // Unlike the epic tier, a track-aware live payload includes the whole track table.
+      const removedTrackIds = this.missingIds(
+        'SELECT id FROM tracks WHERE project_id IN',
+        ids(t.tracks),
+      );
+      // Live pulls omit reviews, so preserve local history before the track cascade.
+      closeAndDetachTrackReviews(this.db, removedTrackIds);
+      this.deleteRows('tracks', removedTrackIds);
+    }
     this.deleteNotIn(
       'profile_provider_configs',
       `SELECT c.id FROM profile_provider_configs c
@@ -1422,15 +1474,17 @@ class ReplicaApplyRun {
     return this.inProjectsAll<{
       id: string;
       projectId: string;
+      trackId: string | null;
       name: string;
       familySlug: string | null;
     }>(
-      `SELECT a.id, a.project_id AS projectId, a.name, p.family_slug AS familySlug
+      `SELECT a.id, a.project_id AS projectId, a.track_id AS trackId, a.name, p.family_slug AS familySlug
        FROM agents a LEFT JOIN agent_profiles p ON p.id = a.profile_id
        WHERE a.project_id IN`,
-    ).map(({ id, projectId, name, familySlug }) => ({
+    ).map(({ id, projectId, trackId, name, familySlug }) => ({
       id,
       projectId,
+      trackId,
       nameKey: agentNameKey(name),
       familyKey: familyKey(familySlug),
     }));
@@ -1441,7 +1495,9 @@ class ReplicaApplyRun {
     if (removed.length === 0) return;
     const kept = this.readSessionOwners().filter(({ id }) => keep.has(id));
     for (const agent of removed) {
-      const candidates = kept.filter(({ projectId }) => projectId === agent.projectId);
+      const candidates = kept.filter(
+        ({ projectId, trackId }) => projectId === agent.projectId && trackId === agent.trackId,
+      );
       const sameName = candidates.find(({ nameKey }) => nameKey === agent.nameKey);
       const heir =
         sameName?.id ??
@@ -1480,15 +1536,27 @@ class ReplicaApplyRun {
     keep: Set<string>,
     leadingParams: readonly string[] = [],
   ): void {
-    const rows = this.all<{ id: string }>(
+    this.deleteRows(table, this.missingIds(select, keep, leadingParams));
+  }
+
+  /** The ids that `select` returns (first column `id`) and `keep` does not hold. */
+  private missingIds(
+    select: string,
+    keep: Set<string>,
+    leadingParams: readonly string[] = [],
+  ): string[] {
+    return this.all<{ id: string }>(
       `${select} (${this.projectIds.map(() => '?').join(', ')})`,
       ...leadingParams,
       ...this.projectIds,
-    );
-    for (const { id } of rows) {
-      if (!keep.has(id)) {
-        this.write(table, id, () => this.run(`DELETE FROM ${table} WHERE id = ?`, id));
-      }
+    )
+      .map(({ id }) => id)
+      .filter((id) => !keep.has(id));
+  }
+
+  private deleteRows(table: string, rowIds: readonly string[]): void {
+    for (const id of rowIds) {
+      this.write(table, id, () => this.run(`DELETE FROM ${table} WHERE id = ?`, id));
     }
   }
 

@@ -4,6 +4,7 @@ import { randomUUID } from 'crypto';
 import { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import Database from 'better-sqlite3';
 import {
+  isE2eeVerified,
   reconcilePeerKey,
   markVerifiedViaSafetyNumber,
   type E2eeTrustStatus,
@@ -12,6 +13,7 @@ import {
   type E2eeTrustRecord,
   type IncomingPeerKey,
 } from '@devchain/shared';
+import { ForbiddenError, NotFoundError } from '../../../common/errors/error-types';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
 import { TransactionRunner } from '../../storage/db/transaction-runner';
@@ -67,6 +69,8 @@ export interface E2eePeerDevice {
   label?: string;
   /** User-chosen name stored only on this PC. Never synchronized to the peer. */
   localAlias?: string;
+  /** Instance-wide helper management granted on this PC to this verified key. */
+  canApproveHelpers?: boolean;
   /**
    * Stable per-install id of the mobile app that adopted this key (M2 `paired-device-dedup`).
    * Ordinary logout preserves both this value and the kid. If an exceptional same-install
@@ -89,7 +93,10 @@ export interface E2eePeerDevice {
 }
 
 type StoredE2eeTrustRecord = E2eeTrustRecord &
-  Pick<E2eePeerDevice, 'installId' | 'localAlias' | 'notificationRoutingKid' | 'enrollment'>;
+  Pick<
+    E2eePeerDevice,
+    'installId' | 'localAlias' | 'notificationRoutingKid' | 'enrollment' | 'canApproveHelpers'
+  >;
 
 interface StoredDirectory {
   v: number;
@@ -147,13 +154,13 @@ export class E2eeDeviceStoreService {
    * when supplied (the QR path passes `'verified'`/`'qr'`).
    */
   add(
-    device: Omit<E2eePeerDevice, 'addedAt' | 'trust' | 'localAlias'> & {
+    device: Omit<E2eePeerDevice, 'addedAt' | 'trust' | 'localAlias' | 'canApproveHelpers'> & {
       addedAt?: string;
       trust?: E2eeTrustStatus;
     },
-    opts: { evictVerified?: boolean } = {},
+    opts: { evictVerified?: boolean; preserveVerified?: boolean } = {},
   ): E2eePeerDevice {
-    const record: E2eePeerDevice = {
+    const incoming: E2eePeerDevice = {
       kid: device.kid,
       publicKeyB64: device.publicKeyB64,
       addedAt: device.addedAt ?? new Date().toISOString(),
@@ -165,11 +172,22 @@ export class E2eeDeviceStoreService {
       // Persist installId only when it is a canonical UUID (validate BEFORE storing).
       ...(isCanonicalUuid(device.installId) ? { installId: device.installId } : {}),
     };
-    const supersededKids = this.transactionRunner.runImmediate(() => {
+    const { record, supersededKids } = this.transactionRunner.runImmediate(() => {
       const dir = this.load();
-      const existing = dir.devices[record.kid];
+      const existing = dir.devices[incoming.kid];
+      if (opts.preserveVerified && existing && isE2eeVerified(existing)) {
+        return { record: existing, supersededKids: [] };
+      }
+      const record = incoming;
       record.enrollment = mergeEnrollment(existing?.enrollment, device.enrollment);
       if (existing?.localAlias !== undefined) record.localAlias = existing.localAlias;
+      if (
+        existing?.canApproveHelpers === true &&
+        existing.publicKeyB64 === record.publicKeyB64 &&
+        isE2eeVerified(record)
+      ) {
+        record.canApproveHelpers = true;
+      }
       if (existing?.notificationRoutingKid !== undefined) {
         record.notificationRoutingKid = existing.notificationRoutingKid;
       }
@@ -188,7 +206,7 @@ export class E2eeDeviceStoreService {
       for (const kid of evicted) this.deleteWorkspaceGrants(kid);
       updateRevokedDeviceKids(this.sqlite, evicted, record.kid);
       this.save(dir);
-      return evicted;
+      return { record, supersededKids: evicted };
     });
     this.emitDeviceRevocations(supersededKids);
     logger.info(
@@ -288,6 +306,7 @@ export class E2eeDeviceStoreService {
       ...(rec.verifiedAt !== undefined ? { verifiedAt: rec.verifiedAt } : {}),
       ...(rec.label !== undefined ? { label: rec.label } : {}),
       ...(rec.localAlias !== undefined ? { localAlias: rec.localAlias } : {}),
+      ...(rec.canApproveHelpers === true && isE2eeVerified(rec) ? { canApproveHelpers: true } : {}),
       ...(rec.installId !== undefined ? { installId: rec.installId } : {}),
       ...(rec.notificationRoutingKid !== undefined
         ? { notificationRoutingKid: rec.notificationRoutingKid }
@@ -346,6 +365,21 @@ export class E2eeDeviceStoreService {
   /** Look up a peer device by `kid`. `null` if unknown (e.g. wiped, never paired). */
   get(kid: string): E2eePeerDevice | null {
     return this.load().devices[kid] ?? null;
+  }
+
+  setHelperApproval(kid: string, canApproveHelpers: boolean): void {
+    this.transactionRunner.runImmediate(() => {
+      const dir = this.load();
+      const device = dir.devices[kid];
+      if (!device) throw new NotFoundError('E2EE device', kid);
+      if (!isE2eeVerified(device)) {
+        throw new ForbiddenError('Verify this device before changing helper approval.');
+      }
+      if ((device.canApproveHelpers === true) === canApproveHelpers) return;
+      if (canApproveHelpers) device.canApproveHelpers = true;
+      else delete device.canApproveHelpers;
+      this.save(dir);
+    });
   }
 
   /** Set or clear the local-only alias for a known device. */

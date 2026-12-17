@@ -13,6 +13,7 @@ export const agentDeletedEvent = {
     agentId: z.string().min(1),
     agentName: z.string().min(1),
     projectId: z.string().min(1),
+    trackId: z.string().min(1).nullable().optional(),
     actor: actorSchema,
     teamId: z.string().min(1).nullable().optional(),
     teamName: z.string().min(1).nullable().optional(),

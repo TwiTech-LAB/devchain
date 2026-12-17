@@ -28,7 +28,14 @@ export {
 } from './envelope.js';
 
 export { buildAad } from './aad.js';
-export { bytesToBase64, base64ToBytes, InvalidBase64Error } from './base64.js';
+export {
+  bytesToBase64,
+  base64ToBytes,
+  bytesToBase64Url,
+  base64UrlToBytes,
+  isBase64UrlBytes,
+  InvalidBase64Error,
+} from './base64.js';
 export { CryptoEnvelopeService } from './crypto-envelope.service.js';
 export {
   X25519_PRIVATE_KEY_BYTES,
@@ -42,14 +49,18 @@ export {
 export {
   E2EE_SHARED_KEY_BYTES,
   E2EE_HKDF_INFO,
+  OPERATOR_E2EE_HKDF_INFO,
   E2EE_HKDF_SALT,
   PAIRING_SECRET_BYTES,
   PAIRING_MAC_BYTES,
   deriveSharedKey,
+  deriveOperatorSharedKey,
   buildPairingTranscript,
+  buildOperatorEnrollTranscript,
   computePairingMac,
   verifyPairingMac,
   type PairingTranscriptInput,
+  type OperatorEnrollTranscriptInput,
 } from './key-exchange.js';
 export {
   isE2eeVerified,

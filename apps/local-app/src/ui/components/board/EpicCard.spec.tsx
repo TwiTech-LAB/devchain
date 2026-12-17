@@ -574,6 +574,21 @@ describe('EpicCard sourced composition', () => {
     expect(props.onKeyboardMove).not.toHaveBeenCalled();
   });
 
+  it('keeps track button gestures separate from card drags and shortcuts', () => {
+    const { props } = renderSourcedCard(createEpic({ trackId: 'track-1' }), {
+      trackName: 'Feature Work',
+      timeTotalMinutes: 45,
+    });
+    const track = screen.getByRole('button', { name: 'Open Feature Work in Chat' });
+    fireEvent.pointerDown(track, { pointerId: 1 });
+    fireEvent.keyDown(track, { key: 'Enter' });
+    fireEvent.keyDown(track, { key: 'ArrowLeft' });
+
+    expect(props.cardDrag!.pointerDown).not.toHaveBeenCalled();
+    expect(props.onOpenEpicDetails).not.toHaveBeenCalled();
+    expect(props.onKeyboardMove).not.toHaveBeenCalled();
+  });
+
   it('cannot move or drag the Epic from the source link', () => {
     const { props } = renderSourcedCard();
     const anchor = screen.getByRole('link', { name: 'Open linked task ENG-1 in DevChain' });

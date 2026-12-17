@@ -1,5 +1,6 @@
 import type { Agent } from '../../storage/models/domain.models';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
+import type { TrackScope } from '../../storage/models/track-scope';
 
 export type FamilyAgentTargetsStorage = Pick<StorageService, 'listAgentProfiles' | 'listAgents'>;
 
@@ -14,7 +15,7 @@ export function compareText(left: string, right: string): number {
 }
 
 /**
- * Resolve every agent in one project whose profile carries the given family slug.
+ * Resolve every agent in one track whose profile carries the given family slug.
  * Slugs compare case-insensitively after trimming. The 10k list window is the
  * resolved contract; callers that outgrow it must page, not widen silently.
  * Disabled agents are skipped. Returns agents sorted by normalized name then ID with duplicates removed;
@@ -24,11 +25,12 @@ export async function resolveFamilyAgentTargets(
   storage: FamilyAgentTargetsStorage,
   projectId: string,
   familySlug: string,
+  scope: Exclude<TrackScope, 'all'>,
 ): Promise<Agent[]> {
   const normalizedSlug = normalize(familySlug);
   const [profilesResult, agentsResult] = await Promise.all([
     storage.listAgentProfiles({ projectId, limit: 10_000, offset: 0 }),
-    storage.listAgents(projectId, { limit: 10_000, offset: 0, excludeDisabled: true }),
+    storage.listAgents(projectId, scope, { limit: 10_000, offset: 0, excludeDisabled: true }),
   ]);
   const matchingProfileIds = new Set(
     profilesResult.items

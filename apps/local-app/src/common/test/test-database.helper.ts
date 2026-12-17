@@ -2,30 +2,50 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'path';
 
-// Jest's module registry scopes this snapshot to one spec file.
+const migrationsFolder = join(__dirname, '../../..', 'drizzle');
+// Provided by test/jest-node-environment.cjs for batch runs.
+declare const copyDatabaseSnapshot: ((build: () => Buffer) => Buffer) | undefined;
 let snapshot: Buffer | undefined;
 
-export function createTestDatabase(): {
+function buildSnapshot(): Buffer {
+  const template = new Database(':memory:');
+  try {
+    template.pragma('foreign_keys = OFF');
+    migrate(drizzle(template), { migrationsFolder });
+    return template.serialize();
+  } finally {
+    template.close();
+  }
+}
+
+function migratedSnapshot(): Buffer {
+  snapshot ??=
+    typeof copyDatabaseSnapshot === 'function'
+      ? copyDatabaseSnapshot(buildSnapshot)
+      : buildSnapshot();
+  return snapshot;
+}
+
+/** A new instance gets a private copy. A restarted instance keeps its existing data. */
+export function createTestDatabase(path = ':memory:'): {
   sqlite: Database.Database;
   db: BetterSQLite3Database;
 } {
-  if (!snapshot) {
-    const template = new Database(':memory:');
-    try {
-      template.pragma('foreign_keys = OFF');
-      migrate(drizzle(template), { migrationsFolder: join(__dirname, '../../..', 'drizzle') });
-      snapshot = template.serialize();
-    } finally {
-      template.close();
-    }
-  }
-
-  const sqlite = new Database(snapshot);
+  const memory = path === ':memory:';
+  const existing = !memory && existsSync(path);
+  if (!memory && !existing) writeFileSync(path, migratedSnapshot(), { flag: 'wx' });
+  const sqlite = new Database(memory ? migratedSnapshot() : path);
   sqlite.pragma('journal_mode = WAL');
+  const db = drizzle(sqlite);
+  if (existing) {
+    sqlite.pragma('foreign_keys = OFF');
+    migrate(db, { migrationsFolder });
+  }
   sqlite.pragma('foreign_keys = ON');
-  return { sqlite, db: drizzle(sqlite) };
+  return { sqlite, db };
 }
 
 /** Schedules a direct write in a separate microtask on the same SQLite connection. */

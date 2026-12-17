@@ -179,6 +179,7 @@ describe('TunnelRpcCryptoService', () => {
       {} as never,
       {} as never,
       {} as never,
+      {} as never,
     );
 
     const resp = await svc.handle(
@@ -293,6 +294,7 @@ describe('TunnelRpcCryptoService', () => {
     const handler = new TunnelHandlerService(
       {},
       mobileChat as never,
+      {} as never,
       {} as never,
       {} as never,
       {} as never,
@@ -479,10 +481,58 @@ describe('TunnelRpcCryptoService', () => {
     });
   });
 
-  describe('sealed-only Vault request answers', () => {
+  // Only the transport sees whether a request arrived as plaintext.
+  it.each([
+    'board.getTrackDetails',
+    'board.createTrack',
+    'board.mergeTrack',
+    'board.sendTrackConflictBrief',
+    'board.removeTrack',
+    'board.getTrackOperation',
+  ])('refuses plaintext %s even with optional encryption', async (method) => {
+    const { svc } = makeService();
+    const dispatch = jest.fn();
+    const response = await svc.handle(
+      { jsonrpc: '2.0', id: 'track', method, params: {} },
+      INSTANCE_ID,
+      dispatch,
+    );
+    expect(response.error).toEqual({ code: -32603, message: 'E2EE required' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  describe('sealed-only requests', () => {
     const REQUEST_ID = '00000000-0000-4000-8000-000000000001';
 
     it.each([
+      ['chat.listLiveQuestions', { sessionId: REQUEST_ID, projectId: REQUEST_ID }],
+      [
+        'chat.getLiveQuestion',
+        { sessionId: REQUEST_ID, projectId: REQUEST_ID, requestId: REQUEST_ID },
+      ],
+      [
+        'chat.markQuestionRead',
+        { sessionId: REQUEST_ID, projectId: REQUEST_ID, requestId: REQUEST_ID, runId: REQUEST_ID },
+      ],
+      [
+        'chat.replyToAskQuestion',
+        {
+          sessionId: REQUEST_ID,
+          projectId: REQUEST_ID,
+          requestId: REQUEST_ID,
+          runId: REQUEST_ID,
+          toolUseId: 'color',
+          reply: { action: 'skip' },
+        },
+      ],
+      [
+        'chat.applyQuestionAction',
+        {
+          projectId: REQUEST_ID,
+          requestId: REQUEST_ID,
+          input: { action: 'answer', choiceId: 'sk-canary' },
+        },
+      ],
       ['vault.fulfillRequest', { requestId: REQUEST_ID, value: 'sk-canary', permanent: false }],
       ['vault.denyRequest', { requestId: REQUEST_ID, reason: 'no' }],
     ])('rejects a PLAINTEXT %s with NO dispatch', async (method, params) => {

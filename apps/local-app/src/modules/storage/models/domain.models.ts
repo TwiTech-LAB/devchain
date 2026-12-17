@@ -1,6 +1,8 @@
 // Domain models for the storage layer
 // These represent the internal TypeScript models (camelCase)
 
+import type { ProjectReplicaRow } from '@devchain/shared';
+
 export interface Project {
   id: string;
   workspaceId: string;
@@ -424,6 +426,7 @@ export interface Status {
 export interface Epic {
   id: string;
   projectId: string;
+  trackId: string | null;
   title: string;
   description: string | null;
   statusId: string;
@@ -1131,6 +1134,7 @@ export interface ProfileProviderConfig {
 export interface Agent {
   id: string;
   projectId: string;
+  trackId: string | null;
   isProjectOwner: boolean;
   profileId: string;
   providerConfigId: string; // FK to profile_provider_configs.id
@@ -1182,16 +1186,20 @@ export type CreateEpic = Omit<
   | 'createdAt'
   | 'updatedAt'
   | 'parentId'
+  | 'trackId'
   | 'agentId'
   | 'createdBy'
   | 'skillsRequired'
 > & {
   parentId?: string | null;
+  trackId?: string | null;
   agentId?: string | null;
   createdBy?: string | null;
   skillsRequired?: string[] | null;
 };
-export type UpdateEpic = Partial<Omit<Epic, 'id' | 'createdBy' | 'createdAt' | 'updatedAt'>>;
+export type UpdateEpic = Partial<
+  Omit<Epic, 'id' | 'trackId' | 'createdBy' | 'createdAt' | 'updatedAt'>
+>;
 
 export type CreateSkill = Omit<Skill, 'id' | 'createdAt' | 'updatedAt'>;
 export type UpdateSkill = Partial<Omit<Skill, 'id' | 'createdAt' | 'updatedAt'>>;
@@ -1278,14 +1286,18 @@ export type CreateAgent = Omit<
   | 'effortOverride'
   | 'isProjectOwner'
   | 'disabled'
+  | 'trackId'
 > & {
   description?: string | null;
   providerConfigId: string;
   modelOverride?: string | null;
   effortOverride?: string | null;
   isProjectOwner?: boolean;
+  trackId?: string | null;
 };
-export type UpdateAgent = Partial<Omit<Agent, 'id' | 'createdAt' | 'updatedAt' | 'disabled'>>;
+export type UpdateAgent = Partial<
+  Omit<Agent, 'id' | 'createdAt' | 'updatedAt' | 'disabled' | 'trackId'>
+>;
 
 export type CreateEpicRecord = Omit<EpicRecord, 'id' | 'version' | 'createdAt' | 'updatedAt'>;
 export type UpdateEpicRecord = Partial<Omit<EpicRecord, 'id' | 'createdAt' | 'updatedAt'>>;
@@ -1299,9 +1311,56 @@ export type UpdateEpicComment = Partial<Omit<EpicComment, 'id' | 'createdAt' | '
 
 export type EnvScopesMap = Record<string, string[]>;
 
+export type TrackStatus = ProjectReplicaRow<'tracks'>['status'];
+
+export interface Track {
+  id: string;
+  projectId: string;
+  name: string;
+  slug: string;
+  branch: string;
+  baseBranch: string;
+  baseSha: string;
+  status: TrackStatus;
+  ownerAgentId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type CreateTrack = Omit<Track, 'id' | 'ownerAgentId' | 'createdAt' | 'updatedAt'> & {
+  id?: string;
+};
+export type UpdateTrack = Partial<Omit<Track, 'id' | 'projectId' | 'createdAt' | 'updatedAt'>>;
+
+export interface TrackForkSource {
+  projectId: string;
+  sourceSessionId: string;
+  expectedAgentId: string;
+}
+
+export interface TrackForkRequest extends TrackForkSource {
+  requestId: string;
+  name: string;
+  baseBranch?: string;
+}
+
+export type TrackForkCheckout = Pick<Track, 'id' | 'slug' | 'branch' | 'baseBranch' | 'baseSha'>;
+
+export interface TrackForkState {
+  track: Track;
+  copiedAgentId: string | null;
+  childSessionId: string | null;
+}
+
+export type ActivateTrack = Pick<Track, 'branch' | 'baseBranch' | 'baseSha' | 'ownerAgentId'> & {
+  disabledAgentIds: string[];
+  agentCopies: ReadonlyMap<string, Pick<Agent, 'id'>>;
+};
+
 export interface Worktree {
   id: string;
   projectId: string;
+  trackId: string | null;
   name: string;
   path: string;
   branch: string;
@@ -1316,10 +1375,11 @@ export interface Worktree {
 
 export type CreateWorktree = Omit<
   Worktree,
-  'id' | 'epicId' | 'createdByAgentId' | 'createdAt' | 'updatedAt'
+  'id' | 'epicId' | 'trackId' | 'createdByAgentId' | 'createdAt' | 'updatedAt'
 > & {
   id?: string;
   epicId?: string | null;
+  trackId?: string | null;
   createdByAgentId?: string | null;
 };
 
@@ -1429,6 +1489,7 @@ export type UpdateSubscriber = Partial<
 export interface Team {
   id: string;
   projectId: string;
+  trackId: string | null;
   name: string;
   description: string | null;
   teamLeadAgentId: string | null;
@@ -1460,6 +1521,7 @@ export interface TeamProfileConfig {
 
 export type CreateTeam = {
   projectId: string;
+  trackId?: string | null;
   name: string;
   description?: string | null;
   teamLeadAgentId?: string | null;
@@ -1497,6 +1559,7 @@ export type DiffSide = 'left' | 'right';
 export interface Review {
   id: string;
   projectId: string;
+  trackId: string | null;
   epicId: string | null;
   title: string;
   description: string | null;
@@ -1556,8 +1619,8 @@ export interface ReviewCommentEnriched extends ReviewComment {
 
 export type CreateReview = Omit<
   Review,
-  'id' | 'version' | 'commentCount' | 'createdAt' | 'updatedAt'
->;
+  'id' | 'trackId' | 'version' | 'commentCount' | 'createdAt' | 'updatedAt'
+> & { trackId?: string | null };
 export type UpdateReview = Partial<Pick<Review, 'title' | 'description' | 'status' | 'headSha'>>;
 
 export type CreateReviewComment = Omit<

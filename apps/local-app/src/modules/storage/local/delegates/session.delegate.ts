@@ -1,6 +1,7 @@
-import { and, inArray, sql } from 'drizzle-orm';
-import { chatThreadSessionInvites, sessions } from '../../db/schema';
+import { and, eq, inArray, isNotNull, sql } from 'drizzle-orm';
+import { agents, chatThreadSessionInvites, projects, sessions, tracks } from '../../db/schema';
 import type {
+  RunningForkTrackSession,
   SessionFamilyGroup,
   SessionPlanCounts,
   SessionStorage,
@@ -14,6 +15,49 @@ const logger = createLogger('SessionStorageDelegate');
 export class SessionStorageDelegate extends BaseStorageDelegate implements SessionStorage {
   constructor(context: StorageDelegateContext) {
     super(context);
+  }
+
+  async getRunningForkTrackSession(
+    trackId: string,
+    sessionId: string,
+  ): Promise<RunningForkTrackSession | null> {
+    // Read the live owner and the track in one snapshot, independent of inherited IDs.
+    return (
+      this.db
+        .select({
+          session: {
+            id: sessions.id,
+            agentId: agents.id,
+            status: sessions.status,
+            startedAt: sessions.startedAt,
+          },
+          agent: {
+            id: agents.id,
+            name: agents.name,
+            projectId: agents.projectId,
+            trackId: tracks.id,
+          },
+          project: { id: projects.id, name: projects.name, rootPath: projects.rootPath },
+        })
+        .from(sessions)
+        .innerJoin(agents, eq(agents.id, sessions.agentId))
+        .innerJoin(
+          tracks,
+          and(eq(tracks.id, agents.trackId), eq(tracks.projectId, agents.projectId)),
+        )
+        .innerJoin(projects, eq(projects.id, tracks.projectId))
+        .where(
+          and(
+            eq(sessions.id, sessionId),
+            eq(sessions.kind, 'session'),
+            eq(sessions.status, 'running'),
+            eq(tracks.id, trackId),
+            eq(tracks.status, 'active'),
+            isNotNull(tracks.forkRequestId),
+          ),
+        )
+        .get() ?? null
+    );
   }
 
   async parkSessionsFromAgents(agentIds: string[]): Promise<Map<string, string[]>> {
@@ -95,7 +139,7 @@ export class SessionStorageDelegate extends BaseStorageDelegate implements Sessi
     }
     const familyMoves: Array<[agentId: string, sessionIds: string[]]> = [];
     for (const { projectId, familySlug, sessionIds } of familyGroups) {
-      const heir = findFamilyHeir(this.rawClient, projectId, familySlug);
+      const heir = findFamilyHeir(this.rawClient, projectId, null, familySlug);
       if (heir) familyMoves.push([heir, sessionIds]);
       else deleteIds.push(...sessionIds);
     }

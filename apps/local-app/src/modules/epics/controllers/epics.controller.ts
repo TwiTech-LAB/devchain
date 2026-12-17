@@ -1,3 +1,4 @@
+import { TrackQuerySchema, trackScopeFromQuery } from '../../storage/models/track-query';
 import {
   Controller,
   Get,
@@ -12,7 +13,12 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { ListResult, ListOptions } from '../../storage/interfaces/storage.interface';
+import { ApiContract } from '../../../common/http/api-contract';
+import {
+  ListResult,
+  ListOptions,
+  type SubEpicStatusCounts,
+} from '../../storage/interfaces/storage.interface';
 import {
   CreateEpic,
   UpdateEpic,
@@ -39,8 +45,18 @@ import { RelationConfirmationSchema } from '../models/epic-relations.models';
 
 const logger = createLogger('EpicsController');
 
+const SubEpicCountsBatchSchema = z.object({
+  projectId: z.string().min(1),
+  parentIds: z
+    .array(z.string().min(1))
+    .min(1)
+    .max(1000)
+    .refine((ids) => new Set(ids).size === ids.length, 'Parent IDs must be unique'),
+});
+
 const CreateEpicSchema = z.object({
   projectId: z.string(),
+  trackId: z.string().uuid().optional(),
   title: z.string().min(1),
   description: z.string().nullable().optional(),
   statusId: z.string(),
@@ -70,10 +86,29 @@ const BulkUpdateEntrySchema = z.object({
   version: z.number(),
 });
 
-const BulkUpdateSchema = z.object({
-  parentId: z.string().nullable().optional(),
-  updates: z.array(BulkUpdateEntrySchema).min(1),
-});
+const BulkUpdateSchema = z.union([
+  z.object({
+    parentId: z.string().nullable().optional(),
+    // Stripping a malformed destination would turn a transfer into ordinary edits.
+    targetTrackId: z.never().optional(),
+    updates: z.array(BulkUpdateEntrySchema).min(1),
+  }),
+  z.object({
+    parentId: z.string().min(1),
+    targetTrackId: z.string().uuid().nullable(),
+    updates: z
+      .array(
+        BulkUpdateEntrySchema.extend({
+          id: z.string().min(1),
+          version: z.number().int(),
+          agentId: z.string().uuid().nullable(),
+        }),
+      )
+      .min(1),
+  }),
+]);
+export type BulkUpdateEpicsPayload = z.infer<typeof BulkUpdateSchema>;
+
 const ExternalProviderSchema = z.enum(INTEGRATION_PROVIDER_IDS);
 const EpicUuidSchema = z.string().uuid();
 const SetEpicRelationSchema = z
@@ -95,6 +130,15 @@ const RelationsQuerySchema = z
     offset: z.coerce.number().int().min(0).optional(),
   })
   .strict();
+// Query values arrive as text. The handlers coerce and validate pagination after dispatch.
+const relationPaginationWireQuery = {
+  limit: z.union([z.string(), RelationsQuerySchema.shape.limit.unwrap()]).optional(),
+  offset: z.union([z.string(), RelationsQuerySchema.shape.offset.unwrap()]).optional(),
+};
+const RelationsWireQuerySchema = RelationsQuerySchema.extend(relationPaginationWireQuery);
+const RelationCandidatesWireQuerySchema = RelationCandidatesQuerySchema.extend(
+  relationPaginationWireQuery,
+);
 const RelationBatchSchema = z
   .object({
     epicIds: z.array(z.string().uuid()).min(1).max(1_000),
@@ -149,6 +193,22 @@ export class EpicsController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'epics.list',
+    summary: 'List epics by project, parent epic, or status.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({
+      projectId: z.string().optional(),
+      statusId: z.string().optional(),
+      parentId: z.string().optional(),
+      limit: z.string().optional(),
+      offset: z.string().optional(),
+      type: z.string().optional(),
+      q: z.string().optional(),
+      track: TrackQuerySchema,
+    }),
+  })
   async listEpics(
     @Query('projectId') projectId?: string,
     @Query('statusId') statusId?: string,
@@ -157,18 +217,20 @@ export class EpicsController {
     @Query('offset') offset?: string,
     @Query('type') type?: string,
     @Query('q') q?: string,
+    @Query('track') track?: string,
   ): Promise<ListResult<Epic>> {
+    const trackFilter = track === undefined ? {} : { trackScope: trackScopeFromQuery(track) };
     logger.info({ projectId, statusId, parentId, limit, offset, type, q }, 'GET /api/epics');
 
     // parentId and statusId queries use pagination only (no search)
     if (parentId) {
       const options = this.parsePaginationOptions(limit, offset);
-      return this.epicsService.listEpics({ parentId, options });
+      return this.epicsService.listEpics({ parentId, options: { ...options, ...trackFilter } });
     }
 
     if (statusId) {
       const options = this.parsePaginationOptions(limit, offset);
-      return this.epicsService.listEpics({ statusId, options });
+      return this.epicsService.listEpics({ statusId, options: { ...options, ...trackFilter } });
     }
 
     if (!projectId) {
@@ -183,10 +245,21 @@ export class EpicsController {
       | 'active'
       | 'archived'
       | 'all';
-    return this.epicsService.listEpics({ projectId, type: listType, options });
+    return this.epicsService.listEpics({
+      projectId,
+      type: listType,
+      options: { ...options, ...trackFilter },
+    });
   }
 
   @Get(':id/sub-epics')
+  @ApiContract({
+    id: 'epics.list-children',
+    summary: 'List the immediate children of an epic.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({ limit: z.string().optional(), offset: z.string().optional() }),
+  })
   async listSubEpicsForEpic(
     @Param('id') id: string,
     @Query('limit') limit?: string,
@@ -197,13 +270,42 @@ export class EpicsController {
     return this.epicsService.listSubEpics(id, options);
   }
 
+  @Post('sub-epics/counts/batch')
+  @HttpCode(HttpStatus.OK)
+  @ApiContract({
+    id: 'epics.count-children-by-status-batch',
+    summary: 'Count direct children by status for each existing root in the project.',
+    effect: 'read',
+    routing: 'project',
+    body: SubEpicCountsBatchSchema,
+  })
+  async countSubEpicsByStatusBatch(
+    @Body() body: unknown,
+  ): Promise<{ items: SubEpicStatusCounts[] }> {
+    const { projectId, parentIds } = SubEpicCountsBatchSchema.parse(body);
+    return { items: await this.epicsService.countSubEpicsByStatusBatch(projectId, parentIds) };
+  }
+
   @Get(':id/sub-epics/counts')
+  @ApiContract({
+    id: 'epics.count-children-by-status',
+    summary: 'Count the immediate children of an epic by status.',
+    effect: 'read',
+    routing: 'project',
+  })
   async countSubEpicsByStatus(@Param('id') id: string): Promise<Record<string, number>> {
     logger.info({ id }, 'GET /api/epics/:id/sub-epics/counts');
     return this.epicsService.countSubEpicsByStatus(id);
   }
 
   @Get(':epicId/relations')
+  @ApiContract({
+    id: 'epics.list-relations',
+    summary: 'List the relationships of an epic.',
+    effect: 'read',
+    routing: 'project',
+    query: RelationsWireQuerySchema,
+  })
   async listEpicRelations(
     @Param('epicId') epicId: string,
     @Query('limit') limit?: string,
@@ -216,6 +318,13 @@ export class EpicsController {
   }
 
   @Get(':epicId/relation-candidates')
+  @ApiContract({
+    id: 'epics.list-relation-candidates',
+    summary: 'Search for epics eligible for a new relation.',
+    effect: 'read',
+    routing: 'project',
+    query: RelationCandidatesWireQuerySchema,
+  })
   async listEpicRelationCandidates(
     @Param('epicId') epicId: string,
     @Query('q') q?: string,
@@ -229,6 +338,13 @@ export class EpicsController {
   }
 
   @Post('relations/batch')
+  @ApiContract({
+    id: 'epics.summarize-relations',
+    summary: 'Get relation counts for a batch of epics.',
+    effect: 'read',
+    routing: 'project',
+    body: RelationBatchSchema,
+  })
   async summarizeEpicRelationsBatch(
     @Body() body: unknown,
   ): Promise<{ items: EpicRelationBatchSummaryDto[] }> {
@@ -238,6 +354,13 @@ export class EpicsController {
   }
 
   @Put(':epicId/relations/:relatedEpicId')
+  @ApiContract({
+    id: 'epics.set-relation',
+    summary: 'Create or replace the relation between two epics.',
+    effect: 'write',
+    routing: 'project',
+    body: SetEpicRelationSchema,
+  })
   async setEpicRelation(
     @Param('epicId') epicId: string,
     @Param('relatedEpicId') relatedEpicId: string,
@@ -256,6 +379,12 @@ export class EpicsController {
   }
 
   @Delete(':epicId/relations/:relatedEpicId')
+  @ApiContract({
+    id: 'epics.delete-relation',
+    summary: 'Delete the relation between two epics.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   @HttpCode(HttpStatus.NO_CONTENT)
   async deleteEpicRelation(
     @Param('epicId') epicId: string,
@@ -273,17 +402,31 @@ export class EpicsController {
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'epics.get',
+    summary: 'Get an epic by ID.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getEpic(@Param('id') id: string): Promise<Epic> {
     logger.info({ id }, 'GET /api/epics/:id');
     return this.epicsService.getEpicById(id);
   }
 
   @Post()
+  @ApiContract({
+    id: 'epics.create',
+    summary: 'Create an epic in a project.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateEpicSchema,
+  })
   async createEpic(@Body() body: unknown): Promise<Epic> {
     logger.info('POST /api/epics');
     const parsed = CreateEpicSchema.parse(body);
     const data: CreateEpic = {
       projectId: parsed.projectId,
+      ...(parsed.trackId === undefined ? {} : { trackId: parsed.trackId }),
       title: parsed.title,
       description: parsed.description ?? null,
       statusId: parsed.statusId,
@@ -297,6 +440,13 @@ export class EpicsController {
   }
 
   @Post('import-external-task')
+  @ApiContract({
+    id: 'epics.import-external-task',
+    summary: 'Create an epic linked to a remote task or return its existing epic.',
+    effect: 'write',
+    routing: 'home',
+    body: ImportExternalTaskSchema,
+  })
   @UseGuards(IntegrationAdmissionGuard)
   async importExternalTask(@Body() body: unknown): Promise<ExternalTaskImportResponse> {
     const input = ImportExternalTaskSchema.parse(body);
@@ -317,6 +467,12 @@ export class EpicsController {
   }
 
   @Get(':id/external-sources')
+  @ApiContract({
+    id: 'epics.list-external-sources',
+    summary: 'List the external task links for an epic.',
+    effect: 'read',
+    routing: 'home',
+  })
   @UseGuards(IntegrationAdmissionGuard)
   async getExternalSources(
     @Param('id') id: string,
@@ -327,6 +483,12 @@ export class EpicsController {
   }
 
   @Delete(':id/external-sources/:linkId')
+  @ApiContract({
+    id: 'epics.unlink-external-source',
+    summary: 'Remove an external task link from an epic.',
+    effect: 'destructive',
+    routing: 'home',
+  })
   @UseGuards(IntegrationAdmissionGuard)
   @HttpCode(HttpStatus.NO_CONTENT)
   async unlinkExternalSource(
@@ -338,6 +500,13 @@ export class EpicsController {
   }
 
   @Post('external-sources/batch')
+  @ApiContract({
+    id: 'epics.list-external-sources-batch',
+    summary: 'List external task links for a batch of epics.',
+    effect: 'read',
+    routing: 'home',
+    body: ExternalSourcesBatchSchema,
+  })
   @UseGuards(IntegrationAdmissionGuard)
   async getExternalSourcesBatch(
     @Body() body: unknown,
@@ -349,13 +518,35 @@ export class EpicsController {
   }
 
   @Post('bulk-update')
+  @ApiContract({
+    id: 'epics.update-batch',
+    summary: 'Update epic statuses and assignments or move a complete parent group.',
+    description:
+      'Omit targetTrackId for ordinary edits. To move a root and all direct children together, ' +
+      'set targetTrackId to an active project track UUID or null for Main. Supply parentId and ' +
+      'one update per epic including the root, with id, version, destination agentId or null, ' +
+      'and optional statusId. On a 409 conflict, reload the group before retrying.',
+    effect: 'write',
+    routing: 'project',
+    body: BulkUpdateSchema,
+  })
   async bulkUpdateEpics(@Body() body: unknown): Promise<Epic[]> {
     logger.info('POST /api/epics/bulk-update');
     const parsed = BulkUpdateSchema.parse(body);
+    if (parsed.targetTrackId !== undefined) {
+      return this.epicsService.transferEpicGroup(parsed);
+    }
     return this.epicsService.bulkUpdateEpics(parsed.updates, parsed.parentId ?? null);
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'epics.update',
+    summary: 'Update an epic with optional version checking.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateEpicSchema,
+  })
   async updateEpic(@Param('id') id: string, @Body() body: unknown): Promise<Epic> {
     logger.info({ id }, 'PUT /api/epics/:id');
     const { version = 1, ...rest } = UpdateEpicSchema.parse(body);
@@ -364,6 +555,12 @@ export class EpicsController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'epics.delete',
+    summary: 'Delete an epic and its descendants.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteEpic(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/epics/:id');
     await this.epicsService.deleteEpic(id);

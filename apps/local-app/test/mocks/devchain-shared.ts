@@ -4,7 +4,11 @@
 // can't import without additional ESM configuration. For tests, we re-export the same
 // implementations directly from the workspace TypeScript sources.
 
+export * from '../../../../packages/shared/src/live-questions';
 export { EnvVarsSchema } from '../../../../packages/shared/src/schemas/env-vars';
+export { ROUTED_BINDING_STATES } from '../../../../packages/shared/src/remote-routing';
+export { HOW_IT_WORKS_TAG } from '../../../../packages/shared/src/template-guide';
+export { OPERATOR_BRIEFING } from '../../../../packages/shared/src/operator-briefing';
 export {
   CLAUDE_LAUNCH_SETTINGS_MAX_BYTES,
   DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON,
@@ -69,6 +73,75 @@ export {
   isTunnelLivenessResultFrame,
   isTunnelWorkspaceModeCommandFrame,
   isTunnelWorkspaceModeResultFrame,
+  isOperatorLinkHash,
+  isOperatorLinkInstanceId,
+  operatorHomeReference,
+  isOperatorLinkReady,
+  OPERATOR_TOKEN_PREFIX,
+  OPERATOR_TOKEN_PATTERN,
+  OPERATOR_TOKEN_REFUSAL,
+  readOperatorBearerToken,
+  OPERATOR_LINK_ID_PATTERN,
+  OPERATOR_LINK_PATH_PREFIX,
+  OPERATOR_LINK_MEMBER_LIMIT,
+  operatorLinkPathSuffix,
+  formatOperatorResultId,
+  readOperatorResultOwner,
+  readOperatorCallTarget,
+  OPERATOR_DISCOVERY_METHODS,
+  isRepeatSafeOperatorMessage,
+  redactOperatorCall,
+  OPERATOR_CALL_TOOL_NAMES,
+  isOperatorCallTool,
+  isOperatorRecord,
+  isOperatorHeaderRecord,
+  isTunnelOperatorLinkResultFrame,
+  isTunnelOperatorLinkStoppedFrame,
+  isTunnelOperatorLinkStatusQueryFrame,
+  isTunnelOperatorLinkStatusResultFrame,
+  type OperatorLinkMember,
+  type TunnelOperatorLinkStoppedFrame,
+  type TunnelOperatorLinkStatusQueryFrame,
+  type TunnelOperatorLinkStatusResultFrame,
+  isTunnelOperatorRequestFrame,
+  isTunnelOperatorAnswerFrame,
+  OPERATOR_SEALED_VERSION,
+  OPERATOR_SEALED_PATH_SUFFIX,
+  OPERATOR_RELAY_TIMEOUT_MS,
+  OPERATOR_RID_BYTES,
+  TUNNEL_OPERATOR_SEALED_FRAME_TYPE,
+  TUNNEL_OPERATOR_SEALED_FRAME_VERSION,
+  OPERATOR_UNKNOWN_HELPER,
+  OPERATOR_LINK_NOT_FOUND,
+  operatorTargetRequiredRefusal,
+  OPERATOR_HOME_RECIPIENT,
+  operatorSealedPath,
+  isOperatorHelperKid,
+  isOperatorRecipient,
+  isOperatorSealedRequest,
+  isOperatorHomeOfflineAnswer,
+  isOperatorHomeOnlineAnswer,
+  isTunnelOperatorSealedRequestFrame,
+  isTunnelOperatorSealedAnswerFrame,
+  type OperatorFallbackContext,
+  type OperatorSealedRequest,
+  type OperatorSealedEnrollRequest,
+  type OperatorHomeOfflineAnswer,
+  type OperatorHomeOnlineAnswer,
+  type TunnelOperatorSealedRequestFrame,
+  type TunnelOperatorSealedAnswerFrame,
+  isOperatorForwardedRequestHeader,
+  isOperatorForwardedAnswerHeader,
+  TUNNEL_OPERATOR_FRAME_TYPE,
+  TUNNEL_OPERATOR_FRAME_VERSION,
+  OPERATOR_PROGRESS_CAPABILITY,
+  OPERATOR_PROGRESS_MCP_PATH,
+  OPERATOR_PROGRESS_SCOPE,
+  isOperatorProgressCapability,
+  TUNNEL_OPERATOR_PROGRESS_FRAME_TYPE,
+  OPERATOR_PROGRESS_REQUEST_HEADERS,
+  type TunnelOperatorProgressRequestFrame,
+  isTunnelOperatorProgressRequestFrame,
   TUNNEL_VIEWPORT_FRAME_TYPE,
   TUNNEL_VIEWPORT_FRAME_VERSION,
   isTunnelViewportFrame,
@@ -93,6 +166,9 @@ export {
 export {
   bytesToBase64,
   base64ToBytes,
+  bytesToBase64Url,
+  base64UrlToBytes,
+  isBase64UrlBytes,
   InvalidBase64Error,
 } from '../../../../packages/shared/src/e2ee/base64';
 
@@ -125,15 +201,52 @@ export { CryptoEnvelopeService } from '../../../../packages/shared/src/e2ee/cryp
 export {
   E2EE_SHARED_KEY_BYTES,
   E2EE_HKDF_INFO,
+  OPERATOR_E2EE_HKDF_INFO,
   E2EE_HKDF_SALT,
   PAIRING_SECRET_BYTES,
   PAIRING_MAC_BYTES,
   deriveSharedKey,
+  deriveOperatorSharedKey,
   buildPairingTranscript,
+  buildOperatorEnrollTranscript,
   computePairingMac,
   verifyPairingMac,
   type PairingTranscriptInput,
+  type OperatorEnrollTranscriptInput,
 } from '../../../../packages/shared/src/e2ee/key-exchange';
+
+export {
+  OPERATOR_HELPER_NAME,
+  OPERATOR_HELPER_PROFILE_DIRNAME,
+  OPERATOR_HELPER_OFFER_VERSION,
+  OPERATOR_HELPER_STATES,
+  operatorRequestContext,
+  operatorAnswerContext,
+  generateOperatorRequestId,
+  createOperatorEnvelopeService,
+  readOperatorEnrollPublicKey,
+  isOperatorKeyIdentity,
+  isOperatorVmDirectory,
+  normalizeHttpBaseUrl,
+  encodeOperatorHelperOffer,
+  parseOperatorHelperOffer,
+  type OperatorHelperOffer,
+  type OperatorEnrollPlaintext,
+  type OperatorCallPlaintext,
+  type OperatorCallAnswer,
+  type OperatorHelperStateAnswer,
+  type OperatorVmDirectory,
+  type OperatorTimestampRefusal,
+  type OperatorReplayRefusal,
+  type OperatorSealedRefusal,
+} from '../../../../packages/shared/src/e2ee/operator';
+export {
+  OperatorReplayChecker,
+  computeOperatorRetryTimestamp,
+  type OperatorReplayCutoffStore,
+  type OperatorReplayCheckerOptions,
+  type OperatorReplayDecision,
+} from '../../../../packages/shared/src/e2ee/operator-replay';
 
 export {
   isE2eeVerified,
@@ -176,3 +289,16 @@ export * from '../../../../packages/shared/src/schemas/provider-usage';
 
 export * from '../../../../packages/shared/src/schemas/host-vault';
 export * from '../../../../packages/shared/src/schemas/host-integrations';
+
+export * from '../../../../packages/shared/src/operator-progress-policy';
+export {
+  buildAllowlist as buildOperatorAllowlist,
+  parseIp as parseOperatorIp,
+  InvalidOperatorAddress,
+  operatorProgressIpAllowed,
+  type IpAddress,
+} from '../../../../packages/shared/src/operator-ip';
+export * from '../../../../packages/shared/src/operator-progress-read';
+export * from '../../../../packages/shared/src/operator-grant';
+export * from '../../../../packages/shared/src/operator-permission-policy';
+export * from '../../../../packages/shared/src/operator-scoped';

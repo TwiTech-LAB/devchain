@@ -8,6 +8,7 @@ import {
   Inject,
   BadRequestException,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import {
   ProfileProviderConfigStorage,
   STORAGE_SERVICE,
@@ -28,6 +29,13 @@ export class ProviderConfigsController {
   ) {}
 
   @Get(':id')
+  @ApiContract({
+    id: 'provider-configs.get',
+    summary: 'Get a provider config by ID.',
+    effect: 'read',
+    routing: 'project',
+    secrets: { response: ['env', 'options', 'description'] },
+  })
   async getProviderConfig(@Param('id') id: string): Promise<ProfileProviderConfig> {
     logger.info({ id }, 'GET /api/provider-configs/:id');
     const config = await this.storage.getProfileProviderConfig(id);
@@ -35,6 +43,17 @@ export class ProviderConfigsController {
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'provider-configs.update',
+    summary: 'Update selected fields of a provider config.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateProviderConfigSchema,
+    secrets: {
+      request: ['env', 'options', 'description'],
+      response: ['env', 'options', 'description'],
+    },
+  })
   async updateProviderConfig(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -81,6 +100,12 @@ export class ProviderConfigsController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'provider-configs.delete',
+    summary: 'Delete an unused provider config.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteProviderConfig(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/provider-configs/:id');
     try {

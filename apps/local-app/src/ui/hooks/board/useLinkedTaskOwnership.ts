@@ -46,10 +46,11 @@ export function useLinkedTaskOwnership(
     epic: enabled ? epic.data : undefined,
     project: enabled ? project.data : undefined,
     isLoading: enabled && (epic.isLoading || (Boolean(projectId) && project.isLoading)),
+    isFetching: enabled && (epic.isFetching || project.isFetching),
     isError: enabled && (epic.isError || project.isError),
     error: epic.error ?? project.error,
     refetch: async () => {
-      if (epic.data === undefined) {
+      if (epic.isError || epic.data === undefined) {
         await epic.refetch();
       } else {
         await project.refetch();

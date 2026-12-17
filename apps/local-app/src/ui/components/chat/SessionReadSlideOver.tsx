@@ -5,16 +5,18 @@ import { SessionViewerPanel } from '@/ui/components/session-reader/SessionViewer
 
 export interface SessionReadSlideOverProps {
   sessionId: string | null;
+  isSessionRunning?: boolean;
   onClose: () => void;
   onCloseAutoFocus?: (event: Event) => void;
 }
 
 export function SessionReadSlideOver({
   sessionId,
+  isSessionRunning,
   onClose,
   onCloseAutoFocus,
 }: SessionReadSlideOverProps) {
-  const { metrics, isLive } = useSessionTranscript(sessionId);
+  const { metrics, isLive } = useSessionTranscript(sessionId, { isSessionRunning });
 
   return (
     <DialogPrimitive.Root open={!!sessionId} onOpenChange={(open) => !open && onClose()}>

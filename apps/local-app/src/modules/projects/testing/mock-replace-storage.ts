@@ -7,6 +7,7 @@ export function mockReplaceStorage<T extends Record<string, jest.Mock>>(storage:
     listAgentProfilesSync: storage.listAgentProfiles,
     listProjectProfilePromptLinksSync: () => [],
     listAgentsSync: storage.listAgents,
+    listTracksSync: storage.listTracksSync ?? jest.fn().mockReturnValue([]),
     listStatusesSync: storage.listStatuses,
     listWatchersSync: storage.listWatchers,
     listSubscribersSync: storage.listSubscribers,

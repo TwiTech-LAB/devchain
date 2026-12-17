@@ -2,6 +2,17 @@
 
 Release notes for each published `devchain-cli` version, newest first. The `changelog` field in `package.json` keeps the newest 10 versions for the CLI update notice.
 
+## 0.30.0 — 2026-12-17
+
+- https://devchain.cc/releases/0.30.0/
+- Tracks: run teams in parallel on separate Git branches, each with its own agents, board and code review
+- Fork into new track: continue a copy of a live conversation in a new track while the original stays open in Main
+- Operator MCP: connect Codex, ChatGPT, Dot or another compatible app to check progress and coordinate teams across projects. Verified VMs stay reachable when your PC is offline
+- Live agent questions: answer from the terminal or mobile Chat, or let the Operator answer a specific question
+- Performance: faster board edits and terminal typing, fewer Chat requests and more responsive VMs during file sync
+- Chat: see what busy agents are doing and pick up where you left off in each track
+- Mobile app 1.16.0: manage tracks from Chat and Board, open the right screen from a notification and approve encrypted Operator helpers
+
 ## 0.29.2 — 2026-12-06
 
 - Remote VMs: file sync keeps working when a VM has providers that this PC does not have

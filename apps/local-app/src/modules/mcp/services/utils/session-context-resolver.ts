@@ -3,22 +3,95 @@ import type {
   AgentStorage,
   ProjectStorage,
   GuestStorage,
+  SessionStorage,
 } from '../../../storage/interfaces/storage.interface';
+import {
+  resolveAgentWorkingFolder,
+  TrackWorkingFolderError,
+  type WorkingFolderStorage,
+} from '../../../storage/models/agent-working-folder';
 import type { SessionsService } from '../../../sessions/services/sessions.service';
 import type { GuestsService } from '../../../guests/services/guests.service';
+import type { TerminalSessionRegistry } from '../../../terminal/services/terminal-session/terminal-session-registry';
 import type { TerminalIOService } from '../../../terminal/services/terminal-io/terminal-io.service';
-import type { AgentSessionContext, GuestSessionContext, McpResponse } from '../../dtos/mcp.dto';
+import { TrackMcpBindingSchema } from '../../dtos/mcp.dto';
+import type {
+  AgentSessionContext,
+  GuestSessionContext,
+  McpResponse,
+  TrackMcpBinding,
+} from '../../dtos/mcp.dto';
 import { redactSessionId } from './redact';
 
 const logger = createLogger('McpService');
 
+export interface VerifiedTrackCaller {
+  sessionId: string;
+  resolveSessionContext: (sessionId: string) => Promise<McpResponse>;
+}
+
+export const invalidTrackBinding: McpResponse = {
+  success: false,
+  error: {
+    code: 'INVALID_SESSION_BINDING',
+    message: 'A running agent session in this fork-created track is required.',
+  },
+};
+
 export class SessionContextResolver {
   constructor(
-    private readonly storage: AgentStorage & ProjectStorage & GuestStorage,
+    private readonly storage: AgentStorage &
+      ProjectStorage &
+      GuestStorage &
+      WorkingFolderStorage &
+      Pick<SessionStorage, 'getRunningForkTrackSession'>,
     private readonly sessionsService?: SessionsService,
     private readonly guestsService?: GuestsService,
     private readonly terminalIO?: TerminalIOService,
+    private readonly terminals?: TerminalSessionRegistry,
   ) {}
+
+  async verifyTrackCaller(binding: TrackMcpBinding): Promise<VerifiedTrackCaller | null> {
+    const parsed = TrackMcpBindingSchema.safeParse(binding);
+    if (!parsed.success || !this.sessionsService) return null;
+    const { trackId, sessionId } = parsed.data;
+    // A restore can keep both UUIDs and the original start time while replacing the pane.
+    const lifetime = this.terminals?.get(sessionId)?.disposedSignal;
+    const row = await this.storage.getRunningForkTrackSession(trackId, sessionId);
+    if (!row) return null;
+
+    // Keep this exact identity for the handler. A second global lookup could follow an
+    // inherited ID or fall back to a guest if the session stops between awaits.
+    return {
+      sessionId: row.session.id,
+      resolveSessionContext: async (id) => {
+        if (
+          id !== row.session.id ||
+          lifetime?.aborted ||
+          this.terminals?.get(id)?.disposedSignal !== lifetime
+        )
+          return invalidTrackBinding;
+        try {
+          const rootPath = await resolveAgentWorkingFolder(this.storage, row.project, trackId);
+          const data: AgentSessionContext = {
+            type: 'agent',
+            session: row.session,
+            agent: row.agent,
+            project: { ...row.project, rootPath },
+          };
+          return { success: true, data };
+        } catch (error) {
+          if (error instanceof TrackWorkingFolderError) {
+            return {
+              success: false,
+              error: { code: error.code, message: error.message, data: error.details },
+            };
+          }
+          return invalidTrackBinding;
+        }
+      },
+    };
+  }
 
   async resolve(sessionId: string): Promise<McpResponse> {
     if (!this.sessionsService) {
@@ -91,6 +164,7 @@ export class SessionContextResolver {
             id: agentEntity.id,
             name: agentEntity.name,
             projectId: agentEntity.projectId,
+            trackId: agentEntity.trackId ?? null,
           };
         } catch {
           logger.warn(
@@ -102,18 +176,20 @@ export class SessionContextResolver {
 
       let project: AgentSessionContext['project'] = null;
       if (agent?.projectId) {
-        try {
-          const projectEntity = await this.storage.getProject(agent.projectId);
+        const projectId = agent.projectId;
+        const projectEntity = await this.storage.getProject(projectId).catch(() => {
+          logger.warn(
+            { sessionId: redactSessionId(session.id), projectId },
+            'Project not found for session',
+          );
+          return null;
+        });
+        if (projectEntity) {
           project = {
             id: projectEntity.id,
             name: projectEntity.name,
-            rootPath: projectEntity.rootPath,
+            rootPath: await resolveAgentWorkingFolder(this.storage, projectEntity, agent.trackId),
           };
-        } catch {
-          logger.warn(
-            { sessionId: redactSessionId(session.id), projectId: agent.projectId },
-            'Project not found for session',
-          );
         }
       }
 
@@ -131,6 +207,12 @@ export class SessionContextResolver {
 
       return { success: true, data: context };
     } catch (error) {
+      if (error instanceof TrackWorkingFolderError) {
+        return {
+          success: false,
+          error: { code: error.code, message: error.message, data: error.details },
+        };
+      }
       logger.error(
         { error, sessionId: redactSessionId(sessionId) },
         'resolveSessionContext failed',

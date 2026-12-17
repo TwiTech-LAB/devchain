@@ -1,6 +1,10 @@
 import { Injectable, Inject, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ExportSchema, type ExportData, type ManifestData } from '@devchain/shared';
+import { createLogger } from '../../../common/logging/logger';
+import { assertProjectCheckoutsRemovable } from '../../worktrees/worktrees.errors';
+import { SessionRemovalService } from '../../sessions/services/session-removal.service';
+import { WorktreesService } from '../../worktrees/worktrees.service';
 import { ValidationError } from '../../../common/errors/error-types';
 import { publishAgentsUpdated } from '../../events/catalog/agent.updated';
 import type { SynchronousTransactionCallback } from '../../storage/db/transaction-runner';
@@ -40,6 +44,7 @@ import {
   type ProvisioningWarning,
 } from './project-provider-provisioning.service';
 import type { Project, UpdateProject } from '../../storage/models/domain.models';
+import type { VaultAccessPolicy } from '../template-codec/import-context';
 import type { SyncCodecRuntime } from '../template-codec/section-program';
 import { TemplatePipeline } from '../template-codec/template-pipeline';
 import {
@@ -91,6 +96,8 @@ import {
 import { EventsService } from '../../events/services/events.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 
+const logger = createLogger('ProjectsService');
+
 export interface TemplateInfo {
   id: string;
   fileName: string;
@@ -98,6 +105,7 @@ export interface TemplateInfo {
 
 export interface CreateFromTemplateInput {
   name: string;
+  vaultAccess: VaultAccessPolicy;
   description?: string | null;
   rootPath: string;
   workspaceId?: string;
@@ -147,7 +155,10 @@ export class ProjectsService {
       WatcherStorage &
       SyncCodecRuntime['storage'] &
       ReplaceImportStorage &
-      Pick<TransactionalStorage, 'createProjectShellInTransaction' | 'updateAgentInTransaction'> &
+      Pick<
+        TransactionalStorage,
+        'createProjectShellInTransaction' | 'updateAgentInTransaction' | 'assertProjectDeletable'
+      > &
       Pick<VaultEntryStorage, 'listVaultFamilyAccess' | 'setVaultFamilyAccess'> &
       Pick<
         StorageService,
@@ -160,6 +171,8 @@ export class ProjectsService {
     private readonly teamsService: TeamsService,
     private readonly provisioning: ProjectProviderProvisioningService,
     private readonly gate: ProjectWriteGate,
+    private readonly worktrees: WorktreesService,
+    private readonly sessionRemoval: SessionRemovalService,
     @Optional() private readonly eventEmitter?: EventEmitter2,
     @Optional()
     private readonly templatePipeline?: TemplatePipeline,
@@ -309,6 +322,10 @@ export class ProjectsService {
     });
   }
 
+  hasTracks(projectId: string): boolean {
+    return this.storage.listTracksSync(projectId).length > 0;
+  }
+
   async updateProject(
     id: string,
     data: UpdateProject,
@@ -334,18 +351,38 @@ export class ProjectsService {
     return { project, provisioningWarnings };
   }
 
-  async deleteProject(id: string): Promise<void> {
+  async deleteProject(id: string, { discardToken }: { discardToken?: string } = {}): Promise<void> {
+    this.gate.assertWritable(id);
     const project = await this.storage.getProject(id);
-    await this.storage.deleteProject(id);
-    if (this.eventsService) {
-      await this.eventsService.publish('epic.relations.invalidated', {
-        workspaceId: project.workspaceId,
-      });
-    } else {
-      this.eventEmitter?.emit('epic.relations.invalidated', {
-        workspaceId: project.workspaceId,
-      });
-    }
+    this.storage.assertProjectDeletable(id);
+    assertProjectCheckoutsRemovable(await this.worktrees.inspectProjectCheckouts(id), discardToken);
+
+    await this.gate.withProjectDeletion(id, async () => {
+      await this.sessionRemoval.stopForRemoval(id, 'all');
+      await this.worktrees.removeProjectCheckouts(id, discardToken);
+      await this.storage.deleteProject(id);
+      const event = { workspaceId: project.workspaceId };
+      if (this.eventsService) {
+        this.eventsService.publishHint('epic.relations.invalidated', event);
+      } else {
+        try {
+          this.eventEmitter?.emit('epic.relations.invalidated', event);
+        } catch (error) {
+          logger.warn(
+            { projectId: id, error },
+            'Could not notify listeners of changed epic relations',
+          );
+        }
+      }
+      try {
+        await this.worktrees.removeEmptyProjectWorktreesFolder(id);
+      } catch (error) {
+        logger.warn(
+          { projectId: id, error },
+          'Could not remove the empty project worktrees folder',
+        );
+      }
+    });
   }
 
   async computeFamilyAlternatives(

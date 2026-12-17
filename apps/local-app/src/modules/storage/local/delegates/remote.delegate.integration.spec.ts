@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { IntegrationCredentialCipher } from '../integration-credential-cipher';
 import { RemoteApiKeyService } from '../../../remotes/auth/remote-api-key.service';
 import { writeSettingValue } from '../../../settings/local/project-settings-slices';
+import { SettingsService } from '../../../settings/services/settings.service';
+import { OperatorPublicLinkService } from '../../../operator-mcp/operator-public-link.service';
 import Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -15,23 +17,31 @@ import {
   ValidationError,
 } from '../../../../common/errors/error-types';
 import { certificateFingerprint } from '../../../../common/tls/certificate';
-import { fixtureTls } from '../../../../common/test/tls-fixture';
+import { fixtureTls, otherTls } from '../../../../common/test/tls-fixture';
 import type { Project } from '../../models/domain.models';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { REMOTE_REGISTRATIONS_CHANGED_EVENT } from '../../remote-registration-events';
 
 describe('RemoteStorageDelegate (integration)', () => {
   let sqlite: Database.Database;
   let db: BetterSQLite3Database;
   let service: LocalStorageService;
   let secrets: string;
+  let events: EventEmitter2;
 
   beforeEach(() => {
     sqlite = createTestDatabase().sqlite;
     db = drizzle(sqlite);
     sqlite.pragma('foreign_keys = ON');
     secrets = mkdtempSync(join(tmpdir(), 'remote-key-storage-'));
+    events = new EventEmitter2();
     service = new LocalStorageService(
       db,
       new IntegrationCredentialCipher({ secretDirectory: secrets, machineIdentity: 'test' }),
+      undefined,
+      undefined,
+      undefined,
+      events,
     );
   });
 
@@ -60,7 +70,131 @@ describe('RemoteStorageDelegate (integration)', () => {
       .run(projectId, remoteId, now, now);
   }
 
+  describe('persisted Operator MCP VM bindings', () => {
+    const cloudInstanceId = 'c347e143-abaf-4b13-bd33-fbc65649a0e3';
+
+    async function confirmBinding() {
+      const settings = new SettingsService(db, events);
+      await settings.updateOperatorMcpSettings((current) => ({
+        ...current,
+        publicEnabled: true,
+        publicLinkId: `dcl_${'a'.repeat(43)}`,
+        tokenSha256: 'b'.repeat(64),
+      }));
+      const remote = await service.createRemote({
+        name: 'VM',
+        baseUrl: 'https://vm.example',
+        kind: 'address',
+        tlsCertificate: fixtureTls.cert,
+      });
+      const link = new OperatorPublicLinkService(settings, service);
+      const fingerprint = certificateFingerprint(fixtureTls.cert);
+      await link.confirmVmBinding(remote.id, fingerprint, { cloudInstanceId }, () => true);
+      return { remote, settings, link, fingerprint };
+    }
+
+    it('publishes the routed project ID without its name and only while the pin matches', async () => {
+      const { remote, link } = await confirmBinding();
+      const project = await seedProject('Private project name');
+      const policy = () => link.progressPolicy('7245cfda-8a3a-449e-87c5-f780c7d637ad');
+      insertBinding(project.id, remote.id);
+      await service.updateRemoteProjectBinding(project.id, { state: 'detaching' });
+      expect(policy().assignments).toEqual([
+        { remoteId: remote.id, instanceId: cloudInstanceId, projectIds: [project.id] },
+      ]);
+      expect(JSON.stringify(policy())).not.toContain(project.name);
+      await service.updateRemoteTlsCertificate(remote.id, otherTls.cert);
+      expect(policy().assignments).toEqual([]);
+    });
+
+    it('builds the same members and version when Home restarts before a poll', async () => {
+      const { remote, link } = await confirmBinding();
+      const { members, version } = link.read();
+      expect(members).toEqual([
+        { remoteId: remote.id, name: remote.name, instanceId: cloudInstanceId },
+      ]);
+
+      const restarted = new OperatorPublicLinkService(
+        new SettingsService(db, new EventEmitter2()),
+        new LocalStorageService(db),
+      );
+      expect(restarted.read()).toMatchObject({ members, version });
+    });
+
+    it('removes the binding in the shared delete transaction before announcing the change', async () => {
+      const { remote, settings, link } = await confirmBinding();
+      const initialVersion = link.read().version;
+      const published: string[] = [];
+      events.on(REMOTE_REGISTRATIONS_CHANGED_EVENT, () => {
+        expect(settings.getOperatorVmBindings()).toEqual({});
+        const { members, version } = link.read();
+        expect(members).toEqual([]);
+        published.push(version);
+      });
+
+      await service.deleteRemote(remote.id);
+
+      expect(published).toEqual([link.read().version]);
+      expect(published[0]).not.toBe(initialVersion);
+    });
+
+    it('requires a new confirmation after certificate replacement and ignores an earlier fingerprint', async () => {
+      const { remote, settings, link, fingerprint } = await confirmBinding();
+      await service.updateRemoteTlsCertificate(remote.id, otherTls.cert);
+      expect(settings.getOperatorVmBindings()).toEqual({});
+      expect(link.read().members).toEqual([]);
+
+      await settings.updateOperatorVmBinding(remote.id, () => ({
+        cloudInstanceId,
+        certificateFingerprint: fingerprint,
+      }));
+      expect(link.read().members).toEqual([]);
+      expect(
+        await link.confirmVmBinding(remote.id, fingerprint, { cloudInstanceId }, () => true),
+      ).toBe(false);
+      await link.confirmVmBinding(
+        remote.id,
+        certificateFingerprint(otherTls.cert),
+        { cloudInstanceId },
+        () => true,
+      );
+      expect(link.read().members).toEqual([
+        { remoteId: remote.id, name: remote.name, instanceId: cloudInstanceId },
+      ]);
+    });
+
+    it('invalidates a matching certificate binding when the VM API key changes', async () => {
+      const { remote, fingerprint, link, settings } = await confirmBinding();
+      await service.saveRemoteApiKey(remote.id, 'initial-test-key');
+      await link.confirmVmBinding(remote.id, fingerprint, { cloudInstanceId }, () => true);
+      await service.saveRemoteApiKey(remote.id, 'initial-test-key');
+      expect(link.read().members).toHaveLength(1);
+
+      await service.saveRemoteApiKey(remote.id, 'replacement-test-key');
+      expect(settings.getOperatorVmBindings()).toEqual({});
+      expect(link.read().members).toEqual([]);
+    });
+  });
+
   describe('createRemote / listRemotes / getRemote', () => {
+    it('signals committed membership additions and deletions with the updated registration list visible', async () => {
+      const observed: string[][] = [];
+      events.on(REMOTE_REGISTRATIONS_CHANGED_EVENT, () => {
+        observed.push(service.listRemoteRegistrationIdentities().map(({ id }) => id));
+      });
+      const remote = await service.createRemote({
+        name: 'VM',
+        baseUrl: 'https://vm.example',
+        kind: 'address',
+      });
+      await expect(
+        service.createRemote({ name: 'VM', baseUrl: 'https://vm.example', kind: 'address' }),
+      ).rejects.toThrow(ConflictError);
+      await service.updateRemoteName(remote.id, 'Renamed VM');
+      await service.deleteRemote(remote.id);
+      expect(observed).toEqual([[remote.id], []]);
+    });
+
     it('creates a remote and lists it back', async () => {
       const remote = await service.createRemote({
         name: 'home-nas',

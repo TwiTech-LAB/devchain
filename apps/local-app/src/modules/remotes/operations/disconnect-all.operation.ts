@@ -1,3 +1,4 @@
+import { RemoteWorktreeGuard } from './remote-worktree-guard';
 import { Inject, Injectable } from '@nestjs/common';
 import { NotFoundError, ConflictError } from '../../../common/errors/error-types';
 import { STORAGE_SERVICE, type RemoteStorage } from '../../storage/interfaces/storage.interface';
@@ -57,7 +58,10 @@ export class DisconnectAllOperation implements RemoteOperationDefinition {
   private readonly running = new Map<string, RemoteOperationStepRun>();
   private readonly cancelling = new Set<string>();
 
-  constructor(@Inject(STORAGE_SERVICE) private readonly storage: RemoteStorage) {
+  constructor(
+    @Inject(STORAGE_SERVICE) private readonly storage: RemoteStorage,
+    private readonly worktrees: RemoteWorktreeGuard,
+  ) {
     this.steps = [
       { id: 'preflight', label: 'Check the connected projects', run: (c) => this.preflight(c) },
     ];
@@ -162,6 +166,11 @@ export class DisconnectAllOperation implements RemoteOperationDefinition {
         'DISCONNECT_ALL_PROJECT_OPERATION_OPEN',
         'A project operation is still open; finish it before Disconnect all.',
       );
+    }
+    if (!batch.force) {
+      for (const { projectId } of batch.projects) {
+        await this.worktrees.assertRemoteHandoff(operation.remoteId, projectId);
+      }
     }
   }
 

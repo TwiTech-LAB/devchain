@@ -1,3 +1,7 @@
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { OpencodeAdapter } from './opencode.adapter';
 import { IOError, ValidationError } from '../../../common/errors/error-types';
 import { EnvBuilderError } from '../utils/env-builder';
@@ -36,6 +40,127 @@ describe('OpencodeAdapter', () => {
       transcriptPath: source.transcriptPath,
     };
     const reply = JSON.stringify({ data: { id: child.providerSessionId } });
+
+    // Real descriptor and file I/O exercise the large transcript path without requiring an installed CLI.
+    it.each(['success', 'partial import', 'wrong directory', 'lost revert'] as const)(
+      'copies rich history through private files and checks the imported session (%s)',
+      async (outcome) => {
+        const destinationPath = await mkdtemp(join(tmpdir(), 'opencode track-'));
+        const original = {
+          info: {
+            id: source.providerSessionId,
+            location: { directory: tmpdir() },
+            revert: { messageID: 'msg_user' },
+          },
+          messages: [
+            { id: 'msg_user', type: 'user', text: 'msg_user' },
+            {
+              id: 'msg_assistant',
+              type: 'assistant',
+              metadata: { sessionID: source.providerSessionId, messageID: 'msg_user' },
+              content: [
+                {
+                  type: 'tool',
+                  id: 'call',
+                  state: {
+                    input: { sessionID: source.providerSessionId },
+                    content: [{ type: 'text', text: 'x'.repeat(2 ** 20) }],
+                  },
+                },
+              ],
+            },
+            {
+              id: 'msg_compact',
+              type: 'compaction',
+              status: 'completed',
+              summary: source.providerSessionId,
+              recent: 'msg_assistant',
+            },
+          ],
+        };
+        let imported: typeof original | undefined;
+        let staging = '';
+        const run = jest
+          .spyOn(executor, 'run')
+          .mockImplementation(async ({ argv, stdoutFd, cwd }) => {
+            const action = argv[2];
+            if (action === 'export') {
+              writeFileSync(stdoutFd!, JSON.stringify(imported ?? original));
+            } else if (action === 'import') {
+              staging = argv[3];
+              expect(cwd).toBe(destinationPath);
+              expect(argv.slice(4)).toEqual(['--directory', destinationPath, '--standalone']);
+              expect(statSync(staging).mode & 0o777).toBe(0o600);
+              imported = JSON.parse(readFileSync(staging, 'utf8'));
+              if (outcome === 'lost revert') Reflect.deleteProperty(imported!.info, 'revert');
+              if (outcome === 'wrong directory') imported!.info.location.directory = tmpdir();
+            }
+            return {
+              success: action !== 'import' || outcome !== 'partial import',
+              exitCode: 0,
+              stdout: '',
+              stderr: 'private details',
+              timedOut: false,
+              truncated: false,
+            };
+          });
+        try {
+          const result = adapter.prepareForkLaunch({
+            ...source,
+            projectPath: tmpdir(),
+            destinationPath,
+            profileOptionArgs: ['--prompt', 'hello', '--auto', '--', '/old'],
+          });
+          if (outcome === 'success') {
+            const copy = await result;
+            expect(copy.argv).toEqual([
+              '--session',
+              copy.providerSessionId,
+              '--auto',
+              '--standalone',
+            ]);
+            expect(copy.providerSessionId).toMatch(/^ses_devchain/);
+            expect(imported?.info).toEqual({
+              id: copy.providerSessionId,
+              revert: { messageID: imported!.messages[0].id },
+              location: { directory: destinationPath },
+            });
+            const ids = imported!.messages.map((message) => message.id);
+            expect(new Set(ids).size).toBe(3);
+            expect(
+              ids.every(
+                (id) => id.startsWith('msg_') && !original.messages.some((msg) => msg.id === id),
+              ),
+            ).toBe(true);
+            expect(imported?.messages).toEqual([
+              { ...original.messages[0], id: ids[0] },
+              {
+                ...original.messages[1],
+                id: ids[1],
+                metadata: { sessionID: copy.providerSessionId, messageID: ids[0] },
+              },
+              { ...original.messages[2], id: ids[2], recent: ids[1] },
+            ]);
+            expect(run).toHaveBeenCalledTimes(3);
+            await copy.discardUnboundTranscript?.();
+          } else {
+            await expect(result).rejects.toThrow(
+              'OpenCode could not establish the destination conversation.',
+            );
+          }
+          expect(existsSync(staging)).toBe(false);
+          expect(run.mock.calls.at(-1)?.[0].argv).toEqual([
+            source.providerBinPath,
+            'session',
+            'delete',
+            imported?.info.id,
+            '--standalone',
+          ]);
+        } finally {
+          await rm(destinationPath, { recursive: true, force: true });
+        }
+      },
+    );
 
     // OpenCode 2.0.31 rejects a raw non-ASCII header value; the cwd keeps the real path.
     it('copies the source through the v2 API and returns the shared container path', async () => {

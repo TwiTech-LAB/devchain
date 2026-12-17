@@ -29,7 +29,9 @@ import { HomeGitWriteStore } from '../../modules/remotes/git-writes/home-git-wri
 import { HomeGitRecoveryService } from '../../modules/remotes/git-writes/home-git-recovery.service';
 import { ensureProvider } from '../../modules/remotes/replica/__fixtures__/replica-seed';
 import { RemoteFileSyncService } from '../../modules/remotes/sync/remote-file-sync.service';
+import { RemoteLiveSyncService } from '../../modules/remotes/sync/remote-live-sync.service';
 import type { Remote, RemoteOperation } from '../../modules/storage/models/domain.models';
+import { WORKTREE_ON_VM } from '../../modules/worktrees/worktree-admission.service';
 import { seedRemoteProject, type SeededRemoteProject } from './remote-project.fixture';
 import { startTwoInstances, waitForValue, type TwoInstances } from './two-instance.fixture';
 
@@ -60,6 +62,7 @@ export interface GitOwnershipPair {
   root(side: Side): string;
   /** Real Git without the shim, for setup and assertions. */
   real(side: Side, ...args: string[]): string;
+  hasHeadCommit(side: Side, expected: string): boolean;
   /** Git through the shim, as an agent or a terminal on that side runs it. */
   /** `bypass` runs real Git the same way, for overhead comparisons. */
   start(side: Side, args: string[], options?: { stdin?: boolean; bypass?: boolean }): RunningGit;
@@ -109,11 +112,14 @@ export async function startGitOwnership(
     homeWrites?: Partial<typeof DEFAULT_HOME_GIT_WRITE_TIMINGS>;
     homeHandover?: Partial<typeof DEFAULT_HOME_GIT_HANDOVER_TIMINGS>;
     recoverBackups?: boolean;
+    /** Keep the default synchronization intervals when measuring Git latency. */
+    benchmark?: boolean;
   } = {},
 ): Promise<GitOwnershipPair> {
   const configure = (builder: TestingModuleBuilder, instance: 'home' | 'host', dataDir: string) => {
     // The test writes each side's shim project list itself: both apps share one HOME here.
     builder.overrideProvider(GIT_SHIM_REFRESH_MS).useValue(0);
+    builder.overrideProvider(WORKTREE_ON_VM).useValue(() => instance === 'host');
     builder
       .overrideProvider(GIT_SHIM_HOME)
       .useValue(
@@ -152,6 +158,8 @@ export async function startGitOwnership(
     return builder;
   };
   const pair = await startTwoInstances({
+    fastSyncthingPulls: !options.benchmark,
+    syncIntervalMs: options.benchmark ? undefined : 1_000,
     fileSyncPaths: (_name, dataDir) => pathsFor(dataDir),
     configureModule: configure,
   });
@@ -201,20 +209,23 @@ export async function startGitOwnership(
     pair.host.sqlite
       .prepare('UPDATE projects SET root_path = ? WHERE id = ?')
       .run(root('vm'), projectId);
-    await waitForValue(async () => {
+    // A branch ref can arrive before its commit object in a separate transfer.
+    const hasHeadCommit = (side: Side, expected: string) => {
       try {
-        return real('vm', 'rev-parse', 'HEAD') === real('home', 'rev-parse', 'HEAD');
+        return real(side, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}') === expected;
       } catch {
         return false;
       }
-    }, 30_000);
-    // Upkeep's first pass after Connect re-applies both folders paused, then resumes them; a
-    // handover in between would find a paused VM folder.
-    const upkeep = pair.home.app.get(RemoteFileSyncService) as unknown as {
-      projects: Map<string, { step: string }>;
     };
+    const initialHead = real('home', 'rev-parse', 'HEAD');
+    await waitForValue(async () => hasHeadCommit('vm', initialHead), 30_000);
+    // Let the initial layout settle before a scenario starts its own Git operations.
+    const upkeep = pair.home.app.get(RemoteFileSyncService);
+    const live = pair.home.app.get(RemoteLiveSyncService);
     await waitForValue(async () => {
-      if (upkeep.projects.get(projectId)?.step !== 'done') return false;
+      // Drive the real upkeep pass now instead of waiting for the periodic pull.
+      if (!upkeep.upkeepState(projectId)?.done) await live.syncNow(projectId);
+      if (!upkeep.upkeepState(projectId)?.done) return false;
       for (const instance of [pair.home, pair.host])
         for (const kind of ['code', 'git'])
           if (
@@ -308,6 +319,7 @@ export async function startGitOwnership(
       remote,
       root,
       real,
+      hasHeadCommit,
       start,
       run: (side, ...args) => start(side, args).result,
       write,

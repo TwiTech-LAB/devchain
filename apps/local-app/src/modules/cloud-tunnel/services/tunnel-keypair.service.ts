@@ -52,6 +52,10 @@ export class TunnelKeypairService {
     return this.generate();
   }
 
+  getInstanceId(): string | null {
+    return this.retrieve()?.instanceId ?? null;
+  }
+
   async generate(): Promise<StoredKeypair> {
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const keypair: StoredKeypair = {

@@ -257,6 +257,7 @@ describe('importProjectWithHelper', () => {
             const deps = makeDeps(makeStorage());
             const result = await importProjectWithHelper(
               {
+                vaultAccess: 'apply',
                 projectId: PROJECT_ID,
                 payload: { _manifest: { name: 'Imported Template', slug, version } },
               },
@@ -305,7 +306,11 @@ describe('importProjectWithHelper', () => {
     const deps = makeDeps(storage);
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload: makePayload([makeTemplateAgent('Coder')]) },
+      {
+        vaultAccess: 'apply',
+        projectId: PROJECT_ID,
+        payload: makePayload([makeTemplateAgent('Coder')]),
+      },
       deps,
     );
 
@@ -333,6 +338,7 @@ describe('importProjectWithHelper', () => {
 
     const result = await importProjectWithHelper(
       {
+        vaultAccess: 'apply',
         projectId: PROJECT_ID,
         payload: makePayload([makeTemplateAgent('Coder')]),
         agentOverrides,
@@ -353,7 +359,11 @@ describe('importProjectWithHelper', () => {
     const deps = makeDeps(storage);
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload: makePayload([makeTemplateAgent('Coder')]) },
+      {
+        vaultAccess: 'apply',
+        projectId: PROJECT_ID,
+        payload: makePayload([makeTemplateAgent('Coder')]),
+      },
       deps,
     );
 
@@ -379,7 +389,7 @@ describe('importProjectWithHelper', () => {
     };
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload, presetName: 'Fast' },
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload, presetName: 'Fast' },
       deps,
     );
 
@@ -401,6 +411,7 @@ describe('importProjectWithHelper', () => {
 
     const result = await importProjectWithHelper(
       {
+        vaultAccess: 'apply',
         projectId: PROJECT_ID,
         payload: makePayload([makeTemplateAgent('Coder')]),
         presetName: 'Missing',
@@ -454,6 +465,7 @@ describe('importProjectWithHelper', () => {
 
     const result = await importProjectWithHelper(
       {
+        vaultAccess: 'apply',
         projectId: PROJECT_ID,
         payload,
         dryRun: true,
@@ -504,6 +516,7 @@ describe('importProjectWithHelper', () => {
 
     const result = await importProjectWithHelper(
       {
+        vaultAccess: 'apply',
         projectId: PROJECT_ID,
         payload,
         dryRun: true,
@@ -540,6 +553,7 @@ describe('importProjectWithHelper', () => {
 
     const result = await importProjectWithHelper(
       {
+        vaultAccess: 'apply',
         projectId: PROJECT_ID,
         payload: makePayload([makeTemplateAgent('Coder')]),
         dryRun: true,
@@ -565,6 +579,7 @@ describe('importProjectWithHelper', () => {
 
     const result = await importProjectWithHelper(
       {
+        vaultAccess: 'apply',
         projectId: PROJECT_ID,
         payload: makePayload([makeTemplateAgent('Coder')]),
         dryRun: true,
@@ -620,7 +635,11 @@ describe('importProjectWithHelper', () => {
     const deps = makeDeps(storage);
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload: makePayload([makeTemplateAgent('Coder')]) },
+      {
+        vaultAccess: 'apply',
+        projectId: PROJECT_ID,
+        payload: makePayload([makeTemplateAgent('Coder')]),
+      },
       deps,
     );
 
@@ -649,6 +668,7 @@ describe('importProjectWithHelper', () => {
 
     const result = await importProjectWithHelper(
       {
+        vaultAccess: 'apply',
         projectId: PROJECT_ID,
         payload: makePayload([
           makeTemplateAgent('Coder', AGENT_TPL_1_ID),
@@ -715,7 +735,7 @@ describe('importProjectWithHelper', () => {
     };
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload, dryRun: true },
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload, dryRun: true },
       deps,
     );
 
@@ -754,7 +774,7 @@ describe('importProjectWithHelper', () => {
     };
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload, dryRun: true },
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload, dryRun: true },
       deps,
     );
 
@@ -789,11 +809,17 @@ describe('importProjectWithHelper', () => {
     };
 
     const dryRun = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload, dryRun: true, statusMappings: { mapped: 'Ready' } },
+      {
+        vaultAccess: 'apply',
+        projectId: PROJECT_ID,
+        payload,
+        dryRun: true,
+        statusMappings: { mapped: 'Ready' },
+      },
       deps,
     );
     const wetRun = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload, statusMappings: { mapped: 'Ready' } },
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload, statusMappings: { mapped: 'Ready' } },
       deps,
     );
 
@@ -847,7 +873,10 @@ describe('importProjectWithHelper', () => {
       ],
     };
 
-    const result = await importProjectWithHelper({ projectId: PROJECT_ID, payload }, deps);
+    const result = await importProjectWithHelper(
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload },
+      deps,
+    );
 
     expect(storage.deletePrompt).toHaveBeenCalledTimes(3);
     expect(storage.deletePrompt).toHaveBeenCalledWith('existing-system');
@@ -961,14 +990,23 @@ describe('importProjectWithHelper', () => {
     };
 
     const dryRun = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload, dryRun: true },
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload, dryRun: true },
       deps,
     );
-    const first = await importProjectWithHelper({ projectId: PROJECT_ID, payload }, deps);
+    const first = await importProjectWithHelper(
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload },
+      deps,
+    );
     const cardinalityAfterFirst = prompts.length;
-    const second = await importProjectWithHelper({ projectId: PROJECT_ID, payload }, deps);
+    const second = await importProjectWithHelper(
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload },
+      deps,
+    );
     const cardinalityAfterSecond = prompts.length;
-    const third = await importProjectWithHelper({ projectId: PROJECT_ID, payload }, deps);
+    const third = await importProjectWithHelper(
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload },
+      deps,
+    );
 
     const transferOf = (result: Awaited<ReturnType<typeof importProjectWithHelper>>) =>
       'promptTransfer' in result ? result.promptTransfer : undefined;
@@ -1022,7 +1060,7 @@ describe('importProjectWithHelper', () => {
       };
 
       const result = await importProjectWithHelper(
-        { projectId: PROJECT_ID, payload, dryRun },
+        { vaultAccess: 'apply', projectId: PROJECT_ID, payload, dryRun },
         deps,
       );
 
@@ -1070,7 +1108,7 @@ describe('importProjectWithHelper', () => {
     };
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload, dryRun: true },
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload, dryRun: true },
       makeDeps(makeStorage()),
     );
 
@@ -1111,7 +1149,7 @@ describe('importProjectWithHelper', () => {
     };
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload, dryRun: true },
+      { vaultAccess: 'apply', projectId: PROJECT_ID, payload, dryRun: true },
       makeDeps(makeStorage()),
     );
 
@@ -1130,7 +1168,11 @@ describe('importProjectWithHelper', () => {
     const deps = makeDeps(storage, activeSessions);
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload: makePayload([makeTemplateAgent('Coder')]) },
+      {
+        vaultAccess: 'apply',
+        projectId: PROJECT_ID,
+        payload: makePayload([makeTemplateAgent('Coder')]),
+      },
       deps,
     );
 
@@ -1161,7 +1203,11 @@ describe('importProjectWithHelper', () => {
     const deps = makeDeps(storage, activeSessions);
 
     const result = await importProjectWithHelper(
-      { projectId: PROJECT_ID, payload: makePayload([makeTemplateAgent('Coder')]) },
+      {
+        vaultAccess: 'apply',
+        projectId: PROJECT_ID,
+        payload: makePayload([makeTemplateAgent('Coder')]),
+      },
       deps,
     );
 

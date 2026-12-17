@@ -1,3 +1,4 @@
+import type { ProjectCheckoutInspection } from '@/modules/worktrees/worktrees.types';
 import { ProjectsHttpApi } from './projects-http-api';
 import type {
   ImportProjectResponse,
@@ -48,6 +49,43 @@ describe('ProjectsHttpApi', () => {
 
   beforeEach(() => {
     api = new ProjectsHttpApi();
+  });
+
+  it('preserves the checkout refusal and encodes the token on an empty-body retry', async () => {
+    const payload = {
+      code: 'PROJECT_CHECKOUTS_NOT_CLEAN',
+      details: {
+        discardToken: 'a+b&c',
+        checkouts: [
+          {
+            kind: 'lane',
+            name: 'feature',
+            path: '/feature',
+            state: 'work',
+            reason: 'unsaved work',
+            files: [{ path: 'lib', status: ' M' }],
+            differingEnvFiles: [],
+            localWork: [
+              { path: 'lib', reason: 'Submodule lib has no remote.', identity: 'remote-identity' },
+            ],
+          },
+        ],
+      } satisfies ProjectCheckoutInspection,
+    };
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce(response(payload, { ok: false, status: 409 }))
+      .mockResolvedValueOnce(rejectedJson());
+    window.fetch = fetchMock;
+    await expect(api.deleteProject('one')).rejects.toMatchObject({
+      name: 'SessionApiError',
+      status: 409,
+      payload,
+    });
+    await api.deleteProject('one', payload.details.discardToken);
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/projects/one?discardToken=a%2Bb%26c', {
+      method: 'DELETE',
+    });
   });
 
   afterEach(() => {

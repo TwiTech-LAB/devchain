@@ -1,4 +1,5 @@
 import { Body, Controller, Get, Param, Post, Put } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { createLogger } from '../../../common/logging/logger';
 import { ProviderCliNameSchema, ProviderCliVersionEntrySchema } from '@devchain/shared';
 import { ProviderCliVersionsService } from '../services/provider-cli-versions.service';
@@ -15,12 +16,25 @@ export class ProviderClisController {
   constructor(private readonly cliVersions: ProviderCliVersionsService) {}
 
   @Get()
+  @ApiContract({
+    id: 'provider-clis.get-overview',
+    summary: 'Read CLI version settings, available versions, and installation status on home.',
+    effect: 'read',
+    routing: 'home',
+  })
   getOverview() {
     logger.info('GET /api/provider-clis');
     return this.cliVersions.getOverview();
   }
 
   @Put(':provider')
+  @ApiContract({
+    id: 'provider-clis.set-version',
+    summary: 'Set the CLI version policy on home and reconcile the managed installation.',
+    effect: 'write',
+    routing: 'home',
+    body: ProviderCliVersionEntrySchema,
+  })
   async setVersion(@Param('provider') provider: string, @Body() body: unknown) {
     const parsedProvider = ProviderCliNameSchema.parse(provider);
     const parsedBody = ProviderCliVersionEntrySchema.parse(body);
@@ -30,6 +44,13 @@ export class ProviderClisController {
   }
 
   @Post('check')
+  @ApiContract({
+    id: 'provider-clis.check-versions',
+    summary:
+      'Refresh available CLI versions and reconcile managed installations on home and connected VMs.',
+    effect: 'write',
+    routing: 'home',
+  })
   async check() {
     logger.info('POST /api/provider-clis/check');
     const lookups = await this.cliVersions.checkNow(true);

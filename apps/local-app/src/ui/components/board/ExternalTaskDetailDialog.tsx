@@ -18,6 +18,7 @@ import {
   DialogTitle,
 } from '@/ui/components/ui/dialog';
 import { Label } from '@/ui/components/ui/label';
+import type { LinkedTaskComment } from '@/ui/hooks/board/useLinkedTaskComment';
 import { useExternalTaskController } from '@/ui/hooks/board/useExternalTaskController';
 import { useExternalTaskTimeEntries } from '@/ui/hooks/board/useExternalTaskTimeEntries';
 import { useExternalRichDescriptionEdit } from '@/ui/hooks/board/useExternalRichDescriptionEdit';
@@ -57,6 +58,7 @@ export interface ExternalTaskDetailDialogProps {
    * pass nothing.
    */
   routeWindowNav?: ReactNode;
+  linkedComment?: LinkedTaskComment;
   /** Focus target when this dialog closes; defaults to the heading fallback. */
   returnFocusTo?: () => HTMLElement | null;
   /**
@@ -103,6 +105,7 @@ export function ExternalTaskDetailDialog({
   projectLink = null,
   expectedLinkedEpicId,
   routeWindowNav,
+  linkedComment,
   returnFocusTo,
   onImportFocusTargetReady,
 }: ExternalTaskDetailDialogProps) {
@@ -111,6 +114,7 @@ export function ExternalTaskDetailDialog({
     connectionEpoch,
     projectId,
     expectedLinkedEpicId,
+    linkedComment,
   });
   const detail = enabled ? controller.detail.data : undefined;
   const linkedEpicId = detail?.linkState.linked ? (detail.linkState.epicId ?? null) : null;
@@ -370,6 +374,18 @@ export function ExternalTaskDetailDialog({
                 <AlertTitle>Task detail unavailable</AlertTitle>
                 <AlertDescription>
                   {getErrorMessage(controller.detail.error, 'Task detail could not be loaded.')}
+                  {isRouteWindow && controller.detail.isEnabled && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="ml-2"
+                      disabled={controller.detail.fetchStatus !== 'idle'}
+                      onClick={() => void controller.detail.refetch({ cancelRefetch: false })}
+                    >
+                      Retry
+                    </Button>
+                  )}
                 </AlertDescription>
               </Alert>
             ) : null}

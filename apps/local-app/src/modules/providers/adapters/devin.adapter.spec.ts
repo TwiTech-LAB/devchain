@@ -308,6 +308,65 @@ describe('DevinAdapter', () => {
       helperEnv: {},
     });
 
+    // A real project store distinguishes the resume metadata from the independent exported history.
+    it('moves the native working directory and preserves the log and source export', async () => {
+      const destinationPath = path.join(home, 'track');
+      await mkdir(destinationPath);
+      const permissions = (root: string) =>
+        JSON.stringify([
+          {
+            lifetime: { Unique: 'core/accept_edits' },
+            permissions: [[{ Scope: { Write: { glob: root } } }, 'Allow']],
+          },
+          {
+            lifetime: { Unique: 'workspace/config_protection' },
+            permissions: [[{ Scope: { Write: { glob: root + '/.devin/**' } } }, 'ForceAsk']],
+          },
+          {
+            lifetime: { Unique: 'user' },
+            permissions: [[{ Scope: { Read: { glob: home } } }, 'Allow']],
+          },
+        ]);
+      const sourceMeta = {
+        cogs_json: permissions(home),
+        id: providerSessionId,
+        working_directory: home,
+        workspace_dirs: [home],
+        title: home,
+      };
+      await writeFile(path.join(sourceDir, 'meta.json'), JSON.stringify(sourceMeta));
+      const child = await adapter.prepareForkLaunch({
+        ...copyInput(),
+        projectPath: home,
+        destinationPath,
+        profileOptionArgs: ['--prompt-file', 'old', '--', 'go'],
+      });
+      const childDir = path.join(sessionsDir, child.providerSessionId);
+      expect(JSON.parse(await readFile(path.join(childDir, 'meta.json'), 'utf8'))).toEqual({
+        ...sourceMeta,
+        cogs_json: permissions(destinationPath),
+        id: child.providerSessionId,
+        working_directory: destinationPath,
+        workspace_dirs: [destinationPath],
+      });
+      expect(await readFile(path.join(childDir, 'log.jsonl'), 'utf8')).toBe(log);
+      expect(child.argv).toEqual([
+        '--resume',
+        child.providerSessionId,
+        '--export',
+        targetPath,
+        '--respect-workspace-trust',
+        'false',
+      ]);
+      expect(child.env?.DEVIN_SESSIONS_DIR).toBe(devinSessionStorePath(home, projectId));
+      expect(await readFile(sourcePath, 'utf8')).toBe(transcript);
+      await child.discardUnboundTranscript?.();
+      await expect(readFile(targetPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readFile(path.join(sourceDir, 'meta.json'), 'utf8')).toBe(
+        JSON.stringify(sourceMeta),
+      );
+    });
+
     it('saves a separate store and export with the new provider ID', async () => {
       const saved = await adapter.createSavePoint(copyInput());
       expect(saved.providerSessionId).toMatch(/^[a-z0-9][a-z0-9-]*$/);

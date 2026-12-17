@@ -130,16 +130,41 @@ export function isExternalLinkedTaskPath(pathname: string): boolean {
   );
 }
 
-/**
- * Location state the native Board attaches when opening the linked workspace;
- * the workspace validates `boardReturnUrl` before closing back to it.
- */
-export interface ExternalLinkedTaskState {
-  boardReturnUrl: string;
+export interface NativeBoardEntry {
+  projectId: string;
+  board: 'default' | 'filters';
 }
 
-export function externalLinkedTaskState(boardReturnUrl: string): ExternalLinkedTaskState {
-  return { boardReturnUrl };
+export interface ExternalLinkedTaskState {
+  boardReturnUrl: string;
+  boardReturnEntry?: NativeBoardEntry;
+}
+
+// A resolved All tracks view and a fresh visit can have the same URL.
+// Only the Board's owner and mode may travel with it through task views.
+function nativeBoardEntry(value: unknown): NativeBoardEntry | undefined {
+  if (!value || typeof value !== 'object' || !('projectId' in value) || !('board' in value))
+    return undefined;
+  const { projectId, board } = value;
+  if (typeof projectId !== 'string' || !projectId.trim() || projectId !== projectId.trim())
+    return undefined;
+  return board === 'default' || board === 'filters' ? { projectId, board } : undefined;
+}
+
+export function externalLinkedTaskState(
+  boardReturnUrl: string,
+  trackEntry?: unknown,
+): ExternalLinkedTaskState {
+  const boardReturnEntry = nativeBoardEntry(trackEntry);
+  return boardReturnEntry ? { boardReturnUrl, boardReturnEntry } : { boardReturnUrl };
+}
+
+export function readBoardReturnState(state: unknown): ExternalLinkedTaskState | undefined {
+  const url = boardReturnUrlFromState(state);
+  if (!url || !state || typeof state !== 'object') return undefined;
+  if (!('boardReturnEntry' in state)) return { boardReturnUrl: url };
+  const entry = nativeBoardEntry(state.boardReturnEntry);
+  return entry ? { boardReturnUrl: url, boardReturnEntry: entry } : undefined;
 }
 
 /**

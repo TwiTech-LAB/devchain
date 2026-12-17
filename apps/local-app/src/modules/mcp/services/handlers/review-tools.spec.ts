@@ -16,7 +16,18 @@ import type {
   ListReviewsResponse,
   McpResponse,
 } from '../../dtos/mcp.dto';
-import { SuggestionApplicationError } from '../../../reviews/services/review-suggestion-applier.service';
+import { Test } from '@nestjs/testing';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { STORAGE_SERVICE } from '../../../storage/interfaces/storage.interface';
+import { ProjectWriteGate } from '../../../storage/write-gate/project-write-gate';
+import { createProjectWriteGateStub } from '../../../storage/write-gate/testing/project-write-gate.stub';
+import { ReviewsService } from '../../../reviews/services/reviews.service';
+import {
+  ReviewSuggestionApplier,
+  SuggestionApplicationError,
+} from '../../../reviews/services/review-suggestion-applier.service';
 
 /** `McpResponse.data` is `unknown` by design; tests state the payload they expect. */
 function dataOf<T>(result: McpResponse): T {
@@ -37,7 +48,7 @@ const AGENT_NAME = 'Agent-A';
 const SESSION_ID = '00000000-0000-0000-0000-000000000005';
 const EPIC_ID = '00000000-0000-0000-0000-000000000006';
 
-function makeAgentCtx(): AgentSessionContext {
+function makeAgentCtx(trackId: string | null = null): AgentSessionContext {
   return {
     type: 'agent',
     session: {
@@ -46,7 +57,7 @@ function makeAgentCtx(): AgentSessionContext {
       status: 'active',
       startedAt: '2024-01-01T00:00:00Z',
     },
-    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID },
+    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID, trackId },
     project: { id: PROJECT_ID, name: 'Test Project', rootPath: '/tmp/test-project' },
   };
 }
@@ -68,6 +79,7 @@ function makeReview(overrides: Record<string, unknown> = {}) {
   return {
     id: REVIEW_ID,
     projectId: PROJECT_ID,
+    trackId: null,
     title: 'Test Review',
     description: 'A test review',
     status: 'open',
@@ -113,6 +125,7 @@ function makeCtx(
 ): ReviewToolContext {
   return {
     storage: {
+      getTrack: jest.fn().mockResolvedValue({ id: 'alpha', name: 'Alpha' }),
       getAgent: jest.fn().mockImplementation(async (id: string) => {
         if (id === AGENT_ID) return { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID };
         throw new NotFoundError('Agent', id);
@@ -153,17 +166,20 @@ describe('review-tools handlers', () => {
       const ctx = makeCtx();
       const review = makeReview();
       (ctx.reviewsService.listReviews as jest.Mock).mockResolvedValue({
-        items: [review],
-        total: 1,
+        items: [review, makeReview({ id: 'second', trackId: 'alpha' })],
+        total: 2,
         limit: 100,
         offset: 0,
       });
 
       const result = await handleListReviews(ctx, { sessionId: SESSION_ID });
       expect(result.success).toBe(true);
-      expect(dataOf<ListReviewsResponse>(result).reviews).toHaveLength(1);
+      expect(dataOf<ListReviewsResponse>(result).reviews).toMatchObject([
+        { trackId: null, trackName: null },
+        { trackId: 'alpha', trackName: 'Alpha' },
+      ]);
       expect(dataOf<ListReviewsResponse>(result).reviews[0].id).toBe(REVIEW_ID);
-      expect(dataOf<ListReviewsResponse>(result).total).toBe(1);
+      expect(dataOf<ListReviewsResponse>(result).total).toBe(2);
     });
 
     it('passes status, epic, and pagination params to service', async () => {
@@ -208,26 +224,34 @@ describe('review-tools handlers', () => {
       expect(result.error?.message).toContain('does not belong to this project');
     });
 
-    it('returns review with comments and changed files', async () => {
-      const ctx = makeCtx();
-      (ctx.reviewsService.getReview as jest.Mock).mockResolvedValue(
-        makeReview({
-          changedFiles: [{ path: 'src/a.ts', status: 'modified', additions: 5, deletions: 2 }],
-        }),
-      );
-      (ctx.reviewsService.listComments as jest.Mock).mockResolvedValue({
-        items: [makeComment()],
-        total: 1,
-        limit: 500,
-        offset: 0,
-      });
+    it.each([
+      [null, null],
+      ['alpha', 'Alpha'],
+    ])(
+      'returns review with comments and changed files for track %s',
+      async (trackId, trackName) => {
+        const ctx = makeCtx();
+        (ctx.reviewsService.getReview as jest.Mock).mockResolvedValue(
+          makeReview({
+            trackId,
+            changedFiles: [{ path: 'src/a.ts', status: 'modified', additions: 5, deletions: 2 }],
+          }),
+        );
+        (ctx.reviewsService.listComments as jest.Mock).mockResolvedValue({
+          items: [makeComment()],
+          total: 1,
+          limit: 500,
+          offset: 0,
+        });
 
-      const result = await handleGetReview(ctx, { sessionId: SESSION_ID, reviewId: REVIEW_ID });
-      expect(result.success).toBe(true);
-      expect(dataOf<GetReviewResponse>(result).changedFiles).toHaveLength(1);
-      expect(dataOf<GetReviewResponse>(result).comments).toHaveLength(1);
-      expect(dataOf<GetReviewResponse>(result).comments[0].authorAgentName).toBe(AGENT_NAME);
-    });
+        const result = await handleGetReview(ctx, { sessionId: SESSION_ID, reviewId: REVIEW_ID });
+        expect(result.success).toBe(true);
+        expect(dataOf<GetReviewResponse>(result).review).toMatchObject({ trackId, trackName });
+        expect(dataOf<GetReviewResponse>(result).changedFiles).toHaveLength(1);
+        expect(dataOf<GetReviewResponse>(result).comments).toHaveLength(1);
+        expect(dataOf<GetReviewResponse>(result).comments[0].authorAgentName).toBe(AGENT_NAME);
+      },
+    );
 
     it('gracefully handles agent name resolution failure', async () => {
       const ctx = makeCtx();
@@ -426,6 +450,70 @@ describe('review-tools handlers', () => {
   });
 
   describe('handleApplySuggestion', () => {
+    // Real files expose a write to the wrong working folder even when the response looks correct.
+    it.each([
+      { caller: 'alpha', trackId: 'alpha', scope: null },
+      { caller: 'Main', trackId: null, scope: null },
+      { caller: 'Main', trackId: 'alpha', scope: 'Alpha' },
+      { caller: 'guest', trackId: 'alpha', scope: 'Alpha' },
+      { caller: 'beta', trackId: 'alpha', scope: 'Alpha' },
+      { caller: 'beta', trackId: null, scope: 'Main' },
+    ])('$caller applying a suggestion for track $trackId', async ({ caller, trackId, scope }) => {
+      const root = await mkdtemp(join(tmpdir(), 'review-'));
+      try {
+        const main = join(root, 'main');
+        const checkout = join(root, 'checkout');
+        for (const dir of [main, checkout]) {
+          await mkdir(dir);
+          await writeFile(join(dir, 'file.ts'), 'original');
+        }
+        const session =
+          caller === 'guest' ? makeGuestCtx() : makeAgentCtx(caller === 'Main' ? null : caller);
+        const onTrack = session.type === 'agent' && session.agent?.trackId;
+        session.project!.rootPath = onTrack ? checkout : main;
+        const ctx = makeCtx(session);
+        (ctx.storage.getReview as jest.Mock).mockResolvedValue(makeReview({ trackId }));
+        (ctx.storage.getReviewComment as jest.Mock).mockResolvedValue(
+          makeComment({
+            filePath: 'file.ts',
+            lineStart: 1,
+            lineEnd: 1,
+            content: '```suggestion\nchanged\n```',
+          }),
+        );
+        const module = await Test.createTestingModule({
+          providers: [
+            ReviewSuggestionApplier,
+            { provide: STORAGE_SERVICE, useValue: ctx.storage },
+            { provide: ReviewsService, useValue: ctx.reviewsService },
+            { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
+          ],
+        }).compile();
+        ctx.reviewSuggestionApplier = module.get(ReviewSuggestionApplier);
+        const result = await handleApplySuggestion(ctx, {
+          sessionId: SESSION_ID,
+          commentId: COMMENT_ID,
+          version: 1,
+        });
+        if (scope) {
+          expect(result.error).toMatchObject({
+            code: 'REVIEW_NOT_IN_SCOPE',
+            message: expect.stringContaining(scope),
+          });
+        } else {
+          expect(result.success).toBe(true);
+        }
+        expect(await readFile(join(main, 'file.ts'), 'utf8')).toBe(
+          !scope && !onTrack ? 'changed' : 'original',
+        );
+        expect(await readFile(join(checkout, 'file.ts'), 'utf8')).toBe(
+          !scope && onTrack ? 'changed' : 'original',
+        );
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
     it('returns success with applied response on happy path', async () => {
       const ctx = makeCtx();
 

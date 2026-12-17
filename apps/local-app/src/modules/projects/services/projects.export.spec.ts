@@ -1,4 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { SessionRemovalService } from '../../sessions/services/session-removal.service';
+import { WorktreesService } from '../../worktrees/worktrees.service';
 import { ProjectsService } from './projects.service';
 import { ProjectProviderProvisioningService } from './project-provider-provisioning.service';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
@@ -211,6 +213,8 @@ describe('ProjectsService', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        { provide: WorktreesService, useValue: {} },
+        { provide: SessionRemovalService, useValue: {} },
         {
           provide: STORAGE_SERVICE,
           useValue: mockReplaceStorage(storage),
@@ -985,6 +989,7 @@ describe('ProjectsService', () => {
       );
 
       await service.importProject({
+        vaultAccess: 'apply',
         projectId,
         payload: importPayload,
         dryRun: false,
@@ -1370,7 +1375,12 @@ describe('ProjectsService', () => {
         }),
       );
 
-      await service.importProject({ projectId, payload: importPayload, dryRun: false });
+      await service.importProject({
+        vaultAccess: 'apply',
+        projectId,
+        payload: importPayload,
+        dryRun: false,
+      });
 
       expect(settings.mergeProjectTemplatePresets).toHaveBeenCalledWith(
         projectId,

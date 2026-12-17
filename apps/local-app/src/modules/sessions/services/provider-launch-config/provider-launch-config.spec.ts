@@ -14,6 +14,7 @@ import { DevinAdapter } from '../../../providers/adapters/devin.adapter';
 function makeInput(overrides: Partial<LaunchConfigInput> = {}): LaunchConfigInput {
   return {
     mode: 'new',
+    projectRootPath: '/verified checkout',
     adapter: new CodexAdapter(),
     profileOptions: null,
     modelOverride: null,
@@ -700,6 +701,312 @@ describe('ProviderLaunchConfig.resolve', () => {
           expect(result.commandArgs).toContain(`${key}=${value}`);
         }
       }
+    });
+
+    it.each([
+      {
+        adapter: new CodexAdapter(),
+        flags: '--cd /main -C/old --cd=/other -C=/last',
+        flag: '--cd',
+      },
+      {
+        adapter: new CopilotAdapter(undefined as never, undefined as never),
+        flags: '-C /main -C/old -C=/other -sC/last',
+        flag: '-C',
+      },
+    ] as const)(
+      'pins the checkout for new and restored sessions with $flags',
+      ({ adapter, flags, flag }) => {
+        for (const mode of ['new', 'restore'] as const) {
+          const input = makeInput({
+            adapter,
+            mode,
+            sessionIdentity,
+            sessionId: sessionIdentity.sessionId,
+            providerSessionId: 'native',
+            profileOptions: flags + ' --model example -- --cd /text -Cprompt --model text',
+            modelOverride: 'chosen',
+            effortOverride: 'high',
+          });
+          const { argv, env } = resolve({ ...input, forkTrackId: 'fork' });
+          expect(argv.slice(0, argv.indexOf('--')).filter((arg) => arg === flag)).toHaveLength(1);
+          expect(argv[argv.indexOf(flag) + 1]).toBe('/verified checkout');
+          expect(argv.join(' ')).not.toMatch(/\/(main|old|other|last)/);
+          expect(argv.join(' ')).toContain('--model chosen');
+          expect(argv.join(' ')).toContain('high');
+          if (mode === 'new')
+            expect(argv.join(' ')).toContain('-- --cd /text -Cprompt --model text');
+          else expect(argv).not.toContain('/text');
+          expect(env).toMatchObject(identityEnv);
+          expect(resolve(input).argv.join(' ')).toContain('/main');
+        }
+      },
+    );
+
+    it.each([
+      { adapter: new ClaudeAdapter(), profileOptions: '--worktree another' },
+      { adapter: new CodexAdapter(), profileOptions: '--worktree' },
+      {
+        adapter: new CopilotAdapter(undefined as never, undefined as never),
+        profileOptions: '--worktree=main',
+      },
+      { adapter: new OpencodeAdapter(), profileOptions: '--auto /main' },
+      { adapter: new DevinAdapter(), profileOptions: '--model model /main' },
+      { adapter: new AntigravityAdapter(undefined as never), profileOptions: '-project=main' },
+    ] as const)(
+      'refuses $adapter.providerName workspace changes before launch',
+      ({ adapter, profileOptions }) => {
+        const input = makeInput({
+          adapter,
+          profileOptions,
+          sessionIdentity,
+          sessionId: sessionIdentity.sessionId,
+          projectId: 'project-1',
+          cliVersion: '2.0.31',
+        });
+        for (const mode of ['new', 'restore'] as const) {
+          expect(() =>
+            resolve({ ...input, mode, providerSessionId: 'native', forkTrackId: 'fork' }),
+          ).toThrow(/destination|checkout/);
+          expect(() => resolve({ ...input, mode, providerSessionId: 'native' })).not.toThrow();
+        }
+      },
+    );
+
+    it('refuses an OpenCode separator directory only for managed track launches', () => {
+      const input = makeInput({
+        adapter: new OpencodeAdapter(),
+        profileOptions: '--auto -- "/main tree"',
+        sessionIdentity,
+        cliVersion: '2.0.31',
+      });
+      for (const mode of ['new', 'restore'] as const) {
+        const launch = { ...input, mode, providerSessionId: 'native' };
+        expect(() => resolve({ ...launch, forkTrackId: 'fork' })).toThrow(/checkout/);
+        expect(resolve(launch).argv).toContain('/main tree');
+      }
+    });
+
+    it('keeps a Devin positional path after the separator as literal prompt text', () => {
+      const result = resolve(
+        makeInput({
+          adapter: new DevinAdapter(),
+          profileOptions: '--model test -- "/main tree"',
+          sessionIdentity,
+          sessionId: sessionIdentity.sessionId,
+          projectId: 'project-1',
+          forkTrackId: 'fork',
+        }),
+      );
+      expect(result.argv.slice(-2)).toEqual(['--', '/main tree']);
+    });
+
+    it.each([
+      {
+        adapter: new ClaudeAdapter(),
+        startup: 'startup-greeting --file note:startup.png --print old -- another',
+        marker: '--resume',
+      },
+      {
+        adapter: new CodexAdapter(),
+        startup: 'startup-greeting --image startup.png -iother.png -- another',
+        marker: 'resume',
+      },
+      {
+        adapter: new CopilotAdapter(undefined as never, undefined as never),
+        startup: '-sihello --attachment=startup.png --prompt old -- another',
+        marker: '--resume=native',
+      },
+      { adapter: new OpencodeAdapter(), startup: '--prompt startup-greeting', marker: '--session' },
+      {
+        adapter: new DevinAdapter(),
+        startup: '--prompt-file startup.txt -pold -- another',
+        marker: '--resume',
+      },
+      {
+        adapter: new AntigravityAdapter(undefined as never),
+        startup: '-prompt=startup-greeting --prompt-interactive old -- another',
+        marker: '--conversation',
+      },
+    ])(
+      'resumes $adapter.providerName on the bound ID without profile inputs',
+      ({ adapter, startup, marker }) => {
+        const input = makeInput({
+          adapter,
+          mode: 'restore',
+          sessionIdentity,
+          sessionId: sessionIdentity.sessionId,
+          projectId: 'project-1',
+          providerSessionId: 'native',
+          cliVersion: '2.0.31',
+          profileOptions: '--model chosen ' + startup,
+          configEnv: { CUSTOM_OPTION: 'keep' },
+        });
+        const { argv, env } = resolve({ ...input, forkTrackId: 'fork' });
+        expect(argv).toContain(marker);
+        if (marker === 'resume') expect(argv.at(-1)).toBe('native');
+        else if (marker !== '--resume=native')
+          expect(argv[argv.indexOf(marker) + 1]).toBe('native');
+        expect(argv.join(' ')).not.toMatch(
+          /startup-greeting|startup\.|old|another|hello|other.png|--image|--file|--prompt|--attachment|--print/,
+        );
+        expect(argv.join(' ') + ' ' + JSON.stringify(env)).toContain('chosen');
+        expect(env).toMatchObject({ ...identityEnv, CUSTOM_OPTION: 'keep' });
+        const ordinary = resolve(input);
+        expect(ordinary.argv.join(' ')).toMatch(/startup-greeting|startup\./);
+        const fresh = resolve({
+          ...input,
+          mode: 'new',
+          providerSessionId: undefined,
+          forkTrackId: 'fork',
+          initialPrompt: 'intentional',
+        });
+        expect(fresh.argv.join(' ')).toMatch(/startup-greeting|startup\./);
+        if (input.adapter.initialPromptSeedMode === 'argv')
+          expect(fresh.argv).toContain('intentional');
+      },
+    );
+
+    it('refuses a managed restore with no bound ID instead of opening a new conversation', () => {
+      expect(() =>
+        resolve(
+          makeInput({
+            mode: 'restore',
+            sessionIdentity,
+            forkTrackId: 'fork',
+            profileOptions: 'startup-greeting',
+          }),
+        ),
+      ).toThrow('bound provider conversation');
+    });
+
+    // Resolve the final provider argv and env, including the restore parser and managed overrides.
+    it.each([
+      new ClaudeAdapter(),
+      new CodexAdapter(),
+      new OpencodeAdapter(),
+      new CopilotAdapter(undefined as never, undefined as never),
+      new AntigravityAdapter(undefined as never),
+      new DevinAdapter(),
+    ])(
+      'binds only the fork track for $providerName without changing native restore identity',
+      (adapter) => {
+        const forkTrackId = 'c3e89b32-0aa1-4321-9d51-24b1a9247f44';
+        const providerSessionId = '59041467-fc4c-4c69-a621-b5d849e21d2f';
+        const input = makeInput({
+          adapter,
+          sessionIdentity,
+          mode: 'restore',
+          providerSessionId,
+          projectId: 'project-1',
+          sessionId: sessionIdentity.sessionId,
+          cliVersion: '2.0.31',
+          profileOptions:
+            adapter.providerName === 'codex'
+              ? '--no-daemon'
+              : adapter.providerName === 'devin'
+                ? '--process-model in-process'
+                : null,
+          configEnv: {
+            DEVCHAIN_SESSION_ID: 'wrong',
+            OPENCODE_CONFIG_CONTENT: JSON.stringify({
+              mcp: { user: { enabled: true }, devchain: { type: 'local', command: ['stale'] } },
+            }),
+          },
+        });
+        const { argv, env } = resolve({ ...input, forkTrackId });
+        expect(env).toMatchObject(identityEnv);
+        expect(argv.join(' ')).toContain(providerSessionId);
+        if (adapter.providerName === 'codex') {
+          expect(argv.filter((arg) => arg === '--no-daemon')).toHaveLength(1);
+          expect(argv.slice(0, 3)).toEqual([
+            'resume',
+            '-c',
+            expect.stringContaining('mcp_servers.devchain='),
+          ]);
+        }
+        if (adapter.providerName === 'devin')
+          expect(argv.filter((arg) => arg === '--process-model')).toHaveLength(1);
+        const endpoint = sessionIdentity.apiUrl + '/mcp/track/' + forkTrackId;
+        if (adapter.trackMcp.registration === 'relay') {
+          expect(env?.DEVCHAIN_MCP_TRACK_ID).toBe(forkTrackId);
+          expect(resolve(input).env).not.toHaveProperty('DEVCHAIN_MCP_TRACK_ID');
+        } else if (adapter.providerName === 'opencode') {
+          expect(JSON.parse(env!.OPENCODE_CONFIG_CONTENT)).toEqual({
+            mcp: {
+              user: { enabled: true },
+              devchain: {
+                type: 'remote',
+                enabled: true,
+                url: endpoint,
+                headers: { 'x-devchain-session-id': '{env:DEVCHAIN_SESSION_ID}' },
+              },
+            },
+          });
+          expect(argv).toContain('--standalone');
+        } else {
+          const flags = argv.join(' ');
+          expect(flags.split(endpoint)).toHaveLength(2);
+          expect(flags).toContain('x-devchain-session-id');
+          expect(flags).toContain('DEVCHAIN_SESSION_ID');
+          expect(flags).not.toContain(sessionIdentity.sessionId);
+        }
+        expect(resolve(input).commandArgs.join(' ')).not.toContain(forkTrackId);
+      },
+    );
+
+    it.each([
+      [new CodexAdapter(), '-c mcp_servers.devchain.url=wrong'],
+      [new ClaudeAdapter(), '--mcp-config other.json'],
+      [new ClaudeAdapter(), '--safe-mode'],
+      [new CopilotAdapter(undefined as never, undefined as never), '--disable-mcp-server devchain'],
+      [new OpencodeAdapter(), '--server http://localhost'],
+      [new DevinAdapter(), '--process-model daemon'],
+      [new AntigravityAdapter(undefined as never), '--remote-agent'],
+    ] as const)(
+      'refuses a conflicting $providerName launch without exposing profile data',
+      (adapter, profileOptions) => {
+        const input = makeInput({
+          adapter,
+          profileOptions,
+          sessionIdentity,
+          projectId: 'project-1',
+          sessionId: sessionIdentity.sessionId,
+          forkTrackId: 'fork',
+          cliVersion: '2.0.31',
+        });
+        expect(() => resolve(input)).toThrow('profile conflicts');
+      },
+    );
+
+    it('combines unrelated Claude profile servers with the bound entry in one argument', () => {
+      const other = { type: 'stdio', command: 'other' };
+      const config = JSON.stringify({ mcpServers: { other } });
+      const result = resolve(
+        makeInput({
+          adapter: new ClaudeAdapter(),
+          sessionIdentity,
+          forkTrackId: 'fork',
+          profileOptions: `--mcp-config '${config}' --model opus`,
+        }),
+      );
+      expect(result.argv).toEqual([expect.stringMatching(/^--mcp-config=/), '--model', 'opus']);
+      expect(JSON.parse(result.argv[0].slice('--mcp-config='.length))).toMatchObject({
+        mcpServers: { other, devchain: { url: sessionIdentity.apiUrl + '/mcp/track/fork' } },
+      });
+    });
+
+    it('refuses an OpenCode 1 launch for a fork track', () => {
+      expect(() =>
+        resolve(
+          makeInput({
+            adapter: new OpencodeAdapter(),
+            sessionIdentity,
+            forkTrackId: 'fork',
+            cliVersion: '1.18.0',
+          }),
+        ),
+      ).toThrow('supported CLI version');
     });
 
     it('wins over hook, provider, config and runtime env with the same names', () => {

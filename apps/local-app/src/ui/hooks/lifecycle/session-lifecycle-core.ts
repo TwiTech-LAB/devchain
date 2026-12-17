@@ -35,11 +35,13 @@ export function isMcpNotConfigured(error: unknown): error is SessionApiError {
 export function getMcpProviderDetails(error: unknown): {
   providerId?: string;
   providerName?: string;
+  mcpEndpoint?: string;
 } {
   const details = error instanceof SessionApiError ? error.payload?.details : undefined;
   return {
     providerId: typeof details?.providerId === 'string' ? details.providerId : undefined,
     providerName: typeof details?.providerName === 'string' ? details.providerName : undefined,
+    ...(typeof details?.mcpEndpoint === 'string' && { mcpEndpoint: details.mcpEndpoint }),
   };
 }
 

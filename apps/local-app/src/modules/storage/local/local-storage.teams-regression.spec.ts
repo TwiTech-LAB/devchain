@@ -257,7 +257,7 @@ describe('Teams Regression – Destructive Flows', () => {
       // Call importProjectWithHelper with an empty payload (replace flow)
       // This exercises the clearExistingProjectData path which must clean up teams first
       const result = await importProjectWithHelper(
-        { projectId, payload: {} },
+        { vaultAccess: 'apply', projectId, payload: {} },
         {
           storage: service,
           settings: {
@@ -275,7 +275,7 @@ describe('Teams Regression – Destructive Flows', () => {
           },
           sessions: { getActiveSessionsForProject: () => [] },
           teamsService: {
-            listTeams: async (pid) => ({ ...(await teamsStore.listTeams(pid)), items: [] }),
+            listTeams: async (pid) => ({ ...(await teamsStore.listTeams(pid, 'main')), items: [] }),
             getTeam: teamsStore.getTeam.bind(teamsStore),
             listTeamsSync: teamsStore.listTeamsSync.bind(teamsStore),
             getTeamSync: teamsStore.getTeamSync.bind(teamsStore),

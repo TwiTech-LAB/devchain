@@ -201,9 +201,9 @@ export function PresetSelector({
 
   return (
     <>
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 items-center gap-2">
         <Select value={selectedPreset} onValueChange={setSelectedPreset} disabled={isApplying}>
-          <SelectTrigger className="w-[240px]">
+          <SelectTrigger className="min-w-0 w-60">
             {presetsLoading || configsLoading ? (
               <div className="flex items-center gap-2">
                 <Loader2 className="h-4 w-4 animate-spin" />

@@ -1,265 +1,125 @@
-import { QueryClient } from '@tanstack/react-query';
+import { QueryClient, type QueryKey } from '@tanstack/react-query';
+import { dispatchRealtimeEnvelope } from './realtime-invalidation-registry';
 import {
-  dispatchRealtimeEnvelope,
-  type RealtimeInvalidationRegistry,
-} from './realtime-invalidation-registry';
-import { boardCacheKeys, createBoardInvalidationRegistry, refreshBoardCache } from './board-cache';
+  boardCacheKeys as keys,
+  createBoardInvalidationRegistry,
+  refreshBoardCache,
+} from './board-cache';
 
-function createQueryClient(): QueryClient {
-  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const list = keys.list('project', 'active');
+const archived = keys.list('project', 'archived');
+const first = keys.children('project', 'first');
+const second = keys.children('project', 'second');
+const batch = keys.counts('project', 'home', 'active', ['first', 'second']);
+const other = [
+  keys.list('other', 'active'),
+  keys.list('project', 'active', 'remote'),
+  keys.counts('project', 'remote', 'active', ['first', 'second']),
+  keys.counts('other', 'home', 'active', ['first', 'second']),
+  keys.children('other', 'first'),
+  keys.children('project', 'first', 'remote'),
+];
+const roster = [
+  ['tracks', 'project', 'list'],
+  ['agents', 'project', 'list', 'all'],
+];
+function fixture() {
+  const client = new QueryClient();
+  const registry = createBoardInvalidationRegistry({ projectId: 'project', parentFilter: 'first' });
+  const cached = [list, archived, first, second, batch, ...other, ...roster];
+  for (const key of cached) client.setQueryData(key, {});
+  function dispatch(
+    type: string,
+    payload: Record<string, unknown>,
+    topic = 'project/project/epics',
+  ) {
+    dispatchRealtimeEnvelope(
+      { topic, type, payload, ts: new Date().toISOString() },
+      registry,
+      client,
+    );
+  }
+  function expectInvalidated(...expected: QueryKey[]) {
+    expect(cached.filter((key) => client.getQueryState(key)?.isInvalidated)).toEqual(expected);
+  }
+  return { client, dispatch, expectInvalidated };
 }
 
-function seedQuery(queryClient: QueryClient, queryKey: readonly unknown[]): void {
-  queryClient.setQueryData(queryKey, { seeded: true });
-}
-
-function isInvalidated(queryClient: QueryClient, queryKey: readonly unknown[]): boolean {
-  return queryClient.getQueryState(queryKey)?.isInvalidated ?? false;
-}
-
-function dispatchEpicEvent(
-  queryClient: QueryClient,
-  registry: RealtimeInvalidationRegistry,
-  payload: Record<string, unknown>,
-  topic = 'project/project-1/epics',
-  type = 'updated',
-): void {
-  dispatchRealtimeEnvelope(
-    {
-      topic,
-      type,
-      payload,
-      ts: new Date().toISOString(),
+describe('Board cache ownership', () => {
+  it.each(['created', 'updated', 'deleted'])(
+    'refreshes only the project, affected child list and count batch on %s',
+    (type) => {
+      const f = fixture();
+      f.dispatch(type, { parentId: 'first' });
+      f.expectInvalidated(list, archived, first, batch);
     },
-    registry,
-    queryClient,
   );
-}
 
-describe('board cache ownership', () => {
-  it('preserves native Board key families and disabled-query arguments', () => {
-    expect(boardCacheKeys.all).toEqual(['epics']);
-    expect(boardCacheKeys.project('project-1')).toEqual(['epics', 'project-1']);
-    expect(boardCacheKeys.list('project-1', 'active')).toEqual(['epics', 'project-1', 'active']);
-    expect(boardCacheKeys.list(null, 'all')).toEqual(['epics', null, 'all']);
-    expect(boardCacheKeys.list(undefined, 'archived')).toEqual(['epics', undefined, 'archived']);
-    expect(boardCacheKeys.children(null)).toEqual(['epics', 'parent', null]);
-    expect(boardCacheKeys.children(undefined)).toEqual(['epics', 'parent', undefined]);
-    expect(boardCacheKeys.subCounts('epic-1')).toEqual(['epics', 'epic-1', 'sub-counts']);
+  it('refreshes both expanded lists and their common batch after a move', () => {
+    const f = fixture();
+    f.dispatch('updated', {
+      parentId: 'second',
+      changes: { parentId: { previous: 'first', current: 'second' } },
+    });
+    f.expectInvalidated(list, archived, first, second, batch);
   });
 
-  // Real cache state and the shared dispatcher exercise matching without mounting the Board.
-  it.each(['created', 'updated', 'deleted'])(
-    'invalidates only the selected project and affected parent caches for %s events',
-    (type) => {
-      const queryClient = createQueryClient();
-      const registry = createBoardInvalidationRegistry({
-        projectId: 'project-1',
-        parentFilter: 'root-1',
-      });
+  it('preserves counts for a title-only event and rechecks the selected parent on partial events', () => {
+    const f = fixture();
+    f.dispatch('updated', { parentId: null, changes: { title: { current: 'New' } } });
+    f.expectInvalidated(list, archived, first);
+  });
 
-      const selectedProjectKey = boardCacheKeys.project('project-1');
-      const otherProjectKey = boardCacheKeys.project('project-2');
-      const selectedParentKey = boardCacheKeys.children('root-1');
-      const otherParentKey = boardCacheKeys.children('root-2');
-      const selectedCountKey = boardCacheKeys.subCounts('root-1');
-      const otherCountKey = boardCacheKeys.subCounts('root-2');
-      [
-        selectedProjectKey,
-        otherProjectKey,
-        selectedParentKey,
-        otherParentKey,
-        selectedCountKey,
-        otherCountKey,
-      ].forEach((key) => seedQuery(queryClient, key));
+  it('refreshes all project lists and counts on a replica apply', () => {
+    const f = fixture();
+    f.dispatch('remote-synced', { projectId: 'project' });
+    f.expectInvalidated(list, archived, first, second, batch);
+  });
 
-      dispatchEpicEvent(
-        queryClient,
-        registry,
-        { epic: { parentId: 'root-1' }, parentId: 'root-2' },
-        'project/project-1/epics',
-        type,
-      );
-
-      expect(isInvalidated(queryClient, selectedProjectKey)).toBe(true);
-      expect(isInvalidated(queryClient, selectedCountKey)).toBe(true);
-      expect(isInvalidated(queryClient, selectedParentKey)).toBe(true);
-      expect(isInvalidated(queryClient, otherProjectKey)).toBe(false);
-      expect(isInvalidated(queryClient, otherParentKey)).toBe(false);
-      expect(isInvalidated(queryClient, otherCountKey)).toBe(false);
-    },
-  );
-
-  it('invalidates the selected project, every sub-count and the selected parent on synced', () => {
-    const queryClient = createQueryClient();
-    const registry = createBoardInvalidationRegistry({
-      projectId: 'project-1',
-      parentFilter: 'root-1',
-    });
-    const selectedProjectKey = boardCacheKeys.project('project-1');
-    const otherProjectKey = boardCacheKeys.project('project-2');
-    const selectedParentKey = boardCacheKeys.children('root-1');
-    const anyCountKey = boardCacheKeys.subCounts('root-9');
-    [selectedProjectKey, otherProjectKey, selectedParentKey, anyCountKey].forEach((key) =>
-      seedQuery(queryClient, key),
-    );
-
-    dispatchEpicEvent(
-      queryClient,
-      registry,
-      { projectId: 'project-1' },
-      'project/project-1/epics',
-      'remote-synced',
-    );
-
-    expect(isInvalidated(queryClient, selectedProjectKey)).toBe(true);
-    expect(isInvalidated(queryClient, selectedParentKey)).toBe(true);
-    expect(isInvalidated(queryClient, anyCountKey)).toBe(true);
-    expect(isInvalidated(queryClient, otherProjectKey)).toBe(false);
+  it('includes the roster on track removal', () => {
+    const f = fixture();
+    f.dispatch('track.removed', { trackId: 'track' }, 'project/project/state');
+    f.expectInvalidated(list, archived, first, second, batch, ...roster);
   });
 
   it.each([
-    ['project/project-2/epics', 'updated'],
-    ['project/project-1/epics/extra', 'updated'],
-    ['project/project-1/agents', 'updated'],
-    ['project/project-1/epics', 'archived'],
-  ])('leaves selected caches untouched for rejected %s %s events', (topic, type) => {
-    const queryClient = createQueryClient();
-    const registry = createBoardInvalidationRegistry({
-      projectId: 'project-1',
-      parentFilter: 'root-1',
-    });
-    const selectedKeys = [
-      boardCacheKeys.project('project-1'),
-      boardCacheKeys.children('root-1'),
-      boardCacheKeys.subCounts('root-1'),
-    ];
-    selectedKeys.forEach((key) => seedQuery(queryClient, key));
-
-    dispatchEpicEvent(queryClient, registry, { parentId: 'root-1' }, topic, type);
-
-    selectedKeys.forEach((key) => {
-      expect(queryClient.getQueryState(key)).toMatchObject({ isInvalidated: false });
-    });
+    ['project/other/epics', 'updated'],
+    ['project/project/epics/extra', 'updated'],
+    ['project/project/agents', 'updated'],
+    ['project/project/epics', 'archived'],
+  ])('ignores unrelated %s %s events', (topic, type) => {
+    const f = fixture();
+    f.dispatch(type, { parentId: 'first' }, topic);
+    f.expectInvalidated();
   });
 
-  it('invalidates both sides of a parent move and falls back to the selected parent when unknown', () => {
-    const queryClient = createQueryClient();
-    const registry = createBoardInvalidationRegistry({
-      projectId: 'project-1',
-      parentFilter: 'root-1',
-    });
-    const oldCountKey = boardCacheKeys.subCounts('root-1');
-    const newCountKey = boardCacheKeys.subCounts('root-2');
-    const selectedParentKey = boardCacheKeys.children('root-1');
-    seedQuery(queryClient, oldCountKey);
-    seedQuery(queryClient, newCountKey);
-    seedQuery(queryClient, selectedParentKey);
-
-    dispatchEpicEvent(queryClient, registry, {
-      parentId: 'root-2',
-      changes: { parentId: { previous: 'root-1', current: 'root-2' } },
-    });
-
-    expect(isInvalidated(queryClient, oldCountKey)).toBe(true);
-    expect(isInvalidated(queryClient, newCountKey)).toBe(true);
-    expect(isInvalidated(queryClient, selectedParentKey)).toBe(true);
-
-    const unknownParentClient = createQueryClient();
-    const unknownParentRegistry = createBoardInvalidationRegistry({
-      projectId: 'project-1',
-      parentFilter: 'root-1',
-    });
-    const unknownParentChildren = boardCacheKeys.children('root-1');
-    const unrelatedCount = boardCacheKeys.subCounts('root-9');
-    seedQuery(unknownParentClient, unknownParentChildren);
-    seedQuery(unknownParentClient, unrelatedCount);
-
-    dispatchEpicEvent(unknownParentClient, unknownParentRegistry, {});
-
-    expect(isInvalidated(unknownParentClient, unknownParentChildren)).toBe(true);
-    expect(isInvalidated(unknownParentClient, unrelatedCount)).toBe(false);
-  });
-
-  it('keeps each registry bound to the scope captured at construction', () => {
-    const queryClient = createQueryClient();
-    const firstRegistry = createBoardInvalidationRegistry({
-      projectId: 'project-1',
-      parentFilter: 'root-1',
-    });
-    createBoardInvalidationRegistry({ projectId: 'project-2', parentFilter: 'root-2' });
-    const firstProjectKey = boardCacheKeys.project('project-1');
-    const secondProjectKey = boardCacheKeys.project('project-2');
-    const firstParentKey = boardCacheKeys.children('root-1');
-    const secondParentKey = boardCacheKeys.children('root-2');
-    seedQuery(queryClient, firstProjectKey);
-    seedQuery(queryClient, secondProjectKey);
-    seedQuery(queryClient, firstParentKey);
-    seedQuery(queryClient, secondParentKey);
-
-    dispatchEpicEvent(queryClient, firstRegistry, { parentId: 'root-1' });
-
-    expect(isInvalidated(queryClient, firstProjectKey)).toBe(true);
-    expect(isInvalidated(queryClient, firstParentKey)).toBe(true);
-    expect(isInvalidated(queryClient, secondProjectKey)).toBe(false);
-    expect(isInvalidated(queryClient, secondParentKey)).toBe(false);
-  });
-
-  it('refreshes the selected project, all cached sub-counts, and selected parent in order', () => {
-    const queryClient = createQueryClient();
-    const selectedProjectKey = boardCacheKeys.list('project-1', 'active');
-    const selectedArchivedKey = boardCacheKeys.list('project-1', 'archived');
-    const otherProjectKey = boardCacheKeys.list('project-2', 'active');
-    const selectedParentKey = boardCacheKeys.children('root-1');
-    const otherParentKey = boardCacheKeys.children('root-2');
-    const selectedCountKey = boardCacheKeys.subCounts('root-1');
-    const otherCountKey = boardCacheKeys.subCounts('root-9');
-    [
-      selectedProjectKey,
-      selectedArchivedKey,
-      otherProjectKey,
-      selectedParentKey,
-      otherParentKey,
-      selectedCountKey,
-      otherCountKey,
-    ].forEach((key) => seedQuery(queryClient, key));
-    const invalidate = jest.spyOn(queryClient, 'invalidateQueries');
-
-    refreshBoardCache(queryClient, { projectId: 'project-1', parentFilter: 'root-1' });
-
-    expect(invalidate).toHaveBeenCalledTimes(3);
-    expect(invalidate.mock.calls[0][0]).toEqual({ queryKey: ['epics', 'project-1'] });
-    expect(invalidate.mock.calls[1][0]).toEqual({ predicate: expect.any(Function) });
-    expect(invalidate.mock.calls[2][0]).toEqual({ queryKey: ['epics', 'parent', 'root-1'] });
-    expect(isInvalidated(queryClient, selectedProjectKey)).toBe(true);
-    expect(isInvalidated(queryClient, selectedArchivedKey)).toBe(true);
-    expect(isInvalidated(queryClient, otherProjectKey)).toBe(false);
-    expect(isInvalidated(queryClient, selectedParentKey)).toBe(true);
-    expect(isInvalidated(queryClient, otherParentKey)).toBe(false);
-    expect(isInvalidated(queryClient, selectedCountKey)).toBe(true);
-    expect(isInvalidated(queryClient, otherCountKey)).toBe(true);
-  });
-
-  it('does nothing when no project is selected', () => {
-    const queryClient = createQueryClient();
-    const projectKey = boardCacheKeys.list(null, 'active');
-    const parentKey = boardCacheKeys.children('root-1');
-    seedQuery(queryClient, projectKey);
-    seedQuery(queryClient, parentKey);
-    const invalidate = jest.spyOn(queryClient, 'invalidateQueries');
-
-    expect(
-      refreshBoardCache(queryClient, { projectId: null, parentFilter: 'root-1' }),
-    ).toBeUndefined();
-    expect(
-      refreshBoardCache(queryClient, { projectId: undefined, parentFilter: undefined }),
-    ).toBeUndefined();
-
-    expect(invalidate).not.toHaveBeenCalled();
-    expect(isInvalidated(queryClient, projectKey)).toBe(false);
-    expect(isInvalidated(queryClient, parentKey)).toBe(false);
-    expect(createBoardInvalidationRegistry({ projectId: null, parentFilter: 'root-1' })).toEqual(
-      [],
+  it('binds a registry to the backend and project captured at construction', () => {
+    const f = fixture();
+    const registry = createBoardInvalidationRegistry({ projectId: 'project', backend: 'remote' });
+    dispatchRealtimeEnvelope(
+      { topic: 'project/project/epics', type: 'updated', payload: { parentId: 'first' }, ts: '' },
+      registry,
+      f.client,
     );
+    f.expectInvalidated(other[1], other[2], other[5]);
+  });
+
+  it('refreshes independent draft lookups only in the owning project and backend', async () => {
+    const f = fixture();
+    const selected = keys.draftParent('project', 'home', 'track', 1, 'b');
+    const remote = keys.draftParent('project', 'remote', 'track', 1, 'b');
+    const foreign = keys.draftParent('other', 'home', 'track', 1, 'b');
+    for (const key of [selected, remote, foreign]) f.client.setQueryData(key, {});
+    f.dispatch('updated', { epicId: 'b', parentId: null });
+    expect(f.client.getQueryState(selected)?.isInvalidated).toBe(true);
+    expect(f.client.getQueryState(remote)?.isInvalidated).toBe(false);
+    expect(f.client.getQueryState(foreign)?.isInvalidated).toBe(false);
+  });
+
+  it('does nothing without a project', async () => {
+    const f = fixture();
+    await refreshBoardCache(f.client, { projectId: null });
+    expect(createBoardInvalidationRegistry({ projectId: undefined })).toEqual([]);
+    f.expectInvalidated();
   });
 });

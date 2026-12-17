@@ -147,9 +147,9 @@ describe('AgentLifecycleService', () => {
 
     await failure;
     expect(readSettingValue(sqlite, 'independent')).toBe(JSON.stringify('saved'));
-    expect((await storage.listAgents(input.projectId)).items.map(({ id }) => id).sort()).toEqual(
-      [lead.id, member.id].sort(),
-    );
+    expect(
+      (await storage.listAgents(input.projectId, 'main')).items.map(({ id }) => id).sort(),
+    ).toEqual([lead.id, member.id].sort());
     expect((await teams.getTeam(team.id))?.members.map(({ agentId }) => agentId).sort()).toEqual(
       [lead.id, member.id].sort(),
     );
@@ -188,6 +188,7 @@ describe('AgentLifecycleService', () => {
           agentId: target.id,
           agentName: target.name,
           projectId: input.projectId,
+          trackId: null,
           actor: null,
           teamId: surviving.id,
           teamName: 'Current Name',

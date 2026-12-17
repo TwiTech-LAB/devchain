@@ -286,6 +286,9 @@ describe('ProjectsTable', () => {
     expect(screen.getByText('v1.0.0')).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('Search projects'), { target: { value: 'next' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Workspace' }));
+    expect(readyModel.openCreateWorkspace).toHaveBeenCalledTimes(1);
+    expect(readyModel.openCreate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Create Project' }));
     fireEvent.click(screen.getByText('Project One'));
     fireEvent.click(screen.getByRole('button', { name: 'Configure Project One' }));

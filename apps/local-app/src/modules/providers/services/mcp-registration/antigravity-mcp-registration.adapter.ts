@@ -6,6 +6,7 @@ import type { Provider } from '../../../storage/models/domain.models';
 import { createLogger } from '../../../../common/logging/logger';
 import { ProviderAdapterFactory } from '../../adapters/provider-adapter.factory';
 import { isGlobalMcpConfigCapable } from '../../adapters/capabilities';
+import { installRelay, listWithSessionRelay, shouldUseSessionRelay } from './session-mcp-relay';
 import type {
   McpRegistrationAdapter,
   McpCommandResult,
@@ -78,7 +79,11 @@ export class AntigravityMcpRegistrationAdapter implements McpRegistrationAdapter
 
     const entry = provAdapter.buildGlobalMcpServerEntry(options);
     const mcpServers = (config.mcpServers as Record<string, unknown>) ?? {};
-    mcpServers[entry.key] = entry.value;
+    mcpServers[entry.key] =
+      entry.key === 'devchain' &&
+      shouldUseSessionRelay(mcpServers[entry.key], execOptions?.requireSessionRelay)
+        ? await installRelay(options.endpoint)
+        : entry.value;
     config.mcpServers = mcpServers;
 
     await this.writeConfig(file, config);
@@ -104,7 +109,13 @@ export class AntigravityMcpRegistrationAdapter implements McpRegistrationAdapter
     }
     // An empty/absent config means "no servers configured" — re-serialize the
     // normalized object so the capability parses a consistent shape.
-    const entries = provAdapter.parseGlobalMcpConfig(JSON.stringify(read.config));
+    const servers = read.config.mcpServers;
+    const entry = isPlainRecord(servers) ? servers.devchain : undefined;
+    const entries = await listWithSessionRelay(
+      provAdapter.parseGlobalMcpConfig(JSON.stringify(read.config)),
+      entry,
+      execOptions?.requireSessionRelay,
+    );
     return {
       success: true,
       message: `Read ${entries.length} MCP entry(ies) from ${read.file.label}`,

@@ -13,6 +13,8 @@ import type {
 import type { PricingServiceInterface } from '../services/pricing.interface';
 import type { TailDescriptor } from '../adapters/session-reader-adapter.interface';
 import { estimateMessageTokens } from '../adapters/utils/estimate-content-tokens';
+import { applyTurnSteps, normalizeLabel, toolActivityTitle } from '../adapters/utils/turn-steps';
+import type { TurnStep } from '../adapters/utils/turn-steps';
 import { lastCompleteLineEnd, noLines } from './bounded-line-read';
 
 const logger = createLogger('CodexJsonlParser');
@@ -52,6 +54,77 @@ interface RawContentItem {
   text?: string;
 }
 
+interface CodexActivity {
+  title: string;
+  isHeading: boolean;
+}
+
+// Only the public, bold status heading is eligible. A summary body, commentary,
+// raw reasoning and command arguments must never become presence text.
+function activityHeading(summary: unknown): string | undefined {
+  if (!Array.isArray(summary)) return;
+  for (let i = summary.length - 1; i >= 0; i--) {
+    const part = summary[i];
+    if (part?.type !== 'summary_text' || typeof part.text !== 'string') continue;
+    const match = /^\*\*([^*\r\n]+)\*\*[ \t]*(?:<!-- -->)?(?:\r?\n|$)/u.exec(part.text.trim());
+    if (match) {
+      const title = normalizeLabel(match[1]);
+      if (title) return title;
+    }
+  }
+}
+
+// Run on the normal read and the existing prefix scan. A status-only append
+// must be visible even when it adds no message or tool to the transcript.
+function nextActivity(
+  previous: CodexActivity | undefined,
+  entry: RawRolloutLine,
+): CodexActivity | undefined {
+  const payload = entry.payload;
+  if (!payload) return previous;
+  const kind = payload.type;
+  if (entry.type === 'event_msg') {
+    if (
+      kind === 'task_started' ||
+      kind === 'turn_started' ||
+      (typeof kind === 'string' && CODEX_TURN_END_EVENTS.has(kind))
+    ) {
+      return undefined;
+    }
+    if (previous?.isHeading || kind !== 'item_completed') return previous;
+    const item = payload.item as { type?: string; parsed_cmd?: { type?: string }[] } | undefined;
+    switch (item?.type) {
+      case 'CommandExecution': {
+        const command = Array.isArray(item.parsed_cmd) ? item.parsed_cmd.at(-1)?.type : undefined;
+        const name =
+          command === 'read' || command === 'search' || command === 'list_files'
+            ? command
+            : 'shell';
+        return { title: toolActivityTitle(name), isHeading: false };
+      }
+      case 'FileChange':
+        return { title: toolActivityTitle('edit'), isHeading: false };
+      case 'McpToolCall':
+        return { title: 'Using a tool', isHeading: false };
+    }
+  }
+  if (entry.type !== 'response_item') return previous;
+  if (kind === 'message' && payload.role === 'user') return undefined;
+  if (kind === 'reasoning') {
+    const title = activityHeading(payload.summary);
+    return title ? { title, isHeading: true } : previous;
+  }
+  if (previous?.isHeading) return previous;
+  if (kind === 'local_shell_call' || kind === 'web_search_call') {
+    return { title: toolActivityTitle(kind), isHeading: false };
+  }
+  if (kind === 'function_call' || kind === 'custom_tool_call') {
+    const name = typeof payload.name === 'string' && !payload.namespace ? payload.name : '';
+    return { title: toolActivityTitle(name), isHeading: false };
+  }
+  return previous;
+}
+
 /**
  * Cumulative token/turn state at a byte offset. Built by scanning the prefix
  * ({@link readTokenSnapshotBeforeOffset}) OR carried forward as the end state of the previous
@@ -59,6 +132,7 @@ interface RawContentItem {
  * The two are deep-equal only when the offset is a line boundary (guaranteed by the cache).
  */
 export interface TokenSnapshot {
+  activity?: CodexActivity;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -113,6 +187,7 @@ export interface CodexParseResult {
   firstMessageTimestamp?: number;
   lastMessageTimestamp?: number;
   visibleContextTokensMerge: number;
+  recentSteps?: TurnStep[];
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +267,8 @@ export async function parseCodexJsonl(
           lastTurnComplete: true,
           openTurns: 0,
         };
+
+  let activity = baselineSnapshot.activity;
 
   // Session metadata
   let sessionId: string | undefined;
@@ -274,6 +351,7 @@ export async function parseCodexJsonl(
   // (its descriptor + timestamp), tracked in pushMessage even when messages are not retained.
   let firstMessageTimestamp: Date | undefined;
   let lastMessage: UnifiedMessage | undefined;
+  let recentSteps: TurnStep[] | undefined = retainMessages ? undefined : [];
 
   // Warning accumulation
   let oversizedLineCount = 0;
@@ -302,6 +380,8 @@ export async function parseCodexJsonl(
     messageCount++;
     lastMessageId = message.id;
     if (retainMessages) messages.push(message);
+    // Every assistant buffer reaches here when it flushes, so this sees each tool call once.
+    if (recentSteps) recentSteps = applyTurnSteps(recentSteps, [message], 'codex');
     // Lane seed: first/last POSITIONAL message. Later tool-result folds mutate this object in
     // place (content grows) but never change its timestamp, so the descriptor stays valid.
     if (!firstMessageTimestamp) firstMessageTimestamp = message.timestamp;
@@ -405,6 +485,16 @@ export async function parseCodexJsonl(
     return assistantBuffer;
   }
 
+  function addToolCall(buffer: AssistantBuffer, call: UnifiedToolCall): void {
+    buffer.content.push({
+      type: 'tool_call',
+      toolCallId: call.id,
+      toolName: call.name,
+      input: call.input,
+    });
+    buffer.toolCalls.push(call);
+  }
+
   function trackTimestamp(ts: Date): void {
     if (!firstTimestamp || ts < firstTimestamp) firstTimestamp = ts;
     if (!lastTimestamp || ts > lastTimestamp) lastTimestamp = ts;
@@ -438,7 +528,7 @@ export async function parseCodexJsonl(
 
       if (lineBytes > MAX_LINE_BYTES) {
         logger.warn(
-          { filePath, lineBytes, byteOffset: bytesRead - lineBytes, snippet: line.slice(0, 200) },
+          { filePath, lineBytes, byteOffset: bytesRead - lineBytes },
           'Skipping oversized JSONL line (>10MB)',
         );
         oversizedLineCount++;
@@ -455,6 +545,7 @@ export async function parseCodexJsonl(
 
       if (!entry.type) continue;
 
+      activity = nextActivity(activity, entry);
       const ts = entry.timestamp ? new Date(entry.timestamp) : new Date();
       trackTimestamp(ts);
       const payload = entry.payload ?? {};
@@ -540,9 +631,11 @@ export async function parseCodexJsonl(
             case 'reasoning': {
               flushPendingToolResults(ts);
               const buf = ensureAssistantBuffer(ts);
-              const summaryItems = (payload.summary as RawContentItem[] | undefined) ?? [];
+              const summaryItems: RawContentItem[] = Array.isArray(payload.summary)
+                ? payload.summary
+                : [];
               const thinkingText = summaryItems
-                .filter((s) => s.type === 'summary_text' && s.text)
+                .filter((s) => s?.type === 'summary_text' && typeof s.text === 'string' && s.text)
                 .map((s) => s.text!)
                 .join('\n');
 
@@ -567,15 +660,11 @@ export async function parseCodexJsonl(
               }
 
               if (callId && name) {
-                buf.content.push({
-                  type: 'tool_call',
-                  toolCallId: callId,
-                  toolName: name,
-                  input,
-                });
-                buf.toolCalls.push({
+                const namespace = payload.namespace;
+                addToolCall(buf, {
                   id: callId,
                   name,
+                  ...(typeof namespace === 'string' ? { namespace } : {}),
                   input,
                   isTask: false,
                 });
@@ -595,18 +684,7 @@ export async function parseCodexJsonl(
               const input = { command: cmdStr };
 
               if (callId) {
-                buf.content.push({
-                  type: 'tool_call',
-                  toolCallId: callId,
-                  toolName: name,
-                  input,
-                });
-                buf.toolCalls.push({
-                  id: callId,
-                  name,
-                  input,
-                  isTask: false,
-                });
+                addToolCall(buf, { id: callId, name, input, isTask: false });
               }
               break;
             }
@@ -637,7 +715,7 @@ export async function parseCodexJsonl(
               break;
             }
 
-            // web_search_call, custom_tool_call, ghost_snapshot etc — skip for now
+            // Custom and web tools affect presence only. Keep their inputs out of messages.
             default:
               break;
           }
@@ -855,6 +933,7 @@ export async function parseCodexJsonl(
   // End-of-parse cumulative state, deep-equal to readTokenSnapshotBeforeOffset(bytesRead) for a
   // line-boundary offset. Carried forward as the next append's baseline.
   const endTokenSnapshot: TokenSnapshot = {
+    activity,
     inputTokens: totalInput,
     outputTokens: totalOutput,
     cacheReadTokens: totalCacheRead,
@@ -889,6 +968,7 @@ export async function parseCodexJsonl(
     firstMessageTimestamp: firstMessageTimestamp?.getTime(),
     lastMessageTimestamp: lastMessage?.timestamp.getTime(),
     visibleContextTokensMerge,
+    recentSteps,
   };
 }
 
@@ -932,7 +1012,7 @@ async function readTokenSnapshotBeforeOffset(
       const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
       if (lineBytes > MAX_LINE_BYTES) {
         logger.warn(
-          { filePath, lineBytes, snippet: line.slice(0, 200) },
+          { filePath, lineBytes },
           'Skipping oversized JSONL line in snapshot read (>10MB)',
         );
         continue;
@@ -945,6 +1025,7 @@ async function readTokenSnapshotBeforeOffset(
         continue;
       }
 
+      snapshot.activity = nextActivity(snapshot.activity, entry);
       if (entry.type === 'turn_context') {
         const model = (entry.payload?.model as string | undefined) ?? '';
         if (model) {

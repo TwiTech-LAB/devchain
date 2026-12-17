@@ -17,10 +17,8 @@ export interface IngestPayload {
   /** Reserved; intentionally unused. */
   recipientHints: never[];
   /**
-   * Event-time recipient routing kids (deduplicated). Present ONLY on multi-workspace
-   * project events with at least one authorized paired device; absent means the event
-   * is account-wide (single-workspace mode). Frozen at enqueue — later grant changes
-   * never rewrite it.
+   * Event-time recipient routing kids (deduplicated) for targeted notifications.
+   * Absent means account-wide delivery. Later grant changes never rewrite enqueued targets.
    */
   recipientDeviceKids?: string[];
   occurredAt: string;
@@ -44,8 +42,11 @@ type AllowlistedEvent =
 
 /** Caller-supplied context that isn't on the event payload itself. */
 export interface MapToIngestOptions {
-  /** Bridge instance id (from the tunnel `ready` frame), for AUQ gating/deep-link. */
+  /** Bridge instance id from the tunnel `ready` frame. */
   instanceId?: string | null;
+  /** Session events only: scope resolved from the session row. */
+  projectId?: string;
+  trackId?: string | null;
 }
 
 @Injectable()
@@ -54,25 +55,56 @@ export class EventMapperService {
     sourceEventId: string,
     forwardingUserId: string,
   ): IngestPayload {
-    return {
-      source: 'workflow',
+    return this.accountLevelNotice(
       sourceEventId,
-      sourceEventType: 'claude.hooks.ask_user_question.pending',
       forwardingUserId,
-      recipientMode: 'self',
-      recipientHints: [],
-      occurredAt: new Date().toISOString(),
-      payload: { accountLevel: true },
-      projectId: null,
-      orgId: null,
-    };
+      'claude.hooks.ask_user_question.pending',
+      { accountLevel: true },
+    );
   }
 
   /** Account-level Vault request notice for multi-workspace mode: no project, no ids. */
   mapToGenericVaultRequestNotice(sourceEventId: string, forwardingUserId: string): IngestPayload {
+    return this.accountLevelNotice(sourceEventId, forwardingUserId, 'vault.request.pending', {
+      accountLevel: true,
+    });
+  }
+
+  mapToOperatorHelperNotice(
+    sourceEventId: string,
+    forwardingUserId: string,
+    instanceId: string | null,
+    recipientDeviceKids: string[],
+  ): IngestPayload {
     return {
-      ...this.mapToGenericAskUserQuestionNotice(sourceEventId, forwardingUserId),
-      sourceEventType: 'vault.request.pending',
+      ...this.accountLevelNotice(
+        sourceEventId,
+        forwardingUserId,
+        'operator.helper.pending',
+        instanceId === null ? {} : { instanceId },
+      ),
+      recipientDeviceKids,
+    };
+  }
+
+  /** The envelope of a notice for the whole account: no project, self-targeted. */
+  private accountLevelNotice(
+    sourceEventId: string,
+    forwardingUserId: string,
+    sourceEventType: string,
+    payload: Record<string, unknown>,
+  ): IngestPayload {
+    return {
+      source: 'workflow',
+      sourceEventId,
+      sourceEventType,
+      forwardingUserId,
+      recipientMode: 'self',
+      recipientHints: [],
+      occurredAt: new Date().toISOString(),
+      payload,
+      projectId: null,
+      orgId: null,
     };
   }
 
@@ -82,7 +114,7 @@ export class EventMapperService {
     forwardingUserId: string,
     options?: MapToIngestOptions,
   ): IngestPayload {
-    const projectId = this.extractProjectId(event);
+    const projectId = this.extractProjectId(event, options);
 
     return {
       source: 'workflow',
@@ -109,32 +141,35 @@ export class EventMapperService {
     event: AllowlistedEvent,
     options?: MapToIngestOptions,
   ): Record<string, unknown> {
+    let projected: Record<string, unknown>;
     if (event.name === 'claude.hooks.ask_user_question.pending') {
       const p = event.payload;
-      return {
+      projected = {
         sessionId: p.sessionId,
         agentId: p.agentId,
         toolUseId: p.toolUseId,
         projectId: p.projectId,
         claudeSessionId: p.claudeSessionId,
-        ...(options?.instanceId ? { instanceId: options.instanceId } : {}),
       };
-    }
-    if (event.name === 'vault.request.pending') {
+    } else if (event.name === 'vault.request.pending') {
       // Identifiers only: the entry name and the agent's reason stay off the push pipeline.
       const p = event.payload;
-      return {
+      projected = {
         requestId: p.requestId,
         projectId: p.projectId,
         sessionId: p.sessionId,
         agentId: p.agentId,
-        ...(options?.instanceId ? { instanceId: options.instanceId } : {}),
       };
+    } else if (event.name === 'session.crashed' || event.name === 'session.stopped') {
+      projected = { ...event.payload, trackId: options?.trackId ?? null };
+    } else {
+      projected = event.payload as unknown as Record<string, unknown>;
     }
-    return event.payload as unknown as Record<string, unknown>;
+    // Every forwarded event names its instance, so a notification link opens that instance.
+    return options?.instanceId ? { ...projected, instanceId: options.instanceId } : projected;
   }
 
-  private extractProjectId(event: AllowlistedEvent): string | null {
+  private extractProjectId(event: AllowlistedEvent, options?: MapToIngestOptions): string | null {
     switch (event.name) {
       case 'epic.created':
       case 'epic.updated':
@@ -146,7 +181,7 @@ export class EventMapperService {
         return event.payload.projectId;
       case 'session.crashed':
       case 'session.stopped':
-        return null;
+        return options?.projectId ?? null;
     }
   }
 }

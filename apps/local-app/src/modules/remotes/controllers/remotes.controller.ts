@@ -1,3 +1,4 @@
+import { operatorProjectFilter } from '../../../common/http/operator-request';
 import { RemoteFileSyncService } from '../sync/remote-file-sync.service';
 import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
 import type { FileSyncFailedCounts } from '../sync/remote-file-sync.dto';
@@ -11,7 +12,9 @@ import {
   Param,
   Patch,
   Post,
+  Query,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
 import { getEnvConfig } from '../../../common/config/env.config';
@@ -75,9 +78,22 @@ export class RemotesController {
   ) {}
 
   @Get()
-  async listRemotes(): Promise<ListResult<RemoteListItemDto>> {
+  @ApiContract({
+    id: 'remotes.list',
+    summary: 'List registered VMs and their last known health, versions, and operation status.',
+    effect: 'read',
+    routing: 'home',
+    query: z.object({ limit: z.string().optional(), offset: z.string().optional() }),
+  })
+  async listRemotes(
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+  ): Promise<ListResult<RemoteListItemDto>> {
     logger.info('GET /api/remotes');
-    const result = await this.storage.listRemotes();
+    const result = await this.storage.listRemotes({
+      limit: limit === undefined ? undefined : Number(limit),
+      offset: offset === undefined ? undefined : Number(offset),
+    });
     return {
       ...result,
       items: await Promise.all(result.items.map((remote) => this.withHealth(remote))),
@@ -85,6 +101,12 @@ export class RemotesController {
   }
 
   @Get('bindings')
+  @ApiContract({
+    id: 'remotes.list-bindings',
+    summary: 'List project bindings with file sync and Git recovery status.',
+    effect: 'read',
+    routing: 'home',
+  })
   async listBindings(): Promise<{
     items: (RemoteProjectBinding & {
       fileSyncWarning?: string;
@@ -94,7 +116,9 @@ export class RemotesController {
     })[];
   }> {
     logger.info('GET /api/remotes/bindings');
-    const items = await this.storage.listRemoteProjectBindings();
+    const allowed = operatorProjectFilter('remotes.list-bindings');
+    const bindings = await this.storage.listRemoteProjectBindings();
+    const items = allowed ? bindings.filter((row) => allowed.has(row.projectId)) : bindings;
     const recoveryWarnings = this.gitRecovery.bindingWarnings(items);
     return {
       items: items.map((binding) => {
@@ -121,6 +145,12 @@ export class RemotesController {
    * `changes` call can legitimately wait up to REPLICA_TIMEOUT_MS.
    */
   @Post('bindings/:projectId/pull')
+  @ApiContract({
+    id: 'remotes.pull-binding',
+    summary: 'Refresh the home project mirror from its connected VM.',
+    effect: 'write',
+    routing: 'home',
+  })
   @HttpCode(200)
   async pullBinding(@Param('projectId') projectId: string): Promise<void> {
     logger.info({ projectId }, 'POST /api/remotes/bindings/:projectId/pull');
@@ -128,6 +158,12 @@ export class RemotesController {
   }
 
   @Get(':id/stats/history')
+  @ApiContract({
+    id: 'remotes.get-stats-history',
+    summary: 'Read recent resource usage samples for a registered VM.',
+    effect: 'read',
+    routing: 'home',
+  })
   async getStatsHistory(@Param('id') id: string): Promise<RemoteStatsHistoryDto> {
     logger.info({ remoteId: id }, 'GET /api/remotes/:id/stats/history');
     const remoteId = UuidSchema.parse(id);
@@ -141,6 +177,14 @@ export class RemotesController {
   }
 
   @Post()
+  @ApiContract({
+    id: 'remotes.register',
+    summary: 'Register an existing VM address using its verified certificate fingerprint.',
+    effect: 'write',
+    routing: 'home',
+    body: CreateRemoteSchema,
+    secrets: { request: ['apiKey'] },
+  })
   createRemote(@Body() body: unknown): Promise<Remote> {
     logger.info('POST /api/remotes');
     const data = CreateRemoteSchema.parse(body);
@@ -155,6 +199,13 @@ export class RemotesController {
   }
 
   @Patch(':id')
+  @ApiContract({
+    id: 'remotes.rename',
+    summary: 'Rename a registered VM in DevChain.',
+    effect: 'write',
+    routing: 'home',
+    body: UpdateRemoteNameSchema,
+  })
   updateRemoteName(@Param('id') id: string, @Body() body: unknown): Promise<Remote> {
     logger.info({ remoteId: id }, 'PATCH /api/remotes/:id');
     const remoteId = UuidSchema.parse(id);
@@ -163,6 +214,12 @@ export class RemotesController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'remotes.delete',
+    summary: 'Remove a VM registration from DevChain. The VM stays running if it was running.',
+    effect: 'destructive',
+    routing: 'home',
+  })
   async deleteRemote(@Param('id') id: string): Promise<void> {
     logger.info({ remoteId: id }, 'DELETE /api/remotes/:id');
     const remoteId = UuidSchema.parse(id);

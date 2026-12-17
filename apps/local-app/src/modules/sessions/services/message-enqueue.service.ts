@@ -1,3 +1,4 @@
+import type { AssignmentIdentity } from './message-pool.types';
 import { Injectable } from '@nestjs/common';
 import {
   SessionsMessagePoolService,
@@ -7,6 +8,7 @@ import {
 } from './sessions-message-pool.service';
 
 export interface PoolMessage {
+  readonly assignment?: AssignmentIdentity;
   readonly agentId: string;
   readonly text: string;
   readonly source: string;
@@ -68,6 +70,7 @@ export class MessageEnqueueService {
         preKeys: message.preKeys ? [...message.preKeys] : undefined,
         preDelayMs: message.preDelayMs,
         senderAgentId: message.senderAgentId,
+        assignment: message.assignment,
         deliveryMode: message.deliveryMode,
         immediate: message.immediate,
         commandGuard: message.commandGuard,

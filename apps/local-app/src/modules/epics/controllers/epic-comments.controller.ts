@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Inject, Param, Post, Query } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import {
   STORAGE_SERVICE,
@@ -25,6 +26,13 @@ export class EpicCommentsController {
   ) {}
 
   @Get('epics/:id/comments')
+  @ApiContract({
+    id: 'comments.list',
+    summary: 'List comments on an epic.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({ limit: z.string().optional(), offset: z.string().optional() }),
+  })
   async listEpicComments(
     @Param('id') id: string,
     @Query('limit') limit?: string,
@@ -36,6 +44,13 @@ export class EpicCommentsController {
   }
 
   @Post('epics/:id/comments')
+  @ApiContract({
+    id: 'comments.create',
+    summary: 'Add a comment to an epic.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateEpicCommentSchema,
+  })
   async createEpicComment(@Param('id') id: string, @Body() body: unknown): Promise<EpicComment> {
     logger.info({ id }, 'POST /api/epics/:id/comments');
     const parsed = CreateEpicCommentSchema.parse(body);
@@ -43,6 +58,12 @@ export class EpicCommentsController {
   }
 
   @Delete('comments/:id')
+  @ApiContract({
+    id: 'comments.delete',
+    summary: 'Delete an epic comment.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteEpicComment(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/comments/:id');
     await this.epicsService.deleteEpicCommentById(id);

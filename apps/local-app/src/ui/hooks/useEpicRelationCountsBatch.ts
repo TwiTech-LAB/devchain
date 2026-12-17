@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { replaceEqualDeep, useQuery } from '@tanstack/react-query';
+import { boardBatchOptions, useBoardBadges, type BoardBatchOptions } from './board/useBoardBadges';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { epicRelationQueryKeys } from '@/ui/lib/epic-relations';
 
@@ -73,14 +74,13 @@ function parseDirectionalCounts(item: BatchRelationCountsItem): DirectionalRelat
  * query key); a disabled caller (passed `enabled: false`) issues no request,
  * keys under the disabled cache scope, and never sees active-scope cached data
  * through any returned field. Disabled or empty contexts return a stable empty
- * map, and a failed read leaves the map empty: relation badges are decoration,
- * never a Board blocker.
+ * map. The Board retains overlapping records during a failed refresh.
  */
 const EMPTY_COUNTS: EpicRelationCountsMap = new Map<string, EpicRelationCounts>();
 
 export function useEpicRelationCountsBatch(
   epicIds: readonly string[],
-  { enabled = true }: { enabled?: boolean } = {},
+  { enabled = true, board }: BoardBatchOptions = {},
 ): { counts: EpicRelationCountsMap; query: ReturnType<typeof useQuery> } {
   const apiFetch = useFetchFactory();
   const admitted = enabled;
@@ -90,7 +90,7 @@ export function useEpicRelationCountsBatch(
   const sortedIds = useMemo(() => [...new Set(epicIds)].sort(), [epicIds]);
 
   const query = useQuery({
-    queryKey: epicRelationQueryKeys.batch(sortedIds, scope),
+    ...boardBatchOptions(epicRelationQueryKeys.batch(sortedIds, scope), board),
     queryFn: async ({ signal }): Promise<EpicRelationCountsMap> => {
       const response = await apiFetch('/api/epics/relations/batch', {
         method: 'POST',
@@ -121,10 +121,24 @@ export function useEpicRelationCountsBatch(
       }
       return counts;
     },
+    // Query only shares plain objects and arrays by default. Share Map entries by epic ID.
+    structuralSharing: (previous, next) => {
+      if (!(previous instanceof Map) || !(next instanceof Map)) return next;
+      const shared = new Map<string, EpicRelationCounts>();
+      for (const [id, counts] of next) {
+        shared.set(id, replaceEqualDeep(previous.get(id), counts));
+      }
+      return shared;
+    },
     enabled: admitted && sortedIds.length > 0,
   });
 
-  const counts = useMemo<EpicRelationCountsMap>(() => query.data ?? EMPTY_COUNTS, [query.data]);
+  const counts = useBoardBadges(
+    admitted ? board : undefined,
+    sortedIds,
+    query,
+    query.data ?? EMPTY_COUNTS,
+  );
 
   // Disabled or empty contexts get a stable empty map; the disabled-scope key
   // keeps them off the active-scope cache entry, which survives for

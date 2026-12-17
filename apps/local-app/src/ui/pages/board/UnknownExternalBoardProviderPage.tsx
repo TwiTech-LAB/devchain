@@ -4,9 +4,9 @@ import { ExternalBoardNav } from '@/ui/components/board/ExternalBoardNav';
 /** Shared fallback for `/board/:provider...` routes whose provider segment is unknown. */
 export function UnknownExternalBoardProviderPage() {
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full flex-col gap-3">
       <ExternalBoardNav />
-      <div className="flex-1 overflow-y-auto px-4 py-6">
+      <div className="flex-1 overflow-y-auto">
         <h1 className="text-2xl font-semibold">Unknown board provider</h1>
         <p className="mt-2 text-sm text-muted-foreground">
           No external board provider matches this address.{' '}

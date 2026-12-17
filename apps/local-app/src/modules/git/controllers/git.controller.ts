@@ -1,3 +1,4 @@
+import { ApiContract } from '../../../common/http/api-contract';
 import {
   Controller,
   Get,
@@ -6,7 +7,7 @@ import {
   BadRequestException,
   NotFoundException,
 } from '@nestjs/common';
-import { ZodError } from 'zod';
+import { z, ZodError } from 'zod';
 import { GitService } from '../services/git.service';
 import { createLogger } from '../../../common/logging/logger';
 import { ValidationError, NotFoundError } from '../../../common/errors/error-types';
@@ -20,7 +21,6 @@ import {
   GetCommitQuerySchema,
   CommitShaParamSchema,
 } from '../dtos/git.dto';
-import type { WorkingTreeFilter } from '../services/git.service';
 
 const logger = createLogger('GitController');
 
@@ -39,6 +39,13 @@ function parseOrThrow<T>(schema: { parse: (data: unknown) => T }, data: unknown)
   }
 }
 
+// Query values arrive as text. The handler coerces and validates the limit after dispatch.
+const ListCommitsWireQuerySchema = ListCommitsQuerySchema.extend({
+  limit: z
+    .union([z.string(), ListCommitsQuerySchema.shape.limit.removeDefault().unwrap()])
+    .optional(),
+});
+
 @Controller('api/git')
 export class GitController {
   constructor(private readonly gitService: GitService) {}
@@ -48,6 +55,13 @@ export class GitController {
    * GET /api/git/commits?projectId=...&ref=...&limit=50
    */
   @Get('commits')
+  @ApiContract({
+    id: 'git.list-commits',
+    summary: 'List commits in a project repository, optionally starting at a ref.',
+    effect: 'read',
+    routing: 'project',
+    query: ListCommitsWireQuerySchema,
+  })
   async listCommits(
     @Query('projectId') projectId?: string,
     @Query('ref') ref?: string,
@@ -78,6 +92,13 @@ export class GitController {
    * GET /api/git/branches?projectId=...
    */
   @Get('branches')
+  @ApiContract({
+    id: 'git.list-branches',
+    summary: 'List branches in a project repository.',
+    effect: 'read',
+    routing: 'project',
+    query: ListBranchesQuerySchema,
+  })
   async listBranches(@Query('projectId') projectId?: string) {
     logger.info({ projectId }, 'GET /api/git/branches');
 
@@ -101,6 +122,13 @@ export class GitController {
    * GET /api/git/tags?projectId=...
    */
   @Get('tags')
+  @ApiContract({
+    id: 'git.list-tags',
+    summary: 'List tags in a project repository.',
+    effect: 'read',
+    routing: 'project',
+    query: ListTagsQuerySchema,
+  })
   async listTags(@Query('projectId') projectId?: string) {
     logger.info({ projectId }, 'GET /api/git/tags');
 
@@ -124,6 +152,13 @@ export class GitController {
    * GET /api/git/diff?projectId=...&base=...&head=...
    */
   @Get('diff')
+  @ApiContract({
+    id: 'git.get-diff',
+    summary: 'Get the unified diff between two refs in a project repository.',
+    effect: 'read',
+    routing: 'project',
+    query: GetDiffQuerySchema,
+  })
   async getDiff(
     @Query('projectId') projectId?: string,
     @Query('base') base?: string,
@@ -152,6 +187,13 @@ export class GitController {
    * GET /api/git/changed-files?projectId=...&base=...&head=...
    */
   @Get('changed-files')
+  @ApiContract({
+    id: 'git.list-changed-files',
+    summary: 'List changed files and line counts between two refs.',
+    effect: 'read',
+    routing: 'project',
+    query: GetChangedFilesQuerySchema,
+  })
   async getChangedFiles(
     @Query('projectId') projectId?: string,
     @Query('base') base?: string,
@@ -176,29 +218,32 @@ export class GitController {
 
   /**
    * Get working tree changes (staged, unstaged, untracked files)
-   * GET /api/git/working-tree?projectId=...&filter=all|staged|unstaged
+   * GET /api/git/working-tree?projectId=...&trackId=...&filter=all|staged|unstaged
    */
   @Get('working-tree')
-  async getWorkingTree(@Query('projectId') projectId?: string, @Query('filter') filter?: string) {
-    logger.info({ projectId, filter }, 'GET /api/git/working-tree');
+  @ApiContract({
+    id: 'git.get-working-tree',
+    summary: 'Get working tree changes and diffs for Main or a track checkout.',
+    effect: 'read',
+    routing: 'project',
+    query: WorkingTreeQuerySchema,
+  })
+  async getWorkingTree(
+    @Query('projectId') projectId?: string,
+    @Query('filter') filter?: string,
+    @Query('trackId') trackId?: string,
+  ) {
+    logger.info({ projectId, filter, trackId }, 'GET /api/git/working-tree');
 
-    const query = parseOrThrow(WorkingTreeQuerySchema, { projectId, filter });
+    const query = parseOrThrow(WorkingTreeQuerySchema, { projectId, filter, trackId });
 
     try {
-      // Use combined method that calls git ls-files --others only once
-      const result = await this.gitService.getWorkingTreeData(
-        query.projectId,
-        query.filter as WorkingTreeFilter,
-      );
-      return {
-        changes: result.changes,
-        diff: result.diff,
-        untrackedDiffsCapped: result.untrackedDiffsCapped,
-        untrackedTotal: result.untrackedTotal,
-        untrackedProcessed: result.untrackedProcessed,
-      };
+      return await this.gitService.getWorkingTreeData(query.projectId, query.filter, query.trackId);
     } catch (error) {
       if (error instanceof NotFoundError) {
+        if (error.resource === 'Track') {
+          throw new NotFoundException(`Track not found: ${query.trackId}`);
+        }
         throw new NotFoundException(`Project not found: ${query.projectId}`);
       }
       if (error instanceof ValidationError) {
@@ -213,6 +258,13 @@ export class GitController {
    * GET /api/git/commit/:sha?projectId=...
    */
   @Get('commit/:sha')
+  @ApiContract({
+    id: 'git.get-commit',
+    summary: 'Get the diff and changed files for a commit SHA.',
+    effect: 'read',
+    routing: 'project',
+    query: GetCommitQuerySchema,
+  })
   async getCommit(@Param('sha') sha: string, @Query('projectId') projectId?: string) {
     logger.info({ projectId, sha }, 'GET /api/git/commit/:sha');
 

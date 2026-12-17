@@ -1,13 +1,18 @@
 import React from 'react';
-import { render, act, fireEvent, screen } from '@testing-library/react';
+import { render, act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { TerminalSessionWindowContent } from './TerminalSessionWindow';
 import type { ActiveSession } from '@/ui/lib/sessions';
-import { renameSession } from '@/ui/lib/sessions';
+import { fetchAgentSummary, renameSession } from '@/ui/lib/sessions';
 
 const mockUpdateWindowMeta = jest.fn();
 const mockSetWindowHandle = jest.fn();
 const mockToast = jest.fn();
+const mockApiFetch = jest.fn();
+
+jest.mock('@/ui/hooks/useFetchFactory', () => ({
+  useFetchFactory: () => mockApiFetch,
+}));
 
 jest.mock('@/ui/hooks/use-toast', () => ({
   useToast: () => ({ toast: mockToast }),
@@ -89,6 +94,54 @@ describe('TerminalSessionWindowContent', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  // The window content publishes the title and header details used by the floating window.
+  it.each([
+    [null, 'Run checks'],
+    ['feature-track', 'Run checks • Brainstormer • Feature Work'],
+  ])('publishes the agent and track for trackId=%s', async (trackId, title) => {
+    jest.mocked(fetchAgentSummary).mockResolvedValueOnce({
+      id: 'agent-1',
+      projectId: 'project-1',
+      profileId: 'profile-1',
+      providerName: 'codex',
+      name: 'Brainstormer',
+      trackId,
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    });
+    if (trackId) {
+      mockApiFetch.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ items: [{ id: trackId, name: 'Feature Work' }], total: 1 }),
+      });
+    }
+
+    render(
+      <TerminalSessionWindowContent
+        {...defaultProps}
+        session={makeSession({ name: 'Run checks' })}
+        windowId="existing-window"
+      />,
+      { wrapper: createWrapper() },
+    );
+
+    await waitFor(() => {
+      expect(mockUpdateWindowMeta).toHaveBeenLastCalledWith(
+        'existing-window',
+        expect.objectContaining({ title, subtitle: 'Brainstormer' }),
+      );
+    });
+    const { details } = mockUpdateWindowMeta.mock.lastCall![1] as {
+      details: Array<{ label: string; value: string }>;
+    };
+    expect(details).toContainEqual(
+      expect.objectContaining({ label: 'Agent', value: 'Brainstormer' }),
+    );
+    expect(details.find(({ label }) => label === 'Track')?.value).toBe(
+      trackId ? 'Feature Work' : undefined,
+    );
   });
 
   // A component test exercises the rename state and terminal event callback without a real PTY.

@@ -1,10 +1,5 @@
-/**
- * Layer: module-unit (pure, mocked pool). Verifies the narrow read facade's
- * mobile-scoping + clientMessageId filtering + wire projection.
- */
-
+import { MessageLogService } from './message-log.service';
 import { SessionsMessageLogReadFacade } from './sessions-message-log-read.facade';
-import type { SessionsMessagePoolService } from './sessions-message-pool.service';
 import type { MessageLogEntry } from './message-pool.types';
 
 const AGENT_ID = 'agent-1';
@@ -26,31 +21,33 @@ function entry(over: Partial<MessageLogEntry>): MessageLogEntry {
 }
 
 describe('SessionsMessageLogReadFacade', () => {
+  // The in-memory ledger exercises scope filtering without database or terminal setup.
   function build(log: MessageLogEntry[]) {
-    const getMessageLog = jest.fn().mockImplementation((options?: { source?: string }) =>
-      // Mirror the pool's source filter so the facade's own filtering is what's under test.
-      options?.source ? log.filter((e) => e.source === options.source) : log,
-    );
-    const pool = { getMessageLog } as unknown as SessionsMessagePoolService;
-    return { facade: new SessionsMessageLogReadFacade(pool), getMessageLog };
+    const messageLog = new MessageLogService();
+    for (const row of log) messageLog.addEntry(row);
+    return new SessionsMessageLogReadFacade(messageLog);
   }
 
   it('returns only requested clientMessageIds, scoped to mobile, projected to the wire shape', () => {
-    const { facade, getMessageLog } = build([
+    const facade = build([
       entry({ id: 'l1', clientMessageId: 'c1', status: 'delivered', deliveredAt: 200 }),
       entry({ id: 'l2', clientMessageId: 'c2', status: 'queued' }),
-      entry({ id: 'l3', clientMessageId: 'c3', status: 'delivered' }), // not requested
-      entry({ id: 'l4', clientMessageId: 'c1', source: 'mcp.direct' }), // wrong source, filtered by pool
+      entry({ id: 'l3', clientMessageId: 'c3' }),
+      entry({ id: 'l4', clientMessageId: 'c1', source: 'rest' }),
+      entry({ id: 'l5', clientMessageId: 'c1', agentId: 'other-agent' }),
+      entry({ id: 'l6', clientMessageId: 'c1', projectId: 'other-project' }),
     ]);
 
     const result = facade.queryPendingMobile(AGENT_ID, PROJECT_ID, ['c1', 'c2']);
 
-    expect(getMessageLog).toHaveBeenCalledWith({
-      agentId: AGENT_ID,
-      projectId: PROJECT_ID,
-      source: 'mobile',
-    });
     expect(result).toEqual([
+      {
+        messageId: 'l2',
+        clientMessageId: 'c2',
+        text: 'hi',
+        status: 'queued',
+        timestamp: 100,
+      },
       {
         messageId: 'l1',
         clientMessageId: 'c1',
@@ -59,23 +56,16 @@ describe('SessionsMessageLogReadFacade', () => {
         timestamp: 100,
         deliveredAt: 200,
       },
-      {
-        messageId: 'l2',
-        clientMessageId: 'c2',
-        text: 'hi',
-        status: 'queued',
-        timestamp: 100,
-      },
     ]);
   });
 
   it('drops mobile entries that carry no clientMessageId', () => {
-    const { facade } = build([entry({ id: 'l1', clientMessageId: undefined })]);
+    const facade = build([entry({ id: 'l1', clientMessageId: undefined })]);
     expect(facade.queryPendingMobile(AGENT_ID, PROJECT_ID, ['c1'])).toEqual([]);
   });
 
   it('projects failureCode when present', () => {
-    const { facade } = build([
+    const facade = build([
       entry({
         id: 'l1',
         clientMessageId: 'c1',

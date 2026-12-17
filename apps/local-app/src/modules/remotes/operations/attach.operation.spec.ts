@@ -60,10 +60,11 @@ function makeOperation(
     {} as never,
     executor,
     { clear: jest.fn() } as never,
-    { assertLocalEmpty: jest.fn().mockResolvedValue(null) } as never,
+    { assertLocalHandoff: jest.fn().mockResolvedValue(false) } as never,
     { pushNow: async () => undefined } as never,
     { pushNow: async () => undefined } as never,
     { prepareConnect: async () => undefined } as never,
+    {} as never,
   );
 }
 
@@ -159,10 +160,11 @@ describe('AttachOperation preflight home gate', () => {
       {} as never,
       new FakeProcessExecutor(),
       { clear: jest.fn() } as never,
-      { assertLocalEmpty: jest.fn().mockResolvedValue(null) } as never,
+      { assertLocalHandoff: jest.fn().mockResolvedValue(false) } as never,
       { pushNow: async () => undefined } as never,
       { pushNow: async () => undefined } as never,
       { prepareConnect: async () => undefined } as never,
+      {} as never,
     );
   }
 
@@ -331,10 +333,11 @@ describe('AttachOperation rollback managed exclusions', () => {
       docker as never,
       new FakeProcessExecutor(),
       { clear: jest.fn() } as never,
-      { assertLocalEmpty: jest.fn().mockResolvedValue(null) } as never,
+      { assertLocalHandoff: jest.fn().mockResolvedValue(false) } as never,
       { pushNow: async () => undefined } as never,
       { pushNow: async () => undefined } as never,
       { prepareConnect: async () => undefined } as never,
+      { recover: async () => [] } as never,
     );
   }
 
@@ -643,10 +646,11 @@ describe('AttachOperation Docker steps', () => {
       docker as never,
       new FakeProcessExecutor(),
       { clear: jest.fn() } as never,
-      { assertLocalEmpty: jest.fn().mockResolvedValue(null) } as never,
+      { assertLocalHandoff: jest.fn().mockResolvedValue(false) } as never,
       { pushNow: async () => undefined } as never,
       { pushNow: async () => undefined } as never,
       { prepareConnect: async () => undefined } as never,
+      {} as never,
     );
   };
 
@@ -657,7 +661,10 @@ describe('AttachOperation Docker steps', () => {
       expect(ids.indexOf(id)).toBe(ids.indexOf(previous) + 1);
     after('claude_instructions', 'git_config');
     after('docker_preflight', 'claude_instructions');
-    after('docker_stop_home', 'stop_home_sessions');
+    after('release_tracks', 'stop_home_sessions');
+    after('docker_stop_home', 'release_tracks');
+    after('materialize_tracks', 'thaw_lanes');
+    after('start_live_sync', 'materialize_tracks');
     after('docker_push', 'transcripts_push');
     after('docker_create_host', 'file_sync_flip');
     const docker = steps.filter((step) => step.id.startsWith('docker_'));

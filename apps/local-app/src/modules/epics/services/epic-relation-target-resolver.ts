@@ -1,5 +1,9 @@
 import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
-import type { EpicStorage, TransactionalStorage } from '../../storage/interfaces/storage.interface';
+import type {
+  EpicRelationReadOptions,
+  EpicStorage,
+  TransactionalStorage,
+} from '../../storage/interfaces/storage.interface';
 import type { EpicRelationCandidate } from '../../storage/models/domain.models';
 
 const EXACT_EPIC_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -16,12 +20,12 @@ export async function resolveEpicRelationTarget(
   storage: Pick<EpicStorage, 'getWorkspaceEpicsByIdPrefix'>,
   focalEpicId: string,
   relatedEpicAddress: string,
-  options: { excludeMcpHidden?: boolean } = {},
+  options: EpicRelationReadOptions = {},
 ): Promise<EpicRelationCandidate> {
   const matches = await storage.getWorkspaceEpicsByIdPrefix(
     focalEpicId,
     relatedEpicAddress,
-    targetReadOptions(relatedEpicAddress, options.excludeMcpHidden),
+    targetReadOptions(relatedEpicAddress, options),
   );
   return requireSingleTarget(matches);
 }
@@ -31,17 +35,24 @@ export function resolveEpicRelationTargetSync(
   storage: Pick<TransactionalStorage, 'getWorkspaceEpicsByIdPrefixSync'>,
   focalEpicId: string,
   relatedEpicAddress: string,
+  trackScope?: EpicRelationReadOptions['trackScope'],
 ): EpicRelationCandidate {
   const matches = storage.getWorkspaceEpicsByIdPrefixSync(
     focalEpicId,
     relatedEpicAddress,
-    targetReadOptions(relatedEpicAddress, true),
+    targetReadOptions(relatedEpicAddress, {
+      excludeMcpHidden: true,
+      ...(trackScope && { trackScope }),
+    }),
   );
   return requireSingleTarget(matches);
 }
 
-function targetReadOptions(address: string, excludeMcpHidden: boolean | undefined) {
-  return { excludeMcpHidden: EXACT_EPIC_ID_PATTERN.test(address) ? false : excludeMcpHidden };
+function targetReadOptions(address: string, options: EpicRelationReadOptions) {
+  return {
+    ...options,
+    excludeMcpHidden: EXACT_EPIC_ID_PATTERN.test(address) ? false : options.excludeMcpHidden,
+  };
 }
 
 function requireSingleTarget(matches: EpicRelationCandidate[]): EpicRelationCandidate {
@@ -76,12 +87,14 @@ export async function resolveEpicRelationDeletionTarget(
   storage: Pick<EpicStorage, 'getWorkspaceEpicsByIdPrefix'>,
   focalEpicId: string,
   relatedEpicAddress: string,
+  trackScope?: EpicRelationReadOptions['trackScope'],
 ): Promise<{ id: string }> {
   if (EXACT_EPIC_ID_PATTERN.test(relatedEpicAddress)) {
     return { id: relatedEpicAddress };
   }
   const candidate = await resolveEpicRelationTarget(storage, focalEpicId, relatedEpicAddress, {
     excludeMcpHidden: true,
+    ...(trackScope && { trackScope }),
   });
   return { id: candidate.id };
 }

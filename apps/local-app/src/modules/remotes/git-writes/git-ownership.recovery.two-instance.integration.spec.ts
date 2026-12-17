@@ -15,6 +15,7 @@ import {
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import * as cliLauncher from '../../../common/devchain-cli-launcher';
 import { FILE_SYNC_PATHS, type FileSyncPaths } from '../../file-sync/file-sync-paths';
 import { FileSyncService, projectFolderId } from '../../file-sync/file-sync.service';
 import { SyncthingManager } from '../../file-sync/syncthing-manager.service';
@@ -100,6 +101,7 @@ real('Git step-down repairs the home receiver', () => {
           // A fresh upkeep pass with no Git directory remembers a code-only layout.
           await live.stop(g.projectId);
           live.start(g.projectId, g.remote.id);
+          await live.syncNow(g.projectId);
           await waitForValue(async () => upkeep.upkeepState(g.projectId)?.done, 30_000);
           expect((await files.folderConfiguration(gitId)).type).toBe('sendonly');
         } else if (missing === 'marker') {
@@ -135,7 +137,7 @@ real('Git step-down repairs the home receiver', () => {
               (await files.projectFolders(g.projectId)).some(({ id }) => id === gitId) &&
               (await writes.hasPendingRecovery(g.projectId, g.remote.id, record)) === false &&
               store.stepDownStartedAt(g.projectId, g.remote.id, generation + 1) === null &&
-              g.real('home', 'rev-parse', 'HEAD') === vmTip
+              g.hasHeadCommit('home', vmTip)
             );
           }, 45_000);
           expect(g.real('home', 'rev-parse', 'HEAD')).toBe(vmTip);
@@ -312,6 +314,8 @@ real('Git step-down backs up a paused receiver before unpausing it', () => {
         });
         expect(g.vm()).toMatchObject({ owner: 'vm', checkpoint });
 
+        // Keep the fixture's VM scan separate from scans performed by step-down.
+        const publishVmChanges = vmFiles.rescan.bind(vmFiles);
         const homeScan = jest.spyOn(files, 'rescan');
         const vmScan = jest.spyOn(vmFiles, 'rescan');
         const list = () => recovery.list(g.projectId);
@@ -333,6 +337,9 @@ real('Git step-down backs up a paused receiver before unpausing it', () => {
           await expect(stepDown()).rejects.toThrow('receive-only update failed');
           await expect(stepDown()).rejects.toThrow('receive-only update failed');
           expect(await g.run('vm', 'tag', 'only-on-the-paused-PC')).toMatchObject({ code: 0 });
+          // Both sides now have the tag. Publish it before unpausing the PC,
+          // or the receiver can discard it before the VM watcher sees it.
+          await publishVmChanges(gitId);
           const { atime, mtime } = statSync(checkoutExclude);
           expect(nextExclude).toHaveLength(pcExclude.length);
           writeFileSync(checkoutExclude, nextExclude);
@@ -602,11 +609,14 @@ real('Git step-down publishes the complete refs in a damaged backup', () => {
   });
 });
 
+// These cases need an expired lease. The reclaim suite separately tests
+// refusal before expiry and the transition across the deadline.
+const graceMs = 1_000;
+
 real('Disconnect after a forced Git reclaim', () => {
   it.each(['healthy', 'missing'] as const)(
     'saves a staged deletion before Disconnect with a %s PC share',
     async (share) => {
-      const graceMs = 5_000;
       const g = await startGitOwnership({
         vmGraceMs: graceMs,
         recoverBackups: true,
@@ -730,7 +740,6 @@ real('Disconnect after a forced Git reclaim', () => {
 real('Git backup recovery after a PC restart', () => {
   // Reboot both before the fetch and while its exact write is still waiting for the VM.
   it('recovers the original branch tips and staged tree through one home write', async () => {
-    const graceMs = 5_000;
     const g = await startGitOwnership({
       vmGraceMs: graceMs,
       recoverBackups: true,
@@ -875,7 +884,6 @@ real('Git backup recovery after a PC restart', () => {
     'the fetched write is superseded',
     'the VM is offline before the fetch',
   ] as const)('recovers the same saved stash ref when %s', async (scenario) => {
-    const graceMs = 5_000;
     const g = await startGitOwnership({ vmGraceMs: graceMs, recoverBackups: true });
     try {
       const { home } = g.pair;
@@ -949,11 +957,18 @@ real('Git backup recovery after a PC restart', () => {
         }),
       );
       if (fetchBackup) {
+        const acquire = jest.spyOn(home.app.get(HomeGitWriteService), 'acquire');
+        // The retry after restart must use the normal supervisor and its IPC journal.
+        jest
+          .spyOn(cliLauncher, 'findDevchainCli')
+          .mockReturnValueOnce(join(__dirname, '../../../../test/fixtures/offline-vm/cli.js'));
         recovery.schedule(g.projectId, g.remote.id);
         await waitForValue(async () => fetchBackup.mock.results[0] !== undefined, 15_000);
         await expect(fetchBackup.mock.results[0].value).rejects.toThrow(
-          'Git recovery fetch failed',
+          'Git recovery fetch failed (1)',
         );
+        expect(acquire.mock.calls.length).toBeGreaterThan(1);
+        acquire.mockRestore();
         expect(marker()).toMatchObject({ state: 'pending', refs: [ref] });
         expect(g.real('home', 'for-each-ref', ref)).toBe('');
         await g.restartHost();

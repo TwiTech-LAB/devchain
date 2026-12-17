@@ -1,7 +1,10 @@
-const { spawnSync } = require("node:child_process");
-const { mkdtempSync, rmSync, readdirSync } = require("node:fs");
+const { spawn, spawnSync } = require("node:child_process");
+const { once } = require("node:events");
+const { mkdtempSync, readFileSync, rmSync, readdirSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
+const Database = require("better-sqlite3");
+const { openTestCapacity, createOwner } = require("../lib/test-capacity");
 
 // A CLI subprocess is the cheapest reliable layer for Commander parsing and exit status.
 describe("devchain queue CLI", () => {
@@ -19,6 +22,7 @@ describe("devchain queue CLI", () => {
     root = mkdtempSync(join(tmpdir(), "devchain-queue-cli-"));
     env = { ...process.env, DEVCHAIN_QUEUE_DIR: root };
     delete env.DEVCHAIN_QUEUE_HELD;
+    delete env.DEVCHAIN_TEST_QUEUE_TOKEN;
   });
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -34,7 +38,47 @@ describe("devchain queue CLI", () => {
     expect(result.stdout.trim()).toBe("queued");
     expect(result.status).toBe(7);
     expect(result.stderr).toBe("");
-    expect(readdirSync(root)).toEqual([]);
+    expect(readdirSync(root)).toEqual(["full-tests.sqlite"]);
+    const db = new Database(join(root, "full-tests.sqlite"), {
+      readonly: true,
+    });
+    try {
+      expect(db.prepare("SELECT count(*) FROM jobs").pluck().get()).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("holds the directory while waiting for capacity and recovers a dead waiter", async () => {
+    const queue = openTestCapacity(root);
+    const owner = createOwner();
+    const args = [
+      "queue",
+      "full-tests",
+      "--",
+      process.execPath,
+      "-e",
+      "process.exit(7)",
+    ];
+    queue.admit({ mode: "shared", owner });
+    const child = spawn(process.execPath, [cli, ...args], { env });
+    const closed = once(child, "close");
+    try {
+      const notice = await Promise.race([once(child.stderr, "data"), closed]);
+      expect(String(notice[0])).toContain("waiting for capacity");
+      const record = JSON.parse(
+        readFileSync(join(root, "full-tests/owner.json"), "utf8"),
+      );
+      expect(record).toMatchObject({ pid: child.pid, pgid: null });
+      expect(JSON.stringify(record)).not.toContain("process.exit");
+    } finally {
+      child.kill("SIGKILL");
+      await closed;
+      queue.release(owner);
+      queue.close();
+    }
+    expect(run(...args).status).toBe(7);
+    expect(readdirSync(root)).toEqual(["full-tests.sqlite"]);
   });
 
   it("passes nested --, --version, -h, and shell metacharacters as literal arguments", () => {
@@ -60,6 +104,41 @@ describe("devchain queue CLI", () => {
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual(args);
   });
+
+  it.each(["inherited", "foreign", "stale"])(
+    "validates the %s exclusive marker before a nested CLI command",
+    (kind) => {
+      const nested = `
+        const { spawnSync } = require("node:child_process");
+        const env = { ...process.env };
+        if (process.argv[1] !== "inherited") env.DEVCHAIN_QUEUE_DIR += "/other";
+        if (process.argv[1] === "stale") env.DEVCHAIN_TEST_QUEUE_TOKEN = "old";
+        env.EXPECTED_TOKEN = env.DEVCHAIN_TEST_QUEUE_TOKEN;
+        const inner = spawnSync(process.execPath, [process.argv[2], "queue", "full-tests", "--",
+          process.execPath, "-e", "process.stdout.write(String(process.env.DEVCHAIN_TEST_QUEUE_TOKEN === process.env.EXPECTED_TOKEN))"],
+          { env, encoding: "utf8", timeout: 5000 });
+        if (inner.status !== 0) process.exit(1);
+        const db = new (require("better-sqlite3"))(process.env.DEVCHAIN_QUEUE_DIR + "/full-tests.sqlite");
+        console.log(JSON.stringify({ reused: inner.stdout === "true", claims: db.prepare("SELECT count(*) FROM jobs").pluck().get() }));
+        db.close();
+      `;
+      const result = run(
+        "queue",
+        "full-tests",
+        "--",
+        process.execPath,
+        "-e",
+        nested,
+        kind,
+        cli,
+      );
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        reused: kind === "inherited",
+        claims: 1,
+      });
+    },
+  );
 
   it.each([
     ["queue", "empty"],

@@ -3,6 +3,7 @@ import {
   REALTIME_BROADCASTER,
   type RealtimeBroadcaster,
 } from '../../realtime/ports/realtime-broadcaster.port';
+import type { EventHandlerStatus } from '../dtos/event-log.dto';
 
 /**
  * T2 disposition: keep — domain-specific broadcast vocabulary (broadcastEventCreated,
@@ -32,7 +33,7 @@ export class EventsStreamService {
     id: string;
     eventId: string;
     handler: string;
-    status: 'success' | 'failure';
+    status: EventHandlerStatus;
     detail: unknown;
     startedAt: string;
     endedAt: string | null;

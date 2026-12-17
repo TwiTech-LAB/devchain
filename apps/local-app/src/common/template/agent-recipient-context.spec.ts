@@ -5,6 +5,7 @@ function makeTeam(overrides: Partial<Team> & { name: string }): Team {
   return {
     id: overrides.id ?? 'team-1',
     projectId: 'proj-1',
+    trackId: null,
     name: overrides.name,
     description: null,
     teamLeadAgentId: overrides.teamLeadAgentId ?? null,

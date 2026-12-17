@@ -73,16 +73,18 @@ export function readProjectTemplatePlanInputs(
 ) {
   const prompts = storage.listPromptsSync({ projectId, ...ALL_PROJECT_ROWS });
   const profiles = storage.listAgentProfilesSync({ projectId, ...ALL_PROJECT_ROWS });
-  const agents = storage.listAgentsSync(projectId, ALL_PROJECT_ROWS);
+  const agents = storage.listAgentsSync(projectId, 'main', ALL_PROJECT_ROWS);
   const statuses = storage.listStatusesSync(projectId, ALL_PROJECT_ROWS);
   const watchers = storage.listWatchersSync(projectId);
   const subscribers = storage.listSubscribersSync(projectId);
   const scheduledEpics = storage.listScheduledEpicsSync(projectId, ALL_PROJECT_ROWS);
   const epics = storage.listEpicsSync(projectId, ALL_PROJECT_ROWS);
-  const teamDetails = teams.listTeamsSync(projectId, ALL_PROJECT_ROWS).items.flatMap(({ id }) => {
-    const team = teams.getTeamSync(id);
-    return team ? [team] : [];
-  });
+  const teamDetails = teams
+    .listTeamsSync(projectId, 'main', ALL_PROJECT_ROWS)
+    .items.flatMap(({ id }) => {
+      const team = teams.getTeamSync(id);
+      return team ? [team] : [];
+    });
 
   const configIds = referencedConfigIds(agents.items, teamDetails);
   const configsByProfile = profiles.items.map(({ id }) => ({

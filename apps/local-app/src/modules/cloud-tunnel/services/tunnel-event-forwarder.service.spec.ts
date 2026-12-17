@@ -176,7 +176,7 @@ describe('TunnelEventForwarderService', () => {
     expect(frame.payload.__plain).toMatchObject({ sessionId: 's1', newMessageCount: 2 });
   });
 
-  it('sends session.transcript.updated as a hint: no deltaChunks and no deltaMessages on the tunnel, both still on socket.io', async () => {
+  it('strips transcript bodies from tunnel hints while preserving the shared projection', async () => {
     channelMode = 'encrypted';
     const payload = {
       kind: 'delta',
@@ -206,7 +206,6 @@ describe('TunnelEventForwarderService', () => {
       totalChunkCount: 3,
     });
 
-    // The socket.io (web) projection of the same event is unchanged.
     const [entry] = broadcastRegistry['session.transcript.updated'] ?? [];
     expect(projectBroadcast(entry, payload).payload).toMatchObject({
       deltaChunks: [{ id: 'chunk-1' }],

@@ -1,20 +1,23 @@
 import { Injectable, Inject, Optional } from '@nestjs/common';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
+import type { Track } from '../../storage/models/domain.models';
+import { trackScopeFor, type TrackScope } from '../../storage/models/track-scope';
+import { resolveMobileTrackScope } from './mobile-track-scope';
 import { createLogger } from '../../../common/logging/logger';
 import { MobileChatRpcService } from './mobile-chat-rpc.service';
+import { MobileTrackRpcService, safeTrackRpcError } from './mobile-track-rpc.service';
 import { MobileBoardRpcService } from './mobile-board-rpc.service';
 import { MobileVaultRpcService } from './mobile-vault-rpc.service';
+import { OperatorHelperService } from '../../operator-mcp/operator-helper.service';
 import { ViewportStreamerService } from './viewport-streamer.service';
 import { E2eeTrustService } from '../../e2ee/services/e2ee-trust.service';
-import { ActiveSessionLookup } from '../../sessions/services/active-session-lookup.service';
+import {
+  ActiveSessionLookup,
+  assertSessionInProject,
+} from '../../sessions/services/active-session-lookup.service';
 import { TerminalKeyInputFacade } from '../../terminal/services/terminal-key-input/terminal-key-input.facade';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../storage/db/schema';
-import {
-  AppError,
-  ValidationError,
-  NotFoundError,
-  ForbiddenError,
-} from '../../../common/errors/error-types';
+import { AppError, ValidationError, NotFoundError } from '../../../common/errors/error-types';
 import { type RpcCryptoContext } from './tunnel-rpc-crypto.service';
 import { toJsonRpcError } from './jsonrpc-error.util';
 import { toEpicDto, toStatusDto, toStatusMap } from './epic-dto.util';
@@ -23,6 +26,7 @@ import {
   getMobileRpcResultSchema,
   isMobileRpcMethod,
   type MobileRpcMethod,
+  type MobileRpcResult,
 } from './mobile-rpc-contract.generated';
 import {
   serializeRpcTranscriptChunks,
@@ -58,6 +62,15 @@ interface JsonRpcResponse {
   result?: unknown;
   error?: { code: number; message: string; data?: unknown };
 }
+
+const TRACK_METHODS = new Set<MobileRpcMethod>([
+  'board.getTrackDetails',
+  'board.createTrack',
+  'board.mergeTrack',
+  'board.sendTrackConflictBrief',
+  'board.removeTrack',
+  'board.getTrackOperation',
+]);
 
 type EpicListType = 'active' | 'archived' | 'all';
 
@@ -102,16 +115,26 @@ export class TunnelHandlerService {
     private readonly e2eeDevices: E2eeDeviceStoreService,
     private readonly e2eePairing: E2eePairingService,
     @Inject(REALTIME_BROADCASTER) private readonly broadcaster: RealtimeBroadcaster,
+    private readonly operatorHelpers: OperatorHelperService,
     private readonly workspaceAccess?: MobileRpcWorkspaceAccessService,
     private readonly gate?: ProjectWriteGate,
     @Optional()
     @Inject(E2EE_REQUIRE_SIGNED_ENROLLMENT_POLICY)
     private readonly requireSignedEnrollment: boolean = false,
     @Optional() private readonly mobileVault?: MobileVaultRpcService,
+    private readonly mobileTracks?: MobileTrackRpcService,
   ) {
     this.handlers = {
       'board.listWorkspaces': (_p, _cryptoCtx, authorization) => this.listWorkspaces(authorization),
       'board.listProjects': (p, _cryptoCtx, authorization) => this.listProjects(p, authorization),
+      'board.listTracks': (p) => this.listTracks(p),
+      'board.getTrackDetails': (p, ctx) => this.mobileTracks!.details(p, ctx),
+      'board.createTrack': (p, ctx) => this.mobileTracks!.start('create', p, ctx),
+      'board.mergeTrack': (p, ctx) => this.mobileTracks!.start('merge', p, ctx),
+      'board.sendTrackConflictBrief': (p, ctx) =>
+        this.mobileTracks!.start('sendConflictBrief', p, ctx),
+      'board.removeTrack': (p, ctx) => this.mobileTracks!.start('remove', p, ctx),
+      'board.getTrackOperation': (p, ctx) => this.mobileTracks!.operation(p, ctx),
       'board.listStatuses': (p) => this.listStatuses(p),
       'board.listParentEpics': (p) => this.listParentEpics(p),
       'board.listParentChildren': (p) => this.listParentChildren(p),
@@ -124,8 +147,8 @@ export class TunnelHandlerService {
       'board.deleteEpicComment': (p) => this.mobileBoard.deleteEpicComment(p),
       // chat.* handlers delegate to this.mobileChat (the seam composes the
       // narrow session/storage facades; see MobileChatRpcService):
-      'chat.listAgents': (p) => this.mobileChat.listAgents(p),
-      'chat.listTeams': (p) => this.mobileChat.listTeams(p),
+      'chat.listAgents': (p) => this.mobileChat.listAgents(this.ownedTrackRead(p)),
+      'chat.listTeams': (p) => this.mobileChat.listTeams(this.ownedTrackRead(p)),
       'chat.getProviderUsage': (p) => this.mobileChat.getProviderUsage(p),
       'chat.listProfiles': (p) => this.mobileChat.listProfiles(p),
       'chat.listProfileConfigs': (p) => this.mobileChat.listProfileConfigs(p),
@@ -150,7 +173,18 @@ export class TunnelHandlerService {
       'chat.terminateSession': (p) => this.mobileChat.terminateSession(p),
       'chat.getOperationStatus': (p) => this.mobileChat.getOperationStatus(p),
       'chat.getAgentStatus': (p) => this.mobileChat.getAgentStatus(p),
-      'chat.listPendingAskQuestions': (p) => this.mobileChat.listPendingAskQuestions(p),
+      'chat.listPendingAskQuestions': (p, ctx) => this.mobileChat.listPendingAskQuestions(p, ctx),
+      'chat.replyToAskQuestion': (p, ctx) =>
+        this.mobileChat.replyToAskQuestion(p, ctx, () =>
+          this.authorizeQuestionWrite('chat.replyToAskQuestion', p, ctx),
+        ),
+      'chat.listLiveQuestions': (p) => this.mobileChat.listLiveQuestions(p),
+      'chat.getLiveQuestion': (p) => this.mobileChat.getLiveQuestion(p),
+      'chat.markQuestionRead': (p, ctx) =>
+        this.mobileChat.markQuestionRead(p, () =>
+          this.authorizeQuestionWrite('chat.markQuestionRead', p, ctx),
+        ),
+      'chat.applyQuestionAction': (p) => this.mobileChat.applyQuestionAction(p),
       'chat.listSessions': (p) => this.mobileChat.listSessions(p),
       'chat.deleteSessionRecord': (p) => this.mobileChat.deleteSessionRecord(p),
       'chat.renameSession': (p) => this.mobileChat.renameSession(p),
@@ -215,7 +249,35 @@ export class TunnelHandlerService {
         this.requireVault().fulfillRequest(p, authorization),
       'vault.denyRequest': (p) => this.requireVault().denyRequest(p),
       'vault.approveUse': (p) => this.requireVault().approveUse(p),
+      'operator.createHelperOffer': async () => this.operatorHelpers.createSetup(),
+      'operator.listHelperRequests': async () => this.operatorHelpers.listPending(),
+      'operator.approveHelper': async (p) => {
+        await this.operatorHelpers.decide(p['pendingId'] as string, 'approved');
+        return { ok: true };
+      },
+      'operator.denyHelper': async (p) => {
+        await this.operatorHelpers.decide(p['pendingId'] as string, 'denied');
+        return { ok: true };
+      },
+      'operator.listHelpers': async () => this.operatorHelpers.listApproved(),
+      'operator.revokeHelper': async (p) => {
+        await this.operatorHelpers.revoke({
+          kid: p['kid'] as string,
+          approvedAt: p['approvedAt'] as string,
+        });
+        return { ok: true };
+      },
     } satisfies MobileRpcHandlerMap;
+  }
+
+  private async authorizeQuestionWrite(
+    method: 'chat.replyToAskQuestion' | 'chat.markQuestionRead',
+    params: Record<string, unknown>,
+    ctx?: RpcCryptoContext,
+  ): Promise<void> {
+    if (!ctx?.senderKid || !this.workspaceAccess) throw new Error('Paired device unavailable');
+    await this.workspaceAccess.authorize(method, params, ctx);
+    if (!this.e2eeDevices.get(ctx.senderKid)) throw new Error('Paired device unavailable');
   }
 
   private requireVault(): MobileVaultRpcService {
@@ -235,11 +297,12 @@ export class TunnelHandlerService {
     const params = req.params ?? {};
     const paramsResult = getMobileRpcParamsSchema(method).safeParse(params);
     if (!paramsResult.success) {
-      logger.warn({ method, id: req.id, errors: paramsResult.error.format() }, 'Invalid params');
+      const data = TRACK_METHODS.has(method) ? undefined : paramsResult.error.format();
+      logger.warn({ method, id: req.id, errors: data }, 'Invalid params');
       return {
         jsonrpc: '2.0',
         id: req.id,
-        error: { code: -32602, message: 'Invalid params', data: paramsResult.error.format() },
+        error: { code: -32602, message: 'Invalid params', data },
       };
     }
 
@@ -271,8 +334,9 @@ export class TunnelHandlerService {
       }
       return { jsonrpc: '2.0', id: req.id, result: wireResult };
     } catch (err) {
-      logger.error({ err, method: req.method, id: req.id }, 'RPC handler error');
-      return { jsonrpc: '2.0', id: req.id, error: toJsonRpcError(err) };
+      const error = TRACK_METHODS.has(method) ? safeTrackRpcError(err) : err;
+      logger.error({ err: error, method: req.method, id: req.id }, 'RPC handler error');
+      return { jsonrpc: '2.0', id: req.id, error: toJsonRpcError(error) };
     }
   }
 
@@ -328,37 +392,16 @@ export class TunnelHandlerService {
 
   /**
    * `terminal.sendKey({ sessionId, projectId, key })` — project-scope the session BEFORE the
-   * key is sent (unknown → NotFoundError, cross-project → ForbiddenError), then hand the
-   * whitelisted key to {@link TerminalKeyInputFacade.sendKey}. The scope check mirrors
-   * `ViewportStreamerService.assertSessionInProject` / `MobileChatRpcService.assertSessionInProject`
-   * (the shared SESSION_PROJECT_MISMATCH contract); the facade owns registry/liveness/whitelist/
-   * rate-limit and surfaces `SESSION_NOT_RUNNING | INVALID_KEY | RATE_LIMITED` as AppError codes.
+   * key is sent, then hand the whitelisted key to {@link TerminalKeyInputFacade.sendKey}. The
+   * facade owns registry/liveness/whitelist/rate-limit and surfaces
+   * `SESSION_NOT_RUNNING | INVALID_KEY | RATE_LIMITED` as AppError codes.
    */
   private async sendTerminalKey(params: Record<string, unknown>): Promise<{ ok: true }> {
     const sessionId = params['sessionId'] as string;
     const projectId = params['projectId'] as string;
     const key = params['key'] as string;
-    await this.assertSessionInProject(sessionId, projectId);
+    await assertSessionInProject(this.activeSessions, sessionId, projectId);
     return this.terminalKeyInput.sendKey(sessionId, key);
-  }
-
-  /**
-   * Enforce `session → agent → project` ownership before acting on a sessionId. Mirrors
-   * `ViewportStreamerService.assertSessionInProject`: unknown → NotFoundError, cross-project →
-   * ForbiddenError (`SESSION_PROJECT_MISMATCH`).
-   */
-  private async assertSessionInProject(sessionId: string, projectId: string): Promise<void> {
-    const scope = await this.activeSessions.getSessionProjectScope(sessionId);
-    if (!scope) {
-      throw new NotFoundError('Session', sessionId);
-    }
-    if (scope.projectId !== projectId) {
-      throw new ForbiddenError('Session does not belong to the requested project', {
-        code: 'SESSION_PROJECT_MISMATCH',
-        sessionId,
-        projectId,
-      });
-    }
   }
 
   private async listWorkspaces(
@@ -423,15 +466,45 @@ export class TunnelHandlerService {
     }
   }
 
+  /**
+   * Only the owning instance answers a track roster: this PC's mirror of a remote-owned
+   * project has no sessions and no team changes from the VM. The Main read keeps its contract.
+   */
+  private ownedTrackRead(params: Record<string, unknown>): Record<string, unknown> {
+    if (params['trackId'] !== undefined) this.assertProjectNotRemoteOwned(params['projectId']);
+    return params;
+  }
+
+  private async listTracks(
+    params: Record<string, unknown>,
+  ): Promise<MobileRpcResult<'board.listTracks'>> {
+    const projectId = params['projectId'] as string;
+    this.assertProjectNotRemoteOwned(projectId);
+    const tracks: Track[] = await this.storage.listTracks(projectId);
+    return tracks.map(({ id, name, slug, status, ownerAgentId }) => ({
+      id,
+      name,
+      slug,
+      status,
+      ownerAgentId,
+    }));
+  }
+
   private async listStatuses(params: Record<string, unknown>): Promise<unknown[]> {
     const projectId = params['projectId'] as string;
     this.assertProjectNotRemoteOwned(projectId);
+    const { trackScope } = await resolveMobileTrackScope(
+      this.storage,
+      projectId,
+      params['trackId'] as string | undefined,
+    );
     const result = await this.storage.listStatuses(projectId, params);
     const statuses = this.itemsOf(result);
 
     return Promise.all(
       statuses.map(async (status) => {
         const parentEpics = await this.storage.listProjectEpics(projectId, {
+          trackScope,
           statusId: status.id,
           parentOnly: true,
           limit: 1,
@@ -455,6 +528,7 @@ export class TunnelHandlerService {
     const limitPerParent = (params['limitPerParent'] as number | undefined) ?? 1000;
 
     const result = await this.listParentEpicsWithSummary(projectId, {
+      trackId: params['trackId'] as string | undefined,
       type,
       limit,
       offset,
@@ -481,6 +555,7 @@ export class TunnelHandlerService {
     await this.resolveProjectIdForStatus(statusId, projectId);
 
     const result = await this.listParentEpicsWithSummary(projectId, {
+      trackId: params['trackId'] as string | undefined,
       statusId,
       type,
       limit,
@@ -499,6 +574,7 @@ export class TunnelHandlerService {
   private async listParentEpicsWithSummary(
     projectId: string,
     options: {
+      trackId?: string;
       statusId?: string;
       type: EpicListType;
       limit: number;
@@ -512,12 +588,20 @@ export class TunnelHandlerService {
     limit: number;
     offset: number;
   }> {
-    const { statusId, type, limit, offset, limitPerParent } = options;
+    const { trackId, statusId, type, limit, offset, limitPerParent } = options;
+    const { trackScope } = await resolveMobileTrackScope(this.storage, projectId, trackId);
 
     const [parentResult, statusesResult, agentsResult] = await Promise.all([
-      this.storage.listProjectEpics(projectId, { statusId, parentOnly: true, type, limit, offset }),
+      this.storage.listProjectEpics(projectId, {
+        trackScope,
+        statusId,
+        parentOnly: true,
+        type,
+        limit,
+        offset,
+      }),
       this.storage.listStatuses(projectId, { limit: 1000, offset: 0 }),
-      this.storage.listAgents(projectId, { limit: 1000, offset: 0 }),
+      this.storage.listAgents(projectId, trackScope, { limit: 1000, offset: 0 }),
     ]);
     const parentItems = this.itemsOf(parentResult);
     const parentIds = parentItems
@@ -529,7 +613,11 @@ export class TunnelHandlerService {
 
     const subEpicsByParent =
       parentIds.length > 0
-        ? await this.storage.listSubEpicsForParents(projectId, parentIds, { type, limitPerParent })
+        ? await this.storage.listSubEpicsForParents(projectId, parentIds, {
+            type,
+            limitPerParent,
+            trackScope,
+          })
         : new Map<string, Record<string, unknown>[]>();
 
     let childSummaryByParent = this.aggregateChildSummaries(parentIds, subEpicsByParent, statusMap);
@@ -537,6 +625,7 @@ export class TunnelHandlerService {
     if (this.hasPotentialChildTruncation(parentIds, subEpicsByParent, limitPerParent)) {
       childSummaryByParent = await this.buildCountSafeChildSummary(
         projectId,
+        trackScope,
         parentIds,
         type,
         statusMap,
@@ -569,13 +658,19 @@ export class TunnelHandlerService {
     const statusId = params['statusId'] as string;
     const projectId = await this.resolveProjectIdForStatus(statusId, params['projectId']);
     this.assertProjectNotRemoteOwned(projectId);
+    const { trackScope } = await resolveMobileTrackScope(
+      this.storage,
+      projectId,
+      params['trackId'] as string | undefined,
+    );
     const [result, statusesResult, agentsResult] = await Promise.all([
       this.storage.listEpicsByStatus(statusId, {
+        trackScope,
         limit: (params['limit'] as number | undefined) ?? 100,
         offset: (params['offset'] as number | undefined) ?? 0,
       }),
       this.storage.listStatuses(projectId, { limit: 1000, offset: 0 }),
-      this.storage.listAgents(projectId, { limit: 1000, offset: 0 }),
+      this.storage.listAgents(projectId, trackScope, { limit: 1000, offset: 0 }),
     ]);
     const statusMap = toStatusMap(this.itemsOf(statusesResult));
     const agentNameById = this.toAgentNameMap(agentsResult);
@@ -589,17 +684,12 @@ export class TunnelHandlerService {
     const limit = (params['limit'] as number | undefined) ?? 50;
     const offset = (params['offset'] as number | undefined) ?? 0;
 
-    const parent = (await this.storage.getEpic(parentId)) as Record<string, unknown>;
-    const projectId = parent.projectId as string | undefined;
-    if (!projectId) {
-      throw new Error('Parent epic is missing projectId');
-    }
-    this.assertProjectNotRemoteOwned(projectId);
+    const { projectId, trackScope } = await this.getBoardEpic(parentId, params['projectId']);
 
     const [childrenResult, statusesResult, agentsResult, rawChildStatusCounts] = await Promise.all([
-      this.storage.listParentChildren(parentId, { statusId, limit, offset }),
+      this.storage.listParentChildren(parentId, { statusId, limit, offset, trackScope }),
       this.storage.listStatuses(projectId, { limit: 1000, offset: 0 }),
-      this.storage.listAgents(projectId, { limit: 1000, offset: 0 }),
+      this.storage.listAgents(projectId, trackScope, { limit: 1000, offset: 0 }),
       this.storage.countSubEpicsByStatus(parentId),
     ]);
     const statusMap = toStatusMap(this.itemsOf(statusesResult));
@@ -638,17 +728,28 @@ export class TunnelHandlerService {
     };
   }
 
-  private async getEpicDetail(params: Record<string, unknown>): Promise<unknown> {
-    const epic = await this.storage.getEpic(params['epicId']);
-    const projectId = epic.projectId as string | undefined;
-    if (!projectId) {
+  private async getBoardEpic(epicId: string, requestedProjectId: unknown) {
+    const epic = (await this.storage.getEpic(epicId)) as Record<string, unknown>;
+    const projectId = epic.projectId;
+    if (typeof projectId !== 'string' || !projectId) {
       throw new Error('Epic is missing projectId');
     }
+    if (requestedProjectId !== undefined && requestedProjectId !== projectId) {
+      throw new NotFoundError('Epic', epicId);
+    }
     this.assertProjectNotRemoteOwned(projectId);
+    return { epic, projectId, trackScope: trackScopeFor(epic.trackId as string | null) };
+  }
+
+  private async getEpicDetail(params: Record<string, unknown>): Promise<unknown> {
+    const { epic, projectId, trackScope } = await this.getBoardEpic(
+      params['epicId'] as string,
+      params['projectId'],
+    );
 
     const [statusesResult, agentsResult] = await Promise.all([
       this.storage.listStatuses(projectId, { limit: 1000, offset: 0 }),
-      this.storage.listAgents(projectId, { limit: 1000, offset: 0 }),
+      this.storage.listAgents(projectId, trackScope, { limit: 1000, offset: 0 }),
     ]);
     const statusMap = toStatusMap(this.itemsOf(statusesResult));
     const agentNameById = this.toAgentNameMap(agentsResult);
@@ -741,6 +842,7 @@ export class TunnelHandlerService {
 
   private async buildCountSafeChildSummary(
     projectId: string,
+    trackScope: Exclude<TrackScope, 'all'>,
     parentIds: string[],
     type: EpicListType,
     statusMap: Map<string, Record<string, unknown>>,
@@ -762,6 +864,7 @@ export class TunnelHandlerService {
 
     while (offset < total) {
       const page = await this.storage.listProjectEpics(projectId, {
+        trackScope,
         type,
         limit: pageSize,
         offset,

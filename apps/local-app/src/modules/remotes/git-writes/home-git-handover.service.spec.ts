@@ -95,6 +95,8 @@ describe('HomeGitHandoverService', () => {
     rescan: jest.fn(),
     status: jest.fn(),
     updateFolder: jest.fn(),
+    removeFolder: jest.fn(),
+    ensureFolder: jest.fn(),
     folderPath: jest.fn(),
     waitForComplete: jest.fn(),
     revertLocalChanges: jest.fn(),
@@ -491,6 +493,104 @@ describe('HomeGitHandoverService', () => {
     expect(existsSync(join(directory, '.devchain', 'backups'))).toBe(false);
     expect(files.override).not.toHaveBeenCalled();
     expect(host.syncOverride).not.toHaveBeenCalled();
+  });
+
+  it.each(['device lookup', 'folder removal', 'folder creation'] as const)(
+    'stops a replaced repair during %s and lets the successor reuse the backup',
+    async (stage) => {
+      const replacement = new AbortController();
+      const settled = jest.fn();
+      const reclaimed = { ...vmOwned(), generation: 4 };
+      files.status.mockResolvedValue(synced({ state: 'error' }));
+      let entered!: () => void;
+      const held = new Promise<void>((resolve) => (entered = resolve));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const pause = async () => {
+        entered();
+        await gate;
+      };
+      if (stage === 'device lookup') {
+        host.syncDevice.mockImplementationOnce(async () => {
+          await pause();
+          return { deviceId: 'old-peer' };
+        });
+      } else if (stage === 'folder removal') files.removeFolder.mockImplementationOnce(pause);
+      else files.ensureFolder.mockImplementationOnce(pause);
+      const old = service.stepDown({
+        ...context(reclaimed, replacement.signal),
+        startedAt: 1000,
+        settled,
+      });
+      await held;
+      replacement.abort();
+      release();
+      await expect(old).rejects.toMatchObject({ name: 'AbortError' });
+      expect(files.removeFolder).toHaveBeenCalledTimes(stage === 'device lookup' ? 0 : 1);
+      expect(files.ensureFolder).toHaveBeenCalledTimes(stage === 'folder creation' ? 1 : 0);
+      expect(host.syncOverride).not.toHaveBeenCalled();
+      expect(files.waitForComplete).not.toHaveBeenCalled();
+      expect(git.refreshIndexFromHead).not.toHaveBeenCalled();
+      expect(settled).not.toHaveBeenCalled();
+      expect(calls).toEqual(['guard-on']);
+
+      await service.stepDown({ ...context(reclaimed), startedAt: 1000, settled });
+      expect(files.ensureFolder).toHaveBeenLastCalledWith(
+        expect.objectContaining({ peerDeviceId: 'VM' }),
+      );
+      expect(await readdir(join(directory, '.devchain', 'backups', 'git', 'p'))).toEqual([
+        '1970-01-01T00-00-01-000Z',
+      ]);
+      expect(exportIndexSnapshot).toHaveBeenCalledTimes(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(calls.at(-1)).toBe('cache:vm:4');
+    },
+  );
+
+  it('skips the initial guard when replacement interrupts folder inspection', async () => {
+    const replacement = new AbortController();
+    files.folderConfiguration.mockImplementationOnce(async () => {
+      replacement.abort();
+      return { type: 'sendonly' };
+    });
+    await expect(service.stepDown(context(vmOwned(), replacement.signal))).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(guard.install).not.toHaveBeenCalled();
+    expect(files.rescan).not.toHaveBeenCalled();
+    expect(host.syncScan).not.toHaveBeenCalled();
+  });
+
+  it('skips index refresh when replacement interrupts the repaired guard', async () => {
+    const replacement = new AbortController();
+    files.status.mockResolvedValue(synced({ state: 'error' }));
+    guard.install.mockResolvedValueOnce(null).mockImplementationOnce(async () => {
+      replacement.abort();
+      return null;
+    });
+    await expect(service.stepDown(context(vmOwned(), replacement.signal))).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(guard.install).toHaveBeenCalledTimes(2);
+    expect(git.refreshIndexFromHead).not.toHaveBeenCalled();
+  });
+
+  it('uses the committed queue and discards a late settlement after replacement', async () => {
+    const replacement = new AbortController();
+    const runInTarget = jest.fn(async (work: () => Promise<void>) => work());
+    const settled = jest.fn();
+    files.waitForComplete.mockImplementationOnce(async () => replacement.abort());
+    await expect(
+      service.stepDown({
+        ...context({ ...vmOwned(), generation: 4 }),
+        signal: replacement.signal,
+        runInTarget,
+        settled,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(runInTarget).toHaveBeenCalledTimes(1);
+    expect(settled).not.toHaveBeenCalled();
+    expect(calls).toEqual(['guard-on', 'home:receiveonly']);
   });
 
   it('backs up divergent Git before going receive-only and overriding from the VM', async () => {

@@ -1,3 +1,5 @@
+import { codexTrackMcp } from './track-mcp';
+import { forkDestination, pinTrackCheckout } from './fork-destination';
 import { applyProviderCliNoUpdate, getProviderCliNoUpdateOptions } from './provider-cli-policy';
 import { Injectable } from '@nestjs/common';
 import { createReadStream } from 'node:fs';
@@ -36,6 +38,7 @@ import type {
 } from './capabilities';
 import type {
   CreateSessionSavePointInput,
+  ForkResumeInput,
   PrepareSessionForkLaunchInput,
   SessionForkCapability,
   SessionForkLaunchResult,
@@ -70,6 +73,7 @@ export class CodexAdapter
     SessionForkCapability
 {
   readonly providerName = 'codex';
+  readonly trackMcp = codexTrackMcp;
   readonly traits = CODEX_TRAITS;
   readonly sessionCommands = { compact: '/compact' } as const;
 
@@ -149,9 +153,15 @@ export class CodexAdapter
     return ['mcp', 'remove', alias];
   }
 
-  buildLaunchArgs({ mode, providerSessionId, profileOptionArgs }: BuildLaunchArgsInput): {
+  buildLaunchArgs({
+    mode,
+    providerSessionId,
+    profileOptionArgs,
+    trackCheckoutPath,
+  }: BuildLaunchArgsInput): {
     argv: string[];
   } {
+    const options = pinTrackCheckout(profileOptionArgs, trackCheckoutPath, '--cd');
     const overrides = [
       ...getProviderCliNoUpdateOptions(this.providerName).args,
       ...CodexAdapter.INLINE_SCREEN_OVERRIDE,
@@ -159,17 +169,24 @@ export class CodexAdapter
     if (mode === 'restore') {
       // Codex uses a `resume` subcommand; session ID goes LAST after profile args.
       // The final config override wins over profile args; the session ID stays last.
-      return { argv: ['resume', ...profileOptionArgs, ...overrides, providerSessionId!] };
+      return { argv: ['resume', ...options, ...overrides, providerSessionId!] };
     }
-    return { argv: [...profileOptionArgs, ...overrides] };
+    return { argv: [...options, ...overrides] };
   }
 
-  async createSavePoint({
-    providerSessionId,
-    transcriptPath: sourcePath,
-    providerBinPath,
-    helperEnv,
-  }: CreateSessionSavePointInput): Promise<SessionSavePointCopy> {
+  async createSavePoint(input: CreateSessionSavePointInput): Promise<SessionSavePointCopy> {
+    return this.forkThread(input);
+  }
+
+  private async forkThread(
+    {
+      providerSessionId,
+      transcriptPath: sourcePath,
+      providerBinPath,
+      helperEnv,
+    }: CreateSessionSavePointInput,
+    destination?: string,
+  ): Promise<SessionSavePointCopy> {
     const command = applyProviderCliNoUpdate(
       this.providerName,
       [providerBinPath, 'app-server'],
@@ -178,7 +195,11 @@ export class CodexAdapter
     const result = await this.appServer.request({
       ...command,
       method: 'thread/fork',
-      params: { threadId: providerSessionId, excludeTurns: true },
+      params: {
+        threadId: providerSessionId,
+        excludeTurns: true,
+        ...(destination && { cwd: destination }),
+      },
       timeoutMs: FORK_TIMEOUT_MS,
       maxOutputBytes: FORK_MAX_OUTPUT_BYTES,
     });
@@ -191,22 +212,34 @@ export class CodexAdapter
       !id.trim() ||
       id === providerSessionId ||
       typeof transcriptPath !== 'string' ||
-      !isAbsolute(transcriptPath)
+      !isAbsolute(transcriptPath) ||
+      (destination && transcriptPath === sourcePath)
     ) {
       throw new IOError('Codex thread/fork returned an invalid ID or rollout path');
     }
-    return {
-      providerSessionId: id,
-      transcriptPath,
-      discardUnboundTranscript: () => discardForkedRollout(id, transcriptPath, sourcePath),
-    };
+    const discardUnboundTranscript = () => discardForkedRollout(id, transcriptPath, sourcePath);
+    if (
+      destination &&
+      (result.thread.cwd !== destination ||
+        (result.cwd !== undefined && result.cwd !== destination))
+    ) {
+      await discardUnboundTranscript().catch(() => undefined);
+      throw new IOError('Codex did not fork into the destination directory.');
+    }
+    return { providerSessionId: id, transcriptPath, discardUnboundTranscript };
   }
 
-  async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
-    const child = await this.createSavePoint(input);
-    const { argv } = this.buildLaunchArgs({
+  readonly trackForkConflicts = /^--(?:worktree|remote|last)(?:=|$)/;
+
+  buildForkResumeArgs(
+    input: ForkResumeInput,
+    providerSessionId: string,
+    destination = input.trackCheckoutPath,
+  ) {
+    return this.buildLaunchArgs({
       mode: 'restore',
-      providerSessionId: child.providerSessionId,
+      providerSessionId,
+      trackCheckoutPath: destination,
       profileOptionArgs: stripPositionalPrompt(input.profileOptionArgs, {
         valueFlags: [
           '-c',
@@ -232,6 +265,12 @@ export class CodexAdapter
         variadicPromptFlags: ['-i', '--image'],
       }),
     });
+  }
+
+  async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
+    const destination = await forkDestination(input, this.trackForkConflicts);
+    const child = await this.forkThread(input, destination);
+    const { argv } = this.buildForkResumeArgs(input, child.providerSessionId, destination);
     return { ...child, argv };
   }
 

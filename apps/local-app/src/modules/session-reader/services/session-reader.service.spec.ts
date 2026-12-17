@@ -270,11 +270,14 @@ describe('SessionReaderService', () => {
     it('should return full session when resolution succeeds', async () => {
       setupResolveChain();
       const session = makeSession();
+      session.activityTitle = 'Checking the build';
       mockAdapter.parseFullSession.mockResolvedValue(session);
 
       const result = await service.getTranscript('sess-1');
 
       expect(result).not.toBe(session);
+      expect(result).not.toHaveProperty('activityTitle');
+      expect(session.activityTitle).toBe('Checking the build');
       expect(result.messages).toBe(session.messages);
       expect(session.chunks).toBeUndefined();
       expect(mockSessionsService.getSession).toHaveBeenCalledWith('sess-1');

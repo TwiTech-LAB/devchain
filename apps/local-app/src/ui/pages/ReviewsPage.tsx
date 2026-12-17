@@ -1,11 +1,11 @@
-import { useState, useCallback, useRef, useMemo, useEffect } from 'react';
+import { useState, useCallback, useRef, useMemo, useEffect, useLayoutEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useToast } from '@/ui/hooks/use-toast';
 import { Button } from '@/ui/components/ui/button';
 import { Badge } from '@/ui/components/ui/badge';
 import { TONE_CLASSES } from '@/ui/lib/status-tone';
-import { Skeleton } from '@/ui/components/ui/skeleton';
+import { ReviewsPageSkeleton } from './ReviewsPageSkeleton';
 import {
   Select,
   SelectContent,
@@ -43,12 +43,26 @@ import {
   type AgentPresenceMap,
 } from '@/ui/lib/sessions';
 import { useTerminalWindowManager } from '@/ui/terminal-windows/TerminalSessionWindow';
+import { keepDraftKeysLocal, ReviewHold, useReviewHold } from '@/ui/components/review/ReviewHold';
 import { FileNavigator } from '@/ui/components/review/FileNavigator';
 import { DiffViewer, type ViewType } from '@/ui/components/review/DiffViewer';
 import { CommentPanel, type CommentNavigationTarget } from '@/ui/components/review/CommentPanel';
 import { ReviewCommentsSection } from '@/ui/components/review/ReviewCommentsSection';
 import { KeyboardShortcutsHelp } from '@/ui/components/review/KeyboardShortcutsHelp';
 import { HelpButton } from '@/ui/components/shared';
+import { useAppSocket } from '@/ui/hooks/useAppSocket';
+import type { WsEnvelope } from '@/ui/lib/socket';
+import { HeaderTrackSwitcher } from '@/ui/components/shared/HeaderTrackSwitcher';
+import { useTrackRoute, useTrackRoutePending } from '@/ui/hooks/useTrackRoute';
+import {
+  activeTracks,
+  readTrackSelection,
+  saveTrackSelection,
+  refreshTrackRoster,
+  trackQueries,
+} from '@/ui/lib/tracks';
+import type { TrackDetails } from '@/ui/lib/tracks';
+import { ParamKeyMap } from '@/ui/lib/url-filters';
 import { useReviewSubscription } from '@/ui/hooks/useReviewSubscription';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import {
@@ -60,14 +74,15 @@ import {
 } from '@/ui/hooks/useCommentMutations';
 import { useKeyboardShortcuts } from '@/ui/hooks/useKeyboardShortcuts';
 import {
-  fetchWorkingTree,
+  reviewQueries,
+  reviewQueryKeys,
   fetchCommitDiff,
   fetchActiveReview,
-  fetchCommits,
   fetchBranches,
   fetchReviewComments,
   closeReview,
   createReview,
+  isTrackCheckoutRefusal,
   type WorkingTreeFilter,
   type ChangedFile,
   type CommentType,
@@ -103,47 +118,156 @@ function DiffViewerEmptyState() {
   );
 }
 
-function ReviewsPageSkeleton() {
-  return (
-    <div className="flex flex-col h-full">
-      {/* Header skeleton */}
-      <div className="border-b p-4">
-        <div className="flex items-center gap-4">
-          <Skeleton className="h-6 w-32" />
-          <Skeleton className="h-9 w-40" />
-          <Skeleton className="h-9 w-48" />
-          <div className="flex-1" />
-          <Skeleton className="h-9 w-24" />
-        </div>
-      </div>
-      {/* Panels skeleton */}
-      <div className="flex-1 flex">
-        <div className="w-64 border-r p-4 space-y-2">
-          {Array.from({ length: 5 }).map((_, i) => (
-            <Skeleton key={i} className="h-8 w-full" />
-          ))}
-        </div>
-        <div className="flex-1 p-4">
-          <Skeleton className="h-full w-full" />
-        </div>
-        <div className="w-80 border-l p-4 space-y-2">
-          <Skeleton className="h-6 w-24 mb-4" />
-          {Array.from({ length: 3 }).map((_, i) => (
-            <Skeleton key={i} className="h-16 w-full" />
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function ReviewsPage() {
   const fetchFn = useFetchFactory();
   const navigate = useNavigate();
+  const {
+    selectedProject,
+    selectedProjectId,
+    projectsLoading,
+    projectsRefreshing,
+    projectsError,
+    refetchProjects,
+  } = useSelectedProject();
+  const routePending = useTrackRoutePending();
+  const projectId =
+    !routePending && !projectsLoading && !projectsError && selectedProject?.id === selectedProjectId
+      ? selectedProjectId
+      : undefined;
+  const tracks = useQuery({
+    ...trackQueries.list(fetchFn, projectId ?? null),
+    select: activeTracks,
+  });
+  const queryClient = useQueryClient();
+  const refreshTracks = useCallback(() => {
+    if (projectId) void refreshTrackRoster(queryClient, projectId);
+  }, [queryClient, projectId]);
+  const handleTrackEvent = useCallback(
+    ({ topic, type }: WsEnvelope) => {
+      if (topic !== `project/${projectId}/state`) return;
+      if (type === 'track.created' || type === 'track.updated' || type === 'track.removed') {
+        refreshTracks();
+      }
+    },
+    [projectId, refreshTracks],
+  );
+  useAppSocket({ message: handleTrackEvent, connect: refreshTracks }, [
+    handleTrackEvent,
+    refreshTracks,
+  ]);
+
+  const { entry, params, setSearch } = useTrackRoute(projectId);
+  const requested = useMemo(() => {
+    if (!projectId) return undefined;
+    return (
+      params.get(ParamKeyMap.track) ??
+      params.get('track') ??
+      (entry?.implicitMain ? undefined : readTrackSelection(projectId))
+    );
+  }, [entry, params, projectId]);
+  const named = requested && requested !== 'all' && requested !== 'main';
+  const track = named ? tracks.data?.find(({ id }) => id === requested) : undefined;
+  const value = track?.id ?? (requested === 'main' ? 'main' : '');
+  const settled = tracks.isSuccess && tracks.fetchStatus === 'idle';
+  // Keep the keyed subtree through a same-scope check, without authorizing its queries.
+  const checkingProject = projectsLoading || projectsRefreshing || projectsError || routePending;
+  const ready = !!projectId && !projectsRefreshing && (!named || settled);
+  const [confirmed, setConfirmed] = useState<{ projectId: string; track?: TrackDetails }>();
+  const sameProject = confirmed && confirmed.projectId === selectedProjectId;
+  const sameTrack = confirmed?.track?.id === (named ? requested : undefined);
+  const retain = sameProject && (projectId ? sameTrack : checkingProject);
+  const editor = ready ? { projectId, track } : retain ? confirmed : undefined;
+  const retry = projectsError ? refetchProjects : tracks.isError ? tracks.refetch : undefined;
+
+  useLayoutEffect(() => {
+    if (ready) setConfirmed({ projectId, track });
+    else if (!retain) setConfirmed(undefined);
+  }, [ready, projectId, track, retain]);
+
+  const selectTrack = useCallback(
+    (id: string, replace = false) => {
+      const next = new URLSearchParams(params);
+      next.delete('track');
+      if (id) next.set(ParamKeyMap.track, id);
+      else next.delete(ParamKeyMap.track);
+      setSearch(next.toString(), replace, { implicitMain: id === '' });
+    },
+    [params, setSearch],
+  );
+
+  useEffect(() => {
+    if (!ready) return;
+    const implicitMain = value === '';
+    if (!implicitMain) saveTrackSelection(projectId, value);
+    if (
+      !entry ||
+      params.has('track') ||
+      params.get(ParamKeyMap.track) !== (value || null) ||
+      Boolean(entry.implicitMain) !== implicitMain
+    ) {
+      selectTrack(value, true);
+    }
+  }, [entry, params, projectId, ready, selectTrack, value]);
+
+  if (!editor && (projectsLoading || routePending || projectsRefreshing))
+    return <ReviewsPageSkeleton />;
+  if (!projectId && !editor) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full py-16">
+        <FolderOpen className="h-12 w-12 text-muted-foreground mb-4" />
+        <h2 className="text-lg font-medium mb-2">No project selected</h2>
+        <p className="text-muted-foreground mb-4">Select a project to view code reviews.</p>
+        <Button onClick={() => navigate('/projects')}>Go to Projects</Button>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {!!tracks.data?.length && (
+        <HeaderTrackSwitcher
+          value={value}
+          placeholder="Main"
+          options={[
+            { value: 'main', label: 'Main' },
+            ...tracks.data.map(({ id, name }) => ({ value: id, label: name })),
+          ]}
+          onValueChange={selectTrack}
+        />
+      )}
+      {tracks.isError && (
+        <div role="alert" className="flex flex-col items-center gap-4 py-16">
+          <p>Failed to load tracks</p>
+          <Button onClick={() => tracks.refetch()}>Retry</Button>
+        </div>
+      )}
+      {editor ? (
+        <ReviewHold.Provider value={ready ? null : { retry }}>
+          <ScopedReviews
+            key={`${editor.projectId}:${editor.track?.id ?? 'main'}`}
+            selectedProjectId={editor.projectId}
+            track={editor.track}
+          />
+        </ReviewHold.Provider>
+      ) : (
+        !tracks.isError && <ReviewsPageSkeleton />
+      )}
+    </>
+  );
+}
+
+function ScopedReviews({
+  selectedProjectId,
+  track,
+}: {
+  selectedProjectId: string;
+  track?: TrackDetails;
+}) {
+  const fetchFn = useFetchFactory();
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const { selectedProject, selectedProjectId, projectsLoading } = useSelectedProject();
-  const apiFetch = useFetchFactory();
+  const trackId = track?.id;
+  const paused = !!useReviewHold();
 
   // UI state
   const [mode, setMode] = useState<ReviewMode>('working-tree');
@@ -169,26 +293,25 @@ export function ReviewsPage() {
     storage: localStorage,
   });
 
-  // Fetch active review
+  const activeQuery = reviewQueries.active(fetchFn, selectedProjectId, trackId);
   const { data: activeReview, isLoading: reviewLoading } = useQuery({
-    queryKey: ['active-review', selectedProjectId],
-    queryFn: () => fetchActiveReview(fetchFn, selectedProjectId!),
-    enabled: !!selectedProjectId,
+    ...activeQuery,
+    enabled: !paused,
   });
 
   // Subscribe to real-time review updates via WebSocket
-  useReviewSubscription(activeReview?.id ?? null, selectedProjectId ?? null);
+  useReviewSubscription(activeReview?.id ?? null, selectedProjectId);
 
   // Fetch working tree data
   const {
     data: workingTreeData,
     isLoading: workingTreeLoading,
     isError: workingTreeError,
+    error: workingTreeFailure,
     refetch: refetchWorkingTree,
   } = useQuery({
-    queryKey: ['working-tree', selectedProjectId, filter],
-    queryFn: () => fetchWorkingTree(fetchFn, selectedProjectId!, filter),
-    enabled: !!selectedProjectId && mode === 'working-tree',
+    ...reviewQueries.workingTree(fetchFn, selectedProjectId, trackId, filter),
+    enabled: !paused && mode === 'working-tree',
     refetchInterval: 5000, // Auto-refresh every 5 seconds
   });
 
@@ -199,15 +322,14 @@ export function ReviewsPage() {
     isError: commitError,
   } = useQuery({
     queryKey: ['commit-diff', selectedProjectId, selectedCommit?.sha],
-    queryFn: () => fetchCommitDiff(fetchFn, selectedProjectId!, selectedCommit!.sha),
-    enabled: !!selectedProjectId && mode === 'commit' && !!selectedCommit,
+    queryFn: () => fetchCommitDiff(fetchFn, selectedProjectId, selectedCommit!.sha),
+    enabled: !paused && mode === 'commit' && !!selectedCommit,
   });
 
   // Fetch commits for commit selector
   const { data: commits = [] } = useQuery({
-    queryKey: ['commits', selectedProjectId],
-    queryFn: () => fetchCommits(fetchFn, selectedProjectId!, { limit: 50 }),
-    enabled: !!selectedProjectId,
+    ...reviewQueries.commits(fetchFn, selectedProjectId, track),
+    enabled: !paused,
   });
 
   // Restore UI state from active review when it loads
@@ -230,31 +352,43 @@ export function ReviewsPage() {
 
   // Fetch branches for base selector
   const { data: branches = [] } = useQuery({
+    enabled: !paused,
     queryKey: ['branches', selectedProjectId],
-    queryFn: () => fetchBranches(fetchFn, selectedProjectId!),
-    enabled: !!selectedProjectId,
+    queryFn: () => fetchBranches(fetchFn, selectedProjectId),
   });
 
   // Fetch comments for the active review
   const { data: commentsData } = useQuery({
     queryKey: ['review-comments', activeReview?.id],
     queryFn: () => fetchReviewComments(fetchFn, activeReview!.id),
-    enabled: !!activeReview?.id,
+    enabled: !paused && !!activeReview?.id,
   });
+
+  // Disabling polling alone still lets a late result replace the mounted file or dialog.
+  useLayoutEffect(() => {
+    if (!paused) return;
+    const cancel = (queryKey: readonly unknown[]) =>
+      void queryClient.cancelQueries({ queryKey, exact: true });
+    cancel(reviewQueryKeys.active(selectedProjectId, trackId));
+    cancel(reviewQueryKeys.workingTree(selectedProjectId, trackId, filter));
+    cancel(reviewQueryKeys.commits(selectedProjectId, trackId));
+    if (selectedCommit) cancel(['commit-diff', selectedProjectId, selectedCommit.sha]);
+    if (activeReview) cancel(['review-comments', activeReview.id]);
+  }, [paused, queryClient, selectedProjectId, trackId, filter, selectedCommit, activeReview]);
 
   // Fetch agent presence for terminal integration
   const { data: agentPresence = {} as AgentPresenceMap } = useQuery({
+    enabled: !paused,
     queryKey: ['agent-presence', selectedProjectId],
-    queryFn: () => fetchAgentPresence(selectedProjectId!, apiFetch),
-    enabled: !!selectedProjectId,
+    queryFn: () => fetchAgentPresence(selectedProjectId, fetchFn),
     refetchInterval: 10000, // Refresh every 10 seconds
   });
 
   // Fetch active sessions for terminal integration
   const { data: activeSessions = [] } = useQuery({
+    enabled: !paused,
     queryKey: ['active-sessions', selectedProjectId],
-    queryFn: () => fetchActiveSessions(selectedProjectId!, fetchFn),
-    enabled: !!selectedProjectId,
+    queryFn: () => fetchActiveSessions(selectedProjectId, fetchFn),
     refetchInterval: 10000, // Refresh every 10 seconds
   });
 
@@ -274,19 +408,38 @@ export function ReviewsPage() {
   // Close review mutation
   const closeReviewMutation = useMutation({
     mutationFn: () => closeReview(fetchFn, activeReview!.id, activeReview!.version),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['active-review', selectedProjectId] });
-      queryClient.invalidateQueries({ queryKey: ['review-comments'] });
-      toast({
-        title: 'Review closed',
-        description: 'The review has been closed successfully.',
-      });
+    onSuccess: async (closedReview) => {
+      const { queryKey } = activeQuery;
+      await queryClient.cancelQueries({ queryKey });
+      // An inactive scope has no observer to refetch the closed review on invalidation.
+      queryClient.setQueryData(queryKey, (current) =>
+        current?.id === closedReview.id ? null : current,
+      );
+      queryClient.invalidateQueries({ queryKey });
+      queryClient.invalidateQueries({ queryKey: ['review-comments', closedReview.id] });
     },
   });
+  const handleCloseReview = () => {
+    if (paused) return;
+    closeReviewMutation.mutate(undefined, {
+      onSuccess: () =>
+        toast({ title: 'Review closed', description: 'The review has been closed successfully.' }),
+    });
+  };
+
+  // A pause or keyed unmount retires pending submissions, even if the same scope resumes.
+  const editorSignal = useRef<AbortSignal>();
+  useLayoutEffect(() => {
+    if (paused) return;
+    const controller = new AbortController();
+    editorSignal.current = controller.signal;
+    return () => controller.abort();
+  }, [paused]);
 
   // Create review mutation (for auto-create on first comment)
   const createReviewMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (signal: AbortSignal) => {
+      if (signal.aborted) return null;
       // Generate auto-title based on mode
       const title =
         mode === 'commit' && selectedCommit
@@ -301,18 +454,28 @@ export function ReviewsPage() {
       // Convert UI mode (hyphenated) to API mode (underscored)
       const apiMode = mode === 'working-tree' ? 'working_tree' : 'commit';
 
-      return createReview(fetchFn, {
-        projectId: selectedProjectId!,
-        title,
-        mode: apiMode,
-        baseRef: resolvedBaseRef,
-        headRef: resolvedHeadRef,
-        status: 'draft',
-      });
+      try {
+        return await createReview(fetchFn, {
+          projectId: selectedProjectId,
+          trackId,
+          title,
+          mode: apiMode,
+          baseRef: resolvedBaseRef,
+          headRef: resolvedHeadRef,
+          status: 'draft',
+        });
+      } catch (error) {
+        if (signal.aborted) return null;
+        // Another commenter may have created this scope's review first.
+        const existing = await fetchActiveReview(fetchFn, selectedProjectId, trackId);
+        if (!existing) throw error;
+        return existing;
+      }
     },
-    onSuccess: (newReview) => {
-      // Update the active review cache immediately
-      queryClient.setQueryData(['active-review', selectedProjectId], newReview);
+    onSuccess: async (review) => {
+      if (!review) return;
+      await queryClient.cancelQueries({ queryKey: activeQuery.queryKey });
+      queryClient.setQueryData(activeQuery.queryKey, review);
     },
   });
 
@@ -333,23 +496,11 @@ export function ReviewsPage() {
       commentType: CommentType,
       targetAgentIds?: string[],
     ) => {
-      let reviewId = activeReview?.id;
+      const signal = editorSignal.current;
+      if (!signal || signal.aborted) return 'interrupted' as const;
+      const reviewId = activeReview?.id ?? (await createReviewMutation.mutateAsync(signal))?.id;
+      if (!reviewId || signal.aborted) return 'interrupted' as const;
 
-      // Auto-create review if none exists
-      if (!reviewId) {
-        try {
-          const newReview = await createReviewMutation.mutateAsync();
-          reviewId = newReview.id;
-        } catch (error) {
-          // If another request created the active review concurrently, recover by refetching it.
-          const existing = await fetchActiveReview(fetchFn, selectedProjectId!);
-          if (!existing) throw error;
-          queryClient.setQueryData(['active-review', selectedProjectId], existing);
-          reviewId = existing.id;
-        }
-      }
-
-      // Create the comment
       await createCommentMutation.mutateAsync({
         reviewId,
         content,
@@ -361,54 +512,26 @@ export function ReviewsPage() {
         targetAgentIds,
       });
     },
-    [
-      activeReview?.id,
-      createReviewMutation,
-      createCommentMutation,
-      queryClient,
-      selectedProjectId,
-      selectedFile,
-      fetchFn,
-    ],
+    [activeReview?.id, createReviewMutation, createCommentMutation, selectedFile],
   );
 
-  // Handler for replying to comments with auto-create review
+  // A reply's parent belongs to an existing review and cannot move to a new one.
   const handleReplyToComment = useCallback(
     async (parentId: string, content: string) => {
-      let reviewId = activeReview?.id;
-
-      // Auto-create review if none exists (edge case, but handle it)
-      if (!reviewId) {
-        try {
-          const newReview = await createReviewMutation.mutateAsync();
-          reviewId = newReview.id;
-        } catch (error) {
-          const existing = await fetchActiveReview(fetchFn, selectedProjectId!);
-          if (!existing) throw error;
-          queryClient.setQueryData(['active-review', selectedProjectId], existing);
-          reviewId = existing.id;
-        }
-      }
-
+      if (paused || !activeReview?.id) return;
       await replyMutation.mutateAsync({
-        reviewId,
+        reviewId: activeReview.id,
         parentId,
         content,
       });
     },
-    [
-      activeReview?.id,
-      createReviewMutation,
-      replyMutation,
-      queryClient,
-      selectedProjectId,
-      fetchFn,
-    ],
+    [paused, activeReview?.id, replyMutation],
   );
 
   // Handler for navigating to a comment (from sidebar click)
   const handleNavigateToComment = useCallback(
     (target: CommentNavigationTarget) => {
+      if (paused) return;
       // Handle commit mode sync if needed
       if (activeReview?.mode === 'commit' && selectedCommit?.sha !== activeReview.headRef) {
         const reviewCommit = commits.find((c) => c.sha === activeReview.headRef);
@@ -427,7 +550,7 @@ export function ReviewsPage() {
         setSelectedCommentId(target.commentId);
       }
     },
-    [activeReview?.mode, activeReview?.headRef, selectedCommit?.sha, commits],
+    [paused, activeReview?.mode, activeReview?.headRef, selectedCommit?.sha, commits],
   );
 
   // Handler to clear selected comment (after scroll/highlight completes)
@@ -438,7 +561,7 @@ export function ReviewsPage() {
   // Handler for resolving comments (with version - used by DiffViewer)
   const handleResolveComment = useCallback(
     async (commentId: string, status: 'resolved' | 'wont_fix', version: number) => {
-      if (!activeReview?.id) return;
+      if (paused || !activeReview?.id) return;
       await resolveMutation.mutateAsync({
         reviewId: activeReview.id,
         commentId,
@@ -446,14 +569,14 @@ export function ReviewsPage() {
         version,
       });
     },
-    [activeReview?.id, resolveMutation],
+    [paused, activeReview?.id, resolveMutation],
   );
 
   // Handler for resolving comments (without version - used by ReviewCommentsSection)
   // Looks up the version from commentsData
   const handleResolveCommentSimple = useCallback(
     async (commentId: string, status: 'resolved' | 'wont_fix') => {
-      if (!activeReview?.id || !commentsData?.items) return;
+      if (paused || !activeReview?.id || !commentsData?.items) return;
       const comment = commentsData.items.find((c) => c.id === commentId);
       if (!comment) return;
       await resolveMutation.mutateAsync({
@@ -463,25 +586,25 @@ export function ReviewsPage() {
         version: comment.version,
       });
     },
-    [activeReview?.id, commentsData?.items, resolveMutation],
+    [paused, activeReview?.id, commentsData?.items, resolveMutation],
   );
 
   // Handler for deleting comments
   const handleDeleteComment = useCallback(
     async (commentId: string) => {
-      if (!activeReview?.id) return;
+      if (paused || !activeReview?.id) return;
       await deleteMutation.mutateAsync({
         reviewId: activeReview.id,
         commentId,
       });
     },
-    [activeReview?.id, deleteMutation],
+    [paused, activeReview?.id, deleteMutation],
   );
 
   // Handler for editing comments
   const handleEditComment = useCallback(
     async (commentId: string, content: string, version: number) => {
-      if (!activeReview?.id) return;
+      if (paused || !activeReview?.id) return;
       await editMutation.mutateAsync({
         reviewId: activeReview.id,
         commentId,
@@ -489,7 +612,7 @@ export function ReviewsPage() {
         version,
       });
     },
-    [activeReview?.id, editMutation],
+    [paused, activeReview?.id, editMutation],
   );
 
   // Combined loading state for comment submission
@@ -534,13 +657,21 @@ export function ReviewsPage() {
   const fileComments: ReviewComment[] =
     commentsData?.items?.filter((c) => c.filePath === selectedFile) ?? [];
 
-  // Get file info for the selected file (used for empty state messaging)
   const selectedFileInfo = selectedFile
     ? changedFiles.find((f) => f.path === selectedFile)
     : undefined;
 
+  const filesLoaded = mode === 'working-tree' ? !!workingTreeData : !!commitData;
+  useEffect(() => {
+    if (!paused && filesLoaded && selectedFile && !selectedFileInfo) {
+      setSelectedFile(null);
+      setSelectedCommentId(null);
+    }
+  }, [paused, filesLoaded, selectedFile, selectedFileInfo]);
+
   // Handle mode change
   const handleModeChange = (newMode: ReviewMode) => {
+    if (paused) return;
     setMode(newMode);
     setSelectedFile(null);
     if (newMode === 'commit') {
@@ -550,6 +681,7 @@ export function ReviewsPage() {
 
   // Handle commit selection
   const handleCommitSelect = (sha: string) => {
+    if (paused) return;
     const commit = commits.find((c) => c.sha === sha);
     setSelectedCommit(commit ?? null);
     setSelectedFile(null);
@@ -557,7 +689,7 @@ export function ReviewsPage() {
 
   // Handle file selection
   const handleSelectFile = (path: string) => {
-    setSelectedFile(path);
+    if (!paused) setSelectedFile(path);
   };
 
   // Keyboard shortcut handlers
@@ -591,7 +723,7 @@ export function ReviewsPage() {
 
   // Keyboard shortcuts
   const { isHelpOpen, closeHelp, openHelp } = useKeyboardShortcuts({
-    enabled: !projectsLoading,
+    enabled: !paused,
     handlers: {
       onNextFile: handleNextFile,
       onPreviousFile: handlePreviousFile,
@@ -600,20 +732,8 @@ export function ReviewsPage() {
     },
   });
 
-  // Project guard
-  if (!projectsLoading && !selectedProject) {
-    return (
-      <div className="flex flex-col items-center justify-center h-full py-16">
-        <FolderOpen className="h-12 w-12 text-muted-foreground mb-4" />
-        <h2 className="text-lg font-medium mb-2">No project selected</h2>
-        <p className="text-muted-foreground mb-4">Select a project to view code reviews.</p>
-        <Button onClick={() => navigate('/projects')}>Go to Projects</Button>
-      </div>
-    );
-  }
-
   // Loading state
-  if (projectsLoading || reviewLoading) {
+  if (reviewLoading) {
     return <ReviewsPageSkeleton />;
   }
 
@@ -622,57 +742,55 @@ export function ReviewsPage() {
   const hasChanges = changedFiles.length > 0;
 
   return (
-    <div className="flex flex-col h-full">
-      {/* Header */}
-      <div className="border-b px-4 py-3 bg-card">
-        <div className="flex items-center gap-4">
-          {/* Title */}
-          <div className="flex items-center gap-1">
-            <h1 className="text-lg font-semibold">Code Review</h1>
-            <HelpButton featureId="reviews" />
-          </div>
+    <div className="flex flex-col h-full" aria-busy={paused} onKeyDown={keepDraftKeysLocal}>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        {/* Mode selector */}
+        <ToggleGroup
+          type="single"
+          disabled={paused}
+          value={mode}
+          onValueChange={(v) => v && handleModeChange(v as ReviewMode)}
+          className="border rounded-md"
+        >
+          <ToggleGroupItem value="working-tree" className="text-xs px-3">
+            Working Changes
+          </ToggleGroupItem>
+          <ToggleGroupItem value="commit" className="text-xs px-3">
+            <GitCommitHorizontal className="h-3.5 w-3.5 mr-1" />
+            Commit
+          </ToggleGroupItem>
+        </ToggleGroup>
 
-          {/* Mode selector */}
-          <ToggleGroup
-            type="single"
-            value={mode}
-            onValueChange={(v) => v && handleModeChange(v as ReviewMode)}
-            className="border rounded-md"
-          >
-            <ToggleGroupItem value="working-tree" className="text-xs px-3">
-              Working Changes
-            </ToggleGroupItem>
-            <ToggleGroupItem value="commit" className="text-xs px-3">
-              <GitCommitHorizontal className="h-3.5 w-3.5 mr-1" />
-              Commit
-            </ToggleGroupItem>
-          </ToggleGroup>
+        {/* Mode-specific controls */}
+        {mode === 'working-tree' ? (
+          <>
+            {/* Base selector */}
+            <Select
+              disabled={paused}
+              value={baseRef}
+              onValueChange={(value) => !paused && setBaseRef(value)}
+            >
+              <SelectTrigger className="w-36" aria-label="Select base reference">
+                <SelectValue placeholder="Base" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="HEAD">HEAD</SelectItem>
+                {branches
+                  .filter((b) => ['main', 'master'].includes(b.name))
+                  .map((b) => (
+                    <SelectItem key={b.name} value={b.name}>
+                      {b.name}
+                    </SelectItem>
+                  ))}
+              </SelectContent>
+            </Select>
 
-          {/* Mode-specific controls */}
-          {mode === 'working-tree' ? (
-            <>
-              {/* Base selector */}
-              <Select value={baseRef} onValueChange={setBaseRef}>
-                <SelectTrigger className="w-36" aria-label="Select base reference">
-                  <SelectValue placeholder="Base" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="HEAD">HEAD</SelectItem>
-                  {branches
-                    .filter((b) => ['main', 'master'].includes(b.name))
-                    .map((b) => (
-                      <SelectItem key={b.name} value={b.name}>
-                        {b.name}
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
-
-              {/* Filter toggle */}
+            <div className="flex flex-wrap items-center gap-2">
               <ToggleGroup
                 type="single"
+                disabled={paused}
                 value={filter}
-                onValueChange={(v) => v && setFilter(v as WorkingTreeFilter)}
+                onValueChange={(v) => !paused && v && setFilter(v as WorkingTreeFilter)}
                 className="border rounded-md"
               >
                 <ToggleGroupItem value="all" className="text-xs px-3">
@@ -690,31 +808,35 @@ export function ReviewsPage() {
               <Button
                 variant="ghost"
                 size="icon"
+                disabled={paused}
                 onClick={() => refetchWorkingTree()}
                 title="Refresh"
               >
                 <RefreshCw className={cn('h-4 w-4', workingTreeLoading && 'animate-spin')} />
               </Button>
-            </>
-          ) : (
-            /* Commit selector */
-            <Select value={selectedCommit?.sha ?? ''} onValueChange={handleCommitSelect}>
-              <SelectTrigger className="w-80" aria-label="Select commit to review">
-                <SelectValue placeholder="Select a commit to review" />
-              </SelectTrigger>
-              <SelectContent>
-                {commits.map((commit) => (
-                  <SelectItem key={commit.sha} value={commit.sha}>
-                    <span className="font-mono text-xs">{commit.sha.slice(0, 7)}</span>
-                    <span className="ml-2 truncate">{commit.message}</span>
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-
-          <div className="flex-1" />
-
+            </div>
+          </>
+        ) : (
+          /* Commit selector */
+          <Select
+            disabled={paused}
+            value={selectedCommit?.sha ?? ''}
+            onValueChange={handleCommitSelect}
+          >
+            <SelectTrigger className="w-80 max-w-full" aria-label="Select commit to review">
+              <SelectValue placeholder="Select a commit to review" />
+            </SelectTrigger>
+            <SelectContent>
+              {commits.map((commit) => (
+                <SelectItem key={commit.sha} value={commit.sha}>
+                  <span className="font-mono text-xs">{commit.sha.slice(0, 7)}</span>
+                  <span className="ml-2 truncate">{commit.message}</span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
           {/* File count */}
           {hasChanges && (
             <span className="text-sm text-muted-foreground">
@@ -737,14 +859,14 @@ export function ReviewsPage() {
             </Badge>
           )}
 
-          {/* Keyboard shortcuts help */}
+          <HelpButton featureId="reviews" className="h-9 w-9" />
           <TooltipProvider>
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8"
+                  className="h-9 w-9"
                   onClick={openHelp}
                   title="Keyboard shortcuts"
                 >
@@ -765,9 +887,13 @@ export function ReviewsPage() {
           <AlertCircle className="h-12 w-12 text-destructive mb-4" />
           <h2 className="text-lg font-medium mb-2">Failed to load changes</h2>
           <p className="text-muted-foreground mb-4">
-            There was an error loading the changes. Please try again.
+            {mode === 'working-tree' && isTrackCheckoutRefusal(workingTreeFailure)
+              ? workingTreeFailure.message
+              : 'There was an error loading the changes. Please try again.'}
           </p>
-          <Button onClick={() => refetchWorkingTree()}>Retry</Button>
+          <Button disabled={paused} onClick={() => refetchWorkingTree()}>
+            Retry
+          </Button>
         </div>
       )}
 
@@ -862,6 +988,7 @@ export function ReviewsPage() {
                           viewType={diffViewType}
                           onViewTypeChange={setDiffViewType}
                           projectId={selectedProjectId}
+                          trackId={trackId}
                           comments={fileComments}
                           onAddComment={handleAddComment}
                           onReplyToComment={handleReplyToComment}
@@ -892,11 +1019,12 @@ export function ReviewsPage() {
                         reviewId={activeReview.id}
                         review={activeReview}
                         projectId={selectedProjectId}
+                        trackId={trackId}
                         selectedFile={selectedFile}
                         onNavigateToComment={handleNavigateToComment}
                         onSelectFile={handleSelectFile}
                         selectedCommentId={selectedCommentId}
-                        onCloseReview={() => closeReviewMutation.mutate()}
+                        onCloseReview={handleCloseReview}
                         isClosingReview={closeReviewMutation.isPending}
                       />
                     ) : (
@@ -941,6 +1069,7 @@ export function ReviewsPage() {
                         viewType={diffViewType}
                         onViewTypeChange={setDiffViewType}
                         projectId={selectedProjectId}
+                        trackId={trackId}
                         comments={fileComments}
                         onAddComment={handleAddComment}
                         onReplyToComment={handleReplyToComment}
@@ -968,11 +1097,12 @@ export function ReviewsPage() {
                       reviewId={activeReview.id}
                       review={activeReview}
                       projectId={selectedProjectId}
+                      trackId={trackId}
                       selectedFile={selectedFile}
                       onNavigateToComment={handleNavigateToComment}
                       onSelectFile={handleSelectFile}
                       selectedCommentId={selectedCommentId}
-                      onCloseReview={() => closeReviewMutation.mutate()}
+                      onCloseReview={handleCloseReview}
                       isClosingReview={closeReviewMutation.isPending}
                     />
                   ) : (

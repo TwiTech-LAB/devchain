@@ -7,7 +7,7 @@ describe('EventMapperService', () => {
     service = new EventMapperService();
   });
 
-  it('maps epic.deleted with projectId for ingest forwarding', () => {
+  it('maps epic.deleted with project and instance IDs for ingest forwarding', () => {
     const payload = {
       epicId: 'epic-1',
       projectId: 'project-1',
@@ -20,6 +20,7 @@ describe('EventMapperService', () => {
       { name: 'epic.deleted', payload },
       'evt-epic-deleted-1',
       'user-1',
+      { instanceId: 'vm-1' },
     );
 
     expect(result.source).toBe('workflow');
@@ -28,7 +29,8 @@ describe('EventMapperService', () => {
     expect(result.forwardingUserId).toBe('user-1');
     expect(result.recipientMode).toBe('self');
     expect(result.projectId).toBe('project-1');
-    expect(result.payload).toEqual(payload);
+    expect(result.payload).toEqual({ ...payload, instanceId: 'vm-1' });
+    expect(payload).not.toHaveProperty('instanceId');
   });
 
   it('maps a generic AUQ notice without scoped identifiers or content', () => {

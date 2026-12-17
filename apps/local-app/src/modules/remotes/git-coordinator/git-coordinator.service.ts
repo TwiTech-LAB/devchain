@@ -208,8 +208,12 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
   }
 
   /** Acquire this permit before ProjectGitMutex; never acquire it recursively. */
-  async withVmPermit<T>(projectId: string, operation: () => Promise<T>): Promise<T> {
-    return this.waitForVm(projectId, operation);
+  async withVmPermit<T>(
+    projectId: string,
+    operation: () => Promise<T>,
+    fence?: GitFence,
+  ): Promise<T> {
+    return this.waitForVm(projectId, operation, fence);
   }
 
   async withHostMutation<T>(
@@ -580,6 +584,7 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
   private async waitForVm<T>(
     projectId: string,
     operation: (record: GitCoordinatorRecord) => Promise<T>,
+    fence?: GitFence,
   ): Promise<T> {
     const deadline = Date.now() + this.timings.acquireMs;
     let reason = 'Git ownership is changing';
@@ -591,7 +596,10 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
         const record = this.readRecord(projectId);
         homeName = oneLine(record.homeName ?? homeName);
         if (record.closed) throw gitAdmissionClosed();
-        const known = await this.reconcile(projectId, record);
+        // Check before taking Git back. Reclaim itself advances the generation under this lock.
+        const known = fence
+          ? await this.reconcileFenced(projectId, record, fence)
+          : await this.reconcile(projectId, record);
         if (!known) {
           reason = 'a persisted Git process cannot be verified';
           return { admitted: false } as const;
@@ -754,10 +762,11 @@ export class GitCoordinatorService implements OnApplicationBootstrap, OnModuleDe
     projectId: string,
     record: GitCoordinatorRecord,
     fence: GitFence,
-  ): Promise<void> {
+  ): Promise<boolean> {
     this.assertFence(record, fence);
-    await this.reconcile(projectId, record);
+    const known = await this.reconcile(projectId, record);
     this.assertFence(record, fence);
+    return known;
   }
 
   private async reconcile(projectId: string, record: GitCoordinatorRecord): Promise<boolean> {

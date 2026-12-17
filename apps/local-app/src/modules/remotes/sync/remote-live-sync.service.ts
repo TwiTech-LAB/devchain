@@ -1,3 +1,11 @@
+import {
+  RemoteRoutineScheduler,
+  RoutineCapacityBusy,
+  RoutineProjectBusy,
+  rethrowDeferred,
+  directRead,
+  type VmRead,
+} from './remote-routine-scheduler.service';
 import { RemoteFileSyncService } from './remote-file-sync.service';
 import { createHash } from 'node:crypto';
 import { Inject, Injectable, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
@@ -23,20 +31,31 @@ const PARTIAL_TABLES = ['epics', 'epic_tags', 'epic_comments', 'epic_time_segmen
 
 const ID_SET_TABLES = ['epics', 'epic_comments', 'epic_time_segments'] as const;
 
+interface RoutineTurn {
+  scheduledAt: number;
+  files: boolean;
+  replica: boolean;
+  replicaFirst: boolean;
+  joined: boolean;
+}
+
 interface SyncTarget {
   readonly projectId: string;
   readonly remoteId: string;
   readonly controller: AbortController;
-  /** The next pull asks for complete ID sets. */
-  fullDue: boolean;
+  /** Only a reconciliation dispatched with this request can retire it. */
+  fullRequest: symbol | null;
   lastFullAt: number;
-  offline: boolean;
   /** An apply failed and the re-snapshot has not succeeded yet; no earlier than `resnapshotAt`. */
   resnapshotDue: boolean;
   resnapshotAt: number;
   /** Hash of the whole-arriving tables as last applied, to skip pulls that change nothing. */
   appliedHash: string | null;
   inFlight: Promise<void> | null;
+  pulling?: boolean;
+  routinePull?: RoutineTurn;
+  pending?: RoutineTurn;
+  lastExplicit?: number;
   /** A queued pull that has not started; `pullNow` callers join it. */
   queuedPull: Promise<void> | null;
 }
@@ -55,8 +74,8 @@ export class RemoteLiveSyncService
   implements OnApplicationBootstrap, OnApplicationShutdown, RemoteMirrorSyncPort
 {
   private readonly targets = new Map<string, SyncTarget>();
-  private timer: NodeJS.Timeout | null = null;
   private stopped = false;
+  private readonly unregisterHealth: () => void;
   private readonly syncIntervalMs: number;
   private readonly reconcileIntervalMs: number;
 
@@ -67,10 +86,21 @@ export class RemoteLiveSyncService
     private readonly applier: ProjectReplicaApplier,
     private readonly builder: ProjectReplicaBuilder,
     private readonly files: RemoteFileSyncService,
+    private readonly scheduler: RemoteRoutineScheduler,
   ) {
     const config = getEnvConfig();
     this.syncIntervalMs = config.REMOTES_SYNC_INTERVAL_MS;
     this.reconcileIntervalMs = config.REMOTES_RECONCILE_INTERVAL_MS;
+    this.unregisterHealth = health.registerPollListener({
+      polled: () => undefined,
+      lost: (remoteId) => {
+        // A version mismatch alone still permits replica pulls.
+        if (this.canPull(remoteId)) return;
+        for (const target of this.targets.values()) {
+          if (target.remoteId === remoteId) target.fullRequest = Symbol();
+        }
+      },
+    });
   }
 
   async onApplicationBootstrap(): Promise<void> {
@@ -79,42 +109,85 @@ export class RemoteLiveSyncService
       if (binding.state === 'remote')
         this.start(binding.projectId, binding.remoteId, { full: true });
     }
-    this.timer = setInterval(() => this.tick(), this.syncIntervalMs);
-    this.timer.unref?.();
   }
 
   async onApplicationShutdown(): Promise<void> {
+    if (this.stopped) return;
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    this.unregisterHealth();
     const targets = [...this.targets.values()];
     this.targets.clear();
     for (const target of targets) target.controller.abort();
-    await Promise.all(targets.map((target) => target.inFlight));
+    await Promise.all(targets.map((target) => this.drain(target)));
     for (const target of targets) this.files.forget(target.projectId);
   }
 
   /** Idempotent; restarting a running project keeps its state. */
   start(projectId: string, remoteId: string, options: { full?: boolean } = {}): void {
+    if (this.stopped) return;
     const existing = this.targets.get(projectId);
     if (existing?.remoteId === remoteId) {
-      if (options.full) existing.fullDue = true;
+      if (options.full) existing.fullRequest = Symbol();
       return;
     }
-    this.targets.set(projectId, {
+    existing?.controller.abort();
+    const target: SyncTarget = {
       projectId,
       remoteId,
       controller: new AbortController(),
-      fullDue: options.full === true,
+      fullRequest: options.full || !this.canPull(remoteId) ? Symbol() : null,
       lastFullAt: Date.now(),
-      offline: false,
       resnapshotDue: false,
       resnapshotAt: 0,
       appliedHash: null,
       inFlight: null,
       queuedPull: null,
-    });
-    existing?.controller.abort();
+    };
+    this.targets.set(projectId, target);
+    this.scheduler.track(
+      {
+        projectId,
+        remoteId,
+        signal: target.controller.signal,
+        runInTarget: (work) => this.enqueue(target, work),
+      },
+      this.syncIntervalMs,
+      async ({ read, check, scheduledAt, deferred }) => {
+        const ready = () => {
+          if (!this.isCurrent(target)) return false;
+          if (target.lastExplicit !== undefined && target.lastExplicit >= scheduledAt) return false;
+          if (target.inFlight && (deferred || target.pending))
+            throw new RoutineProjectBusy(target.inFlight);
+          return !target.inFlight;
+        };
+        if (!ready()) return;
+        const binding = await this.bindings.get(projectId);
+        if (!ready() || binding?.state !== 'remote' || binding.remoteId !== remoteId) return;
+        check();
+        const turn = target.pending ?? {
+          scheduledAt,
+          files: true,
+          replica: true,
+          replicaFirst: false,
+          joined: false,
+        };
+        if (turn.scheduledAt !== scheduledAt) {
+          turn.scheduledAt = scheduledAt;
+          turn.replica = true;
+        }
+        target.routinePull = turn;
+        target.pending = undefined;
+        try {
+          await this.launch(target, read, turn);
+        } catch (error) {
+          if (error instanceof RoutineCapacityBusy) target.pending = turn;
+          throw error;
+        } finally {
+          turn.joined = false;
+          target.routinePull = undefined;
+        }
+      },
+    );
     logger.info({ projectId, remoteId }, 'Live sync started');
   }
 
@@ -125,8 +198,13 @@ export class RemoteLiveSyncService
     this.targets.delete(projectId);
     target.controller.abort();
     logger.info({ projectId }, 'Live sync stopped');
-    await target.inFlight;
-    this.files.forget(projectId);
+    await this.drain(target);
+    if (!this.targets.has(projectId)) this.files.forget(projectId);
+  }
+
+  private async drain(target: SyncTarget): Promise<void> {
+    // A committed step-down may itself need the live queue.
+    await Promise.all([target.inFlight, this.scheduler.drainOwnership(target.controller.signal)]);
   }
 
   isRunning(projectId: string): boolean {
@@ -143,7 +221,9 @@ export class RemoteLiveSyncService
   async syncNow(projectId: string): Promise<void> {
     const target = this.targets.get(projectId);
     if (!target) return;
-    await (target.inFlight ?? this.launch(target));
+    if (target.routinePull) target.routinePull.joined = true;
+    if (target.routinePull || target.pulling || target.queuedPull) await target.inFlight;
+    else await this.launch(target);
   }
 
   /** Unlike `syncNow`, never settles for a pull that began before this call. */
@@ -153,24 +233,68 @@ export class RemoteLiveSyncService
     await (target.queuedPull ?? this.launch(target));
   }
 
-  private tick(): void {
-    for (const target of this.targets.values()) {
-      if (!target.inFlight) void this.launch(target);
-    }
-  }
-
-  private launch(target: SyncTarget): Promise<void> {
-    target.queuedPull = this.enqueue(target, async () => {
-      target.queuedPull = null;
+  private launch(target: SyncTarget, read: VmRead = directRead, turn?: RoutineTurn): Promise<void> {
+    const readReplica: VmRead = async (request) => {
       try {
-        await this.pullWithFiles(target);
-      } catch (error: unknown) {
-        if (!this.stopped) {
+        return await read(request);
+      } catch (error) {
+        // A joined caller needs the replica before this queue entry drains.
+        if (!(error instanceof RoutineCapacityBusy) || !turn?.joined || !this.isCurrent(target))
+          throw error;
+        return request();
+      }
+    };
+    const refresh = async () => {
+      if (!this.isCurrent(target)) return;
+      try {
+        await this.pull(target, readReplica);
+      } catch (error) {
+        rethrowDeferred(error);
+        if (this.isCurrent(target))
           logger.warn({ err: error, projectId: target.projectId }, 'Live sync pull failed');
+      }
+      if (turn) turn.replica = false;
+    };
+    const run = this.enqueue(target, async () => {
+      if (target.queuedPull === run) target.queuedPull = null;
+      if (!this.isCurrent(target)) return;
+      target.pulling = true;
+      try {
+        // If both operations lost admission, give the replica the next first read.
+        const pulledFirst = turn?.replicaFirst && turn.replica;
+        if (pulledFirst) await refresh();
+        if ((!turn || turn.files) && this.isCurrent(target)) {
+          try {
+            await this.files.tick(
+              target.projectId,
+              target.remoteId,
+              () => this.isCurrent(target),
+              target.controller.signal,
+              read,
+              turn?.scheduledAt ?? null,
+            );
+            if (turn) turn.files = false;
+          } catch (error) {
+            if (error instanceof RoutineCapacityBusy && turn) turn.replicaFirst = true;
+            else {
+              if (this.isCurrent(target))
+                logger.warn({ err: error, projectId: target.projectId }, 'Live sync upkeep failed');
+              if (turn) turn.files = false;
+            }
+          }
         }
+        if (!turn || turn.replica || (turn.joined && !pulledFirst)) await refresh();
+        if (turn?.files) throw new RoutineCapacityBusy();
+        if (!turn) {
+          target.lastExplicit = performance.now();
+          target.pending = undefined;
+        }
+      } finally {
+        target.pulling = false;
       }
     });
-    return target.queuedPull;
+    if (!turn) target.queuedPull = run;
+    return run;
   }
 
   private enqueue<T>(target: SyncTarget, work: () => Promise<T>): Promise<T> {
@@ -185,31 +309,44 @@ export class RemoteLiveSyncService
     return run;
   }
 
-  private async pullWithFiles(target: SyncTarget): Promise<void> {
-    await this.files.tick(
-      target.projectId,
-      target.remoteId,
-      () => this.isCurrent(target),
-      target.controller.signal,
-    );
-    if (this.isCurrent(target)) await this.pull(target);
+  private canPull(remoteId: string): boolean {
+    try {
+      const state = this.health.getState(remoteId);
+      return !!state?.online && !state.apiKeyRejected;
+    } catch {
+      // Unknown health must not interrupt the poll's other listeners or its broadcast.
+      return false;
+    }
   }
 
-  private async pull(target: SyncTarget): Promise<void> {
-    const { projectId, remoteId } = target;
-    const health = this.health.getState(remoteId);
-    // A rejected API key blocks every pull, so it counts as offline until the key is fixed.
-    if (!health.online || health.apiKeyRejected) {
-      target.offline = true;
-      return;
-    }
-    if (target.offline) {
-      target.offline = false;
-      target.fullDue = true;
-    }
+  private dispatch<T>(target: SyncTarget, read: VmRead, request: (full: boolean) => Promise<T>) {
+    return read(async () => {
+      if (!this.isCurrent(target)) return null;
+      if (!this.canPull(target.remoteId)) {
+        target.fullRequest = Symbol();
+        return null;
+      }
+      const { fullRequest } = target;
+      const at = Date.now();
+      const full = fullRequest !== null || at - target.lastFullAt >= this.reconcileIntervalMs;
+      const value = await request(full);
+      return { value, full, fullRequest, at };
+    });
+  }
 
+  private reconciled(
+    target: SyncTarget,
+    request: { fullRequest: symbol | null; at: number },
+  ): void {
+    if (target.fullRequest === request.fullRequest) target.fullRequest = null;
+    target.lastFullAt = request.at;
+  }
+
+  private async pull(target: SyncTarget, read: VmRead): Promise<void> {
+    const { projectId, remoteId } = target;
     const binding = await this.bindings.get(projectId);
-    if (!binding || binding.state !== 'remote' || binding.remoteId !== remoteId) return;
+    if (!this.isCurrent(target) || binding?.state !== 'remote' || binding.remoteId !== remoteId)
+      return;
 
     // A persisted failure outlives this target (restart, detach cancel): the
     // mirror is only known good again after a re-snapshot, so an incremental
@@ -219,24 +356,23 @@ export class RemoteLiveSyncService
       target.resnapshotAt = 0;
     }
 
-    const now = Date.now();
     if (target.resnapshotDue) {
-      if (now >= target.resnapshotAt) await this.resnapshot(target, binding);
+      if (Date.now() >= target.resnapshotAt) await this.resnapshot(target, binding, read);
       return;
     }
 
-    const full = target.fullDue || now - target.lastFullAt >= this.reconcileIntervalMs;
-    let changes: ProjectReplicaChanges;
-    try {
-      changes = await this.host.changes(remoteId, projectId, { since: binding.hostCursor, full });
-    } catch (error) {
-      if (error instanceof RemoteHostRequestError && error.status === null) return;
+    const response = await this.dispatch(target, read, (full) =>
+      this.host.changes(remoteId, projectId, { since: binding.hostCursor, full }),
+    ).catch((error: unknown) => {
+      if (error instanceof RemoteHostRequestError && error.status === null) return null;
       throw error;
-    }
-    if (!this.isCurrent(target)) return;
-
+    });
+    if (!response || !this.isCurrent(target)) return;
+    const changes = response.value;
     const hash = wholeTablesHash(changes);
-    if (await this.needsApply(target, changes, hash)) {
+    const apply = await this.needsApply(target, changes, hash);
+    if (!this.isCurrent(target)) return;
+    if (apply) {
       try {
         await this.applier.apply(changes.replica, {
           mode: 'live',
@@ -250,17 +386,15 @@ export class RemoteLiveSyncService
         if (!this.isCurrent(target)) return;
         logger.warn({ err: error, projectId, table: error.table }, 'Live sync apply failed');
         await this.bindings.update(projectId, { syncError: error.message });
-        await this.resnapshot(target, binding);
+        await this.resnapshot(target, binding, read);
         return;
       }
       if (!this.isCurrent(target)) return;
       await this.advanceCursor(binding, changes.cursor);
     }
+    if (!this.isCurrent(target)) return;
     target.appliedHash = hash;
-    if (full) {
-      target.fullDue = false;
-      target.lastFullAt = now;
-    }
+    if (response.full && changes.idSets) this.reconciled(target, response);
   }
 
   /**
@@ -300,11 +434,18 @@ export class RemoteLiveSyncService
    * home's provider env values and home's instance-level provider config
    * stay as they are.
    */
-  private async resnapshot(target: SyncTarget, binding: RemoteProjectBinding): Promise<void> {
+  private async resnapshot(
+    target: SyncTarget,
+    binding: RemoteProjectBinding,
+    read: VmRead,
+  ): Promise<void> {
     const { projectId, remoteId } = target;
     try {
-      const snapshot = await this.host.exportReplica(remoteId, projectId, 'attach');
-      if (!this.isCurrent(target)) return;
+      const response = await this.dispatch(target, read, () =>
+        this.host.exportReplica(remoteId, projectId, 'attach'),
+      );
+      if (!response || !this.isCurrent(target)) return;
+      const snapshot = response.value;
       await this.applier.apply(snapshot, {
         mode: 'full',
         remoteId,
@@ -313,19 +454,20 @@ export class RemoteLiveSyncService
         createMissingProviders: true,
       });
       if (!this.isCurrent(target)) return;
-      target.resnapshotDue = false;
-      target.appliedHash = null;
-      target.fullDue = false;
-      target.lastFullAt = Date.now();
       await this.bindings.update(projectId, {
         syncError: null,
         ...(isLater(snapshot.generatedAt, binding.hostCursor) && {
           hostCursor: snapshot.generatedAt,
         }),
       });
+      if (!this.isCurrent(target)) return;
+      target.resnapshotDue = false;
+      target.appliedHash = null;
+      this.reconciled(target, response);
       logger.info({ projectId }, 'Live sync re-snapshot applied');
     } catch (error) {
       if (!this.isCurrent(target)) return;
+      rethrowDeferred(error);
       target.resnapshotDue = true;
       target.resnapshotAt = Date.now() + this.reconcileIntervalMs;
       logger.error({ err: error, projectId }, 'Live sync re-snapshot failed; retrying later');

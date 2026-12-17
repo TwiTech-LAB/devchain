@@ -6,8 +6,17 @@ import { TerminalImageInputService } from './terminal-image-input.service';
 import { HumanPromptInputService } from './human-prompt-input.service';
 import { HumanPromptStateService } from './human-prompt-state.service';
 import { TerminalIOService } from './terminal-io/terminal-io.service';
-import { ShellForegroundError } from './terminal-io/delivery';
+import { ShellForegroundError, ForegroundUnavailableError } from './terminal-io/delivery';
 import { TerminalSessionRegistry } from './terminal-session/terminal-session-registry';
+
+const fixtures: { registry: TerminalSessionRegistry; io: TerminalIOService }[] = [];
+
+afterEach(async () => {
+  for (const { registry, io } of fixtures.splice(0)) {
+    for (const id of registry.list()) registry.dispose(id);
+    await io.beforeApplicationShutdown();
+  }
+});
 
 // Exercise the real pane queue and wire payload; hold only the process and storage boundaries.
 function fixture(provider = 'claude') {
@@ -21,15 +30,29 @@ function fixture(provider = 'claude') {
   const session = registry.create(gesture.sessionId, target.name);
   session.subscribe('writer');
   session.claimAuthority('writer');
+  const guest = {
+    pane: '%72',
+    server: '200',
+    replies: [] as ('written' | 'lost' | 'refused')[],
+    lookup: true,
+  };
   const command = jest.fn(async ({ argv }: ProcessExecutorOptions) => {
     let stdout = '';
+    if (argv.at(-1)?.includes('#{session_created}') && guest.lookup)
+      stdout = [guest.server, '$1', '123', guest.pane, '100', target.name].join(' ');
+    if (argv[1] === 'if-shell') {
+      const reply = guest.replies.shift() ?? 'written';
+      stdout = reply === 'lost' ? '' : 'guest-' + reply + '\n';
+    }
     if (argv.includes(';')) stdout = '%72 100 8 2\ncurrent draft';
     if (argv.at(-1) === '#{pane_id}') stdout = '%72';
     if (argv.at(-1) === '#{pane_pid}') stdout = '100';
+    if (argv.at(-1) === '#{pane_pid} #{pane_id}') stdout = '100 %72';
     if (argv[0] === 'ps') stdout = '101';
     return { success: true, stdout, stderr: '', exitCode: 0, timedOut: false, truncated: false };
   });
   const io = new TerminalIOService({ run: command } as never, {} as never, prompt, {} as never);
+  fixtures.push({ registry, io });
   const gate = { isWritable: jest.fn(() => true) };
   const rows = {
     getSession: () => ({
@@ -40,18 +63,21 @@ function fixture(provider = 'claude') {
     getSessionProjectScope: () => ({ projectId: gesture.projectId }),
   };
   const images = { resolvePath: jest.fn(async () => path) };
+  const humanInput = new HumanPromptInputService(prompt, new EventEmitter2());
   const service = new TerminalImageInputService(
     registry,
     rows as never,
     gate as never,
     images as never,
     prompt,
-    new HumanPromptInputService(prompt, new EventEmitter2()),
+    humanInput,
     io,
   );
   expect(service.begin('writer', gesture).status).toBe('ready');
   const pastes = () => command.mock.calls.filter(([c]) => c.argv[1] === 'paste-buffer');
   return {
+    guest,
+    humanInput,
     target,
     gesture,
     input,
@@ -68,7 +94,121 @@ function fixture(provider = 'claude') {
   };
 }
 
+function sendGuest(f: ReturnType<typeof fixture>, submitKeys = ['Enter'], preKeys: string[] = []) {
+  return f.io.deliverImmediate(f.target, 'guest', {
+    requireForegroundProgram: false,
+    postPasteDelayMs: 0,
+    submitKeys,
+    preKeys,
+  });
+}
+
 describe('TTY image delivery', () => {
+  it.each([
+    ['submit', true],
+    ['paste-only', true],
+    ['lost paste', true],
+    ['lost pre-key', true],
+    ['refused submit', true],
+    ['pre-key then refused paste', true],
+    ['refused pre-key', false],
+    ['refused paste', false],
+    ['other pane', false],
+    ['lookup failed', false],
+    ['registration failed', false],
+  ] as const)(
+    'checks guest interference for %s and permits a fresh gesture',
+    async (mode, stale) => {
+      const f = fixture();
+      expect(f.command).not.toHaveBeenCalled();
+      const prompt = f.prompt.recordPromptText(f.target.name);
+      if (mode === 'other pane') f.guest.pane = '%73';
+      if (mode === 'lookup failed') f.guest.lookup = false;
+      if (mode === 'lost paste' || mode === 'lost pre-key') f.guest.replies.push('lost');
+      if (mode === 'refused paste' || mode === 'refused pre-key') f.guest.replies.push('refused');
+      if (mode === 'refused submit' || mode === 'pre-key then refused paste')
+        f.guest.replies.push('written', 'refused');
+      const guest =
+        mode === 'registration failed'
+          ? f.io.deliverImmediate(
+              {
+                ...f.target,
+                registration: {
+                  projectId: f.gesture.projectId,
+                  guestId: 'guest',
+                  tmuxSessionId: f.target.name,
+                  sessionIdentity: '200 $1 123',
+                  isCurrent: async () => false,
+                },
+              },
+              'guest',
+              { requireForegroundProgram: false },
+            )
+          : sendGuest(
+              f,
+              mode === 'paste-only' ? [] : ['Enter'],
+              mode.includes('pre-key') ? ['Escape'] : [],
+            );
+      if (['submit', 'other pane', 'paste-only'].includes(mode)) await guest;
+      else await expect(guest).rejects.toThrow();
+      expect(f.prompt.getState(f.target.name)).toEqual(prompt);
+      await expect(f.service.paste('writer', f.input)).resolves.toMatchObject({
+        status: stale ? 'stale' : 'delivered',
+      });
+      expect(f.pastes()).toHaveLength(stale ? 0 : 1);
+      const gesture = { ...f.gesture, gestureId: randomUUID() };
+      expect(f.service.begin('writer', gesture).status).toBe('ready');
+      await expect(f.service.paste('writer', { ...f.input, ...gesture })).resolves.toMatchObject({
+        status: 'delivered',
+      });
+    },
+  );
+
+  it('captures guest evidence before gateway admission and before waiting in the pane queue', async () => {
+    const f = fixture();
+    let admit!: () => void;
+    const gesture = { ...f.gesture, gestureId: randomUUID() };
+    const ready = f.service.begin(
+      'writer',
+      gesture,
+      (_, accept) =>
+        new Promise((resolve) => {
+          admit = () => resolve(accept(false));
+        }),
+    );
+    let release!: () => void;
+    let started!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const run = f.command.getMockImplementation()!;
+    f.command.mockImplementation(async (call) => {
+      if (call.argv[1] === 'if-shell') {
+        started();
+        await held;
+      }
+      return run(call);
+    });
+    const guest = sendGuest(f);
+    await entered;
+    const queued = jest.spyOn(f.io, 'withComposer');
+    const upload = f.service.paste('writer', f.input);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(queued).toHaveBeenCalled();
+    release();
+    await guest;
+    admit();
+    await ready;
+    await expect(upload).resolves.toMatchObject({ status: 'stale' });
+    await expect(f.service.paste('writer', { ...f.input, ...gesture })).resolves.toMatchObject({
+      status: 'stale',
+    });
+    expect(f.pastes()).toHaveLength(0);
+  });
+
   it.each(['codex', 'agy'])(
     'represents an absolute path containing both quotes for %s',
     async (provider) => {
@@ -209,7 +349,7 @@ describe('TTY image delivery', () => {
       await expect(pane.submit(guard)).rejects.toThrow(ShellForegroundError);
       activePane = '%72';
       pinnedPid = '';
-      await expect(pane.submit(guard)).rejects.toThrow(ShellForegroundError);
+      await expect(pane.submit(guard)).rejects.toThrow(ForegroundUnavailableError);
     });
     expect(f.pastes()).toHaveLength(0);
     expect(f.command.mock.calls.filter(([cmd]) => cmd.argv.includes('Enter'))).toHaveLength(0);
@@ -241,6 +381,16 @@ describe('form image Send', () => {
       segments: mixed ? [image, { kind: 'text', text: 'next segment' }, image] : [image],
     };
   }
+
+  it('retains the original form reservation before delayed execution', async () => {
+    const f = fixture();
+    const send = f.service.prepareFormSend('writer', request(f));
+    expect(f.command).not.toHaveBeenCalled();
+    await sendGuest(f);
+    await expect(send()).resolves.toMatchObject({ status: 'rejected', confirmedSegments: 0 });
+    expect(f.pastes()).toHaveLength(0);
+    expect(f.command.mock.calls.filter(([cmd]) => cmd.argv[1] === 'send-keys')).toHaveLength(0);
+  });
 
   it('submits once Copilot renders the exact camera chip across two narrow composer rows', async () => {
     const f = fixture('copilot');
@@ -331,6 +481,11 @@ describe('form image Send', () => {
 
   it.each([
     'unchanged',
+    'guest submit',
+    'uncertain guest',
+    'other pane',
+    'guest lookup failed',
+    'replacement observation',
     'keypad',
     'ordinary typing',
     'screen changed',
@@ -358,6 +513,26 @@ describe('form image Send', () => {
       acknowledgedImages: 1,
     });
     expect(f.pastes()).toHaveLength(1);
+    const activation = jest.spyOn(f.humanInput, 'run');
+    if (change === 'guest submit') await sendGuest(f);
+    if (change === 'uncertain guest') {
+      f.guest.replies.push('lost');
+      await expect(sendGuest(f)).rejects.toThrow();
+    }
+    if (change === 'other pane') {
+      f.guest.pane = '%73';
+      await sendGuest(f);
+    }
+    if (change === 'guest lookup failed') {
+      f.guest.lookup = false;
+      await expect(sendGuest(f)).rejects.toThrow();
+    }
+    if (change === 'replacement observation') {
+      f.guest.replies.push('refused', 'refused');
+      await expect(sendGuest(f)).rejects.toThrow();
+      f.guest.server = '201';
+      await expect(sendGuest(f)).rejects.toThrow();
+    }
     if (change === 'keypad') await f.io.sendControl(f.target, ['Enter']);
     if (change === 'ordinary typing') await f.io.sendControl(f.target, ['-l', '--', 'a']);
     if (change === 'screen changed') screenChanged = true;
@@ -371,11 +546,56 @@ describe('form image Send', () => {
       f.session.claimAuthority('writer');
     }
     const result = await f.service.prepareFormSend('writer', { ...input, resume: true })();
-    expect(result.status).toBe(change === 'unchanged' ? 'submitted' : 'inspect');
-    expect(f.pastes()).toHaveLength(change === 'unchanged' ? 3 : 1);
+    const allowed = [
+      'unchanged',
+      'other pane',
+      'guest lookup failed',
+      'replacement observation',
+    ].includes(change);
+    expect(result.status).toBe(allowed ? 'submitted' : 'inspect');
+    if (change === 'guest submit' || change === 'uncertain guest') {
+      expect(activation).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ confirmedSegments: 1, acknowledgedImages: 1 });
+    }
+    expect(f.pastes()).toHaveLength(allowed ? 3 : 1);
     expect(f.command.mock.calls.filter(([c]) => c.argv.includes('Enter'))).toHaveLength(
-      change === 'unchanged' || change === 'keypad' ? 1 : 0,
+      allowed || change === 'keypad' ? 1 : 0,
     );
+  });
+
+  it('preserves partial progress without installing a replacement checkpoint after snapshot disposal', async () => {
+    const f = fixture();
+    const input = request(f);
+    const run = f.command.getMockImplementation()!;
+    let release!: () => void;
+    let started!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    f.command.mockImplementation(async (call) => {
+      const result = await run(call);
+      if (call.input?.includes('next segment')) result.success = false;
+      if (call.argv.includes(';')) {
+        started();
+        await held;
+      }
+      return result;
+    });
+    const sending = f.service.prepareFormSend('writer', input)();
+    await entered;
+    f.prompt.clearSession(f.target.name);
+    const continuation = f.prompt.rememberPaneContinuation(f.target.name);
+    release();
+    await expect(sending).resolves.toMatchObject({
+      status: 'inspect',
+      confirmedSegments: 1,
+      acknowledgedImages: 1,
+    });
+    expect(f.prompt.takePaneContinuation(f.target.name)).toBe(continuation);
+    expect(f.pastes()).toHaveLength(1);
   });
 
   it('keeps keypad Enter and another pane sender behind all segments and the form Enter', async () => {

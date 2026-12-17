@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { FileSyncService } from '../../file-sync/file-sync.service';
 import { WorktreesService } from '../../worktrees/worktrees.service';
 import { RemoteHostClient } from '../operations/remote-host.client';
+import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
 import { HomeGitWriteStore } from './home-git-write.store';
 import {
   folderType,
@@ -10,6 +11,7 @@ import {
   syncthingBinary,
   type GitOwnershipPair,
   type GitResult,
+  type RunningGit,
   type Side,
 } from '../../../common/test/git-ownership.fixture';
 import { waitForValue } from '../../../common/test/two-instance.fixture';
@@ -51,7 +53,15 @@ real('Git ownership moves between two instances', () => {
     expect(await g.run('vm', 'add', 'a.txt')).toMatchObject({ code: 0, stderr: '' });
     g.write('vm', 'a.txt', 'one\nTWO\nthree\nfour\n');
     const staged = g.real('vm', 'show', ':a.txt');
-    await waitForValue(async () => read('home', 'a.txt') === 'one\nTWO\nthree\nfour\n', 30_000);
+    await waitForValue(async () => {
+      try {
+        return read('home', 'a.txt') === 'one\nTWO\nthree\nfour\n';
+      } catch (error) {
+        // The receiving peer can be between moving the old file and installing the new one.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
+    }, 30_000);
     const before = g.vm();
     for (const args of [
       ['status', '--porcelain'],
@@ -228,23 +238,73 @@ real('Git ownership moves between two instances', () => {
   });
 
   it('a VM DevChain restart with a live Git hold blocks a handover until that Git exits', async () => {
-    const agent = g.start('vm', ['hash-object', '-w', '--stdin'], { stdin: true });
-    await waitForValue(async () => Object.keys(g.vm().vmHolds).length > 0, 10_000);
-    await g.restartHost();
-    g.write('home', 'h.txt', 'after the VM git\n');
-    const write = g.start('home', ['add', 'h.txt']);
-    let finished = false;
-    void write.result.then(() => (finished = true));
-    await waitForValue(async () => g.vm().transition?.kind === 'handover', 15_000);
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
-    expect(finished).toBe(false);
-    expect(Object.keys(g.vm().vmHolds)).toHaveLength(1);
-    expect(g.vm().transition).toMatchObject({ phase: 'draining' });
-    agent.child.stdin!.end('blob\n');
+    const { projectId } = g;
+    const live = g.pair.home.app.get(RemoteLiveSyncService);
+    const client = g.pair.home.app.get(RemoteHostClient);
+    // Restart live sync to force a fresh create pass on the existing, working shares.
+    await live.stop(projectId);
+    const { generation, owner } = g.vm();
+    expect(owner).toBe('vm');
+    const syncFolders = client.syncFolders.bind(client);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const setup = jest.spyOn(client, 'syncFolders').mockImplementationOnce(async (...args) => {
+      await gate;
+      return syncFolders(...args);
+    });
+    live.start(projectId, g.remote.id);
+    const upkeep = live.syncNow(projectId);
+    let agent: RunningGit | undefined;
+    let write: RunningGit;
+    const drain = jest.spyOn(client, 'handoverPhase');
+    try {
+      await waitForValue(async () => setup.mock.calls.length > 0, 15_000);
+      expect(setup).toHaveBeenCalledWith(
+        g.remote.id,
+        expect.objectContaining({ projectId, kind: 'git', type: 'sendonly' }),
+        { expectedGeneration: generation, transitionId: null },
+      );
+      agent = g.start('vm', ['hash-object', '-w', '--stdin'], { stdin: true });
+      await waitForValue(async () => Object.keys(g.vm().vmHolds).length > 0, 10_000);
+      const holds = g.vm().vmHolds;
+      expect(Object.keys(holds)).toHaveLength(1);
+      release();
+      await expect(setup.mock.results[0].value).rejects.toMatchObject({
+        status: 409,
+        hostCode: 'GIT_VM_HELD',
+      });
+      await upkeep;
+      await g.restartHost();
+      const files = g.pair.home.app.get(FileSyncService);
+      await expect(
+        files.status(`git:${projectId}`, undefined, { allErrors: true }),
+      ).resolves.toMatchObject({
+        fileErrors: [],
+      });
+      g.write('home', 'h.txt', 'after the VM git\n');
+      write = g.start('home', ['add', 'h.txt']);
+      await waitForValue(async () => drain.mock.calls.length >= 2, 15_000);
+      await expect(drain.mock.results[0].value).rejects.toMatchObject({ hostCode: 'GIT_VM_HELD' });
+      expect(write.child.exitCode).toBeNull();
+      expect(g.vm().vmHolds).toEqual(holds);
+      expect(g.vm()).toMatchObject({
+        owner: 'vm',
+        generation,
+        transition: { phase: 'draining' },
+      });
+      expect(g.real('home', 'diff', '--cached', '--name-only')).not.toContain('h.txt');
+    } finally {
+      release();
+      agent?.child.stdin!.end('blob\n');
+      setup.mockRestore();
+      drain.mockRestore();
+    }
     expect((await agent.result).code).toBe(0);
     expect(await write.result).toMatchObject({ code: 0, stderr: '' });
     await g.confirmed();
-    expect(g.vm().owner).toBe('home');
+    expect(g.vm()).toMatchObject({ owner: 'home', generation: generation + 1, transition: null });
+    expect(g.homeCache()).toEqual({ owner: 'home', generation: generation + 1 });
+    expect(g.real('home', 'show', ':h.txt')).toBe('after the VM git');
   });
 
   it('during a PC rebase, a VM write waits and fails with the middle-of-a-rebase line', async () => {
@@ -340,10 +400,10 @@ real('Git ownership moves between two instances', () => {
     await g.restartHome();
     await stepsDown();
     const head = g.real('vm', 'rev-parse', 'HEAD');
-    await waitForValue(async () => g.real('home', 'rev-parse', 'HEAD') === head, 30_000);
+    await waitForValue(async () => g.hasHeadCommit('home', head), 30_000);
     expect(g.real('home', 'ls-files', '--stage')).toBe(g.real('vm', 'ls-files', '--stage'));
     // Upkeep keeps following the VM record after the restart.
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await g.pair.home.app.get(RemoteLiveSyncService).pullNow(g.projectId);
     expect(await folderType(g, 'vm', 'git')).toBe('sendonly');
     expect(await folderType(g, 'home', 'git')).toBe('receiveonly');
     expect(g.vm()).toMatchObject({ owner: 'vm', generation: record.generation });

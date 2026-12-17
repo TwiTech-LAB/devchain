@@ -4,7 +4,7 @@ import { Crown, Loader2, Pencil, Plus, Trash2, Users, UsersRound } from 'lucide-
 import { profileQueries, type ProfileListItem } from '@/ui/lib/profiles';
 import { agentQueries, type Agent } from '@/ui/lib/agents';
 
-import { ConfirmDialog, EmptyState, PageHeader } from '@/ui/components/shared';
+import { ConfirmDialog, EmptyState } from '@/ui/components/shared';
 import { Avatar, AvatarFallback, AvatarImage } from '@/ui/components/ui/avatar';
 import { Badge } from '@/ui/components/ui/badge';
 import { Button } from '@/ui/components/ui/button';
@@ -521,7 +521,7 @@ function TeamCard({
 
 export function TeamsPage() {
   const fetchFn = useFetchFactory();
-  const { selectedProjectId, selectedProject } = useSelectedProject();
+  const { selectedProjectId } = useSelectedProject();
 
   // ── Dialog state (headless kit) ──
   const formDialog = useFormDialog<TeamListItem>();
@@ -742,28 +742,22 @@ export function TeamsPage() {
     }
   }
 
-  const openCreateDialog = () => formDialog.openCreate();
+  if (!selectedProjectId) {
+    return <EmptyState icon={UsersRound} title="Select a project to manage teams" />;
+  }
+
+  const createTeamButton = (
+    <Button onClick={() => formDialog.openCreate()}>
+      <Plus className="mr-2 h-4 w-4" />
+      Create Team
+    </Button>
+  );
 
   return (
-    <div className="flex flex-col gap-6 p-6">
-      <PageHeader
-        title="Teams"
-        description={
-          selectedProject
-            ? `Manage agent teams for ${selectedProject.name}`
-            : 'Select a project to manage teams'
-        }
-        actions={
-          selectedProjectId ? (
-            <Button onClick={openCreateDialog}>
-              <Plus className="mr-2 h-4 w-4" />
-              Create Team
-            </Button>
-          ) : undefined
-        }
-      />
+    <div className="flex flex-col gap-3">
+      <div className="flex justify-end">{createTeamButton}</div>
 
-      {!selectedProjectId ? null : isLoading ? (
+      {isLoading ? (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
           {Array.from({ length: 3 }, (_, i) => (
             <TeamCardSkeleton key={i} />
@@ -774,12 +768,7 @@ export function TeamsPage() {
           icon={UsersRound}
           title="No teams yet"
           description="Create a team to organize your agents and coordinate their work."
-          action={
-            <Button onClick={openCreateDialog}>
-              <Plus className="mr-2 h-4 w-4" />
-              Create Team
-            </Button>
-          }
+          action={createTeamButton}
         />
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">

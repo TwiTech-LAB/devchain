@@ -1,7 +1,13 @@
-import { useMemo, useRef } from 'react';
+import {
+  BoardAccessContext,
+  BoardVerificationNotice,
+  useBoardAccess,
+} from '@/ui/components/board/BoardVerification';
+import { type ReactElement, useMemo, useRef } from 'react';
 import { AlertCircle, FolderOpen } from 'lucide-react';
 import { BoardColumn } from '@/ui/components/board/BoardColumn';
 import { BoardListView } from '@/ui/components/board/BoardListView';
+import { HeaderTrackSwitcher } from '@/ui/components/shared/HeaderTrackSwitcher';
 import { BoardToolbar } from '@/ui/components/board/BoardToolbar';
 import { BulkEditDialog } from '@/ui/components/board/BulkEditDialog';
 import { CollapsedColumn } from '@/ui/components/board/CollapsedColumn';
@@ -42,10 +48,12 @@ function isLightColor(hex: string): boolean {
 }
 
 export interface BoardPageViewProps {
+  sourceNav: ReactElement;
   presentation: BoardPagePresentation;
 }
 
 function KanbanBoardContent({ content }: { content: BoardKanbanContentModel }) {
+  const { verification } = useBoardAccess();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<BoardCardDragPreviewHandle | null>(null);
   const visibleEpics = useMemo(
@@ -58,7 +66,7 @@ function KanbanBoardContent({ content }: { content: BoardKanbanContentModel }) {
     () => content.columns.flatMap((column) => (column.kind === 'expanded' ? column.epics : [])),
     [content.columns],
   );
-  const quickLink = useBoardRelationQuickLink(visibleExpandedEpics, overlayRef);
+  const quickLink = useBoardRelationQuickLink(verification ? [] : visibleExpandedEpics, overlayRef);
 
   return (
     <>
@@ -76,6 +84,7 @@ function KanbanBoardContent({ content }: { content: BoardKanbanContentModel }) {
                 count={column.epics.length}
                 epics={column.epics}
                 subEpicCounts={column.subEpicCounts}
+                trackNames={column.trackNames}
                 timeTotals={column.timeTotals}
                 relationCounts={column.relationCounts}
                 isLightColor={isLightColor}
@@ -110,6 +119,7 @@ function KanbanBoardContent({ content }: { content: BoardKanbanContentModel }) {
                 onOpenEpicDetails={column.openEpicDetails}
                 isLightColor={isLightColor}
                 getSubEpicCountsByStatus={(epicId) => column.subEpicStatusCountsByEpicId[epicId]}
+                trackNames={column.trackNames}
                 externalSources={column.externalSources}
                 timeTotals={column.timeTotals}
                 relationCounts={column.relationCounts}
@@ -122,7 +132,7 @@ function KanbanBoardContent({ content }: { content: BoardKanbanContentModel }) {
       <BoardCardDragPreview ref={previewRef} />
       <EpicRelationDragOverlay ref={overlayRef} />
       <EpicRelationQuickLinkDialog
-        confirmation={quickLink.confirmation}
+        confirmation={verification ? null : quickLink.confirmation}
         onCancel={quickLink.cancel}
         onSuccess={quickLink.complete}
       />
@@ -156,7 +166,7 @@ function BoardContent({ content }: { content: BoardContentModel }) {
           <p className="text-muted-foreground mb-4">
             This project doesn't have any statuses yet. Create statuses to organize your epics.
           </p>
-          <Button onClick={content.openStatusManagement}>Go to Status Management</Button>
+          <Button onClick={content.openStatusManagement}>Go to Statuses</Button>
         </div>
       );
     case 'kanban':
@@ -164,9 +174,12 @@ function BoardContent({ content }: { content: BoardContentModel }) {
     case 'list':
       return (
         <BoardListView
+          // The selection holds ids. A row that the new scope hides must not stay selected.
+          key={content.scopeKey}
           epics={content.epics}
           statuses={content.statuses}
           agents={content.agents}
+          trackNames={content.trackNames}
           isLoading={false}
           pageSize={content.pageSize}
           currentPage={content.currentPage}
@@ -177,6 +190,7 @@ function BoardContent({ content }: { content: BoardContentModel }) {
           onBulkDelete={content.deleteEpics}
           onViewDetails={content.openEpicDetails}
           onBulkEditEpic={content.openBulkEdit}
+          onBulkEdit={content.openBulkEdit}
           onToggleParentFilter={content.toggleParentFilter}
           onStatusChange={content.changeStatus}
           onAgentChange={content.changeAgent}
@@ -189,31 +203,31 @@ function BoardContent({ content }: { content: BoardContentModel }) {
   }
 }
 
-export function BoardPageView({ presentation }: BoardPageViewProps) {
-  const { header, toolbar, parentBanner, content, dialogs } = presentation;
-
+export function BoardPageView({ sourceNav, presentation }: BoardPageViewProps) {
   return (
-    <div className="flex flex-col h-full overflow-hidden">
-      <div className="mb-4 flex items-start justify-between gap-4 flex-shrink-0">
-        <div>
-          <h1 className="text-3xl font-bold">Epic Board</h1>
-          {header.hasProject ? (
-            <p className="text-muted-foreground">
-              Organize epics for{' '}
-              <span className="font-semibold text-foreground">
-                {header.projectName ?? 'the selected project'}
-              </span>
-              .
-            </p>
-          ) : (
-            <p className="text-muted-foreground">
-              Select a project from the header to view its Kanban board.
-            </p>
-          )}
-        </div>
+    <BoardAccessContext.Provider value={presentation.access ?? { canAct: () => true }}>
+      {presentation.access?.verification?.kind === 'epics' && <BoardVerificationNotice />}
+      <BoardView sourceNav={sourceNav} presentation={presentation} />
+    </BoardAccessContext.Provider>
+  );
+}
 
+function BoardView({ sourceNav, presentation }: BoardPageViewProps) {
+  const { trackSwitcher, toolbar, parentBanner, content, dialogs } = presentation;
+  return (
+    <div
+      className="flex h-full flex-col"
+      aria-busy={!!presentation.access?.verification}
+      ref={(node) => {
+        if (node) node.inert = !!presentation.access?.verification;
+      }}
+    >
+      <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2">
+        {sourceNav}
+        {trackSwitcher && <HeaderTrackSwitcher {...trackSwitcher} />}
         {toolbar && (
           <BoardToolbar
+            key={presentation.access?.scopeKey ?? toolbar.projectId}
             projectId={toolbar.projectId}
             currentViewMode={toolbar.currentViewMode}
             onViewModeChange={toolbar.changeViewMode}
@@ -239,7 +253,7 @@ export function BoardPageView({ presentation }: BoardPageViewProps) {
 
       {parentBanner && (
         <div
-          className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/30 px-3 py-2"
+          className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2"
           data-testid="parent-banner"
         >
           <div className="text-sm text-muted-foreground">
@@ -267,12 +281,16 @@ export function BoardPageView({ presentation }: BoardPageViewProps) {
       />
 
       <EpicFormDialog
-        open={dialogs.create.isOpen}
+        key={dialogs.create.draftId}
+        open={dialogs.create.draftId !== null}
         onOpenChange={dialogs.create.changeOpen}
         activeProjectName={dialogs.create.activeProjectName}
-        formData={dialogs.create.formData}
-        onFormDataChange={dialogs.create.changeForm}
+        parentId={dialogs.create.parentId}
+        onParentChange={dialogs.create.changeParent}
         parentCandidates={dialogs.create.parentCandidates}
+        parentNotice={dialogs.create.parentNotice}
+        isTrackLoading={dialogs.create.isTrackLoading}
+        destinationNotice={dialogs.create.destinationNotice}
         hasParentFilter={dialogs.create.hasParentFilter}
         activeParent={dialogs.create.activeParent}
         onSubmit={dialogs.create.submit}

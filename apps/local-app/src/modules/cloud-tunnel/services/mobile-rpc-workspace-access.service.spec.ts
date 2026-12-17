@@ -1,12 +1,17 @@
+import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
 import { AppError, ForbiddenError, NotFoundError } from '../../../common/errors/error-types';
 import type { EventsService } from '../../events/services/events.service';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../storage/db/schema';
+import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { VaultRequestStore } from '../../vault-requests/vault-request.store';
 import { MOBILE_RPC_METHODS } from './mobile-rpc-contract.generated';
 import {
   MOBILE_RPC_WORKSPACE_SCOPES,
   MobileRpcWorkspaceAccessService,
 } from './mobile-rpc-workspace-access.service';
+import { MobileChatRpcService } from './mobile-chat-rpc.service';
+import { QuestionsService } from '../../questions/questions.service';
+import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import { TunnelHandlerService } from './tunnel-handler.service';
 
 const WORKSPACE_A = DEFAULT_PROJECT_WORKSPACE_ID;
@@ -49,6 +54,7 @@ function createAccessHarness(options?: {
   const viewport = {
     resolveSubscriptionProjectId: jest.fn(async () => PROJECT_B),
   };
+  const devices = { get: jest.fn() };
   const vaultRequests = options?.vaultRequests ?? {
     get: jest.fn((requestId: string) =>
       requestId === REQUEST_A
@@ -65,18 +71,27 @@ function createAccessHarness(options?: {
     keypair as never,
     viewport as never,
     vaultRequests as never,
+    devices as never,
   );
-  return { service, storage, workspaceMode, deviceAccess, keypair, viewport, vaultRequests };
+  return {
+    service,
+    storage,
+    workspaceMode,
+    deviceAccess,
+    keypair,
+    viewport,
+    vaultRequests,
+    devices,
+  };
 }
 
 describe('MobileRpcWorkspaceAccessService classification', () => {
-  it('classifies every one of the 48 non-E2EE methods exactly once', () => {
+  it('classifies every non-E2EE method exactly once', () => {
     const nonE2eeMethods = MOBILE_RPC_METHODS.filter((method) => !method.startsWith('e2ee.'));
     expect(Object.keys(MOBILE_RPC_WORKSPACE_SCOPES)).toEqual(nonE2eeMethods);
-    expect(nonE2eeMethods).toHaveLength(48);
 
     const scopes = Object.values(MOBILE_RPC_WORKSPACE_SCOPES);
-    expect(scopes.filter((scope) => scope === 'projectId')).toHaveLength(37);
+    expect(scopes.filter((scope) => scope === 'projectId')).toHaveLength(49);
     expect(
       scopes.filter((scope) =>
         [
@@ -91,6 +106,23 @@ describe('MobileRpcWorkspaceAccessService classification', () => {
     expect(
       scopes.filter((scope) => ['authorized-workspaces', 'authorized-projects'].includes(scope)),
     ).toHaveLength(3);
+    expect(scopes.filter((scope) => scope === 'operator-helpers')).toHaveLength(6);
+  });
+
+  it('requires explicit helper permission while the workspace transition is pending', async () => {
+    const { service, devices } = createAccessHarness({
+      multiWorkspaceMode: false,
+      failClosedPending: true,
+    });
+    const sender = { senderKid: 'phone' };
+    devices.get.mockReturnValue({ trust: 'verified' });
+    await expect(service.authorize('operator.listHelpers', {}, sender)).rejects.toMatchObject({
+      code: 'OPERATOR_HELPER_PERMISSION_REQUIRED',
+    });
+    devices.get.mockReturnValue({ trust: 'verified', canApproveHelpers: true });
+    await expect(service.authorize('operator.listHelpers', {}, sender)).resolves.toEqual({
+      allowedWorkspaceIds: null,
+    });
   });
 
   it('preserves the unrestricted plaintext path while exactly one workspace is stable', async () => {
@@ -146,8 +178,14 @@ describe('MobileRpcWorkspaceAccessService classification', () => {
   it('uses inverse device subsets for direct board, chat, and terminal scopes', async () => {
     const harness = createAccessHarness();
     const directCalls = [
+      ['board.listTracks', { projectId: PROJECT_A }],
       ['board.listStatuses', { projectId: PROJECT_A }],
       ['chat.listAgents', { projectId: PROJECT_A }],
+      ['chat.listLiveQuestions', { projectId: PROJECT_A }],
+      ['chat.getLiveQuestion', { projectId: PROJECT_A }],
+      ['chat.markQuestionRead', { projectId: PROJECT_A }],
+      ['chat.applyQuestionAction', { projectId: PROJECT_A }],
+      ['chat.replyToAskQuestion', { projectId: PROJECT_A }],
       [
         'chat.setAgentDisabled',
         { projectId: PROJECT_A, agentId: '00000000-0000-4000-8000-0000000000a1', disabled: true },
@@ -366,7 +404,8 @@ describe('MobileRpcWorkspaceAccessService classification', () => {
 describe('TunnelHandlerService workspace pre-dispatch integration', () => {
   function createHandler(
     storage: Record<string, jest.Mock>,
-    workspaceAccess: { authorize: jest.Mock },
+    workspaceAccess: Pick<MobileRpcWorkspaceAccessService, 'authorize'>,
+    chat?: MobileChatRpcService,
   ) {
     const mobileChat = { listAgents: jest.fn() };
     const mobileBoard = {};
@@ -374,13 +413,14 @@ describe('TunnelHandlerService workspace pre-dispatch integration', () => {
     const terminalKey = { sendKey: jest.fn() };
     const handler = new TunnelHandlerService(
       storage,
-      mobileChat as never,
+      chat ?? (mobileChat as never),
       mobileBoard as never,
       viewport as never,
       {} as never,
       terminalKey as never,
       {} as never,
       {} as never,
+      { get: (kid: string) => (kid === 'kid-a' ? { kid } : null) } as never,
       {} as never,
       {} as never,
       {} as never,
@@ -388,6 +428,233 @@ describe('TunnelHandlerService workspace pre-dispatch integration', () => {
     );
     return { handler, mobileChat, viewport, terminalKey };
   }
+
+  // Exercise the real authorization, adapter and decision service together. Only the
+  // terminal delivery boundary is synthetic, so a misrouted decision is observable.
+  function createQuestionHarness(multiWorkspaceMode = true) {
+    const { service, storage } = createAccessHarness({ multiWorkspaceMode });
+    const scope = { projectId: PROJECT_A, sessionId: STATUS_B };
+    const agent = { id: EPIC_B, projectId: PROJECT_A, name: 'Worker', trackId: null };
+    const owner = { ...agent, id: REQUEST_B, isProjectOwner: true };
+    const session = {
+      id: scope.sessionId,
+      agentId: agent.id,
+      startedAt: '2026-01-01',
+      tmuxSessionId: 'synthetic',
+      status: 'running',
+    };
+    const terminals = new TerminalSessionRegistry();
+    terminals.create(session.id, session.tmuxSessionId);
+    const send = jest.fn().mockResolvedValue('sent');
+    const pending = new PendingAskUserQuestionService();
+    const questions = new QuestionsService(
+      {
+        getProject: async () => ({ name: 'Project' }),
+        getAgentSync: () => agent,
+        listAgentsSync: () => ({ items: [agent, owner] }),
+      } as never,
+      new ProjectWriteGate(),
+      { getActiveSessionForAgent: () => session } as never,
+      terminals,
+      pending,
+      { send } as never,
+    );
+    const caller = { ...scope, agentId: agent.id, trackId: null, startedAt: session.startedAt };
+    const lookup = {
+      agentId: agent.id as string | null,
+      async getSessionProjectScope(id: string) {
+        return {
+          sessionId: id,
+          projectId: id === REQUEST_B ? PROJECT_B : PROJECT_A,
+          agentId: this.agentId,
+        };
+      },
+    };
+    const chat = new MobileChatRpcService(
+      storage as never,
+      lookup as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      pending,
+      { resolveEffectiveDeviceName: () => 'My phone' } as never,
+      {} as never,
+      questions,
+    );
+    const { handler } = createHandler(storage, service, chat);
+    const request = (method: string, params: Record<string, unknown>, senderKid = 'kid-a') =>
+      handler.handle({ jsonrpc: '2.0', id: 'phone', method, params }, { senderKid });
+    return { scope, agent, owner, caller, pending, questions, lookup, storage, request, send };
+  }
+
+  it('requires a paired sender for reads even in a single workspace', async () => {
+    const { scope, caller, questions, request } = createQuestionHarness(false);
+    const { requestId, runId } = await questions.ask(caller, { requestKey: 'q', text: 'Proceed?' });
+    const read = { ...scope, requestId, runId };
+    await expect(request('chat.markQuestionRead', read, 'unpaired')).resolves.toMatchObject({
+      error: { message: 'Paired device unavailable' },
+    });
+    await expect(request('chat.listLiveQuestions', scope)).resolves.toMatchObject({
+      result: [{ requestId, readAt: null }],
+    });
+  });
+
+  it('binds mobile actions to the admitted project, session and run as a human', async () => {
+    const { scope, owner, caller, questions, request, send } = createQuestionHarness();
+    const q = await questions.ask(caller, {
+      requestKey: 'q',
+      text: 'Proceed?',
+      choices: [{ id: 'yes', label: 'Yes' }],
+    });
+    const target = { ...scope, requestId: q.requestId };
+    const input = {
+      sessionId: scope.sessionId,
+      revision: q.revision,
+      runId: q.runId,
+      actionKey: 'forward',
+      action: 'escalate',
+    };
+    const action = { projectId: PROJECT_A, requestId: q.requestId, input };
+    await expect(request('chat.listLiveQuestions', scope)).resolves.toMatchObject({
+      result: [{ requestId: q.requestId }],
+    });
+    await expect(
+      request('chat.listLiveQuestions', { ...scope, sessionId: REQUEST_A }),
+    ).resolves.toMatchObject({ result: [] });
+    await expect(
+      request('chat.getLiveQuestion', { ...target, sessionId: REQUEST_A }),
+    ).resolves.toHaveProperty('error');
+    await expect(request('chat.applyQuestionAction', action, 'kid-b')).resolves.toMatchObject({
+      error: { message: 'Workspace access denied' },
+    });
+    await expect(
+      request('chat.applyQuestionAction', { ...action, input: { ...input, actor: 'User' } }),
+    ).resolves.toMatchObject({ error: { code: -32602 } });
+    for (const invalid of [
+      { sessionId: REQUEST_B },
+      { sessionId: REQUEST_A },
+      { runId: REQUEST_A },
+      { revision: 2 },
+    ]) {
+      await expect(
+        request('chat.applyQuestionAction', { ...action, input: { ...input, ...invalid } }),
+      ).resolves.toHaveProperty('error');
+    }
+    expect(send).not.toHaveBeenCalled();
+    for (let i = 0; i < 2; i++) {
+      await expect(request('chat.applyQuestionAction', action)).resolves.toMatchObject({
+        result: { state: 'open', escalation: 'sent', revision: 2 },
+      });
+    }
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: owner.id,
+        ownerForward: true,
+        text: expect.stringContaining(q.requestId),
+      }),
+    );
+    await expect(
+      request('chat.applyQuestionAction', {
+        ...action,
+        input: { ...input, revision: 2, action: 'answer', choiceId: 'yes', actionKey: 'decision' },
+      }),
+    ).resolves.toMatchObject({ result: { state: 'answered', notice: 'sent' } });
+    await expect(request('chat.getLiveQuestion', target)).resolves.toMatchObject({
+      result: { result: { responder: 'User', actionKey: 'decision' } },
+    });
+    await expect(request('chat.listLiveQuestions', scope)).resolves.toMatchObject({ result: [] });
+  });
+
+  it('binds a native reply to the current picker and rechecks access at delivery', async () => {
+    const { scope, agent, pending, questions, lookup, storage, request, send } =
+      createQuestionHarness();
+    const entry = pending.set({
+      ...scope,
+      agentId: agent.id,
+      claudeSessionId: 'claude',
+      toolUseId: 'color',
+      questions: [
+        {
+          header: 'Color',
+          question: 'Pick one',
+          multiSelect: false,
+          options: [{ label: 'Red', description: '' }],
+        },
+      ],
+    })!;
+    questions.onNative(entry);
+    const binding = questions.nativeBinding(entry)!;
+    const read = { ...scope, runId: binding.runId, requestId: binding.requestId };
+    lookup.agentId = REQUEST_B;
+    await expect(request('chat.markQuestionRead', read)).resolves.toHaveProperty('error');
+    lookup.agentId = agent.id;
+    storage.getProject
+      .mockResolvedValueOnce({ id: PROJECT_A, workspaceId: WORKSPACE_A })
+      .mockResolvedValueOnce({ id: PROJECT_A, workspaceId: WORKSPACE_B });
+    await expect(request('chat.markQuestionRead', read)).resolves.toMatchObject({
+      error: { message: 'Workspace access denied' },
+    });
+    await expect(request('chat.listPendingAskQuestions', scope)).resolves.toMatchObject({
+      result: [
+        { toolUseId: entry.toolUseId, binding: { ...binding, state: 'ready', readAt: null } },
+      ],
+    });
+    const { result } = await request('chat.markQuestionRead', read);
+    expect(result).toEqual({ readAt: expect.any(Number) });
+    const { readAt } = await questions.get(scope.projectId, binding.requestId, 'User');
+    expect(result).toEqual({ readAt });
+    expect(pending.find(scope.sessionId, entry.toolUseId)).toBe(entry);
+    await expect(request('chat.listPendingAskQuestions', scope)).resolves.toMatchObject({
+      result: [{ binding: { ...binding, readAt, state: 'ready' } }],
+    });
+    const native = {
+      ...scope,
+      runId: binding.runId,
+      requestId: binding.requestId,
+      toolUseId: entry.toolUseId,
+      reply: { action: 'submit', selection: [[0]] },
+    };
+    const method = 'chat.replyToAskQuestion';
+    lookup.agentId = null;
+    await expect(request(method, native)).resolves.toHaveProperty('error');
+    lookup.agentId = agent.id;
+    await expect(request(method, native, 'kid-b')).resolves.toMatchObject({
+      error: { message: 'Workspace access denied' },
+    });
+    for (const invalid of [
+      { projectId: PROJECT_B },
+      { sessionId: REQUEST_A },
+      { sessionId: REQUEST_B },
+      { runId: REQUEST_A },
+      { requestId: REQUEST_A },
+      { toolUseId: 'other' },
+      { reply: { action: 'skip', text: 'red' } },
+      { reply: { action: 'submit', selection: [[1]] } },
+    ]) {
+      await expect(request(method, { ...native, ...invalid })).resolves.toHaveProperty('error');
+    }
+    expect(send).not.toHaveBeenCalled();
+    await expect(request(method, native)).resolves.toMatchObject({ result: { status: 'sent' } });
+    await expect(request('chat.markQuestionRead', read)).resolves.toHaveProperty('error');
+    await expect(request(method, native)).resolves.toHaveProperty('error');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: agent.id,
+        text: 'Color → Red\n[SentBy:"My phone"]',
+        ownerForward: false,
+      }),
+    );
+    const checkAtWrite = send.mock.calls[0][0].nativeReply.authorize;
+    await expect(checkAtWrite()).resolves.toBeUndefined();
+    storage.getProject.mockResolvedValueOnce({ id: PROJECT_A, workspaceId: WORKSPACE_B });
+    await expect(checkAtWrite()).rejects.toThrow('Workspace access denied');
+  });
 
   it('runs params validation before workspace authorization', async () => {
     const workspaceAccess = { authorize: jest.fn() };
@@ -411,6 +678,7 @@ describe('TunnelHandlerService workspace pre-dispatch integration', () => {
       const handler = new TunnelHandlerService(
         {},
         { listAgents: jest.fn() } as never,
+        {} as never,
         {} as never,
         {} as never,
         {} as never,

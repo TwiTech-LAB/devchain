@@ -6,11 +6,13 @@ import {
 } from '../process-executor/fake-process-executor';
 import {
   DeliveryRefusedError,
+  ForegroundUnavailableError,
+  requireForegroundProgram,
   PasteNotConfirmedError,
   ShellForegroundError,
   TypeCommandFailedError,
 } from './delivery';
-import type { CannedResponse } from '../process-executor/fake-process-executor';
+import { readForegroundState } from './foreground';
 import type {
   ExecutorResult,
   ProcessExecutorOptions,
@@ -60,7 +62,7 @@ describe('TerminalIOService', () => {
       const bufferName = fake.calls[0]?.argv[3];
       expect(fake.calls.map(({ argv }) => argv)).toEqual([
         ['tmux', 'load-buffer', '-b', expect.any(String), '-'],
-        ['tmux', 'paste-buffer', '-b', bufferName, '-t', target.name],
+        ['tmux', 'paste-buffer', '-b', bufferName, '-t', '=agent-pane:'],
         ['tmux', 'delete-buffer', '-b', bufferName],
       ]);
       expect(run.mock.calls[0][0].input).toBe(data);
@@ -106,12 +108,12 @@ describe('TerminalIOService', () => {
 
     it.each(methods)('refuses %s before any keys when the shell is in front', async (method) => {
       fake.enqueueResponse(
-        { type: 'success', stdout: '1234\n' },
+        { type: 'success', stdout: '1234 %42\n' },
         { type: 'success', stdout: ' 1234\n' },
       );
       await expect(deliver(method)).rejects.toBeInstanceOf(ShellForegroundError);
       expect(fake.calls.map((call) => call.argv)).toEqual([
-        ['tmux', 'display-message', '-p', '-t', '=agent-pane:', '#{pane_pid}'],
+        ['tmux', 'display-message', '-p', '-t', '=agent-pane:', '#{pane_pid} #{pane_id}'],
         ['ps', '-o', 'tpgid=', '-p', '1234'],
       ]);
     });
@@ -132,7 +134,7 @@ describe('TerminalIOService', () => {
         confirmed: true,
       });
       expect(cli.calls.some((call) => call.argv[1] === 'paste-buffer')).toBe(true);
-      expect(cli.calls.at(-1)?.argv).toEqual(['tmux', 'send-keys', '-t', '=agent-pane:', 'Enter']);
+      expect(cli.calls.at(-1)?.argv).toEqual(['tmux', 'send-keys', '-t', '%42', 'Enter']);
     });
 
     it.each(['deliver', 'deliverImmediate'] as const)(
@@ -164,41 +166,120 @@ describe('TerminalIOService', () => {
       },
     );
 
-    it.each([0, 1])('fails closed for an invalid read at probe %s', async (probe) => {
-      const invalidReads: CannedResponse[] = [
-        { type: 'failure', stderr: 'read failed' },
-        { type: 'timeout' },
-        { type: 'success', stdout: '' },
-        { type: 'success', stdout: ' \n' },
-        { type: 'success', stdout: 'not-a-number' },
-        { type: 'success', stdout: '1234junk' },
-        { type: 'success', stdout: '-1' },
-        { type: 'success', stdout: '0' },
-        { type: 'success', stdout: '9007199254740992' },
-      ];
-      for (const invalidRead of invalidReads) {
-        fake.reset();
-        if (probe === 1) fake.enqueueResponse({ type: 'success', stdout: '1234' });
-        fake.enqueueResponse(invalidRead);
-        await expect(deliver('deliverImmediate')).rejects.toBeInstanceOf(ShellForegroundError);
-        expect(fake.calls).toHaveLength(probe + 1);
+    const numeric: ExecutorResult = {
+      success: true,
+      exitCode: 0,
+      stdout: '2345',
+      stderr: 'private stderr',
+      truncated: false,
+      timedOut: false,
+    };
+
+    describe.each(['tmux', 'ps'] as const)('%s check', (step) => {
+      it.each([
+        ['failed_start', { success: false, exitCode: null }],
+        ['nonzero_exit', { success: false, exitCode: 7 }],
+        ['timeout', { timedOut: true }],
+        ['truncated', { truncated: true }],
+        ...[
+          '',
+          '  ',
+          'private output',
+          '1234junk',
+          '-1',
+          '0',
+          '2147483648',
+          '9007199254740992',
+        ].map((stdout) => ['invalid_pid', { stdout }] as const),
+      ] as const)('refuses %s without writing or exposing output (%j)', async (reason, fields) => {
+        const run = jest.spyOn(fake, 'run');
+        if (step === 'ps') run.mockResolvedValueOnce({ ...numeric, stdout: '1234 %42' });
+        const result = { ...numeric, ...fields };
+        run.mockResolvedValueOnce(result);
+        const pending = deliver('deliverImmediate');
+        await expect(pending).rejects.toBeInstanceOf(ForegroundUnavailableError);
+        await expect(pending).rejects.toMatchObject({
+          stage: 'entry',
+          attempt: 1,
+          failure: {
+            step,
+            reason,
+            elapsedMs: expect.any(Number),
+            ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
+          },
+        });
+        expect(run).toHaveBeenCalledTimes(step === 'tmux' ? 1 : 2);
+      });
+
+      it('rejects a late success even if the executor timer has not fired', async () => {
+        jest.useFakeTimers();
+        try {
+          const run = jest.spyOn(fake, 'run').mockImplementation(async ({ argv }) => {
+            jest.advanceTimersByTime(argv[0] === step ? 2001 : 1500);
+            return { ...numeric, stdout: argv[0] === 'tmux' ? '1234 %42' : '2345' };
+          });
+          await expect(deliver('deliverImmediate')).rejects.toMatchObject({
+            failure: { step, reason: 'timeout', elapsedMs: 2001, exitCode: 0 },
+          });
+          expect(run).toHaveBeenCalledTimes(step === 'tmux' ? 1 : 2);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('keeps cancellation distinct from timeout even with a late reply', async () => {
+        const controller = new AbortController();
+        const run = jest.spyOn(fake, 'run').mockImplementation(async ({ argv, signal }) => {
+          expect(signal).toBe(controller.signal);
+          if (argv[0] === step) controller.abort();
+          return { ...numeric, timedOut: controller.signal.aborted };
+        });
+        await expect(
+          requireForegroundProgram(fake, target, controller.signal),
+        ).rejects.toMatchObject({
+          failure: { step, reason: 'cancelled' },
+        });
+        expect(run).toHaveBeenCalledTimes(step === 'tmux' ? 1 : 2);
+      });
+    });
+
+    it('measures each command separately and retains both verified IDs', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.spyOn(fake, 'run').mockImplementation(async ({ argv, timeout }) => {
+          expect(timeout).toBe(2000);
+          jest.advanceTimersByTime(1500);
+          return { ...numeric, stdout: argv[0] === 'tmux' ? '1234' : '2345' };
+        });
+        await expect(readForegroundState(fake, target)).resolves.toEqual({
+          kind: 'program',
+          panePid: 1234,
+          foregroundGroup: 2345,
+        });
+      } finally {
+        jest.useRealTimers();
       }
     });
 
-    it('converts an executor rejection into a typed refusal', async () => {
-      jest.spyOn(fake, 'run').mockRejectedValueOnce(new Error('process spawn failed'));
-      await expect(deliver('deliverImmediate')).rejects.toBeInstanceOf(ShellForegroundError);
+    it('converts an executor rejection into a safe refusal', async () => {
+      jest.spyOn(fake, 'run').mockRejectedValueOnce(new Error('private spawn failure'));
+      await expect(deliver('deliverImmediate')).rejects.toMatchObject({
+        message: 'Cannot verify the foreground program. Automated delivery refused.',
+        failure: { step: 'tmux', reason: 'failed_start' },
+      });
       expect(fake.calls).toHaveLength(0);
     });
 
     it.each(methods)(
       'allows human input to opt out for %s without foreground reads',
       async (method) => {
-        const humanOptions = { ...options, requireForegroundProgram: false };
+        const humanOptions = { ...options, humanPrompt: true, requireForegroundProgram: false };
         await expect(deliver(method, 'human text', humanOptions)).resolves.toMatchObject({
           confirmed: true,
         });
-        expect(fake.calls.some((call) => call.argv[1] === 'paste-buffer')).toBe(true);
+        expect(fake.calls.find((call) => call.argv[1] === 'paste-buffer')?.argv.at(-1)).toBe(
+          '=' + target.name + ':',
+        );
         expect(
           fake.calls.some((call) => call.argv[1] === 'display-message' || call.argv[0] === 'ps'),
         ).toBe(false);
@@ -212,13 +293,19 @@ describe('TerminalIOService', () => {
       agentId: 'agent-1',
       confirm: false,
       postPasteDelayMs: 0,
-      requireForegroundProgram: false,
       inputPromptMarker: '›',
     };
     const stuckScreen = '› [Pasted Content 1024 chars]';
 
     beforeEach(() => {
       jest.useFakeTimers();
+      fake = new CliForegroundExecutor();
+      svc = new TerminalIOService(
+        fake,
+        {} as EventsService,
+        humanPromptState,
+        {} as SettingsService,
+      );
       fake.setDefaultResponse({ type: 'success', stdout: stuckScreen });
     });
     afterEach(() => jest.useRealTimers());
@@ -455,6 +542,49 @@ describe('TerminalIOService', () => {
       expect(exists).toBe(false);
     });
 
+    // Only the fallback response can distinguish a lost CLI from an absent tmux session.
+    it.each([
+      { reason: 'failed spawn', exitCode: null, stderr: '' },
+      { reason: 'interrupted child', exitCode: null, stderr: "can't find session: exact-name" },
+      { reason: 'timed out', timedOut: true, stderr: "can't find session: exact-name" },
+      { reason: 'truncated', truncated: true, stderr: "can't find session: exact-name" },
+      { reason: 'wrong target', stderr: "can't find session: another-name" },
+      { reason: 'access denied', stderr: 'permission denied on /private/path' },
+    ])(
+      'rejects a TTY check without an authoritative answer ($reason)',
+      async ({ reason: _reason, ...reply }) => {
+        jest.spyOn(fake, 'run').mockResolvedValueOnce({
+          success: false,
+          exitCode: 1,
+          stdout: '',
+          timedOut: false,
+          truncated: false,
+          ...reply,
+        });
+        const { signal } = new AbortController();
+        await expect(svc.ttySessionExists({ name: 'exact-name' }, signal)).rejects.toThrow(
+          /^TTY session check failed$/,
+        );
+      },
+    );
+
+    it('does not disclose a rejected TTY probe error', async () => {
+      jest.spyOn(fake, 'run').mockRejectedValueOnce(new Error('private command'));
+      await expect(
+        svc.ttySessionExists({ name: 'exact-name' }, new AbortController().signal),
+      ).rejects.toThrow(/^TTY session check failed$/);
+    });
+
+    it.each(["can't find session: exact-name", 'no server running on /tmp/tmux-1000/default'])(
+      'returns false for a confirmed TTY absence: %s',
+      async (stderr) => {
+        fake.enqueueResponse({ type: 'failure', stderr: stderr + '\n' });
+        await expect(
+          svc.ttySessionExists({ name: 'exact-name' }, new AbortController().signal),
+        ).resolves.toBe(false);
+      },
+    );
+
     // The executor boundary lets a slow live probe finish without depending on host load.
     it('waits for a slow live session when the caller has no deadline', async () => {
       jest.useFakeTimers();
@@ -629,46 +759,163 @@ describe('TerminalIOService', () => {
     });
   });
 
-  describe('getSessionCwd', () => {
-    it('resolves pane id then queries cwd', async () => {
-      fake.enqueueResponse({ type: 'success', stdout: '%0\n' });
-      fake.enqueueResponse({ type: 'success', stdout: '/home/user/project\n' });
-
-      const cwd = await svc.getSessionCwd({ name: 'sess' });
-
-      expect(cwd).toBe('/home/user/project');
-      expect(fake.calls[0].argv).toEqual(['tmux', 'list-panes', '-t', '=sess', '-F', '#{pane_id}']);
-      expect(fake.calls[1].argv).toEqual([
-        'tmux',
-        'display-message',
-        '-t',
-        '%0',
-        '-p',
-        '#{pane_current_path}',
-      ]);
+  describe('guest health', () => {
+    const target = { name: 'exact-name' };
+    const missing = "can't find session: exact-name";
+    const absentSocket = 'error connecting to /tmp/tmux-1000/default (No such file or directory)\n';
+    it.each([
+      missing,
+      "can't find session exact-name",
+      'no server running on /tmp/private/socket',
+      absentSocket,
+    ])('requires exact missing-session confirmation for diagnostic %#', async (stderr) => {
+      fake.enqueueResponse({ type: 'failure', stderr }, { type: 'failure', stderr });
+      await expect(svc.probeGuestSession(target)).resolves.toEqual({ kind: 'absent' });
+      expect(fake.calls.map((c) => c.argv[1])).toEqual(['display-message', 'has-session']);
+      expect(fake.calls[1].argv.at(-1)).toBe('=exact-name');
     });
-
-    it('returns null when list-panes fails', async () => {
-      fake.enqueueResponse({ type: 'failure' });
-
-      const cwd = await svc.getSessionCwd({ name: 'gone' });
-      expect(cwd).toBeNull();
+    it.each([
+      { stderr: 'error connecting to /tmp/tmux-1000/default (Permission denied)' },
+      { stderr: 'error connecting to  (No such file or directory)' },
+      { stderr: 'error connecting to relative (No such file or directory)' },
+      { stderr: absentSocket + 'unexpected' },
+      { stderr: absentSocket, stdout: ' ' },
+      { stderr: absentSocket, exitCode: null },
+      { stderr: absentSocket, timedOut: true },
+      { stderr: absentSocket, truncated: true },
+    ])('keeps an ambiguous socket confirmation inconclusive (%#)', async (fields) => {
+      jest
+        .spyOn(fake, 'run')
+        .mockResolvedValueOnce({
+          success: false,
+          exitCode: 1,
+          stdout: '',
+          stderr: absentSocket,
+          timedOut: false,
+          truncated: false,
+        })
+        .mockResolvedValueOnce({
+          success: false,
+          exitCode: 1,
+          stdout: '',
+          timedOut: false,
+          truncated: false,
+          ...fields,
+        });
+      await expect(svc.probeGuestSession(target)).resolves.toEqual({ kind: 'unavailable' });
+      expect(fake.run).toHaveBeenCalledTimes(2);
     });
-
-    it('returns null when pane id format is unexpected', async () => {
-      fake.enqueueResponse({ type: 'success', stdout: 'badformat\n' });
-
-      const cwd = await svc.getSessionCwd({ name: 'sess' });
-      expect(cwd).toBeNull();
+    it('confirms a server-only display and never refreshes from name alone', async () => {
+      fake.enqueueResponse(
+        { type: 'success', stdout: '123     \n' },
+        { type: 'failure', stderr: missing },
+      );
+      await expect(svc.probeGuestSession(target)).resolves.toEqual({ kind: 'absent' });
+      fake.enqueueResponse({ type: 'success', stdout: '123     \n' }, { type: 'success' });
+      await expect(svc.probeGuestSession(target)).resolves.toEqual({ kind: 'unavailable' });
+    });
+    it.each([
+      { stdout: '' },
+      { stdout: 'broken' },
+      { stdout: '123 $0 100 %1 456 another' },
+      { success: false, exitCode: null, stderr: missing },
+      { success: false, exitCode: 1, stderr: "can't find session another" },
+      { success: false, exitCode: 1, stderr: missing, truncated: true },
+      { success: false, exitCode: 1, stderr: missing, timedOut: true },
+    ])('treats ambiguous guest observation %# as inconclusive', async (fields) => {
+      const run = fake.run.bind(fake);
+      jest
+        .spyOn(fake, 'run')
+        .mockImplementationOnce(async (call) => ({ ...(await run(call)), ...fields }));
+      fake.enqueueResponse({ type: 'success' }, { type: 'failure', stderr: missing });
+      await expect(svc.probeGuestSession(target)).resolves.toEqual({ kind: 'unavailable' });
       expect(fake.calls).toHaveLength(1);
     });
+    it('uses one elapsed-time budget for the observation and absence confirmation', async () => {
+      let now = 0;
+      const clock = jest.spyOn(performance, 'now').mockImplementation(() => now);
+      try {
+        const run = fake.run.bind(fake);
+        jest.spyOn(fake, 'run').mockImplementation(async (call) => {
+          now += 2500;
+          return run(call);
+        });
+        fake.enqueueResponse(
+          { type: 'success', stdout: '123     \n' },
+          { type: 'failure', stderr: missing },
+        );
+        await expect(svc.probeGuestSession(target)).resolves.toEqual({ kind: 'unavailable' });
+        expect(fake.calls).toHaveLength(2);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+  });
 
-    it('returns null when cwd is empty', async () => {
-      fake.enqueueResponse({ type: 'success', stdout: '%0\n' });
-      fake.enqueueResponse({ type: 'success', stdout: '\n' });
-
-      const cwd = await svc.getSessionCwd({ name: 'sess' });
-      expect(cwd).toBeNull();
+  describe('guest registration', () => {
+    const target = { name: 'sess' };
+    const identity = '123 $0 1700000000';
+    const pane = identity + ' %1 222 sess';
+    it('uses the first pane directory including spaces and allows a different selected pane', async () => {
+      fake.enqueueResponse(
+        { type: 'success', stdout: identity + ' %2 223 sess\n' },
+        {
+          type: 'success',
+          stdout:
+            pane + '\t/tmp/a project/dir with spaces\n' + identity + ' %2 223 sess\t/tmp/other\n',
+        },
+        { type: 'success', stdout: identity + ' %4 300 sess\n' },
+      );
+      await expect(svc.getGuestSessionIdentity(target)).resolves.toBe(identity);
+      await expect(svc.getSessionCwd(target, identity)).resolves.toBe(
+        '/tmp/a project/dir with spaces',
+      );
+      await expect(svc.getGuestSessionIdentity(target)).resolves.toBe(identity);
+      expect(fake.calls.map((c) => c.argv[1])).toEqual([
+        'display-message',
+        'list-panes',
+        'display-message',
+      ]);
+      for (const { argv } of fake.calls) expect(argv).toContain('=sess:');
+    });
+    it.each([
+      '',
+      'badformat',
+      pane + '\t',
+      pane + '\trelative',
+      pane + '-other\t/tmp',
+      pane.replace('123', '124') + '\t/tmp',
+      pane.replace('$0', '$1') + '\t/tmp',
+      pane + '\t/tmp\ninvalid',
+    ])('rejects unusable directory evidence %#', async (stdout) => {
+      fake.enqueueResponse({ type: 'success', stdout });
+      await expect(svc.getSessionCwd(target, identity)).resolves.toBeNull();
+    });
+    it.each(['failure', 'timeout'] as const)(
+      'rejects %s during directory discovery',
+      async (type) => {
+        fake.enqueueResponse({ type });
+        await expect(svc.getSessionCwd(target, identity)).resolves.toBeNull();
+      },
+    );
+    it('does not accept an overdue or cancelled directory observation', async () => {
+      let now = 0;
+      const timer = jest.spyOn(performance, 'now').mockImplementation(() => now);
+      const controller = new AbortController();
+      try {
+        const run = fake.run.bind(fake);
+        jest.spyOn(fake, 'run').mockImplementation(async (call) => {
+          const value = await run(call);
+          now += 5000;
+          return { ...value, stdout: pane + '\t/tmp' };
+        });
+        await expect(svc.getSessionCwd(target, identity)).resolves.toBeNull();
+        controller.abort();
+        await expect(svc.getGuestSessionIdentity(target, controller.signal)).rejects.toThrow();
+        expect(fake.calls).toHaveLength(1);
+      } finally {
+        timer.mockRestore();
+      }
     });
   });
 

@@ -21,7 +21,7 @@ export interface EpicExternalSourceNoteProps {
  */
 export function EpicExternalSourceNote({ source, epicId, className }: EpicExternalSourceNoteProps) {
   const providerLabel = externalBoardProviderLabel(source.provider);
-  const { pathname, search } = useLocation();
+  const { pathname, search, state } = useLocation();
   return (
     <div
       className={
@@ -34,7 +34,7 @@ export function EpicExternalSourceNote({ source, epicId, className }: EpicExtern
       </span>
       <Link
         to={externalLinkedTaskPath(source.provider, epicId)}
-        state={externalLinkedTaskState(`${pathname}${search}`)}
+        state={externalLinkedTaskState(`${pathname}${search}`, state?.trackEntry)}
         draggable={false}
         aria-label={`Open linked task ${source.remoteKey} in DevChain`}
         className="font-medium text-primary underline-offset-4 hover:underline"

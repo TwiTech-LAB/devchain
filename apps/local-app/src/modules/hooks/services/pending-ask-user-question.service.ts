@@ -13,6 +13,8 @@ const logger = createLogger('PendingAskUserQuestionService');
  */
 export const PENDING_ASK_QUESTION_TTL_MS = 30 * 60 * 1000;
 
+export const ASK_QUESTION_DISMISS_DELAY_MS = 120;
+
 export interface PendingAskUserQuestionEntry {
   projectId: string;
   agentId: string | null;
@@ -23,6 +25,20 @@ export interface PendingAskUserQuestionEntry {
   createdAt: number;
   expiresAt: number;
   status: 'pending';
+}
+
+export type PendingAskUserQuestionItem = Pick<
+  PendingAskUserQuestionEntry,
+  'toolUseId' | 'questions' | 'createdAt' | 'expiresAt'
+>;
+
+export function toPendingAskUserQuestionItem({
+  toolUseId,
+  questions,
+  createdAt,
+  expiresAt,
+}: PendingAskUserQuestionEntry): PendingAskUserQuestionItem {
+  return { toolUseId, questions, createdAt, expiresAt };
 }
 
 export interface SetPendingAskUserQuestionInput {
@@ -37,24 +53,37 @@ export interface SetPendingAskUserQuestionInput {
 }
 
 /**
- * In-memory store of pending AskUserQuestion calls, keyed by
- * `{sessionId, toolUseId}`. NOT persisted: a restart kills the Claude session,
+ * In-memory store of pending AskUserQuestion calls, keyed by session. NOT persisted: a restart kills the Claude session,
  * so a persisted row would be zombie state. Runtime cardinality is ≤1 per
  * session (the agent is blocked single-threaded while the picker is open).
  *
- * Entries are cleared on PostToolUse (terminal answer), when the session's turn ends
- * (`TerminalActivityService`, which also covers a lost PostToolUse), on a delivered mobile
- * answer, and on `session.stopped` / `session.crashed`. Time never deletes an entry.
+ * Entries are cleared on replacement, PostToolUse (terminal answer), when the session's turn ends
+ * (`TerminalActivityService`, which also covers a lost PostToolUse), on delivered user
+ * answers, and on `session.stopped` / `session.crashed`. Time never deletes an entry.
  */
 @Injectable()
 export class PendingAskUserQuestionService {
   private readonly entries = new Map<string, PendingAskUserQuestionEntry>();
 
-  private key(sessionId: string, toolUseId: string): string {
-    return `${sessionId}::${toolUseId}`;
+  // Only one picker can be open in a session. Remember IDs, not the contents of
+  // superseded or closed pickers, so a delayed hook cannot displace their successor.
+  private readonly seen = new Map<string, Set<string>>();
+
+  isCurrent(entry: PendingAskUserQuestionEntry): boolean {
+    return this.entries.get(entry.sessionId) === entry && entry.expiresAt > Date.now();
   }
 
-  set(input: SetPendingAskUserQuestionInput): PendingAskUserQuestionEntry {
+  find(sessionId: string, toolUseId: string): PendingAskUserQuestionEntry | undefined {
+    const current = this.entries.get(sessionId);
+    return current?.toolUseId === toolUseId ? current : undefined;
+  }
+
+  set(input: SetPendingAskUserQuestionInput): PendingAskUserQuestionEntry | undefined {
+    // A redelivered hook must not renew an expired picker.
+    const existing = this.find(input.sessionId, input.toolUseId);
+    if (existing) return existing;
+    const seen = this.seen.get(input.sessionId) ?? new Set<string>();
+    if (seen.has(input.toolUseId)) return undefined;
     const now = input.now ?? Date.now();
     const entry: PendingAskUserQuestionEntry = {
       projectId: input.projectId,
@@ -67,45 +96,44 @@ export class PendingAskUserQuestionService {
       expiresAt: now + PENDING_ASK_QUESTION_TTL_MS,
       status: 'pending',
     };
-    this.entries.set(this.key(input.sessionId, input.toolUseId), entry);
+    seen.add(entry.toolUseId);
+    this.seen.set(entry.sessionId, seen);
+    this.entries.set(entry.sessionId, entry);
     return entry;
   }
 
-  /** Non-expired pending entries for a DevChain session (the mobile poll source). */
   getBySession(sessionId: string, now: number = Date.now()): PendingAskUserQuestionEntry[] {
-    const result: PendingAskUserQuestionEntry[] = [];
-    for (const entry of this.entries.values()) {
-      if (entry.sessionId === sessionId && entry.expiresAt > now) {
-        result.push(entry);
-      }
-    }
-    return result;
+    const entry = this.entries.get(sessionId);
+    return entry && entry.expiresAt > now ? [entry] : [];
   }
 
-  /**
-   * Whether the session has an unanswered question, however long it has waited. The provider
-   * is blocked on the picker for as long as the entry exists, so the turn stays open.
-   */
+  /** The provider still waits after mobile details expire. */
   hasPendingQuestion(sessionId: string): boolean {
+    return this.entries.has(sessionId);
+  }
+
+  oldestPendingAgeMs(sessionIds: ReadonlySet<string>, now: number): number | null {
+    if (sessionIds.size === 0) return null;
+
+    let oldest: number | null = null;
     for (const entry of this.entries.values()) {
-      if (entry.sessionId === sessionId) return true;
+      if (sessionIds.has(entry.sessionId) && (oldest === null || entry.createdAt < oldest)) {
+        oldest = entry.createdAt;
+      }
     }
-    return false;
+    return oldest === null ? null : Math.max(0, now - oldest);
   }
 
   clearByToolUseId(sessionId: string, toolUseId: string): boolean {
-    return this.entries.delete(this.key(sessionId, toolUseId));
+    return !!this.find(sessionId, toolUseId) && this.entries.delete(sessionId);
   }
 
-  clearBySession(sessionId: string): number {
-    let cleared = 0;
-    for (const [key, entry] of this.entries) {
-      if (entry.sessionId === sessionId) {
-        this.entries.delete(key);
-        cleared += 1;
-      }
-    }
-    return cleared;
+  clearBySession(
+    sessionId: string,
+    reason: 'turn-ended' | 'session-ended' = 'session-ended',
+  ): number {
+    if (reason === 'session-ended') this.seen.delete(sessionId);
+    return this.entries.delete(sessionId) ? 1 : 0;
   }
 
   /** Test/observability helper — total stored entries, expired ones included. */

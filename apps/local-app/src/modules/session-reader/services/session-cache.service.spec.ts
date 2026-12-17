@@ -1203,8 +1203,9 @@ describe('SessionCacheService', () => {
       );
     }
     for (let attempt = 0; attempt < 10; attempt += 1) {
-      gc();
       await new Promise<void>((resolve) => setImmediate(resolve));
+      gc();
+      if (weakChunks.deref() === undefined) break;
     }
     expect(weakChunks.deref()).toBeUndefined();
   });

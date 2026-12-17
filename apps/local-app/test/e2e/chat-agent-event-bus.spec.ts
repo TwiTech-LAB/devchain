@@ -58,7 +58,6 @@ async function installRoutes(page: Page, agents: readonly object[] = AGENTS) {
     ({ projectId }) => {
       window.localStorage.setItem('devchain:selectedProjectId', projectId);
       window.localStorage.setItem('devchain:theme', 'dark');
-      window.localStorage.removeItem('devchain:chatSidebar:eventBusReduceMotion');
     },
     { projectId: PROJECT_ID },
   );
@@ -75,6 +74,7 @@ async function installRoutes(page: Page, agents: readonly object[] = AGENTS) {
     }),
   );
   await page.route('**/api/remotes/bindings', (route) => route.fulfill(json({ items: [] })));
+  await page.route('**/api/tracks?*', (route) => route.fulfill(json({ items: [], total: 0 })));
   await page.route('**/api/runtime', (route) =>
     route.fulfill(json({ mode: 'main', version: '1.0.0' })),
   );
@@ -138,7 +138,7 @@ async function installRoutes(page: Page, agents: readonly object[] = AGENTS) {
     route.fulfill(json({ items: [], total: 0, limit: 50, offset: 0 })),
   );
   await page.route('**/api/threads?**', (route) => route.fulfill(json({ items: [] })));
-  await page.route(`**/api/teams?projectId=${PROJECT_ID}`, (route) =>
+  await page.route(`**/api/teams?projectId=${PROJECT_ID}&track=main`, (route) =>
     route.fulfill(
       json({
         items: [
@@ -499,6 +499,60 @@ test.describe('Chat agent event bus', () => {
     await expect(page).toHaveURL(/\/chat\?agent=agent-lead$/);
   });
 
+  // The actual menu, keyboard anchor and CSS animation must work together on the 16px target.
+  test('a team dot and the event bus share Reduce motion without selecting an agent', async ({
+    page,
+  }) => {
+    await installRoutes(page);
+    await page.route('**/api/sessions/agents/presence**', (route) =>
+      route.fulfill(
+        json({
+          'agent-coder': { online: true, sessionId: 'session-coder', activityState: 'busy' },
+        }),
+      ),
+    );
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.goto('/chat');
+    const fold = page.getByRole('button', { name: 'Toggle Builders members' });
+    await expect(fold).toHaveAttribute('aria-expanded', 'true');
+    await fold.click();
+    const dot = page.getByRole('button', { name: 'Coder, working' });
+    const lane = page.getByTestId('agent-event-bus-control-lane');
+    const option = page.getByRole('menuitemcheckbox', { name: 'Reduce motion' });
+    const animated = () =>
+      dot.evaluate((el) =>
+        el
+          .getAnimations({ subtree: true })
+          .some(
+            (animation) => animation instanceof CSSAnimation && animation.playState === 'running',
+          ),
+      );
+    await expect.poll(animated).toBe(true);
+    const before = page.url();
+    await dot.click({ button: 'right' });
+    await expect(option).not.toBeChecked();
+    await option.click();
+    await expect.poll(animated).toBe(false);
+    await page.reload();
+    await expect(dot).toBeVisible();
+    await expect.poll(animated).toBe(false);
+    await lane.click({ button: 'right' });
+    await expect(option).toBeChecked();
+    await option.click();
+    await expect.poll(animated).toBe(true);
+    await dot.focus();
+    await expect(page.getByRole('tooltip')).toContainText('Coder');
+    await page.keyboard.press('Shift+F10');
+    await expect(option).toBeFocused();
+    await expect(page.getByRole('tooltip')).toBeHidden();
+    await page.keyboard.press('Escape');
+    await expect(option).toBeHidden();
+    await expect(fold).toHaveAttribute('aria-expanded', 'false');
+    await expect(page).toHaveURL(before);
+    await dot.click();
+    await expect(page).toHaveURL(/\/chat\?agent=agent-coder$/);
+  });
+
   test('truncates a long model override without widening the agent list', async ({ page }) => {
     const longOverride = 'gemini-pro-orchestrator-neon';
     await installRoutes(
@@ -566,7 +620,7 @@ test.describe('Chat agent event bus', () => {
         updatedAt: NOW,
       };
       await installRoutes(page, teamAgents);
-      await page.route(`**/api/teams?projectId=${PROJECT_ID}`, (route) =>
+      await page.route(`**/api/teams?projectId=${PROJECT_ID}&track=main`, (route) =>
         route.fulfill(
           json({
             items: [{ ...team, memberCount: teamAgents.length }],

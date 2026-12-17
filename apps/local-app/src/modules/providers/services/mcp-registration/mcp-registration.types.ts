@@ -2,6 +2,7 @@ import type { Provider } from '../../../storage/models/domain.models';
 import type { McpServerEntry } from '../../adapters/provider-adapter.interface';
 
 export interface McpExecOptions {
+  requireSessionRelay?: boolean;
   cwd?: string;
   timeoutMs?: number;
   /**

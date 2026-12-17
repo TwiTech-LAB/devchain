@@ -1,3 +1,10 @@
+import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
+import { RemoteRoutineScheduler } from '../sync/remote-routine-scheduler.service';
+import { RemoteFileSyncService } from '../sync/remote-file-sync.service';
+import { REMOTE_HEALTH_PORT } from '../ports/remote-health.port';
+import { ProjectReplicaApplier } from '../replica/project-replica.applier';
+import { ProjectReplicaBuilder } from '../replica/project-replica.builder';
+import { resetEnvConfig } from '../../../common/config/env.config';
 import { Test } from '@nestjs/testing';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { FileSyncService } from '../../file-sync/file-sync.service';
@@ -20,6 +27,13 @@ import { HomeGitWriteStore, type HomeGitWrite } from './home-git-write.store';
 import { HomeGitRecoveryService } from './home-git-recovery.service';
 
 jest.mock('../git-coordinator/git-checkpoint');
+jest.mock('../../../common/logging/logger', () => {
+  const warn = jest.fn();
+  return {
+    warn,
+    createLogger: () => ({ warn, info: jest.fn(), debug: jest.fn(), error: jest.fn() }),
+  };
+});
 
 // The write-through loop uses fake timers with real SQLite for the owner cache and recovery journal.
 const record = (overrides: Partial<GitCoordinatorRecord> = {}): GitCoordinatorRecord => ({
@@ -52,7 +66,19 @@ const saved = (n: number, overrides: Partial<HomeGitWrite> = {}): HomeGitWrite =
   ...overrides,
 });
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { resolve, promise };
+}
+
 describe('HomeGitWriteService', () => {
+  let live: RemoteLiveSyncService;
+  const timings = { ...DEFAULT_HOME_GIT_WRITE_TIMINGS };
+  const backup = { schedule: jest.fn(), list: async () => [] };
+  const originalInterval = process.env.REMOTES_SYNC_INTERVAL_MS;
   let service: HomeGitWriteService;
   let database: ReturnType<typeof createTestDatabase>;
   let writes: HomeGitWriteStore;
@@ -81,6 +107,9 @@ describe('HomeGitWriteService', () => {
   const bindings = { get: jest.fn(), list: jest.fn() };
 
   beforeEach(async () => {
+    process.env.REMOTES_SYNC_INTERVAL_MS = '600000';
+    resetEnvConfig();
+    Object.assign(timings, DEFAULT_HOME_GIT_WRITE_TIMINGS);
     jest.useFakeTimers({ now: 1_000 });
     jest.resetAllMocks();
     database = createTestDatabase();
@@ -117,10 +146,22 @@ describe('HomeGitWriteService', () => {
     const module = await Test.createTestingModule({
       providers: [
         HomeGitWriteService,
+        RemoteRoutineScheduler,
+        RemoteLiveSyncService,
+        {
+          provide: REMOTE_HEALTH_PORT,
+          useValue: {
+            getState: () => ({ online: false }),
+            registerPollListener: () => () => undefined,
+          },
+        },
+        { provide: ProjectReplicaApplier, useValue: {} },
+        { provide: ProjectReplicaBuilder, useValue: {} },
+        { provide: RemoteFileSyncService, useValue: { forget: jest.fn(), tick: jest.fn() } },
         FolderPairs,
         {
           provide: HomeGitRecoveryService,
-          useValue: { schedule: jest.fn(), list: async () => [] },
+          useValue: backup,
         },
         {
           provide: STORAGE_SERVICE,
@@ -134,13 +175,18 @@ describe('HomeGitWriteService', () => {
         { provide: HomeGitTransitions, useValue: transitions },
         { provide: HomeGitWriteStore, useValue: writes },
         { provide: GitOwnerStore, useValue: owners },
-        { provide: HOME_GIT_WRITE_TIMINGS, useValue: DEFAULT_HOME_GIT_WRITE_TIMINGS },
+        { provide: HOME_GIT_WRITE_TIMINGS, useValue: timings },
       ],
     }).compile();
     service = module.get(HomeGitWriteService);
+    live = module.get(RemoteLiveSyncService);
   });
   afterEach(async () => {
     await service.onModuleDestroy();
+    await live.onApplicationShutdown();
+    if (originalInterval === undefined) delete process.env.REMOTES_SYNC_INTERVAL_MS;
+    else process.env.REMOTES_SYNC_INTERVAL_MS = originalInterval;
+    resetEnvConfig();
     database.sqlite.close();
     jest.useRealTimers();
   });
@@ -245,10 +291,525 @@ describe('HomeGitWriteService', () => {
     },
   );
 
+  describe('committed step-down recovery', () => {
+    const reclaimed = record({ owner: 'vm', generation: 4 });
+    const polls = () => host.gitCoordinatorStatus.mock.calls.filter(([, id]) => id === 'p').length;
+    async function failRoutine(ms = 1000) {
+      timings.stepDownPollMs = ms;
+      await service.onApplicationBootstrap();
+      live.start('p', 'r');
+      host.gitCoordinatorStatus.mockResolvedValue(reclaimed);
+      transitions.stepDown.mockRejectedValueOnce(new Error('settlement unavailable'));
+      await jest.advanceTimersByTimeAsync(ms);
+      expect(transitions.stepDown).toHaveBeenCalledTimes(1);
+      expect(owners.get('p')).toBe('home');
+      expect(writes.stepDownStartedAt('p', 'r', 4)).toBe(Date.now());
+      expect(await service.hasPendingRecovery('p', 'r', reclaimed)).toBe(true);
+    }
+
+    it.each([1000, 5000])(
+      'retries once at the next %i ms recovery poll with all routine reads blocked',
+      async (ms) => {
+        const peers = deferred(),
+          settling = deferred();
+        processes.read.mockResolvedValue(false);
+        await failRoutine(ms);
+        const startedAt = writes.stepDownStartedAt('p', 'r', 4);
+        const settled = transitions.stepDown.getMockImplementation()!;
+        transitions.stepDown.mockImplementationOnce(async (context: HomeGitStepDownContext) => {
+          await settling.promise;
+          await settled(context);
+        });
+        bindings.get.mockImplementation(async (projectId) => ({
+          state: 'remote',
+          projectId,
+          remoteId: 'r',
+        }));
+        host.gitCoordinatorStatus.mockImplementation(async (_remote, id) => {
+          if (id === 'p') return reclaimed;
+          await peers.promise;
+          return record();
+        });
+        for (let i = 0; i < 8; i++) live.start('peer-' + i, 'r');
+        try {
+          await jest.advanceTimersByTimeAsync(ms - 1);
+          expect(host.gitCoordinatorStatus.mock.calls.filter(([, id]) => id !== 'p')).toHaveLength(
+            4,
+          );
+          expect(polls()).toBe(1);
+          expect(backup.schedule).not.toHaveBeenCalled();
+          await jest.advanceTimersByTimeAsync(1);
+          expect(polls()).toBe(2);
+          expect(transitions.stepDown).toHaveBeenCalledTimes(2);
+          expect(transitions.stepDown.mock.calls[1][0].startedAt).toBe(startedAt);
+          await jest.advanceTimersByTimeAsync(ms * 2);
+          expect(polls()).toBe(2);
+          expect(owners.get('p')).toBe('home');
+          expect(writes.stepDownStartedAt('p', 'r', 4)).toBe(startedAt);
+          expect(backup.schedule).not.toHaveBeenCalled();
+          settling.resolve();
+          await jest.advanceTimersByTimeAsync(0);
+          expect(owners.fence('p').expectedGeneration).toBe(4);
+          expect(owners.get('p')).toBe('vm');
+          expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+          expect(await service.hasPendingRecovery('p', 'r', reclaimed)).toBe(false);
+          expect(backup.schedule).toHaveBeenCalledWith('p', 'r');
+        } finally {
+          settling.resolve();
+          peers.resolve();
+          await jest.advanceTimersByTimeAsync(0);
+        }
+      },
+    );
+
+    it('does not send an unjournaled status failure to the recovery timer', async () => {
+      timings.stepDownPollMs = 1000;
+      await service.onApplicationBootstrap();
+      await jest.advanceTimersByTimeAsync(500);
+      live.start('p', 'r');
+      host.gitCoordinatorStatus.mockRejectedValueOnce(unreachable());
+      await jest.advanceTimersByTimeAsync(1500);
+      expect(polls()).toBe(1);
+      expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+      await jest.advanceTimersByTimeAsync(500);
+      expect(polls()).toBe(2);
+    });
+
+    it('keeps confirmations and backup recovery stopped over repeated failures without immediate retries', async () => {
+      await failRoutine();
+      writes.put(saved(5));
+      writes.put(saved(6));
+      processes.read.mockResolvedValue(false);
+      const retry = record({
+        ...reclaimed,
+        supersededWrites: { 'hw-5': { generation: 3, at: 1 } },
+      });
+      host.gitCoordinatorStatus.mockResolvedValue(retry);
+      transitions.stepDown.mockRejectedValueOnce(new Error('still unavailable'));
+      await jest.advanceTimersByTimeAsync(1999);
+      expect(transitions.stepDown).toHaveBeenCalledTimes(2);
+      expect(polls()).toBe(2);
+      expect(writes.list()).toHaveLength(2);
+      expect(backup.schedule).not.toHaveBeenCalled();
+      expect(host.homeWriteEnd).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(owners.get('p')).toBe('vm');
+      expect(writes.list()).toEqual([saved(6)]);
+      await jest.advanceTimersByTimeAsync(timings.batchQuietMs);
+      expect(host.homeWriteEnd).toHaveBeenCalledWith(
+        'r',
+        'p',
+        expect.objectContaining({ writeId: 'hw-6' }),
+      );
+      expect(writes.list()).toHaveLength(0);
+      expect(backup.schedule).toHaveBeenCalledTimes(1);
+      expect(transitions.stepDown.mock.calls.map(([context]) => context.startedAt)).toEqual([
+        2000, 2000, 2000,
+      ]);
+    });
+
+    it.each(['stop', 'replace', 'shutdown', 'binding', 'journal', 'generation'])(
+      'rejects a stale recovery reply after %s',
+      async (action) => {
+        await failRoutine();
+        const status = deferred();
+        host.gitCoordinatorStatus.mockImplementationOnce(async () => {
+          await status.promise;
+          return action === 'generation' ? record({ ...reclaimed, generation: 5 }) : reclaimed;
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+        expect(polls()).toBe(2);
+        if (action === 'stop') await live.stop('p');
+        if (action === 'replace') live.start('p', 'other');
+        if (action === 'shutdown') await service.onModuleDestroy();
+        if (action === 'binding')
+          bindings.get.mockResolvedValue({ state: 'detaching', remoteId: 'r' });
+        if (action === 'journal') writes.clearStepDown('p', 'r');
+        status.resolve();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(transitions.stepDown).toHaveBeenCalledTimes(1);
+        expect(owners.get('p')).toBe('home');
+        expect(backup.schedule).not.toHaveBeenCalled();
+        if (action !== 'journal') expect(writes.stepDownStartedAt('p', 'r', 4)).toBe(2000);
+      },
+    );
+
+    it('hands a surviving journal to the replacement on the same VM, without reviving the stopped check', async () => {
+      await failRoutine();
+      await live.stop('p');
+      await jest.advanceTimersByTimeAsync(1500);
+      expect(polls()).toBe(1);
+      live.start('p', 'r');
+      await jest.advanceTimersByTimeAsync(500);
+      expect(owners.get('p')).toBe('vm');
+      expect(transitions.stepDown.mock.calls[1][0].startedAt).toBe(2000);
+    });
+
+    it('only logs safe project and operation details for a failed settlement', async () => {
+      const { warn } = jest.requireMock('../../../common/logging/logger');
+      transitions.stepDown.mockRejectedValueOnce(new Error('/private/repo?password=secret'));
+      await failRoutine();
+      expect(warn.mock.calls).toEqual([
+        [
+          { projectId: 'p', operation: 'step-down', generation: 4 },
+          'Home Git step-down settlement failed',
+        ],
+      ]);
+    });
+
+    it('drains a committed retry behind earlier work even when stop removes the target before queue entry', async () => {
+      await failRoutine();
+      const earlier = deferred(),
+        enter = deferred(),
+        finish = deferred();
+      const order: string[] = [];
+      const prior = live.runExclusive('p', async () => {
+        await earlier.promise;
+        order.push('earlier');
+      });
+      const settled = transitions.stepDown.getMockImplementation()!;
+      transitions.stepDown.mockImplementationOnce(async (context: HomeGitStepDownContext) => {
+        order.push('commit');
+        await enter.promise;
+        await context.runInTarget!(async () => {
+          order.push('settling');
+          await finish.promise;
+          await settled(context);
+        });
+      });
+      try {
+        await jest.advanceTimersByTimeAsync(2000);
+        const stopped = live.stop('p').then(() => order.push('stop'));
+        enter.resolve();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(order).toEqual(['commit']);
+        earlier.resolve();
+        await prior;
+        await jest.advanceTimersByTimeAsync(0);
+        expect(order).toEqual(['commit', 'earlier', 'settling']);
+        expect(writes.stepDownStartedAt('p', 'r', 4)).toBe(2000);
+        finish.resolve();
+        await stopped;
+        expect(order.at(-1)).toBe('stop');
+        expect(owners.get('p')).toBe('vm');
+        expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+      } finally {
+        earlier.resolve();
+        enter.resolve();
+        finish.resolve();
+      }
+    });
+
+    it.each(['same VM', 'different VM', 'shutdown'])(
+      'does not publish an old committed retry after %s',
+      async (action) => {
+        await failRoutine();
+        const finish = deferred();
+        const settled = transitions.stepDown.getMockImplementation()!;
+        transitions.stepDown.mockImplementationOnce(async (context: HomeGitStepDownContext) => {
+          await finish.promise;
+          await settled(context);
+        });
+        await jest.advanceTimersByTimeAsync(1000);
+        const stopped = live.stop('p');
+        const remoteId = action === 'different VM' ? 'other' : 'r';
+        if (action === 'shutdown') await service.onModuleDestroy();
+        else {
+          bindings.get.mockResolvedValue({ state: 'remote', projectId: 'p', remoteId });
+          live.start('p', remoteId);
+        }
+        finish.resolve();
+        await stopped;
+        expect(owners.get('p')).toBe('home');
+        expect(writes.stepDownStartedAt('p', 'r', 4)).toBe(2000);
+        expect(backup.schedule).not.toHaveBeenCalled();
+        if (action === 'shutdown') return;
+        if (remoteId === 'other') {
+          host.gitCoordinatorStatus.mockResolvedValue(record({ generation: 7 }));
+          expect(await service.hasPendingRecovery('p', 'other', record({ generation: 7 }))).toBe(
+            false,
+          );
+        }
+        await jest.advanceTimersByTimeAsync(1000);
+        expect(host.gitCoordinatorStatus).toHaveBeenLastCalledWith(remoteId, 'p');
+        expect(owners.generation('p')).toBe(remoteId === 'r' ? 4 : 7);
+      },
+    );
+
+    it.each(['live first', 'recovery first', 'no live target'])(
+      'retries the saved journal on startup with %s',
+      async (order) => {
+        writes.rememberStepDown('p', 'r', 4, 678);
+        bindings.list.mockResolvedValue([{ projectId: 'p', remoteId: 'r', state: 'remote' }]);
+        host.gitCoordinatorStatus.mockResolvedValue(reclaimed);
+        transitions.stepDown.mockRejectedValueOnce(unreachable());
+        if (order === 'live first') live.start('p', 'r');
+        await service.onApplicationBootstrap();
+        await jest.advanceTimersByTimeAsync(0);
+        if (order === 'recovery first') live.start('p', 'r');
+        await jest.advanceTimersByTimeAsync(4999);
+        expect(polls()).toBe(1);
+        expect(writes.stepDownStartedAt('p', 'r', 4)).toBe(678);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(polls()).toBe(2);
+        expect(transitions.stepDown.mock.calls.map(([context]) => context.startedAt)).toEqual([
+          678, 678,
+        ]);
+        expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+        expect(owners.get('p')).toBe('vm');
+      },
+    );
+
+    it('propagates direct handover failure and recovers without requiring a live project', async () => {
+      await service.onApplicationBootstrap();
+      host.homeWriteBegin.mockRejectedValueOnce(refused('GIT_GENERATION_MISMATCH'));
+      host.gitCoordinatorStatus.mockResolvedValue(reclaimed);
+      transitions.stepDown.mockRejectedValueOnce(unreachable());
+      await expect(service.acquire('p', 77, signal)).rejects.toThrow('offline');
+      expect(transitions.handover).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(4999);
+      expect(polls()).toBe(1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(polls()).toBe(2);
+      expect(owners.get('p')).toBe('vm');
+      expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+    });
+
+    it('rechecks the journal after waiting for explicit Git admission', async () => {
+      await failRoutine();
+      const gate = deferred();
+      host.homeWriteBegin.mockImplementationOnce(() => gate.promise);
+      const write = service.acquire('p', 77, signal);
+      await jest.advanceTimersByTimeAsync(1000);
+      writes.clearStepDown('p', 'r');
+      gate.resolve();
+      await write;
+      await jest.advanceTimersByTimeAsync(0);
+      expect(polls()).toBe(1);
+      expect(transitions.stepDown).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a still-running Git process on the ordinary interval before journaling', async () => {
+      await service.onApplicationBootstrap();
+      await jest.advanceTimersByTimeAsync(2500);
+      live.start('p', 'r');
+      writes.put(saved(1));
+      host.gitCoordinatorStatus.mockResolvedValue(reclaimed);
+      await jest.advanceTimersByTimeAsync(7500);
+      expect(polls()).toBe(1);
+      expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+      processes.read.mockResolvedValue(false);
+      await jest.advanceTimersByTimeAsync(2500);
+      expect(polls()).toBe(2);
+      expect(owners.get('p')).toBe('vm');
+    });
+
+    it('protects superseded write settlement across a failure without a live target', async () => {
+      timings.homeRenewMs = 500;
+      writes.put(saved(1));
+      host.homeRenew.mockRejectedValue(refused('GIT_HOME_WRITE_SUPERSEDED'));
+      host.gitCoordinatorStatus.mockResolvedValue(
+        record({ ...reclaimed, supersededWrites: { 'hw-1': { generation: 3, at: 1 } } }),
+      );
+      transitions.stepDown.mockRejectedValueOnce(unreachable());
+      await service.onApplicationBootstrap();
+      await jest.advanceTimersByTimeAsync(490);
+      processes.read.mockResolvedValue(false);
+      await jest.advanceTimersByTimeAsync(4509);
+      expect(polls()).toBe(1);
+      expect(writes.get('hw-1')).toBeDefined();
+      expect(backup.schedule).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(polls()).toBe(2);
+      expect(writes.get('hw-1')).toBeNull();
+      expect(owners.get('p')).toBe('vm');
+      expect(backup.schedule).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a failed explicit disconnect visible and skips an obsolete retry after successful settlement', async () => {
+      await failRoutine();
+      transitions.stepDown.mockRejectedValueOnce(new Error('disconnect failed'));
+      await expect(service.stepDownIfReclaimed('p', 'r')).rejects.toThrow('disconnect failed');
+      expect(await service.hasPendingRecovery('p', 'r', reclaimed)).toBe(true);
+      await service.stepDownIfReclaimed('p', 'r');
+      await live.stop('p');
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(transitions.stepDown).toHaveBeenCalledTimes(3);
+      expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+      expect(await service.hasPendingRecovery('p', 'r', reclaimed)).toBe(false);
+    });
+  });
+
+  it('adopts a VM-only write on an urgent recovery retry even with all routine slots occupied', async () => {
+    const gate = deferred();
+    live.start('disconnect', 'r');
+    for (let i = 0; i < 4; i++) live.start('busy-' + i, 'r');
+    bindings.get.mockImplementation(async (projectId: string) => ({
+      projectId,
+      remoteId: 'r',
+      state: 'remote',
+    }));
+    bindings.list.mockResolvedValue([{ projectId: 'p', remoteId: 'r', state: 'remote' }]);
+    let attempts = 0;
+    host.gitCoordinatorStatus.mockImplementation(async (_remote, project) => {
+      if (project === 'disconnect') return record({ generation: 7 });
+      if (project !== 'p') await gate.promise;
+      else if (++attempts === 1) throw unreachable();
+      return record({ homeWrites: project === 'p' ? { 'hw-77-remote': 100 } : {} });
+    });
+    try {
+      await service.onApplicationBootstrap();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(attempts).toBe(1);
+      expect(writes.list()).toEqual([]);
+      await jest.advanceTimersByTimeAsync(4999);
+      expect(
+        host.gitCoordinatorStatus.mock.calls.filter(([, id]) => id.startsWith('busy-')),
+      ).toHaveLength(4);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(attempts).toBe(2);
+      expect(writes.get('hw-77-remote')).toMatchObject({ projectId: 'p', generation: 3 });
+      expect(owners.generation('disconnect')).toBe(0);
+      await service.stepDownIfReclaimed('disconnect', 'r');
+      expect(owners.generation('disconnect')).toBe(7);
+      await live.stop('disconnect');
+      await jest.advanceTimersByTimeAsync(300);
+      expect(host.homeWriteEnd).toHaveBeenCalledWith(
+        'r',
+        'p',
+        expect.objectContaining({ writeId: 'hw-77-remote' }),
+      );
+    } finally {
+      gate.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+    }
+    expect(
+      host.gitCoordinatorStatus.mock.calls.filter(([, id]) => id === 'disconnect'),
+    ).toHaveLength(1);
+  });
+
+  it.each(['stop', 'replace', 'rebind', 'shutdown'])(
+    'discards a delayed ownership reply after %s with the binding still remote',
+    async (action) => {
+      const reply = deferred();
+      host.gitCoordinatorStatus.mockImplementationOnce(async () => {
+        await reply.promise;
+        return record({ owner: 'vm', generation: 4 });
+      });
+      await service.onApplicationBootstrap();
+      live.start('p', 'r');
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(host.gitCoordinatorStatus).toHaveBeenCalledTimes(1);
+      if (action === 'stop') {
+        await live.stop('p');
+        live.start('p', 'r');
+      } else if (action === 'replace') live.start('p', 'other');
+      else if (action === 'rebind')
+        bindings.get.mockResolvedValue({ projectId: 'p', remoteId: 'other', state: 'remote' });
+      else await service.onModuleDestroy();
+      reply.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(owners.get('p')).toBe('home');
+      expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+      expect(transitions.stepDown).not.toHaveBeenCalled();
+      if (action === 'stop') {
+        host.gitCoordinatorStatus.mockResolvedValue(record({ owner: 'vm', generation: 4 }));
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(owners.get('p')).toBe('vm');
+      }
+    },
+  );
+
+  it('retires a probe stopped during local checks before committing the step-down', async () => {
+    const inspection = deferred();
+    owners.commitSettled('p', record({ owner: 'vm' }));
+    host.gitCoordinatorStatus.mockResolvedValue(record({ owner: 'vm', generation: 4 }));
+    files.folderConfiguration.mockImplementationOnce(async () => {
+      await inspection.promise;
+      return { type: 'sendonly' };
+    });
+    await service.onApplicationBootstrap();
+    live.start('p', 'r');
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(files.folderConfiguration).toHaveBeenCalledWith('git:p');
+    await live.stop('p');
+    inspection.resolve();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(transitions.stepDown).not.toHaveBeenCalled();
+    expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+    expect(owners.generation('p')).toBe(3);
+  });
+
+  it('skips a busy Git project and retries a failed probe on the next interval', async () => {
+    const busy = deferred();
+    host.homeWriteBegin.mockImplementationOnce(() => busy.promise);
+    await service.onApplicationBootstrap();
+    live.start('p', 'r');
+    const write = service.acquire('p', 77, signal);
+    await jest.advanceTimersByTimeAsync(5000);
+    busy.resolve();
+    await write;
+    await jest.advanceTimersByTimeAsync(0);
+    expect(host.gitCoordinatorStatus).not.toHaveBeenCalled();
+    host.gitCoordinatorStatus
+      .mockRejectedValueOnce(unreachable())
+      .mockResolvedValue(record({ generation: 4 }));
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(owners.generation('p')).toBe(3);
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(owners.generation('p')).toBe(4);
+  });
+
+  it('releases the status slot through settlement and drains a committed step-down on stop', async () => {
+    const settle = deferred();
+    const status = deferred();
+    const settled = transitions.stepDown.getMockImplementation()!;
+    transitions.stepDown.mockImplementationOnce(async (context: HomeGitStepDownContext) => {
+      await settle.promise;
+      await settled(context);
+    });
+    bindings.get.mockImplementation(async (projectId: string) => ({
+      projectId,
+      remoteId: 'r',
+      state: 'remote',
+    }));
+    const probes: string[] = [];
+    host.gitCoordinatorStatus.mockImplementation(async (_remote, project) => {
+      probes.push(project);
+      if (project === 'p') return record({ owner: 'vm', generation: 4 });
+      await status.promise;
+      return record();
+    });
+    await service.onApplicationBootstrap();
+    live.start('p', 'r');
+    await jest.advanceTimersByTimeAsync(5000);
+    try {
+      expect(writes.stepDownStartedAt('p', 'r', 4)).not.toBeNull();
+      for (let i = 0; i < 4; i++) live.start('other-' + i, 'r');
+      await jest.advanceTimersByTimeAsync(10000);
+      expect(probes.sort()).toEqual(['other-0', 'other-1', 'other-2', 'other-3', 'p']);
+      let stopped = false;
+      const stopping = live.stop('p').then(() => {
+        stopped = true;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(stopped).toBe(false);
+      settle.resolve();
+      await stopping;
+      expect(owners.get('p')).toBe('vm');
+      expect(writes.stepDownStartedAt('p', 'r', 4)).toBeNull();
+    } finally {
+      settle.resolve();
+      status.resolve();
+      await jest.advanceTimersByTimeAsync(0);
+    }
+  });
+
   it('steps down on the poll once the VM took back Git, and holds home writes until it ends', async () => {
     bindings.list.mockResolvedValue([{ projectId: 'p', remoteId: 'r', state: 'remote' }]);
     host.gitCoordinatorStatus.mockResolvedValueOnce(record());
-    service.onApplicationBootstrap();
+    await service.onApplicationBootstrap();
+    live.start('p', 'r');
     await jest.advanceTimersByTimeAsync(5_000);
     expect(transitions.stepDown).not.toHaveBeenCalled();
     let finish!: () => void;
@@ -343,6 +904,7 @@ describe('HomeGitWriteService', () => {
     bindings.list.mockResolvedValue([{ projectId: 'p', remoteId: 'r', state: 'remote' }]);
     files.remoteNeedThrough.mockResolvedValue(['.git/refs/heads/main']);
     await service.onApplicationBootstrap();
+    live.start('p', 'r');
     await jest.advanceTimersByTimeAsync(3_500);
     expect(files.remoteNeedThrough).toHaveBeenCalled();
     expect(host.homeWriteEnd).not.toHaveBeenCalled();

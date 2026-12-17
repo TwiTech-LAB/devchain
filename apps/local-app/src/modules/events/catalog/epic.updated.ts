@@ -54,6 +54,7 @@ export const epicUpdatedEvent = {
   schema: z.object({
     epicId: z.string().min(1),
     projectId: z.string().min(1),
+    trackId: z.string().min(1).nullable().optional(),
     parentId: z.string().min(1).nullable(),
     version: z.number().int().positive(),
     epicTitle: z.string().min(1),
@@ -63,6 +64,12 @@ export const epicUpdatedEvent = {
     changes: z.object({
       title: titleChangeSchema.optional(),
       description: descriptionChangeSchema.optional(),
+      trackId: z
+        .object({
+          previous: z.string().min(1).nullable(),
+          current: z.string().min(1).nullable(),
+        })
+        .optional(),
       statusId: statusIdChangeSchema.optional(),
       agentId: agentIdChangeSchema.optional(),
       parentId: parentIdChangeSchema.optional(),

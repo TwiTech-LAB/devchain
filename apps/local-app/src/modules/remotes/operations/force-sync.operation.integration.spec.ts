@@ -17,6 +17,7 @@ import { RemoteOperationRunner } from './remote-operation.runner';
 import { RemoteOperationsController } from './remote-operations.controller';
 import { RemoteOperationsService } from './remote-operations.service';
 import type { RemoteOperationStepRun } from './remote-operation.types';
+import { RemoteWorktreeGuard } from './remote-worktree-guard';
 
 function deferred() {
   let resolve!: () => void;
@@ -42,6 +43,7 @@ describe('persisted Force sync', () => {
     stopSessions: jest.Mock;
     thaw: jest.Mock;
     gitCoordinatorReopen: jest.Mock;
+    listWorktrees: jest.Mock;
   };
   let handoff: { forceCopy: jest.Mock; restoreConnected: jest.Mock };
   let hasPendingRecovery: jest.Mock;
@@ -105,6 +107,10 @@ describe('persisted Force sync', () => {
       stopSessions: jest.fn(async () => {
         order.push('stop');
       }),
+      listWorktrees: jest.fn(async () => {
+        order.push('list worktrees');
+        return { lanes: [] };
+      }),
       thaw: jest.fn(async () => {
         order.push('thaw');
       }),
@@ -150,16 +156,19 @@ describe('persisted Force sync', () => {
     jest.spyOn(recoveryHandoff, 'ensureAvailable').mockResolvedValue(undefined);
     jest.spyOn(recoveryHandoff, 'forceCopy').mockImplementation(handoff.forceCopy);
     jest.spyOn(recoveryHandoff, 'restoreConnected').mockImplementation(handoff.restoreConnected);
+    const healthState = { online: true, versionMatches: true };
+    const health = { refresh: async () => healthState, getState: () => healthState };
+    const client = {
+      ...host,
+      gitCoordinatorRecord,
+      syncDevice: async () => ({ deviceId: 'VM' }),
+      syncInspect: async () => facts,
+    };
     const definition = new ForceSyncOperation(
       storage,
-      { refresh: async () => ({ online: true, versionMatches: true }) } as never,
+      health as never,
       { get: (id: string) => storage.getRemoteProjectBinding(id) } as never,
-      {
-        ...host,
-        gitCoordinatorRecord,
-        syncDevice: async () => ({ deviceId: 'VM' }),
-        syncInspect: async () => facts,
-      } as never,
+      client as never,
       { isConnected: async () => true, folderPath: async () => directory } as never,
       {
         inspect: async () => {
@@ -170,6 +179,7 @@ describe('persisted Force sync', () => {
       recoveryHandoff,
       { runExclusive: async (_: string, work: () => Promise<void>) => work() } as never,
       upkeep as never,
+      new RemoteWorktreeGuard(storage, client as never, health as never, {} as never, {} as never),
     );
     runner = new RemoteOperationRunner(
       storage,
@@ -233,15 +243,18 @@ describe('persisted Force sync', () => {
   it.each(['home', 'vm'] as const)(
     'persists %s and finishes only after restore, warning reset and thaw',
     async (source) => {
+      if (source === 'vm') host.listWorktrees.mockResolvedValue({ lanes: [{ name: 'vm-track' }] });
       const response = await start(source);
       expect(response.statusCode).toBe(202);
       const done = await settle(response.json().id);
       expect(done.state).toBe('done');
       expect(order).toEqual([
+        ...(source === 'home' ? ['list worktrees'] : []),
         'preflight',
         'freeze',
         'stop',
         'close',
+        ...(source === 'home' ? ['list worktrees'] : []),
         'copy',
         'restore',
         'forget',
@@ -272,6 +285,113 @@ describe('persisted Force sync', () => {
         },
       });
       expect(upkeep.forceSyncOffer).toHaveBeenCalledTimes(1);
+      if (source === 'vm') expect(host.listWorktrees).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses this PC as source and lists the names of VM worktrees', async () => {
+    host.listWorktrees.mockResolvedValue({
+      lanes: [{ name: 'feature-lane' }, { name: 'feature-track' }],
+    });
+    const response = await start();
+    expect(response.statusCode).toBe(202);
+    const failed = await settle(response.json().id);
+    expect(failed.state).toBe('failed');
+    expect(failed.steps[0].error).toMatchObject({
+      code: 'LANES_EXIST',
+      message: expect.stringMatching(
+        /Remove.*lanes or tracks.*feature-lane.*feature-track.*VM.*source/,
+      ),
+    });
+    expect(host.freeze).not.toHaveBeenCalled();
+    expect(handoff.forceCopy).not.toHaveBeenCalled();
+  });
+
+  it('refuses this PC as source when the reachable VM cannot list worktrees', async () => {
+    host.listWorktrees.mockRejectedValue(new Error('Worktree list unavailable'));
+    const response = await start();
+    expect(response.statusCode).toBe(202);
+    const failed = await settle(response.json().id);
+    expect(failed.steps[0].error).toMatchObject({ code: 'LANES_UNKNOWN' });
+    expect(host.freeze).not.toHaveBeenCalled();
+    expect(handoff.forceCopy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a worktree that appears after preflight and can cancel before copying', async () => {
+    host.stopSessions.mockImplementationOnce(async () => {
+      order.push('stop');
+      host.listWorktrees.mockImplementationOnce(async () => {
+        order.push('list worktrees');
+        return { lanes: [{ name: 'late-track' }] };
+      });
+    });
+    const response = await start();
+    expect(response.statusCode).toBe(202);
+    const failed = await settle(response.json().id);
+    expect(order).toEqual([
+      'list worktrees',
+      'preflight',
+      'freeze',
+      'stop',
+      'close',
+      'list worktrees',
+      'reopen',
+    ]);
+    expect(failed.steps.find((step) => step.id === 'close_git_admission')?.error).toMatchObject({
+      code: 'LANES_EXIST',
+      message: expect.stringContaining('late-track'),
+    });
+    expect(handoff.forceCopy).not.toHaveBeenCalled();
+    const cancel = await app.inject({
+      method: 'POST',
+      url: `/api/remotes/operations/${failed.id}/cancel`,
+    });
+    expect(cancel.statusCode).toBe(200);
+    expect(host.thaw).toHaveBeenCalledWith(remoteId, projectId);
+  });
+
+  it.each(['legacy', 'modern'] as const)(
+    'cancels a %s Retry that refuses VM worktrees before copying',
+    async (plan) => {
+      if (plan === 'legacy') {
+        host.stopSessions.mockRejectedValueOnce(new Error('Could not stop sessions'));
+      } else {
+        hasPendingRecovery
+          .mockResolvedValueOnce(false) // Start
+          .mockResolvedValueOnce(false) // Preflight
+          .mockResolvedValueOnce(false) // Close Git admission
+          .mockResolvedValueOnce(true); // Copy preparation
+      }
+      const response = await start();
+      expect(response.statusCode).toBe(202);
+      const failed = await settle(response.json().id);
+      if (plan === 'legacy') {
+        await storage.updateRemoteOperation(failed.id, {
+          steps: failed.steps.filter((step) => step.id !== 'close_git_admission'),
+        });
+        host.listWorktrees.mockResolvedValue({ lanes: [{ name: 'late-lane' }] });
+      } else {
+        expect(failed.steps.find((step) => step.id === 'force_copy')?.error?.code).toBe(
+          'GIT_RECOVERY_PENDING',
+        );
+        expect(failed.details.gitAdmissionClosed).toBe(false);
+        host.listWorktrees.mockRejectedValue(new Error('Worktree list unavailable'));
+      }
+
+      await runner.retry(failed.id);
+      const retried = await settle(failed.id);
+      expect(retried.steps.find((step) => step.id === 'force_copy')?.error?.code).toBe(
+        plan === 'legacy' ? 'LANES_EXIST' : 'LANES_UNKNOWN',
+      );
+      expect(retried.details.forceSyncCopyStarted).toBe(false);
+      const cancel = await app.inject({
+        method: 'POST',
+        url: `/api/remotes/operations/${failed.id}/cancel`,
+      });
+      expect(cancel.statusCode).toBe(200);
+      expect(cancel.json().state).toBe('cancelled');
+      expect(host.thaw).toHaveBeenCalledWith(remoteId, projectId);
+      expect(handoff.forceCopy).not.toHaveBeenCalled();
     },
   );
 
@@ -413,6 +533,7 @@ describe('persisted Force sync', () => {
     handoff.restoreConnected.mockRejectedValueOnce(new Error('restore unavailable'));
     const response = await start();
     const failed = await settle(response.json().id);
+    expect(failed.details.forceSyncCopyStarted).toBe(true);
     const cancel = await app.inject({
       method: 'POST',
       url: `/api/remotes/operations/${failed.id}/cancel`,

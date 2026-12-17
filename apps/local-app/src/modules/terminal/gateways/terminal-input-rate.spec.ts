@@ -93,6 +93,8 @@ function createGateway() {
     sendControl: jest.fn().mockResolvedValue(undefined),
     deliverImmediate: jest.fn().mockResolvedValue({ confirmed: true }),
     sessionExists: jest.fn().mockResolvedValue(true),
+    ttySessionExists: jest.fn().mockResolvedValue(true),
+    sendLiteralText: jest.fn().mockResolvedValue(undefined),
   };
 
   const sessionTerminalRuntime: Partial<SessionTerminalRuntimeService> = {
@@ -166,23 +168,21 @@ async function setupAuthorizedClient(
 ) {
   const client = createMockSocket(clientId);
   gateway.handleConnection(client);
-  await gateway.handleSubscribe(client, { sessionId, rows: 24, cols: 80 });
+  const subscribed = gateway.handleSubscribe(client, { sessionId, rows: 24, cols: 80 });
+  await jest.advanceTimersByTimeAsync(0);
+  await subscribed;
   gateway.handleFocus(client, { sessionId });
   return client;
 }
 
 describe('TerminalGateway input-rate telemetry', () => {
-  let nowValue: number;
-  const originalDateNow = Date.now;
-
   beforeEach(() => {
     mockWarn.mockClear();
-    nowValue = 1000;
-    Date.now = () => nowValue;
+    jest.useFakeTimers({ now: 1000 });
   });
 
   afterEach(() => {
-    Date.now = originalDateNow;
+    jest.useRealTimers();
   });
 
   it('does NOT log warn for input under threshold', async () => {
@@ -192,11 +192,11 @@ describe('TerminalGateway input-rate telemetry', () => {
     // Send 50 messages over 5 seconds (10/sec — well under 100/sec threshold)
     for (let i = 0; i < 50; i++) {
       await gateway.handleInput(client, { sessionId: 'session-slow', data: 'x' });
-      nowValue += 100;
+      jest.advanceTimersByTime(100);
     }
 
     // Advance past window
-    nowValue += 5000;
+    jest.advanceTimersByTime(5000);
 
     // Trigger window check
     await gateway.handleInput(client, { sessionId: 'session-slow', data: 'x' });
@@ -207,20 +207,20 @@ describe('TerminalGateway input-rate telemetry', () => {
     expect(rateWarns).toHaveLength(0);
   });
 
-  it('logs warn when message rate exceeds threshold over 5s window', async () => {
+  it('logs warn when the web TTY message rate exceeds threshold over 5s window', async () => {
     const { gateway } = createGateway();
     const client = await setupAuthorizedClient(gateway, 'client-fast', 'session-fast');
 
     // Send 600 messages at same timestamp (simulates burst)
     for (let i = 0; i < 600; i++) {
-      await gateway.handleInput(client, { sessionId: 'session-fast', data: 'x' });
+      await gateway.handleInput(client, { sessionId: 'session-fast', data: 'x', ttyMode: true });
     }
 
     // Advance past the 5-second window
-    nowValue += 5100;
+    jest.advanceTimersByTime(5100);
 
     // Next message triggers the window check
-    await gateway.handleInput(client, { sessionId: 'session-fast', data: 'x' });
+    await gateway.handleInput(client, { sessionId: 'session-fast', data: 'x', ttyMode: true });
 
     const rateWarns = mockWarn.mock.calls.filter(
       (args) => typeof args[1] === 'string' && args[1].includes('Input rate threshold'),
@@ -244,7 +244,7 @@ describe('TerminalGateway input-rate telemetry', () => {
     await gateway.handleInput(client, { sessionId: 'session-paste', data: largePaste });
 
     // Advance past window
-    nowValue += 5100;
+    jest.advanceTimersByTime(5100);
 
     // Trigger window check
     await gateway.handleInput(client, { sessionId: 'session-paste', data: 'y' });
@@ -266,7 +266,7 @@ describe('TerminalGateway input-rate telemetry', () => {
       await gateway.handleInput(client, { sessionId: 'session-content', data: secretInput });
     }
 
-    nowValue += 5100;
+    jest.advanceTimersByTime(5100);
     await gateway.handleInput(client, { sessionId: 'session-content', data: secretInput });
 
     // Check ALL warn calls for content leakage

@@ -7,6 +7,7 @@ function makeAgent(id: string, name: string, profileId: string): Agent {
   return {
     id,
     projectId: PROJECT_ID,
+    trackId: null,
     isProjectOwner: false,
     disabled: false,
     profileId,
@@ -34,14 +35,14 @@ describe('resolveFamilyAgentTargets', () => {
   });
 
   it('scopes both queries to the project with the fixed list window', async () => {
-    await resolveFamilyAgentTargets(storage, PROJECT_ID, 'engineering');
+    await resolveFamilyAgentTargets(storage, PROJECT_ID, 'engineering', 'main');
 
     expect(storage.listAgentProfiles).toHaveBeenCalledWith({
       projectId: PROJECT_ID,
       limit: 10_000,
       offset: 0,
     });
-    expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, {
+    expect(storage.listAgents).toHaveBeenCalledWith(PROJECT_ID, 'main', {
       limit: 10_000,
       offset: 0,
       excludeDisabled: true,
@@ -70,7 +71,7 @@ describe('resolveFamilyAgentTargets', () => {
       total: 5,
     });
 
-    const targets = await resolveFamilyAgentTargets(storage, PROJECT_ID, '  EnGiNeErInG  ');
+    const targets = await resolveFamilyAgentTargets(storage, PROJECT_ID, '  EnGiNeErInG  ', 'main');
 
     expect(targets.map((target) => target.id)).toEqual(['agent-a', 'agent-b']);
   });
@@ -85,7 +86,7 @@ describe('resolveFamilyAgentTargets', () => {
       total: 1,
     });
 
-    const targets = await resolveFamilyAgentTargets(storage, PROJECT_ID, 'engineering');
+    const targets = await resolveFamilyAgentTargets(storage, PROJECT_ID, 'engineering', 'main');
 
     expect(targets).toEqual([]);
   });
@@ -99,7 +100,7 @@ describe('resolveFamilyAgentTargets', () => {
     const duplicate = makeAgent('agent-1', 'Alpha', 'profile-family');
     storage.listAgents.mockResolvedValue({ items: [first, duplicate], total: 2 });
 
-    const targets = await resolveFamilyAgentTargets(storage, PROJECT_ID, 'engineering');
+    const targets = await resolveFamilyAgentTargets(storage, PROJECT_ID, 'engineering', 'main');
 
     expect(targets).toEqual([first]);
     expect(targets).toHaveLength(1);
@@ -120,7 +121,7 @@ describe('resolveFamilyAgentTargets', () => {
       total: 4,
     });
 
-    const targets = await resolveFamilyAgentTargets(storage, PROJECT_ID, 'engineering');
+    const targets = await resolveFamilyAgentTargets(storage, PROJECT_ID, 'engineering', 'main');
 
     expect(targets.map((target) => target.id)).toEqual([
       'agent-1',

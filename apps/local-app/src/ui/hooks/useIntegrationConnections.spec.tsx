@@ -141,6 +141,7 @@ describe('useIntegrationConnections', () => {
       },
     );
 
+    result.current.refetch();
     expect(result.current.connections).toEqual([]);
     expect(result.current.error).toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();

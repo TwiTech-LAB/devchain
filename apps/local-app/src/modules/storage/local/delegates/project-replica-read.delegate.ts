@@ -86,6 +86,14 @@ export class ProjectReplicaReadStorageDelegate
     }
     source.statuses = byProject('statuses');
     source.tags = byProject('tags');
+    source.tracks = this.selectIn(
+      `SELECT id, project_id, name, slug, branch, base_branch, base_sha, status, owner_agent_id,
+              fork_request_id, fork_source_session_id, fork_source_agent_id, fork_requested_name,
+              fork_requested_base_branch, fork_copied_agent_id, fork_child_session_id, created_at, updated_at
+       FROM tracks WHERE project_id IN`,
+      projectIds,
+      'ORDER BY id',
+    );
     source.agents = byProject('agents');
     this.readEpicTier(source, projectIds, options.changedSince);
     source.epic_relations = this.readRelations(projectIds);
@@ -484,6 +492,7 @@ function emptySource(readAt: string): ProjectReplicaSource {
     providers: [],
     agent_profiles: [],
     profile_provider_configs: [],
+    tracks: [],
     agents: [],
     epics: [],
     epic_tags: [],

@@ -1,3 +1,4 @@
+import { useBoardAccess } from './BoardVerification';
 import { useState, useCallback } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronRight, MoreHorizontal, Loader2 } from 'lucide-react';
@@ -6,33 +7,19 @@ import { TableCell, TableRow } from '@/ui/components/ui/table';
 import { Checkbox } from '@/ui/components/ui/checkbox';
 import { Badge } from '@/ui/components/ui/badge';
 import { Button } from '@/ui/components/ui/button';
+import { agentsInTrack } from '@/ui/lib/agents';
 import { cn } from '@/ui/lib/utils';
 import { EpicTooltipWrapper } from '@/ui/components/shared/EpicTooltipWrapper';
 import { EpicExternalSourceNote } from './EpicExternalSourceNote';
 import { EpicTimeBadge } from './EpicTimeBadge';
+import { EpicTrackButton } from './EpicTrackButton';
 import { InlineStatusSelect } from './InlineStatusSelect';
 import { InlineAgentSelect } from './InlineAgentSelect';
-import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
+import { shareBoardRows } from '@/ui/lib/board-snapshot';
+import { boardCacheKeys } from '@/ui/lib/board-cache';
+import { fetchSubEpics } from '@/ui/pages/board/lib/board-api';
+import { useAmbientBackend, useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import type { Epic, Status, Agent } from './types';
-
-/** Response shape from sub-epics API */
-interface SubEpicsResponse {
-  items: Epic[];
-  total?: number;
-}
-
-/**
- * Fetch sub-epics for a parent epic.
- * Note: This function is called lazily by React Query only when a parent epic row is expanded.
- * Results are cached for 30 seconds (staleTime) to prevent duplicate fetches.
- */
-type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
-
-async function fetchSubEpics(parentId: string, fetchFn: FetchFn): Promise<SubEpicsResponse> {
-  const res = await fetchFn(`/api/epics?parentId=${encodeURIComponent(parentId)}`);
-  if (!res.ok) throw new Error('Failed to fetch sub-epics');
-  return res.json() as Promise<SubEpicsResponse>;
-}
 
 export interface EpicTableRowProps {
   /** The epic to display */
@@ -41,6 +28,7 @@ export interface EpicTableRowProps {
   statuses: Status[];
   /** Available agents for display */
   agents: Agent[];
+  trackNames?: ReadonlyMap<string, string>;
   /** Precomputed status lookup map (optimization - avoids Map creation per row) */
   statusMap?: Map<string, Status>;
   /** Precomputed agent lookup map (optimization - avoids Map creation per row) */
@@ -49,10 +37,9 @@ export interface EpicTableRowProps {
   isExpanded?: boolean;
   /** Callback when expand/collapse is toggled */
   onToggleExpand?: (epicId: string) => void;
-  /** Set of selected epic IDs (for checking selection state) */
-  selectedEpics?: Set<string>;
+  selectedEpics?: { has(id: string): boolean };
   /** Callback when selection is toggled */
-  onToggleSelect?: (epicId: string) => void;
+  onToggleSelect?: (epic: Epic) => void;
   /** Handler when an epic is clicked for editing */
   onEditEpic?: (epic: Epic) => void;
   /** Handler when delete is clicked */
@@ -95,6 +82,7 @@ export function EpicTableRow({
   epic,
   statuses,
   agents,
+  trackNames,
   statusMap: statusMapProp,
   agentMap: agentMapProp,
   isExpanded = false,
@@ -114,8 +102,11 @@ export function EpicTableRow({
   externalSource,
   timeTotalMinutes,
 }: EpicTableRowProps) {
+  const { verification, membership } = useBoardAccess();
   const apiFetch = useFetchFactory();
+  const backend = useAmbientBackend();
 
+  const trackName = epic.trackId ? trackNames?.get(epic.trackId) : undefined;
   const isSelected = selectedEpics?.has(epic.id) ?? false;
   // Internal expanded state if not controlled
   const [internalExpanded, setInternalExpanded] = useState(false);
@@ -148,20 +139,26 @@ export function EpicTableRow({
 
   // Lazy-load sub-epics only when expanded.
   // Fetch triggers: when isParentEpic && expanded becomes true (user clicks expand chevron).
-  // Caching: React Query caches results by ['sub-epics', epic.id] for 30s (staleTime),
+  // Caching: React Query caches results for 30s (staleTime),
   // preventing duplicate fetches when collapsing/re-expanding the same row.
   const {
     data: subEpicsData,
     isLoading: subEpicsLoading,
-    isError: subEpicsError,
+    isLoadingError: subEpicsError,
   } = useQuery({
-    queryKey: ['sub-epics', epic.id],
-    queryFn: () => fetchSubEpics(epic.id, apiFetch),
-    enabled: isParentEpic && subEpicCount > 0 && expanded,
+    queryKey: boardCacheKeys.children(epic.projectId, epic.id, backend),
+    queryFn: ({ signal }) => fetchSubEpics(epic.id, apiFetch, undefined, signal),
+    enabled: !verification && isParentEpic && subEpicCount > 0 && expanded,
     staleTime: 30000,
+    structuralSharing: shareBoardRows,
+    refetchOnReconnect: false,
   });
 
-  const subEpics = subEpicsData?.items ?? [];
+  const subEpics = (subEpicsData?.items ?? [])
+    .map((row) => (membership ? membership(row) : row))
+    .filter(
+      (row): row is Epic => !!row && row.projectId === epic.projectId && row.parentId === epic.id,
+    );
 
   const handleToggleExpand = useCallback(() => {
     if (onToggleExpand) {
@@ -245,7 +242,7 @@ export function EpicTableRow({
         <TableCell>
           <Checkbox
             checked={isSelected}
-            onCheckedChange={() => onToggleSelect?.(epic.id)}
+            onCheckedChange={() => onToggleSelect?.(epic)}
             aria-label={`Select ${epic.title}`}
           />
         </TableCell>
@@ -337,6 +334,7 @@ export function EpicTableRow({
                 {epic.title}
               </button>
             </EpicTooltipWrapper>
+            {trackName && <EpicTrackButton epic={epic} name={trackName} />}
             {isParentEpic && timeTotalMinutes !== undefined && timeTotalMinutes > 0 && (
               <EpicTimeBadge minutes={timeTotalMinutes} />
             )}
@@ -365,7 +363,7 @@ export function EpicTableRow({
         <TableCell onClick={(e) => e.stopPropagation()}>
           <InlineAgentSelect
             value={epic.agentId}
-            agents={agents.map((a) => ({ id: a.id, name: a.name }))}
+            agents={agentsInTrack(agents, epic.trackId)}
             onChange={handleAgentChange}
             loading={agentLoading}
             disabled={!onAgentChange}
@@ -450,6 +448,7 @@ export function EpicTableRow({
                 epic={subEpic}
                 statuses={statuses}
                 agents={agents}
+                trackNames={trackNames}
                 statusMap={statusMap}
                 agentMap={agentMap}
                 selectedEpics={selectedEpics}

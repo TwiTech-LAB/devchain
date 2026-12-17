@@ -20,6 +20,7 @@ import {
 import { hostname } from 'os';
 import { dirname, join, relative } from 'path';
 import { resetEnvConfig } from '../../common/config/env.config';
+import { hasHeadCommit } from '../../../test/helpers/git-head.fixture';
 import {
   seedRemoteProject,
   type SeededRemoteProject,
@@ -139,6 +140,15 @@ describeWithBinary(
         { encoding: 'utf8' },
       ).trim();
 
+    function seedProject(): SeededRemoteProject {
+      const { sqlite } = instances.home;
+      const project = seedRemoteProject(sqlite);
+      sqlite
+        .prepare('UPDATE project_workspaces SET name = ? WHERE id = ?')
+        .run(`Handoff ${project.workspaceId}`, project.workspaceId);
+      return project;
+    }
+
     async function folderConfig(instance: TestInstance, id: string) {
       const folder = (await instance.app
         .get(SyncthingManager)
@@ -180,7 +190,7 @@ describeWithBinary(
       resetEnvConfig();
       instances = await startTwoInstances({ fileSyncPaths: (_name, dataDir) => pathsFor(dataDir) });
       rootDir = instances.rootDir;
-      seed = seedRemoteProject(instances.home.sqlite);
+      seed = seedProject();
       ensureProvider(instances.host.sqlite, 'host-claude', seed.providerName, null);
       remote = await instances.registerRemote('vm-1');
       await waitForValue(
@@ -210,7 +220,10 @@ describeWithBinary(
       expect(existsSync(rootDir)).toBe(false);
     }, 60_000);
 
-    afterEach(() => jest.restoreAllMocks());
+    afterEach(async () => {
+      jest.restoreAllMocks();
+      if (seed) await instances.home.app.get(RemoteLiveSyncService).stop(seed.projectId);
+    });
 
     it('gives each instance its own Syncthing home, device and folder roots', () => {
       const { home, host } = instances;
@@ -303,10 +316,8 @@ describeWithBinary(
       expect(read(code(host, '.git/hooks/synthetic-hook'))).toBe('initial hook');
       git(host, 'add', 'src/app/remote.ts');
       git(host, 'commit', '-m', 'host commit');
-      await waitForValue(
-        async () => git(home, 'rev-parse', 'HEAD') === git(host, 'rev-parse', 'HEAD'),
-        30_000,
-      );
+      const head = git(host, 'rev-parse', 'HEAD');
+      await waitForValue(async () => hasHeadCommit(code(home), head), 30_000);
 
       write(code(home, 'src/app/home.ts'), 'written at home\n');
       await homeSync.rescan(codeId());
@@ -342,7 +353,6 @@ describeWithBinary(
       });
 
       // Disconnect: home holds the remote's last changes before it owns the project again.
-      const head = git(host, 'rev-parse', 'HEAD');
       const previous = git(host, 'rev-parse', 'HEAD^');
       const edit = '.git/refs/heads/final-edit';
       const deletion = '.git/refs/heads/final-delete';
@@ -427,10 +437,7 @@ describeWithBinary(
     // Only real Syncthing can prove retained indexes merge deletes and create conflict copies.
     it('brings disconnected VM edits home on reconnect and releases the VM Git guard', async () => {
       const { home, host } = instances;
-      home.sqlite
-        .prepare("UPDATE project_workspaces SET name = 'Connected handoff' WHERE id = ?")
-        .run(seed.workspaceId);
-      seed = seedRemoteProject(home.sqlite);
+      seed = seedProject();
 
       for (const name of ['vm-edit.txt', 'vm-delete.txt', 'home-edit.txt', 'shared.txt']) {
         write(code(home, name), `initial ${name}\n`);
@@ -527,10 +534,7 @@ describeWithBinary(
     // Real peers plus Git are needed to prove final transfer keeps both the owner's refs and index.
     it('disconnects PC-owned Git without losing its pending commit or staged changes', async () => {
       const { home, host } = instances;
-      home.sqlite
-        .prepare("UPDATE project_workspaces SET name = 'Previous PC ownership' WHERE id = ?")
-        .run(seed.workspaceId);
-      seed = seedRemoteProject(home.sqlite);
+      seed = seedProject();
       ensureProvider(host.sqlite, 'host-claude', seed.providerName, null);
       write(code(home, 'file.txt'), 'baseline\n');
       git(home, 'init', '-b', 'main');
@@ -561,10 +565,7 @@ describeWithBinary(
     });
 
     it('creates Git at home, copies unborn HEAD, syncs without warnings and disconnects', async () => {
-      instances.home.sqlite
-        .prepare("UPDATE project_workspaces SET name = 'Previous handoff' WHERE id = ?")
-        .run(seed.workspaceId);
-      seed = seedRemoteProject(instances.home.sqlite);
+      seed = seedProject();
       write(code(instances.home, 'plain.txt'), 'one folder');
       expect(existsSync(code(instances.home, '.git'))).toBe(false);
       // A record left by an earlier connection must not survive into this one.

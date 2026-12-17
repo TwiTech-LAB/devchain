@@ -1,3 +1,5 @@
+import { ApiContract } from '../../../common/http/api-contract';
+import { z } from 'zod';
 import {
   Controller,
   Get,
@@ -83,6 +85,7 @@ function parseOrThrow<T>(schema: { parse: (data: unknown) => T }, data: unknown)
  */
 function handleDomainError(error: unknown, resourceType: string, resourceId: string): never {
   if (error instanceof NotFoundError) {
+    if (error.resource === 'Track') throw new NotFoundException(error.message);
     throw new NotFoundException(`${resourceType} not found: ${resourceId}`);
   }
   if (error instanceof OptimisticLockError) {
@@ -95,6 +98,30 @@ function handleDomainError(error: unknown, resourceType: string, resourceId: str
   }
   throw error;
 }
+
+// Query values arrive as text. The handlers coerce and validate pagination after dispatch.
+const ListReviewsWireQuerySchema = ListReviewsQuerySchema.extend({
+  limit: z
+    .union([z.string(), ListReviewsQuerySchema.shape.limit.removeDefault().unwrap()])
+    .optional(),
+  offset: z
+    .union([z.string(), ListReviewsQuerySchema.shape.offset.removeDefault().unwrap()])
+    .optional(),
+});
+const ListCommentsWireQuerySchema = ListCommentsQuerySchema.extend({
+  limit: z
+    .union([z.string(), ListCommentsQuerySchema.shape.limit.removeDefault().unwrap()])
+    .optional(),
+  offset: z
+    .union([z.string(), ListCommentsQuerySchema.shape.offset.removeDefault().unwrap()])
+    .optional(),
+  parentId: ListCommentsQuerySchema.shape.parentId
+    .unwrap()
+    .unwrap()
+    .or(z.literal('null'))
+    .optional()
+    .describe('Send the string null for top-level comments or a comment ID for its replies.'),
+});
 
 /**
  * Reviews REST API Controller.
@@ -110,6 +137,13 @@ export class ReviewsController {
    * GET /api/reviews?projectId=xxx&status=xxx&limit=xxx&offset=xxx
    */
   @Get()
+  @ApiContract({
+    id: 'reviews.list',
+    summary: 'List reviews for a project, optionally filtered by status or epic.',
+    effect: 'read',
+    routing: 'project',
+    query: ListReviewsWireQuerySchema,
+  })
   async listReviews(
     @Query('projectId') projectId?: string,
     @Query('status') status?: string,
@@ -144,6 +178,13 @@ export class ReviewsController {
    * POST /api/reviews
    */
   @Post()
+  @ApiContract({
+    id: 'reviews.create',
+    summary: 'Create a code review for working-tree changes or a commit range.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateReviewSchema,
+  })
   @HttpCode(HttpStatus.CREATED)
   async createReview(@Body() body: unknown) {
     logger.info({ body }, 'POST /api/reviews');
@@ -151,38 +192,38 @@ export class ReviewsController {
     const data = parseOrThrow(CreateReviewSchema, body);
 
     try {
-      return await this.reviewsService.createReview({
-        projectId: data.projectId,
-        epicId: data.epicId,
-        title: data.title,
-        description: data.description,
-        status: data.status,
-        mode: data.mode,
-        baseRef: data.baseRef,
-        headRef: data.headRef,
-        baseSha: data.baseSha,
-        headSha: data.headSha,
-        createdBy: data.createdBy,
-        createdByAgentId: data.createdByAgentId,
-      });
+      return await this.reviewsService.createReview(data);
     } catch (error) {
       handleDomainError(error, 'Project', data.projectId);
     }
   }
 
   /**
-   * Get the most recent active (non-closed) review for a project.
+   * Get the active review for Main or a track.
    * IMPORTANT: This route MUST be defined BEFORE /:id to avoid being matched as an ID.
    * GET /api/reviews/active?projectId=...
    */
   @Get('active')
-  async getActiveReview(@Query('projectId') projectId?: string) {
-    logger.info({ projectId }, 'GET /api/reviews/active');
+  @ApiContract({
+    id: 'reviews.get-active',
+    summary: 'Get the active review for Main or a track.',
+    effect: 'read',
+    routing: 'project',
+    query: ActiveReviewQuerySchema,
+  })
+  async getActiveReview(
+    @Query('projectId') projectId?: string,
+    @Query('trackId') trackId?: string,
+  ) {
+    logger.info({ projectId, trackId }, 'GET /api/reviews/active');
 
-    const query = parseOrThrow(ActiveReviewQuerySchema, { projectId });
+    const query = parseOrThrow(ActiveReviewQuerySchema, { projectId, trackId });
 
     try {
-      const review = await this.reviewsService.getActiveReview(query.projectId);
+      const review = await this.reviewsService.getActiveReview(
+        query.projectId,
+        query.trackId ?? null,
+      );
       return { review };
     } catch (error) {
       handleDomainError(error, 'Project', query.projectId);
@@ -194,6 +235,12 @@ export class ReviewsController {
    * GET /api/reviews/:id
    */
   @Get(':id')
+  @ApiContract({
+    id: 'reviews.get',
+    summary: 'Get a review by ID.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getReview(@Param('id') id: string) {
     logger.info({ id }, 'GET /api/reviews/:id');
 
@@ -209,6 +256,13 @@ export class ReviewsController {
    * PUT /api/reviews/:id
    */
   @Put(':id')
+  @ApiContract({
+    id: 'reviews.update',
+    summary: 'Update a review using its current version.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateReviewSchema,
+  })
   async updateReview(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ id, body }, 'PUT /api/reviews/:id');
 
@@ -235,6 +289,12 @@ export class ReviewsController {
    * DELETE /api/reviews/:id
    */
   @Delete(':id')
+  @ApiContract({
+    id: 'reviews.delete',
+    summary: 'Permanently delete a review and its comments.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   @HttpCode(HttpStatus.NO_CONTENT)
   async deleteReview(@Param('id') id: string) {
     logger.info({ id }, 'DELETE /api/reviews/:id');
@@ -251,6 +311,13 @@ export class ReviewsController {
    * POST /api/reviews/:id/close
    */
   @Post(':id/close')
+  @ApiContract({
+    id: 'reviews.close',
+    summary: 'Close a review using its current version.',
+    effect: 'write',
+    routing: 'project',
+    body: CloseReviewSchema,
+  })
   async closeReview(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ id, body }, 'POST /api/reviews/:id/close');
 
@@ -268,6 +335,13 @@ export class ReviewsController {
    * GET /api/reviews/:id/comments
    */
   @Get(':id/comments')
+  @ApiContract({
+    id: 'reviews.list-comments',
+    summary: 'List review comments or replies, optionally filtered by status or file.',
+    effect: 'read',
+    routing: 'project',
+    query: ListCommentsWireQuerySchema,
+  })
   async listComments(
     @Param('id') id: string,
     @Query('status') status?: string,
@@ -306,6 +380,13 @@ export class ReviewsController {
    * POST /api/reviews/:id/comments
    */
   @Post(':id/comments')
+  @ApiContract({
+    id: 'reviews.create-comment',
+    summary: 'Add a comment, inline suggestion, issue, approval, or reply to a review.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateCommentSchema,
+  })
   @HttpCode(HttpStatus.CREATED)
   async createComment(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ reviewId: id, body }, 'POST /api/reviews/:id/comments');
@@ -339,6 +420,13 @@ export class ReviewsController {
    * PUT /api/reviews/:id/comments/:commentId
    */
   @Put(':id/comments/:commentId')
+  @ApiContract({
+    id: 'reviews.update-comment',
+    summary: 'Edit a review comment using its current version.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateCommentSchema,
+  })
   async updateComment(
     @Param('id') id: string,
     @Param('commentId') commentId: string,
@@ -370,6 +458,12 @@ export class ReviewsController {
    * DELETE /api/reviews/:id/comments/:commentId
    */
   @Delete(':id/comments/:commentId')
+  @ApiContract({
+    id: 'reviews.delete-comment',
+    summary: 'Permanently delete a user-authored review comment.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   @HttpCode(HttpStatus.NO_CONTENT)
   async deleteComment(@Param('id') id: string, @Param('commentId') commentId: string) {
     logger.info({ reviewId: id, commentId }, 'DELETE /api/reviews/:id/comments/:commentId');
@@ -387,6 +481,13 @@ export class ReviewsController {
    * PATCH /api/reviews/:id/comments/:commentId/resolve
    */
   @Patch(':id/comments/:commentId/resolve')
+  @ApiContract({
+    id: 'reviews.resolve-comment',
+    summary: "Mark a review comment resolved or won't fix using its current version.",
+    effect: 'write',
+    routing: 'project',
+    body: ResolveCommentSchema,
+  })
   async resolveComment(
     @Param('id') id: string,
     @Param('commentId') commentId: string,
@@ -418,6 +519,12 @@ export class ReviewsController {
    * GET /api/reviews/:id/comments/:commentId/targets
    */
   @Get(':id/comments/:commentId/targets')
+  @ApiContract({
+    id: 'reviews.list-comment-targets',
+    summary: 'List the agents assigned to a review comment.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getCommentTargets(@Param('id') id: string, @Param('commentId') commentId: string) {
     logger.info({ reviewId: id, commentId }, 'GET /api/reviews/:id/comments/:commentId/targets');
 

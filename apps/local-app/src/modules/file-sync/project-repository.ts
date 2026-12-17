@@ -19,16 +19,31 @@ export async function projectRepository(
     const directory = join(root, '.git');
     const git = await lstat(directory);
     if (!git.isDirectory()) return 'worktree';
+    return (await hasGitDirectoryLayout(directory, { allowUnbornHeadLink }))
+      ? 'repository'
+      : 'missing';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
+    throw error;
+  }
+}
+
+/** The Git directory is the root itself for a bare repository. */
+export async function hasGitDirectoryLayout(
+  directory: string,
+  { allowUnbornHeadLink = false } = {},
+): Promise<boolean> {
+  try {
     const head = join(directory, 'HEAD');
-    const [, objects, refs] = await Promise.all([
-      // A legacy HEAD symlink can point to an unborn branch that has no ref file yet.
-      allowUnbornHeadLink ? lstat(head) : stat(head),
+    // A legacy HEAD symlink can point to an unborn branch that has no ref file yet.
+    await (allowUnbornHeadLink ? lstat(head) : stat(head));
+    const [objects, refs] = await Promise.all([
       stat(join(directory, 'objects')),
       stat(join(directory, 'refs')),
     ]);
-    return objects.isDirectory() && refs.isDirectory() ? 'repository' : 'missing';
+    return objects.isDirectory() && refs.isDirectory();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
   }
 }

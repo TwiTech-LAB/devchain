@@ -1174,8 +1174,7 @@ export function ProfilesPage() {
 
   return (
     <div>
-      <div className="flex justify-between items-center mb-6">
-        <h1 className="text-3xl font-bold">Agent Profiles</h1>
+      <div className="mb-3 flex justify-end">
         <Button
           onClick={() => {
             resetForm();

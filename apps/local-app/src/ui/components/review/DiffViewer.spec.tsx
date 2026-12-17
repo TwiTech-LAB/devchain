@@ -132,53 +132,175 @@ describe('DiffViewer', () => {
     expect(screen.getByText('Failed to fetch diff')).toBeInTheDocument();
   });
 
-  it('shows empty diff message when no changes', () => {
-    render(<DiffViewer {...defaultProps} diff={emptyDiff} filePath="src/empty.ts" />);
-
-    expect(screen.getByText('No changes')).toBeInTheDocument();
+  it.each([
+    ['empty patch', emptyDiff, 'feature.txt'],
+    ['another file', sampleDiff, 'feature.txt'],
+    ['a Git-quoted path', sampleDiff, '"bad\\name.txt"'],
+    ['a trailing space', sampleDiff, 'src/auth.ts '],
+  ])('offers no lines or actions without a matching patch for %s', (_, diff, filePath) => {
+    render(
+      <DiffViewer {...defaultProps} diff={diff} filePath={filePath} onAddComment={jest.fn()} />,
+    );
+    expect(screen.getByText('No diff is available for this file')).toBeInTheDocument();
+    expect(screen.queryByText(/Added authentication helper/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /Add comment on line/ })).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
   });
 
-  it('shows untracked file message when fileInfo indicates untracked file without patch', () => {
-    const untrackedFileInfo = {
-      path: 'src/new-file.ts',
-      status: 'added' as const,
-      additions: 0,
-      deletions: 0,
-    };
+  it.each(['My File.txt', 'café.txt', 'file.txt'])(
+    'matches %s by its new path, or by its old path only for a deletion',
+    (filePath) => {
+      const header = filePath.includes(' ') ? filePath + '\t' : filePath;
+      const modified = `${sampleDiff}diff --git a/${filePath} b/${filePath}
+--- a/${header}
++++ b/${header}
+@@ -1 +1 @@
+-before
++after
+`;
+      const deleted = `${sampleDiff}diff --git a/${filePath} b/${filePath}
+deleted file mode 100644
+--- a/${header}
++++ /dev/null
+@@ -1 +0,0 @@
+-removed line
+`;
+      const renamed = `${sampleDiff}diff --git a/${filePath} b/renamed.txt
+--- a/${header}
++++ b/renamed.txt
+@@ -1 +1 @@
+-before
++after
+`;
+      const { rerender } = render(
+        <DiffViewer {...defaultProps} diff={modified} filePath={filePath} />,
+      );
+      expect(screen.getByText('after')).toBeInTheDocument();
+      rerender(
+        <DiffViewer
+          {...defaultProps}
+          diff={deleted}
+          filePath={filePath}
+          fileInfo={{ path: filePath, status: 'deleted', additions: 0, deletions: 1 }}
+        />,
+      );
+      expect(screen.getByText('removed line')).toBeInTheDocument();
+      // A rename source names old content that now belongs to the destination.
+      rerender(<DiffViewer {...defaultProps} diff={renamed} filePath={filePath} />);
+      expect(screen.getByText('No diff is available for this file')).toBeInTheDocument();
+      rerender(<DiffViewer {...defaultProps} diff={renamed} filePath="renamed.txt" />);
+      expect(screen.getByText('after')).toBeInTheDocument();
+    },
+  );
 
+  // Captured from Git: `git mv shared.txt moved.txt`, an edit of moved.txt, `git rm old.txt`,
+  // all staged, then a new untracked shared.txt at the old path.
+  const stagedMove = `diff --git a/shared.txt b/moved.txt
+similarity index 55%
+rename from shared.txt
+rename to moved.txt
+index cfeb2ee..4fd947b 100644
+--- a/shared.txt
++++ b/moved.txt
+@@ -1,4 +1,4 @@
+-original implementation
++updated implementation
+ line two
+ line three
+ line four
+diff --git a/old.txt b/old.txt
+deleted file mode 100644
+index 286c5f5..0000000
+--- a/old.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-gone
+`;
+  const newWrapper = `diff --git a/shared.txt b/shared.txt
+new file mode 100644
+index 0000000..84968c9
+--- /dev/null
++++ b/shared.txt
+@@ -0,0 +1 @@
++export * from "./moved";
+`;
+  const added = { path: 'shared.txt', status: 'added', additions: 0, deletions: 0 } as const;
+
+  it.each([
+    ['with the patch of the new file', stagedMove + newWrapper],
+    ['without a patch for the new file', stagedMove],
+  ])('never shows the moved file for a new file at its old path %s', (_, diff) => {
     render(
       <DiffViewer
         {...defaultProps}
-        diff={emptyDiff}
-        filePath="src/new-file.ts"
-        fileInfo={untrackedFileInfo}
+        diff={diff}
+        filePath="shared.txt"
+        fileInfo={added}
+        onAddComment={jest.fn()}
       />,
     );
-
-    expect(screen.getByText('New file')).toBeInTheDocument();
-    expect(screen.getByText(/untracked file/i)).toBeInTheDocument();
+    expect(screen.queryByText('updated implementation')).toBeNull();
+    expect(screen.queryByText('original implementation')).toBeNull();
+    if (diff.includes('export *')) {
+      expect(screen.getByText('export * from "./moved";')).toBeInTheDocument();
+    } else {
+      expect(screen.getByText('No diff is available for this file')).toBeInTheDocument();
+      expect(screen.queryByTitle('Add comment')).toBeNull();
+    }
   });
 
-  it('shows regular empty message when fileInfo has additions', () => {
-    const trackedFileInfo = {
-      path: 'src/tracked.ts',
-      status: 'modified' as const,
-      additions: 5,
-      deletions: 2,
-    };
-
-    render(
+  it('still shows a rename at its new path and a deletion at its old path', () => {
+    const diff = stagedMove + newWrapper;
+    const { rerender } = render(
       <DiffViewer
         {...defaultProps}
-        diff={emptyDiff}
-        filePath="src/tracked.ts"
-        fileInfo={trackedFileInfo}
+        diff={diff}
+        filePath="moved.txt"
+        fileInfo={{
+          path: 'moved.txt',
+          oldPath: 'shared.txt',
+          status: 'renamed',
+          additions: 1,
+          deletions: 1,
+        }}
       />,
     );
+    expect(screen.getByText('updated implementation')).toBeInTheDocument();
+    rerender(
+      <DiffViewer
+        {...defaultProps}
+        diff={diff}
+        filePath="old.txt"
+        fileInfo={{ path: 'old.txt', status: 'deleted', additions: 0, deletions: 1 }}
+      />,
+    );
+    expect(screen.getByText('gone')).toBeInTheDocument();
+    // Review detail passes no change: a path without a new-side patch still finds its deletion.
+    rerender(<DiffViewer {...defaultProps} diff={diff} filePath="old.txt" />);
+    expect(screen.getByText('gone')).toBeInTheDocument();
+  });
 
-    // Should show regular "No changes" message, not untracked message
-    expect(screen.getByText('No changes')).toBeInTheDocument();
-    expect(screen.queryByText('New file')).not.toBeInTheDocument();
+  it('shows the deletion for a deleted path that a new untracked file reuses', () => {
+    const deletion = `diff --git a/shared.txt b/shared.txt
+deleted file mode 100644
+--- a/shared.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-original implementation
+`;
+    const diff = deletion + newWrapper;
+    const { rerender } = render(
+      <DiffViewer
+        {...defaultProps}
+        diff={diff}
+        filePath="shared.txt"
+        fileInfo={{ path: 'shared.txt', status: 'deleted', additions: 0, deletions: 1 }}
+      />,
+    );
+    expect(screen.getByText('original implementation')).toBeInTheDocument();
+    expect(screen.queryByText('export * from "./moved";')).toBeNull();
+    rerender(<DiffViewer {...defaultProps} diff={diff} filePath="shared.txt" fileInfo={added} />);
+    expect(screen.getByText('export * from "./moved";')).toBeInTheDocument();
   });
 
   it('shows unified selection without split class', () => {
@@ -230,7 +352,7 @@ describe('DiffViewer', () => {
     render(<DiffViewer {...defaultProps} diff={malformedDiff} filePath="src/file.ts" />);
 
     // Should show empty diff message for unparseable diff
-    expect(screen.getByText('No changes')).toBeInTheDocument();
+    expect(screen.getByText('No diff is available for this file')).toBeInTheDocument();
   });
 });
 
@@ -587,7 +709,13 @@ index abc123..def456 100644
     expect(expandButton).toHaveAttribute('aria-expanded', 'false');
 
     // Change filePath - should reset collapsed state
-    rerender(<DiffViewer {...defaultProps} filePath="src/other-file.ts" />);
+    rerender(
+      <DiffViewer
+        {...defaultProps}
+        diff={largeDiff.replaceAll('src/large-file.ts', 'src/other-file.ts')}
+        filePath="src/other-file.ts"
+      />,
+    );
 
     // After filePath change, hunk should be expanded again (state reset)
     const resetButton = screen.getByRole('button', { name: /collapse \d+ lines/i });

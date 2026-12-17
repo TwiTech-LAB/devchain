@@ -157,7 +157,6 @@ export interface ProviderAuthClaimBundle {
 }
 
 // ── Isolated login (generator) ──────────────────────────────────────────────
-// Commands and paths reproduce `scripts/remote-proofs/provider-auth.md`.
 
 /** Environment changes applied on top of DevChain's own environment. */
 export interface ProviderAuthLoginEnv {

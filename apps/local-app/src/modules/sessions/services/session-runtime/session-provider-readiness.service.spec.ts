@@ -165,7 +165,12 @@ describe('SessionProviderReadinessService', () => {
         await expect(checked).rejects.toMatchObject({
           statusCode: 400,
           message: 'Preflight checks failed',
-          details: { failedChecks: failure },
+          details: {
+            failedChecks: failure,
+            ...(checks.length > 0
+              ? { code: 'MCP_NOT_CONFIGURED', providerId: provider.id, providerName: provider.name }
+              : {}),
+          },
         });
         expect(ensureProjectProvisioning).not.toHaveBeenCalled();
       } else {

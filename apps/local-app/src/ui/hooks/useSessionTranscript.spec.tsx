@@ -8,6 +8,7 @@ import {
   computeAdaptiveDebounceMs,
   type TranscriptSummary,
 } from './useSessionTranscript';
+import { useAmbientBackend } from './useFetchFactory';
 import { useAppSocket } from '@/ui/hooks/useAppSocket';
 import { fetchTranscriptSummary } from '@/ui/lib/sessions';
 import type { WsEnvelope } from '@/ui/lib/socket';
@@ -15,6 +16,11 @@ import type { WsEnvelope } from '@/ui/lib/socket';
 // ---------------------------------------------------------------------------
 // Mocks
 // ---------------------------------------------------------------------------
+
+jest.mock('./useFetchFactory', () => ({
+  ...jest.requireActual('./useFetchFactory'),
+  useAmbientBackend: jest.fn(() => 'home'),
+}));
 
 jest.mock('@/ui/hooks/useAppSocket', () => ({
   useAppSocket: jest.fn(),
@@ -148,6 +154,7 @@ describe('useSessionTranscript', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.mocked(useAmbientBackend).mockReturnValue('home');
     queryClient = createQueryClient();
     useAppSocketMock.mockReturnValue(createMockSocket());
     global.fetch = fetchMock;
@@ -156,6 +163,7 @@ describe('useSessionTranscript', () => {
 
   afterEach(() => {
     queryClient.clear();
+    jest.useRealTimers();
   });
 
   // -------------------------------------------------------------------------
@@ -242,122 +250,155 @@ describe('useSessionTranscript', () => {
   // WebSocket subscription
   // -------------------------------------------------------------------------
 
-  it('refreshes only the summary for an addressed runtime-context update', async () => {
-    fetchTranscriptSummaryMock.mockResolvedValue(makeSummary());
-    const { result } = renderHook(() => useSessionTranscript('session-1'), {
-      wrapper: createWrapper(queryClient),
+  // A fake clock around the hook tests scheduling through observed HTTP starts and cached results.
+  describe('summary refreshes', () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
     });
-    await waitFor(() => expect(result.current.metrics).toBeDefined());
-    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
-    invalidateSpy.mockClear();
-
-    act(() => {
-      captureWsHandler()({
-        topic: 'session/session-1/runtime-context',
-        type: 'updated',
-        payload: { sessionId: 'session-1' },
-        ts: new Date().toISOString(),
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+    async function advance(ms: number) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(ms);
       });
+    }
+    function send(type: string, id = 'session-1') {
+      captureWsHandler()({
+        topic: 'session/' + id + '/transcript',
+        type,
+        ts: '',
+        payload: { sessionId: id },
+      });
+    }
+
+    it('uses the latest adaptive delay and keeps one trailing read during a slow request', async () => {
+      let release!: (value: TranscriptSummary) => void;
+      const slow = new Promise<TranscriptSummary>((resolve) => {
+        release = resolve;
+      });
+      const summary = makeSummary();
+      fetchTranscriptSummaryMock
+        .mockResolvedValue(summary)
+        .mockResolvedValueOnce({ ...summary, metrics: { ...summary.metrics, messageCount: 400 } })
+        .mockReturnValueOnce(slow);
+      renderHook(() => useSessionTranscript('session-1'), { wrapper: createWrapper(queryClient) });
+      await advance(0);
+      send('updated');
+      await advance(1249);
+      send('updated');
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(1);
+      await advance(1);
+      for (let i = 0; i < 5; i++) send('updated');
+      await advance(2000);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(2);
+      await act(async () => release(summary));
+      await advance(0);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(3);
+      send('updated', 'other');
+      await advance(1500);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(3);
     });
 
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: transcriptQueryKeys.summary('session-1'),
-      exact: true,
+    it('recomputes pending timing when active options change and refreshes discovery immediately', async () => {
+      fetchTranscriptSummaryMock.mockResolvedValue(makeSummary());
+      const hook = renderHook(
+        (ms: number) => useSessionTranscript('session-1', { wsInvalidationDebounceMs: ms }),
+        { initialProps: 500, wrapper: createWrapper(queryClient) },
+      );
+      await advance(0);
+      send('updated');
+      hook.rerender(10);
+      await advance(9);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(1);
+      await advance(1);
+      send('discovered');
+      await advance(0);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(3);
     });
-  });
 
-  it('should coalesce burst WS "updated" events into one invalidation cycle', async () => {
-    fetchTranscriptSummaryMock.mockResolvedValue(makeSummary());
+    it('retries the first read of an already stopped session without a notice', async () => {
+      const cached = makeSummary();
+      queryClient.setQueryData(transcriptQueryKeys.summary('session-1'), cached);
+      fetchTranscriptSummaryMock
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockResolvedValue({ ...cached, metrics: { ...cached.metrics, totalTokens: 999 } });
+      const { result } = renderHook(
+        () => useSessionTranscript('session-1', { isSessionRunning: false }),
+        { wrapper: createWrapper(queryClient) },
+      );
+      await advance(999);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(1);
+      expect(result.current.metrics).toEqual(cached.metrics);
+      await advance(2);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(2);
+      expect(result.current.metrics?.totalTokens).toBe(999);
+      await advance(20000);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(2);
+    });
 
-    const { result } = renderHook(
-      () => useSessionTranscript('session-1', { wsInvalidationDebounceMs: 10 }),
-      {
-        wrapper: createWrapper(queryClient),
+    it('cancels the stopped-session retry when the last reader closes', async () => {
+      fetchTranscriptSummaryMock.mockRejectedValue(new Error('offline'));
+      const { unmount } = renderHook(
+        () => useSessionTranscript('session-1', { isSessionRunning: false }),
+        { wrapper: createWrapper(queryClient) },
+      );
+      await advance(1000);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(2);
+      unmount();
+      await advance(20000);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['ended', 'lifecycle'])(
+      'retains the last summary and retries one final read on %s',
+      async (stop) => {
+        const first = makeSummary({ isOngoing: false });
+        fetchTranscriptSummaryMock
+          .mockResolvedValueOnce(first)
+          .mockRejectedValueOnce(new Error('offline'))
+          .mockResolvedValue({ ...first, metrics: { ...first.metrics, totalTokens: 999 } });
+        const hook = renderHook(
+          (running: boolean) => useSessionTranscript('session-1', { isSessionRunning: running }),
+          { initialProps: true, wrapper: createWrapper(queryClient) },
+        );
+        await advance(2);
+        if (stop === 'ended') send('ended');
+        else hook.rerender(false);
+        await advance(999);
+        expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(2);
+        expect(hook.result.current.metrics).toEqual(first.metrics);
+        await advance(2);
+        expect(hook.result.current.metrics?.totalTokens).toBe(999);
+        await advance(20000);
+        expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(3);
       },
     );
 
-    await waitFor(() => {
-      expect(result.current.metrics).toBeDefined();
-    });
-
-    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
-    const handler = captureWsHandler();
-
-    act(() => {
-      handler({
-        topic: 'session/session-1/transcript',
-        type: 'updated',
-        payload: { sessionId: 'session-1', newMessageCount: 3, metrics: {} },
-        ts: new Date().toISOString(),
+    it('drops stale backend callbacks, timers and delayed writes even when the session ID is reused', async () => {
+      let release!: (value: TranscriptSummary) => void;
+      const old = new Promise<TranscriptSummary>((resolve) => {
+        release = resolve;
       });
-      handler({
-        topic: 'session/session-1/transcript',
-        type: 'updated',
-        payload: { sessionId: 'session-1', newMessageCount: 4, metrics: {} },
-        ts: new Date().toISOString(),
+      const summary = makeSummary();
+      fetchTranscriptSummaryMock.mockReturnValueOnce(old).mockResolvedValue(summary);
+      const hook = renderHook(() => useSessionTranscript('session-1'), {
+        wrapper: createWrapper(queryClient),
       });
-      handler({
-        topic: 'session/session-1/transcript',
-        type: 'updated',
-        payload: { sessionId: 'session-1', newMessageCount: 5, metrics: {} },
-        ts: new Date().toISOString(),
-      });
+      await advance(0);
+      send('updated');
+      jest.mocked(useAmbientBackend).mockReturnValue('remote');
+      hook.rerender();
+      await advance(2);
+      await act(async () =>
+        release({ ...summary, metrics: { ...summary.metrics, totalTokens: 999 } }),
+      );
+      send('discovered');
+      await advance(1000);
+      expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(2);
+      expect(queryClient.getQueryData(transcriptQueryKeys.summary('session-1'))).toBeUndefined();
+      expect(hook.result.current.metrics).toEqual(summary.metrics);
     });
-
-    await waitFor(() => {
-      expect(invalidateSpy).toHaveBeenCalledTimes(1);
-      expect(invalidateSpy).toHaveBeenCalledWith({
-        queryKey: transcriptQueryKeys.summary('session-1'),
-      });
-    });
-  });
-
-  it.each([
-    { type: 'discovered', payload: { sessionId: 'session-1', providerName: 'claude-code' } },
-    { type: 'ended', payload: { sessionId: 'session-1' } },
-  ] as const)('invalidates summary on $type', async ({ type, payload }) => {
-    fetchTranscriptSummaryMock.mockResolvedValue(makeSummary());
-    const { result } = renderHook(() => useSessionTranscript('session-1'), {
-      wrapper: createWrapper(queryClient),
-    });
-    await waitFor(() => expect(result.current.metrics).toBeDefined());
-    const invalidate = jest.spyOn(queryClient, 'invalidateQueries');
-    const handler = captureWsHandler();
-    act(() =>
-      handler({
-        topic: 'session/session-1/transcript',
-        type,
-        payload,
-        ts: new Date().toISOString(),
-      }),
-    );
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: transcriptQueryKeys.summary('session-1') });
-  });
-
-  it('should ignore WS events for different sessions', async () => {
-    fetchTranscriptSummaryMock.mockResolvedValue(makeSummary());
-
-    const { result } = renderHook(() => useSessionTranscript('session-1'), {
-      wrapper: createWrapper(queryClient),
-    });
-
-    await waitFor(() => {
-      expect(result.current.metrics).toBeDefined();
-    });
-
-    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
-    const handler = captureWsHandler();
-
-    act(() => {
-      handler({
-        topic: 'session/session-OTHER/transcript',
-        type: 'updated',
-        payload: { sessionId: 'session-OTHER', newMessageCount: 5, metrics: {} },
-        ts: new Date().toISOString(),
-      });
-    });
-
-    expect(invalidateSpy).not.toHaveBeenCalled();
   });
 
   // -------------------------------------------------------------------------
@@ -396,6 +437,7 @@ describe('useSessionTranscript', () => {
       expectedInterval: false,
     },
   ] as const)('$label', async ({ isOngoing, isSessionRunning, expectedLive, expectedInterval }) => {
+    jest.useFakeTimers();
     const summary = makeSummary({ isOngoing: isOngoing });
 
     fetchTranscriptSummaryMock.mockResolvedValue(summary);
@@ -413,24 +455,10 @@ describe('useSessionTranscript', () => {
 
     expect(result.current.isLive).toBe(expectedLive);
 
-    const summaryOptions: unknown = queryClient.getQueryCache().find({
-      queryKey: transcriptQueryKeys.summary('session-1'),
-      exact: true,
-    })?.options;
-    const refetchInterval =
-      summaryOptions !== null &&
-      typeof summaryOptions === 'object' &&
-      'refetchInterval' in summaryOptions
-        ? summaryOptions.refetchInterval
-        : undefined;
-    expect(typeof refetchInterval).toBe('function');
-    expect(
-      (
-        refetchInterval as (query: {
-          state: { data: ReturnType<typeof makeSummary> };
-        }) => number | false
-      )({ state: { data: summary } }),
-    ).toBe(expectedInterval);
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(5001);
+    });
+    expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(expectedInterval ? 2 : 1);
   });
 
   // -------------------------------------------------------------------------
@@ -464,16 +492,8 @@ describe('useSessionTranscript', () => {
       expect(result.current.metrics).toBeDefined();
     });
 
-    const invalidateSpy = jest.spyOn(queryClient, 'invalidateQueries');
-
-    act(() => {
-      result.current.refetch();
-    });
-
-    // Should invalidate summary query
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: transcriptQueryKeys.summary('session-1'),
-    });
+    act(() => result.current.refetch());
+    await waitFor(() => expect(fetchTranscriptSummaryMock).toHaveBeenCalledTimes(2));
   });
 
   it('should not throw when refetch is called with null sessionId', () => {

@@ -184,6 +184,18 @@ describe('RemotesController', () => {
   });
 
   describe('GET /api/remotes', () => {
+    it('passes pagination through to the remote list read', async () => {
+      storage.listRemotes.mockResolvedValue({ items: [], total: 130, limit: 25, offset: 100 });
+
+      expect(await controller.listRemotes('25', '100')).toEqual({
+        items: [],
+        total: 130,
+        limit: 25,
+        offset: 100,
+      });
+      expect(storage.listRemotes).toHaveBeenCalledWith({ limit: 25, offset: 100 });
+    });
+
     it('lists remotes enriched with offline-default health when never polled', async () => {
       storage.listRemotes.mockResolvedValue({
         items: [mockRemote],

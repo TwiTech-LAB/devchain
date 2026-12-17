@@ -6,6 +6,7 @@ import { ExternalBoardNav } from './ExternalBoardNav';
 const PROJECT_A = '11111111-1111-4111-8111-111111111111';
 const PROJECT_B = '22222222-2222-4222-8222-222222222222';
 
+let mockProjectStatus: 'refreshing' | 'failed' | 'ready' = 'ready';
 const mockSelectedProject: { id: string | null; name: string | null } = {
   id: PROJECT_A,
   name: 'Acme Project',
@@ -13,11 +14,13 @@ const mockSelectedProject: { id: string | null; name: string | null } = {
 
 jest.mock('@/ui/hooks/useProjectSelection', () => ({
   useSelectedProject: () => ({
+    projectsRefreshing: mockProjectStatus === 'refreshing',
+    projectsError: mockProjectStatus === 'failed',
     selectedProjectId: mockSelectedProject.id,
     selectedProject:
       mockSelectedProject.id === null
         ? null
-        : { id: mockSelectedProject.id, name: mockSelectedProject.name },
+        : { id: mockSelectedProject.id, name: mockSelectedProject.name, rootPath: '/tmp/acme' },
   }),
 }));
 import {
@@ -134,6 +137,7 @@ describe('ExternalBoardNav', () => {
   beforeEach(() => {
     canUseIntegrations = true;
     window.sessionStorage.clear();
+    mockProjectStatus = 'ready';
     mockSelectedProject.id = PROJECT_A;
     mockSelectedProject.name = 'Acme Project';
     useIntegrationConnectionsMock.mockReset();
@@ -294,6 +298,43 @@ describe('ExternalBoardNav', () => {
     );
   });
 
+  it.each([
+    [`projectId=${PROJECT_B}`, '/board?keep=yes#anchor'],
+    ['projectPath=%2Ftmp%2Fother', '/board?keep=yes#anchor'],
+    [
+      'projectPath=%2Ftmp%2Facme',
+      '/board?projectPath=%2Ftmp%2Facme&track=main&p=old&pg=4&keep=yes#anchor',
+    ],
+  ])(
+    'checks native project selectors before linking from a provider tab for %s',
+    (selector, expected) => {
+      useIntegrationConnectionsMock.mockReturnValue(
+        baseHookValue({ connections: [connection('jira', true)] }),
+      );
+      window.sessionStorage.setItem(
+        `devchain:board:lastRoute:${PROJECT_A}:devchain`,
+        `/board?${selector}&track=main&p=old&pg=4&keep=yes#anchor`,
+      );
+      renderNav('/board/jira');
+      expect(screen.getByRole('link', { name: 'DevChain' })).toHaveAttribute('href', expected);
+    },
+  );
+
+  it('waits for a verified workspace before restoring a cached project’s native link', () => {
+    const route = '/board?tr=main&p=old&pg=4';
+    window.sessionStorage.setItem(`devchain:board:lastRoute:${PROJECT_A}:devchain`, route);
+    mockProjectStatus = 'refreshing';
+    const view = renderNav('/board/jira');
+    const native = screen.getByRole('link', { name: 'DevChain' });
+    expect(native).toHaveAttribute('href', '/board');
+    mockProjectStatus = 'failed';
+    view.rerender(navRouter('/board/jira'));
+    expect(native).toHaveAttribute('href', '/board');
+    mockProjectStatus = 'ready';
+    view.rerender(navRouter('/board/jira'));
+    expect(native).toHaveAttribute('href', route);
+  });
+
   it('rejects a remembered linked route when restoring the provider tab', async () => {
     const user = userEvent.setup();
     useIntegrationConnectionsMock.mockReturnValue(
@@ -387,6 +428,7 @@ describe('ExternalBoardNav Add board', () => {
 
   beforeEach(() => {
     window.sessionStorage.clear();
+    mockProjectStatus = 'ready';
     mockSelectedProject.id = PROJECT_A;
     mockSelectedProject.name = 'Acme Project';
     hookValue = baseHookValue();

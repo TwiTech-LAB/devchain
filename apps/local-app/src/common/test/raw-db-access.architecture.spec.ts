@@ -37,6 +37,8 @@ const RETAINED_ACCESS: readonly AccessEntry[] = [
   { path: 'modules/file-sync/file-sync-ignores.store.ts', category: 'feature-store' },
   { path: 'modules/file-sync/file-sync-managed-exclusions.store.ts', category: 'feature-store' },
   { path: 'modules/file-sync/syncthing-settings.store.ts', category: 'feature-store' },
+  // Resolve owners and abandoned VM assignments synchronously at the point of use.
+  { path: 'modules/operator-mcp/operator-workspace-resources.ts', category: 'main-db-reader' },
   { path: 'modules/remotes/connect-choices.store.ts', category: 'feature-store' },
   { path: 'modules/remotes/git-coordinator/git-coordinator.store.ts', category: 'feature-store' },
   { path: 'modules/remotes/git-owner.store.ts', category: 'feature-store' },

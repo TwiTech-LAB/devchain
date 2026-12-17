@@ -1,7 +1,7 @@
 import { Injectable, Inject, Logger } from '@nestjs/common';
 import { readFile, writeFile } from 'fs/promises';
 import { STORAGE_SERVICE, type ReviewStorage } from '../../storage/interfaces/storage.interface';
-import type { ReviewComment } from '../../storage/models/domain.models';
+import type { Review, ReviewComment } from '../../storage/models/domain.models';
 import { ReviewsService } from './reviews.service';
 import { ValidationError } from '../../../common/errors/error-types';
 import {
@@ -12,6 +12,8 @@ import {
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 
 export type SuggestionErrorCode =
+  | 'REVIEW_CLOSED'
+  | 'REVIEW_NOT_IN_SCOPE'
   | 'COMMENT_NOT_IN_PROJECT'
   | 'INVALID_SUGGESTION'
   | 'NO_SUGGESTION'
@@ -35,6 +37,7 @@ export interface ApplySuggestionInput {
   commentId: string;
   projectId: string;
   projectRootPath: string;
+  assertReviewScope?: (review: Review) => Promise<void>;
   version: number;
 }
 
@@ -66,6 +69,11 @@ export class ReviewSuggestionApplier {
         `Comment ${input.commentId} does not belong to this project`,
       );
     }
+    if (review.status === 'closed') {
+      throw new SuggestionApplicationError('REVIEW_CLOSED', `Review ${review.id} is closed`);
+    }
+    await input.assertReviewScope?.(review);
+
     // Admit before reading or editing suggestion files.
     this.gate.assertWritable(review.projectId);
 

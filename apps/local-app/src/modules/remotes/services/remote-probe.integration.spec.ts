@@ -1,5 +1,7 @@
-import { createServer as createHttpsServer, type Server } from 'node:https';
-import { createServer as createTcpServer, type AddressInfo } from 'node:net';
+import { once } from 'node:events';
+import type { ServerResponse } from 'node:http';
+import { createServer as createHttpsServer, Server as HttpsServer } from 'node:https';
+import { createServer as createTcpServer, type AddressInfo, type Server } from 'node:net';
 import { homedir } from 'node:os';
 import { getAppVersion } from '../../../common/app-version';
 import { resetEnvConfig } from '../../../common/config/env.config';
@@ -14,13 +16,21 @@ jest.mock('../../../common/logging/logger', () => ({
   createLogger: () => ({ info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() }),
 }));
 
-type Handler = (path: string) => { status: number; body: unknown } | 'hang';
+type Handler = (response: ServerResponse) => { status: number; body: unknown } | 'hang';
 
 const servers: Server[] = [];
 
-async function listen(server: Server | ReturnType<typeof createTcpServer>): Promise<number> {
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+async function listen(server: Server): Promise<number> {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
   return (server.address() as AddressInfo).port;
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    if (server instanceof HttpsServer) server.closeAllConnections();
+    server.close(() => resolve());
+  });
 }
 
 /** An HTTPS server that answers every path with `handler`; counts its requests. */
@@ -28,7 +38,7 @@ async function httpsServer(handler: Handler): Promise<{ port: number; requests: 
   const requests: string[] = [];
   const server = createHttpsServer({ key: fixtureTls.key, cert: fixtureTls.cert }, (req, res) => {
     requests.push(req.url ?? '');
-    const answer = handler(req.url ?? '');
+    const answer = handler(res);
     if (answer === 'hang') return;
     res.writeHead(answer.status, { 'content-type': 'application/json' });
     res.end(JSON.stringify(answer.body));
@@ -37,17 +47,25 @@ async function httpsServer(handler: Handler): Promise<{ port: number; requests: 
   return { port: await listen(server), requests };
 }
 
-/** A port nothing listens on: bound once, then released. */
+// Hold the port through discovery so another process cannot answer the probe.
+async function noRuntimePort(): Promise<number> {
+  const server = createTcpServer((socket) => socket.destroy());
+  servers.push(server);
+  return listen(server);
+}
+
+/** SSH reachability requires an actual connection refusal. */
 async function closedPort(): Promise<number> {
   const server = createTcpServer();
   const port = await listen(server);
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  await closeServer(server);
   return port;
 }
 
 // Integration: real HTTPS and TCP sockets through the production RemoteHostClient;
 // only the registration lookup is a stub, and it records any write attempt.
 describe('POST /api/remotes/probe', () => {
+  let previousPort: string | undefined;
   let homePort: number;
   let installer: FakeBootstrapServer;
   let remotes: Array<{ id: string; baseUrl: string | null }>;
@@ -67,20 +85,13 @@ describe('POST /api/remotes/probe', () => {
       ),
       {} as never,
       {} as never,
-      { installerPort: 3000, sshTimeoutMs: 2_000, ...options },
+      { installerPort: Number(new URL(installer.url).port), sshTimeoutMs: 2_000, ...options },
     );
     return new RemoteProbeController(service);
   }
 
-  beforeAll(async () => {
-    homePort = await closedPort();
-  });
-
   beforeEach(async () => {
-    // The shared setup pins PORT to 3000 before each test, where a real
-    // DevChain may run on a developer's PC; this PC's port must answer nothing.
-    process.env.PORT = String(homePort);
-    resetEnvConfig();
+    previousPort = process.env.PORT;
     remotes = [];
     storage = {
       listRemotes: jest.fn(async () => ({ items: remotes, total: remotes.length })),
@@ -89,19 +100,16 @@ describe('POST /api/remotes/probe', () => {
     };
     installer = new FakeBootstrapServer();
     await installer.listen();
+    homePort = await noRuntimePort();
+    process.env.PORT = String(homePort);
+    resetEnvConfig();
   });
 
   afterEach(async () => {
-    await new Promise<void>((resolve) => installer.server.close(() => resolve()));
-    await Promise.all(
-      servers.splice(0).map(
-        (server) =>
-          new Promise<void>((resolve) => {
-            server.closeAllConnections();
-            server.close(() => resolve());
-          }),
-      ),
-    );
+    if (previousPort === undefined) delete process.env.PORT;
+    else process.env.PORT = previousPort;
+    resetEnvConfig();
+    await Promise.all([installer.close(), ...servers.splice(0).map(closeServer)]);
     expect(storage.createRemote).not.toHaveBeenCalled();
     expect(storage.createRemoteOperation).not.toHaveBeenCalled();
   });
@@ -127,10 +135,9 @@ describe('POST /api/remotes/probe', () => {
   });
 
   it("finds an installer's registration at the DevChain address it will start", async () => {
-    const installerPort = Number(new URL(installer.url).port);
     remotes = [{ id: 'registered', baseUrl: `https://127.0.0.1:${homePort}` }];
 
-    const result = await controller({ installerPort }).probe({
+    const result = await controller().probe({
       address: '127.0.0.1',
       checkSsh: false,
     });
@@ -187,7 +194,7 @@ describe('POST /api/remotes/probe', () => {
 
   it('probes only the port written in the address', async () => {
     const other = await httpsServer(() => ({ status: 200, body: { version: getAppVersion() } }));
-    const explicit = await closedPort();
+    const explicit = await noRuntimePort();
 
     const result = await controller({ installerPort: other.port }).probe({
       address: `https://127.0.0.1:${explicit}`,
@@ -218,13 +225,13 @@ describe('POST /api/remotes/probe', () => {
         sshReachable: true,
       });
     } finally {
-      await new Promise<void>((resolve) => ssh.close(() => resolve()));
+      await closeServer(ssh);
     }
   });
 
   it('reports a closed SSH port as unreachable', async () => {
     const result = await controller({
-      installerPort: await closedPort(),
+      installerPort: await noRuntimePort(),
       sshPort: await closedPort(),
     }).probe({
       address: '127.0.0.1',
@@ -234,26 +241,35 @@ describe('POST /api/remotes/probe', () => {
   });
 
   it('runs hanging runtime probes in parallel within one timeout', async () => {
-    const runtimeTimeoutMs = 300;
-    const first = await httpsServer(() => 'hang');
-    const second = await httpsServer(() => 'hang');
+    let openResponses = 0;
+    let overlapped = false;
+    const hang: Handler = (response) => {
+      openResponses += 1;
+      if (openResponses === 2) overlapped = true;
+      response.once('close', () => {
+        openResponses -= 1;
+      });
+      return 'hang';
+    };
+    const first = await httpsServer(hang);
+    const second = await httpsServer(hang);
     process.env.PORT = String(first.port);
     resetEnvConfig();
-    const started = Date.now();
-    try {
-      const result = await controller({ installerPort: second.port }, runtimeTimeoutMs).probe({
-        address: '127.0.0.1',
-        checkSsh: false,
-      });
-      expect(result).toMatchObject({ kind: 'nothing' });
-    } finally {
-      process.env.PORT = String(homePort);
-      resetEnvConfig();
-    }
-    // Sequential probes would consume two full timeout windows.
-    expect(Date.now() - started).toBeLessThan(2 * runtimeTimeoutMs);
-    expect(first.requests).toHaveLength(1);
-    expect(second.requests).toHaveLength(1);
+
+    const runtimeTimeoutMs = 1_500;
+    const result = await controller({ installerPort: second.port }, runtimeTimeoutMs).probe({
+      address: '127.0.0.1',
+      checkSsh: false,
+    });
+
+    expect(result).toEqual({
+      kind: 'nothing',
+      tried: [`https://127.0.0.1:${first.port}`, `https://127.0.0.1:${second.port}`],
+      sshReachable: null,
+    });
+    expect(first.requests).toEqual(['/api/runtime']);
+    expect(second.requests).toEqual(['/api/runtime']);
+    expect(overlapped).toBe(true);
   }, 15_000);
 
   it.each([

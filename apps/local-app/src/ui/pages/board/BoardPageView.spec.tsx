@@ -121,6 +121,10 @@ const epic: Epic = {
 const noop = jest.fn();
 const asyncNoop = jest.fn(async () => undefined);
 const bulkController: BoardBulkEditController = {
+  selectionOnly: false,
+  mixedTracks: false,
+  track: null,
+  changeTrack: noop,
   isOpen: false,
   rows: [],
   error: null,
@@ -138,24 +142,21 @@ function createPresentation(
   options: { createOpen?: boolean; bulkOpen?: boolean } = {},
 ): BoardPagePresentation {
   return {
-    header: {
-      hasProject: content.kind !== 'no-project',
-      projectName: content.kind === 'no-project' ? null : 'Project Alpha',
-    },
+    trackSwitcher: null,
     toolbar: null,
     parentBanner: null,
     content,
     dialogs: {
       create: {
-        isOpen: options.createOpen ?? false,
+        draftId: options.createOpen ? 1 : null,
         activeProjectName: 'Project Alpha',
-        formData: { title: '', description: '', tags: '', parentId: 'none' },
+        parentId: 'none',
         parentCandidates: [],
         hasParentFilter: false,
         activeParent: null,
         isSubmitting: false,
         changeOpen: noop,
-        changeForm: noop,
+        changeParent: noop,
         cancel: noop,
         submit: noop,
       },
@@ -201,29 +202,42 @@ const columnBase = {
   draggedEpic: null,
 };
 
+const sourceNav = <nav aria-label="Board source" />;
+
 describe('BoardPageView presentation', () => {
   beforeEach(() => jest.clearAllMocks());
 
   it('renders each discriminated content state from presentation facts', () => {
     const openStatusManagement = jest.fn();
     const { rerender } = render(
-      <BoardPageView presentation={createPresentation({ kind: 'no-project' })} />,
+      <BoardPageView
+        sourceNav={sourceNav}
+        presentation={createPresentation({ kind: 'no-project' })}
+      />,
     );
+    expect(screen.getByRole('navigation', { name: 'Board source' })).toBeInTheDocument();
     expect(screen.getByText('No Project Selected')).toBeInTheDocument();
 
-    rerender(<BoardPageView presentation={createPresentation({ kind: 'loading' })} />);
+    rerender(
+      <BoardPageView
+        sourceNav={sourceNav}
+        presentation={createPresentation({ kind: 'loading' })}
+      />,
+    );
     expect(screen.getByText('Loading board...')).toBeInTheDocument();
 
     rerender(
       <BoardPageView
+        sourceNav={sourceNav}
         presentation={createPresentation({ kind: 'no-statuses', openStatusManagement })}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Go to Status Management' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to Statuses' }));
     expect(openStatusManagement).toHaveBeenCalledTimes(1);
 
     rerender(
       <BoardPageView
+        sourceNav={sourceNav}
         presentation={createPresentation({
           kind: 'kanban',
           cardDrag: { start: noop, drop: noop, cancel: noop },
@@ -270,8 +284,10 @@ describe('BoardPageView presentation', () => {
 
     rerender(
       <BoardPageView
+        sourceNav={sourceNav}
         presentation={createPresentation({
           kind: 'list',
+          scopeKey: 'project-1:all',
           epics: [epic],
           statuses: [status],
           agents: [],
@@ -304,6 +320,7 @@ describe('BoardPageView presentation', () => {
   it('wires paired dialog models without receiving implementation objects', () => {
     render(
       <BoardPageView
+        sourceNav={sourceNav}
         presentation={createPresentation(
           { kind: 'no-project' },
           { createOpen: true, bulkOpen: true },
@@ -365,6 +382,7 @@ describe('BoardPageView kanban card drag', () => {
     const drop = jest.fn();
     render(
       <BoardPageView
+        sourceNav={sourceNav}
         presentation={createPresentation({
           kind: 'kanban',
           cardDrag: { start, drop, cancel: noop },

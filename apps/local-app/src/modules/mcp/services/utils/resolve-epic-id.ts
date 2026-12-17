@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { EpicStorage } from '../../../storage/interfaces/storage.interface';
+import type { TrackScope } from '../../../storage/models/track-scope';
 import type { McpResponse } from '../../dtos/mcp.dto';
 
 const uuidCheck = z.string().uuid();
@@ -8,13 +9,14 @@ export async function resolveEpicId(
   storage: EpicStorage,
   projectId: string,
   idOrPrefix: string,
+  trackScope: TrackScope = 'all',
 ): Promise<McpResponse> {
   // Full UUID — exact match, skip LIKE query
   if (uuidCheck.safeParse(idOrPrefix).success) {
     return { success: true, data: { epicId: idOrPrefix } };
   }
 
-  const matches = await storage.getEpicsByIdPrefix(projectId, idOrPrefix);
+  const matches = await storage.getEpicsByIdPrefix(projectId, idOrPrefix, trackScope);
 
   if (matches.length === 0) {
     return {

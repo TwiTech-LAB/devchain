@@ -11,6 +11,11 @@ import { useAppSocket } from './useAppSocket';
 /** Prefix of every single-epic read (`['epic', id]`). */
 export const EPIC_DETAIL_QUERY_ROOT = ['epic'] as const;
 
+/** The children of one open epic. */
+export function subEpicsQueryKey<T extends string | undefined>(epicId: T): ['sub-epics', T] {
+  return ['sub-epics', epicId];
+}
+
 export function epicDetailQueryKey(epicId: string): ['epic', string] {
   return [...EPIC_DETAIL_QUERY_ROOT, epicId];
 }
@@ -35,6 +40,15 @@ export function createEpicDetailInvalidationRegistry(
           handler: (payload, queryClient) => {
             if (payload.epicId !== epicId) return;
             void queryClient.invalidateQueries({ queryKey: epicDetailQueryKey(epicId) });
+            const { changes, parentId } = payload;
+            if (
+              parentId == null &&
+              changes &&
+              typeof changes === 'object' &&
+              'trackId' in changes
+            ) {
+              void queryClient.invalidateQueries({ queryKey: subEpicsQueryKey(epicId) });
+            }
           },
         },
       ],
@@ -44,6 +58,16 @@ export function createEpicDetailInvalidationRegistry(
       match,
       type: 'remote-synced',
       entries: [{ kind: 'invalidate', queryKey: epicDetailQueryKey(epicId) }],
+    },
+    {
+      // Removal of a track moves its epics to Main, clears their assignments to the deleted
+      // agents and raises their versions, with no event for each epic.
+      match: exactTopic(`project/${projectId}/state`),
+      type: 'track.removed',
+      entries: [
+        { kind: 'invalidate', queryKey: epicDetailQueryKey(epicId) },
+        { kind: 'invalidate', queryKey: subEpicsQueryKey(epicId) },
+      ],
     },
   ];
 }

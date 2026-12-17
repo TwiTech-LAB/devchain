@@ -2,12 +2,13 @@ import { Inject, Injectable } from '@nestjs/common';
 import { ZodError } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
 import { STORAGE_SERVICE, type PromptStorage } from '../../storage/interfaces/storage.interface';
-import type { McpResponse } from '../dtos/mcp.dto';
+import type { McpResponse, TrackMcpBinding } from '../dtos/mcp.dto';
 import { suggestNestedPath } from '../utils/param-suggestion';
 import { McpToolBindingRegistry } from './mcp-tool-binding.registry';
-import { redactParams } from './utils/redact';
+import { privateToolPayload, redactParams } from './utils/redact';
 import { toProjectAdmissionErrorResponse } from './utils/project-admission-error';
 import { ResourceResolver } from './utils/resource-resolver';
+import { invalidTrackBinding } from './utils/session-context-resolver';
 import { findMovedTextMarker } from './utils/tool-result-text';
 
 const logger = createLogger('McpService');
@@ -24,13 +25,28 @@ export class McpService {
     this.resourceResolver = new ResourceResolver(storage);
   }
 
-  async handleToolCall(tool: string, params: unknown): Promise<McpResponse> {
+  async handleToolCall(
+    tool: string,
+    params: unknown,
+    trackBinding?: TrackMcpBinding,
+  ): Promise<McpResponse> {
     const normalizedParams = params ?? {};
     const normalizedTool = tool.replace(/[.\-/]/g, '_');
 
+    const hidePayload = privateToolPayload(normalizedTool);
+
     try {
+      const caller = trackBinding
+        ? await this.bindingRegistry.verifyTrackCaller(trackBinding)
+        : null;
+      if (trackBinding && !caller) return invalidTrackBinding;
+
       logger.info(
-        { tool: normalizedTool, originalTool: tool, params: redactParams(normalizedParams) },
+        {
+          tool: normalizedTool,
+          originalTool: tool,
+          params: hidePayload ? undefined : redactParams(normalizedParams),
+        },
         'Handling MCP tool call',
       );
 
@@ -53,7 +69,10 @@ export class McpService {
       const marker = findMovedTextMarker(normalizedParams);
       if (marker) {
         logger.warn(
-          { tool: normalizedTool, argumentPath: marker.argumentPath },
+          {
+            tool: normalizedTool,
+            argumentPath: hidePayload ? undefined : marker.argumentPath,
+          },
           'MCP tool call rejected: argument contains a moved-text marker',
         );
         return {
@@ -77,6 +96,16 @@ export class McpService {
       const parsed = binding.paramsSchema
         ? binding.paramsSchema.parse(normalizedParams)
         : normalizedParams;
+      if (caller) {
+        const args =
+          parsed &&
+          typeof parsed === 'object' &&
+          'sessionId' in parsed &&
+          typeof parsed.sessionId === 'string'
+            ? { ...parsed, sessionId: caller.sessionId }
+            : parsed;
+        return await binding.invoke(args, caller.resolveSessionContext);
+      }
       return await binding.invoke(parsed);
     } catch (error) {
       const refused = toProjectAdmissionErrorResponse(error);
@@ -84,7 +113,7 @@ export class McpService {
         logger.info({ tool: normalizedTool, code: refused.error?.code }, 'MCP write refused');
         return refused;
       }
-      logger.error({ tool, error }, 'MCP tool call failed');
+      logger.error(hidePayload ? { tool } : { tool, error }, 'MCP tool call failed');
       if (error instanceof ZodError) {
         const suggestions: string[] = [];
         for (const issue of error.issues) {

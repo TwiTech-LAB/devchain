@@ -7,7 +7,7 @@
  * Resolution order (`resolveBackend`):
  *   1. an explicit `backend` option;
  *   2. a project id in a recognized route path, looked up in the binding map;
- *   3. home-always routes (project catalogue and creation, remotes, cloud, …);
+ *   3. named project preflight, then home-always routes (project catalogue, remotes, cloud, …);
  *   4. a `projectId` in the query or JSON body, looked up in the binding map;
  *   5. the active project's backend (entity-id-only and backend-global routes).
  *
@@ -80,6 +80,7 @@ const HOME_ALWAYS_PREFIXES = [
   '/api/vault',
   '/api/provider-clis',
   '/api/runtime',
+  '/api/operator-mcp',
   '/api/fs',
   '/api/templates',
   '/api/registry',
@@ -99,7 +100,7 @@ const HOME_ALWAYS_EPIC_EXTERNAL_SOURCES = /^\/api\/epics\/[^/]+\/external-source
 // Project-owned routes whose path takes precedence over home-always prefixes.
 const PROJECT_ID_IN_PATH = [
   /^\/api\/settings\/autoclean\/([^/]+)/,
-  /^\/api\/projects\/([^/]+)\/presets(?:\/|$)/,
+  /^\/api\/projects\/([^/]+)\/(?:presets|questions)(?:\/|$)/,
 ];
 
 export function extractPathname(input: RequestInfo | URL): string | null {
@@ -232,8 +233,8 @@ function resolveSelector(selector: BackendSelector, context: BackendResolutionCo
 
 /**
  * Pure: picks the backend for one request. Non-API and already-proxied paths go home.
- * Throws `RoutingUnknownError` when routing needs the binding map (steps 2, 4
- * and 5, or a `project:` selector) and the context's authority is `unknown`.
+ * Throws `RoutingUnknownError` when a request needs the binding map and the
+ * context's authority is `unknown`.
  */
 export function resolveBackend(
   input: RequestInfo | URL,
@@ -253,6 +254,11 @@ export function resolveBackend(
   const pathProjectId = projectIdFromPath(pathname);
   if (pathProjectId) {
     return backendForProject(pathProjectId, context);
+  }
+  if (pathname === '/api/preflight') {
+    const query = extractSearchParams(input);
+    const projectId = query?.get('projectId');
+    if (projectId) return backendForProject(projectId, context);
   }
   if (isHomeAlwaysRoute(pathname, requestMethod(input, init))) {
     return HOME_BACKEND;

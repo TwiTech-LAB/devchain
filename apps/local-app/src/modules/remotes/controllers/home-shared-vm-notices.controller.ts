@@ -1,4 +1,5 @@
 import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import type { RemoteNoticeDto } from '../dtos/remote-notices.dto';
@@ -11,6 +12,12 @@ export class HomeSharedVmNoticesController {
   constructor(private readonly notices: HomeSharedVmNoticesService) {}
 
   @Get('notices')
+  @ApiContract({
+    id: 'remotes.list-notices',
+    summary: 'List notices received from registered VM instances.',
+    effect: 'read',
+    routing: 'home',
+  })
   @ApiOperation({ summary: 'Read notices received from the registered VM instances' })
   @ApiResponse({ status: 200, description: 'Notices from successful health polls' })
   list(): { notices: RemoteNoticeDto[] } {
@@ -18,6 +25,13 @@ export class HomeSharedVmNoticesController {
   }
 
   @Post(':id/notices/dismiss')
+  @ApiContract({
+    id: 'remotes.dismiss-notice',
+    summary: 'Remove a notice from the selected VM inbox.',
+    effect: 'destructive',
+    routing: 'home',
+    body: SharedVmDismissSchema,
+  })
   @HttpCode(204)
   @ApiOperation({ summary: 'Dismiss one notice in the VM instance inbox' })
   @ApiResponse({ status: 204, description: 'Notice dismissed' })

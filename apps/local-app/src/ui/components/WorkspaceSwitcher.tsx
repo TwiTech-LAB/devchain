@@ -112,7 +112,7 @@ export function WorkspaceSwitcher({
   return (
     <TooltipProvider>
       <div
-        className="flex -space-x-1 pr-1"
+        className="flex flex-wrap gap-y-2 -space-x-1 pr-1"
         role="toolbar"
         aria-label="Switch workspace"
         aria-orientation="horizontal"

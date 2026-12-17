@@ -3,7 +3,10 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { createEpic, deleteEpic, updateEpic } from '@/ui/pages/board/lib/board-api';
 import type { Epic, EpicsQueryData } from '@/ui/types';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
-import { boardCacheKeys } from '@/ui/lib/board-cache';
+import { recordBoardDeletion } from '@/ui/lib/board-membership';
+import { stageBoardEdit } from './board/usePendingBoardEdits';
+import { publishBoardWrite } from '@/ui/lib/board-snapshot';
+import { boardListScope, refreshBoardCache, type BoardListKey } from '@/ui/lib/board-cache';
 
 type ToastFn = (args: { title: string; description: string; variant?: 'destructive' }) => void;
 
@@ -13,25 +16,43 @@ type UpdateEpicMutationVars = {
   skipSuccessToast?: boolean;
 };
 
+type DeleteEpicMutationVars = {
+  target: Epic;
+  canDelete: () => boolean;
+  onDispatch: () => void;
+};
+
 export interface UseBoardMutationsArgs {
-  epicsKey: ReturnType<typeof boardCacheKeys.list>;
+  canAct?: () => boolean;
+  epicsKey: BoardListKey;
   toast: ToastFn;
-  onCreateSuccess: () => void;
-  onDeleteSettled: () => void;
 }
+
+type OptimisticContext = {
+  epicsKey: BoardListKey;
+  release: () => void;
+  action: 'create' | 'update' | 'delete';
+  canAct?: () => boolean;
+  skipSuccessToast?: boolean;
+  includeCounts?: boolean;
+};
+
+/**
+ * A dialog write is sent when the user confirms it, or it fails then. A paused mutation
+ * would be sent on reconnect, after its dialog closed or the Board changed scope.
+ */
+const DIALOG_WRITE = { networkMode: 'always' } as const;
 
 export interface UseBoardMutationsResult {
   createMutation: ReturnType<
-    typeof useMutation<unknown, unknown, Partial<Epic>, { previousData: unknown }>
+    typeof useMutation<unknown, unknown, Partial<Epic>, OptimisticContext>
   >;
   updateMutation: ReturnType<
-    typeof useMutation<unknown, unknown, UpdateEpicMutationVars, { previousData: unknown }>
+    typeof useMutation<unknown, unknown, UpdateEpicMutationVars, OptimisticContext>
   >;
   deleteMutation: ReturnType<
-    typeof useMutation<unknown, unknown, string, { previousData: unknown }>
+    typeof useMutation<unknown, unknown, DeleteEpicMutationVars, OptimisticContext>
   >;
-  mutateDeleteEpic: (epicId: string) => void;
-  deleteEpicsByIds: (epicIds: string[]) => Promise<void>;
   mutateUpdateEpicStatus: (
     epic: Pick<Epic, 'id' | 'version'>,
     statusId: string,
@@ -50,155 +71,134 @@ export interface UseBoardMutationsResult {
 }
 
 export function useBoardMutations({
+  canAct,
   epicsKey,
   toast,
-  onCreateSuccess,
-  onDeleteSettled,
 }: UseBoardMutationsArgs): UseBoardMutationsResult {
   const queryClient = useQueryClient();
-  const apiFetch = useFetchFactory();
+  const fetchFn = useFetchFactory();
+  const apiFetch: typeof fetchFn = (input, init) => {
+    if (canAct && !canAct()) throw new Error('The Board is no longer available for this change.');
+    return fetchFn(input, init);
+  };
 
-  const createMutation = useMutation({
-    mutationFn: (data: Partial<Epic>) => createEpic(data, apiFetch),
-    onMutate: async (newEpic) => {
-      await queryClient.cancelQueries({ queryKey: boardCacheKeys.all });
-      const previousData = queryClient.getQueryData(epicsKey);
-
-      queryClient.setQueryData(epicsKey, (old: EpicsQueryData | undefined) => ({
-        ...old,
-        items: [
-          {
-            id: `temp-${Date.now()}`,
-            ...newEpic,
-            version: 1,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          },
-          ...((old?.items ?? []) as Epic[]),
-        ],
-      }));
-
-      return { previousData };
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
-      onCreateSuccess();
-      toast({
-        title: 'Success',
-        description: 'Epic created successfully',
-      });
-    },
-    onError: (error, _variables, context) => {
-      if (context?.previousData) {
-        queryClient.setQueryData(epicsKey, context.previousData);
+  function settle(
+    result: Epic | void,
+    error: unknown,
+    variables: Partial<Epic> | UpdateEpicMutationVars | DeleteEpicMutationVars,
+    context?: OptimisticContext,
+  ) {
+    if (!context) return;
+    const { epicsKey: key, action, includeCounts, skipSuccessToast } = context;
+    // A write from a previous view may settle during verification. Its result
+    // still belongs to that view, but it must not cancel a recovery read.
+    const refetch =
+      (!context.canAct || context.canAct()) &&
+      !(error && 'canDelete' in variables && !variables.canDelete());
+    let rootsChanged = false;
+    if (!error) {
+      if (action === 'delete' && 'target' in variables) {
+        rootsChanged = publishBoardWrite(
+          queryClient,
+          key,
+          { kind: 'delete', id: variables.target.id },
+          refetch,
+        );
+        recordBoardDeletion(queryClient, variables.target, key[2]);
+      } else if (action !== 'delete' && result) {
+        rootsChanged = publishBoardWrite(queryClient, key, { kind: action, row: result }, refetch);
       }
+    }
+    context.release();
+    void refreshBoardCache(queryClient, {
+      ...boardListScope(key),
+      refetch,
+      includeCounts: rootsChanged ? false : includeCounts,
+    });
+
+    if (!queryClient.getQueryCache().find({ queryKey: key, exact: true })?.isActive()) return;
+    if (error) {
       toast({
         title: 'Error',
-        description: error instanceof Error ? error.message : 'Failed to create epic',
+        description: error instanceof Error ? error.message : `Failed to ${action} epic`,
         variant: 'destructive',
       });
-    },
+    } else if (!skipSuccessToast) {
+      toast({ title: 'Success', description: `Epic ${action}d successfully` });
+    }
+  }
+
+  const createMutation = useMutation({
+    ...DIALOG_WRITE,
+    mutationFn: (data: Partial<Epic>) => createEpic(data, apiFetch),
+    onMutate: (data): OptimisticContext => ({
+      epicsKey,
+      canAct,
+      action: 'create',
+      release: stageBoardEdit(queryClient, epicsKey, { kind: 'create', data }),
+    }),
+    onSettled: settle,
   });
 
   const updateMutation = useMutation({
+    ...DIALOG_WRITE,
     mutationFn: ({ id, data }: UpdateEpicMutationVars) => updateEpic(id, data, apiFetch),
-    onMutate: async ({ id, data }) => {
-      await queryClient.cancelQueries({ queryKey: boardCacheKeys.all });
-      const previousData = queryClient.getQueryData(epicsKey);
-
-      queryClient.setQueryData(epicsKey, (old: EpicsQueryData | undefined) => ({
-        ...old,
-        items: ((old?.items ?? []) as Epic[]).map((e: Epic) =>
-          e.id === id ? { ...e, ...data, updatedAt: new Date().toISOString() } : e,
-        ),
-      }));
-
-      return { previousData };
+    onMutate: ({ id, data, skipSuccessToast }): OptimisticContext => {
+      const rootTitleOnly =
+        data.title !== undefined &&
+        Object.keys(data).every((field) => field === 'version' || field === 'title') &&
+        queryClient
+          .getQueryData<EpicsQueryData>(epicsKey)
+          ?.items.some((row) => row.id === id && !row.parentId);
+      return {
+        epicsKey,
+        canAct,
+        action: 'update',
+        skipSuccessToast,
+        includeCounts: !rootTitleOnly,
+        release: stageBoardEdit(queryClient, epicsKey, { kind: 'update', id, data }),
+      };
     },
-    onSuccess: (_result, variables) => {
-      queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
-      if (!variables?.skipSuccessToast) {
-        toast({
-          title: 'Success',
-          description: 'Epic updated successfully',
-        });
-      }
-    },
-    onError: (error, _variables, context) => {
-      if (context?.previousData) {
-        queryClient.setQueryData(epicsKey, context.previousData);
-      }
-      toast({
-        title: 'Error',
-        description: error instanceof Error ? error.message : 'Failed to update epic',
-        variant: 'destructive',
-      });
-    },
+    onSettled: settle,
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => deleteEpic(id, apiFetch),
-    onMutate: async (id) => {
-      await queryClient.cancelQueries({ queryKey: boardCacheKeys.all });
-      const previousData = queryClient.getQueryData(epicsKey);
-
-      queryClient.setQueryData(epicsKey, (old: EpicsQueryData | undefined) => ({
-        ...old,
-        items: ((old?.items ?? []) as Epic[]).filter((e: Epic) => e.id !== id),
-      }));
-
-      return { previousData };
+    ...DIALOG_WRITE,
+    retry: false,
+    mutationFn: ({ target, canDelete, onDispatch }: DeleteEpicMutationVars) =>
+      deleteEpic(target.id, (input, init) => {
+        if (!canDelete()) throw new Error('The Board selection has changed.');
+        onDispatch();
+        return apiFetch(input, init);
+      }),
+    onMutate: ({ target, canDelete }): OptimisticContext => {
+      if (!canDelete()) throw new Error('The Board selection has changed.');
+      return {
+        epicsKey,
+        canAct,
+        action: 'delete',
+        skipSuccessToast: true,
+        release: stageBoardEdit(queryClient, epicsKey, { kind: 'delete', id: target.id }),
+      };
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
-      onDeleteSettled();
-      toast({
-        title: 'Success',
-        description: 'Epic deleted successfully',
-      });
-    },
-    onError: (error, _variables, context) => {
-      if (context?.previousData) {
-        queryClient.setQueryData(epicsKey, context.previousData);
-      }
-      onDeleteSettled();
-      toast({
-        title: 'Error',
-        description: error instanceof Error ? error.message : 'Failed to delete epic',
-        variant: 'destructive',
-      });
-    },
+    onSettled: settle,
   });
 
-  const mutateDeleteEpic = useCallback(
-    (epicId: string) => {
-      deleteMutation.mutate(epicId);
-    },
-    [deleteMutation],
-  );
-
-  const deleteEpicsByIds = useCallback(
-    async (epicIds: string[]) => {
-      for (const id of epicIds) {
-        await deleteMutation.mutateAsync(id);
-      }
-    },
-    [deleteMutation],
-  );
-
+  const { mutate, mutateAsync } = updateMutation;
   const mutateUpdateEpicStatus = useCallback(
     (
       epic: Pick<Epic, 'id' | 'version'>,
       statusId: string,
       options?: { skipSuccessToast?: boolean },
     ) => {
-      updateMutation.mutate({
+      if (canAct && !canAct()) return;
+      mutate({
         id: epic.id,
         data: { statusId, version: epic.version },
         skipSuccessToast: options?.skipSuccessToast,
       });
     },
-    [updateMutation],
+    [canAct, mutate],
   );
 
   const mutateUpdateEpicStatusAsync = useCallback(
@@ -207,13 +207,14 @@ export function useBoardMutations({
       statusId: string,
       options?: { skipSuccessToast?: boolean },
     ) => {
-      return updateMutation.mutateAsync({
+      if (canAct && !canAct()) return Promise.resolve();
+      return mutateAsync({
         id: epic.id,
         data: { statusId, version: epic.version },
         skipSuccessToast: options?.skipSuccessToast,
       });
     },
-    [updateMutation],
+    [canAct, mutateAsync],
   );
 
   const mutateUpdateEpicAgentAsync = useCallback(
@@ -222,21 +223,20 @@ export function useBoardMutations({
       agentId: string | null,
       options?: { skipSuccessToast?: boolean },
     ) => {
-      return updateMutation.mutateAsync({
+      if (canAct && !canAct()) return Promise.resolve();
+      return mutateAsync({
         id: epic.id,
         data: { agentId, version: epic.version },
         skipSuccessToast: options?.skipSuccessToast,
       });
     },
-    [updateMutation],
+    [canAct, mutateAsync],
   );
 
   return {
     createMutation,
     updateMutation,
     deleteMutation,
-    mutateDeleteEpic,
-    deleteEpicsByIds,
     mutateUpdateEpicStatus,
     mutateUpdateEpicStatusAsync,
     mutateUpdateEpicAgentAsync,

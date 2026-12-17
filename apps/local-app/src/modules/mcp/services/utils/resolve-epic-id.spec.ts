@@ -30,7 +30,7 @@ describe('resolveEpicId', () => {
     const result = await resolveEpicId(storage as unknown as StorageService, projectId, notUuid);
 
     expect(result.success).toBe(true);
-    expect(storage.getEpicsByIdPrefix).toHaveBeenCalledWith(projectId, notUuid);
+    expect(storage.getEpicsByIdPrefix).toHaveBeenCalledWith(projectId, notUuid, 'all');
   });
 
   it('resolves a single prefix match to the matched epicId', async () => {

@@ -8,30 +8,20 @@ import {
   type ComponentProps,
   type ReactNode,
 } from 'react';
-import { HelpButton } from '@/ui/components/shared';
-import { Button } from '@/ui/components/ui/button';
 import { Badge } from '@/ui/components/ui/badge';
 import { ScrollArea } from '@/ui/components/ui/scroll-area';
 import { Separator } from '@/ui/components/ui/separator';
 import { Skeleton } from '@/ui/components/ui/skeleton';
 import { useToast } from '@/ui/hooks/use-toast';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
-import { PresetPopover } from './PresetPopover';
+import { TrackOverlayProvider } from './TrackOverlays';
+import { ChatTrackPicker, type ChatTrackPickerProps } from './ChatTrackPicker';
+import { OtherTrackAgents } from './OtherTrackAgents';
 import { AgentRow } from './AgentRow';
 import { restartKeyForMain } from '@/ui/lib/restart-keys';
 import { AgentOverridesDialog, type AgentOverridesSavePayload } from './AgentOverridesDialog';
 import { cn } from '@/ui/lib/utils';
-import {
-  Circle,
-  ChevronDown,
-  ChevronRight,
-  UsersRound,
-  Users,
-  User,
-  Loader2,
-  Play,
-  Square,
-} from 'lucide-react';
+import { Circle, ChevronDown, ChevronRight, UsersRound, Users, User } from 'lucide-react';
 import type { AgentPresenceMap } from '@/ui/lib/sessions';
 import {
   useAgentSessionMetrics,
@@ -40,11 +30,12 @@ import {
 } from '@/ui/hooks/useAgentSessionMetrics';
 import { chatQueryKeys, type AgentOrGuest } from '@/ui/hooks/useChatQueries';
 import { agentQueryKeys } from '@/ui/lib/agents';
-import { compareCanonicalAgents } from '@/ui/lib/agent-ordering';
+import { compareCanonicalAgents, trackAgentOrder } from '@/ui/lib/agent-ordering';
 import type { PresetAvailability } from '@/ui/lib/preset-validation';
 import { getProviderIconDataUri } from '@/ui/lib/providers';
 import { shortModelName } from '@/ui/lib/model-utils';
 import { fetchTeamDetail, fetchTeams, teamsQueryKeys, type TeamDetail } from '@/ui/lib/teams';
+import { activeTracks } from '@/ui/lib/tracks';
 import { TeamQuickAddButton } from './TeamQuickAddButton';
 import { TeamStatusDots } from './TeamStatusDots';
 import { formatBusyDuration } from './team-status-dots';
@@ -82,14 +73,16 @@ function formatSectionCount(count: number, singular: string, plural = `${singula
  */
 export interface ChatSidebarData {
   projectId: string | null;
+  trackPicker?: ChatTrackPickerProps;
+  onTrackOverlayOpenChange?: (open: boolean) => void;
+  trackOwnerAgentId?: string | null;
   agents: AgentOrGuest[];
   guests: AgentOrGuest[];
   agentPresence: AgentPresenceMap;
   presenceReady: boolean;
-  /** See `UseChatQueriesResult.presenceSettled`; gates deletion of saved team folds. */
-  presenceSettled: boolean;
-  offlineAgents: AgentOrGuest[];
-  agentsWithSessions: AgentOrGuest[];
+  /** See `UseChatQueriesResult.hasPresenceSnapshot`; gates deletion of saved team folds. */
+  hasPresenceSnapshot: boolean;
+  onlineCount: number;
   agentsLoading: boolean;
   agentsError: boolean;
   selectedAgentId: string | null;
@@ -127,10 +120,8 @@ export interface ChatSidebarData {
 export interface ChatSidebarSessionController {
   launchingAgentIds: Record<string, boolean>;
   restartingAgentId: string | null;
-  startingAll: boolean;
   terminatingAll: boolean;
   onSelectAgent: (agentId: string) => void;
-  onStartAllAgents: () => void;
   onTerminateAllConfirm: () => void;
   onLaunchSession: (agentId: string, options?: { attach?: boolean }) => Promise<unknown>;
   onRestartSession: (agentId: string) => Promise<void>;
@@ -244,13 +235,14 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
   const queryClient = useQueryClient();
   const {
     projectId,
+    trackPicker,
+    trackOwnerAgentId,
     agents,
     guests,
     agentPresence,
     presenceReady,
-    presenceSettled,
-    offlineAgents,
-    agentsWithSessions,
+    hasPresenceSnapshot,
+    onlineCount,
     agentsLoading,
     agentsError,
     selectedAgentId,
@@ -268,10 +260,8 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
   const {
     launchingAgentIds,
     restartingAgentId,
-    startingAll,
     terminatingAll,
     onSelectAgent,
-    onStartAllAgents,
     onTerminateAllConfirm,
     onLaunchSession,
     onRestartSession,
@@ -312,6 +302,10 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
   const [teamFoldOverrides, setTeamFoldOverrides] =
     useState<TeamFoldOverrides>(loadTeamFoldOverrides);
 
+  const trackId = trackPicker?.trackId ?? 'main';
+  const tracks = trackPicker?.tracks;
+  const otherTracks = useMemo(() => tracks && activeTracks(tracks), [tracks]);
+  const scopedTeamsKey = teamsQueryKeys.scoped(projectId, trackId);
   const shouldFetchTeams = Boolean(projectId);
   const {
     data: teamsResponse,
@@ -321,8 +315,8 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
     isError: teamsListError,
     error: teamsListErrorValue,
   } = useQuery({
-    queryKey: projectId ? teamsQueryKeys.teams(projectId) : ['teams', 'no-project'],
-    queryFn: () => fetchTeams(projectId!, fetchFn),
+    queryKey: scopedTeamsKey,
+    queryFn: () => fetchTeams(projectId!, fetchFn, 0, trackId),
     enabled: shouldFetchTeams,
     refetchOnWindowFocus: true,
   });
@@ -348,6 +342,7 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
       return new Set();
     }
   });
+  const pickerRef = useRef<HTMLButtonElement>(null);
   const sidebarRef = useRef<HTMLDivElement>(null);
   const mainAgentsContainerRef = useRef<HTMLDivElement>(null);
   const [visibleContextKeys, setVisibleContextKeys] = useState<Set<string>>(() => new Set());
@@ -437,7 +432,11 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
     return map;
   }, [teamDetailQueries, teams]);
 
-  const canonicalAgents = useMemo(() => [...agents].sort(compareCanonicalAgents), [agents]);
+  const canonicalAgents = useMemo(
+    () => [...agents].sort(trackAgentOrder(trackOwnerAgentId)),
+    [agents, trackOwnerAgentId],
+  );
+  const trackOwner = canonicalAgents.find((agent) => agent.id === trackOwnerAgentId);
   const canonicalGuests = useMemo(() => [...guests].sort(compareCanonicalAgents), [guests]);
 
   const agentsById = useMemo(
@@ -483,13 +482,18 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
         } => Boolean(section),
       );
 
+    const ownerTeamIndex = trackOwner
+      ? items.findIndex(({ lead }) => lead?.id === trackOwner.id)
+      : -1;
+    if (ownerTeamIndex > 0) items.unshift(...items.splice(ownerTeamIndex, 1));
     return {
       items,
-      noTeamAgents: canonicalAgents
-        .filter((agent) => !teamMembership.has(agent.id))
-        .sort(compareCanonicalAgents),
+      pinnedOwner: ownerTeamIndex === -1 ? trackOwner : undefined,
+      noTeamAgents: canonicalAgents.filter(
+        (agent) => !teamMembership.has(agent.id) && agent !== trackOwner,
+      ),
     };
-  }, [agentsById, canonicalAgents, teamDetailsById, teams]);
+  }, [agentsById, canonicalAgents, teamDetailsById, teams, trackOwner]);
 
   // The team view waits for presence so teams never render open and then fold.
   // The flat list never waits for it.
@@ -538,9 +542,14 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
       );
       return rows;
     }
+    if (teamSections.pinnedOwner) {
+      const owner = teamSections.pinnedOwner;
+      rows.push({ key: `track-owner:${owner.id}${metricsMark(owner)}`, agentId: owner.id });
+    }
     for (const { team, agents: teamAgents, lead } of teamSections.items) {
       const isExpanded = teamFold.get(team.id)?.isExpanded ?? false;
       for (const agent of teamAgents) {
+        if (agent === teamSections.pinnedOwner) continue;
         const isLead = agent.id === lead?.id;
         if (isExpanded || isLead) {
           const place = isLead ? 'lead' : lead ? 'member' : 'no-lead';
@@ -585,79 +594,124 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
   useEffect(() => {
     if (!projectId) return;
     const presenceKey = chatQueryKeys.agentPresence(projectId);
-    const rosterKey = agentQueryKeys.withGuests(projectId);
-    const presenceState = queryClient.getQueryState(presenceKey);
-    const rosterState = queryClient.getQueryState(rosterKey);
-    const countAfter = (state: { dataUpdateCount: number; fetchStatus: string } | undefined) =>
-      (state?.dataUpdateCount ?? 0) + (state?.fetchStatus === 'fetching' ? 1 : 0);
-    const teamData = [
-      queryClient.getQueryState(teamsQueryKeys.teams(projectId))?.dataUpdateCount ?? 0,
-      ...teams.map(
-        (team) =>
-          `${team.id}:${queryClient.getQueryState(teamsQueryKeys.detail(team.id))?.dataUpdateCount ?? 0}`,
-      ),
-    ].join('|');
-    if (expiryFreshnessRef.current?.teamData !== teamData) {
-      expiryFreshnessRef.current = {
-        teamData,
-        presenceCount: countAfter(presenceState),
-        rosterCount: countAfter(rosterState),
-        rosterRefreshAt: null,
-      };
-    }
-    const freshness = expiryFreshnessRef.current;
+    const rosterKey = agentQueryKeys.chatRoster(projectId, trackId);
+    const queryCache = queryClient.getQueryCache();
+    const presenceQuery = queryCache.find({ queryKey: presenceKey });
+    const rosterQuery = queryCache.find({ queryKey: rosterKey });
+    const teamQueries = [
+      queryCache.find({ queryKey: teamsQueryKeys.scoped(projectId, trackId) }),
+      ...teams.map((team) => queryCache.find({ queryKey: teamsQueryKeys.detail(team.id) })),
+    ];
 
-    if (!listReady || !showTeamsView || !presenceSettled || !teamDataSettled) return;
-    const presenceCount = presenceState?.dataUpdateCount ?? 0;
-    if (
-      presenceCount <= freshness.presenceCount ||
-      queryClient.isFetching({ queryKey: presenceKey }) > 0 ||
-      queryClient.isFetching({ queryKey: rosterKey }) > 0 ||
-      queryClient.getQueryData(presenceKey) !== agentPresence
-    ) {
-      return;
-    }
-    const expired = new Map<string, TeamFoldOverride>();
-    for (const [teamId, fold] of teamFold) {
-      const override = teamFoldOverrides[teamId];
-      if (override && override.whenActive !== fold.hasActive) expired.set(teamId, override);
-    }
-    if (expired.size === 0) return;
-
-    // A roster whose latest request failed still shows its cached rows; it needs
-    // a successful refresh before an expiry, whatever its earlier update count.
-    if (
-      rosterState?.status === 'error' ||
-      (rosterState?.dataUpdateCount ?? 0) <= freshness.rosterCount
-    ) {
-      if (freshness.rosterRefreshAt !== presenceCount) {
-        freshness.rosterRefreshAt = presenceCount;
-        void queryClient.refetchQueries({ queryKey: rosterKey, exact: true, type: 'active' });
+    function expireOverrides() {
+      const presenceState = presenceQuery?.state;
+      const rosterState = rosterQuery?.state;
+      const countAfter = (state: { dataUpdateCount: number; fetchStatus: string } | undefined) =>
+        (state?.dataUpdateCount ?? 0) + (state?.fetchStatus === 'fetching' ? 1 : 0);
+      const teamData = [
+        projectId,
+        trackId,
+        queryClient.getQueryState(teamsQueryKeys.scoped(projectId, trackId))?.dataUpdateCount ?? 0,
+        ...teams.map(
+          (team) =>
+            `${team.id}:${queryClient.getQueryState(teamsQueryKeys.detail(team.id))?.dataUpdateCount ?? 0}`,
+        ),
+      ].join('|');
+      if (expiryFreshnessRef.current?.teamData !== teamData) {
+        expiryFreshnessRef.current = {
+          teamData,
+          presenceCount: countAfter(presenceState),
+          rosterCount: countAfter(rosterState),
+          rosterRefreshAt: null,
+        };
       }
-      return;
-    }
-    const roster = queryClient.getQueryData<{ items?: AgentOrGuest[] }>(rosterKey)?.items ?? [];
-    const rosterAgents = roster.filter((item) => item.type !== 'guest');
-    if (
-      rosterAgents.length !== agentsById.size ||
-      rosterAgents.some((agent) => !agentsById.has(agent.id))
-    ) {
-      return;
+      const freshness = expiryFreshnessRef.current;
+
+      if (
+        !listReady ||
+        !showTeamsView ||
+        !hasPresenceSnapshot ||
+        !teamDataSettled ||
+        presenceState?.status !== 'success' ||
+        teamQueries.some(
+          (query) => query?.state.status !== 'success' || query.state.fetchStatus !== 'idle',
+        )
+      )
+        return;
+      const presenceCount = presenceState?.dataUpdateCount ?? 0;
+      const projectPresence = queryClient.getQueryData<AgentPresenceMap>(presenceKey);
+      // Fold expiry only uses the scoped agents' online flags from the project snapshot.
+      const matchesLatestPresence =
+        projectPresence &&
+        [...agentsById.keys()].every(
+          (id) => (agentPresence[id]?.online === true) === (projectPresence[id]?.online === true),
+        );
+      if (
+        presenceCount <= freshness.presenceCount ||
+        queryClient.isFetching({ queryKey: presenceKey }) > 0 ||
+        queryClient.isFetching({ queryKey: rosterKey }) > 0 ||
+        !matchesLatestPresence
+      ) {
+        return;
+      }
+      const expired = new Map<string, TeamFoldOverride>();
+      for (const [teamId, fold] of teamFold) {
+        const override = teamFoldOverrides[teamId];
+        if (override && override.whenActive !== fold.hasActive) expired.set(teamId, override);
+      }
+      if (expired.size === 0) return;
+
+      // A roster whose latest request failed still shows its cached rows; it needs
+      // a successful refresh before an expiry, whatever its earlier update count.
+      if (
+        rosterState?.status === 'error' ||
+        (rosterState?.dataUpdateCount ?? 0) <= freshness.rosterCount
+      ) {
+        if (freshness.rosterRefreshAt !== presenceCount) {
+          freshness.rosterRefreshAt = presenceCount;
+          void queryClient.refetchQueries({ queryKey: rosterKey, exact: true, type: 'active' });
+        }
+        return;
+      }
+      const roster = queryClient.getQueryData<{ items?: AgentOrGuest[] }>(rosterKey)?.items ?? [];
+      const rosterAgents = roster.filter((item) => item.type !== 'guest');
+      if (
+        rosterAgents.length !== agentsById.size ||
+        rosterAgents.some((agent) => {
+          const rendered = agentsById.get(agent.id);
+          return !rendered || Boolean(rendered.disabled) !== Boolean(agent.disabled);
+        })
+      ) {
+        return;
+      }
+
+      expired.forEach((_, teamId) => saveTeamFoldOverride(teamId, null));
+      setTeamFoldOverrides((previous) => {
+        const next = { ...previous };
+        expired.forEach((override, teamId) => {
+          if (next[teamId] === override) delete next[teamId];
+        });
+        return next;
+      });
     }
 
-    expired.forEach((_, teamId) => saveTeamFoldOverride(teamId, null));
-    setTeamFoldOverrides((previous) => {
-      const next = { ...previous };
-      expired.forEach((override, teamId) => {
-        if (next[teamId] === override) delete next[teamId];
-      });
-      return next;
+    expireOverrides();
+    // Structurally shared responses still advance freshness without changing the rendered data.
+    return queryCache.subscribe((event) => {
+      if (
+        event.type === 'updated' &&
+        event.action.type === 'success' &&
+        !event.action.manual &&
+        (event.query === presenceQuery || event.query === rosterQuery)
+      ) {
+        expireOverrides();
+      }
     });
   }, [
     agentPresence,
     agentsById,
     listReady,
-    presenceSettled,
+    hasPresenceSnapshot,
     projectId,
     queryClient,
     showTeamsView,
@@ -665,6 +719,7 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
     teamFold,
     teamFoldOverrides,
     teams,
+    trackId,
   ]);
 
   const toggleTeamFold = useCallback((teamId: string, override: TeamFoldOverride) => {
@@ -816,7 +871,7 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
         isTeamLead={options?.isTeamLead ?? false}
         canOverride={agent.type !== 'guest' && Boolean(agent.profileId)}
         onOpenOverrides={(triggerEl) => setOverridesTarget({ agent, isOnline, triggerEl })}
-        canClone={agent.type !== 'guest' && Boolean(onCloneAgent)}
+        canClone={trackId === 'main' && agent.type !== 'guest' && Boolean(onCloneAgent)}
         onClone={
           onCloneAgent
             ? () =>
@@ -850,18 +905,22 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
           agent.type !== 'guest' &&
           agent.disabled !== true &&
           !agent.isProjectOwner &&
+          agent.id !== trackOwnerAgentId &&
           !teamLeadIds.has(agent.id) &&
           Boolean(options?.teamId) &&
           Boolean(onDisableAgent)
         }
         onDisable={onDisableAgent ? () => onDisableAgent(agent) : undefined}
         onEnable={onEnableAgent ? () => onEnableAgent(agent) : undefined}
-        canDelete={options?.canDelete ?? false}
+        canDelete={agent.id !== trackOwnerAgentId && (options?.canDelete ?? false)}
         onDelete={onDeleteAgent ? () => onDeleteAgent(agent) : undefined}
         pendingDelete={pendingDeleteAgentId === agent.id}
         onClick={() => onSelectAgent(agent.id)}
         onRestart={() => onRestartSession(agent.id)}
         onLaunch={() => onLaunchSession(agent.id, { attach: false })}
+        onCreateTrack={
+          trackId === 'main' && agent.isProjectOwner ? trackPicker?.onCreate : undefined
+        }
         onTerminate={() => {
           if (sessionId) {
             onTerminateConfirm(agent.id, sessionId);
@@ -902,52 +961,22 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
       className="flex h-full min-h-0 w-80 shrink-0 flex-col border-r border-border bg-card text-foreground"
       data-testid="chat-sidebar"
     >
-      <div className="border-b border-border/70 bg-muted/20 px-4 py-2">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1">
-            <h2 className="sr-only">Agents</h2>
-            <HelpButton featureId="chat" />
-            <PresetPopover
-              presets={validatedPresets}
-              activePreset={activePreset}
-              applying={applyingPreset}
-              onApply={onApplyPreset}
-              disabled={!hasSelectedProject}
-            />
-          </div>
-          <div className="flex items-center gap-1">
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 border-status-ok/40 bg-status-ok/10 px-2 text-xs text-status-ok hover:border-status-ok hover:bg-accent hover:text-status-ok"
-              onClick={onStartAllAgents}
-              disabled={!presenceReady || offlineAgents.length === 0 || startingAll}
-              title="Launch sessions for all offline agents"
-            >
-              {startingAll ? (
-                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-              ) : (
-                <Play className="mr-1 h-3 w-3" />
-              )}
-              Start{offlineAgents.length > 0 ? ` (${offlineAgents.length})` : ''}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 border-border bg-muted/30 px-2 text-xs text-muted-foreground hover:border-destructive/40 hover:bg-destructive/10 hover:text-destructive"
-              onClick={onTerminateAllConfirm}
-              disabled={!presenceReady || agentsWithSessions.length === 0 || terminatingAll}
-              title="Terminate all running sessions"
-            >
-              {terminatingAll ? (
-                <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-              ) : (
-                <Square className="mr-1 h-3 w-3" />
-              )}
-              Stop{agentsWithSessions.length > 0 ? ` (${agentsWithSessions.length})` : ''}
-            </Button>
-          </div>
-        </div>
+      {/* Cap both track regions at 40% so saved checkout paths cannot hide the roster. */}
+      <div className="max-h-[40%] overflow-y-auto border-b border-border/70 bg-muted/20 px-3 py-2">
+        <h2 className="sr-only">Agents</h2>
+        {projectId && trackPicker && (
+          <ChatTrackPicker
+            {...trackPicker}
+            triggerRef={pickerRef}
+            onlineCount={onlineCount}
+            terminatingAll={terminatingAll}
+            onStop={onTerminateAllConfirm}
+            presets={validatedPresets}
+            activePreset={activePreset}
+            applying={applyingPreset}
+            onApply={onApplyPreset}
+          />
+        )}
       </div>
 
       {/*
@@ -960,7 +989,7 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
         Radix wraps the content in a `display: table` div that grows to its widest
         unbreakable label; `block` keeps it at the viewport width so labels truncate.
       */}
-      <ScrollArea className="-ml-4 flex-1" hideScrollbar viewportClassName="[&>div]:!block">
+      <ScrollArea className="-ml-4 min-h-0 flex-1" hideScrollbar viewportClassName="[&>div]:!block">
         {/* Re-adds the 16px the ScrollArea borrowed, so all content stays put. */}
         <div className="pl-4">
           {/* Agents Section */}
@@ -984,6 +1013,11 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
                   </div>
                 ) : showTeamsView ? (
                   <>
+                    {teamSections.pinnedOwner && (
+                      <div role="list" aria-label="Track owner">
+                        {renderMainAgentRow(teamSections.pinnedOwner, { keyPrefix: 'track-owner' })}
+                      </div>
+                    )}
                     {teamSections.items.map(
                       ({
                         team,
@@ -1000,7 +1034,10 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
                             collapsed: isExpanded,
                             whenActive: fold?.hasActive ?? false,
                           });
-                        const hasExpandable = otherMembers.length > 0;
+                        const visibleMembers = otherMembers.filter(
+                          (agent) => agent !== teamSections.pinnedOwner,
+                        );
+                        const hasExpandable = visibleMembers.length > 0;
                         // Same element in both header variants; with no lead the
                         // dots keep the row order. Only a folded team shows dots: an
                         // unfolded team shows its rows.
@@ -1058,14 +1095,14 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
                                   </div>
                                 )}
                               </div>
-                              {isExpanded && (
+                              {hasExpandable && isExpanded && (
                                 <div
                                   id={`chat-team-group-${team.id}`}
                                   className="space-y-1 bg-muted/10 px-2 py-2"
                                   role="list"
                                   aria-label={`${team.name} agents`}
                                 >
-                                  {teamAgents.map((agent) =>
+                                  {visibleMembers.map((agent) =>
                                     renderMainAgentRow(agent, {
                                       keyPrefix: team.id,
                                       canDelete: Boolean(onDeleteAgent),
@@ -1144,7 +1181,7 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
                                 role="list"
                                 aria-label={`${team.name} members`}
                               >
-                                {otherMembers.map((agent) =>
+                                {visibleMembers.map((agent) =>
                                   renderMainAgentRow(agent, {
                                     keyPrefix: team.id,
                                     canDelete: Boolean(onDeleteAgent),
@@ -1172,9 +1209,11 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
                         </div>
                       </div>
                     )}
-                    {teamSections.items.length === 0 && teamSections.noTeamAgents.length === 0 && (
-                      <p className="text-xs text-muted-foreground">No agents yet.</p>
-                    )}
+                    {teamSections.items.length === 0 &&
+                      teamSections.noTeamAgents.length === 0 &&
+                      !teamSections.pinnedOwner && (
+                        <p className="text-xs text-muted-foreground">No agents yet.</p>
+                      )}
                   </>
                 ) : agents.length === 0 ? (
                   <p className="text-xs text-muted-foreground">No agents yet.</p>
@@ -1243,6 +1282,16 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
           )}
         </div>
       </ScrollArea>
+      {projectId && trackPicker && otherTracks && (
+        <OtherTrackAgents
+          projectId={projectId}
+          tracks={otherTracks}
+          selectedId={trackId}
+          onSelect={trackPicker.onSelect}
+          onCreate={trackPicker.onCreate}
+          pickerRef={pickerRef}
+        />
+      )}
 
       {overridesTarget &&
         (() => {
@@ -1280,4 +1329,10 @@ function ChatSidebarInner({ data, sessionController, adminActions }: ChatSidebar
  * component and its AgentRow subtree skip re-rendering. Referential stability of
  * the bundles is the contract that makes this correct.
  */
-export const ChatSidebar = memo(ChatSidebarInner);
+export const ChatSidebar = memo(function ChatSidebar(props: ChatSidebarProps) {
+  return (
+    <TrackOverlayProvider onOpenChange={props.data.onTrackOverlayOpenChange}>
+      <ChatSidebarInner {...props} />
+    </TrackOverlayProvider>
+  );
+});

@@ -26,13 +26,16 @@ function LinkedRouteProbe() {
   return (
     <p data-testid="linked-probe">
       {`${pathname}${search}`}|{returnState ?? '<none>'}
+      <span data-testid="linked-state">{JSON.stringify(state)}</span>
     </p>
   );
 }
 
 function renderNote(
   noteSource: ExternalTaskSourceSummary = source(),
-  { initialEntry = '/board?st=s1&v=list&pg=2' }: { initialEntry?: string } = {},
+  {
+    initialEntry = '/board?st=s1&v=list&pg=2',
+  }: { initialEntry?: string | { pathname: string; search: string; state: unknown } } = {},
 ) {
   return render(
     <MemoryRouter initialEntries={[initialEntry]}>
@@ -78,6 +81,21 @@ describe('EpicExternalSourceNote', () => {
 
     expect(screen.getByTestId('linked-probe')).toHaveTextContent(
       '/board/jira/linked/epic-1|/board?st=s1&v=list&pg=2',
+    );
+  });
+
+  it('carries the resolved Board view without unrelated history state', () => {
+    const entry = { projectId: 'project-1', board: 'filters' };
+    renderNote(source(), {
+      initialEntry: {
+        pathname: '/board',
+        search: '?v=list',
+        state: { trackEntry: { ...entry, extra: 1 }, other: 2 },
+      },
+    });
+    fireEvent.click(screen.getByRole('link'));
+    expect(screen.getByTestId('linked-state')).toHaveTextContent(
+      JSON.stringify({ boardReturnUrl: '/board?v=list', boardReturnEntry: entry }),
     );
   });
 

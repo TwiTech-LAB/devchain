@@ -12,6 +12,7 @@ import {
   UserCheck,
   UserX,
 } from 'lucide-react';
+import { unread, useTerminalQuestions } from '../terminal/questions/context';
 import { AgentContextBar } from './AgentContextBar';
 import {
   ContextMenu,
@@ -91,6 +92,7 @@ interface AgentRowProps {
   onClick: () => void;
   onRestart: () => Promise<void> | void;
   onLaunch: () => Promise<unknown> | void;
+  onCreateTrack?: () => void;
   onTerminate: () => void;
   onToggleContextTracking: () => void;
 }
@@ -120,7 +122,7 @@ export function AgentIdentity({
 }: AgentIdentityProps) {
   return (
     <div className="min-w-0 flex-1 overflow-hidden text-left">
-      <div className="flex min-w-0 items-baseline gap-1.5 leading-5">
+      <div className="flex h-5 min-w-0 items-baseline gap-1.5 leading-5">
         <span
           className={cn(
             'min-w-0 truncate font-medium text-foreground',
@@ -139,11 +141,12 @@ export function AgentIdentity({
           </span>
         )}
       </div>
-      {currentActivityTitle && (
-        <div className="truncate text-xs text-muted-foreground" title={currentActivityTitle}>
-          {currentActivityTitle}
-        </div>
-      )}
+      <div
+        className="h-4 truncate text-xs text-muted-foreground"
+        title={currentActivityTitle || undefined}
+      >
+        {currentActivityTitle}
+      </div>
     </div>
   );
 }
@@ -197,9 +200,12 @@ export function AgentRow({
   onClick,
   onRestart,
   onLaunch,
+  onCreateTrack,
   onTerminate,
   onToggleContextTracking,
 }: AgentRowProps) {
+  const questions = useTerminalQuestions();
+  const waiting = isOnline && questions?.items.some((q) => q.agentId === agent.id && unread(q));
   const anyBusy = isLaunching || isRestarting;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const setTriggerRef = useCallback<RefCallback<HTMLButtonElement>>(
@@ -291,7 +297,15 @@ export function AgentRow({
                 className="pointer-events-none absolute -right-0.5 top-0 h-1/2 w-0.5 bg-gradient-to-b from-status-warn to-transparent"
               />
             )}
-            {providerIconUri ? (
+            {waiting ? (
+              <span
+                className="shrink-0 text-xs text-status-warn"
+                title="Needs your input"
+                aria-hidden
+              >
+                ◆
+              </span>
+            ) : providerIconUri ? (
               <span
                 className={cn(
                   'flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition-[border-color,background-color,box-shadow] duration-300',
@@ -330,9 +344,7 @@ export function AgentRow({
               configDisplayName={configDisplayName}
               configDisplayTitle={configDisplayTitle}
               isTeamLead={isTeamLead}
-              currentActivityTitle={
-                isOnline && activityState === 'busy' ? currentActivityTitle : null
-              }
+              currentActivityTitle={isOnline ? currentActivityTitle : null}
             />
             {!heldWaitingText && activityBadge && (
               <span className="ml-1 shrink-0">{activityBadge}</span>
@@ -458,6 +470,11 @@ export function AgentRow({
           >
             {isLaunching && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Launch session
+          </ContextMenuItem>
+        )}
+        {onCreateTrack && (
+          <ContextMenuItem onSelect={onCreateTrack} disabled={!hasSelectedProject}>
+            Create track
           </ContextMenuItem>
         )}
         {hasSession && sessionId && (

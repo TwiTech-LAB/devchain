@@ -40,7 +40,6 @@ const envSchema = z.object({
         .filter(Boolean),
     ),
   LOG_LEVEL: z.enum(['silent', 'fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
-  DATABASE_URL: z.string().optional(),
   RUNTIME_TOKEN: z.string().optional(),
   RUNTIME_PORT_FILE: z.string().optional(),
   HOST_IMAGE_URL: z.string().url().optional(),

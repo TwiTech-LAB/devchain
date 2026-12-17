@@ -312,7 +312,8 @@ describe('TerminalIOService lifecycle monitoring', () => {
       async (read) => {
         const unknowns = [
           { ...success, success: false, exitCode: 1 },
-          { ...success, timedOut: true },
+          { ...success, stdout: '1234', timedOut: true },
+          { ...success, exitCode: null, success: false },
           { ...success, stdout: 'invalid' },
           { ...success, stdout: '1234', truncated: true },
           new Error('spawn failed'),

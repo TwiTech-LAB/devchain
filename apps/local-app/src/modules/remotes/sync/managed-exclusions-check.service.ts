@@ -91,6 +91,7 @@ export class ManagedExclusionsCheckService {
     projectId: string,
     remoteId?: string,
     signal?: AbortSignal,
+    removal?: { rootPath: string; candidates?: ReadonlySet<string> },
   ): Promise<ManagedExclusionRow[]> {
     const patterns = this.managed.get(projectId);
     if (!patterns.length) return [];
@@ -109,10 +110,16 @@ export class ManagedExclusionsCheckService {
 
     const deadline = AbortSignal.timeout(120_000);
     const scanSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const { rootPath } = await this.storage.getProject(projectId);
+    const { rootPath } = removal ?? (await this.storage.getProject(projectId));
     const reasons = new Map<string, ManagedExclusionReason>();
     for (const pattern of patterns) {
-      if (!pattern.startsWith('/') || !SyncRelativePathSchema.safeParse(pattern.slice(1)).success)
+      // Retained rows still constrain both ancestors and descendants on a later attempt.
+      if (removal?.candidates && !removal.candidates.has(pattern))
+        reasons.set(pattern, { kind: 'unchecked', cause: 'outside-retry' });
+      else if (
+        !pattern.startsWith('/') ||
+        !SyncRelativePathSchema.safeParse(pattern.slice(1)).success
+      )
         reasons.set(pattern, { kind: 'unchecked', cause: 'invalid-path' });
       // Literal filesystem checks cannot prove coverage of a glob or a rewritten ignore rule.
       else if (/[*?\[\]{}]/.test(pattern) || pattern !== pattern.trim().normalize('NFC'))

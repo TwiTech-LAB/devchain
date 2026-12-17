@@ -384,6 +384,7 @@ export class ScheduledEpicRunnerService
 
       const epicInput: CreateEpicForProjectInput = {
         title,
+        trackId: null,
         description,
         tags: schedule.templateTags,
         statusId: schedule.templateStatusId ?? undefined,

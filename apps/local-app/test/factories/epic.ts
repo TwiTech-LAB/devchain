@@ -4,6 +4,7 @@ export function createMockEpic(overrides: Partial<Epic> = {}): Epic {
   return {
     id: 'epic-test-1',
     projectId: 'project-test-1',
+    trackId: null,
     title: 'Test Epic',
     description: null,
     statusId: 'status-test-1',

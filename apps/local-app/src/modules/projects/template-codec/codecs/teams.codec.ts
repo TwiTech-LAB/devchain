@@ -1,3 +1,4 @@
+import type { TrackScope } from '../../../storage/models/track-scope';
 /**
  * Teams codec — owns the `teams` section.
  *
@@ -63,6 +64,7 @@ type TeamsPlan = { teams: RemappableTeam[]; pruned: boolean };
 export interface TeamsExportService {
   listTeams: (
     projectId: string,
+    scope: TrackScope,
     options?: { limit?: number },
   ) => Promise<{
     items: Array<{
@@ -93,7 +95,7 @@ export async function buildExportTeams(
   teamsService: TeamsExportService,
   storage: AgentProfileStorage & AgentStorage & ProfileProviderConfigStorage,
 ) {
-  const { items: teamList } = await teamsService.listTeams(project.id, ALL_PROJECT_ROWS);
+  const { items: teamList } = await teamsService.listTeams(project.id, 'main', ALL_PROJECT_ROWS);
   const result: Array<{
     name: string;
     description: string | null;
@@ -498,7 +500,9 @@ class TeamsCodec extends PlannedTemplateCodec<TeamsSection, TeamsPlan> {
     // Ordinary imports can reference profiles already in storage. The preserved roster
     // uses the selected profiles created by this import.
     const { storage } = rt;
-    const { items: agents } = yield* sectionResult(storage.listAgents(projectId, ALL_PROJECT_ROWS));
+    const { items: agents } = yield* sectionResult(
+      storage.listAgents(projectId, 'main', ALL_PROJECT_ROWS),
+    );
     const agentNameToId = new Map<string, string>();
     for (const agent of agents) {
       agentNameToId.set(agentNameKey(agent.name), agent.id);

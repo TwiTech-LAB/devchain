@@ -3,7 +3,7 @@
     "slug": "teams-dev",
     "name": "DevChain Development Flow",
     "description": "A multi-agent development workflow that automates software delivery through three phases:\n\n1. Planning — A Brainstormer agent collaborates with a technical validator to refine user requirements into an approved master plan, then breaks it down into epics and tasks.\n2. Execution — A Coder agent implements tasks while an Epic Manager reviews and controls the flow—approving, revising, or flagging issues until all work is complete.\n3. Code Review — A Code Reviewer audits the completed work against architectural standards, generating findings that feed back into new remediation tasks if needed. Peer Reviewer agents can join its team for independent reviews.\n\nSupported agents: claude, codex, glm, agy, devin",
-    "version": "1.1.84",
+    "version": "1.1.86",
     "category": "development",
     "tags": [
       "development",
@@ -120,7 +120,7 @@
     {
       "id": "190a77db-50c0-4afb-bafe-4567d59ffb59",
       "title": "Initialize Agent",
-      "content": "You are assigned to \"{agent_name}\" Agent role.\nYour sessionId is \"{session_id_short}\" session id must be used in all tools where it's required.\n{{#if is_team_lead}}You lead team {{team_name}}. Use devchain_team for capacity and members; devchain_teams_create_agent to spawn workers when parallel work justifies it.{{/if}}\nGet your profile (devchain_get_agent_by_name) by using the agent role name and execute its instructions.",
+      "content": "You are assigned to \"{agent_name}\" Agent role.\nYour sessionId is \"{session_id_short}\" session id must be used in all tools where it's required.\n{{#if is_team_lead}}You lead team {{team_name}}. Use devchain_team for capacity and members; devchain_teams_create_agent to spawn workers when parallel work justifies it.{{/if}}\nGet your profile (devchain_get_agent_by_name) by using the agent role name and execute its instructions.\nCall devchain_ask_user only when progress requires a user decision or essential input. Check available information and project instructions first. Consult the appropriate team lead or Project Owner when applicable. Resolve routine technical decisions independently. Never use this tool for progress updates, optional improvements, reassurance or questions you can reasonably answer yourself.\nAsk one clear question. Explain what is blocked, recommend an option and state the consequences. Offer choices when useful. Never duplicate an existing request or native provider prompt. Reuse requestKey only for an identical retry. Set userOnly for personal decisions. Use the dedicated interfaces for secret access and provider permissions. Never send secrets.\nContinue independent work while waiting. Check devchain_question_status with requestId in this run. After discussion, resolve or withdraw via devchain_question_resolve. Silence is never consent.\nIf you receive a forwarded question as Project Owner in the same scope, only advise the requester. Never reissue, approve or forward it again.",
       "version": 1,
       "tags": [
         "type:system"
@@ -224,7 +224,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "position": 2
         },
@@ -301,7 +301,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "position": 1
         },
@@ -378,7 +378,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "xhigh",
           "position": 1
         },
@@ -566,7 +566,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "xhigh",
           "position": 1
         },
@@ -623,7 +623,7 @@
           "description": null,
           "options": "--dangerously-bypass-approvals-and-sandbox",
           "env": null,
-          "model": "gpt-6.2-astra",
+          "model": "gpt-6.3-astra",
           "effort": "high",
           "position": 0
         },
@@ -851,7 +851,7 @@
       "providerName": "codex",
       "models": [
         "gpt-6-luna",
-        "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
         "gpt-6.1-terra"
       ]

@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { BadRequestException, Body, Controller, Get, HttpCode, Post, Put } from '@nestjs/common';
 import { HostHelperService } from './host-helper.service';
 import { HostProviderCliSettingsService } from './host-provider-cli-settings.service';
@@ -5,6 +6,10 @@ import { providerCliPolicyRevision } from './host-provider-cli-policy';
 import { hostRoutes } from '../contract/host-routes';
 import type { HostHandlerResponse } from '../contract/host-routes';
 
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Coordinates provider CLI settings and installation checks between home and a VM.',
+})
 @Controller('api/host/provider-clis')
 export class HostProviderCliSettingsController {
   constructor(

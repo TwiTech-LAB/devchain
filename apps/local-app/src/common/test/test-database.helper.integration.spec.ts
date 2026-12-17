@@ -1,4 +1,5 @@
-import { readFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import { eq } from 'drizzle-orm';
 import { pairedDeviceWorkspaceGrants, settings } from '../../modules/storage/db/schema';
@@ -6,6 +7,39 @@ import { createTestDatabase } from './test-database.helper';
 
 // Real SQLite is the cheapest layer that verifies serialized schema and connection behavior.
 describe('createTestDatabase', () => {
+  it('isolates file databases and preserves rows across a restart', () => {
+    const root = mkdtempSync(join(tmpdir(), 'test-database-'));
+    const path = join(root, 'home.db');
+    const home = createTestDatabase(path);
+    try {
+      home.db
+        .insert(settings)
+        .values({
+          id: 'fixture',
+          key: 'fixture',
+          value: 'home',
+          createdAt: '2026-01-01',
+          updatedAt: '2026-01-01',
+        })
+        .run();
+      home.sqlite.close();
+      for (const file of [join(root, 'host.db'), path]) {
+        const { sqlite } = createTestDatabase(file);
+        try {
+          expect(sqlite.pragma('journal_mode', { simple: true })).toBe('wal');
+          expect(sqlite.pragma('foreign_keys', { simple: true })).toBe(1);
+          const row = sqlite.prepare("SELECT id FROM settings WHERE key = 'fixture'").pluck();
+          expect(row.get()).toBe(file === path ? 'fixture' : undefined);
+        } finally {
+          sqlite.close();
+        }
+      }
+    } finally {
+      if (home.sqlite.open) home.sqlite.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('isolates writes from other clones and the cached snapshot', () => {
     const first = createTestDatabase();
     const second = createTestDatabase();

@@ -109,6 +109,8 @@ export interface UnifiedMetrics {
 
 export interface UnifiedSession {
   id: string;
+  /** Internal presence title at this revision. Null clears it, absent uses the latest tool. */
+  activityTitle?: string | null;
   providerName: string;
   filePath: string;
   messages: UnifiedMessage[];

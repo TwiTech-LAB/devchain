@@ -57,6 +57,19 @@ describe('TunnelKeypairService', () => {
     expect(await reloaded.getOrCreate()).toEqual(generated);
   });
 
+  it('reads the persisted instance ID without creating a keypair', async () => {
+    expect(service.getInstanceId()).toBeNull();
+    expect(storedRows).toEqual({});
+
+    await service.getOrCreate();
+    expect(service.getInstanceId()).toBeNull();
+    const instanceId = 'c347e143-abaf-4b13-bd33-fbc65649a0e3';
+    await service.setInstanceId(instanceId);
+
+    const reloaded = new TunnelKeypairService({} as any);
+    expect(reloaded.getInstanceId()).toBe(instanceId);
+  });
+
   it('should return existing keypair on getOrCreate second call', async () => {
     const first = await service.getOrCreate();
     const second = await service.getOrCreate();

@@ -178,6 +178,7 @@ export class HooksService {
       toolUseId: data.toolUseId,
       questions,
     });
+    if (!entry) return { ok: true, handled: false, data: {} };
 
     try {
       await this.events.publish('claude.hooks.ask_user_question.pending', {

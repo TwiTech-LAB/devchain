@@ -21,7 +21,8 @@ import { CodexSessionReaderAdapter } from '../adapters/codex-session-reader.adap
 import { readFileHead } from '../adapters/utils/file-search.util';
 import type { ClaudeHooksSessionStartedEventPayload } from '../../events/catalog/claude.hooks.session.started';
 import type { SessionStartedEventPayload } from '../../events/catalog/session.started';
-import { createMockProvider } from '../../../../test/factories';
+import { createMockAgent, createMockProvider } from '../../../../test/factories';
+import { createMockTrack, createMockTrackWorktree } from '../../../../test/factories/track';
 
 jest.mock('../adapters/utils/file-search.util', () => ({
   readFileHead: jest.fn(),
@@ -29,6 +30,8 @@ jest.mock('../adapters/utils/file-search.util', () => ({
 
 jest.mock('node:fs/promises', () => ({
   realpath: jest.fn(),
+  lstat: jest.fn(),
+  readFile: jest.fn(),
 }));
 
 // Real Codex metadata parser, reused so the shared adapter mock extracts
@@ -79,7 +82,15 @@ function createMockDb() {
 }
 
 function createMockStorage(): jest.Mocked<
-  Pick<StorageService, 'getAgent' | 'getProfileProviderConfig' | 'getProvider' | 'getProject'>
+  Pick<
+    StorageService,
+    | 'getAgent'
+    | 'getProfileProviderConfig'
+    | 'getProvider'
+    | 'getProject'
+    | 'getTrack'
+    | 'listWorktrees'
+  >
 > {
   return {
     getAgent: jest.fn().mockResolvedValue({
@@ -113,6 +124,8 @@ function createMockStorage(): jest.Mocked<
       rootPath: '/home/user/my-project',
       isTemplate: false,
     }),
+    getTrack: jest.fn(),
+    listWorktrees: jest.fn(),
   };
 }
 
@@ -1368,50 +1381,84 @@ describe('TranscriptPersistenceListener', () => {
       }
     });
 
-    it('should disambiguate Codex agents in different project roots by realpath cwd', async () => {
-      mockStorage.getProvider.mockResolvedValue(
-        createMockProvider({
-          id: 'provider-1',
-          name: 'codex',
-          binPath: null,
-        }),
-      );
-      mockGetStartedAt.mockReturnValue({ started_at: '2026-02-25T10:00:00.000Z' });
-      const files = [
-        makeFileInfo({
-          filePath: '/tmp/wrong-project.jsonl',
-          providerName: 'codex',
-        }),
-        makeFileInfo({
-          filePath: '/tmp/right-project.jsonl',
-          providerName: 'codex',
-        }),
-      ];
-      mockAdapter.discoverSessionFile.mockResolvedValue(files);
-      mockReadFileHead.mockImplementation(async (filePath: string) =>
-        filePath === '/tmp/wrong-project.jsonl'
-          ? codexSessionMetaContent({
-              providerSessionId: 'codex-wrong',
-              timestamp: '2026-02-25T10:00:01.000Z',
-              cwd: '/home/user/other-project',
-            })
-          : codexSessionMetaContent({
-              providerSessionId: 'codex-right',
-              timestamp: '2026-02-25T10:00:02.000Z',
-              cwd: '/home/user/my-project',
+    it.each(['Main', 'track'] as const)(
+      'picks the Codex transcript whose cwd matches the %s agent',
+      async (scope) => {
+        const projectRoot = '/home/user/my-project';
+        const checkout = scope === 'Main' ? projectRoot : '/home/user/track-checkout';
+        if (scope === 'track') {
+          const gitFile = path.join(checkout, '.git');
+          const admin = '/home/user/repo/.git/worktrees/track';
+          jest.mocked(fsPromises.lstat).mockImplementation(
+            async (file) =>
+              ({
+                isDirectory: () => file === checkout,
+                isFile: () => file === gitFile || file === path.join(admin, 'gitdir'),
+              }) as Awaited<ReturnType<typeof fsPromises.lstat>>,
+          );
+          jest
+            .mocked(fsPromises.readFile)
+            .mockResolvedValueOnce(`gitdir: ${admin}\n`)
+            .mockResolvedValueOnce(`${gitFile}\n`);
+          const track = createMockTrack({ projectId: 'project-1' });
+          mockStorage.getAgent.mockResolvedValue(
+            createMockAgent({
+              id: 'agent-1',
+              projectId: track.projectId,
+              providerConfigId: 'config-1',
+              trackId: track.id,
             }),
-      );
+          );
+          mockStorage.getTrack.mockResolvedValue(track);
+          mockStorage.listWorktrees.mockResolvedValue([createMockTrackWorktree(track, checkout)]);
+        }
+        mockStorage.getProvider.mockResolvedValue(
+          createMockProvider({
+            id: 'provider-1',
+            name: 'codex',
+            binPath: null,
+          }),
+        );
+        mockGetStartedAt.mockReturnValue({ started_at: '2026-02-25T10:00:00.000Z' });
+        const files = [
+          makeFileInfo({
+            filePath: '/tmp/wrong-project.jsonl',
+            providerName: 'codex',
+          }),
+          makeFileInfo({
+            filePath: '/tmp/right-project.jsonl',
+            providerName: 'codex',
+          }),
+        ];
+        mockAdapter.discoverSessionFile.mockResolvedValue(files);
+        mockReadFileHead.mockImplementation(async (filePath: string) =>
+          filePath === '/tmp/wrong-project.jsonl'
+            ? codexSessionMetaContent({
+                providerSessionId: 'codex-wrong',
+                timestamp: '2026-02-25T10:00:01.000Z',
+                cwd: scope === 'Main' ? '/home/user/other-project' : projectRoot,
+              })
+            : codexSessionMetaContent({
+                providerSessionId: 'codex-right',
+                timestamp: '2026-02-25T10:00:02.000Z',
+                cwd: checkout,
+              }),
+        );
 
-      const promise = listener.handleSessionStarted(sessionStartedPayload);
-      await jest.advanceTimersByTimeAsync(0);
-      await promise;
+        const promise = listener.handleSessionStarted(sessionStartedPayload);
+        await jest.advanceTimersByTimeAsync(0);
+        await promise;
 
-      expect(mockValidator.validateShape).toHaveBeenCalledWith('/tmp/right-project.jsonl', 'codex');
-      expect(mockValidator.validateShape).not.toHaveBeenCalledWith(
-        '/tmp/wrong-project.jsonl',
-        'codex',
-      );
-    });
+        expect(mockValidator.validateShape).toHaveBeenCalledWith(
+          '/tmp/right-project.jsonl',
+          'codex',
+        );
+        expect(mockValidator.validateShape).not.toHaveBeenCalledWith(
+          '/tmp/wrong-project.jsonl',
+          'codex',
+        );
+      },
+    );
 
     it('should not metadata-match partially flushed Codex candidates without providerSessionId', async () => {
       mockStorage.getProvider.mockResolvedValue(

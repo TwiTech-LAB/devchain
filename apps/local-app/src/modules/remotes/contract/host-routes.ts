@@ -1,5 +1,17 @@
-import { HostWorktreesSchema, LaneAdmissionSchema } from '../../worktrees/host-worktrees.dto';
+import { OperatorVmPermissionSchema, OperatorVmProgressSchema } from '@devchain/shared';
+import {
+  HostWorktreesSchema,
+  LaneAdmissionSchema,
+  MaterializedTrackCheckoutsSchema,
+  TrackReleaseRefusalSchema,
+} from '../../worktrees/host-worktrees.dto';
 import { z } from 'zod';
+import { OperatorKeyIdentitySchema } from '../../settings/operator-helper-settings';
+import {
+  OperatorPublicLastConnectionSchema,
+  OperatorPublicSettingsDigestSchema,
+  OperatorPublicSettingsSchema,
+} from '../../settings/operator-public-settings';
 import {
   GIT_CHECKPOINT_CONTENT_TYPE,
   GitCoordinatorRecordSchema,
@@ -99,6 +111,8 @@ export const REPLICA_TIMEOUT_MS = 120_000;
 export const RUNTIME_TIMEOUT_MS = 5_000;
 // Path inspection, ownership changes and skill-source uploads read or write many files.
 const BULK_TIMEOUT_MS = 60_000;
+// VM admission can take 90 seconds before the first checkout is inspected.
+const TRACK_HANDOFF_TIMEOUT_MS = 180_000;
 // Claim installs DevChain and provider CLIs before answering. If the bootstrap
 // loses its response, the operation checks /api/runtime to learn the outcome.
 const CLAIM_TIMEOUT_MS = 45 * 60_000;
@@ -232,6 +246,60 @@ export const HostProviderUsageSettingsStatusSchema = z
   .object({ appliedRevision: z.string().nullable() })
   .strict();
 export type HostProviderUsageSettingsStatus = z.infer<typeof HostProviderUsageSettingsStatusSchema>;
+
+export const HostOperatorPublicSettingsSchema = z
+  .object({
+    revision: OperatorPublicSettingsDigestSchema,
+    settings: OperatorPublicSettingsSchema,
+    progress: OperatorVmProgressSchema.nullable().optional(),
+    permission: OperatorVmPermissionSchema.nullable().optional(),
+  })
+  .strict()
+  .or(
+    z
+      .object({
+        revision: OperatorPublicSettingsDigestSchema,
+        expectedProgressDigest: OperatorPublicSettingsDigestSchema,
+        progress: z.null(),
+      })
+      .strict(),
+  )
+  .or(
+    z
+      .object({
+        revision: OperatorPublicSettingsDigestSchema,
+        expectedPermissionDigest: OperatorPublicSettingsDigestSchema.nullable(),
+        permission: OperatorVmPermissionSchema.nullable(),
+      })
+      .strict(),
+  );
+export type HostOperatorPublicSettings = z.infer<typeof HostOperatorPublicSettingsSchema>;
+
+export const HostOperatorPublicSettingsStatusSchema = z
+  .object({
+    permissions: z
+      .object({ v: z.literal(1), digest: OperatorPublicSettingsDigestSchema.nullable() })
+      .strict()
+      .optional(),
+    appliedRevision: z.string().nullable(),
+    version: z.string().nullable(),
+    cloudInstanceId: z.string().nullable(),
+    lastConnection: OperatorPublicLastConnectionSchema,
+    progress: z
+      .object({
+        v: z.literal(2),
+        digest: OperatorPublicSettingsDigestSchema.nullable(),
+        homeInstanceId: z.string().uuid().optional(),
+      })
+      .strict()
+      .optional(),
+    kid: OperatorKeyIdentitySchema.shape.kid.optional(),
+    publicKey: OperatorKeyIdentitySchema.shape.publicKey.optional(),
+  })
+  .strict();
+export type HostOperatorPublicSettingsStatus = z.infer<
+  typeof HostOperatorPublicSettingsStatusSchema
+>;
 
 /** Home's provider settings. Carries env values: never log it or put it in an error. */
 export const HostProviderSettingsSchema = z
@@ -406,6 +474,20 @@ export const hostRoutes = {
     path: (params: ProjectParams) => `${projectPath(params)}/worktrees`,
     timeoutMs: BULK_TIMEOUT_MS,
     statuses: { 200: HostWorktreesSchema },
+  },
+  releaseTrackCheckouts: {
+    method: 'POST',
+    path: (params: ProjectParams) => `${projectPath(params)}/worktrees/release-tracks`,
+    body: GitFenceSchema.strict(),
+    timeoutMs: TRACK_HANDOFF_TIMEOUT_MS,
+    statuses: { 204: 'none', 409: TrackReleaseRefusalSchema },
+  },
+  materializeTrackCheckouts: {
+    method: 'POST',
+    path: (params: ProjectParams) => `${projectPath(params)}/worktrees/materialize-tracks`,
+    body: GitFenceSchema.extend({ recover: z.boolean().optional() }).strict(),
+    timeoutMs: TRACK_HANDOFF_TIMEOUT_MS,
+    statuses: { 200: MaterializedTrackCheckoutsSchema },
   },
   laneAdmission: {
     method: 'POST',
@@ -784,6 +866,22 @@ export const hostRoutes = {
     method: 'PUT',
     path: fixed('/api/host/provider-usage-settings'),
     body: HostProviderUsageSettingsSchema,
+    timeoutMs: SETTINGS_TIMEOUT_MS,
+    statuses: { 202: RevisionAckSchema },
+  },
+  getOperatorPublicSettingsStatus: {
+    method: 'GET',
+    path: ({ progress, permissions }: { progress?: 2; permissions?: 1 }) =>
+      '/api/host/operator-public-settings/status' +
+      (progress === 2 ? '?progress=2' : '') +
+      (permissions === 1 ? (progress === 2 ? '&' : '?') + 'permissions=1' : ''),
+    timeoutMs: SETTINGS_TIMEOUT_MS,
+    statuses: { 200: HostOperatorPublicSettingsStatusSchema },
+  },
+  putOperatorPublicSettings: {
+    method: 'PUT',
+    path: fixed('/api/host/operator-public-settings'),
+    body: HostOperatorPublicSettingsSchema,
     timeoutMs: SETTINGS_TIMEOUT_MS,
     statuses: { 202: RevisionAckSchema },
   },

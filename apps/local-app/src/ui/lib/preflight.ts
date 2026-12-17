@@ -1,4 +1,4 @@
-import { HOME_BACKEND, apiFetch } from '@/ui/lib/api-transport';
+import { HOME_BACKEND, apiFetch, type FetchFn } from '@/ui/lib/api-transport';
 
 export type PreflightStatus = 'pass' | 'fail' | 'warn';
 
@@ -36,15 +36,27 @@ export interface PreflightResult {
   timestamp: string;
 }
 
+export interface ProjectPreflightScope {
+  projectId: string;
+  trackId?: string;
+  fetchFn: FetchFn;
+}
+
 export async function fetchPreflightChecks(
   projectPath?: string,
-  opts?: { includeAllProviders?: boolean },
+  opts?: { includeAllProviders?: boolean; project?: ProjectPreflightScope },
 ): Promise<PreflightResult> {
   const params = new URLSearchParams();
-  if (projectPath) params.set('projectPath', projectPath);
+  if (opts?.project) {
+    params.set('projectId', opts.project.projectId);
+    if (opts.project.trackId) params.set('trackId', opts.project.trackId);
+  } else if (projectPath) params.set('projectPath', projectPath);
   if (opts?.includeAllProviders === true) params.set('all', '1');
   const query = params.size > 0 ? `?${params.toString()}` : '';
-  const res = await apiFetch(`/api/preflight${query}`, undefined, { backend: HOME_BACKEND });
+  const url = `/api/preflight${query}`;
+  const res = opts?.project
+    ? await opts.project.fetchFn(url)
+    : await apiFetch(url, undefined, { backend: HOME_BACKEND });
   if (!res.ok) {
     throw new Error('Failed to fetch preflight checks');
   }

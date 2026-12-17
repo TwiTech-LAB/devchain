@@ -28,6 +28,7 @@ pnpm dev
 | `apps/local-app`                         | The DevChain app: NestJS API, React UI, MCP server, and their tests |
 | `packages/shared`                        | Code and schemas that more than one package uses                    |
 | `packages/proxmox-client`                | Client for Proxmox VM providers                                     |
+| `packages/operator-helper`               | Encrypted Operator MCP helper and its installer                     |
 | `apps/host-bootstrap`, `apps/host-image` | Installer and image inputs for remote VM hosts                      |
 | `scripts`                                | The `devchain` CLI, build helpers, and template tooling             |
 
@@ -40,7 +41,7 @@ pnpm dev
 | Lint                         | `pnpm lint`                                                       |
 | Format                       | `pnpm format`                                                     |
 | Tests                        | `pnpm test`                                                       |
-| One test file                | `pnpm --filter local-app test -- --runTestsByPath <path-to-spec>` |
+| One test file                | `pnpm --filter local-app test --runTestsByPath <path-to-spec>`    |
 
 ## Before you share a change
 

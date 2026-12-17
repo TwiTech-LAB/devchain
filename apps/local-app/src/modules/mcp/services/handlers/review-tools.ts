@@ -20,10 +20,24 @@ import {
 } from '../../dtos/mcp.dto';
 import type { ReviewToolContext } from './review-context';
 import { ServiceUnavailableError } from '../../../../common/errors/service-unavailable.error';
-import { resolveSessionContext, getActorFromContext } from '../utils/session-context-helpers';
+import {
+  resolveSessionContext,
+  getActorFromContext,
+  inSessionTrack,
+} from '../utils/session-context-helpers';
 import { resolveAgentNames } from '../utils/agent-name-resolver';
 import { requireProject } from '../utils/require-project';
 import { SuggestionApplicationError } from '../../../reviews/services/review-suggestion-applier.service';
+
+async function reviewTrackName(ctx: ReviewToolContext, trackId: string | null) {
+  if (!trackId) return null;
+  try {
+    return (await ctx.storage.getTrack(trackId)).name;
+  } catch (error) {
+    if (error instanceof NotFoundError) return null;
+    throw error;
+  }
+}
 
 export async function handleListReviews(
   ctx: ReviewToolContext,
@@ -44,8 +58,16 @@ export async function handleListReviews(
       offset: validated.offset ?? 0,
     });
 
+    const trackIds = new Set(result.items.map((review) => review.trackId));
+    const trackNames = new Map(
+      await Promise.all(
+        [...trackIds].map(async (id) => [id, await reviewTrackName(ctx, id)] as const),
+      ),
+    );
     const reviews: ReviewSummary[] = result.items.map((review) => ({
       id: review.id,
+      trackId: review.trackId,
+      trackName: trackNames.get(review.trackId) ?? null,
       title: review.title,
       description: review.description,
       status: review.status,
@@ -148,6 +170,8 @@ export async function handleGetReview(
     const response: GetReviewResponse = {
       review: {
         id: reviewWithFiles.id,
+        trackId: reviewWithFiles.trackId,
+        trackName: await reviewTrackName(ctx, reviewWithFiles.trackId),
         title: reviewWithFiles.title,
         description: reviewWithFiles.description,
         status: reviewWithFiles.status,
@@ -428,6 +452,14 @@ export async function handleApplySuggestion(
       commentId: validated.commentId,
       projectId: project.id,
       projectRootPath: project.rootPath,
+      assertReviewScope: async (review) => {
+        if (inSessionTrack(review, projectResult.sessionContext)) return;
+        const scope = (await reviewTrackName(ctx, review.trackId)) ?? review.trackId ?? 'Main';
+        throw new SuggestionApplicationError(
+          'REVIEW_NOT_IN_SCOPE',
+          `This review belongs to ${scope}. Ask an agent in ${scope} to apply the suggestion.`,
+        );
+      },
       version: validated.version,
     });
 

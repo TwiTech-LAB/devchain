@@ -19,6 +19,7 @@ import { readSettingValue, writeSettingValue } from '../../settings/local/projec
 import type { CreateWorktree } from '../models/domain.models';
 import { ProjectWriteGate } from '../write-gate/project-write-gate';
 import { LocalStorageService } from './local-storage.service';
+import { createTrackInput } from '../../../../test/factories/track';
 
 const migrationsFolder = join(__dirname, '../../../../drizzle');
 
@@ -72,6 +73,7 @@ describe('LocalStorageService worktrees', () => {
       ...data,
       id: expect.stringMatching(/^[0-9a-f-]{36}$/),
       epicId: null,
+      trackId: null,
       createdByAgentId: null,
       createdAt: expect.any(String),
       updatedAt: expect.any(String),
@@ -86,6 +88,20 @@ describe('LocalStorageService worktrees', () => {
     expect(await storage.getWorktreeByName(await createProject('other'), 'Storage')).toBeNull();
     expect(await storage.getWorktreeByName(projectId, 'missing')).toBeNull();
     await expect(storage.getWorktree(randomUUID())).rejects.toThrow(NotFoundError);
+  });
+
+  it('allows one local checkout per track and clears its link when the track is removed', async () => {
+    const track = await storage.createTrack(
+      createTrackInput(projectId, 'feature', { name: 'Feature' }),
+    );
+    const row = await storage.createWorktree(lane('feature', { trackId: track.id }));
+    expect(await storage.findTrackWorktreeByPath(row.path)).toEqual(row);
+    await expect(
+      storage.createWorktree(lane('other-checkout', { trackId: track.id })),
+    ).rejects.toThrow('UNIQUE constraint failed');
+    await storage.deleteTrack(track.id);
+    expect(await storage.getWorktree(row.id)).toEqual({ ...row, trackId: null });
+    expect(await storage.findTrackWorktreeByPath(row.path)).toBeNull();
   });
 
   it('enforces case-insensitive name uniqueness in both the API and the database', async () => {
@@ -218,6 +234,18 @@ describe('LocalStorageService worktrees', () => {
     expect(database.sqlite.pragma('foreign_key_check')).toEqual([]);
   });
 
+  it('refuses a lane linked to an epic in another project', async () => {
+    const other = await storage.createEpicForProject(await createProject('other'), {
+      title: 'Other',
+    });
+    await expect(
+      storage.createWorktree(lane('linked', { epicId: other.id })),
+    ).rejects.toMatchObject({
+      code: 'WORKTREE_INVALID_EPIC',
+    });
+    expect(await storage.listWorktrees(projectId)).toEqual([]);
+  });
+
   it('rejects nonexistent project references and invalid creator types at the database boundary', async () => {
     await expect(
       storage.createWorktree(lane('missing-project', { projectId: randomUUID() })),
@@ -239,6 +267,9 @@ describe('LocalStorageService worktrees', () => {
       ProjectFrozenError,
     );
     await expect(storage.deleteWorktree(row.id)).rejects.toThrow(ProjectFrozenError);
+    await expect(storage.deleteReleasedTrackWorktree(projectId, row.id)).rejects.toThrow(
+      NotFoundError,
+    );
     expect(await storage.listWorktrees(projectId)).toEqual([row]);
     expect(await storage.getWorktree(row.id)).toEqual(row);
   });

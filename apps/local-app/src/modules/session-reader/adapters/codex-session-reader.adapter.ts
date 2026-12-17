@@ -190,6 +190,7 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
       nextByteOffset: result.bytesRead,
       messageCount: result.messages.length,
       entries: result.messages,
+      activityTitle: result.endTokenSnapshot.activity?.title ?? null,
       metrics: result.metrics,
       warnings: result.warnings,
     };
@@ -209,6 +210,8 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
         nextByteOffset: byteOffset,
         messageCount: 0,
         entries: [],
+        activityTitle:
+          (options.continuationState as TokenSnapshot | undefined)?.activity?.title ?? null,
         continuationState: options.continuationState,
       };
     }
@@ -230,6 +233,7 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
       nextByteOffset: result.bytesRead,
       messageCount: result.messages.length,
       entries: result.messages,
+      activityTitle: result.endTokenSnapshot.activity?.title ?? null,
       metrics: result.metrics,
       warnings: result.warnings,
       continuationState: result.endTokenSnapshot,
@@ -283,6 +287,7 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
       providerName: this.providerName,
       filePath,
       messages: result.messages,
+      activityTitle: result.endTokenSnapshot.activity?.title ?? null,
       metrics: result.metrics,
       isOngoing: result.metrics.isOngoing,
       warnings: result.warnings,
@@ -306,6 +311,8 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
         lastMessageTimestamp: result.lastMessageTimestamp,
         visibleContextTokens: result.visibleContextTokensMerge,
         messageCount: result.metrics.messageCount,
+        recentSteps: result.recentSteps,
+        activityTitle: result.endTokenSnapshot.activity?.title ?? null,
         continuationState: result.endTokenSnapshot,
       },
     };

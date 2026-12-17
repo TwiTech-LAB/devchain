@@ -1,3 +1,4 @@
+import { RoutineCapacityBusy, type VmRead } from './remote-routine-scheduler.service';
 import type { FolderSyncStatus } from '../../file-sync/file-sync.dto';
 import type { SyncPathFacts, SyncPathInspection } from '../../file-sync/sync-path-inspection.dto';
 import { FileSyncFailuresService } from './file-sync-failures.service';
@@ -100,6 +101,19 @@ function setup() {
 }
 
 describe('FileSyncFailuresService', () => {
+  it.each([1, 2])(
+    'propagates capacity denial at VM read %i through partial-result handling',
+    async (deniedAt) => {
+      const s = setup();
+      let n = 0;
+      const read: VmRead = async (request) => {
+        if (++n === deniedAt) throw new RoutineCapacityBusy();
+        return request();
+      };
+      await expect(s.service.failed('p', read)).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    },
+  );
+
   it('classifies unique persistent failures per side with VM ignore authority and tracked-file copy commands', async () => {
     const s = setup();
     const result = await s.service.failed('p');
@@ -143,7 +157,7 @@ describe('FileSyncFailuresService', () => {
     expect(s.inspector.inspect).toHaveBeenCalledTimes(1);
   });
 
-  it.each([false, true])(
+  it.each([false, true, 'deferred'] as const)(
     'checks rules and literals on both sides and disables exclusions when checks fail=%s',
     async (unavailable) => {
       const s = setup();
@@ -169,6 +183,15 @@ describe('FileSyncFailuresService', () => {
         if (unavailable && request.patterns) throw new Error('VM disappeared');
         return checked(owner, request.patterns ?? []);
       });
+      if (unavailable === 'deferred') {
+        let n = 0;
+        const read: VmRead = async (request) => {
+          if (++n === 3) throw new RoutineCapacityBusy();
+          return request();
+        };
+        await expect(s.service.failed('p', read)).rejects.toBeInstanceOf(RoutineCapacityBusy);
+        return;
+      }
       const result = await s.service.failed('p');
       expect(result.groups.map((group) => group.patterns)).toEqual(
         unavailable ? [[], []] : [['(?d)*.egg-info']],

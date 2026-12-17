@@ -1,3 +1,4 @@
+import { TrackQuerySchema, trackScopeFromQuery } from '../../storage/models/track-query';
 import {
   Controller,
   Get,
@@ -11,6 +12,7 @@ import {
   BadRequestException,
   NotFoundException,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
 import { STORAGE_SERVICE, type AgentStorage } from '../../storage/interfaces/storage.interface';
@@ -61,6 +63,14 @@ const UpdateTeamSchema = z.object({
     .optional(),
 });
 
+const CreateTeamAgentSchema = z
+  .object({
+    providerConfigId: z.string().uuid(),
+    name: z.string().trim().min(1),
+    description: z.string().optional(),
+  })
+  .strict();
+
 /** Member with resolved agent name and lead flag */
 export interface TeamMemberResponse {
   agentId: string;
@@ -95,23 +105,42 @@ export class TeamsController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'teams.list',
+    summary: 'List the teams in a project.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({
+      projectId: z.string().min(1),
+      limit: z.string().optional(),
+      offset: z.string().optional(),
+      track: TrackQuerySchema,
+    }),
+  })
   async listTeams(
     @Query('projectId') projectId: string,
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
+    @Query('track') track?: string,
   ) {
     logger.info({ projectId }, 'GET /api/teams');
     if (!projectId) {
       throw new BadRequestException('projectId query parameter required');
     }
 
-    return this.teamsService.listTeams(projectId, {
+    return this.teamsService.listTeams(projectId, trackScopeFromQuery(track), {
       limit: limit ? parseInt(limit, 10) : undefined,
       offset: offset ? parseInt(offset, 10) : undefined,
     });
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'teams.get',
+    summary: 'Get team membership and the allowed profiles and provider configs.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getTeam(@Param('id') id: string): Promise<TeamDetailResponse> {
     logger.info({ id }, 'GET /api/teams/:id');
 
@@ -153,6 +182,13 @@ export class TeamsController {
   }
 
   @Post()
+  @ApiContract({
+    id: 'teams.create',
+    summary: 'Create a project team and set its membership and permissions.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateTeamSchema,
+  })
   async createTeam(@Body() body: unknown) {
     logger.info('POST /api/teams');
     const data = CreateTeamSchema.parse(body);
@@ -160,6 +196,13 @@ export class TeamsController {
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'teams.update',
+    summary: 'Update a team, its membership, or its permissions.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateTeamSchema,
+  })
   async updateTeam(@Param('id') id: string, @Body() body: unknown) {
     logger.info({ id }, 'PUT /api/teams/:id');
     const data = UpdateTeamSchema.parse(body);
@@ -167,16 +210,16 @@ export class TeamsController {
   }
 
   @Post(':teamId/agents')
+  @ApiContract({
+    id: 'teams.create-agent',
+    summary: 'Create a team agent using an allowed provider config.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateTeamAgentSchema,
+  })
   async createTeamAgent(@Param('teamId') teamId: string, @Body() body: unknown) {
     logger.info({ teamId }, 'POST /api/teams/:teamId/agents');
-    const schema = z
-      .object({
-        providerConfigId: z.string().uuid(),
-        name: z.string().trim().min(1),
-        description: z.string().optional(),
-      })
-      .strict();
-    const data = schema.parse(body);
+    const data = CreateTeamAgentSchema.parse(body);
 
     const team = await this.teamsService.getTeam(teamId);
     if (!team) {
@@ -197,6 +240,12 @@ export class TeamsController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'teams.delete',
+    summary: 'Disband a team.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteTeam(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/teams/:id');
     await this.teamsService.disbandTeam(id);

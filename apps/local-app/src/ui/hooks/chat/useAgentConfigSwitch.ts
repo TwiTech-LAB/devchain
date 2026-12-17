@@ -105,6 +105,8 @@ export function useAgentConfigSwitch({
     },
   });
 
+  const { mutateAsync: updateAgentConfig } = updateAgentConfigMutation;
+
   // Handle switching provider config for an agent (returns a promise so the
   // Overrides dialog can await success/failure)
   const handleSwitchConfig = useCallback(
@@ -114,13 +116,13 @@ export function useAgentConfigSwitch({
       modelOverride?: string | null,
       effortOverride?: string | null,
     ) =>
-      updateAgentConfigMutation.mutateAsync({
+      updateAgentConfig({
         agentId,
         providerConfigId,
         modelOverride,
         effortOverride,
       }),
-    [updateAgentConfigMutation],
+    [updateAgentConfig],
   );
 
   // Build updating config agent IDs record for ChatSidebar

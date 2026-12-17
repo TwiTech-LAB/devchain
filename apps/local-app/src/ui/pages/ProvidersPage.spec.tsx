@@ -76,6 +76,11 @@ async function openTab(name: string | RegExp) {
   await userEvent.click(screen.getByRole('tab', { name }));
 }
 
+async function openAddProviderDialog() {
+  await screen.findByRole('tab', { name: /^Providers/, selected: true });
+  fireEvent.click(screen.getAllByRole('button', { name: 'Add Provider' })[0]);
+}
+
 function createQueryClient() {
   return new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -100,13 +105,7 @@ describe('ProvidersPage - Provider Type presets and command previews', () => {
   it('updates binPath defaults when provider type changes', async () => {
     renderWithQuery(<ProvidersPage />);
 
-    // Ensure initial query completes and page renders
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    // Open dialog
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
 
     // Open type select and choose Codex (disambiguate duplicates in Radix portal)
     fireEvent.click(screen.getByLabelText('Provider Type'));
@@ -136,10 +135,7 @@ describe('ProvidersPage - Provider Type presets and command previews', () => {
     ['Devin CLI', 'devin'],
   ])('uses the %s default binary path', async (label, binPath) => {
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
     fireEvent.click(screen.getByLabelText('Provider Type'));
     const options = await screen.findAllByText(label);
     fireEvent.click(options[options.length - 1]);
@@ -369,11 +365,7 @@ describe('ProvidersPage - autoCompactThreshold display and edit', () => {
   it('shows threshold input in create dialog when Claude type is selected', async () => {
     setupFetch([]);
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
 
     // Default type is Codex - threshold should not show
     expect(screen.queryByLabelText('Default Threshold (%)')).not.toBeInTheDocument();
@@ -392,11 +384,7 @@ describe('ProvidersPage - autoCompactThreshold display and edit', () => {
   it('sends explicit null when Add-Claude launch settings are cleared', async () => {
     setupFetch([]);
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
     fireEvent.click(screen.getByLabelText('Provider Type'));
     const claudeOptions = await screen.findAllByText('Claude');
     fireEvent.click(claudeOptions[claudeOptions.length - 1]);
@@ -456,11 +444,7 @@ describe('ProvidersPage - autoCompactThreshold display and edit', () => {
   ])('blocks %s launch settings before mutation', async (_label, value) => {
     setupFetch([]);
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
     fireEvent.click(screen.getByLabelText('Provider Type'));
     const claudeOptions = await screen.findAllByText('Claude');
     fireEvent.click(claudeOptions[claudeOptions.length - 1]);
@@ -563,11 +547,7 @@ describe('ProvidersPage - autoCompactThreshold display and edit', () => {
   it('includes autoCompactThreshold in Claude CREATE payload when value is set', async () => {
     setupFetch([]);
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
 
     // Switch to Claude
     fireEvent.click(screen.getByLabelText('Provider Type'));
@@ -597,11 +577,7 @@ describe('ProvidersPage - autoCompactThreshold display and edit', () => {
   it('omits autoCompactThreshold from Claude CREATE payload when value is empty', async () => {
     setupFetch([]);
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
 
     // Switch to Claude
     fireEvent.click(screen.getByLabelText('Provider Type'));
@@ -626,11 +602,7 @@ describe('ProvidersPage - autoCompactThreshold display and edit', () => {
   it('non-Claude CREATE never sends autoCompactThreshold even if previously typed while Claude was selected', async () => {
     setupFetch([]);
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
 
     // Switch to Claude and enter a threshold
     fireEvent.click(screen.getByLabelText('Provider Type'));
@@ -696,11 +668,7 @@ describe('ProvidersPage - autoCompactThreshold display and edit', () => {
     );
 
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
 
     // Switch to Claude and set a valid threshold (backend will reject it)
     fireEvent.click(screen.getByLabelText('Provider Type'));
@@ -878,11 +846,7 @@ describe('ProvidersPage - provider type select disabled in edit mode', () => {
   it('enables type select when adding a new provider', async () => {
     setupFetch([]);
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
 
     const trigger = screen.getByLabelText('Provider Type');
     expect(trigger).not.toHaveAttribute('data-disabled');
@@ -1338,11 +1302,7 @@ describe('ProvidersPage - create provider auto-propagation', () => {
 
     renderWithQuery(<ProvidersPage />);
 
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
     await waitFor(() =>
       expect(screen.getByText('Add Provider', { selector: 'h2' })).toBeInTheDocument(),
     );
@@ -1417,9 +1377,7 @@ describe('ProvidersPage - Rescan', () => {
     const invalidateSpy = jest.spyOn(qc, 'invalidateQueries');
     renderWithQuery(<ProvidersPage />, qc);
 
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
+    await screen.findByRole('tab', { name: /^Providers/, selected: true });
 
     fireEvent.click(screen.getByRole('button', { name: /rescan/i }));
 
@@ -1471,9 +1429,7 @@ describe('ProvidersPage - Rescan', () => {
       jest.fn();
 
     renderWithQuery(<ProvidersPage />);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
+    await screen.findByRole('tab', { name: /^Providers/, selected: true });
 
     fireEvent.click(screen.getByRole('button', { name: /rescan/i }));
 
@@ -1741,11 +1697,7 @@ describe('ProvidersPage - CRUD mutations invalidate preflight query', () => {
     const qc = createQueryClient();
     const invalidateSpy = jest.spyOn(qc, 'invalidateQueries');
     renderWithQuery(<ProvidersPage />, qc);
-    await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Providers' })).toBeInTheDocument(),
-    );
-
-    fireEvent.click(screen.getAllByText('Add Provider')[0]);
+    await openAddProviderDialog();
     await waitFor(() =>
       expect(screen.getByText('Add Provider', { selector: 'h2' })).toBeInTheDocument(),
     );

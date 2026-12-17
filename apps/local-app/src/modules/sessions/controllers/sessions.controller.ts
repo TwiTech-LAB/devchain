@@ -1,3 +1,4 @@
+import { operatorExecution, operatorProjectFilter } from '../../../common/http/operator-request';
 import {
   Controller,
   Post,
@@ -9,9 +10,9 @@ import {
   Query,
   BadRequestException,
   ConflictException,
-  ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { ApiContract, ApiExcluded } from '../../../common/http/api-contract';
 import { z } from 'zod';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { SessionsService } from '../services/sessions.service';
@@ -59,6 +60,16 @@ const MessagesQuerySchema = z.object({
       if (isNaN(num) || num < 1) return 100;
       return Math.min(num, 500); // Max 500
     }),
+});
+
+const MessagesWireQuerySchema = MessagesQuerySchema.extend({
+  status: z
+    .string()
+    .refine((value) => MessagesQuerySchema.shape.status.safeParse(value.toLowerCase()).success)
+    .describe(
+      `Case-insensitive status: ${MessagesQuerySchema.shape.status.unwrap().options.join(', ')}`,
+    )
+    .optional(),
 });
 
 /** Query params for GET /pools */
@@ -146,6 +157,13 @@ export class SessionsController {
    * Launch a new session
    */
   @Post('launch')
+  @ApiContract({
+    id: 'sessions.launch',
+    summary: 'Launch a session for an agent in a project.',
+    effect: 'write',
+    routing: 'project',
+    body: LaunchSessionSchema,
+  })
   async launchSession(@Body() body: unknown): Promise<SessionDetailDto> {
     logger.info('POST /api/sessions/launch');
     const data = LaunchSessionSchema.parse(body);
@@ -156,6 +174,13 @@ export class SessionsController {
    * Rename a session.
    */
   @Patch(':id')
+  @ApiContract({
+    id: 'sessions.rename',
+    summary: 'Rename a session or clear its custom name.',
+    effect: 'write',
+    routing: 'project',
+    body: RenameSessionSchema,
+  })
   async renameSession(@Param('id') id: string, @Body() body: unknown): Promise<SessionDto> {
     logger.info({ sessionId: id }, 'PATCH /api/sessions/:id');
 
@@ -178,6 +203,13 @@ export class SessionsController {
    * MUST be declared before DELETE ':id' to avoid route shadowing.
    */
   @Delete(':id/record')
+  @ApiContract({
+    id: 'sessions.delete-record',
+    summary: 'Delete a stopped or failed session history record.',
+    effect: 'destructive',
+    routing: 'project',
+    query: DeleteRecordQuerySchema,
+  })
   async deleteSessionRecord(
     @Param('id') id: string,
     @Query('projectId') projectId?: string,
@@ -207,6 +239,13 @@ export class SessionsController {
    * by then; without it, follows the owner.
    */
   @Delete(':id')
+  @ApiContract({
+    id: 'sessions.terminate',
+    summary: 'Stop an active session.',
+    effect: 'destructive',
+    routing: 'project',
+    query: TerminateSessionQuerySchema,
+  })
   async terminateSession(
     @Param('id') id: string,
     @Query('expectedAgentId') expectedAgentId?: string,
@@ -228,11 +267,25 @@ export class SessionsController {
    * List all active sessions
    */
   @Get()
+  @ApiContract({
+    id: 'sessions.list',
+    summary: 'List active sessions on an instance, optionally for a single project.',
+    effect: 'read',
+    routing: 'instance',
+    query: ProjectIdQuerySchema,
+  })
   async listActiveSessions(@Query('projectId') projectId?: string): Promise<SessionDto[]> {
     logger.info({ projectId }, 'GET /api/sessions');
 
     try {
       const query = ProjectIdQuerySchema.parse({ projectId });
+      const scope = operatorExecution('sessions.list')?.filter;
+      if (scope)
+        return (
+          await Promise.all(
+            scope.projectIds.map((id) => this.sessionsService.listActiveSessions(id)),
+          )
+        ).flat();
       return this.sessionsService.listActiveSessions(query.projectId);
     } catch (error) {
       if (error instanceof z.ZodError) {
@@ -246,6 +299,13 @@ export class SessionsController {
    * Get agent presence (online status and session ID)
    */
   @Get('agents/presence')
+  @ApiContract({
+    id: 'sessions.get-agent-presence',
+    summary: 'Get agent presence and current activity, optionally for a single project.',
+    effect: 'read',
+    routing: 'instance',
+    query: ProjectIdQuerySchema,
+  })
   async getAgentPresence(
     @Query('projectId') projectId?: string,
   ): Promise<AgentPresenceResponseDto> {
@@ -253,11 +313,16 @@ export class SessionsController {
 
     try {
       const query = ProjectIdQuerySchema.parse({ projectId });
-      const presenceMap = await this.sessionsService.getAgentPresence(query.projectId);
+      const scope = operatorExecution('sessions.get-agent-presence')?.filter;
+      const presenceMaps = scope
+        ? await Promise.all(scope.projectIds.map((id) => this.sessionsService.getAgentPresence(id)))
+        : [await this.sessionsService.getAgentPresence(query.projectId)];
       const response: AgentPresenceResponseDto = {};
 
-      for (const [agentId, presence] of presenceMap.entries()) {
-        response[agentId] = presence;
+      for (const presenceMap of presenceMaps) {
+        for (const [agentId, presence] of presenceMap) {
+          response[agentId] = presence;
+        }
       }
 
       return response;
@@ -276,6 +341,13 @@ export class SessionsController {
    * Use GET /messages/:id for full message content
    */
   @Get('messages')
+  @ApiContract({
+    id: 'sessions.list-messages',
+    summary: 'List recent message delivery log previews with filters.',
+    effect: 'read',
+    routing: 'instance',
+    query: MessagesWireQuerySchema,
+  })
   getMessages(
     @Query('projectId') projectId?: string,
     @Query('agentId') agentId?: string,
@@ -295,13 +367,15 @@ export class SessionsController {
       });
 
       // Get all messages matching filters (without limit) to get total count
-      const allMessages = this.messagePoolService.getMessageLog({
+      const scope = operatorExecution('sessions.list-messages');
+      const messagesForQuery = this.messagePoolService.getMessageLog({
         projectId: query.projectId,
         agentId: query.agentId,
         status: query.status,
         source: query.source,
       });
 
+      const allMessages = scope ? messagesForQuery.filter(scope.messageFilter()) : messagesForQuery;
       // Apply limit for response
       const limitedMessages = allMessages.slice(0, query.limit);
 
@@ -344,6 +418,12 @@ export class SessionsController {
    * Get a single message by ID with full content
    */
   @Get('messages/:id')
+  @ApiContract({
+    id: 'sessions.get-message',
+    summary: 'Get the full log entry for a message by ID.',
+    effect: 'read',
+    routing: 'project',
+  })
   getMessage(@Param('id') id: string): MessageDetailResponse {
     logger.info({ messageId: id }, 'GET /api/sessions/messages/:id');
 
@@ -367,13 +447,23 @@ export class SessionsController {
    * Shows pending messages per agent with previews
    */
   @Get('pools')
+  @ApiContract({
+    id: 'sessions.list-pools',
+    summary: 'List queued-message details on an instance, optionally for a single project.',
+    effect: 'read',
+    routing: 'instance',
+    query: PoolsQuerySchema,
+  })
   getPools(@Query('projectId') projectId?: string): PoolsResponse {
     logger.info({ projectId }, 'GET /api/sessions/pools');
 
     try {
       const query = PoolsQuerySchema.parse({ projectId });
+      const allowed = operatorProjectFilter('sessions.list-pools');
       const pools = this.messagePoolService.getPoolDetails(query.projectId);
-      return { pools };
+      return {
+        pools: allowed ? pools.filter((item) => allowed.has(item.projectId)) : pools,
+      };
     } catch (error) {
       if (error instanceof z.ZodError) {
         throw new BadRequestException(error.errors.map((e) => e.message).join(', '));
@@ -383,6 +473,10 @@ export class SessionsController {
   }
 
   @Post('pools/:agentId/release-human-hold')
+  @ApiExcluded({
+    reason: 'human-only',
+    note: 'Releases held messages after a person confirms their terminal draft is clear.',
+  })
   async releaseHumanHold(
     @Param('agentId') agentId: string,
     @Body() body: unknown,
@@ -411,6 +505,10 @@ export class SessionsController {
   }
 
   @Post('pools/:agentId/force-deferred')
+  @ApiExcluded({
+    reason: 'human-only',
+    note: 'Forces delivery after a person confirms the exact session and message batch.',
+  })
   async forceDeferred(
     @Param('agentId') agentId: string,
     @Body() body: unknown,
@@ -445,6 +543,13 @@ export class SessionsController {
    * MUST remain declared before @Get(':id') — NestJS evaluates routes in declaration order.
    */
   @Get('agents/:agentId/history')
+  @ApiContract({
+    id: 'sessions.list-agent-history',
+    summary: 'List paginated stopped and failed sessions for an agent or its family.',
+    effect: 'read',
+    routing: 'project',
+    query: AgentSessionPageQuerySchema,
+  })
   async getAgentSessionHistory(
     @Param('agentId') agentId: string,
     @Query('projectId') projectId?: string,
@@ -467,14 +572,18 @@ export class SessionsController {
       if (error instanceof z.ZodError) {
         throw new BadRequestException(error.errors.map((e) => e.message).join(', '));
       }
-      if (error instanceof ForbiddenException) {
-        throw error;
-      }
       throw error;
     }
   }
 
   @Get('agents/:agentId/tree')
+  @ApiContract({
+    id: 'sessions.get-agent-tree',
+    summary: 'List session roots, descendants, and save point availability for an agent.',
+    effect: 'read',
+    routing: 'project',
+    query: AgentSessionPageQuerySchema,
+  })
   @ApiOperation({ summary: 'List session tree roots and their descendants for an agent' })
   @ApiResponse({
     status: 200,
@@ -494,6 +603,13 @@ export class SessionsController {
   }
 
   @Post(':id/save-points')
+  @ApiContract({
+    id: 'sessions.create-save-point',
+    summary: 'Save a copy of a live session conversation.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateSessionSavePointSchema,
+  })
   @ApiOperation({ summary: 'Save a copy of a live session conversation' })
   @ApiResponse({ status: 201, description: 'New save point tree node' })
   @ApiResponse({ status: 409, description: 'Session or provider does not permit a save point' })
@@ -509,6 +625,13 @@ export class SessionsController {
   }
 
   @Post(':savePointId/start')
+  @ApiContract({
+    id: 'sessions.fork',
+    summary: 'Start a new session copied from a session or save point.',
+    effect: 'write',
+    routing: 'project',
+    body: StartFromSavePointSchema,
+  })
   @ApiOperation({ summary: 'Fork a session or a save point into a new session' })
   @ApiResponse({ status: 201, description: 'The new running session' })
   @ApiResponse({ status: 409, description: 'Fork source, agent, or running session conflict' })
@@ -525,6 +648,13 @@ export class SessionsController {
 
   /** MUST remain declared before @Get(':id') — NestJS evaluates routes in declaration order. */
   @Post(':id/rollback')
+  @ApiContract({
+    id: 'sessions.rollback',
+    summary: 'Restart a session at a save point on the same session record.',
+    effect: 'destructive',
+    routing: 'project',
+    body: RollbackSessionSchema,
+  })
   @ApiOperation({ summary: 'Restart a session at one of its save points on the same row' })
   @ApiResponse({ status: 201, description: 'The rolled-back running session' })
   @ApiResponse({ status: 409, description: 'Save point, session, or running session conflict' })
@@ -541,6 +671,13 @@ export class SessionsController {
    * MUST remain declared before @Get(':id') — NestJS evaluates routes in declaration order.
    */
   @Post(':id/restore')
+  @ApiContract({
+    id: 'sessions.restore',
+    summary: 'Restore a stopped or failed session.',
+    effect: 'write',
+    routing: 'project',
+    body: RestoreSessionSchema,
+  })
   @ApiOperation({ summary: 'Restore a stopped or failed session' })
   @ApiResponse({ status: 201, description: 'The restored running session' })
   @ApiResponse({ status: 409, description: 'Restore target or running session conflict' })
@@ -565,6 +702,12 @@ export class SessionsController {
    * Get session by ID
    */
   @Get(':id')
+  @ApiContract({
+    id: 'sessions.get',
+    summary: 'Get a session by ID.',
+    effect: 'read',
+    routing: 'project',
+  })
   getSession(@Param('id') id: string): SessionDto | null {
     logger.info({ sessionId: id }, 'GET /api/sessions/:id');
     return this.sessionsService.getSession(id);

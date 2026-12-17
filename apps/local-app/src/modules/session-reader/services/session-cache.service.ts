@@ -768,6 +768,9 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
             warnings: this.mergeWarnings(cached.session.warnings, acceptedResult.warnings),
           };
         }
+        if (acceptedResult.activityTitle !== undefined) {
+          session.activityTitle = acceptedResult.activityTitle;
+        }
         lastOffset = acceptedResult.nextByteOffset;
       }
     } else {

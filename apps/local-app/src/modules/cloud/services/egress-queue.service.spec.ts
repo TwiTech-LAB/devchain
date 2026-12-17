@@ -165,6 +165,54 @@ describe('EgressQueueService', () => {
     });
   });
 
+  describe('originating account', () => {
+    function fetchAuthorizations(): string[] {
+      return (global.fetch as jest.Mock).mock.calls.map(
+        ([, init]) => (init as { headers: Record<string, string> }).headers.Authorization,
+      );
+    }
+
+    it('retries under a refreshed token of the same account', async () => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+      queue.enqueue(makePayload());
+
+      await internals.drainOnce();
+      cloudSession.getAccessToken.mockReturnValue('refreshed-token');
+      internals.queue[0].nextAttemptAt = 0;
+      await internals.drainOnce();
+
+      expect(queue.length).toBe(0);
+      expect(fetchAuthorizations()).toEqual(['Bearer mock-token', 'Bearer refreshed-token']);
+    });
+
+    it('drops a queued retry after a switch to another account and sends the next account its own entry', async () => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockRejectedValueOnce(new TypeError('fetch failed'))
+        .mockResolvedValue(new Response('{}', { status: 200 }));
+      queue.enqueue(makePayload('evt-a'));
+      await internals.drainOnce();
+
+      cloudSession.getAccessToken.mockReturnValue('token-b');
+      cloudSession.getStatus.mockReturnValue({ connected: true, userId: 'user-2' } as never);
+      queue.enqueue({ ...makePayload('evt-b'), forwardingUserId: 'user-2' });
+      internals.queue[0].nextAttemptAt = 0;
+      await internals.drainOnce();
+      await internals.drainOnce();
+
+      expect(queue.length).toBe(0);
+      expect(fetchAuthorizations()).toEqual(['Bearer mock-token', 'Bearer token-b']);
+      const sent = JSON.parse(
+        ((global.fetch as jest.Mock).mock.calls[1][1] as { body: string }).body,
+      ) as IngestPayload;
+      expect(sent.sourceEventId).toBe('evt-b');
+      expect(broadcaster.broadcastEvent).not.toHaveBeenCalled();
+    });
+  });
+
   describe('bounded 10-minute retry window', () => {
     it('retries transient failures with capped exponential backoff', async () => {
       jest.spyOn(global, 'fetch').mockResolvedValue(new Response('{}', { status: 503 }));

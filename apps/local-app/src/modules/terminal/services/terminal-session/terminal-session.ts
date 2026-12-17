@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { TerminalFrameStream } from './terminal-frame-stream';
 import { normalizeLineEndings, stripFinalLineEnding } from '../../utils/normalize-line-endings';
 import { createMeaningfulOutputPredicate } from '../../utils/terminal-activity';
@@ -38,6 +39,8 @@ const ACTIVITY_SUPPRESSION_MS = 750;
 export const MAX_HISTORY_IN_FLIGHT_BYTES = 1024 * 1024;
 
 export class TerminalSession {
+  // A restore can retain both the session ID and the replay epoch.
+  readonly lifetimeId = randomUUID();
   readonly sessionId: string;
   readonly tmuxSessionName: string;
   readonly stream: TerminalFrameStream;

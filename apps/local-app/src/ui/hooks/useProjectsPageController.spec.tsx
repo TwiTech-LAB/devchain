@@ -1,3 +1,4 @@
+import { SessionApiError } from '@/ui/lib/http-json';
 import React from 'react';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -1094,6 +1095,70 @@ describe('useProjectsPageController semantic presentation', () => {
       exists: false,
       checked: true,
     });
+  });
+
+  it('restores the project and confirms only the latest checkout report until the dialog closes', async () => {
+    const reports = ['first', 'second', 'third'].map((name) => ({
+      discardToken: name,
+      checkouts: [
+        {
+          name,
+          kind: 'track',
+          state: 'work',
+          path: '/repo/' + name,
+          files: [],
+          differingEnvFiles: [],
+          reason: 'Unsaved work',
+          localWork: [{ path: 'lib', reason: 'Submodule lib has no remote.', identity: name }],
+        },
+      ],
+    }));
+    reports.splice(2, 0, { discardToken: 'empty', checkouts: [] });
+    let attempt = 0;
+    const api = new InMemoryProjectsPageApi({
+      projects: { items: [project('one')] },
+      overrides: {
+        deleteProject: () => {
+          const details = reports[attempt++];
+          if (details)
+            throw new SessionApiError('Review checkouts', 409, {
+              code: 'PROJECT_CHECKOUTS_NOT_CLEAN',
+              details,
+              statusCode: 409,
+              message: 'Review checkouts',
+              path: '/api/projects/one',
+              timestamp: '',
+            });
+        },
+      },
+    });
+    const { result, queryClient } = renderController(api);
+    const [row] = await readyRows(result);
+    act(() => row.requestDelete());
+    for (const report of reports) {
+      act(() => result.current.dialogs.delete.confirm());
+      await waitFor(() => expect(result.current.dialogs.delete.refusal).toEqual(report));
+      expect(result.current.dialogs.delete.open).toBe(true);
+      expect(
+        queryClient.getQueryData<ProjectsQueryData>(projectsQueryKeys.list())?.items,
+      ).toHaveLength(1);
+    }
+    expect(mockToast).not.toHaveBeenCalled();
+    act(() => result.current.dialogs.delete.onOpenChange(false));
+    act(() => row.requestDelete());
+    expect(result.current.dialogs.delete.refusal).toBeUndefined();
+    act(() => result.current.dialogs.delete.confirm());
+    await waitFor(() => expect(result.current.dialogs.delete.open).toBe(false));
+    expect(api.calls.deleteProject).toEqual([
+      ['one'],
+      ['one', 'first'],
+      ['one', 'second'],
+      ['one'],
+      ['one'],
+    ]);
+    expect(mockToast).toHaveBeenCalledWith(
+      expect.objectContaining({ description: 'Project deleted successfully' }),
+    );
   });
 
   it('rolls delete back, closes confirmation, and reports the current error', async () => {

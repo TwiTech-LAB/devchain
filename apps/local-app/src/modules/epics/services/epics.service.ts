@@ -1,3 +1,4 @@
+import { trackScopeFor } from '../../storage/models/track-scope';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import {
@@ -5,12 +6,15 @@ import {
   type StorageService,
   type CreateEpicForProjectInput,
   type ListOptions,
+  type EpicListOptions,
   type ListResult,
   type EpicAgentCascadeUpdateResult,
+  type EpicGroupTransfer,
   type EpicExternalTaskChange,
   type EpicExternalTaskOutcome,
   type AgentStorage,
   type EpicStorage,
+  type SubEpicStatusCounts,
   type GuestStorage,
   type ProjectStorage,
   type StatusStorage,
@@ -126,6 +130,8 @@ export interface EpicOperationContext {
   actor?: { type: 'agent' | 'guest'; id: string } | null;
   /** Trusted agent-name snapshot captured at the operation boundary. */
   creatorAgentName?: string;
+  /** Main is null. An omitted track leaves REST operations unscoped. */
+  trackId?: string | null;
 }
 
 export interface UpdateEpicOutcome {
@@ -599,7 +605,7 @@ export class EpicsService {
     statusId?: string;
     parentId?: string;
     type?: 'active' | 'archived' | 'all';
-    options?: ListOptions;
+    options?: EpicListOptions;
   }): Promise<ListResult<Epic>> {
     const { projectId, statusId, parentId, type = 'active', options = {} } = params;
 
@@ -624,6 +630,13 @@ export class EpicsService {
 
   async listSubEpics(parentId: string, options: ListOptions = {}): Promise<ListResult<Epic>> {
     return this.storage.listSubEpics(parentId, options);
+  }
+
+  async countSubEpicsByStatusBatch(
+    projectId: string,
+    parentIds: string[],
+  ): Promise<SubEpicStatusCounts[]> {
+    return this.storage.countSubEpicsByStatusBatch(projectId, parentIds);
   }
 
   async countSubEpicsByStatus(parentId: string): Promise<Record<string, number>> {
@@ -660,7 +673,15 @@ export class EpicsService {
     let agentId = epicInput.agentId;
     let agentName: string | undefined;
     if (!agentId && epicInput.agentName?.trim()) {
-      const agent = await this.storage.getAgentByName(projectId, epicInput.agentName);
+      const trackId =
+        epicInput.trackId === undefined && epicInput.parentId
+          ? (await this.storage.getEpic(epicInput.parentId)).trackId
+          : epicInput.trackId;
+      const agent = await this.storage.getAgentByName(
+        projectId,
+        epicInput.agentName,
+        trackScopeFor(trackId),
+      );
       agentId = agent.id;
       agentName = agent.name;
     }
@@ -705,6 +726,7 @@ export class EpicsService {
         return this.storage.createEpicInTransaction(
           {
             projectId,
+            trackId: createInput.trackId,
             title: createInput.title,
             description: createInput.description ?? null,
             statusId,
@@ -718,7 +740,7 @@ export class EpicsService {
           (created) => (prepared = this.prepareEpicCreatedEvent(created, context, names)),
           (created) => {
             if (relationList.length > 0) {
-              relationWorkspaceId = this.attachEpicRelations(created.id, relationList, context);
+              relationWorkspaceId = this.attachEpicRelations(created, relationList, context);
             }
             if (externalTaskLink) {
               this.storage.setEpicExternalTaskLinkInTransaction(
@@ -790,7 +812,7 @@ export class EpicsService {
    * a create-specific route conflict instead of a displacement confirmation.
    */
   private attachEpicRelations(
-    createdEpicId: string,
+    created: Epic,
     relationList: EpicRelationInputOperation[],
     context?: EpicOperationContext,
   ): string {
@@ -802,8 +824,9 @@ export class EpicsService {
       try {
         target = resolveEpicRelationTargetSync(
           this.storage,
-          createdEpicId,
+          created.id,
           relationInput.relatedEpicId,
+          context?.actor ? trackScopeFor(created.trackId) : undefined,
         );
       } catch (error) {
         throw this.indexRelationError(error, index);
@@ -826,7 +849,7 @@ export class EpicsService {
       try {
         const result = this.storage.setEpicRelationInTransaction(
           {
-            epicId: createdEpicId,
+            epicId: created.id,
             relatedEpicId: resolved.id,
             type: relationList[resolved.index].relation,
             createdBy: context?.actor?.type === 'agent' ? 'agent' : 'user',
@@ -849,7 +872,7 @@ export class EpicsService {
           throw new RelationRouteConflictError(
             resolved.index,
             conflictingRelationIndex,
-            currentEffect ?? { sourceEpicId: createdEpicId, targetEpicId: resolved.id },
+            currentEffect ?? { sourceEpicId: created.id, targetEpicId: resolved.id },
           );
         }
         throw this.indexRelationError(error, resolved.index);
@@ -866,6 +889,17 @@ export class EpicsService {
       return new IndexedRelationError(index, error);
     }
     return error;
+  }
+
+  /** A caller that is bound to a track sees only the epics of that track. */
+  private assertInContextTrack(
+    epic: Pick<Epic, 'trackId'>,
+    id: string,
+    context?: EpicOperationContext,
+  ): void {
+    if (context?.trackId !== undefined && epic.trackId !== context.trackId) {
+      throw new NotFoundError('Epic', id);
+    }
   }
 
   async updateEpic(
@@ -894,6 +928,7 @@ export class EpicsService {
     externalTask?: EpicExternalTaskOutcome;
   }> {
     const before = await this.storage.getEpic(id);
+    this.assertInContextTrack(before, id, context);
     // Admit before emitting epic change-name lookup warnings.
     this.gate.assertWritable(before.projectId);
 
@@ -962,6 +997,7 @@ export class EpicsService {
     let prepared: PreparedEvent<'epic.updated'> | null = null;
     let preparedLink: PreparedEvent<'epic.external_link.changed'> | null = null;
     const eventFactory = (current: Epic, previous: Epic, linkOutcome?: EpicExternalTaskOutcome) => {
+      this.assertInContextTrack(previous, id, context);
       const changes = this.buildEpicChanges(previous, current, updateData, changeNames);
       if (linkOutcome) {
         const key = this.projectExternalTaskSourceSummary(linkOutcome.link).remoteKey;
@@ -983,17 +1019,7 @@ export class EpicsService {
       if (Object.keys(changes).length === 0 && !tagsChanged) {
         return null;
       }
-      prepared = this.eventsService.prepareCommitted('epic.updated', {
-        epicId: current.id,
-        projectId: current.projectId,
-        parentId: current.parentId ?? null,
-        version: current.version,
-        epicTitle: current.title,
-        projectName,
-        actor: context?.actor ?? null,
-        recipientIds: this.buildAgentRecipientIds(changes.agentId?.current, context?.actor),
-        changes,
-      });
+      prepared = this.prepareEpicUpdated(current, changes, projectName, context?.actor);
       return prepared;
     };
 
@@ -1138,6 +1164,22 @@ export class EpicsService {
         ...(externalTask ? { externalTask } : {}),
       },
     };
+  }
+
+  async transferEpicGroup(transfer: EpicGroupTransfer): Promise<Epic[]> {
+    const events: PreparedEvent<'epic.updated'>[] = [];
+    const moved = await this.storage.transferEpicGroup(
+      transfer,
+      (projectId) => this.settingsService.getAutoCleanStatusIds(projectId),
+      (current, previous, names) => {
+        const changes = this.buildEpicChanges(previous, current, undefined, names);
+        const event = this.prepareEpicUpdated(current, changes, names.projectName);
+        events.push(event);
+        return event;
+      },
+    );
+    this.afterEpicCommit({ events });
+    return moved;
   }
 
   async bulkUpdateEpics(
@@ -1294,10 +1336,12 @@ export class EpicsService {
     const prepared: Array<PreparedEvent<'epic.deleted'>> = [];
     let workspaceId: string | null = null;
     await this.storage.deleteEpic(id, (deleted, currentWorkspaceId) => {
+      this.assertInContextTrack(deleted, id, context);
       workspaceId = currentWorkspaceId;
       const event = this.eventsService.prepareCommitted('epic.deleted', {
         epicId: deleted.id,
         projectId: deleted.projectId,
+        trackId: deleted.trackId ?? null,
         title: deleted.title,
         parentId: deleted.parentId ?? null,
         actor: context?.actor ?? null,
@@ -1337,25 +1381,29 @@ export class EpicsService {
       });
     }
 
-    // Resolve author name from agent or guest storage
-    let authorName: string;
     if (authorType === 'agent') {
       const agent = await this.storage.getAgent(authorId);
-      authorName = agent.name;
-    } else {
-      const guest = await this.storage.getGuest(authorId);
-      authorName = guest.name;
+      const trackId = agent.trackId ?? null;
+      if ((epic.trackId ?? null) !== trackId) throw new NotFoundError('Epic', epicId);
+      return this.addExactAgentEpicComment(
+        epicId,
+        projectId,
+        storedContent,
+        authorId,
+        agent.name,
+        trackId,
+      );
     }
+    if (epic.trackId != null) throw new NotFoundError('Epic', epicId);
+    const { name: authorName } = await this.storage.getGuest(authorId);
 
-    if (authorType === 'agent') {
-      return this.addExactAgentEpicComment(epicId, projectId, storedContent, authorId, authorName);
-    }
-
-    const comment = await this.storage.createEpicComment({
-      epicId,
-      authorName,
-      content: storedContent,
-    });
+    const comment = await this.storage.createEpicComment(
+      { epicId, authorName, content: storedContent },
+      (_stored, committedEpic) => {
+        this.assertInContextTrack(committedEpic, epicId, { trackId: null });
+        return null;
+      },
+    );
 
     // Publish epic.comment.created event (best-effort)
     try {
@@ -1371,6 +1419,7 @@ export class EpicsService {
         commentId: comment.id,
         epicId,
         projectId,
+        trackId: epic.trackId ?? null,
         parentId: epic.parentId ?? null,
         authorName,
         content: comment.content,
@@ -1399,6 +1448,7 @@ export class EpicsService {
     content: string,
     agentId: string,
     authorName: string,
+    trackId: string | null,
   ): Promise<EpicComment> {
     let projectName: string | undefined;
     try {
@@ -1412,10 +1462,12 @@ export class EpicsService {
     const comment = await this.storage.createEpicComment(
       { epicId, authorName, content },
       (stored, committedEpic) => {
+        if ((committedEpic.trackId ?? null) !== trackId) throw new NotFoundError('Epic', epicId);
         prepared = this.eventsService.prepareCommitted('epic.comment.created', {
           commentId: stored.id,
           epicId: committedEpic.id,
           projectId: committedEpic.projectId,
+          trackId: committedEpic.trackId ?? null,
           parentId: committedEpic.parentId ?? null,
           authorName: stored.authorName,
           content: stored.content,
@@ -1463,6 +1515,7 @@ export class EpicsService {
         commentId: comment.id,
         epicId,
         projectId: epic.projectId,
+        trackId: epic.trackId ?? null,
         parentId: epic.parentId ?? null,
         authorName,
         content,
@@ -1614,6 +1667,7 @@ export class EpicsService {
     return this.eventsService.prepareCommitted('epic.created', {
       epicId: epic.id,
       projectId: epic.projectId,
+      trackId: epic.trackId,
       title: epic.title,
       epicTitle: epic.title,
       statusId: epic.statusId ?? null,
@@ -1731,6 +1785,26 @@ export class EpicsService {
     return leftSet.size === rightSet.size && [...leftSet].every((tag) => rightSet.has(tag));
   }
 
+  private prepareEpicUpdated(
+    epic: Epic,
+    changes: EpicUpdatedChanges,
+    projectName: string | undefined,
+    actor: EpicOperationContext['actor'] = null,
+  ): PreparedEvent<'epic.updated'> {
+    return this.eventsService.prepareCommitted('epic.updated', {
+      epicId: epic.id,
+      projectId: epic.projectId,
+      trackId: epic.trackId,
+      parentId: epic.parentId ?? null,
+      version: epic.version,
+      epicTitle: epic.title,
+      projectName,
+      actor,
+      recipientIds: this.buildAgentRecipientIds(changes.agentId?.current, actor),
+      changes,
+    });
+  }
+
   private buildEpicChanges(
     before: Epic,
     after: Epic,
@@ -1738,6 +1812,9 @@ export class EpicsService {
     names: EpicUpdatedChangeNames = {},
   ): EpicUpdatedChanges {
     const changes: EpicUpdatedChanges = {};
+    if (before.trackId !== after.trackId) {
+      changes.trackId = { previous: before.trackId, current: after.trackId };
+    }
     if (before.title !== after.title) {
       changes.title = { previous: before.title, current: after.title };
     }

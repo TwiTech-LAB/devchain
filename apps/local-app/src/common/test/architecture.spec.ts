@@ -56,6 +56,7 @@ const MCP_BINDING_FILES = [
   'epic.bindings.ts',
   'external-task.bindings.ts',
   'project.bindings.ts',
+  'question.bindings.ts',
   'prompt.bindings.ts',
   'record.bindings.ts',
   'review.bindings.ts',
@@ -662,8 +663,11 @@ describe('Phase 7 architecture invariants', () => {
       ['C', 'y'].join('-'),
       ['M', 'y'].join('-'),
     ];
-    // These files use the fragment in Git commands, refs or merge options.
+    // These files use the fragment in Git commands, refs, merge options or recovery messages.
     const gitFiles = new Set([
+      join(UI_ROOT, 'components', 'chat', 'TrackMergeOutcome.tsx'),
+      join(UI_ROOT, 'components', 'chat', 'ChatTrackStrip.spec.tsx'),
+      join(MODULES_ROOT, 'worktrees', 'track-removal.ts'),
       join(MODULES_ROOT, 'worktrees', 'worktrees.service.ts'),
       join(MODULES_ROOT, 'worktrees', 'worktrees.service.external.spec.ts'),
       join(MODULES_ROOT, 'remotes', 'git-writes', 'home-git-recovery-refs.ts'),

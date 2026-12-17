@@ -1,7 +1,8 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import type { ExternalTaskComment } from '@/modules/external-integrations/models/external-provider.models';
+import { useLinkedTaskComment } from './useLinkedTaskComment';
 import { externalMyWorkQueryKeys } from '@/ui/lib/external-my-work';
 import {
   COMMENTS_CHANGED_WHILE_LOADING_MESSAGE,
@@ -264,6 +265,258 @@ describe('useExternalTaskController', () => {
 
     expect(result.current.detail.data).toEqual(detail);
   });
+
+  describe('linked comment dispatch', () => {
+    const add = { action: 'add_comment' as const, input: { text: 'Ready', notifyAll: true } };
+    const writes = () => fetchMock.mock.calls.filter(([, init]) => init?.method);
+    const verified = { ...detail, linkState: { linked: true, epicId: 'epic-1' } };
+
+    async function editor() {
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        if (init?.method) return response(actionResult(detail.remoteId, 'add_comment'));
+        return response(url.includes('/comments') ? emptyCommentsPage : verified);
+      });
+      const hook = renderHook(
+        ({ epoch }) => {
+          const linkedComment = useLinkedTaskComment();
+          return useExternalTaskController('clickup', detail.remoteId, {
+            enabled: true,
+            connectionEpoch: epoch,
+            projectId: PROJECT_ID,
+            expectedLinkedEpicId: 'epic-1',
+            linkedComment,
+          });
+        },
+        { initialProps: { epoch: connectionEpoch }, wrapper: wrapper(queryClient) },
+      );
+      await waitFor(() => expect(hook.result.current.identityAccepted).toBe(true));
+      act(() => {
+        hook.result.current.setCommentText('Ready');
+        hook.result.current.linkedComment!.setNotifyAll(true);
+      });
+      return hook;
+    }
+
+    afterEach(() => {
+      onlineManager.setOnline(true);
+    });
+
+    it.each(['mutate', 'mutateAsync'] as const)(
+      'rejects offline %s even on immediate reconnect, then allows a fresh submit',
+      async (method) => {
+        const { result } = await editor();
+        let attempt: Promise<unknown> | undefined;
+        await act(async () => {
+          onlineManager.setOnline(false);
+          const sent = result.current.mutation[method](add);
+          if (sent) attempt = expect(sent).rejects.toThrow(/offline/);
+          onlineManager.setOnline(true);
+          await attempt;
+        });
+        await waitFor(() =>
+          expect(result.current.linkedComment?.error?.message).toMatch(/offline/),
+        );
+        expect(writes()).toHaveLength(0);
+        expect(result.current.linkedComment).toMatchObject({
+          text: 'Ready',
+          notifyAll: true,
+          sending: false,
+        });
+        await waitFor(() => expect(result.current.detail.fetchStatus).toBe('idle'));
+        await act(async () => {
+          await result.current.mutation.mutateAsync(add);
+        });
+        expect(writes()).toHaveLength(1);
+        expect(result.current.commentText).toBe('');
+      },
+    );
+
+    it.each([
+      ['mutate', 'offline'],
+      ['mutateAsync', 'reconnect'],
+      ['mutate', 'new connection'],
+      ['mutateAsync', 'close'],
+      ['mutateAsync', 'relink'],
+    ] as const)('blocks %s on %s between capture and the first POST', async (method, change) => {
+      const gate = deferred<void>();
+      const onMutate = jest.fn(() => gate.promise);
+      queryClient.getMutationCache().config.onMutate = onMutate;
+      const { result, unmount, rerender } = await editor();
+      const original = result.current.mutation;
+      let attempt: Promise<unknown> | undefined;
+      act(() => {
+        const sent = original[method](add);
+        if (sent) attempt = expect(sent).rejects.toThrow(/submit again/);
+      });
+      await waitFor(() => expect(onMutate).toHaveBeenCalledTimes(1));
+      if (change === 'new connection') rerender({ epoch: connectionEpochB });
+      if (change === 'close') unmount();
+      await act(async () => {
+        if (change === 'offline' || change === 'reconnect') onlineManager.setOnline(false);
+        if (change === 'reconnect') onlineManager.setOnline(true);
+        if (change === 'relink') {
+          queryClient.setQueryData(
+            externalMyWorkQueryKeys.taskDetail('clickup', connectionEpoch, detail.remoteId),
+            {
+              ...detail,
+              linkState: { linked: true, epicId: 'epic-2' },
+            },
+          );
+        }
+        gate.resolve();
+        await attempt;
+      });
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+      expect(writes()).toHaveLength(0);
+      if (change === 'offline' || change === 'reconnect') {
+        expect(result.current.linkedComment).toMatchObject({
+          text: 'Ready',
+          notifyAll: true,
+          sending: false,
+        });
+      }
+      if (change === 'close' || change === 'new connection') {
+        if (change === 'new connection')
+          await waitFor(() => expect(result.current.identityAccepted).toBe(true));
+        await act(async () => {
+          original.mutate(add);
+          await expect(original.mutateAsync(add)).rejects.toThrow(/unavailable/);
+        });
+        expect(writes()).toHaveLength(0);
+      }
+    });
+
+    it('waits for a successful live check before accepting a new deliberate submit', async () => {
+      const { result } = await editor();
+      const check = deferred<Response>();
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (init?.method)
+          return Promise.resolve(response(actionResult(detail.remoteId, 'add_comment')));
+        if (url.includes('/comments')) return Promise.resolve(response(emptyCommentsPage));
+        return check.promise;
+      });
+      act(() => {
+        onlineManager.setOnline(false);
+        onlineManager.setOnline(true);
+      });
+      await waitFor(() => expect(result.current.detail.isFetching).toBe(true));
+      await act(async () => {
+        await expect(result.current.mutation.mutateAsync(add)).rejects.toThrow(/verified/);
+      });
+      expect(writes()).toHaveLength(0);
+      expect(result.current.linkedComment).toMatchObject({
+        text: 'Ready',
+        notifyAll: true,
+        sending: false,
+      });
+      await act(async () => check.resolve(response(verified)));
+      await waitFor(() => expect(result.current.detail.isFetching).toBe(false));
+      expect(writes()).toHaveLength(0);
+      await act(async () => {
+        await result.current.mutation.mutateAsync(add);
+      });
+      expect(writes()).toHaveLength(1);
+    });
+
+    it.each(['linked status', 'Kanban comment'])(
+      'preserves the existing network mode for %s',
+      async (action) => {
+        const { result } =
+          action === 'linked status'
+            ? await editor()
+            : renderHook(
+                () =>
+                  useExternalTaskController('clickup', detail.remoteId, {
+                    enabled: true,
+                    connectionEpoch,
+                    projectId: PROJECT_ID,
+                  }),
+                { wrapper: wrapper(queryClient) },
+              );
+        await waitFor(() => expect(result.current.detail.isSuccess).toBe(true));
+        onlineManager.setOnline(false);
+        act(() =>
+          result.current.mutation.mutate(
+            action === 'linked status' ? { action: 'change_status', input: { status: 'x' } } : add,
+          ),
+        );
+        await waitFor(() => expect(result.current.mutation.isPaused).toBe(true));
+        expect(writes()).toHaveLength(0);
+        act(() => onlineManager.setOnline(true));
+        await waitFor(() => expect(writes()).toHaveLength(1));
+        expect(writes()[0][1].method).toBe(action === 'linked status' ? 'PUT' : 'POST');
+      },
+    );
+  });
+
+  it.each(['unchanged', 'edit', 'notify'])(
+    'keeps one linked submission through disabled access and settles the %s revision',
+    async (change) => {
+      const post = deferred<Response>();
+      let sends = 0;
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (init?.method === 'POST') {
+          sends++;
+          return post.promise;
+        }
+        return Promise.resolve(
+          response(
+            String(url).includes('/comments')
+              ? emptyCommentsPage
+              : { ...detail, linkState: { linked: true, epicId: 'e1' } },
+          ),
+        );
+      });
+      const { result, rerender } = renderHook(
+        ({ enabled }) => {
+          const linkedComment = useLinkedTaskComment();
+          return useExternalTaskController('clickup', detail.remoteId, {
+            enabled,
+            projectId: PROJECT_ID,
+            connectionEpoch,
+            expectedLinkedEpicId: 'e1',
+            linkedComment,
+          });
+        },
+        { initialProps: { enabled: true }, wrapper: wrapper(queryClient) },
+      );
+      await waitFor(() => expect(result.current.identityAccepted).toBe(true));
+      act(() => {
+        result.current.setCommentText('First');
+        result.current.linkedComment!.setNotifyAll(true);
+      });
+      const add = { action: 'add_comment' as const, input: { text: 'First', notifyAll: true } };
+      const submit = result.current.mutation.mutate;
+      act(() => {
+        submit(add);
+        submit(add);
+      });
+      await waitFor(() => expect(sends).toBe(1));
+      rerender({ enabled: false });
+      expect(result.current.identityAccepted).toBe(false);
+      expect(result.current.commentText).toBe('');
+      expect(result.current.linkedComment).toBeUndefined();
+      act(() => submit(add));
+      rerender({ enabled: true });
+      expect(result.current.identityAccepted).toBe(false);
+      expect(result.current.commentText).toBe('');
+      await waitFor(() => expect(result.current.identityAccepted).toBe(true));
+      expect(result.current.linkedComment?.sending).toBe(true);
+      act(() => {
+        result.current.mutation.mutate(add);
+        if (change === 'edit') {
+          result.current.setCommentText('Second');
+          result.current.setCommentText('First');
+        }
+        if (change === 'notify') result.current.linkedComment!.setNotifyAll(false);
+      });
+      await act(async () => post.resolve(response(actionResult(detail.remoteId, 'add_comment'))));
+      await waitFor(() => expect(result.current.linkedComment?.sending).toBe(false));
+      expect(sends).toBe(1);
+      expect(result.current.commentText).toBe(change === 'unchanged' ? '' : 'First');
+      expect(result.current.linkedComment?.notifyAll).toBe(change === 'edit');
+    },
+  );
 
   it('keeps a newer Project B comment operation intact when Project A settles late', async () => {
     const actionA = deferred<Response>();

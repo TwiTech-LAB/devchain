@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { BadRequestException, Body, Controller, Req, HttpCode, Post } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
@@ -7,6 +8,7 @@ import { HostApiKeyService } from './host-api-key.service';
 const RotationSchema = z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 
 @ApiTags('host')
+@ApiExcluded({ reason: 'machine', note: 'Receives VM API key rotation requests from home.' })
 @Controller('api/host/api-key')
 export class HostApiKeyController {
   constructor(private readonly keys: HostApiKeyService) {}

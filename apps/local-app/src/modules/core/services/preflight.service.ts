@@ -1,6 +1,7 @@
 import { Injectable, Inject } from '@nestjs/common';
 import { access, constants, lstat, mkdir, stat } from 'fs/promises';
 import { createLogger } from '../../../common/logging/logger';
+import { ValidationError } from '../../../common/errors/error-types';
 import * as path from 'path';
 import {
   STORAGE_SERVICE,
@@ -14,6 +15,11 @@ import type {
   Provider,
   ProfileProviderConfig,
 } from '../../storage/models/domain.models';
+import {
+  resolveAgentWorkingFolder,
+  type WorkingFolderStorage,
+} from '../../storage/models/agent-working-folder';
+import { trackScopeFor } from '../../storage/models/track-scope';
 import {
   validateEnvKey,
   validateEnvValue,
@@ -34,6 +40,7 @@ const logger = createLogger('PreflightService');
 type PreflightConfig = Pick<ProfileProviderConfig, 'id' | 'env' | 'options'>;
 
 interface SessionPreflight {
+  forkTrackId?: string;
   providerOverride: Provider;
   config: PreflightConfig;
   env: Readonly<Record<string, string>>;
@@ -109,7 +116,8 @@ export class PreflightService {
     private readonly storage: AgentStorage &
       ProfileProviderConfigStorage &
       ProjectStorage &
-      Pick<StorageService, 'listProviders' | 'listProvidersByIds'>,
+      WorkingFolderStorage &
+      Pick<StorageService, 'listProviders' | 'listProvidersByIds' | 'isForkTrack'>,
     private readonly mcpRegistration: McpProviderRegistrationService,
     private readonly adapterFactory: ProviderAdapterFactory,
     private readonly executor: ProcessExecutor,
@@ -125,6 +133,7 @@ export class PreflightService {
    */
   private async collectProviderInfoFromAgents(
     projectId: string | null | undefined,
+    trackId?: string,
   ): Promise<Map<string, ProviderInfo>> {
     const providerMap = new Map<string, ProviderInfo>();
 
@@ -147,7 +156,7 @@ export class PreflightService {
     }
 
     // Get agents for the project
-    const agentsResult = await this.storage.listAgents(projectId);
+    const agentsResult = await this.storage.listAgents(projectId, trackScopeFor(trackId));
     const agents = agentsResult.items;
 
     // Collect distinct config IDs from agents
@@ -223,6 +232,7 @@ export class PreflightService {
    */
   private async collectAllProvidersForProject(
     projectId?: string | null,
+    trackId?: string,
   ): Promise<Map<string, ProviderInfo>> {
     const providerMap = new Map<string, ProviderInfo>();
 
@@ -240,7 +250,7 @@ export class PreflightService {
       providerMap.set(provider.id, { provider, profiles: [], configs: [], agentNames: [] });
     }
 
-    const agentsResult = await this.storage.listAgents(projectId);
+    const agentsResult = await this.storage.listAgents(projectId, trackScopeFor(trackId));
     const agents = agentsResult.items;
 
     const configIds = [
@@ -275,8 +285,24 @@ export class PreflightService {
     opts?: {
       includeAllProviders?: boolean;
       session?: SessionPreflight;
+      projectId?: string;
+      trackId?: string;
     },
   ): Promise<PreflightResult> {
+    const trackId = opts?.trackId;
+    if (trackId && !opts?.projectId) {
+      throw new ValidationError('Track preflight requires projectId.');
+    }
+    if (trackId && projectPath !== undefined) {
+      throw new ValidationError('Use projectId and trackId for track preflight.');
+    }
+    // Legacy callers can send projectId as routing metadata alongside projectPath.
+    let scopedProjectId = projectPath === undefined ? opts?.projectId : undefined;
+    if (scopedProjectId) {
+      const project = await this.storage.getProject(scopedProjectId);
+      projectPath = await resolveAgentWorkingFolder(this.storage, project, trackId);
+    }
+
     if (isPreflightSkipped()) {
       return {
         overall: 'pass',
@@ -299,6 +325,9 @@ export class PreflightService {
     const providerChecks: ProviderCheck[] = [];
 
     const session = opts?.session;
+    const forkTrackId =
+      session?.forkTrackId ??
+      (trackId && (await this.storage.isForkTrack(trackId)) ? trackId : undefined);
     const includeAllProviders = !session && opts?.includeAllProviders === true;
     const checkSystem = !includeAllProviders && !session?.recheck;
 
@@ -307,8 +336,7 @@ export class PreflightService {
       checks.push(await this.checkTmux());
     }
 
-    let scopedProjectId: string | null | undefined = undefined;
-    if (!session && projectPath) {
+    if (!session && projectPath && scopedProjectId === undefined) {
       try {
         const project = await this.storage.findProjectByPath(projectPath);
         scopedProjectId = project?.id;
@@ -334,8 +362,8 @@ export class PreflightService {
           ]
         : [
             ...(includeAllProviders
-              ? await this.collectAllProvidersForProject(scopedProjectId)
-              : await this.collectProviderInfoFromAgents(scopedProjectId)
+              ? await this.collectAllProvidersForProject(scopedProjectId, trackId)
+              : await this.collectProviderInfoFromAgents(scopedProjectId, trackId)
             ).values(),
           ];
       const enabledProviders = this.getEnabledProvidersFilter();
@@ -358,6 +386,8 @@ export class PreflightService {
               info.configs,
               info.agentNames,
               projectPath,
+              undefined,
+              forkTrackId,
             ),
           ),
         );
@@ -418,6 +448,7 @@ export class PreflightService {
                 info.agentNames,
                 projectPath,
                 session?.env,
+                forkTrackId,
               ),
             );
           } catch (error) {
@@ -488,6 +519,7 @@ export class PreflightService {
     provider: Provider,
     projectPath?: string,
     mcpEnv?: Readonly<Record<string, string>>,
+    forkTrackId?: string,
   ): Promise<{
     mcpStatus: 'pass' | 'fail' | 'warn';
     mcpMessage?: string;
@@ -502,6 +534,9 @@ export class PreflightService {
 
     // Config-file providers require project context to verify MCP status
     const adapter = this.adapterFactory.getAdapter(provider.name);
+    if (forkTrackId && adapter.trackMcp?.registration === 'launch') {
+      return { mcpStatus: 'pass', mcpMessage: 'DevChain MCP is supplied by the track launch.' };
+    }
     if (!isMcpCli(adapter) && !projectPath) {
       return {
         mcpStatus: 'warn',
@@ -519,6 +554,7 @@ export class PreflightService {
     const listResult = await this.mcpRegistration.listRegistrations(provider, {
       cwd: projectPath,
       env: mcpEnv,
+      ...(forkTrackId && { requireSessionRelay: true }),
     });
     if (!listResult.success) {
       return {
@@ -666,6 +702,7 @@ export class PreflightService {
     projectPath?: string,
     env?: Readonly<Record<string, string>>,
     invalidSessionConfig = false,
+    forkTrackId?: string,
   ): Promise<ProviderCheck> {
     let binaryStatus: 'pass' | 'fail' | 'warn' = 'warn';
     let binaryMessage = `${provider.name} binary not configured`;
@@ -704,7 +741,7 @@ export class PreflightService {
 
     const { mcpStatus, mcpMessage, mcpDetails } = invalidSessionConfig
       ? {}
-      : await this.evaluateMcpStatus(provider, projectPath, env);
+      : await this.evaluateMcpStatus(provider, projectPath, env, forkTrackId);
 
     // Best-effort, NON-BLOCKING auth probe (S1): a logged-out hint becomes a
     // 'warn' (never 'fail') — the keyring is authoritative and the real error
@@ -761,6 +798,7 @@ export class PreflightService {
     agentNames: string[],
     projectPath?: string,
     env?: Readonly<Record<string, string>>,
+    forkTrackId?: string,
   ): Promise<ProviderCheck> {
     // Validate provider-level env vars
     let providerEnvStatus: 'pass' | 'fail' | 'warn' = 'pass';
@@ -872,6 +910,7 @@ export class PreflightService {
       projectPath,
       env,
       invalidSessionConfig,
+      forkTrackId,
     );
 
     // Combine status

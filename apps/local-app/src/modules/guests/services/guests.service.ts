@@ -9,15 +9,40 @@ import {
 } from '../../storage/interfaces/storage.interface';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
 import { EventsService } from '../../events/services/events.service';
+import type { GuestUnregisteredEventPayload } from '../../events/catalog/guest.unregistered';
 import { RegisterGuestDto, RegisterGuestResultDto } from '../dtos/guest.dto';
 import { GUEST_SANDBOX_PROJECT_NAME, GUEST_SANDBOX_ROOT_PATH } from '../constants';
 import { Guest } from '../../storage/models/domain.models';
 
 const logger = createLogger('GuestsService');
 
+interface GuestMonitor {
+  startMonitoring(guest: Guest): void;
+  stopMonitoring(id: string): void;
+}
+
+export async function publishGuestRetirement(
+  events: EventsService,
+  guest: Guest,
+  reason: GuestUnregisteredEventPayload['reason'],
+) {
+  try {
+    await events.publish('guest.unregistered', {
+      guestId: guest.id,
+      projectId: guest.projectId,
+      name: guest.name,
+      tmuxSessionId: guest.tmuxSessionId,
+      reason,
+    });
+  } catch {
+    // The old registration is already gone. A retry must not repeat its retirement.
+    logger.error('Failed to publish guest retirement');
+  }
+}
+
 @Injectable()
 export class GuestsService implements OnModuleInit {
-  private guestHealthServiceRef?: { startMonitoring: (guest: Guest) => void };
+  private guestHealthServiceRef?: GuestMonitor;
 
   constructor(
     @Inject(STORAGE_SERVICE) private readonly storage: AgentStorage & GuestStorage & ProjectStorage,
@@ -30,7 +55,7 @@ export class GuestsService implements OnModuleInit {
   /**
    * Set reference to GuestHealthService (to avoid circular dependency)
    */
-  setHealthServiceRef(healthService: { startMonitoring: (guest: Guest) => void }): void {
+  setHealthServiceRef(healthService: GuestMonitor): void {
     this.guestHealthServiceRef = healthService;
   }
 
@@ -65,8 +90,8 @@ export class GuestsService implements OnModuleInit {
         logger.info({ projectId: sandboxProject.id }, 'Deleting sandbox project from previous run');
         await this.storage.deleteProject(sandboxProject.id);
       }
-    } catch (error) {
-      logger.warn({ error: String(error) }, 'Failed to cleanup sandbox project');
+    } catch {
+      logger.warn('Failed to clean up guest sandbox project');
     }
   }
 
@@ -98,27 +123,32 @@ export class GuestsService implements OnModuleInit {
   async register(dto: RegisterGuestDto): Promise<RegisterGuestResultDto> {
     const { name, tmuxSessionId, description } = dto;
 
-    logger.info({ name, tmuxSessionId }, 'Registering guest');
-
-    // 1. Validate tmux session exists
-    const sessionExists = await this.terminalIO.sessionExists({ name: tmuxSessionId });
-    if (!sessionExists) {
-      throw new ValidationError(`Tmux session "${tmuxSessionId}" does not exist`, {
-        tmuxSessionId,
+    const target = { name: tmuxSessionId };
+    const observe = () =>
+      this.terminalIO.getGuestSessionIdentity(target).catch(() => {
+        throw new ValidationError('Could not verify the guest tmux session');
       });
-    }
+    const sessionIdentity = await observe();
 
-    // 2. Check tmux session not already registered as a guest
     const existingGuest = await this.storage.getGuestByTmuxSessionId(tmuxSessionId);
-    if (existingGuest) {
+    const previous = existingGuest
+      ? await this.storage.getGuestRegistration(existingGuest.id)
+      : undefined;
+    if (
+      existingGuest &&
+      (!previous ||
+        previous.guest.id !== existingGuest.id ||
+        previous.guest.tmuxSessionId !== tmuxSessionId ||
+        previous.guest.projectId !== existingGuest.projectId ||
+        previous.sessionIdentity === sessionIdentity)
+    ) {
       throw new ConflictError(
         `Tmux session "${tmuxSessionId}" is already registered as guest "${existingGuest.name}"`,
         { tmuxSessionId, existingGuestId: existingGuest.id, existingGuestName: existingGuest.name },
       );
     }
 
-    // 3. Get the cwd of the tmux session
-    const cwd = await this.terminalIO.getSessionCwd({ name: tmuxSessionId });
+    const cwd = await this.terminalIO.getSessionCwd(target, sessionIdentity).catch(() => null);
     if (!cwd) {
       throw new ValidationError(
         `Could not determine working directory for tmux session "${tmuxSessionId}"`,
@@ -126,47 +156,38 @@ export class GuestsService implements OnModuleInit {
       );
     }
 
-    logger.info({ tmuxSessionId, cwd }, 'Detected tmux session cwd');
-
-    // 4. Find project containing this path, or create sandbox
-    let projectId: string;
-    let projectName: string;
-    let isSandbox = false;
-
     const matchingProject = await this.storage.findProjectContainingPath(cwd);
-    if (matchingProject) {
-      projectId = matchingProject.id;
-      projectName = matchingProject.name;
-      logger.info({ projectId, projectName, cwd }, 'Found matching project for guest');
-    } else {
-      const sandbox = await this.getOrCreateSandboxProject();
-      projectId = sandbox.id;
-      projectName = sandbox.name;
-      isSandbox = true;
-      logger.info({ projectId, projectName, cwd }, 'No matching project, using sandbox');
-    }
+    const { id: projectId, name: projectName } =
+      matchingProject ?? (await this.getOrCreateSandboxProject());
+    const isSandbox = !matchingProject;
 
-    // 5. Check name availability - must not conflict with existing agents or guests
-    await this.validateNameAvailability(projectId, name);
+    await this.validateNameAvailability(projectId, name, previous?.guest.id);
 
-    // 6. Create guest record
+    // Project selection and duplicate checks can span a tmux restart.
+    if ((await observe()) !== sessionIdentity)
+      throw new ValidationError('Guest tmux session changed during registration');
     const now = new Date().toISOString();
-    const guest = await this.storage.createGuest({
-      projectId,
-      name,
-      description: description ?? null,
-      tmuxSessionId,
-      lastSeenAt: now,
-    });
+    const guest = await this.storage.createGuest(
+      {
+        projectId,
+        name,
+        description: description ?? null,
+        tmuxSessionId,
+        lastSeenAt: now,
+      },
+      sessionIdentity,
+      previous ?? undefined,
+    );
 
-    logger.info({ guestId: guest.id, projectId, name }, 'Guest registered');
+    if (previous) this.guestHealthServiceRef?.stopMonitoring(previous.guest.id);
+    this.guestHealthServiceRef?.startMonitoring(guest);
+    if (previous)
+      await publishGuestRetirement(
+        this.eventsService,
+        previous.guest,
+        previous.sessionIdentity ? 'tmux_session_died' : 'manual',
+      );
 
-    // 7. Start health monitoring
-    if (this.guestHealthServiceRef) {
-      this.guestHealthServiceRef.startMonitoring(guest);
-    }
-
-    // 8. Publish guest.registered event
     await this.eventsService.publish('guest.registered', {
       guestId: guest.id,
       projectId,
@@ -175,7 +196,6 @@ export class GuestsService implements OnModuleInit {
       isSandbox,
     });
 
-    // 9. Return guestId (used as sessionId for MCP tools)
     return {
       guestId: guest.id,
       projectId,
@@ -187,27 +207,21 @@ export class GuestsService implements OnModuleInit {
   /**
    * Validate that the name is not already used by an agent or guest in the project
    */
-  private async validateNameAvailability(projectId: string, name: string): Promise<void> {
-    // Check for existing agent with same name (case-insensitive)
-    try {
-      const existingAgent = await this.storage.getAgentByName(projectId, name);
-      if (existingAgent) {
-        throw new ConflictError(`Name "${name}" is already used by an agent in this project`, {
-          projectId,
-          name,
-          existingAgentId: existingAgent.id,
-        });
-      }
-    } catch (error) {
-      // getAgentByName throws NotFoundError if not found - that's what we want
-      if (!(error instanceof Error && error.name === 'NotFoundError')) {
-        throw error;
-      }
+  private async validateNameAvailability(
+    projectId: string,
+    name: string,
+    replacedId?: string,
+  ): Promise<void> {
+    if (await this.storage.hasAgentName(projectId, name, 'all')) {
+      throw new ConflictError(`Name "${name}" is already used by an agent in this project`, {
+        projectId,
+        name,
+      });
     }
 
     // Check for existing guest with same name (case-insensitive)
     const existingGuest = await this.storage.getGuestByName(projectId, name);
-    if (existingGuest) {
+    if (existingGuest && existingGuest.id !== replacedId) {
       throw new ConflictError(`Name "${name}" is already used by a guest in this project`, {
         projectId,
         name,

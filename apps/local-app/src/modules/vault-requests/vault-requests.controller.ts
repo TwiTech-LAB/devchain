@@ -3,6 +3,7 @@ import { HostVaultUseDecisionSchema } from '@devchain/shared';
 import { z } from 'zod';
 import { ValidationError } from '../../common/errors/error-types';
 import { IntegrationAdmissionGuard } from '../../common/guards/integration-admission.guard';
+import { ApiContract, ApiExcluded } from '../../common/http/api-contract';
 import { createLogger } from '../../common/logging/logger';
 import { VAULT_FILE_MAX_BYTES } from '../vault/vault-entry-rules';
 import {
@@ -43,16 +44,32 @@ export class VaultRequestsController {
   constructor(private readonly requests: VaultRequestFulfillService) {}
 
   @Get()
+  @ApiContract({
+    id: 'vault.list-requests',
+    summary: 'List pending Vault requests, including requests mirrored from connected VMs.',
+    effect: 'read',
+    routing: 'home',
+  })
   list(): Promise<VaultRequestView[]> {
     return this.requests.listPending();
   }
 
   @Get(':id/candidates')
+  @ApiContract({
+    id: 'vault.list-request-candidates',
+    summary: 'List metadata for existing Vault entries that could fulfill a request.',
+    effect: 'read',
+    routing: 'home',
+  })
   candidates(@Param('id') id: string): Promise<VaultRequestCandidate[]> {
     return this.requests.listCandidates(id);
   }
 
   @Post(':id/fulfill')
+  @ApiExcluded({
+    reason: 'human-only',
+    note: 'A person fulfills a Vault request by choosing an entry or providing a secret value.',
+  })
   @HttpCode(200)
   fulfill(@Param('id') id: string, @Body() body: unknown): Promise<VaultRequestFulfillResult> {
     logger.info({ requestId: id }, 'POST /api/vault/requests/:id/fulfill');
@@ -60,6 +77,10 @@ export class VaultRequestsController {
   }
 
   @Post(':id/approve')
+  @ApiExcluded({
+    reason: 'human-only',
+    note: 'A person decides whether to approve a Vault request.',
+  })
   @HttpCode(200)
   approve(@Param('id') id: string, @Body() body: unknown): Promise<VaultRequestApproveResult> {
     logger.info({ requestId: id }, 'POST /api/vault/requests/:id/approve');
@@ -67,6 +88,7 @@ export class VaultRequestsController {
   }
 
   @Post(':id/deny')
+  @ApiExcluded({ reason: 'human-only', note: 'A person decides whether to deny a Vault request.' })
   @HttpCode(204)
   async deny(@Param('id') id: string, @Body() body: unknown): Promise<void> {
     logger.info({ requestId: id }, 'POST /api/vault/requests/:id/deny');

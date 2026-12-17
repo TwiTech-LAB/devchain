@@ -1,3 +1,4 @@
+import { useBoardAccess, BoardVerificationNotice } from './BoardVerification';
 import { Loader2 } from 'lucide-react';
 import { Badge } from '@/ui/components/ui/badge';
 import { Button } from '@/ui/components/ui/button';
@@ -17,7 +18,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/ui/components/ui/select';
-import type { BoardBulkEditController } from '@/ui/types/board-bulk-edit';
+import { agentsInTrack } from '@/ui/lib/agents';
+import type { BoardBulkEditController, BoardBulkEditRow } from '@/ui/types/board-bulk-edit';
 import type { Agent, Status } from './types';
 
 export interface BulkEditDialogProps {
@@ -27,28 +29,82 @@ export interface BulkEditDialogProps {
   isLightColor: (hex: string) => boolean;
 }
 
+function assigneeLabel(row: BoardBulkEditRow, agents: Agent[]) {
+  if (row.unavailableAgent) return `${row.unavailableAgent} (unavailable)`;
+  if (!row.agentId) return 'Unassigned';
+  return agents.find((agent) => agent.id === row.agentId)?.name;
+}
+
 export function BulkEditDialog({
   controller,
   statuses,
   agents,
   isLightColor,
 }: BulkEditDialogProps) {
-  const { isOpen, error, isLoading, rows, isSubmitting, canSubmit } = controller;
+  const { isOpen, error, isLoading, rows, isSubmitting, canSubmit, track, mixedTracks } =
+    controller;
+  const trackId = rows[0]?.epic.trackId ?? null;
+  const trackAgents = track?.moving ? track.agents : agentsInTrack(agents, trackId);
+  const selectTrack = (value: string) => controller.changeTrack(value === 'main' ? null : value);
+  const { verification } = useBoardAccess();
+  const readOnly = !!verification || isSubmitting || !!controller.refresh;
+  const submitLabel = track?.moving ? `Move to ${track.selected.name}` : 'Save changes';
+  const agentDisabledReasonId = 'bulk-assignee-track-reason';
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => !open && controller.close()}>
-      <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col">
+      <DialogContent className="max-w-3xl flex flex-col overflow-hidden">
         <DialogHeader className="shrink-0">
-          <DialogTitle>Bulk edit parent & sub-epics</DialogTitle>
+          <DialogTitle>
+            {controller.selectionOnly ? 'Bulk edit selected epics' : 'Bulk edit parent & sub-epics'}
+          </DialogTitle>
           <DialogDescription>
-            Update status and assignees for the parent epic and its sub-epics in one place.
-            Triggered from the list-checks icon on parent cards.
+            {controller.selectionOnly
+              ? 'Only the selected epics are included.'
+              : 'Update status and assignees for the parent epic and its sub-epics in one place.'}
           </DialogDescription>
         </DialogHeader>
+        <BoardVerificationNotice />
+
+        {!isLoading && track && (
+          <div className="shrink-0 space-y-2">
+            <Label htmlFor="bulk-track">Track</Label>
+            <Select
+              value={track.selected.id ?? 'main'}
+              onValueChange={selectTrack}
+              disabled={readOnly}
+            >
+              <SelectTrigger id="bulk-track">
+                <SelectValue>
+                  {track.selected.name}
+                  {track.unavailable && ' (unavailable)'}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {track.options.map(({ id, name }) => (
+                  <SelectItem key={id ?? 'main'} value={id ?? 'main'}>
+                    {name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {track.moving && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Moving {rows.length} {rows.length === 1 ? 'epic' : 'epics'} to{' '}
+                <strong>{track.selected.name}</strong> clears previous assignments. Choose new
+                assignees below or leave them unassigned.
+              </p>
+            )}
+          </div>
+        )}
 
         {error && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/10 text-destructive text-sm p-3">
+          <div
+            role="alert"
+            className="rounded-md border border-destructive/40 bg-destructive/10 text-destructive text-sm p-3"
+          >
             {error}
+            {controller.refresh && ' Refresh the Board and reopen the editor to try again.'}
           </div>
         )}
 
@@ -62,6 +118,12 @@ export function BulkEditDialog({
         {!isLoading && rows.length === 0 && (
           <p className="text-sm text-muted-foreground">
             Select a parent epic to bulk edit its sub-epics.
+          </p>
+        )}
+
+        {!isLoading && mixedTracks && (
+          <p id={agentDisabledReasonId} className="text-sm text-muted-foreground">
+            Assignees can only be changed when all selected epics belong to the same track.
           </p>
         )}
 
@@ -109,6 +171,7 @@ export function BulkEditDialog({
                     <Label htmlFor={statusSelectId}>Status</Label>
                     <Select
                       value={row.statusId}
+                      disabled={readOnly}
                       onValueChange={(value) =>
                         controller.changeRow(row.epic.id, 'statusId', value)
                       }
@@ -130,6 +193,7 @@ export function BulkEditDialog({
                     <Label htmlFor={agentSelectId}>Assignee</Label>
                     <Select
                       value={row.agentId ?? 'none'}
+                      disabled={mixedTracks || readOnly || (track?.moving && track.unavailable)}
                       onValueChange={(value) =>
                         controller.changeRow(
                           row.epic.id,
@@ -138,12 +202,17 @@ export function BulkEditDialog({
                         )
                       }
                     >
-                      <SelectTrigger id={agentSelectId}>
-                        <SelectValue placeholder="Select agent" />
+                      <SelectTrigger
+                        id={agentSelectId}
+                        aria-describedby={mixedTracks ? agentDisabledReasonId : undefined}
+                      >
+                        <SelectValue placeholder="Select agent">
+                          {assigneeLabel(row, agents)}
+                        </SelectValue>
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="none">Unassigned</SelectItem>
-                        {agents.map((agent) => (
+                        {trackAgents.map((agent) => (
                           <SelectItem key={agent.id} value={agent.id}>
                             {agent.name}
                           </SelectItem>
@@ -161,16 +230,22 @@ export function BulkEditDialog({
           <Button variant="outline" onClick={controller.close}>
             Cancel
           </Button>
-          <Button onClick={controller.submit} disabled={!canSubmit}>
-            {isSubmitting ? (
-              <>
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                Saving...
-              </>
-            ) : (
-              'Save changes'
-            )}
-          </Button>
+          {controller.refresh ? (
+            <Button disabled={!!verification} onClick={controller.refresh}>
+              Refresh Board
+            </Button>
+          ) : (
+            <Button onClick={controller.submit} disabled={!!verification || !canSubmit}>
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Saving...
+                </>
+              ) : (
+                submitLabel
+              )}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

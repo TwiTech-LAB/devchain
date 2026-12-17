@@ -3,8 +3,9 @@ import { ProjectsController } from './projects.controller';
 import { ProjectsService } from '../services/projects.service';
 import { SettingsService } from '../../settings/services/settings.service';
 import { STORAGE_SERVICE, type StorageService } from '../../storage/interfaces/storage.interface';
-import type { Project } from '../../storage/models/domain.models';
+import type { Project, RemoteProjectBinding } from '../../storage/models/domain.models';
 import { ProjectRegistryImportService } from '../services/project-registry-import.service';
+import { ProjectProgressService } from '../services/project-progress.service';
 import { ProjectTemplateUpgradeService } from '../services/project-template-upgrade.service';
 import { NotFoundException } from '@nestjs/common';
 import { resetEnvConfig } from '../../../common/config/env.config';
@@ -31,6 +32,8 @@ describe('ProjectsController', () => {
       | 'deleteProject'
       | 'listAgentProfiles'
       | 'listAllProfileProviderConfigs'
+      | 'listRemoteProjectBindings'
+      | 'listRemoteRegistrationIdentities'
     >
   >;
   let projectsService: jest.Mocked<
@@ -81,6 +84,8 @@ describe('ProjectsController', () => {
         .fn()
         .mockResolvedValue({ items: [], total: 0, limit: 10000, offset: 0 }),
       listAllProfileProviderConfigs: jest.fn().mockResolvedValue([]),
+      listRemoteProjectBindings: jest.fn().mockResolvedValue([]),
+      listRemoteRegistrationIdentities: jest.fn().mockReturnValue([]),
     };
 
     projectsService = {
@@ -118,6 +123,7 @@ describe('ProjectsController', () => {
       controllers: [ProjectsController],
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
+        { provide: ProjectProgressService, useValue: {} },
         {
           provide: STORAGE_SERVICE,
           useValue: storage,
@@ -195,6 +201,7 @@ describe('ProjectsController', () => {
       await controller.upgradeTemplate('p1', body);
 
       expect(templateUpgradeService.upgradeProject).toHaveBeenCalledWith({
+        vaultAccess: 'apply',
         projectId: 'p1',
         targetVersion: '2.0.0',
         selectedProviderNames: ['claude', 'codex'],
@@ -281,6 +288,47 @@ describe('ProjectsController', () => {
   });
 
   describe('GET /api/projects (list)', () => {
+    it('names the owning VM for routed projects using one binding read and one VM read', async () => {
+      const ids = ['remote-project', 'detaching-project', 'attaching-project', 'home-project'];
+      storage.listProjects.mockResolvedValue({
+        items: ids.map((id) => makeProject({ id })),
+        total: ids.length,
+        limit: 100,
+        offset: 0,
+      });
+      const firstVm = { id: 'vm-1', name: 'Build VM' };
+      const secondVm = { id: 'vm-2', name: 'Test VM' };
+      const makeBinding = (
+        projectId: string,
+        remoteId: string,
+        state: RemoteProjectBinding['state'],
+      ): RemoteProjectBinding => ({
+        projectId,
+        remoteId,
+        state,
+        hostCursor: null,
+        syncError: null,
+        syncFailedAt: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+      storage.listRemoteRegistrationIdentities.mockReturnValue([firstVm, secondVm]);
+      storage.listRemoteProjectBindings.mockResolvedValue([
+        makeBinding('remote-project', firstVm.id, 'remote'),
+        makeBinding('detaching-project', secondVm.id, 'detaching'),
+        makeBinding('attaching-project', firstVm.id, 'attaching'),
+      ]);
+
+      expect((await controller.listProjects()).items.map(({ remote }) => remote)).toEqual([
+        firstVm,
+        secondVm,
+        null,
+        null,
+      ]);
+      expect(storage.listRemoteProjectBindings).toHaveBeenCalledTimes(1);
+      expect(storage.listRemoteRegistrationIdentities).toHaveBeenCalledTimes(1);
+    });
+
     it('filters both items and total by workspaceId', async () => {
       const project = makeProject({ id: 'p2', workspaceId: SECOND_WORKSPACE_ID });
       storage.listProjects.mockResolvedValue({
@@ -563,6 +611,7 @@ describe('ProjectsController', () => {
       });
 
       expect(projectsService.createFromTemplate).toHaveBeenCalledWith({
+        vaultAccess: 'apply',
         name: 'New Project',
         description: undefined,
         rootPath: '/tmp/new',
@@ -587,6 +636,7 @@ describe('ProjectsController', () => {
       });
 
       expect(projectsService.createFromTemplate).toHaveBeenCalledWith({
+        vaultAccess: 'apply',
         name: 'New Project',
         description: undefined,
         rootPath: '/tmp/new',
@@ -611,6 +661,7 @@ describe('ProjectsController', () => {
       });
 
       expect(projectsService.createFromTemplate).toHaveBeenCalledWith({
+        vaultAccess: 'apply',
         name: 'New Project',
         description: undefined,
         rootPath: '/tmp/new',
@@ -668,6 +719,7 @@ describe('ProjectsController', () => {
 
       expect(result).toEqual(mockResult);
       expect(projectsService.createFromTemplate).toHaveBeenCalledWith({
+        vaultAccess: 'apply',
         name: 'New Project',
         description: undefined,
         rootPath: '/tmp/new',

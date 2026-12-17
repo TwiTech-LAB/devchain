@@ -1,3 +1,5 @@
+import { devinTrackMcp } from './track-mcp';
+import { beforePrompt, forkDestination } from './fork-destination';
 import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
@@ -23,6 +25,7 @@ import type {
 import { SESSION_START_SOURCE_ENV } from './capabilities/hook.capability';
 import type {
   CreateSessionSavePointInput,
+  ForkResumeInput,
   PrepareSessionForkLaunchInput,
   SessionSavePointCopy,
   SessionForkCapability,
@@ -64,8 +67,8 @@ import { stripPromptFlags } from './fork-profile-options';
  *   finds the session on the other side.
  * - **Workspace trust.** `--respect-workspace-trust false` skips the trust
  *   prompt on every launch/restore — no pre-written trust file needed.
- * - **Terminal.** Interactive Devin uses no alternate screen (proof P7 in
- *   `scripts/remote-proofs/devin.md`), so `terminalOutputBehavior` stays unset.
+ * - **Terminal.** Interactive Devin uses no alternate screen, so
+ *   `terminalOutputBehavior` stays unset.
  * - **MCP is config-file mode, NOT CLI mode.** `devin mcp remove` refuses
  *   entries owned by FOREIGN configs (devin aggregates other tools' files, e.g.
  *   the project's `opencode.json`), so a drift-repair remove would abort the
@@ -91,6 +94,7 @@ export class DevinAdapter
     SessionForkCapability
 {
   readonly providerName = 'devin';
+  readonly trackMcp = devinTrackMcp;
   readonly traits = DEVIN_TRAITS;
   // Sent while busy, Devin queues `/compact` and runs it after the current turn.
   readonly sessionCommands = { compact: '/compact' } as const;
@@ -207,30 +211,37 @@ export class DevinAdapter
     return { providerSessionId, transcriptPath, discardUnboundTranscript };
   }
 
+  readonly trackPathOptions = {
+    afterSeparator: 'prompt' as const,
+    valueFlags: ['--model', '--permission-mode', '--process-model', '--verbosity', '--prompt-file'],
+    optionalValueFlags: ['-p', '--print', '--respect-workspace-trust'],
+  };
+  readonly trackForkConflicts = /^(?:-r|-c$|--(?:cloud|resume|continue|export)(?:=|$))/;
+
+  buildForkResumeArgs(input: ForkResumeInput, providerSessionId: string) {
+    const options = beforePrompt(input.profileOptionArgs);
+    return this.buildLaunchArgs({
+      mode: 'restore',
+      providerSessionId,
+      sessionId: input.sessionId,
+      projectId: input.projectId,
+      profileOptionArgs: stripPromptFlags(options, {
+        valueFlags: ['--prompt-file'],
+        optionalValueFlags: ['-p', '--print'],
+        shortFlags: {
+          boolean: ['c', 'h', 'V'],
+          takesValue: ['p', 'r'],
+        },
+      }),
+      env: input.env,
+    });
+  }
+
   async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
-    const child = await this.copySession(input, true);
+    const destination = await forkDestination(input, this.trackForkConflicts);
+    const child = await this.copySession(input, true, destination);
     try {
-      const separator = input.profileOptionArgs.indexOf('--');
-      const options =
-        separator === -1 ? input.profileOptionArgs : input.profileOptionArgs.slice(0, separator);
-      return {
-        ...child,
-        ...this.buildLaunchArgs({
-          mode: 'restore',
-          providerSessionId: child.providerSessionId,
-          sessionId: input.sessionId,
-          projectId: input.projectId,
-          profileOptionArgs: stripPromptFlags(options, {
-            valueFlags: ['--prompt-file'],
-            optionalValueFlags: ['-p', '--print'],
-            shortFlags: {
-              boolean: ['c', 'h', 'V'],
-              takesValue: ['p', 'r'],
-            },
-          }),
-          env: input.env,
-        }),
-      };
+      return { ...child, ...this.buildForkResumeArgs(input, child.providerSessionId) };
     } catch (error) {
       await child.discardUnboundTranscript().catch(() => undefined);
       throw error;
@@ -249,6 +260,7 @@ export class DevinAdapter
       transcriptPath: sourceExport,
     }: CreateSessionSavePointInput,
     protectExport: boolean,
+    destination?: string,
   ) {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(sourceId)) {
       throw new ValidationError('Invalid Devin source session ID.');
@@ -268,12 +280,15 @@ export class DevinAdapter
 
     const providerSessionId = randomUUID();
     const transcriptPath = devinTranscriptPath(home, sessionId);
+    if (destination && transcriptPath === sourceExport) {
+      throw new ValidationError('Devin requires an independent export for the destination.');
+    }
     const target = join(sessionsDir, providerSessionId);
     const [meta, transcript] = await Promise.all([
       readFile(sourceMeta, 'utf8'),
       readFile(sourceExport, 'utf8'),
     ]);
-    const copiedMeta = rewriteCopyId(meta, 'id', sourceId, providerSessionId);
+    const copiedMeta = rewriteCopyId(meta, 'id', sourceId, providerSessionId, destination);
     const copiedTranscript = rewriteCopyId(transcript, 'session_id', sourceId, providerSessionId);
     const stagedStore = await mkdtemp(join(sessionsDir, '.devchain-copy-'));
     const stagedExport = `${transcriptPath}.${providerSessionId}.tmp`;
@@ -360,6 +375,7 @@ function rewriteCopyId(
   key: 'id' | 'session_id',
   sourceId: string,
   targetId: string,
+  destination?: string,
 ): string {
   let record: unknown;
   try {
@@ -370,7 +386,56 @@ function rewriteCopyId(
   if (!isRecord(record) || record[key] !== sourceId) {
     throw new IOError('Devin session metadata or export has a different session ID.');
   }
+  if (destination) {
+    const source = record.working_directory;
+    record.working_directory = destination;
+    if (
+      typeof source === 'string' &&
+      source &&
+      typeof record.cogs_json === 'string' &&
+      record.cogs_json
+    ) {
+      record.cogs_json = retargetWorkspacePermissions(record.cogs_json, source, destination);
+    }
+    if (Array.isArray(record.workspace_dirs)) {
+      record.workspace_dirs = record.workspace_dirs.map((dir) =>
+        dir === source ? destination : dir,
+      );
+    }
+  }
   return JSON.stringify({ ...record, [key]: targetId });
+}
+
+/** Devin reloads these built-in workspace scopes from the store even after working_directory changes. */
+function retargetWorkspacePermissions(text: string, source: string, destination: string): string {
+  let cogs: unknown;
+  try {
+    cogs = JSON.parse(text);
+  } catch {
+    throw new IOError('Invalid Devin workspace settings.');
+  }
+  if (!Array.isArray(cogs)) return text;
+  for (const cog of cogs) {
+    if (!isRecord(cog) || !isRecord(cog.lifetime) || !Array.isArray(cog.permissions)) continue;
+    const name = cog.lifetime.Unique;
+    if (
+      name !== 'core/accept_edits' &&
+      name !== 'workspace/read_permissions' &&
+      name !== 'workspace/config_protection'
+    )
+      continue;
+    for (const entry of cog.permissions) {
+      if (!Array.isArray(entry) || !isRecord(entry[0]) || !isRecord(entry[0].Scope)) continue;
+      const scope = entry[0].Scope;
+      for (const rule of [scope.Read, scope.Write]) {
+        if (!isRecord(rule) || typeof rule.glob !== 'string') continue;
+        if (rule.glob === source || rule.glob.startsWith(source + '/')) {
+          rule.glob = destination + rule.glob.slice(source.length);
+        }
+      }
+    }
+  }
+  return JSON.stringify(cogs);
 }
 
 /** Returns the backup path, or null when no export exists at `exportPath`. */

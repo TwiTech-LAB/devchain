@@ -1,3 +1,4 @@
+import { isTerminalControl } from '@/ui/components/terminal/terminal-controls';
 import { useEffect } from 'react';
 
 export function isInlineTerminalPromptShortcut(event: KeyboardEvent): boolean {
@@ -23,7 +24,11 @@ export function useInlineTerminalPromptShortcut(enabled: boolean, onOpen: () => 
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (!isInlineTerminalPromptShortcut(event) || !isInlineTerminalInput(event.target)) {
+      if (
+        isTerminalControl(event.target) ||
+        !isInlineTerminalPromptShortcut(event) ||
+        !isInlineTerminalInput(event.target)
+      ) {
         return;
       }
       event.preventDefault();

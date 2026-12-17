@@ -36,9 +36,10 @@ const PRESENCE: AgentPresenceMap = {
 
 interface SubjectOptions {
   projectId?: string | null;
+  trackId?: string;
   agents?: AgentOrGuest[];
   agentPresence?: AgentPresenceMap;
-  agentsQuerySuccess?: boolean;
+  rosterReady?: boolean;
 }
 
 function buildWrapper(initialEntry: string) {
@@ -49,20 +50,74 @@ function buildWrapper(initialEntry: string) {
 
 function useSubject({
   projectId = 'project-main',
+  trackId,
   agents = AGENTS,
   agentPresence = PRESENCE,
-  agentsQuerySuccess = true,
+  rosterReady = true,
 }: SubjectOptions = {}) {
   const state = useAgentConsoleUiState({
     projectId,
+    trackId,
     agents,
     agentPresence,
-    agentsQuerySuccess,
+    rosterReady,
   });
   return { state, search: useLocation().search };
 }
 
 describe('useAgentConsoleUiState', () => {
+  afterEach(() => {
+    localStorage.clear();
+    jest.restoreAllMocks();
+  });
+
+  it('remembers a valid choice across visits and lets a direct link replace it', async () => {
+    const visit = (url: string, options?: SubjectOptions) =>
+      renderHook(() => useSubject(options), { wrapper: buildWrapper(url) });
+    const first = visit('/chat');
+    await waitFor(() => expect(first.result.current.state.selectedAgentId).toBe('agent-2'));
+    act(() => first.result.current.state.handleSelectAgent('agent-1'));
+    await waitFor(() => expect(first.result.current.state.selectedAgentId).toBe('agent-1'));
+    first.unmount();
+
+    const otherProject = visit('/chat', { projectId: 'other' });
+    await waitFor(() => expect(otherProject.result.current.state.selectedAgentId).toBe('agent-2'));
+    otherProject.unmount();
+    const otherTrack = visit('/chat', { trackId: 'other' });
+    await waitFor(() => expect(otherTrack.result.current.state.selectedAgentId).toBe('agent-2'));
+    otherTrack.unmount();
+
+    const back = visit('/chat?view=terminal');
+    await waitFor(() => expect(back.result.current.search).toBe('?view=terminal&agent=agent-1'));
+    back.unmount();
+    const direct = visit('/chat?agent=agent-2');
+    expect(direct.result.current.state.selectedAgentId).toBe('agent-2');
+    direct.unmount();
+    const last = visit('/chat');
+    await waitFor(() => expect(last.result.current.state.selectedAgentId).toBe('agent-2'));
+  });
+
+  it.each(['disabled', 'removed'])('ignores a remembered agent that is now %s', async (reason) => {
+    const first = renderHook(() => useSubject(), { wrapper: buildWrapper('/chat?agent=agent-1') });
+    first.unmount();
+    const agents =
+      reason === 'removed' ? [AGENTS[1]] : [{ ...AGENTS[0], disabled: true }, AGENTS[1]];
+    const { result } = renderHook(() => useSubject({ agents }), { wrapper: buildWrapper('/chat') });
+    await waitFor(() => expect(result.current.state.selectedAgentId).toBe('agent-2'));
+  });
+
+  it('still opens and switches agents when browser storage is blocked', async () => {
+    const blocked = () => {
+      throw new Error('Storage disabled');
+    };
+    jest.spyOn(Storage.prototype, 'getItem').mockImplementation(blocked);
+    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(blocked);
+    const { result } = renderHook(() => useSubject(), { wrapper: buildWrapper('/chat') });
+    await waitFor(() => expect(result.current.state.selectedAgentId).toBe('agent-2'));
+    act(() => result.current.state.handleSelectAgent('agent-1'));
+    await waitFor(() => expect(result.current.state.selectedAgentId).toBe('agent-1'));
+  });
+
   it.each([
     { label: 'bare URL', url: '/chat' },
     { label: 'stale agent URL', url: '/chat?agent=stale-agent' },
@@ -74,7 +129,7 @@ describe('useAgentConsoleUiState', () => {
 
   it('preserves an unknown selection until the agents query succeeds', () => {
     const { result } = renderHook(
-      () => useSubject({ agents: [], agentPresence: {}, agentsQuerySuccess: false }),
+      () => useSubject({ agents: [], agentPresence: {}, rosterReady: false }),
       {
         wrapper: buildWrapper('/chat?agent=unknown'),
       },
@@ -82,6 +137,17 @@ describe('useAgentConsoleUiState', () => {
 
     expect(result.current.state.selectedAgentId).toBe('unknown');
     expect(result.current.search).toBe('?agent=unknown');
+  });
+
+  it('keeps the URL agent while the loaded roster belongs to an unresolved track selection', () => {
+    const { result, rerender } = renderHook((options: SubjectOptions) => useSubject(options), {
+      wrapper: buildWrapper('/chat?agent=agent-1'),
+      initialProps: { agents: [AGENTS[1]], rosterReady: false },
+    });
+    expect(result.current.search).toBe('?agent=agent-1');
+    rerender({ agents: AGENTS, rosterReady: true });
+    expect(result.current.search).toBe('?agent=agent-1');
+    expect(result.current.state.selectedAgent?.id).toBe('agent-1');
   });
 
   it('uses deterministic name then ID ordering when no Project Owner exists', async () => {
@@ -167,7 +233,7 @@ describe('useAgentConsoleUiState', () => {
 
   it('clears the URL selection after a successful zero-agent load', async () => {
     const { result } = renderHook(
-      () => useSubject({ agents: [], agentPresence: {}, agentsQuerySuccess: true }),
+      () => useSubject({ agents: [], agentPresence: {}, rosterReady: true }),
       { wrapper: buildWrapper('/chat?agent=stale-agent') },
     );
 

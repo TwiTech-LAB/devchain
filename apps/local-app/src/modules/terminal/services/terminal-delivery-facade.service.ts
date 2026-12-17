@@ -31,6 +31,7 @@ export class TerminalDeliveryFacade {
     try {
       await this.terminalIO.deliverImmediate(sessionRef, message, {
         ...options,
+        humanPrompt: false,
         submitKeys: options?.submitKeys ?? ['Enter'],
         confirm: options?.confirm ?? false,
       });

@@ -8,6 +8,7 @@ import {
 import { ProviderCliVersionsService } from '../../providers/services/provider-cli-versions.service';
 import { RemoteProviderCliSettingsService } from './remote-provider-cli-settings.service';
 import { RemoteProviderUsageSettingsService } from './remote-provider-usage-settings.service';
+import { RemoteOperatorPublicSettingsService } from './remote-operator-public-settings.service';
 import { RemoteProviderSettingsService } from './remote-provider-settings.service';
 import { RemoteVaultPushService } from './remote-vault-push.service';
 import {
@@ -125,11 +126,13 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
     private readonly notices: HomeSharedVmNoticesService,
     private readonly vaultPush: RemoteVaultPushService,
     private readonly integrationPush: RemoteIntegrationPushService,
+    private readonly operatorPublicSettings: RemoteOperatorPublicSettingsService,
   ) {}
 
   onModuleInit(): void {
     this.vaultPush.useHealth((remoteId) => this.getState(remoteId));
     this.integrationPush.useHealth((remoteId) => this.getState(remoteId));
+    this.operatorPublicSettings.useHealth((remoteId) => this.getState(remoteId));
     this.unregisterCliCheck = this.cliVersions.registerRemoteCheck(async () => {
       const { items } = await this.storage.listRemotes({ limit: 500 });
       await Promise.all(
@@ -198,6 +201,7 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
   }
 
   private async refreshNow(remoteId: string): Promise<void> {
+    this.operatorPublicSettings.reconcile();
     const remote = await this.storage.getRemote(remoteId);
     if (!remote.baseUrl) {
       this.commit(remote.id, OFFLINE_DEFAULT_STATE);
@@ -209,6 +213,7 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
   }
 
   private async pollAll(): Promise<void> {
+    this.operatorPublicSettings.reconcile();
     let remotes: Remote[];
     try {
       const result = await this.storage.listRemotes({ limit: 500 });
@@ -325,6 +330,7 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
         void this.skillSettings.pushIfChanged(remoteId, skillCycle);
         void this.cliSettings.pushIfChanged(remoteId);
         void this.usageSettings.pushIfChanged(remoteId);
+        void this.operatorPublicSettings.pushIfChanged(remoteId);
         void this.providerSettings.pushIfChanged(remoteId);
         void this.vaultPush.pushIfChanged(
           remoteId,

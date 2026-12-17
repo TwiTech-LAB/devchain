@@ -1,3 +1,4 @@
+import { ApiContract } from '../../../common/http/api-contract';
 import {
   Controller,
   Get,
@@ -32,12 +33,40 @@ export class SettingsController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'settings.get',
+    summary: "Read the selected DevChain instance's settings.",
+    effect: 'read',
+    routing: 'instance',
+    description:
+      "Use target.projectId to read initial session prompt settings on the project's owner. Omit the target to read provider usage settings at home.",
+    secrets: { response: ['registry.url'] },
+  })
   getSettings(): SettingsDto {
     logger.info('GET /api/settings');
     return this.settingsService.getSettings();
   }
 
   @Put()
+  @ApiContract({
+    id: 'settings.update',
+    summary: 'Update settings on the selected DevChain instance.',
+    effect: 'write',
+    routing: 'instance',
+    description:
+      "Include the project's projectId in the body to set its initial session prompt on the owning instance. Omit the target and projectId to update provider usage settings at home. A human administrator sets registry.url with a direct PUT /api/settings request to the selected instance. Template operations maintain registryTemplates.",
+    body: SettingsSchema,
+    secrets: {
+      request: ['registry.url', 'registryTemplates'],
+      // The UI has no control for these two fields.
+      requestGuidance: {
+        'registry.url':
+          'A human administrator sets "registry.url" with a direct PUT /api/settings request to the selected instance.',
+        registryTemplates: 'Template operations maintain "registryTemplates". Omit it.',
+      },
+      response: ['registry.url'],
+    },
+  })
   async updateSettings(@Body() body: unknown): Promise<SettingsDto> {
     logger.info('PUT /api/settings');
     const settings = SettingsSchema.parse(body);
@@ -72,6 +101,14 @@ export class SettingsController {
    * Merges with existing autoClean.statusIds mapping.
    */
   @Post('autoclean/:projectId')
+  @ApiContract({
+    id: 'settings.update-autoclean',
+    summary: 'Set the project statuses that trigger automatic agent unassignment.',
+    effect: 'write',
+    routing: 'project',
+    projectParam: 'projectId',
+    body: AutoCleanStatusIdsSchema,
+  })
   async updateAutoCleanStatusIds(
     @Param('projectId') projectId: string,
     @Body() body: unknown,

@@ -36,7 +36,25 @@ function projectRecipient(payload: P): Record<string, unknown> {
   return recipient as Record<string, unknown>;
 }
 
+const operatorHelperHint: Omit<BroadcastRegistryTopicEntry<P>, 'type'> = {
+  topic: 'operator-helpers',
+  payloadProjection: () => ({}),
+  clientReaction: { kind: 'invalidate', owner: 'OperatorHelperApprovalModal' },
+};
+
+function trackState(type: string): BroadcastRegistryTopicEntry<P> {
+  return {
+    topic: (payload) => `project/${payload.projectId}/state`,
+    type,
+    payloadProjection: (payload) => ({ trackId: payload.trackId }),
+    clientReaction: { kind: 'invalidate', owner: 'useChatSocket' },
+  };
+}
+
 export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]> = {
+  'track.created': [trackState('track.created')],
+  'track.updated': [trackState('track.updated')],
+  'track.removed': [trackState('track.removed')],
   // ── Activity ──
   'session.activity.changed': [
     {
@@ -113,7 +131,7 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
         agentId: p.agentId ?? null,
         parentId: p.parentId ?? null,
       }),
-      clientReaction: { kind: 'invalidate', owner: 'useBoardSync' },
+      clientReaction: { kind: 'invalidate', owner: 'useBoardSync, useChatSocket' },
     },
   ],
   'epic.deleted': [
@@ -126,7 +144,7 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
         title: p.title,
         parentId: p.parentId ?? null,
       }),
-      clientReaction: { kind: 'invalidate', owner: 'useBoardSync' },
+      clientReaction: { kind: 'invalidate', owner: 'useBoardSync, useChatSocket' },
     },
   ],
   'epic.updated': [
@@ -141,7 +159,10 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
         epicTitle: p.epicTitle,
         changes: p.changes,
       }),
-      clientReaction: { kind: 'invalidate', owner: 'useBoardSync, useEpicDetailSync' },
+      clientReaction: {
+        kind: 'invalidate',
+        owner: 'useBoardSync, useEpicDetailSync, useChatSocket',
+      },
     },
     // Second entry: the event-bus visualization. `epic.updated` fires for every field
     // change, so `shouldBroadcast` keeps status/title/parent edits off this topic and
@@ -230,7 +251,10 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
       topic: (p) => `project/${p.projectId}/epics`,
       type: 'remote-synced',
       payloadProjection: (p) => ({ projectId: p.projectId }),
-      clientReaction: { kind: 'invalidate', owner: 'useBoardSync, useEpicDetailSync' },
+      clientReaction: {
+        kind: 'invalidate',
+        owner: 'useBoardSync, useEpicDetailSync, useChatSocket',
+      },
     },
     {
       topic: (p) => `workspace/${p.workspaceId}/epic-relations`,
@@ -313,7 +337,7 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
         teamId: p.teamId ?? null,
         teamName: p.teamName ?? null,
       }),
-      clientReaction: { kind: 'invalidate', owner: 'useChatSocket' },
+      clientReaction: { kind: 'invalidate', owner: 'useChatSocket, useBoardSync' },
       // Carries agent/team NAMES — real content, withheld on a plaintext push.
       contentBearing: true,
     },
@@ -609,6 +633,9 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
       clientReaction: { kind: 'custom-handler', owner: 'VaultRequestModal' },
     },
   ],
+  'operator.helper.pending': [{ ...operatorHelperHint, type: 'pending' }],
+  'operator.helper.resolved': [{ ...operatorHelperHint, type: 'resolved' }],
+  'operator.helper.revoked': [{ ...operatorHelperHint, type: 'revoked' }],
   'session.recommendation': [
     {
       topic: 'system',

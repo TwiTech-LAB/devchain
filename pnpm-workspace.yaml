@@ -2,6 +2,7 @@ packages:
   - 'apps/local-app'
   - 'packages/shared'
   - 'packages/proxmox-client'
+  - 'packages/operator-helper'
 
 enablePrePostScripts: true
 injectWorkspacePackages: true

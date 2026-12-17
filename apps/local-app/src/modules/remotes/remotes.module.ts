@@ -1,3 +1,6 @@
+import { TrackHandoff } from './operations/track-handoff';
+import { WorktreesModule } from '../worktrees/worktrees.module';
+import { TeamsStore } from '../teams/storage/teams.store';
 import { RemoteWorktreeGuard } from './operations/remote-worktree-guard';
 import { RemoteApiKeyManagementService } from './auth/remote-api-key-management.service';
 import { RemoteApiKeyController } from './controllers/remote-api-key.controller';
@@ -9,6 +12,7 @@ import { HostProviderCliSettingsController } from './host/host-provider-cli-sett
 import { HostProviderCliSettingsService } from './host/host-provider-cli-settings.service';
 import { RemoteProviderCliSettingsService } from './services/remote-provider-cli-settings.service';
 import { HostProviderUsageSettingsController } from './host/host-provider-usage-settings.controller';
+import { HostOperatorPublicSettingsModule } from './host/host-operator-public-settings.module';
 import { HostProviderUsageSettingsService } from './host/host-provider-usage-settings.service';
 import { RemoteProviderUsageSettingsService } from './services/remote-provider-usage-settings.service';
 import { HostProviderSettingsController } from './host/host-provider-settings.controller';
@@ -19,6 +23,8 @@ import { VaultModule } from '../vault/vault.module';
 import { RemoteSkillSettingsService } from './services/remote-skill-settings.service';
 import { SkillsModule } from '../skills/skills.module';
 import { SettingsModule } from '../settings/settings.module';
+import { OperatorPublicLinkModule } from '../operator-mcp/operator-public-link.module';
+import { RemoteOperatorPublicSettingsService } from './services/remote-operator-public-settings.service';
 import { HostSkillSettingsController } from './host/host-skill-settings.controller';
 import { HostVaultController } from './host/host-vault.controller';
 import { HostIntegrationsController } from './host/host-integrations.controller';
@@ -88,6 +94,7 @@ import { ProjectWriteAdmissionModule } from './admission/project-write-admission
 import { SessionsModule } from '../sessions/sessions.module';
 import { RemoteBindingsService } from './services/remote-bindings.service';
 import { ProjectSessionsStopper } from './services/project-sessions-stopper.service';
+import { RemoteRoutineScheduler } from './sync/remote-routine-scheduler.service';
 import { RemoteLiveSyncService } from './sync/remote-live-sync.service';
 import { FolderPairs } from './sync/folder-pair';
 import { RemoteHostClient } from './operations/remote-host.client';
@@ -169,14 +176,17 @@ import {
     ProviderCliStateModule,
     SkillsModule,
     SettingsModule,
+    OperatorPublicLinkModule,
     StorageModule,
     RealtimeBroadcastModule,
     EventsModule,
     ProjectWriteAdmissionModule,
     HostHelperModule,
+    HostOperatorPublicSettingsModule,
     SessionsModule,
     EpicTimeStoreModule,
     FileSyncModule,
+    WorktreesModule,
     GitModule,
     ProcessExecutorModule,
     ProviderAuthModule,
@@ -230,6 +240,8 @@ import {
     { provide: HOME_GIT_HANDOVER_TIMINGS, useValue: DEFAULT_HOME_GIT_HANDOVER_TIMINGS },
     { provide: HOME_GIT_WRITE_TIMINGS, useValue: DEFAULT_HOME_GIT_WRITE_TIMINGS },
     RemoteWorktreeGuard,
+    TeamsStore,
+    TrackHandoff,
     ConnectChoicesStore,
     SharedFoldersStore,
     SharedFoldersService,
@@ -240,6 +252,7 @@ import {
     RemoteProviderCliSettingsService,
     HostProviderUsageSettingsService,
     RemoteProviderUsageSettingsService,
+    RemoteOperatorPublicSettingsService,
     HostProviderSettingsService,
     RemoteProviderSettingsService,
     RemoteVaultPushService,
@@ -273,6 +286,7 @@ import {
     TranscriptHandoff,
     RemoteBindingsService,
     ProjectSessionsStopper,
+    RemoteRoutineScheduler,
     RemoteLiveSyncService,
     RemoteFileSyncService,
     FolderPairs,

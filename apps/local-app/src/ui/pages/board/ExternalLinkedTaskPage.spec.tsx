@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from 'react-router-dom';
 import type { ExternalTaskSourceSummary } from '@/modules/external-integrations/models/external-provider.models';
 import type { IntegrationConnectionState } from '@/ui/hooks/useIntegrationConnections';
+import type { LinkedTaskComment } from '@/ui/hooks/board/useLinkedTaskComment';
 import { parseBoardReturnUrl } from '@/ui/lib/external-board';
 import { ExternalLinkedTaskRoute } from './ExternalLinkedTaskPage';
 
@@ -187,6 +188,8 @@ describe('ExternalLinkedTaskPage route ownership', () => {
       selectedProjectId: 'project-1',
       selectedProject: { id: 'project-1' },
       projectsLoading: false,
+      projectsRefreshing: false,
+      projectsError: false,
       projectActivation: null,
       activateProject: activateProjectMock,
     });
@@ -263,6 +266,7 @@ describe('ExternalLinkedTaskPage route ownership', () => {
     expect(useIntegrationConnectionsMock).toHaveBeenLastCalledWith({
       projectId: 'project-2',
       enabled: true,
+      verifyOnEntry: true,
     });
     expect(screen.getByText('Task dialog')).toBeInTheDocument();
     expect(mockDialogProps.last).toEqual(
@@ -402,6 +406,160 @@ describe('ExternalLinkedTaskPage route ownership', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Simulate dialog close' }));
     if (path === null) expect(mockNavigate).toHaveBeenCalledWith(-1);
     else expect(mockNavigate).toHaveBeenCalledWith(path, { replace: true });
+  });
+
+  it.each(['switch', 'close'])('keeps only the validated Board context on %s', (action) => {
+    const entry = { projectId: 'project-1', board: 'default' };
+    const boardReturnUrl = '/board?st=s1&v=list';
+    renderRoute('jira', 'epic-1', {
+      boardReturnUrl,
+      boardReturnEntry: { ...entry, extra: 1 },
+      other: true,
+    });
+    if (action === 'switch') {
+      fireEvent.click(screen.getByRole('link', { name: 'DevChain' }));
+      expect(screen.getByTestId('epic-location-state')).toHaveTextContent(
+        JSON.stringify({ boardReturnUrl, boardReturnEntry: entry }),
+      );
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Simulate dialog close' }));
+      expect(mockNavigate).toHaveBeenCalledTimes(1);
+      expect(mockNavigate).toHaveBeenCalledWith(boardReturnUrl, {
+        replace: true,
+        state: { trackEntry: entry },
+      });
+    }
+  });
+
+  it.each(['projectsLoading', 'projectsRefreshing', 'projectsError'])(
+    'suspends a linked comment during %s and keeps it for the same Board owner',
+    (reason) => {
+      const state = {
+        boardReturnUrl: '/board?v=list&tr=main',
+        boardReturnEntry: { projectId: 'project-1', board: 'filters' },
+      };
+      const route = () => routeTree('jira', 'epic-1', state);
+      const view = render(route());
+      const draft = () => mockDialogProps.last?.linkedComment as LinkedTaskComment;
+      act(() => draft().setText('Unsent'));
+      mockSelection[reason] = true;
+      view.rerender(route());
+      expect(screen.queryByText('Task dialog')).not.toBeInTheDocument();
+      expect(screen.queryByText(/unavailable in the current project/)).not.toBeInTheDocument();
+      expect(useLinkedTaskOwnershipMock).toHaveBeenLastCalledWith('epic-1', { enabled: false });
+      expect(useIntegrationConnectionsMock).toHaveBeenLastCalledWith({
+        projectId: null,
+        enabled: false,
+      });
+      expect(activateProjectMock).not.toHaveBeenCalled();
+      mockSelection[reason] = false;
+      if (reason === 'projectsError') {
+        useLinkedTaskOwnershipMock.mockReturnValue(ownershipValue({ isError: true }));
+        view.rerender(route());
+        expect(screen.getByText('Owning project unavailable')).toBeInTheDocument();
+        expect(screen.queryByText('Task dialog')).not.toBeInTheDocument();
+        useLinkedTaskOwnershipMock.mockReturnValue(ownershipValue());
+      }
+      view.rerender(route());
+      expect(draft().text).toBe('Unsent');
+    },
+  );
+
+  it.each(['disconnect', 'unlink'])(
+    'clears the draft on confirmed %s even if the other check failed',
+    (change) => {
+      const route = () =>
+        routeTree('jira', 'epic-1', {
+          boardReturnUrl: '/board',
+          boardReturnEntry: { projectId: 'project-1', board: 'default' },
+        });
+      const view = render(route());
+      const draft = () => mockDialogProps.last?.linkedComment as LinkedTaskComment;
+      act(() => draft().setText('Unsent'));
+      const connected = { connections: [connection(true)], isLoading: false };
+      const linked = { items: [source()] };
+      useIntegrationConnectionsMock.mockReturnValue(
+        change === 'disconnect'
+          ? { connections: [connection(false)], isLoading: false }
+          : { ...connected, error: new Error('Unavailable') },
+      );
+      useEpicExternalSourcesMock.mockReturnValue(
+        sourcesValue(
+          change === 'unlink' ? { data: { items: [] } } : { data: linked, isError: true },
+        ),
+      );
+      view.rerender(route());
+      expect(screen.queryByText('Task dialog')).not.toBeInTheDocument();
+      useIntegrationConnectionsMock.mockReturnValue(connected);
+      useEpicExternalSourcesMock.mockReturnValue(sourcesValue({ data: linked }));
+      view.rerender(route());
+      expect(draft().text).toBe('');
+    },
+  );
+
+  it.each(['confirmed', 'still loading'])(
+    'discards the draft when the user switches workspaces and the new project is %s',
+    (status) => {
+      const state = {
+        boardReturnUrl: '/board',
+        boardReturnEntry: { projectId: 'project-1', board: 'default' },
+      };
+      const route = () => routeTree('jira', 'epic-1', state);
+      const view = render(route());
+      const draft = () => mockDialogProps.last?.linkedComment as LinkedTaskComment;
+      act(() => draft().setText('Unsent'));
+      mockSelection.selectedWorkspaceId = 'workspace-2';
+      if (status === 'still loading') {
+        mockSelection.projectsLoading = true;
+        mockSelection.selectedProjectId = undefined;
+        view.rerender(route());
+        expect(screen.queryByText('Task dialog')).not.toBeInTheDocument();
+        mockSelection.selectedWorkspaceId = 'workspace-1';
+        mockSelection.selectedProjectId = 'project-1';
+        mockSelection.projectsLoading = false;
+      } else {
+        useLinkedTaskOwnershipMock.mockReturnValue(
+          ownershipValue({
+            project: { id: 'project-1', workspaceId: 'workspace-2', name: 'Other' },
+          }),
+        );
+      }
+      view.rerender(route());
+      expect(draft().text).toBe('');
+    },
+  );
+
+  it('does not reactivate an old project on Forward from a different Board', () => {
+    mockSelection.selectedProjectId = 'project-2';
+    mockSelection.selectedProject = { id: 'project-2' };
+    const entry = { projectId: 'project-1', board: 'filters' };
+    renderRoute('jira', 'epic-1', { boardReturnUrl: '/board?tr=main', boardReturnEntry: entry });
+    expect(activateProjectMock).not.toHaveBeenCalled();
+    expect(useLinkedTaskOwnershipMock).toHaveBeenCalledWith('epic-1', { enabled: false });
+    expect(useEpicExternalSourcesMock).toHaveBeenCalledWith('epic-1', { enabled: false });
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(mockNavigate).toHaveBeenCalledWith('/board?tr=main', {
+      replace: true,
+      state: { trackEntry: entry },
+    });
+  });
+
+  it('cannot use return metadata to activate a different owning project', () => {
+    useLinkedTaskOwnershipMock.mockReturnValue(
+      ownershipValue({
+        project: { id: 'project-2', workspaceId: 'workspace-2', name: 'Other' },
+      }),
+    );
+    renderRoute('jira', 'epic-1', {
+      boardReturnUrl: '/board?tr=main',
+      boardReturnEntry: { projectId: 'project-1', board: 'filters' },
+    });
+    expect(activateProjectMock).not.toHaveBeenCalled();
+    expect(useIntegrationConnectionsMock).toHaveBeenLastCalledWith({
+      projectId: null,
+      enabled: false,
+    });
+    expect(screen.getByRole('button', { name: 'Close' })).toBeInTheDocument();
   });
 
   it('shows the Task view navigation with the provider view active', async () => {

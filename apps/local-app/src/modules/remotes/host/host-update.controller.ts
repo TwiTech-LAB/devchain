@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
@@ -17,6 +18,10 @@ const ProjectRootBodySchema = z.object({ path: z.string().min(1).max(4096) }).st
  * Only the bootstrap service of an unclaimed VM accepts a claim.
  */
 @ApiTags('host')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Handles VM claim, host updates, Docker setup, and project-root checks from home.',
+})
 @Controller('api/host')
 export class HostUpdateController {
   constructor(private readonly helper: HostHelperService) {}

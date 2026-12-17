@@ -1,3 +1,7 @@
+import type {
+  OperatorPermissionHead,
+  OperatorPermissionIdentity,
+} from '../local/delegates/operator-mcp-settings.delegate';
 import { Injectable, Inject, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { EventsService } from '../../events/services/events.service';
@@ -18,6 +22,18 @@ import { CoreSettingsDelegate } from '../local/delegates/core-settings.delegate'
 import { MessagePoolSettingsDelegate } from '../local/delegates/message-pool-settings.delegate';
 import { RegistrySettingsDelegate } from '../local/delegates/registry-settings.delegate';
 import {
+  OperatorMcpSettingsDelegate,
+  type OperatorMcpSettings,
+} from '../local/delegates/operator-mcp-settings.delegate';
+import {
+  OperatorPublicSettingsDelegate,
+  type HostOperatorPublicSettingsSnapshot,
+} from '../local/delegates/operator-public-settings.delegate';
+import {
+  OperatorVmBindingsDelegate,
+  type OperatorVmBinding,
+} from '../local/delegates/operator-vm-bindings.delegate';
+import {
   type HomePushedSkillSource,
   type CompletedSkillSync,
   SkillsSettingsDelegate,
@@ -27,6 +43,9 @@ import { GithubStarSettingsDelegate } from '../local/delegates/github-star-setti
 import { assertProjectMapsReadable, readProjectMap } from '../local/project-settings-slices';
 import type { GithubStarState } from '../../github-star/github-star.dto';
 import type {
+  OperatorVmDirectory,
+  OperatorVmProgress,
+  OperatorVmPermission,
   ProviderCliVersionEntry,
   ProviderCliVersionSettingsMap,
   ProjectReplicaSettingKey,
@@ -70,6 +89,9 @@ export class SettingsService {
   private readonly skillsDelegate: SkillsSettingsDelegate;
   private readonly providerCliDelegate: ProviderCliSettingsDelegate;
   private readonly githubStarDelegate: GithubStarSettingsDelegate;
+  private readonly operatorMcpDelegate: OperatorMcpSettingsDelegate;
+  private readonly operatorPublicDelegate: OperatorPublicSettingsDelegate;
+  private readonly operatorVmBindings: OperatorVmBindingsDelegate;
 
   constructor(
     @Inject(DB_CONNECTION) private readonly db: BetterSQLite3Database,
@@ -83,6 +105,9 @@ export class SettingsService {
     this.skillsDelegate = new SkillsSettingsDelegate({ sqlite });
     this.providerCliDelegate = new ProviderCliSettingsDelegate({ sqlite });
     this.githubStarDelegate = new GithubStarSettingsDelegate({ sqlite });
+    this.operatorMcpDelegate = new OperatorMcpSettingsDelegate(sqlite, eventEmitter);
+    this.operatorPublicDelegate = new OperatorPublicSettingsDelegate(sqlite, eventEmitter);
+    this.operatorVmBindings = new OperatorVmBindingsDelegate(sqlite);
     this.messagePoolDelegate = new MessagePoolSettingsDelegate({
       sqlite,
       gate,
@@ -143,6 +168,69 @@ export class SettingsService {
 
   getEpicAssignedTemplate(): string {
     return this.coreDelegate.getEpicAssignedTemplate();
+  }
+
+  getOperatorMcpSettings(): OperatorMcpSettings {
+    return this.operatorMcpDelegate.read();
+  }
+
+  updateOperatorMcpSettings(
+    mutate: (current: OperatorMcpSettings) => OperatorMcpSettings,
+  ): Promise<OperatorMcpSettings> {
+    return this.operatorMcpDelegate.update(mutate);
+  }
+
+  getOperatorPermissionHead(identity: OperatorPermissionIdentity) {
+    return this.operatorMcpDelegate.permissionHead(identity);
+  }
+
+  saveOperatorPermissionHead(identity: OperatorPermissionIdentity, head: OperatorPermissionHead) {
+    return this.operatorMcpDelegate.savePermissionHead(identity, head);
+  }
+
+  getOperatorReplayCutoff(): number {
+    return this.operatorMcpDelegate.readReplayCutoff();
+  }
+
+  raiseOperatorReplayCutoff(ts: number): Promise<void> {
+    return this.operatorMcpDelegate.raiseReplayCutoff(ts);
+  }
+
+  readOperatorVmDirectory(getVms: () => OperatorVmDirectory['vms']): Promise<OperatorVmDirectory> {
+    return this.operatorMcpDelegate.readVmDirectory(getVms);
+  }
+
+  getHostOperatorPublicSettings(): HostOperatorPublicSettingsSnapshot | null {
+    return this.operatorPublicDelegate.read();
+  }
+
+  getHostOperatorPermission(): OperatorVmPermission | null {
+    return this.operatorPublicDelegate.readPermission();
+  }
+
+  getHostOperatorProgress(): OperatorVmProgress | null {
+    return this.operatorPublicDelegate.readProgress();
+  }
+
+  updateHostOperatorPublicSettings(
+    mutate: (
+      current: HostOperatorPublicSettingsSnapshot | null,
+    ) => HostOperatorPublicSettingsSnapshot | null,
+    progress?: OperatorVmProgress | null,
+    permission?: OperatorVmPermission | null,
+  ): Promise<HostOperatorPublicSettingsSnapshot | null> {
+    return this.operatorPublicDelegate.update(mutate, progress, permission);
+  }
+
+  getOperatorVmBindings(): Record<string, OperatorVmBinding> {
+    return this.operatorVmBindings.read();
+  }
+
+  updateOperatorVmBinding(
+    remoteId: string,
+    mutate: (current: OperatorVmBinding | null) => OperatorVmBinding | null,
+  ): Promise<boolean> {
+    return this.operatorVmBindings.updateQueued(remoteId, mutate);
   }
 
   // --- Messaging ---

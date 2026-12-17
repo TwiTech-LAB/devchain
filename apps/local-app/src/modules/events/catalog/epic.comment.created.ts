@@ -15,6 +15,7 @@ export const epicCommentCreatedEvent = {
     commentId: z.string().min(1),
     epicId: z.string().min(1),
     projectId: z.string().min(1),
+    trackId: z.string().min(1).nullable().optional(),
     parentId: z.string().min(1).nullable(),
     authorName: z.string().min(1),
     content: z.string().min(1),

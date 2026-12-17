@@ -536,31 +536,6 @@ export function StatusesPage() {
 
   return (
     <div>
-      <div className="mb-6 flex items-start justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold mb-2">Status Management</h1>
-          {selectedProjectId ? (
-            <p className="text-muted-foreground">
-              Manage statuses for{' '}
-              <span className="font-semibold text-foreground">
-                {activeProject?.name ?? 'the selected project'}
-              </span>
-              .
-            </p>
-          ) : (
-            <p className="text-muted-foreground">
-              Select a project from the header to manage its statuses.
-            </p>
-          )}
-        </div>
-        {selectedProjectId && (
-          <Button onClick={() => setShowDialog(true)}>
-            <Plus className="h-4 w-4 mr-2" />
-            Create Status
-          </Button>
-        )}
-      </div>
-
       {!selectedProjectId && (
         <div className="flex flex-col items-center justify-center py-12 text-center">
           <AlertCircle className="h-12 w-12 text-muted-foreground mb-4" />
@@ -573,21 +548,28 @@ export function StatusesPage() {
 
       {selectedProjectId && (
         <>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
+            {statusesData && (
+              <p className="text-sm text-muted-foreground">
+                Drag statuses to reorder them. Changes are saved automatically.
+              </p>
+            )}
+            <Button className="ml-auto" onClick={() => setShowDialog(true)}>
+              <Plus className="h-4 w-4 mr-2" />
+              Create Status
+            </Button>
+          </div>
+
           {isLoading && <p className="text-muted-foreground">Loading statuses...</p>}
 
           {statusesData && (
-            <div>
-              <p className="text-sm text-muted-foreground mb-4">
-                Drag statuses to reorder them. Changes are saved automatically.
-              </p>
-              <StatusList
-                statuses={sortedStatuses}
-                onReorder={handleReorder}
-                onEdit={handleEdit}
-                onDelete={handleDelete}
-                autoCleanStatusIds={autoCleanStatusIds}
-              />
-            </div>
+            <StatusList
+              statuses={sortedStatuses}
+              onReorder={handleReorder}
+              onEdit={handleEdit}
+              onDelete={handleDelete}
+              autoCleanStatusIds={autoCleanStatusIds}
+            />
           )}
         </>
       )}

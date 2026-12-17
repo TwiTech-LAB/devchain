@@ -9,6 +9,7 @@ const DIRECT_PROJECT_COLUMNS = {
   tag: 'tags',
   profile: 'agent_profiles',
   guest: 'guests',
+  track: 'tracks',
   worktree: 'worktrees',
   status: 'statuses',
   watcher: 'terminal_watchers',

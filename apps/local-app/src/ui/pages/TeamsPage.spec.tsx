@@ -221,6 +221,21 @@ describe('TeamsPage', () => {
     queryClient.clear();
   });
 
+  // The page owns the choice between project guidance and the team creation flow.
+  it('guides users to select a project before offering team creation', () => {
+    useSelectedProjectMock.mockReturnValue({
+      ...projectSelectionValue,
+      selectedProjectId: null,
+      selectedProject: null,
+    });
+    const { Wrapper } = createWrapper();
+    render(<TeamsPage />, { wrapper: Wrapper });
+
+    expect(screen.getByText(/select a project to manage teams/i)).toBeVisible();
+    expect(screen.queryByRole('button', { name: /create team/i })).not.toBeInTheDocument();
+    expect(screen.queryByText('No teams yet')).not.toBeInTheDocument();
+  });
+
   it('renders empty state when no teams', async () => {
     global.fetch = buildFetchMock({ teams: [] }) as unknown as typeof fetch;
     const { Wrapper, queryClient } = createWrapper();

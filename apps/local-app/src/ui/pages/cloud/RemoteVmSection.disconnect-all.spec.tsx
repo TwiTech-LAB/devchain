@@ -53,6 +53,14 @@ async function review() {
   await userEvent.click(reviewButton());
 }
 
+function createGate() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { gate, release };
+}
+
 beforeEach(() => {
   resetRemoteVmFixture({
     useSelectedProject: mockUseSelectedProject,
@@ -69,6 +77,23 @@ beforeEach(() => {
 });
 
 it('checks all projects, keeps identical Docker group keys separate and submits one reviewed batch', async () => {
+  const { gate, release } = createGate();
+  fx.overrides.disconnectAll = async (remoteId, input) => {
+    await gate;
+    return fx.defaults.disconnectAll(remoteId, input);
+  };
+  fx.overrides.readRemoteProjectLanes = async () => ({
+    lanes: [
+      {
+        name: 'topic',
+        path: '/track',
+        branch: 'devchain/topic',
+        dirty: false,
+        trackId: 'id',
+        inspection: { name: 'Topic', status: 'clean', reason: null },
+      },
+    ],
+  });
   fx.allProjects.push({ id: 'p3', name: 'Plain Project', rootPath: '/tmp/p3', workspaceId: 'w1' });
   fx.bindingsData.push({ projectId: 'p3', remoteId: 'r1', state: 'remote' });
   fx.overrides.readDockerSyncState = async (projectId) =>
@@ -110,17 +135,25 @@ it('checks all projects, keeps identical Docker group keys separate and submits 
       ],
     ]),
   );
+  const detail = { name: 'Disconnect all · lab-vm' };
+  expect(dialog()).toBeInTheDocument();
+  expect(screen.queryByRole('dialog', detail)).not.toBeInTheDocument();
+  expect(new URLSearchParams(fx.search).get('disconnectAll')).toBe('r1');
+
+  release();
+  await waitFor(() => {
+    const params = new URLSearchParams(fx.search);
+    expect(params.has('disconnectAll')).toBe(false);
+    expect(params.get('activity')).toBe('disconnect-all-op');
+    expect(params.get('keep')).toBe('1');
+  });
+  await screen.findByRole('dialog', detail);
+  expect(fx.calls.disconnectAll).toHaveLength(1);
   expect(fx.calls.detachProject).toHaveLength(0);
-  await screen.findByRole('dialog', { name: /Disconnect all/ });
-  expect(new URLSearchParams(fx.search).has('disconnectAll')).toBe(false);
-  expect(new URLSearchParams(fx.search).get('keep')).toBe('1');
 });
 
 it('waits for an unselected project check before allowing review', async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const { gate, release } = createGate();
   fx.overrides.readRemoteProjectLanes = async (_remoteId, projectId) => {
     if (projectId === 'p2') await gate;
     return { lanes: [] };
@@ -132,45 +165,100 @@ it('waits for an unselected project check before allowing review', async () => {
   await waitFor(() => expect(reviewButton()).toBeEnabled());
 });
 
-it.each(['file failures', 'file warning', 'lanes', 'unknown lanes', 'open operation'] as const)(
-  'blocks review for %s on another project',
-  async (kind) => {
-    if (kind === 'file failures')
-      fx.fileSyncFailures.p2 = fileSyncFailures({ home: { entries: [] } });
-    if (kind === 'file warning')
-      fx.bindingsData[1].fileSyncWarning = 'File sync will retry automatically.';
-    if (kind === 'lanes')
-      fx.overrides.readRemoteProjectLanes = async (_remoteId, projectId) => ({
-        lanes:
-          projectId === 'p2'
-            ? [{ name: 'lane-two', path: '/lane', branch: 'work', dirty: false }]
-            : [],
-      });
-    if (kind === 'unknown lanes')
-      fx.overrides.readRemoteProjectLanes = async (_remoteId, projectId) => {
-        if (projectId === 'p2') throw new Error('Lanes on the VM cannot be inspected.');
-        return { lanes: [] };
-      };
-    if (kind === 'open operation')
-      fx.operationsData = [
-        { ...makeOperation(), remoteId: 'r1', projectId: 'p2', state: 'failed', kind: 'detach' },
-      ];
-    renderSection('/?disconnectAll=r1');
-    await waitFor(() => expect(within(dialog()).getAllByText('Blocked').length).toBeGreaterThan(0));
-    expect(reviewButton()).toBeDisabled();
-    expect(fx.calls.disconnectAll).toHaveLength(0);
-    if (kind !== 'open operation') {
-      await userEvent.click(within(dialog()).getByRole('button', { name: /Project Two/ }));
-      expect(within(dialog()).getByRole('alert')).toBeInTheDocument();
-      if (kind.startsWith('file')) {
-        await userEvent.click(within(dialog()).getByRole('button', { name: 'Fix file sync' }));
-        expect(
-          await screen.findByRole('dialog', { name: 'Fix file sync · Project Two' }),
-        ).toBeInTheDocument();
-      }
+it.each([
+  'file failures',
+  'file warning',
+  'lanes',
+  'missing track',
+  'unsaved track work',
+  'unknown lanes',
+  'open operation',
+] as const)('blocks review for %s on another project', async (kind) => {
+  if (kind === 'file failures')
+    fx.fileSyncFailures.p2 = fileSyncFailures({ home: { entries: [] } });
+  if (kind === 'file warning')
+    fx.bindingsData[1].fileSyncWarning = 'File sync will retry automatically.';
+  if (kind === 'lanes')
+    fx.overrides.readRemoteProjectLanes = async (_remoteId, projectId) => ({
+      lanes:
+        projectId === 'p2'
+          ? [
+              {
+                name: 'lane-two',
+                path: '/lane',
+                branch: 'work',
+                dirty: false,
+                trackId: null,
+                inspection: null,
+              },
+            ]
+          : [],
+    });
+  if (kind === 'missing track')
+    fx.overrides.readRemoteProjectLanes = async (_remoteId, projectId) => ({
+      lanes:
+        projectId === 'p2'
+          ? [
+              {
+                name: 'topic',
+                path: '/track',
+                branch: 'devchain/topic',
+                dirty: false,
+                trackId: 'id',
+                inspection: { name: 'Topic', status: 'missing', reason: 'missing checkout' },
+              },
+            ]
+          : [],
+    });
+  // Hidden or submodule work leaves the status clean; the server refuses on the reason.
+  if (kind === 'unsaved track work')
+    fx.overrides.readRemoteProjectLanes = async (_remoteId, projectId) => ({
+      lanes:
+        projectId === 'p2'
+          ? [
+              {
+                name: 'topic',
+                path: '/track',
+                branch: 'devchain/topic',
+                dirty: true,
+                trackId: 'id',
+                inspection: {
+                  name: 'Topic',
+                  status: 'clean',
+                  reason: 'Submodule library has unpublished commits.',
+                },
+              },
+            ]
+          : [],
+    });
+  if (kind === 'unknown lanes')
+    fx.overrides.readRemoteProjectLanes = async (_remoteId, projectId) => {
+      if (projectId === 'p2') throw new Error('Lanes on the VM cannot be inspected.');
+      return { lanes: [] };
+    };
+  if (kind === 'open operation')
+    fx.operationsData = [
+      { ...makeOperation(), remoteId: 'r1', projectId: 'p2', state: 'failed', kind: 'detach' },
+    ];
+  renderSection('/?disconnectAll=r1');
+  await waitFor(() => expect(within(dialog()).getAllByText('Blocked').length).toBeGreaterThan(0));
+  expect(reviewButton()).toBeDisabled();
+  expect(fx.calls.disconnectAll).toHaveLength(0);
+  if (kind !== 'open operation') {
+    await userEvent.click(within(dialog()).getByRole('button', { name: /Project Two/ }));
+    expect(within(dialog()).getByRole('alert')).toBeInTheDocument();
+    if (kind === 'unsaved track work')
+      expect(within(dialog()).getByRole('alert')).toHaveTextContent(
+        'Topic: Submodule library has unpublished commits.',
+      );
+    if (kind.startsWith('file')) {
+      await userEvent.click(within(dialog()).getByRole('button', { name: 'Fix file sync' }));
+      expect(
+        await screen.findByRole('dialog', { name: 'Fix file sync · Project Two' }),
+      ).toBeInTheDocument();
     }
-  },
-);
+  }
+});
 
 it('reviews offline loss warnings and submits forced children without Docker choices or VM reads', async () => {
   fx.remotesData[0].online = false;

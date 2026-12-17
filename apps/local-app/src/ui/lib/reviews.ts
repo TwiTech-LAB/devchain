@@ -1,3 +1,5 @@
+import { queryOptions } from '@tanstack/react-query';
+import { fetchJsonOrThrow, SessionApiError } from './http-json';
 import type { FetchFn } from '@/ui/lib/api-transport';
 import { TONE_CLASSES } from '@/ui/lib/status-tone';
 
@@ -19,6 +21,7 @@ export type AuthorType = 'user' | 'agent';
 export interface Review {
   id: string;
   projectId: string;
+  trackId?: string | null;
   epicId: string | null;
   title: string;
   description: string | null;
@@ -51,6 +54,7 @@ export interface ReviewsListResponse {
  */
 export interface CreateReviewRequest {
   projectId: string;
+  trackId?: string;
   epicId?: string | null;
   title: string;
   description?: string | null;
@@ -412,13 +416,16 @@ export async function fetchWorkingTree(
   fetchFn: FetchFn,
   projectId: string,
   filter: WorkingTreeFilter = 'all',
+  trackId?: string,
 ): Promise<WorkingTreeResponse> {
   const params = new URLSearchParams({ projectId, filter });
-  const response = await fetchFn(`/api/git/working-tree?${params.toString()}`);
-  if (!response.ok) {
-    throw new Error('Failed to fetch working tree');
-  }
-  return response.json() as Promise<WorkingTreeResponse>;
+  if (trackId) params.set('trackId', trackId);
+  return fetchJsonOrThrow(
+    `/api/git/working-tree?${params}`,
+    {},
+    'Failed to fetch working tree',
+    fetchFn,
+  );
 }
 
 /**
@@ -443,8 +450,10 @@ export async function fetchCommitDiff(
 export async function fetchActiveReview(
   fetchFn: FetchFn,
   projectId: string,
+  trackId?: string,
 ): Promise<Review | null> {
   const params = new URLSearchParams({ projectId });
+  if (trackId) params.set('trackId', trackId);
   const response = await fetchFn(`/api/reviews/active?${params.toString()}`);
   if (!response.ok) {
     throw new Error('Failed to fetch active review');
@@ -452,6 +461,44 @@ export async function fetchActiveReview(
   const data = (await response.json()) as { review: Review | null };
   return data.review;
 }
+
+/** A 409 from the working tree read: the track or its checkout refused the read. It is final. */
+export function isTrackCheckoutRefusal(error: unknown): error is SessionApiError {
+  return error instanceof SessionApiError && error.status === 409;
+}
+
+export const reviewQueryKeys = {
+  active: (projectId: string, trackId?: string) =>
+    ['active-review', projectId, trackId ?? 'main'] as const,
+  workingTree: (projectId: string, trackId: string | undefined, filter: WorkingTreeFilter) =>
+    ['working-tree', projectId, trackId ?? 'main', filter] as const,
+  commits: (projectId: string, trackId?: string) =>
+    ['commits', projectId, trackId ?? 'main'] as const,
+};
+
+export const reviewQueries = {
+  active: (fetchFn: FetchFn, projectId: string, trackId?: string) =>
+    queryOptions({
+      queryKey: reviewQueryKeys.active(projectId, trackId),
+      queryFn: () => fetchActiveReview(fetchFn, projectId, trackId),
+    }),
+  workingTree: (
+    fetchFn: FetchFn,
+    projectId: string,
+    trackId: string | undefined,
+    filter: WorkingTreeFilter,
+  ) =>
+    queryOptions({
+      queryKey: reviewQueryKeys.workingTree(projectId, trackId, filter),
+      queryFn: () => fetchWorkingTree(fetchFn, projectId, filter, trackId),
+      retry: (count, error) => !isTrackCheckoutRefusal(error) && count < 3,
+    }),
+  commits: (fetchFn: FetchFn, projectId: string, track?: { id: string; branch: string }) =>
+    queryOptions({
+      queryKey: reviewQueryKeys.commits(projectId, track?.id),
+      queryFn: () => fetchCommits(fetchFn, projectId, { ref: track?.branch, limit: 50 }),
+    }),
+};
 
 /**
  * Close a review

@@ -1,3 +1,4 @@
+import { HOW_IT_WORKS_TAG } from '@devchain/shared';
 import { randomUUID } from 'node:crypto';
 import type { SnapshotPromptWriter } from '../../interfaces/snapshot-prompt-writer.interface';
 import type {
@@ -16,6 +17,7 @@ import type {
 import {
   and as andSync,
   asc,
+  desc,
   eq as eqSync,
   isNull as isNullSync,
   or as orSync,
@@ -75,15 +77,25 @@ export class PromptStorageDelegate
 
   private insertPrompt(data: CreatePrompt, persistedTags: readonly string[]): Prompt {
     this.txRunner.assertActiveOwnership();
-    const now = new Date().toISOString();
+    const now = Date.now();
+    let createdAt = new Date(now).toISOString();
+    if (data.projectId && persistedTags.includes(HOW_IT_WORKS_TAG)) {
+      const lastGuide = this.selectTaggedProjectPrompts(data.projectId, HOW_IT_WORKS_TAG)
+        .orderBy(desc(promptsTable.createdAt))
+        .limit(1)
+        .get();
+      const previousTime = Date.parse(lastGuide?.createdAt ?? '');
+      // Imports can write several guides in one millisecond. Their order must survive a replica copy.
+      if (previousTime >= now) createdAt = new Date(previousTime + 1).toISOString();
+    }
 
     const prompt: Prompt = {
       id: randomUUID(),
       ...data,
       tags: [...persistedTags],
       version: 1,
-      createdAt: now,
-      updatedAt: now,
+      createdAt,
+      updatedAt: createdAt,
     };
 
     this.db
@@ -99,12 +111,37 @@ export class PromptStorageDelegate
       })
       .run();
 
-    this.insertPromptTagsSync(prompt.id, persistedTags, data.projectId, now);
+    this.insertPromptTagsSync(prompt.id, persistedTags, data.projectId, createdAt);
     return prompt;
   }
 
   async getPrompt(id: string): Promise<Prompt> {
     return this.getPromptSync(id);
+  }
+
+  async findFirstTaggedProjectPrompt(
+    projectId: string,
+    tag: string,
+  ): Promise<Pick<Prompt, 'id' | 'title' | 'content'> | null> {
+    const row = this.selectTaggedProjectPrompts(projectId, tag)
+      .orderBy(asc(promptsTable.createdAt), asc(promptsTable.id))
+      .limit(1)
+      .get();
+    return row ? { id: row.id, title: row.title, content: row.content } : null;
+  }
+
+  private selectTaggedProjectPrompts(projectId: string, tag: string) {
+    return this.db
+      .select({
+        id: promptsTable.id,
+        title: promptsTable.title,
+        content: promptsTable.content,
+        createdAt: promptsTable.createdAt,
+      })
+      .from(promptsTable)
+      .innerJoin(promptTagsTable, eqSync(promptTagsTable.promptId, promptsTable.id))
+      .innerJoin(tagsTable, eqSync(tagsTable.id, promptTagsTable.tagId))
+      .where(andSync(eqSync(promptsTable.projectId, projectId), eqSync(tagsTable.name, tag)));
   }
 
   private getPromptSync(id: string): Prompt {

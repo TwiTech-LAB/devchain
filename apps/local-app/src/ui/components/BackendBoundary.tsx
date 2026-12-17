@@ -78,7 +78,7 @@ interface UnusableRemote {
   needsUpdate: boolean;
 }
 
-function unusableRemote(remote: ActiveRemote): UnusableRemote | null {
+export function unusableRemote(remote: ActiveRemote): UnusableRemote | null {
   if (!remote.online) {
     return {
       reason: `Remote "${remote.name}" is offline. Pages for this project load when it is reachable again.`,

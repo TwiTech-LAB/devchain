@@ -19,7 +19,6 @@ describe('ReviewsService', () => {
       | 'getReview'
       | 'updateReview'
       | 'deleteReview'
-      | 'listReviews'
       | 'createReviewComment'
       | 'getReviewComment'
       | 'updateReviewComment'
@@ -44,7 +43,6 @@ describe('ReviewsService', () => {
       getReview: jest.fn(),
       updateReview: jest.fn(),
       deleteReview: jest.fn(),
-      listReviews: jest.fn(),
       createReviewComment: jest.fn(),
       getReviewComment: jest.fn(),
       updateReviewComment: jest.fn(),
@@ -81,6 +79,7 @@ describe('ReviewsService', () => {
     return {
       id: overrides.id ?? reviewId,
       projectId: overrides.projectId ?? projectId,
+      trackId: overrides.trackId ?? null,
       epicId: overrides.epicId ?? null,
       title: overrides.title ?? 'Test Review',
       description: overrides.description ?? null,
@@ -763,151 +762,6 @@ describe('ReviewsService', () => {
 
       // Verify targets were never fetched (blocked before data access)
       expect(storage.getReviewCommentTargets).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('getActiveReview', () => {
-    it('returns null when all reviews are closed', async () => {
-      storage.getProject.mockResolvedValue({ id: projectId } as never);
-      storage.listReviews.mockResolvedValue({
-        items: [makeReview({ status: 'closed' })],
-        total: 1,
-        limit: 100,
-        offset: 0,
-      });
-
-      const result = await service.getActiveReview(projectId);
-
-      expect(result).toBeNull();
-    });
-
-    it('returns active review (non-closed)', async () => {
-      storage.getProject.mockResolvedValue({ id: projectId } as never);
-      const activeReview = makeReview({ status: 'draft' });
-      storage.listReviews.mockResolvedValue({
-        items: [activeReview, makeReview({ status: 'closed' })],
-        total: 2,
-        limit: 100,
-        offset: 0,
-      });
-
-      const result = await service.getActiveReview(projectId);
-
-      expect(result).toEqual(activeReview);
-    });
-  });
-
-  describe('getOrCreateActiveReview', () => {
-    it('returns existing active review', async () => {
-      const existingReview = makeReview({ status: 'pending' });
-      storage.getProject.mockResolvedValue({ id: projectId } as never);
-      storage.listReviews.mockResolvedValue({
-        items: [existingReview],
-        total: 1,
-        limit: 100,
-        offset: 0,
-      });
-
-      const result = await service.getOrCreateActiveReview(projectId, 'working-tree');
-
-      expect(result).toEqual(existingReview);
-      expect(storage.createReview).not.toHaveBeenCalled();
-    });
-
-    it('creates new review for working-tree mode with auto-title', async () => {
-      storage.getProject.mockResolvedValue({ id: projectId, name: 'Test Project' } as never);
-      storage.listReviews.mockResolvedValue({
-        items: [],
-        total: 0,
-        limit: 100,
-        offset: 0,
-      });
-      const newReview = makeReview({
-        title: 'Pre-commit review',
-        mode: 'working_tree',
-        baseSha: null,
-        headSha: null,
-      });
-      storage.createReview.mockResolvedValue(newReview);
-
-      const result = await service.getOrCreateActiveReview(projectId, 'working-tree');
-
-      expect(result).toEqual(newReview);
-      // Should NOT call resolveRef for working-tree mode
-      expect(gitService.resolveRef).not.toHaveBeenCalled();
-      expect(storage.createReview).toHaveBeenCalledWith(
-        expect.objectContaining({
-          title: 'Pre-commit review',
-          mode: 'working_tree',
-          baseRef: 'HEAD',
-          headRef: 'HEAD',
-          baseSha: null,
-          headSha: null,
-          status: 'draft',
-        }),
-      );
-    });
-
-    it('creates new review for commit mode with auto-title', async () => {
-      storage.getProject.mockResolvedValue({ id: projectId, name: 'Test Project' } as never);
-      storage.listReviews.mockResolvedValue({
-        items: [],
-        total: 0,
-        limit: 100,
-        offset: 0,
-      });
-      gitService.resolveRef.mockResolvedValue('abc1234567890');
-      const newReview = makeReview({ title: 'Review: abc1234', mode: 'commit' });
-      storage.createReview.mockResolvedValue(newReview);
-
-      const result = await service.getOrCreateActiveReview(projectId, 'commit', {
-        commitSha: 'abc1234567890',
-      });
-
-      expect(result).toEqual(newReview);
-      expect(storage.createReview).toHaveBeenCalledWith(
-        expect.objectContaining({
-          title: 'Review: abc1234',
-          mode: 'commit',
-          baseRef: 'abc1234567890^',
-          headRef: 'abc1234567890',
-          status: 'draft',
-        }),
-      );
-    });
-
-    it('throws ValidationError when commit mode without commitSha', async () => {
-      storage.getProject.mockResolvedValue({ id: projectId } as never);
-      storage.listReviews.mockResolvedValue({
-        items: [],
-        total: 0,
-        limit: 100,
-        offset: 0,
-      });
-
-      await expect(service.getOrCreateActiveReview(projectId, 'commit')).rejects.toThrow(
-        ValidationError,
-      );
-    });
-
-    it('handles race condition by returning existing review', async () => {
-      const existingReview = makeReview({
-        status: 'draft',
-        mode: 'working_tree',
-        baseSha: null,
-        headSha: null,
-      });
-      storage.getProject.mockResolvedValue({ id: projectId, name: 'Test Project' } as never);
-      // First call: no reviews, second call (after race): review exists
-      storage.listReviews
-        .mockResolvedValueOnce({ items: [], total: 0, limit: 100, offset: 0 })
-        .mockResolvedValueOnce({ items: [existingReview], total: 1, limit: 100, offset: 0 });
-      // Simulate race condition: createReview fails
-      storage.createReview.mockRejectedValue(new Error('Unique constraint violation'));
-
-      const result = await service.getOrCreateActiveReview(projectId, 'working-tree');
-
-      expect(result).toEqual(existingReview);
     });
   });
 

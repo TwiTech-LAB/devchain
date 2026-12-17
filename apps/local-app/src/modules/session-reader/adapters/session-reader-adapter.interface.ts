@@ -14,6 +14,7 @@ import type {
   UnifiedToolResult,
 } from '../dtos/unified-session.types';
 import type { TranscriptTurnState } from '../../events/signals/session-turn-signals';
+import type { TurnStep } from './utils/turn-steps';
 
 /**
  * A resolved reference to the source of a session's transcript data.
@@ -142,6 +143,8 @@ export interface IncrementalResult {
   metrics?: UnifiedMetrics;
   /** Degradation warnings from the incremental parse (merged by cache service) */
   warnings?: string[];
+  /** Current provider title after the slice, including activity-only events. */
+  activityTitle?: string | null;
   /**
    * Opaque per-adapter continuation state to carry into the next incremental parse (see
    * {@link ParseOptions.continuationState}). The cache stores it on the entry and threads it
@@ -201,6 +204,9 @@ export interface LaneSeed {
    */
   visibleContextTokens: number;
   messageCount: number;
+  /** Latest tool steps in the current turn, newest first. */
+  recentSteps?: TurnStep[];
+  activityTitle?: string | null;
   /** Opaque continuation state to carry into the next incremental parse (Codex token baseline). */
   continuationState?: unknown;
 }

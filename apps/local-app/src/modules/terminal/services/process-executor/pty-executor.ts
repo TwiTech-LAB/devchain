@@ -7,6 +7,7 @@ import {
   DaemonSpawnOptions,
   DaemonSpawnResult,
   validateEnv,
+  failedStart,
 } from './process-executor.port';
 
 @Injectable()
@@ -17,14 +18,7 @@ export class PtyExecutor extends ProcessExecutor {
 
     const [command, ...args] = options.argv;
     if (!command) {
-      return {
-        success: false,
-        exitCode: null,
-        stdout: '',
-        stderr: '',
-        timedOut: false,
-        truncated: false,
-      };
+      return failedStart();
     }
 
     return new Promise<ExecutorResult>((resolve) => {
@@ -54,14 +48,7 @@ export class PtyExecutor extends ProcessExecutor {
           env: options.env ? { ...options.env } : (process.env as Record<string, string>),
         });
       } catch (error) {
-        resolve({
-          success: false,
-          exitCode: null,
-          stdout: '',
-          stderr: '',
-          timedOut: false,
-          truncated: false,
-        });
+        resolve(failedStart());
         return;
       }
 

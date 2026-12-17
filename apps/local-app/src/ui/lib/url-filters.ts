@@ -9,6 +9,7 @@
  *
  * Supported filters (long key → short key)
  * - archived → ar (enum: active|archived|all, default: active) [server-side, triggers refetch]
+ * - track    → tr (main|track ID, default: all tracks) [client-side filter]
  * - status   → st (multi) [client-side filter]
  * - parent   → p
  * - agent    → a
@@ -25,6 +26,7 @@ import { z } from 'zod';
 
 export type BoardFilterParams = {
   archived?: 'active' | 'archived' | 'all'; // fetch type: active (default), archived, or all
+  track?: string;
   status?: string[]; // e.g. ["in_progress", "review"]
   parent?: string; // epic id or slug
   agent?: string; // agent id or name slug
@@ -39,6 +41,7 @@ export type BoardFilterParams = {
 
 export const ParamKeyMap = {
   archived: 'ar',
+  track: 'tr',
   status: 'st',
   parent: 'p',
   agent: 'a',
@@ -63,6 +66,7 @@ export const ShortToLongKeyMap: Record<string, keyof BoardFilterParams> = Object
 const PARAM_ORDER: (keyof BoardFilterParams)[] = [
   'archived',
   'view',
+  'track',
   'status',
   'parent',
   'agent',
@@ -111,6 +115,8 @@ const normalize = (params: BoardFilterParams): BoardFilterParams => {
   if (params.archived === 'active' || params.archived === 'archived' || params.archived === 'all')
     out.archived = params.archived;
   if (params.view === 'kanban' || params.view === 'list') out.view = params.view;
+  const track = idLike.safeParse(params.track);
+  if (track.success && track.data !== 'all') out.track = track.data;
   if (params.status && params.status.length) out.status = dedupeSorted(params.status);
   if (params.parent && idLike.safeParse(params.parent).success) out.parent = params.parent.trim();
   if (params.agent && idLike.safeParse(params.agent).success) out.agent = params.agent.trim();
@@ -153,6 +159,7 @@ export function parseBoardFilters(
     return get(longKey as string) ?? get(shortKey);
   };
 
+  const track = read('track') ?? undefined;
   const status = csv(read('status'));
   const tags = csv(read('tags'));
   const parent = read('parent') ?? undefined;
@@ -187,7 +194,20 @@ export function parseBoardFilters(
   const pageSizeRaw = read('pageSize');
   const pageSize = pageSizeRaw != null ? parseInt(pageSizeRaw, 10) : undefined;
 
-  return normalize({ archived, status, parent, agent, tags, q, sub, sort, view, page, pageSize });
+  return normalize({
+    archived,
+    track,
+    status,
+    parent,
+    agent,
+    tags,
+    q,
+    sub,
+    sort,
+    view,
+    page,
+    pageSize,
+  });
 }
 
 /** Return URLSearchParams with canonical key order and value normalization (short keys). */
@@ -271,6 +291,7 @@ export function mergeBoardFilters(
     merged.tags = dedupeSorted([...(base.tags ?? []), ...delta.tags]);
   }
   if (delta.archived !== undefined) merged.archived = delta.archived;
+  if (delta.track !== undefined) merged.track = delta.track;
   if (delta.parent !== undefined) merged.parent = delta.parent;
   if (delta.agent !== undefined) merged.agent = delta.agent;
   if (delta.q !== undefined) merged.q = delta.q;

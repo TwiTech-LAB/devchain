@@ -243,6 +243,8 @@ export const FullHistoryPayloadSchema = z.object({
  */
 export const SubscribedPayloadSchema = z.object({
   sessionId: z.string(),
+  // Only a registry-backed subscription can establish a draft's owner.
+  terminalLifetimeId: z.string().min(1).optional(),
   currentSequence: z.number(),
   // The opaque, restart-unique sequence-domain this `currentSequence` belongs to. It is always
   // present and emitted before any replay/live frame in the domain, so the client can pair every

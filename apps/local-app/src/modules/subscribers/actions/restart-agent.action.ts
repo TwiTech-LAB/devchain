@@ -1,3 +1,4 @@
+import { trackScopeFor } from '../../storage/models/track-scope';
 import type { ActionDefinition, ActionContext, ActionResult } from './action.interface';
 
 /**
@@ -74,9 +75,14 @@ export const restartAgentAction: ActionDefinition = {
       if (inputAgentName && inputAgentName.trim()) {
         // Resolve agentName to agentId within the project
         try {
-          const agent = await storage.getAgentByName(projectId, inputAgentName.trim(), {
-            excludeDisabled: true,
-          });
+          const agent = await storage.getAgentByName(
+            projectId,
+            inputAgentName.trim(),
+            trackScopeFor(context.trackId),
+            {
+              excludeDisabled: true,
+            },
+          );
           resolvedAgentId = agent.id;
           resolvedAgentProjectId = agent.projectId;
           resolvedBy = 'agentName';

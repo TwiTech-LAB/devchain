@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, count, eq, inArray, or, sql } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import type {
   AgentDeleteResult,
@@ -8,12 +8,14 @@ import type {
   DeleteAgentOptions,
   ListOptions,
   ListResult,
+  ProjectAgentRosterEntry,
 } from '../../interfaces/storage.interface';
 import type { Agent, AgentProfile, CreateAgent, UpdateAgent } from '../../models/domain.models';
 import {
   AgentDisabledError,
   ConflictError,
   NotFoundError,
+  ValidationError,
 } from '../../../../common/errors/error-types';
 import {
   AgentHasRunningSessionsError,
@@ -21,6 +23,8 @@ import {
   profileProjectMismatch,
 } from '../../models/agent-errors';
 import { agentNameKey } from '../../models/agent-name-key';
+import { trackScopeFor, type TrackScope } from '../../models/track-scope';
+import { trackScopePredicate } from '../../db/track-scope-predicate';
 import { configNotFound, configProfileMismatch } from '../../models/profile-config-errors';
 import {
   removeAgentFromProjectPresets,
@@ -36,6 +40,7 @@ import {
   sessions,
   teamMembers,
   teams,
+  tracks,
 } from '../../db/schema';
 import { resolveFamilyAgentIds, selectSessionHeir } from '../../sessions/session-row.store';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
@@ -61,12 +66,18 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
   createAgentInTransaction(data: CreateAgent): Agent {
     this.txRunner.assertActiveOwnership();
     this.assertProfileConfigOwnership(data.projectId, data.profileId, data.providerConfigId);
-    this.assertAgentNameAvailable(data.projectId, data.name);
+    const trackId = data.trackId ?? null;
+    if (trackId !== null) {
+      this.assertTrackProject(trackId, data.projectId);
+      if (data.isProjectOwner) throw new ValidationError('The Project Owner must belong to Main.');
+    }
+    this.assertAgentNameAvailable(data.projectId, trackId, data.name);
 
     const now = new Date().toISOString();
     const agent: Agent = {
       id: randomUUID(),
       ...data,
+      trackId,
       isProjectOwner: data.isProjectOwner ?? false,
       description: data.description ?? null,
       modelOverride: data.modelOverride ?? null,
@@ -104,72 +115,125 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
 
   async listAgents(
     projectId: string,
+    scope: TrackScope,
     options: ListOptions & AgentReadOptions = {},
   ): Promise<ListResult<Agent>> {
-    return this.listAgentsSync(projectId, options);
+    return this.listAgentsSync(projectId, scope, options);
   }
 
   listAgentsSync(
     projectId: string,
+    scope: TrackScope,
     options: ListOptions & AgentReadOptions = {},
   ): ListResult<Agent> {
-    const limit = options.limit || 100;
     const offset = options.offset || 0;
+    const whereClause = and(
+      eq(agents.projectId, projectId),
+      trackScopePredicate(agents.trackId, scope),
+      options.excludeDisabled ? eq(agents.disabled, false) : undefined,
+    );
 
+    const total =
+      this.db.select({ count: count() }).from(agents).where(whereClause).get()?.count ?? 0;
+    const limit = options.limit || (scope === 'all' ? total : 100);
     const items = this.db
       .select()
       .from(agents)
-      .where(
-        and(
-          eq(agents.projectId, projectId),
-          options.excludeDisabled ? eq(agents.disabled, false) : undefined,
-        ),
-      )
+      .where(whereClause)
       .limit(limit)
       .offset(offset)
       .all();
 
     return {
       items: items.map((item) => this.mapAgentRow(item)),
-      total: items.length,
+      total,
       limit,
       offset,
     };
   }
 
-  async listProjectOwners(projectIds: string[]): Promise<Agent[]> {
+  async listProjectOwners(projectIds: string[], scope: TrackScope): Promise<Agent[]> {
     if (projectIds.length === 0) {
       return [];
     }
 
+    const isMainOwner = and(
+      eq(agents.isProjectOwner, true),
+      trackScopePredicate(agents.trackId, 'main'),
+    );
+    const isTrackOwner = inArray(
+      agents.id,
+      this.db
+        .select({ id: tracks.ownerAgentId })
+        .from(tracks)
+        .where(and(eq(tracks.projectId, agents.projectId), eq(tracks.id, agents.trackId))),
+    );
+    const isOwner =
+      scope === 'main'
+        ? isMainOwner
+        : scope === 'all'
+          ? or(isMainOwner, isTrackOwner)
+          : isTrackOwner;
     const rows = await this.db
       .select()
       .from(agents)
-      .where(and(eq(agents.isProjectOwner, true), inArray(agents.projectId, projectIds)));
-
-    // The partial unique index on (project_id) for owner rows guarantees that
-    // this single read can produce at most one owner for each project.
+      .where(
+        and(
+          inArray(agents.projectId, projectIds),
+          trackScopePredicate(agents.trackId, scope),
+          isOwner,
+        ),
+      );
     return rows.map((row) => this.mapAgentRow(row));
+  }
+
+  async listProjectAgentRoster(
+    projectIds: string[],
+    scope: TrackScope,
+  ): Promise<ProjectAgentRosterEntry[]> {
+    if (projectIds.length === 0) return [];
+
+    return this.db
+      .select({
+        id: agents.id,
+        projectId: agents.projectId,
+        trackId: agents.trackId,
+        name: agents.name,
+        description: agents.description,
+        isProjectOwner: agents.isProjectOwner,
+        disabled: agents.disabled,
+      })
+      .from(agents)
+      .where(and(inArray(agents.projectId, projectIds), trackScopePredicate(agents.trackId, scope)))
+      .orderBy(asc(agents.projectId), asc(agents.name), asc(agents.id))
+      .all();
   }
 
   async getAgentByName(
     projectId: string,
     name: string,
+    scope: TrackScope,
     options: AgentReadOptions = {},
   ): Promise<Agent & { profile?: AgentProfile }> {
-    const normalized = name.toLowerCase();
-
-    const result = await this.db
+    const normalized = agentNameKey(name);
+    const result = this.db
       .select()
       .from(agents)
       .where(
         and(
           eq(agents.projectId, projectId),
-          sql`lower(${agents.name}) = ${normalized}`,
+          trackScopePredicate(agents.trackId, scope),
           options.excludeDisabled ? eq(agents.disabled, false) : undefined,
         ),
       )
-      .limit(1);
+      .all()
+      .filter((agent) => agentNameKey(agent.name) === normalized);
+
+    if (scope === 'all' && result.length > 1) {
+      throw new ConflictError(`Agent "${name}" matches multiple tracks`, {
+        code: 'AMBIGUOUS_AGENT_NAME',
+      });
+    }
 
     const record = result[0];
     if (!record) {
@@ -180,6 +244,16 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
     const profile = await this.dependencies.getAgentProfile(agent.profileId);
 
     return { ...agent, profile };
+  }
+
+  async hasAgentName(projectId: string, name: string, scope: TrackScope): Promise<boolean> {
+    const key = agentNameKey(name);
+    return this.db
+      .select({ name: agents.name })
+      .from(agents)
+      .where(and(eq(agents.projectId, projectId), trackScopePredicate(agents.trackId, scope)))
+      .all()
+      .some((agent) => agentNameKey(agent.name) === key);
   }
 
   async updateAgent(id: string, data: UpdateAgent): Promise<Agent> {
@@ -208,6 +282,9 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
     const profileId = data.profileId ?? current.profileId;
     const providerConfigId = data.providerConfigId ?? current.providerConfigId;
     const name = data.name ?? current.name;
+    if (current.trackId !== null && projectId !== current.projectId) {
+      this.assertTrackProject(current.trackId, projectId);
+    }
 
     if (
       projectId !== current.projectId ||
@@ -219,12 +296,15 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
 
     // Legacy duplicates may still update without changing their name key or project.
     if (projectId !== current.projectId || agentNameKey(name) !== agentNameKey(current.name)) {
-      this.assertAgentNameAvailable(projectId, name, id);
+      this.assertAgentNameAvailable(projectId, current.trackId, name, id);
     }
 
     const now = new Date().toISOString();
     const writtenAgentIds = [id];
     if (data.isProjectOwner === true) {
+      if (current.trackId !== null) {
+        throw new ValidationError('The Project Owner must belong to Main.');
+      }
       if (current.disabled) {
         throw new AgentDisabledError(current);
       }
@@ -232,7 +312,7 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       const displacedOwners = this.db
         .update(agents)
         .set({ isProjectOwner: false, updatedAt: now })
-        .where(and(eq(agents.projectId, current.projectId), eq(agents.isProjectOwner, true)))
+        .where(and(eq(agents.projectId, projectId), eq(agents.isProjectOwner, true)))
         .returning({ id: agents.id })
         .all();
       writtenAgentIds.push(
@@ -249,18 +329,38 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       throw new NotFoundError('Agent', id);
     }
     const agent = this.getAgentSync(id);
-    if (agent.name !== current.name) {
+    if (current.trackId === null && agent.name !== current.name) {
       renameAgentInProjectPresets(this.rawClient, current.projectId, current.name, agent.name);
     }
     return { agent, writtenAgentIds };
   }
 
-  private assertAgentNameAvailable(projectId: string, name: string, excludeId?: string): void {
+  private assertTrackProject(trackId: string, projectId: string): void {
+    const track = this.db
+      .select({ id: tracks.id })
+      .from(tracks)
+      .where(and(eq(tracks.id, trackId), eq(tracks.projectId, projectId)))
+      .get();
+    if (!track)
+      throw new ValidationError('Track must belong to the agent project.', { trackId, projectId });
+  }
+
+  private assertAgentNameAvailable(
+    projectId: string,
+    trackId: string | null,
+    name: string,
+    excludeId?: string,
+  ): void {
     const key = agentNameKey(name);
     const projectAgents = this.db
       .select({ id: agents.id, name: agents.name })
       .from(agents)
-      .where(eq(agents.projectId, projectId))
+      .where(
+        and(
+          eq(agents.projectId, projectId),
+          trackScopePredicate(agents.trackId, trackScopeFor(trackId)),
+        ),
+      )
       .all();
     if (projectAgents.some((agent) => agent.id !== excludeId && agentNameKey(agent.name) === key)) {
       throw new AgentNameConflictError(name);
@@ -295,8 +395,10 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
 
   deleteAgentInTransaction(id: string, options: DeleteAgentOptions): AgentDeleteResult {
     this.txRunner.assertActiveOwnership();
-    const { name, projectId, isProjectOwner, disabled } = this.getAgentSync(id);
+    const target = this.getAgentSync(id);
+    const { name, projectId, trackId, isProjectOwner, disabled } = target;
     this.writeGate?.assertWritable(projectId);
+    this.assertNotTrackOwner(target);
 
     if (options.protectDisabled && disabled) {
       throw new AgentDisabledError({ id, name });
@@ -345,6 +447,7 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
         name: teams.name,
         projectId: teams.projectId,
         teamLeadAgentId: teams.teamLeadAgentId,
+        trackId: teams.trackId,
       })
       .from(teamMembers)
       .innerJoin(teams, eq(teams.id, teamMembers.teamId))
@@ -414,9 +517,10 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       throw new NotFoundError('Agent', id);
     }
     if (options.presets === 'remove') {
-      removeAgentFromProjectPresets(this.rawClient, projectId, name);
+      if (trackId === null) removeAgentFromProjectPresets(this.rawClient, projectId, name);
       for (const team of disbandedTeams) {
-        removeTeamFromProjectPresets(this.rawClient, team.projectId, team.name);
+        if (team.trackId === null)
+          removeTeamFromProjectPresets(this.rawClient, team.projectId, team.name);
       }
     }
     logger.info(
@@ -429,7 +533,7 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       'Deleted agent',
     );
     return {
-      agent: { id, name, projectId },
+      agent: { id, name, projectId, ...(trackId !== null && { trackId }) },
       memberTeams: memberTeams.map(({ id, name, teamLeadAgentId, survived }) => ({
         id,
         name,
@@ -450,6 +554,7 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       if (!target) {
         throw new NotFoundError('Agent', id);
       }
+      this.assertNotTrackOwner(target);
       // Eligibility guards the enabled-to-disabled step only; a repeat keeps the flag as is.
       if (target.disabled) {
         return { agent: this.mapAgentRow(target), changed: false };
@@ -503,6 +608,22 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
     });
   }
 
+  private assertNotTrackOwner(agent: Pick<Agent, 'id' | 'trackId' | 'name'>): void {
+    if (agent.trackId === null) return;
+    const owner = this.db
+      .select({ id: tracks.id })
+      .from(tracks)
+      .where(and(eq(tracks.id, agent.trackId), eq(tracks.ownerAgentId, agent.id)))
+      .get();
+    if (owner) {
+      throw new ConflictError(`"${agent.name}" is the track owner`, {
+        code: 'AGENT_IS_TRACK_OWNER',
+        agentId: agent.id,
+        trackId: agent.trackId,
+      });
+    }
+  }
+
   async enableAgent(id: string): Promise<Agent> {
     return this.txRunner.runImmediateQueued(() => {
       const target = this.db.select().from(agents).where(eq(agents.id, id)).limit(1).get();
@@ -522,6 +643,7 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
   private mapAgentRow(row: {
     id: string;
     projectId: string;
+    trackId: string | null;
     isProjectOwner: boolean;
     profileId: string;
     providerConfigId: string;
@@ -536,6 +658,7 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
     return {
       id: row.id,
       projectId: row.projectId,
+      trackId: row.trackId,
       isProjectOwner: row.isProjectOwner,
       profileId: row.profileId,
       providerConfigId: row.providerConfigId,

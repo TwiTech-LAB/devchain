@@ -31,7 +31,6 @@ import { SessionProviderReadinessService } from './session-provider-readiness.se
 import { SessionRuntimeStarter } from './session-runtime-starter.service';
 import type { SessionDetailDto } from '../../dtos/sessions.dto';
 import { ProviderRuntimePreparationService } from '../provider-runtime-preparation';
-import type { Agent } from '../../../storage/models/domain.models';
 import {
   agentSessionRunning,
   expectedReplacement,
@@ -54,7 +53,8 @@ import {
   configNotFound,
   configProfileMismatch,
 } from '../../../storage/models/profile-config-errors';
-import { resolveSessionLaunchTarget } from './launch-target';
+import { getLaunchAgentInProject, resolveSessionLaunchTarget } from './launch-target';
+import type { WorkingFolderStorage } from '../../../storage/models/agent-working-folder';
 
 export interface RestoreRequest {
   sessionId: string;
@@ -141,7 +141,8 @@ export class SessionRestorePipeline {
       AgentStorage &
       ProfileProviderConfigStorage &
       ProjectStorage &
-      Pick<StorageService, 'getEpic' | 'getProvider' | 'getProviderEnvForProject'>,
+      WorkingFolderStorage &
+      Pick<StorageService, 'getEpic' | 'getProvider' | 'getProviderEnvForProject' | 'isForkTrack'>,
     private readonly sessionCoordinator: SessionCoordinatorService,
     private readonly runtimeStarter: SessionRuntimeStarter,
     private readonly eventsService: EventsService,
@@ -175,9 +176,9 @@ export class SessionRestorePipeline {
       throw sessionOwnerChanged();
     }
 
-    let agent = await this.getAgentInProject(source.agent_id, projectId);
+    let agent = await getLaunchAgentInProject(this.storage, source.agent_id, projectId);
     if (targetId !== source.agent_id) {
-      agent = await this.getAgentInProject(targetId, projectId);
+      agent = await getLaunchAgentInProject(this.storage, targetId, projectId);
       if (!this.sessionRows.listFamilyAgentIds(targetId).includes(source.agent_id)) {
         throw new ForbiddenError('The session belongs to an agent outside the target family', {
           code: 'SESSION_FAMILY_MISMATCH',
@@ -289,6 +290,7 @@ export class SessionRestorePipeline {
           projectId: project.id,
           projectName: project.name,
           projectRootPath: project.rootPath,
+          ...(target.forkTrackId && { forkTrackId: target.forkTrackId }),
           agentId: agent.id,
           // The switch clears the agent's overrides, so the plan must not apply them.
           agentModelOverride: switching ? null : agent.modelOverride,
@@ -506,6 +508,7 @@ export class SessionRestorePipeline {
 
     if (input.transcriptPath) {
       await this.eventsService.publish('session.transcript.discovered', {
+        restored: true,
         sessionId: input.sessionId,
         agentId: input.agentId,
         projectId: input.projectId,
@@ -552,17 +555,6 @@ export class SessionRestorePipeline {
     if (row.status === 'running' && row.agent_id !== targetId) {
       throw sessionRunningOnOtherAgent(row.agent_id);
     }
-  }
-
-  private async getAgentInProject(agentId: string, projectId: string): Promise<Agent> {
-    const agent = await this.storage.getAgent(agentId);
-    if (agent.projectId !== projectId) {
-      throw new ForbiddenError('Agent does not belong to the specified project', {
-        agentId,
-        projectId,
-      });
-    }
-    return agent;
   }
 
   private validateRestorable(row: RestoreSourceRow): void {

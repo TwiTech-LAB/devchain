@@ -1,12 +1,14 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { AgentsController } from './agents.controller';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
+import { ALL_PROJECT_ROWS } from '../../projects/helpers/project-list-options';
 import { BadRequestException } from '@nestjs/common';
 import { Agent, Provider, ProfileProviderConfig } from '../../storage/models/domain.models';
 
 import { SessionsService } from '../../sessions/services/sessions.service';
 import { SessionCoordinatorService } from '../../sessions/services/session-coordinator.service';
 import { AgentLifecycleService } from '../../teams/services/agent-lifecycle.service';
+import { UserAgentMessagingService } from '../services/user-agent-messaging.service';
 import { SessionRuntime } from '../../sessions/services/session-runtime';
 import { TeamsService } from '../../teams/services/teams.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
@@ -43,6 +45,7 @@ describe('AgentsController', () => {
   const mockAgent: Agent = {
     id: 'agent-1',
     projectId: 'project-1',
+    trackId: null,
     isProjectOwner: false,
     disabled: false,
     profileId: 'profile-1',
@@ -151,6 +154,7 @@ describe('AgentsController', () => {
           useValue: mockSessionRuntime,
         },
         { provide: TeamsService, useValue: {} },
+        { provide: UserAgentMessagingService, useValue: {} },
       ],
     }).compile();
 
@@ -162,6 +166,15 @@ describe('AgentsController', () => {
   });
 
   describe('GET /api/agents', () => {
+    it('passes the requested track scope and keeps project guests out of a track roster', async () => {
+      storage.listAgents.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
+      const trackId = '00000000-0000-4000-8000-000000000123';
+      await controller.listAgents('project-1', 'true', trackId);
+      expect(storage.listAgents).toHaveBeenCalledWith('project-1', { trackId }, ALL_PROJECT_ROWS);
+      expect(storage.listGuests).not.toHaveBeenCalled();
+      await controller.listAgents('project-1', undefined, 'all');
+      expect(storage.listAgents).toHaveBeenLastCalledWith('project-1', 'all');
+    });
     it('throws BadRequestException when projectId is missing', async () => {
       await expect(controller.listAgents(undefined as unknown as string)).rejects.toThrow(
         BadRequestException,
@@ -193,7 +206,7 @@ describe('AgentsController', () => {
 
       const result = await controller.listAgents('project-1', 'true');
 
-      expect(storage.listAgents).toHaveBeenCalledWith('project-1');
+      expect(storage.listAgents).toHaveBeenCalledWith('project-1', 'main');
       expect(storage.listGuests).toHaveBeenCalledWith('project-1');
       expect(storage.listProfileProviderConfigsByIds).toHaveBeenCalledWith(['config-1']);
       expect(storage.listProvidersByIds).toHaveBeenCalledWith(['provider-1']);
@@ -378,12 +391,16 @@ describe('AgentsController', () => {
       expect(mockSessionRuntime.launch).not.toHaveBeenCalled();
     });
 
-    it('throws BadRequestException when agent belongs to different project', async () => {
+    it('refuses an agent of another project before it checks the provider', async () => {
       storage.getAgent.mockResolvedValue({ ...mockAgent, projectId: 'other-project' });
 
-      await expect(controller.restartAgent('agent-1', { projectId: 'project-1' })).rejects.toThrow(
-        BadRequestException,
-      );
+      await expect(
+        controller.restartAgent('agent-1', { projectId: 'project-1' }),
+      ).rejects.toMatchObject({
+        statusCode: 403,
+        details: { code: 'AGENT_PROJECT_MISMATCH', agentId: 'agent-1', projectId: 'project-1' },
+      });
+      expect(mockSessionRuntime.verifyAgentProvider).not.toHaveBeenCalled();
     });
   });
 });

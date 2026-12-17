@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
 import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { HostProjectIdSchema } from '../host/host.dto';
@@ -7,6 +8,10 @@ import { GitCoordinatorService } from './git-coordinator.service';
 import type { GitCoordinatorRecord } from './git-coordinator.dto';
 
 @ApiTags('Host Git coordinator')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Coordinates Git ownership and write handoffs between home and a VM.',
+})
 @Controller('api/host/projects/:id/git-coordinator')
 export class HostGitCoordinatorController {
   constructor(private readonly coordinator: GitCoordinatorService) {}

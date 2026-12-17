@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { readTurnSteps } from '../adapters/utils/turn-steps';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { PricingServiceInterface } from '../services/pricing.interface';
@@ -241,6 +242,32 @@ describe('CopilotJsonlParser', () => {
       arguments: { command: 'ls' },
       type: 'function',
     };
+
+    // The parser sees the MCP server field on the raw assistant tool request.
+    it('keeps a bare MCP tool name even when it matches the built-in view tool', async () => {
+      const filePath = writeTempJsonl([
+        userMessage('Review this file'),
+        turnStart(),
+        assistantMessage('', {
+          toolRequests: [
+            {
+              ...toolReq,
+              name: 'view',
+              mcpServerName: 'review',
+              mcpToolName: 'view',
+              arguments: { path: '/work/private.txt' },
+            },
+          ],
+        }),
+        turnEnd(),
+      ]);
+      try {
+        const { messages } = await parseCopilotJsonl(filePath);
+        expect(readTurnSteps(messages, 'copilot')).toEqual([{ toolCallId: 'tc-1', label: 'view' }]);
+      } finally {
+        cleanup(filePath);
+      }
+    });
 
     it('coalesces a tool turn into ONE assistant (call + result + final text)', async () => {
       const filePath = writeTempJsonl([

@@ -5,7 +5,7 @@ import { EpicPreview } from './EpicPreview';
 const toastMock = jest.fn();
 
 jest.mock('@/ui/hooks/use-toast', () => ({
-  useToast: () => ({ toast: toastMock }),
+  toast: (options: unknown) => toastMock(options),
 }));
 
 describe('EpicPreview tags', () => {

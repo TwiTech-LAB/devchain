@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'jest-axe';
 import type { ExternalTaskComment } from '@/modules/external-integrations/models/external-provider.models';
@@ -311,6 +311,19 @@ describe('ExternalTaskCommentsPanel', () => {
 
     expect(screen.getByText('G')).toBeInTheDocument();
     expect(screen.getByText('UU')).toBeInTheDocument();
+  });
+
+  it('blocks both the button and a direct form submit while the route owns a pending comment', () => {
+    const controller = controllerValue({
+      linkedComment: { sending: true, notifyAll: true },
+      commentText: 'Unsent',
+    });
+    renderPanel(controller, { provider: 'clickup' });
+    const button = screen.getByRole('button', { name: 'Adding…' });
+    expect(button).toBeDisabled();
+    expect(screen.getByLabelText('Notify everyone')).toBeChecked();
+    fireEvent.submit(button.closest('form')!);
+    expect(controller.mutation.mutate).not.toHaveBeenCalled();
   });
 
   it('clears nothing on failed creation and submits trimmed text with notify preference', async () => {

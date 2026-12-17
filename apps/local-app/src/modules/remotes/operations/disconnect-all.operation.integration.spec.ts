@@ -14,6 +14,10 @@ import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { IntegrationCredentialCipher } from '../../storage/local/integration-credential-cipher';
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import { DockerHandoffStore, type DockerCopyBackRecord } from '../docker/docker-handoff.store';
+import { createTrackInput } from '../../../../test/factories/track';
+import { TeamsStore } from '../../teams/storage/teams.store';
+import { RemoteWorktreeGuard } from './remote-worktree-guard';
+import { TrackHandoff } from './track-handoff';
 import { DetachOperation } from './detach.operation';
 import { DisconnectAllOperation, type DisconnectAllDetails } from './disconnect-all.operation';
 import { RemoteOperationRunner } from './remote-operation.runner';
@@ -51,6 +55,10 @@ describe('Disconnect all child lifecycle', () => {
   let hostCalls: string[];
   let completed: string[];
   let online: boolean;
+  let unsafeProject: string | null;
+  let built: string[];
+  let released: string[];
+  let rebuilt: string[];
 
   async function pause(step: string, projectId: string): Promise<void> {
     if (heldProject === projectId && heldStep === step) {
@@ -60,6 +68,27 @@ describe('Disconnect all child lifecycle', () => {
   }
 
   function configureRunner(): void {
+    const guard = new RemoteWorktreeGuard(
+      storage,
+      {
+        listWorktrees: async (_remote: string, id: string) => ({
+          lanes: (await storage.listTracks(id)).map((track) => ({
+            trackId: track.id,
+            name: track.slug,
+            inspection: {
+              name: track.name,
+              status: unsafeProject === id ? 'unknown' : 'clean',
+              reason: unsafeProject === id ? 'cannot inspect' : null,
+            },
+          })),
+        }),
+        syncFolderExists: async () => true,
+        setLaneAdmission: async () => undefined,
+      } as never,
+      { getState: () => ({ online }) } as never,
+      { projectFolders: async () => [{ kind: 'git' }] } as never,
+      {} as never,
+    );
     const detach = new DetachOperation(
       { getState: () => ({ online, versionMatches: true }) } as never,
       {
@@ -75,6 +104,11 @@ describe('Disconnect all child lifecycle', () => {
         freeze: async () => undefined,
         thaw: async () => undefined,
         stopSessions: async () => undefined,
+        releaseTrackCheckouts: async (_remote: string, id: string) => released.push(id),
+        materializeTrackCheckouts: async (_remote: string, id: string) => {
+          rebuilt.push(id);
+          return { warnings: [] };
+        },
         settleTime: async () => ({}),
         exportReplica: async () => ({ generatedAt: '2026-10-12T12:00:00.000Z' }),
         release: async (_remote: string, id: string) => {
@@ -141,19 +175,15 @@ describe('Disconnect all child lifecycle', () => {
         interrupt: () => undefined,
       } as never,
       { get: () => 'home', clear: () => undefined } as never,
-      {
-        assertRemoteEmpty: async () => undefined,
-        freezeRemoteEmpty: async (
-          _remote: string,
-          _project: string,
-          checkpoint: () => Promise<void>,
-        ) => {
-          await checkpoint();
-          return null;
-        },
-        thawRemoteAdmission: async () => true,
-      } as never,
+      guard,
       { record: async () => undefined, flush: async () => undefined } as never,
+      new TrackHandoff(storage, new TeamsStore(drizzle(sqlite)), {
+        materializeTrackCheckouts: async (id: string) => {
+          expect(await storage.getRemoteProjectBinding(id)).toBeNull();
+          built.push(id);
+          return { warnings: [{ name: 'Topic', reason: 'Missing branch' }] };
+        },
+      } as never),
     );
     runner = new RemoteOperationRunner(
       storage,
@@ -168,7 +198,7 @@ describe('Disconnect all child lifecycle', () => {
       undefined,
       undefined,
       undefined,
-      new DisconnectAllOperation(storage),
+      new DisconnectAllOperation(storage, guard),
     );
     operations = new RemoteOperationsService(
       storage,
@@ -226,6 +256,10 @@ describe('Disconnect all child lifecycle', () => {
     copied = [];
     completed = [];
     hostCalls = [];
+    unsafeProject = null;
+    built = [];
+    released = [];
+    rebuilt = [];
     online = true;
     configureRunner();
   });
@@ -415,12 +449,69 @@ describe('Disconnect all child lifecycle', () => {
     expect(await storage.getRemoteProjectBinding(projectIds[2])).toMatchObject({ state: 'remote' });
   });
 
+  it('refuses an unsafe track in a later project before disconnecting any project', async () => {
+    unsafeProject = projectIds[1];
+    await storage.createTrack(createTrackInput(unsafeProject, 'topic', { name: 'Topic' }));
+    const batch = await settle((await start()).id);
+    expect(batch.steps[0].error).toMatchObject({
+      code: 'TRACKS_DIRTY',
+      message: expect.stringContaining('Topic: cannot inspect'),
+    });
+    expect(await children(batch.id)).toEqual([]);
+    expect((await storage.listRemoteProjectBindings()).every((b) => b.state === 'remote')).toBe(
+      true,
+    );
+  });
+
+  it('persists release before final sync and rebuilds on the VM when the batch is cancelled', async () => {
+    const id = projectIds[0];
+    await storage.createTrack(createTrackInput(id));
+    failProject = id;
+    const batch = await settle((await start()).id);
+    expect(batch.state).toBe('failed');
+    expect(released).toEqual([id]);
+    expect((await children(batch.id))[0].details.tracksReleased).toBe(true);
+    await operations.cancel(batch.id);
+    expect(rebuilt).toEqual([id]);
+    expect(built).toEqual([]);
+  });
+
+  it('finishes a clean handoff and reports a failed home checkout as a warning', async () => {
+    const id = projectIds[0];
+    await storage.createTrack(createTrackInput(id, 'topic'));
+    const batch = await settle((await start()).id);
+    expect(batch.state).toBe('done');
+    expect(released).toEqual([id]);
+    expect(built).toEqual([id]);
+    expect(
+      (await children(batch.id)).find((c) => c.projectId === id)?.details.trackWarnings,
+    ).toEqual(['Topic: Missing branch']);
+  });
+
   it('uses forced detaches without Docker copy-back when the VM is offline', async () => {
     online = false;
+    const id = projectIds[0];
+    const complete = await storage.createTrack(createTrackInput(id, 'old'));
+    const incomplete = await storage.createTrack(createTrackInput(id, 'new'));
+    sqlite
+      .prepare(
+        'INSERT INTO teams (id, project_id, track_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      )
+      .run('team', id, complete.id, 'Team', 'now', 'now');
     const parent = await start(true);
     expect((await settle(parent.id)).state).toBe('done');
     expect(copied).toEqual([]);
     expect(hostCalls).toEqual([]);
+    expect(released).toEqual([]);
+    expect(built).toEqual([id]);
+    expect((await storage.getTrack(complete.id)).status).toBe('active');
+    expect((await storage.getTrack(incomplete.id)).status).toBe('failed');
+    expect(
+      (await children(parent.id)).find((c) => c.projectId === id)?.details.forcedLoss,
+    ).toMatchObject({
+      trackWork: ['new', 'old'],
+      incompleteTracks: [{ name: 'new', reason: 'incomplete after a forced Disconnect' }],
+    });
     expect(
       (await children(parent.id)).every(
         (child) => child.details.force === true && child.details.dockerCopyBack === undefined,

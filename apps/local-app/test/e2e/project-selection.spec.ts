@@ -62,25 +62,29 @@ test.describe('Global project selection', () => {
     await page.reload();
     await page.waitForLoadState('domcontentloaded');
 
-    await page.getByRole('combobox', { name: 'Select a project' }).click();
+    const selectedProject = page.getByRole('combobox', { name: 'Selected project' });
+    await selectedProject.click();
     await page.getByRole('option', { name: 'Beta Project' }).click();
 
-    await expect(page.getByRole('combobox', { name: 'Selected project' })).toHaveText('Beta Project');
+    const expectBetaStatuses = async () => {
+      await expect(selectedProject).toHaveText('Beta Project');
+      await expect(page.getByText('Beta Ready', { exact: true })).toBeVisible();
+      await expect(page.getByText('Alpha Ready', { exact: true })).toHaveCount(0);
+    };
 
+    await expect(selectedProject).toHaveText('Beta Project');
     await page.goto('/statuses');
-    await expect(page.getByText('Manage statuses for Beta Project')).toBeVisible();
-    await expect(page.locator('text=Beta Ready')).toHaveCount(1);
-    await expect(page.locator('text=Alpha Ready')).toHaveCount(0);
+    await expectBetaStatuses();
 
     await page.goto('/agents');
-    await expect(page.getByText('Manage agents for Beta Project')).toBeVisible();
+    await expect(selectedProject).toHaveText('Beta Project');
+    await expect(page.getByText('Create your first agent for Beta Project')).toBeVisible();
 
     await page.goto('/board');
-    await expect(page.getByText('Organize epics for Beta Project')).toBeVisible();
-    await expect(page.locator('text=Beta Ready')).toHaveCount(1);
+    await expectBetaStatuses();
 
     await page.reload();
-    await expect(page.getByRole('combobox', { name: 'Selected project' })).toHaveText('Beta Project');
+    await expectBetaStatuses();
 
     const storedSelection = await page.evaluate(() =>
       localStorage.getItem('devchain:selectedProjectId'),

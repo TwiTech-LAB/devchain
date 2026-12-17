@@ -23,6 +23,11 @@ import { RemoteHostClient, RemoteHostRequestError } from '../operations/remote-h
 import { hostErrorCode } from '../transport/host-transport';
 import { GitOwnerStore, isTransitionVerdict, type GitOwnerVerdict } from '../git-owner.store';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
+import {
+  RemoteRoutineScheduler,
+  type OwnershipProbe,
+  type OwnershipAttempt,
+} from '../sync/remote-routine-scheduler.service';
 import { FolderPairs } from '../sync/folder-pair';
 import { ChangeBarrierTimeoutError, scanSequences, waitForChangeBarrier } from './change-barrier';
 import {
@@ -65,6 +70,17 @@ const UNKNOWN_START = 'unknown';
 
 class HomeGitCommandRunningError extends Error {}
 
+interface Recovery {
+  remoteId: string;
+  running: boolean;
+  journal?: {
+    generation: number;
+    startedAt: number;
+    requiresLive: boolean;
+    failedAt: number;
+  };
+}
+
 /**
  * The home write path: `acquire` registers a write on the VM before git runs, and write-through
  * confirms it on the VM after the registered git process is gone. Write-through runs in the
@@ -77,18 +93,16 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
   private readonly capture = new ProjectGitMutex();
   private readonly jobs = new Map<
     string,
-    { projectId: string; controller: AbortController; done: Promise<void> }
+    { projectId: string; remoteId: string; controller: AbortController; done: Promise<void> }
   >();
-  private readonly steppingDown = new Set<string>();
-  private readonly checking = new Set<string>();
-  /** Projects whose VM record home must settle before their writes are tracked: project → remote. */
-  private readonly recovering = new Map<string, string>();
+  private readonly steppingDown = new Map<string, string>();
+  private readonly recovering = new Map<string, Recovery>();
+  private readonly recoveredThrough = new WeakMap<AbortSignal, number>();
   /** Why write-through last failed, per project; cleared once the writes confirm or are gone. */
   private readonly lastErrors = new Map<string, string>();
   private readonly stop = new AbortController();
-  private stepDownTimer?: NodeJS.Timeout;
+  private recoveryTimer?: NodeJS.Timeout;
   private homeRenewTimer?: NodeJS.Timeout;
-  private polling = false;
 
   constructor(
     @Inject(STORAGE_SERVICE) private readonly storage: ProjectStorage & RemoteStorage,
@@ -103,6 +117,7 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     private readonly backupRecovery: HomeGitRecoveryService,
     @Inject(HOME_GIT_WRITE_TIMINGS) private readonly timings: HomeGitWriteTimings,
     @Inject(FolderPairs) private readonly folderPairs: Pick<FolderPairs, 'for'>,
+    private readonly scheduler: RemoteRoutineScheduler,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -114,8 +129,11 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     for (const write of this.store.list()) if (!connected.has(write.projectId)) this.track(write);
     // A handover the last run left past its flip, or a write only the VM knows, settles first.
     for (const [projectId, remoteId] of connected) this.recoverLater(projectId, remoteId);
-    this.stepDownTimer = setInterval(() => void this.pollStepDowns(), this.timings.stepDownPollMs);
-    this.stepDownTimer.unref();
+    this.scheduler.registerOwnership(this.timings.stepDownPollMs, (probe) =>
+      this.probeOwnership(probe),
+    );
+    this.recoveryTimer = setInterval(() => this.retryRecoveries(), this.timings.stepDownPollMs);
+    this.recoveryTimer.unref();
     this.homeRenewTimer = setInterval(() => {
       void this.renewHomeLeases().catch((error: unknown) =>
         logger.warn({ error }, 'Home Git lease renewal poll failed'),
@@ -125,9 +143,10 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
   }
 
   async onModuleDestroy(): Promise<void> {
-    clearInterval(this.stepDownTimer);
+    clearInterval(this.recoveryTimer);
     clearInterval(this.homeRenewTimer);
     this.stop.abort();
+    this.scheduler.stopOwnership();
     await Promise.allSettled([...this.jobs.values()].map(({ done }) => done));
   }
 
@@ -233,13 +252,18 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     if (
       this.stop.signal.aborted ||
       this.jobs.has(write.writeId) ||
-      this.steppingDown.has(write.projectId)
+      this.steppingDown.get(write.projectId) === write.remoteId
     )
       return;
     const controller = new AbortController();
     const signal = AbortSignal.any([this.stop.signal, controller.signal]);
     const done = this.writeThrough(write, signal).finally(() => this.jobs.delete(write.writeId));
-    this.jobs.set(write.writeId, { projectId: write.projectId, controller, done });
+    this.jobs.set(write.writeId, {
+      projectId: write.projectId,
+      remoteId: write.remoteId,
+      controller,
+      done,
+    });
   }
 
   /** Ends once a batch confirmed the write or the VM no longer knows it. */
@@ -481,7 +505,7 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
         this.owners.commitSettled(projectId, record);
         return record.generation;
       } else if (await this.stepDown(context, verdict)) {
-        await this.resumeConfirmations(projectId);
+        await this.resumeConfirmations(projectId, remoteId);
       } else {
         await this.handover(context);
       }
@@ -501,7 +525,7 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     );
     await Promise.all(
       [...projects].map(async ([projectId, remoteId]) => {
-        if (this.steppingDown.has(projectId)) return;
+        if (this.steppingDown.get(projectId) === remoteId) return;
         try {
           await this.host.homeRenew(remoteId, projectId, this.owners.fence(projectId));
         } catch (error) {
@@ -515,57 +539,95 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     );
   }
 
-  /** A VM reclaim seen here steps this PC down before any other home Git work. */
-  private async pollStepDowns(): Promise<void> {
-    if (this.polling) return;
-    this.polling = true;
-    try {
-      for (const { projectId, remoteId, state } of await this.bindings.list()) {
-        if (state !== 'remote' || this.checking.has(projectId)) continue;
-        this.checking.add(projectId);
-        const check =
-          this.recovering.get(projectId) === remoteId
-            ? this.recover(projectId, remoteId)
-            : this.stepDownIfReclaimed(projectId, remoteId);
-        void check
-          .catch((error: unknown) => logger.warn({ error, projectId }, 'Git step-down will retry'))
-          .finally(() => this.checking.delete(projectId));
-      }
-    } catch (error) {
-      logger.warn({ error }, 'Git step-down poll failed');
-    } finally {
-      this.polling = false;
+  private retryRecoveries(): void {
+    for (const [projectId, recovery] of this.recovering) {
+      if (this.stop.signal.aborted) return;
+      if (recovery.running) continue;
+      const { journal } = recovery;
+      if (journal && journal.failedAt >= Math.floor(performance.now())) continue;
+      this.startRecovery(projectId, recovery);
     }
   }
 
+  private startRecovery(projectId: string, recovery: Recovery): void {
+    const target = this.scheduler.ownershipTarget(projectId, recovery.remoteId);
+    if (target) {
+      void this.scheduler.withOwnership(target, (attempt) =>
+        this.recover(projectId, recovery, attempt),
+      );
+    } else if (!recovery.journal?.requiresLive) {
+      void this.recover(projectId, recovery);
+    }
+  }
+
+  private async probeOwnership(probe: OwnershipProbe): Promise<void> {
+    const { projectId, remoteId } = probe;
+    // The timer and an already-due probe may run in either order on the same turn.
+    if ((this.recoveredThrough.get(probe.signal) ?? -1) >= probe.scheduledAt) return;
+    if (this.recovering.get(projectId)?.remoteId === remoteId) return;
+    if (!(await this.hasCurrentBinding(projectId, remoteId))) return;
+    probe.check();
+    try {
+      const settled = await this.admission.tryRunExclusive(projectId, () =>
+        this.checkOwnership(projectId, remoteId, {
+          ...probe,
+          signal: AbortSignal.any([probe.signal, this.stop.signal]),
+        }),
+      );
+      if (settled) this.backupRecovery.schedule(projectId, remoteId);
+    } catch (error) {
+      const pending = this.recovering.get(projectId);
+      if (pending?.remoteId !== remoteId || !pending.journal) throw error;
+    }
+  }
+
+  private async hasCurrentBinding(projectId: string, remoteId: string): Promise<boolean> {
+    const binding = await this.bindings.get(projectId);
+    return binding?.state === 'remote' && binding.remoteId === remoteId;
+  }
+
   async stepDownIfReclaimed(projectId: string, remoteId: string): Promise<void> {
-    const settled = await this.admission.runExclusive(projectId, async () => {
-      const record = await this.host.gitCoordinatorStatus(remoteId, projectId);
-      if (this.recovering.get(projectId) === remoteId) return;
-      const verdict = this.owners.verdict(projectId, record);
-      if (isTransitionVerdict(verdict)) {
-        if (verdict.kind === 'reclaim') await this.stopConfirmations(projectId);
-        return;
-      }
-      if (record.owner === 'home') {
-        if (verdict === 'home_ahead') this.owners.commitSettled(projectId, record);
-        this.adopt(projectId, remoteId, record);
-      } else {
-        await this.stepDown(
-          {
-            projectId,
-            remoteId,
-            remoteName: await this.remoteName(remoteId),
-            record,
-            signal: this.stop.signal,
-          },
-          verdict,
-        );
-      }
-      await this.resumeConfirmations(projectId);
-      return true;
-    });
+    const settled = await this.admission.runExclusive(projectId, () =>
+      this.checkOwnership(projectId, remoteId),
+    );
     if (settled) this.backupRecovery.schedule(projectId, remoteId);
+  }
+
+  private async checkOwnership(
+    projectId: string,
+    remoteId: string,
+    probe?: OwnershipProbe,
+  ): Promise<boolean> {
+    if (probe && (probe.signal.aborted || this.recovering.get(projectId)?.remoteId === remoteId))
+      return false;
+    const decide = async () => {
+      const record = await this.host.gitCoordinatorStatus(remoteId, projectId);
+      probe?.signal.throwIfAborted();
+      return { record, verdict: this.owners.verdict(projectId, record) };
+    };
+    const { record, verdict } = probe ? await probe.read(decide) : await decide();
+    if (probe && (!(await this.hasCurrentBinding(projectId, remoteId)) || probe.signal.aborted))
+      return false;
+    const pending = this.recovering.get(projectId);
+    if (pending?.remoteId === remoteId && (probe || !pending.journal)) return false;
+    if (isTransitionVerdict(verdict)) {
+      if (verdict.kind === 'reclaim') await this.stopConfirmations(projectId, remoteId);
+      return false;
+    }
+    if (record.owner === 'home') {
+      if (verdict === 'home_ahead') this.owners.commitSettled(projectId, record);
+      this.adopt(projectId, remoteId, record);
+    } else {
+      const remoteName = await this.remoteName(remoteId);
+      if (probe?.signal.aborted) return false;
+      await this.stepDown(
+        { projectId, remoteId, remoteName, record, signal: this.stop.signal },
+        verdict,
+        probe,
+      );
+    }
+    await this.resumeConfirmations(projectId, remoteId);
+    return true;
   }
 
   async hasPendingRecovery(
@@ -574,16 +636,11 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     record: GitCoordinatorRecord,
   ): Promise<boolean> {
     const verdict = this.owners.verdict(projectId, record);
-    const { writes, handover } = this.supersededWork(
-      projectId,
-      remoteId,
-      record,
-      this.store.list(),
-    );
+    const { superseded, handover } = this.supersededWork(projectId, remoteId, record);
     return (
-      writes.length > 0 ||
+      superseded.length > 0 ||
       handover ||
-      this.steppingDown.has(projectId) ||
+      this.steppingDown.get(projectId) === remoteId ||
       this.store.stepDownStartedAt(projectId, remoteId, record.generation) !== null ||
       verdict === 'vm_reclaimed' ||
       (isTransitionVerdict(verdict) && verdict.kind === 'reclaim') ||
@@ -595,19 +652,19 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
     );
   }
 
-  private supersededWork(
-    projectId: string,
-    remoteId: string,
-    record: GitCoordinatorRecord,
-    writes: HomeGitWrite[],
-  ) {
+  private projectWrites(projectId: string, remoteId: string): HomeGitWrite[] {
+    return this.store
+      .list()
+      .filter((write) => write.projectId === projectId && write.remoteId === remoteId);
+  }
+
+  private supersededWork(projectId: string, remoteId: string, record: GitCoordinatorRecord) {
+    const writes = this.projectWrites(projectId, remoteId);
     const handover = this.store.handover(projectId);
     return {
-      writes: writes.filter(
-        (write) =>
-          write.projectId === projectId &&
-          write.remoteId === remoteId &&
-          record.supersededWrites?.[write.writeId]?.generation === write.generation,
+      writes,
+      superseded: writes.filter(
+        (write) => record.supersededWrites?.[write.writeId]?.generation === write.generation,
       ),
       handover:
         handover?.remoteId === remoteId &&
@@ -618,47 +675,81 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
   private async stepDown(
     context: HomeGitTransitionContext,
     verdict: Extract<GitOwnerVerdict, string>,
+    attempt?: OwnershipAttempt,
   ): Promise<boolean> {
     const { projectId, remoteId, record } = context;
     if (record.owner !== 'vm') return false;
 
     const startedAt = this.store.stepDownStartedAt(projectId, remoteId, record.generation);
-    const writes = this.store.list().filter((write) => write.projectId === projectId);
-    const { writes: superseded, handover: supersededHandover } = this.supersededWork(
-      projectId,
-      remoteId,
-      record,
-      writes,
-    );
-    const preserveSuperseded = superseded.length > 0 || supersededHandover;
+    const { writes, superseded, handover } = this.supersededWork(projectId, remoteId, record);
+    const preserveSuperseded = superseded.length > 0 || handover;
     if (startedAt === null && !preserveSuperseded) {
       if (verdict !== 'vm_reclaimed' && verdict !== 'vm_moved') return false;
       if (this.owners.get(projectId) !== 'home') {
         const git = (await this.files.projectFolders(projectId)).find(({ kind }) => kind === 'git');
         if (!git || (await this.files.folderConfiguration(git.id)).type === 'receiveonly') {
+          attempt?.signal.throwIfAborted();
           this.owners.commitSettled(projectId, record);
           return false;
         }
       }
     }
 
-    await this.stopConfirmations(projectId);
+    attempt?.signal.throwIfAborted();
+    await this.stopConfirmations(projectId, remoteId);
     for (const write of writes) if (!(await this.gitGone(write))) throw gitReclaimPending();
+    this.stop.signal.throwIfAborted();
+    if (
+      startedAt !== null &&
+      this.store.stepDownStartedAt(projectId, remoteId, record.generation) !== startedAt
+    )
+      throw gitReclaimPending();
+    const signal = attempt
+      ? AbortSignal.any([this.stop.signal, attempt.commit()])
+      : this.stop.signal;
     const stepDownAt = startedAt ?? Date.now();
     if (startedAt === null)
       this.store.rememberStepDown(projectId, remoteId, record.generation, stepDownAt);
-    await this.transitions.stepDown({
-      ...context,
-      preserveSuperseded,
-      startedAt: stepDownAt,
-      signal: this.stop.signal,
-      settled: () => {
-        for (const write of superseded) this.store.delete(write.writeId);
-        this.store.clearHandover(projectId, remoteId);
-      },
-    });
-    this.store.clearStepDown(projectId, remoteId);
-    return true;
+    try {
+      await this.transitions.stepDown({
+        ...context,
+        preserveSuperseded,
+        startedAt: stepDownAt,
+        signal,
+        runInTarget: attempt?.runInTarget,
+        settled: () => {
+          signal.throwIfAborted();
+          for (const write of superseded) this.store.delete(write.writeId);
+          this.store.clearHandover(projectId, remoteId);
+        },
+      });
+      this.store.clearStepDown(projectId, remoteId);
+      const pending = this.recovering.get(projectId);
+      if (pending?.remoteId === remoteId && pending.journal) this.recovering.delete(projectId);
+      return true;
+    } catch (error) {
+      // Publish the obligation under Git admission. Only the next poll may start it.
+      if (this.store.stepDownStartedAt(projectId, remoteId, record.generation) === stepDownAt) {
+        const previous = this.recovering.get(projectId);
+        const requiresLive =
+          previous?.remoteId === remoteId ? (previous.journal?.requiresLive ?? false) : !!attempt;
+        this.recovering.set(projectId, {
+          remoteId,
+          running: false,
+          journal: {
+            generation: record.generation,
+            startedAt: stepDownAt,
+            requiresLive,
+            failedAt: performance.now(),
+          },
+        });
+        logger.warn(
+          { projectId, operation: 'step-down', generation: record.generation },
+          'Home Git step-down settlement failed',
+        );
+      }
+      throw error;
+    }
   }
 
   private async handover(context: HomeGitTransitionContext): Promise<void> {
@@ -672,42 +763,76 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
   }
 
   private handleSuperseded(projectId: string, remoteId: string): void {
-    void this.stopConfirmations(projectId);
+    void this.stopConfirmations(projectId, remoteId);
     this.recoverLater(projectId, remoteId);
   }
 
-  private async stopConfirmations(projectId: string): Promise<void> {
-    this.steppingDown.add(projectId);
-    const jobs = [...this.jobs.values()].filter((job) => job.projectId === projectId);
+  private async stopConfirmations(projectId: string, remoteId: string): Promise<void> {
+    this.steppingDown.set(projectId, remoteId);
+    const jobs = [...this.jobs.values()].filter(
+      (job) => job.projectId === projectId && job.remoteId === remoteId,
+    );
     for (const job of jobs) job.controller.abort();
     await Promise.allSettled(jobs.map(({ done }) => done));
   }
 
-  private async resumeConfirmations(projectId: string): Promise<void> {
-    if (this.steppingDown.has(projectId)) await this.stopConfirmations(projectId);
-    this.steppingDown.delete(projectId);
-    for (const write of this.store.list()) if (write.projectId === projectId) this.track(write);
+  private async resumeConfirmations(projectId: string, remoteId: string): Promise<void> {
+    if (this.steppingDown.get(projectId) === remoteId) {
+      await this.stopConfirmations(projectId, remoteId);
+      this.steppingDown.delete(projectId);
+    }
+    for (const write of this.projectWrites(projectId, remoteId)) this.track(write);
   }
 
   private recoverLater(projectId: string, remoteId: string): void {
-    if (this.recovering.get(projectId) === remoteId || this.stop.signal.aborted) return;
-    this.recovering.set(projectId, remoteId);
-    void this.recover(projectId, remoteId);
+    if (this.recovering.get(projectId)?.remoteId === remoteId || this.stop.signal.aborted) return;
+    const recovery = { remoteId, running: false };
+    this.recovering.set(projectId, recovery);
+    this.startRecovery(projectId, recovery);
   }
 
   /**
    * Settles the VM record, then tracks the project's writes: write-through can only confirm
    * once no handover is pending. Past its flip, only this PC can finish a handover; it then
-   * publishes a write without a git process. Retried by the step-down poll until it succeeds.
+   * publishes a write without a git process. Retried independently of routine probes until it succeeds.
    */
-  private async recover(projectId: string, remoteId: string): Promise<void> {
+  private async recover(
+    projectId: string,
+    recovery: Recovery,
+    attempt?: OwnershipAttempt,
+  ): Promise<void> {
+    recovery.running = true;
+    const { remoteId, journal } = recovery;
+    const current = async () => {
+      if (!(await this.hasCurrentBinding(projectId, remoteId))) return false;
+      if (
+        this.stop.signal.aborted ||
+        attempt?.signal.aborted ||
+        this.recovering.get(projectId) !== recovery
+      )
+        return false;
+      if (
+        journal &&
+        this.store.stepDownStartedAt(projectId, remoteId, journal.generation) !== journal.startedAt
+      ) {
+        this.recovering.delete(projectId);
+        return false;
+      }
+      return true;
+    };
     try {
       const settled = await this.admission.runExclusive(projectId, async () => {
-        if (this.recovering.get(projectId) !== remoteId) return;
+        if (!(await current())) return;
         let record = await this.host.gitCoordinatorStatus(remoteId, projectId);
+        if (!(await current())) return;
+        if (journal && record.transition) return;
+        if (journal && (record.generation !== journal.generation || record.owner !== 'vm')) {
+          this.recovering.delete(projectId);
+          return;
+        }
         const transition = record.transition;
         if (transition?.kind === 'reclaim') {
-          await this.stopConfirmations(projectId);
+          await this.stopConfirmations(projectId, remoteId);
           return;
         }
         const context = {
@@ -717,6 +842,7 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
           record,
           signal: this.stop.signal,
         };
+        if (attempt?.signal.aborted || this.stop.signal.aborted) return;
         if (transition?.kind === 'handover') {
           // Before the flip the VM lease ends it; the next poll looks again.
           if (transition.phase === 'draining')
@@ -734,15 +860,19 @@ export class HomeGitWriteService implements OnApplicationBootstrap, OnModuleDest
           this.owners.commitSettled(projectId, record);
           this.adopt(projectId, remoteId, record);
         } else {
-          await this.stepDown({ ...context, record }, verdict);
+          await this.stepDown({ ...context, record }, verdict, attempt);
         }
-        await this.resumeConfirmations(projectId);
-        this.recovering.delete(projectId);
+        await this.resumeConfirmations(projectId, remoteId);
+        if (this.recovering.get(projectId) === recovery) this.recovering.delete(projectId);
         return true;
       });
       if (settled) this.backupRecovery.schedule(projectId, remoteId);
-    } catch (error) {
-      logger.warn({ error, projectId }, 'Home Git write recovery will retry');
+    } catch {
+      if (this.recovering.get(projectId) === recovery)
+        logger.warn({ projectId }, 'Home Git write recovery will retry');
+    } finally {
+      if (attempt) this.recoveredThrough.set(attempt.signal, performance.now());
+      recovery.running = false;
     }
   }
 

@@ -11,6 +11,15 @@ function unwrapZodSchema(schema: ZodSchema): ZodSchema {
 
 describe('tool-descriptors', () => {
   describe('metadata', () => {
+    it.each([
+      ['devchain_list_reviews', 'trackId', 'trackName'],
+      ['devchain_get_review', 'trackId', 'trackName'],
+      ['devchain_apply_suggestion', 'REVIEW_NOT_IN_SCOPE', 'REVIEW_CLOSED'],
+    ])('%s advertises its review scope contract', (name, ...terms) => {
+      const description = allMetadata.find((entry) => entry.name === name)?.description;
+      for (const term of terms) expect(description).toContain(term);
+    });
+
     it('all entries have required shape', () => {
       allMetadata.forEach((entry) => {
         expect(typeof entry.name).toBe('string');
@@ -385,6 +394,7 @@ describe('tool-descriptors', () => {
         'devchain_remove_tags',
       ],
       chat: ['devchain_send_message'],
+      questions: ['devchain_ask_user', 'devchain_question_status', 'devchain_question_resolve'],
       worktree: [
         'devchain_worktrees_create',
         'devchain_worktrees_list',

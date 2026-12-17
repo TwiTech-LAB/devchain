@@ -955,7 +955,9 @@ export class SessionReaderService implements OnModuleDestroy {
 
     // The parsed cache owns the unadorned UnifiedSession. Consumers receive a sibling
     // wrapper so derived chunks never create a back-reference from the parsed entry.
-    const sessionWithChunks: UnifiedSession = { ...session, chunks };
+    // The presence title belongs to the watcher, outside the transcript response.
+    const { activityTitle, ...transcript } = session;
+    const sessionWithChunks: UnifiedSession = { ...transcript, chunks };
 
     return {
       session: sessionWithChunks,

@@ -22,6 +22,9 @@ import {
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import { TranscriptFilesService } from './transcript-files.service';
 import { RemoteHostClient } from '../operations/remote-host.client';
+import { managedWorktreePath } from '../../worktrees/worktree-path';
+import { encodeClaudeProjectPath } from '../../session-reader/adapters/claude-session-reader.adapter';
+import { createTrackInput } from '../../../../test/factories/track';
 import { TranscriptHandoff } from '../operations/transcript-handoff';
 import {
   TRANSCRIPT_LIST_REF_LIMIT,
@@ -358,8 +361,15 @@ describe('recorded transcript handoff', () => {
     async ({ limit, fillerCount, padding }) => {
       const { home, host } = instances;
       const projectId = `list-${limit}`;
-      for (const instance of [home, host]) replicaSeeder(instance.sqlite).seedProject(projectId);
-      const folder = `-tmp-${projectId}`;
+      for (const instance of [home, host]) {
+        replicaSeeder(instance.sqlite).seedProject(projectId);
+        if (limit === 'count')
+          await instance.storage.createTrack(createTrackInput(projectId, 'topic'));
+      }
+      const folder =
+        limit === 'count'
+          ? encodeClaudeProjectPath(managedWorktreePath(projectId, 'topic'))
+          : `-tmp-${projectId}`;
       const first: TranscriptRef = { provider: 'claude', path: `${folder}/${uuid}` };
       const last: TranscriptRef = {
         provider: 'claude',

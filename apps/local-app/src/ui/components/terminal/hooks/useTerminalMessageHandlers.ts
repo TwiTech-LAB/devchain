@@ -13,6 +13,8 @@ import type { TerminalHistorySync } from '../terminal-history-sync';
 import type { ScrollIntentController } from '../scroll-intent-binding';
 import { resetTerminal } from '../xterm-utils';
 import type {
+  SessionStatePayload,
+  SubscribedPayload as SubscriptionAck,
   TerminalResyncRequestPayload,
   TerminalSeedPayload,
   TerminalSeedEmptyPayload,
@@ -31,20 +33,8 @@ interface BufferedFrame {
   data: string;
 }
 
-interface SessionStatePayload {
-  sessionId: string;
-  status: 'started' | 'ended' | 'crashed' | 'timeout' | 'restarted';
-  message?: string;
-}
-
-interface SubscribedPayload {
-  currentSequence?: number;
-  replayStatus?: 'seed' | 'covered' | 'gap';
-  // Immutable provider refresh capability, decoupled from per-snapshot has-more.
-  historyRefreshable?: boolean;
-  // The server sequence-domain this ack belongs to; reconciled before any domain frame.
-  sequenceEpoch?: string;
-}
+// Older servers can omit acknowledgement fields.
+type SubscribedPayload = Partial<SubscriptionAck>;
 
 /** Full-history response shape (the domain epoch lets the client reject a wrong-domain response). */
 interface FullHistoryPayload {
@@ -141,7 +131,7 @@ export function useTerminalMessageHandlers(
   onSessionEnded?: (payload: SessionStatePayload) => void,
   scrollbackLines: number = DEFAULT_TERMINAL_SCROLLBACK,
   socket?: Socket | null,
-  onSubscribed?: (screenReady: boolean) => void,
+  onSubscribed?: (screenReady: boolean, terminalLifetimeId?: string) => void,
   providedWritePump?: TerminalWritePumpApi,
   resetRecoveryDomain?: () => void,
   scrollIntentControllerRef?: React.MutableRefObject<ScrollIntentController | null>,
@@ -654,7 +644,7 @@ export function useTerminalMessageHandlers(
           expectingSeed: expectingSeedRef.current,
         });
 
-        onSubscribed?.(screenReady);
+        onSubscribed?.(screenReady, subPayload.terminalLifetimeId);
       });
 
       const handleResyncRequired: Handler<ResyncRequiredPayload> = safe(

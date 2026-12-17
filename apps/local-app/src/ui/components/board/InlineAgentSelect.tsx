@@ -115,6 +115,7 @@ export function InlineAgentSelect({
       onValueChange={handleValueChange}
     >
       <SelectTrigger
+        aria-label="Assignee"
         className={cn(
           'h-auto w-auto border-0 bg-transparent p-0 shadow-none ring-0 focus:ring-0 focus:ring-offset-0',
           'hover:underline transition-all cursor-pointer text-sm font-normal',

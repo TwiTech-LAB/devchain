@@ -12,9 +12,14 @@ import {
 } from '@nestjs/common';
 import { z } from 'zod';
 import { ValidationError } from '../../../common/errors/error-types';
+import { ApiContract, ApiExcluded } from '../../../common/http/api-contract';
 import { IntegrationAdmissionGuard } from '../../../common/guards/integration-admission.guard';
 import { INTEGRATION_PROVIDER_IDS } from '../../storage/models/domain.models';
-import { parseOrThrow as parseWithFallback } from '../request-validation';
+import {
+  parseOrThrow as parseWithFallback,
+  projectIdSchema,
+  projectQuerySchema,
+} from '../request-validation';
 import {
   IntegrationConnectionsService,
   type IntegrationConnectionDirectory,
@@ -22,7 +27,6 @@ import {
   type ReplaceConnectionInput,
 } from './integration-connections.service';
 
-const projectIdSchema = z.string().uuid('projectId must be a valid UUID.');
 const connectionIdSchema = z.string().uuid('connectionId must be a valid UUID.');
 const tokenSchema = z.string().trim().min(1, 'API token is required.').max(4096);
 const replaceConnectionSchema = z.discriminatedUnion('provider', [
@@ -94,11 +98,25 @@ export class IntegrationConnectionsController {
   constructor(private readonly connections: IntegrationConnectionsService) {}
 
   @Get('directory')
+  @ApiContract({
+    id: 'integrations.get-connection-directory',
+    summary:
+      'List project connections and unassigned legacy connections with their current generation and sync state.',
+    effect: 'read',
+    routing: 'home',
+  })
   listDirectory(): Promise<IntegrationConnectionDirectory> {
     return this.connections.listDirectory();
   }
 
   @Get()
+  @ApiContract({
+    id: 'integrations.list-connections',
+    summary: "List a project's ClickUp and Jira connection states and current generations.",
+    effect: 'read',
+    routing: 'home',
+    query: projectQuerySchema,
+  })
   listConnections(@Query('projectId') projectId?: string): Promise<{
     items: IntegrationConnectionState[];
   }> {
@@ -106,11 +124,19 @@ export class IntegrationConnectionsController {
   }
 
   @Put()
+  @ApiExcluded({
+    reason: 'secret',
+    note: 'Replaces a connection using a vendor API token supplied by a person.',
+  })
   async replaceConnection(@Body() body: unknown): Promise<IntegrationConnectionState> {
     return this.connections.replaceConnection(parseReplacement(body));
   }
 
   @Post('legacy/:connectionId/assign')
+  @ApiExcluded({
+    reason: 'human-only',
+    note: 'Assigning a legacy connection grants the selected project access to stored vendor credentials.',
+  })
   async assignLegacyConnection(
     @Param('connectionId') connectionId: string,
     @Body() body: unknown,
@@ -123,6 +149,14 @@ export class IntegrationConnectionsController {
   }
 
   @Delete('legacy/:connectionId')
+  @ApiContract({
+    id: 'integrations.disconnect-legacy',
+    summary: 'Disconnect an unassigned legacy provider connection.',
+    effect: 'destructive',
+    routing: 'home',
+    localOnly: true,
+    query: legacyDisconnectQuerySchema,
+  })
   async disconnectLegacyConnection(
     @Param('connectionId') connectionId: string,
     @Query() query: unknown,
@@ -135,6 +169,14 @@ export class IntegrationConnectionsController {
   }
 
   @Delete(':provider')
+  @ApiContract({
+    id: 'integrations.disconnect',
+    summary: "Disconnect a project's ClickUp or Jira account.",
+    effect: 'destructive',
+    routing: 'home',
+    localOnly: true,
+    query: disconnectQuerySchema,
+  })
   async disconnectConnection(
     @Param('provider') provider: string,
     @Query() query: unknown,
@@ -148,6 +190,21 @@ export class IntegrationConnectionsController {
   }
 
   @Patch(':provider/settings')
+  @ApiContract({
+    id: 'integrations.update-sync-settings',
+    summary: 'Pause or resume managed subtask sync for the project connection.',
+    effect: ({ body }) =>
+      body !== null &&
+      typeof body === 'object' &&
+      'subtaskSyncEnabled' in body &&
+      body.subtaskSyncEnabled === true
+        ? 'destructive'
+        : 'write',
+    routing: 'home',
+    body: syncSettingsSchema,
+    description:
+      'Resuming can reconcile pending removals and delete remote subtasks. Pausing uses the write tool.',
+  })
   async updateSyncSettings(
     @Param('provider') provider: string,
     @Body() body: unknown,

@@ -151,6 +151,60 @@ describe('SessionRowStore queries', () => {
     sqlite.close();
   });
 
+  it('resolves only real sessions of the current Main owner, including completed sessions', () => {
+    sqlite.exec(`
+      UPDATE agents SET is_project_owner = 1 WHERE id = 'agent-new';
+      UPDATE agents SET name = 'agent-new' WHERE id = 'agent-other';
+      UPDATE sessions SET kind = 'save_point' WHERE id = 'new';
+      INSERT INTO guests (id, project_id, name, tmux_session_id, last_seen_at, created_at, updated_at)
+        VALUES ('guest', 'project-a', 'agent-new', 'guest-tmux', 'now', 'now', 'now');
+    `);
+    expect(store.getAgentReportOwner('ended')).toStrictEqual({
+      projectId: 'project-a',
+      trackId: null,
+      agentId: 'agent-new',
+      sessionId: 'ended',
+      startedAt: T4,
+      providerSessionId: null,
+      transcriptPath: null,
+      parentSessionId: null,
+    });
+    sqlite.exec("DELETE FROM sessions WHERE id = 'ended'");
+    for (const id of ['new', 'old', 'other', 'orphan', 'ended', 'guest']) {
+      expect(store.getAgentReportOwner(id)).toBeNull();
+    }
+  });
+
+  it('requires an active track in the same project with this exact owner', () => {
+    sqlite.exec(`
+      INSERT INTO tracks (id, project_id, name, slug, branch, base_branch, base_sha, status,
+                          owner_agent_id, created_at, updated_at)
+        VALUES ('track', 'project-a', 'Track', 'track', 'branch', 'main', 'sha', 'active',
+                'agent-new', 'now', 'now');
+      UPDATE agents SET track_id = 'track', name = 'agent-old' WHERE id = 'agent-new';
+    `);
+    expect(store.getAgentReportOwner('new')).toStrictEqual({
+      projectId: 'project-a',
+      trackId: 'track',
+      agentId: 'agent-new',
+      sessionId: 'new',
+      startedAt: T2,
+      providerSessionId: 'native-new',
+      transcriptPath: '/tmp/session-new.jsonl',
+      parentSessionId: null,
+    });
+    expect(store.getAgentReportOwner('old')).toBeNull();
+    sqlite.exec("UPDATE tracks SET status = 'removing'");
+    expect(store.getAgentReportOwner('new')).toBeNull();
+    sqlite.exec("UPDATE tracks SET status = 'active', project_id = 'project-b'");
+    expect(store.getAgentReportOwner('new')).toBeNull();
+    sqlite.exec(`
+      UPDATE tracks SET project_id = 'project-a', owner_agent_id = 'agent-old';
+      UPDATE agents SET is_project_owner = 1 WHERE id = 'agent-new';
+    `);
+    expect(store.getAgentReportOwner('new')).toBeNull();
+  });
+
   it('stores a stopped save point with a copy binding and no runtime activity', async () => {
     store.markIdle('new', T3);
     await expect(
@@ -594,7 +648,7 @@ describe('SessionRowStore queries', () => {
     {
       name: 'ownership lookup includes stopped sessions',
       read: (s: SessionRowStore) => s.getSessionProjectScope('ended'),
-      expected: { sessionId: 'ended', agentId: 'agent-new', projectId: 'project-a' },
+      expected: { sessionId: 'ended', agentId: 'agent-new', projectId: 'project-a', trackId: null },
     },
   ])('$name', ({ read, expected }) => {
     expect(read(store)).toStrictEqual(expected);

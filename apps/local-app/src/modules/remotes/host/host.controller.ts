@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import { Body, Controller, Delete, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
 import { createLogger } from '../../../common/logging/logger';
 import {
@@ -20,6 +21,10 @@ const logger = createLogger('HostController');
  * Routes a home instance calls on the instance that hosts its project. Served
  * by every instance. Never log request or response bodies: replicas carry secrets.
  */
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Coordinates project replication and lifecycle operations between home and a VM.',
+})
 @Controller('api/host/projects')
 export class HostController {
   constructor(private readonly host: HostService) {}

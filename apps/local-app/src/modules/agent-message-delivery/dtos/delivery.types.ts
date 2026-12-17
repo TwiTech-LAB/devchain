@@ -1,10 +1,17 @@
-import type { MessageDeliveryMode } from '../../sessions/services/message-pool.types';
+import type {
+  AssignmentIdentity,
+  MessageDeliveryMode,
+} from '../../sessions/services/message-pool.types';
 
-export type { MessageDeliveryMode } from '../../sessions/services/message-pool.types';
+export type {
+  AssignmentIdentity,
+  MessageDeliveryMode,
+} from '../../sessions/services/message-pool.types';
 
 export type DeliveryKind = 'mcp.direct' | 'mcp.project' | 'pooled';
 
 export interface DeliveryMessage {
+  readonly assignment?: AssignmentIdentity;
   readonly kind: DeliveryKind;
   readonly body: string;
   readonly source: string;
@@ -115,6 +122,7 @@ export interface RecipientResult {
   readonly error?: string;
   /** Log-entry id of the enqueued (or deduped) message, when the pool returned one. */
   readonly messageId?: string;
+  readonly duplicate?: true;
 }
 
 export interface DeliveryStatus {

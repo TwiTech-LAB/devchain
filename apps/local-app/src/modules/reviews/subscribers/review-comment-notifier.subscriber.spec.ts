@@ -21,6 +21,7 @@ describe('ReviewCommentNotifierSubscriber', () => {
   let getRecipientContextMock: jest.Mock;
   let teamsServiceMock: { getRecipientContext: jest.Mock };
   let getAgentMock: jest.Mock;
+  let getReviewMock: jest.Mock;
   let storageService: StorageService;
   let subscriber: ReviewCommentNotifierSubscriber;
 
@@ -64,8 +65,11 @@ describe('ReviewCommentNotifierSubscriber', () => {
     teamsServiceMock = { getRecipientContext: getRecipientContextMock };
 
     getAgentMock = jest.fn();
+    getReviewMock = jest.fn().mockResolvedValue({ trackId: null });
     storageService = {
       getAgent: getAgentMock,
+      getReview: getReviewMock,
+      getTrack: jest.fn().mockResolvedValue({ name: 'Checkout fixes' }),
     } as unknown as StorageService;
 
     getEventMetadataMock.mockReturnValue({ id: 'event-1' });
@@ -393,6 +397,17 @@ describe('ReviewCommentNotifierSubscriber', () => {
       );
     });
   });
+  it('names the track in the commit context', async () => {
+    getReviewMock.mockResolvedValueOnce({ trackId: 'track-1' });
+    await subscriber.handleReviewCommentCreated({
+      ...basePayload,
+      reviewMode: 'commit',
+      headSha: 'abc1234567',
+      headRef: 'feature',
+    });
+    expect(deliveredBody()).toContain('Context: Commit abc1234 on feature (track: Checkout fixes)');
+  });
+
   it('captures exact working-tree review comment message', async () => {
     getAgentMock.mockResolvedValue({ id: 'author-1', name: 'Author Agent' });
 

@@ -40,9 +40,9 @@ describe('TranscriptWatcherRehydrator', () => {
 
     expect(startWatching).toHaveBeenCalledTimes(2);
     // null providerSessionId is passed through as undefined (file source)
-    expect(startWatching).toHaveBeenCalledWith('s1', '/t/s1.jsonl', 'claude', undefined);
+    expect(startWatching).toHaveBeenCalledWith('s1', '/t/s1.jsonl', 'claude', undefined, true);
     // DB source carries its providerSessionId
-    expect(startWatching).toHaveBeenCalledWith('s2', '/t/s2.db', 'opencode', 'ses_2');
+    expect(startWatching).toHaveBeenCalledWith('s2', '/t/s2.db', 'opencode', 'ses_2', true);
   });
 
   it('keeps rehydrating remaining sessions when one fails', async () => {

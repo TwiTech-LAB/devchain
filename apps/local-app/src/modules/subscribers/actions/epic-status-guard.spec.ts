@@ -1,7 +1,13 @@
-import { describeBlocking, parseStatusLabels, resolveStatusGuard } from './epic-status-guard';
+import {
+  describeBlocking,
+  parseStatusLabels,
+  resolveStatusGuard,
+  skippedResult,
+} from './epic-status-guard';
 import type { Status } from '../../storage/models/domain.models';
 
 const PROJECT_ID = 'project-1';
+const TRACK_A = { trackId: 'track-a' };
 
 function makeStatus(id: string, label: string): Status {
   return {
@@ -62,7 +68,7 @@ describe('resolveStatusGuard', () => {
     });
     storage.listProjectEpics.mockResolvedValue({ items: [], total: 0 });
 
-    await resolveStatusGuard(storage, PROJECT_ID, 'Review');
+    await resolveStatusGuard(storage, PROJECT_ID, 'main', 'Review');
 
     expect(storage.listStatuses).toHaveBeenCalledWith(PROJECT_ID, {
       limit: 1000,
@@ -71,7 +77,7 @@ describe('resolveStatusGuard', () => {
   });
 
   it('returns no guard without touching storage when no labels are given', async () => {
-    const result = await resolveStatusGuard(storage, PROJECT_ID, '');
+    const result = await resolveStatusGuard(storage, PROJECT_ID, 'main', '');
 
     expect(result).toEqual({ ok: true, blocking: [] });
     expect(storage.listStatuses).not.toHaveBeenCalled();
@@ -84,7 +90,7 @@ describe('resolveStatusGuard', () => {
       total: 1,
     });
 
-    const result = await resolveStatusGuard(storage, PROJECT_ID, 'Review, Nope, Missing');
+    const result = await resolveStatusGuard(storage, PROJECT_ID, 'main', 'Review, Nope, Missing');
 
     expect(result).toEqual({ ok: false, unknownLabels: ['Nope', 'Missing'] });
     expect(storage.listProjectEpics).not.toHaveBeenCalled();
@@ -97,7 +103,7 @@ describe('resolveStatusGuard', () => {
     });
     storage.listProjectEpics.mockResolvedValue({ items: [], total: 3 });
 
-    const result = await resolveStatusGuard(storage, PROJECT_ID, ' review ');
+    const result = await resolveStatusGuard(storage, PROJECT_ID, 'main', ' review ');
 
     expect(result).toEqual({
       ok: true,
@@ -105,22 +111,41 @@ describe('resolveStatusGuard', () => {
     });
   });
 
-  it('counts per matched status id with excludeMcpHidden and a zero-row window', async () => {
+  it.each([
+    { scope: 'main' as const, name: 'Main' },
+    { scope: TRACK_A, name: 'a named track' },
+  ])(
+    'counts per matched status id in $name with excludeMcpHidden and a zero-row window',
+    async ({ scope }) => {
+      storage.listStatuses.mockResolvedValue({
+        items: [makeStatus('status-review', 'Review')],
+        total: 1,
+      });
+      storage.listProjectEpics.mockResolvedValue({ items: [], total: 2 });
+
+      await resolveStatusGuard(storage, PROJECT_ID, scope, 'Review');
+
+      expect(storage.listProjectEpics).toHaveBeenCalledTimes(1);
+      expect(storage.listProjectEpics).toHaveBeenCalledWith(PROJECT_ID, {
+        statusId: 'status-review',
+        trackScope: scope,
+        excludeMcpHidden: true,
+        limit: 0,
+        offset: 0,
+      });
+    },
+  );
+
+  it('propagates a failed count instead of treating it as zero', async () => {
     storage.listStatuses.mockResolvedValue({
       items: [makeStatus('status-review', 'Review')],
       total: 1,
     });
-    storage.listProjectEpics.mockResolvedValue({ items: [], total: 2 });
+    storage.listProjectEpics.mockRejectedValue(new Error('database is locked'));
 
-    await resolveStatusGuard(storage, PROJECT_ID, 'Review');
-
-    expect(storage.listProjectEpics).toHaveBeenCalledTimes(1);
-    expect(storage.listProjectEpics).toHaveBeenCalledWith(PROJECT_ID, {
-      statusId: 'status-review',
-      excludeMcpHidden: true,
-      limit: 0,
-      offset: 0,
-    });
+    await expect(resolveStatusGuard(storage, PROJECT_ID, TRACK_A, 'Review')).rejects.toThrow(
+      'database is locked',
+    );
   });
 
   it('reports one entry per matching status when a label is not unique, ordered by status id', async () => {
@@ -141,7 +166,7 @@ describe('resolveStatusGuard', () => {
         }),
     );
 
-    const result = await resolveStatusGuard(storage, PROJECT_ID, 'In Progress');
+    const result = await resolveStatusGuard(storage, PROJECT_ID, 'main', 'In Progress');
 
     expect(storage.listProjectEpics).toHaveBeenCalledTimes(2);
     expect(result).toEqual({
@@ -163,7 +188,7 @@ describe('resolveStatusGuard', () => {
     });
     storage.listProjectEpics.mockResolvedValue({ items: [], total: 1 });
 
-    const result = await resolveStatusGuard(storage, PROJECT_ID, 'Review, In Progress');
+    const result = await resolveStatusGuard(storage, PROJECT_ID, 'main', 'Review, In Progress');
 
     expect(result).toEqual({
       ok: true,
@@ -192,11 +217,35 @@ describe('resolveStatusGuard', () => {
         }),
     );
 
-    const result = await resolveStatusGuard(storage, PROJECT_ID, 'In Progress');
+    const result = await resolveStatusGuard(storage, PROJECT_ID, 'main', 'In Progress');
 
     expect(result).toEqual({
       ok: true,
       blocking: [{ statusId: 'status-b', label: 'In Progress', count: 4 }],
+    });
+  });
+});
+
+describe('skippedResult', () => {
+  it('returns a typed epic_status skip with the summed count', () => {
+    expect(
+      skippedResult([
+        { statusId: 'status-a', label: 'In Progress', count: 2 },
+        { statusId: 'status-b', label: 'Review', count: 1 },
+      ]),
+    ).toEqual({
+      success: true,
+      message: 'Skipped: 3 epic(s) still in In Progress, Review',
+      data: {
+        skipped: true,
+        blocking: [
+          { statusId: 'status-a', label: 'In Progress', count: 2 },
+          { statusId: 'status-b', label: 'Review', count: 1 },
+        ],
+      },
+      retryable: false,
+      skipReason: 'epic_status',
+      skipCount: 3,
     });
   });
 });

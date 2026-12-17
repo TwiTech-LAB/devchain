@@ -231,7 +231,7 @@ export class ResetVmOperation implements RemoteOperationDefinition {
         const warning = await this.protectProjectLanes(run, projectId);
         if (warning) reset.laneWarnings.push({ projectId, warning });
       } else {
-        await this.worktrees.assertRemoteEmpty(operation.remoteId, projectId);
+        await this.worktrees.assertRemoteHandoff(operation.remoteId, projectId);
       }
     }
   }
@@ -290,9 +290,10 @@ export class ResetVmOperation implements RemoteOperationDefinition {
     step: RemoteOperationStepDefinition,
     force: boolean,
   ): RemoteOperationStepDefinition {
-    const id = `${phase}:${projectId}:${step.id}`;
+    const prefix = `${phase}:${projectId}:`;
     return {
-      id,
+      id: prefix + step.id,
+      backfillAfter: step.backfillAfter && prefix + step.backfillAfter,
       label: `${phase === 'detach' ? 'Disconnect' : 'Reconnect'} ${projectId}: ${step.label}`,
       skip: step.skip ? () => step.skip!({ force }) : undefined,
       run: async (run) => {
@@ -301,7 +302,6 @@ export class ResetVmOperation implements RemoteOperationDefinition {
           phase === 'detach' ? (reset.detachDetails ??= {}) : (reset.attachDetails ??= {});
         const nested = (group[projectId] ??
           (group[projectId] = phase === 'detach' ? { force } : {})) as Record<string, unknown>;
-        const prefix = `${phase}:${projectId}:`;
         const synthetic: RemoteOperation = {
           ...withStepPrefix(run.operation, prefix),
           projectId,

@@ -9,6 +9,7 @@ import { SessionsModule } from './modules/sessions/sessions.module';
 import { SessionsReadModule } from './modules/sessions/sessions-read.module';
 import { SessionsDeliveryModule } from './modules/sessions/sessions-delivery.module';
 import { McpFullModule } from './modules/mcp/mcp-full.module';
+import { OperatorMcpModule } from './modules/operator-mcp/operator-mcp.module';
 import { UiModule } from './modules/ui/ui.module';
 import { SettingsModule } from './modules/settings/settings.module';
 import { SkillsModule } from './modules/skills/skills.module';
@@ -45,6 +46,7 @@ import { AllWsExceptionsFilter } from './common/filters/ws-exception.filter';
 import { ExternalIntegrationsModule } from './modules/external-integrations/external-integrations.module';
 import { EpicTimeModule } from './modules/epic-time/epic-time.module';
 import { WorktreesModule } from './modules/worktrees/worktrees.module';
+import { TracksModule } from './modules/tracks/tracks.module';
 import { ProviderUsageModule } from './modules/provider-usage/provider-usage.module';
 import { VaultModule } from './modules/vault/vault.module';
 import { GithubStarModule } from './modules/github-star/github-star.module';
@@ -62,6 +64,7 @@ import { GithubStarModule } from './modules/github-star/github-star.module';
     SessionsReadModule,
     SessionsDeliveryModule,
     McpFullModule,
+    OperatorMcpModule,
     UiModule,
     SettingsModule,
     SkillsModule,
@@ -94,6 +97,7 @@ import { GithubStarModule } from './modules/github-star/github-star.module';
     ExternalIntegrationsModule,
     EpicTimeModule,
     WorktreesModule,
+    TracksModule,
     ProviderUsageModule,
     GithubStarModule,
   ],

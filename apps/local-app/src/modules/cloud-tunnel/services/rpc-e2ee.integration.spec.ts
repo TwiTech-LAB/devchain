@@ -631,12 +631,15 @@ describe('QR first-start arrival-order convergence (Remediation 10) — real sto
       channelId,
     });
     const mac = computePairingMac(base64ToBytes(begun.pairingSecret), transcript);
-    const result = await pairing.completeQrPairing({
-      channelId,
-      deviceEncPubKey: phonePublicKeyB64,
-      deviceEncKid: phoneKid,
-      pairingMac: bytesToBase64(mac),
-    });
+    const result = await pairing.completeQrPairing(
+      {
+        channelId,
+        deviceEncPubKey: phonePublicKeyB64,
+        deviceEncKid: phoneKid,
+        pairingMac: bytesToBase64(mac),
+      },
+      true,
+    );
     expect(result.trust).toBe('verified');
   }
 

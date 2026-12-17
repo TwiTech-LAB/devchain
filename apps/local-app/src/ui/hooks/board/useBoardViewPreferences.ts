@@ -11,6 +11,7 @@ export interface BoardViewPreferences {
 }
 
 export interface UseBoardViewPreferencesOptions {
+  canAct?: () => boolean;
   selectedProjectId: string | null | undefined;
   parentFilter: string | undefined;
   routeView: 'kanban' | 'list' | undefined;
@@ -84,6 +85,7 @@ function writePreferences(projectId: string, preferences: BoardViewPreferences):
 }
 
 export function useBoardViewPreferences({
+  canAct,
   selectedProjectId,
   parentFilter,
   routeView,
@@ -106,14 +108,14 @@ export function useBoardViewPreferences({
 
   const updatePreferences = useCallback(
     (update: (current: BoardViewPreferences) => BoardViewPreferences): void => {
-      if (!selectedProjectId) return;
+      if (!selectedProjectId || (canAct && !canAct())) return;
       setPreferences((current) => {
         const next = update(current);
         writePreferences(selectedProjectId, next);
         return next;
       });
     },
-    [selectedProjectId],
+    [selectedProjectId, canAct],
   );
 
   const toggleColumnCollapse = useCallback(

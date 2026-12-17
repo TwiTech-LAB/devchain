@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { EventsCoreModule } from '../events/events-core.module';
 import { RealtimeBroadcastModule } from '../realtime/realtime-broadcast.module';
 import { StorageModule } from '../storage/storage.module';
+import { SessionRowsModule } from '../storage/sessions/session-rows.module';
 import { E2eeModule } from '../e2ee/e2ee.module';
 import { EncryptedTokenStoreService } from './services/encrypted-token-store.service';
 import { CloudSessionManagerService } from './services/cloud-session-manager.service';
@@ -28,6 +29,7 @@ import { SettingsModule } from '../settings/settings.module';
     EventsCoreModule,
     RealtimeBroadcastModule,
     StorageModule,
+    SessionRowsModule,
     E2eeModule,
     WorkspacesModule,
     SettingsModule,
@@ -54,6 +56,7 @@ import { SettingsModule } from '../settings/settings.module';
     InstanceLabelService,
   ],
   exports: [
+    CloudEgressBridgeService,
     CloudSessionManagerService,
     RefreshGateService,
     EncryptedTokenStoreService,

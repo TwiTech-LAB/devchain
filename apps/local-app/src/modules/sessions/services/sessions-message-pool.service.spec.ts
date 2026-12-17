@@ -18,17 +18,27 @@ import type { SessionsService } from './sessions.service';
 import { SessionCoordinatorService } from './session-coordinator.service';
 import type { MessageActivityStreamService } from './message-activity-stream.service';
 import type { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
-import { ShellForegroundError } from '../../terminal/services/terminal-io/delivery';
+import {
+  ShellForegroundError,
+  ForegroundUnavailableError,
+} from '../../terminal/services/terminal-io/delivery';
 import type { SettingsService } from '../../settings/services/settings.service';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 import { IOError } from '../../../common/errors/error-types';
 import type { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
 import { MessageLogService } from './message-log.service';
 import { DeliveryFailureNotifierService } from './delivery-failure-notifier.service';
+import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import { HumanPromptStateService } from '../../terminal/services/human-prompt-state.service';
 import { createMockAgent as createAgentFixture } from '../../../../test/factories';
 
 describe('SessionsMessagePoolService', () => {
+  const unavailable = new ForegroundUnavailableError({
+    kind: 'unavailable',
+    step: 'tmux',
+    reason: 'failed_start',
+    elapsedMs: 5,
+  });
   let service: SessionsMessagePoolService;
   let mockSessionsService: jest.Mocked<
     Pick<SessionsService, 'listActiveSessions' | 'getActiveSessionForAgent' | 'getSession'>
@@ -151,6 +161,9 @@ describe('SessionsMessagePoolService', () => {
     } as unknown as DeliveryFailureNotifierService;
     humanPromptState = new HumanPromptStateService();
 
+    const registry = new TerminalSessionRegistry(undefined, humanPromptState);
+    registry.create(activeSession.id, activeSession.tmuxSessionId);
+    registry.create('replacement-session', 'tmux-new');
     service = new SessionsMessagePoolService(
       mockSessionsService as unknown as SessionsService,
       mockCoordinator as unknown as SessionCoordinatorService,
@@ -162,6 +175,7 @@ describe('SessionsMessagePoolService', () => {
       mockMessageLog,
       mockFailureNotifier,
       humanPromptState,
+      registry,
     );
   });
 
@@ -355,19 +369,22 @@ describe('SessionsMessagePoolService', () => {
       ]);
     });
 
-    it('records shell_foreground for a refused immediate delivery', async () => {
-      mockTerminalIO.deliverImmediate.mockRejectedValue(new ShellForegroundError('tmux-1'));
+    it.each([
+      [new ShellForegroundError('tmux-1'), 'shell_foreground'],
+      [unavailable, 'tmux_error'],
+    ] as const)('classifies immediate foreground refusal %s as %s', async (error, failureCode) => {
+      mockTerminalIO.deliverImmediate.mockRejectedValue(error);
       const result = await service.enqueue('agent-1', 'Message', {
         source: 'test',
         immediate: true,
       });
       expect(result).toMatchObject({
         status: 'failed',
-        error: expect.stringContaining('CLI is not running'),
+        error: error.message,
       });
       expect(service.getMessageLog()[0]).toMatchObject({
         status: 'failed',
-        failureCode: 'shell_foreground',
+        failureCode,
       });
     });
 
@@ -818,7 +835,11 @@ describe('SessionsMessagePoolService', () => {
         failureDisclosure: 'project-safe',
       });
 
-      expect(duplicate).toEqual({ status: 'queued', logEntryId: first.logEntryId });
+      expect(duplicate).toEqual({
+        status: 'queued',
+        logEntryId: first.logEntryId,
+        duplicate: true,
+      });
       expect(full).toEqual({ status: 'failed', error: 'DELIVERY_FAILED' });
       expect(service.getMessageLog()).toHaveLength(1);
 
@@ -1273,7 +1294,7 @@ describe('SessionsMessagePoolService', () => {
           deliveryMode: 'immediate',
           clientMessageId: 'client-2',
         }),
-      ).resolves.toEqual({ status: 'queued', logEntryId: second.logEntryId });
+      ).resolves.toEqual({ status: 'queued', logEntryId: second.logEntryId, duplicate: true });
       await expect(
         service.enqueue('agent-1', 'over capacity', {
           ...protectedOptions,
@@ -1794,6 +1815,7 @@ describe('SessionsMessagePoolService', () => {
         new MessageLogService(),
         { notifySendersOfFailure: jest.fn() } as unknown as DeliveryFailureNotifierService,
         new HumanPromptStateService(),
+        new TerminalSessionRegistry(),
       );
 
       mockSettings.getMessagePoolConfigForProject.mockImplementation(() => {
@@ -1926,9 +1948,10 @@ describe('SessionsMessagePoolService', () => {
     });
 
     it.each([
+      unavailable,
       new ShellForegroundError('tmux-1'),
       new Error(new ShellForegroundError('tmux-1').message),
-    ])('classifies shell refusal by error type: %s', async (error) => {
+    ])('classifies foreground refusal by error type: %s', async (error) => {
       mockTerminalIO.deliver.mockRejectedValue(error);
       await service.enqueue('agent-1', 'Message', { source: 'test' });
       const result = await service.flushNow('agent-1');
@@ -1971,41 +1994,56 @@ describe('SessionsMessagePoolService', () => {
         expect.any(Array),
         'agent-1',
         'DELIVERY_FAILED',
+        expect.objectContaining({
+          failureDisclosure: 'project-safe',
+          signal: expect.any(AbortSignal),
+        }),
       );
     });
 
-    it('uses project-safe disclosure on shared mixed-batch surfaces', async () => {
-      const rawError = 'send keys failed at /private/source/project';
-      mockTerminalIO.deliver.mockRejectedValue(new Error(rawError));
+    it.each([
+      [new Error('send keys failed at /private/source/project'), 'send_keys_failed'],
+      [new ShellForegroundError('tmux-1'), 'shell_foreground'],
+      [unavailable, 'tmux_error'],
+    ] as const)(
+      'uses project-safe disclosure on shared mixed-batch surfaces for %s',
+      async (error, failureCode) => {
+        const rawError = error.message;
+        mockTerminalIO.deliver.mockRejectedValue(error);
 
-      await service.enqueue('agent-1', 'Legacy', { source: 'test' });
-      await service.enqueue('agent-1', 'Protected', {
-        source: 'mcp.send_message',
-        senderAgentId: 'sender-1',
-        failureDisclosure: 'project-safe',
-      });
-      const result = await service.flushNow('agent-1');
+        await service.enqueue('agent-1', 'Legacy', { source: 'test' });
+        await service.enqueue('agent-1', 'Protected', {
+          source: 'mcp.send_message',
+          senderAgentId: 'sender-1',
+          failureDisclosure: 'project-safe',
+        });
+        const result = await service.flushNow('agent-1');
 
-      expect(result.reason).toBe('DELIVERY_FAILED');
-      const log = service.getMessageLog();
-      expect(log.find((entry) => entry.text === 'Legacy')).toMatchObject({
-        error: rawError,
-        failureCode: 'send_keys_failed',
-      });
-      expect(log.find((entry) => entry.text === 'Protected')).toMatchObject({
-        error: 'DELIVERY_FAILED',
-        failureCode: 'project_delivery_failed',
-      });
-      const notifier = (
-        service as unknown as { failureNotifier: { notifySendersOfFailure: jest.Mock } }
-      ).failureNotifier;
-      expect(notifier.notifySendersOfFailure).toHaveBeenCalledWith(
-        expect.any(Array),
-        'agent-1',
-        'DELIVERY_FAILED',
-      );
-      expect(JSON.stringify(mockLogger.error.mock.calls)).not.toContain(rawError);
-    });
+        expect(result.reason).toBe('DELIVERY_FAILED');
+        const log = service.getMessageLog();
+        expect(log.find((entry) => entry.text === 'Legacy')).toMatchObject({
+          error: rawError,
+          failureCode,
+        });
+        expect(log.find((entry) => entry.text === 'Protected')).toMatchObject({
+          error: 'DELIVERY_FAILED',
+          failureCode: 'project_delivery_failed',
+        });
+        const notifier = (
+          service as unknown as { failureNotifier: { notifySendersOfFailure: jest.Mock } }
+        ).failureNotifier;
+        expect(notifier.notifySendersOfFailure).toHaveBeenCalledWith(
+          expect.any(Array),
+          'agent-1',
+          'DELIVERY_FAILED',
+          expect.objectContaining({
+            failureDisclosure: 'project-safe',
+            signal: expect.any(AbortSignal),
+          }),
+        );
+        expect(JSON.stringify(mockLogger.error.mock.calls)).not.toContain(rawError);
+      },
+    );
   });
 
   describe('Message logging', () => {

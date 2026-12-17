@@ -1,162 +1,146 @@
-import { useQuery } from '@tanstack/react-query';
-import { useEffect } from 'react';
+import { useQueries, useQuery } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import * as Menu from '@radix-ui/react-dropdown-menu';
+import { ChevronDown } from 'lucide-react';
 import { useSelectedProject } from '@/ui/hooks/useProjectSelection';
 import { fetchActiveSessions, fetchAgentSummary, type ActiveSession } from '@/ui/lib/sessions';
-import { cn } from '@/ui/lib/utils';
+import { trackQueries } from '@/ui/lib/tracks';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
+import {
+  isTerminalControl,
+  terminalBlockedByDialog,
+  sessionDiscriminator,
+} from '@/ui/components/terminal/terminal-controls';
+import type { TerminalWindowState } from './TerminalWindowsContext';
+import {
+  selectSessionQuestions,
+  useTerminalQuestions,
+} from '@/ui/components/terminal/questions/context';
 
 interface SessionSwitcherProps {
-  currentSessionId: string;
+  current: TerminalWindowState;
+  isFocused: boolean;
   onSessionSwitch: (session: ActiveSession) => void;
 }
 
-interface SessionTabProps {
-  session: ActiveSession;
-  isActive: boolean;
-  agentName: string | null;
-  shortcutNumber: number;
-  onClick: () => void;
-}
-
-function SessionTab({ session, isActive, agentName, shortcutNumber, onClick }: SessionTabProps) {
-  const displayName = agentName || `Session ${session.id.slice(0, 8)}`;
-  const shortcutKey = shortcutNumber <= 9 ? `Ctrl+Shift+${shortcutNumber}` : '';
-
-  return (
-    <button
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      className={cn(
-        'flex items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors',
-        'focus:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-        isActive
-          ? 'bg-selected text-selected-foreground'
-          : 'bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground',
-      )}
-      title={`Switch to ${displayName}${shortcutKey ? ` (${shortcutKey})` : ''}`}
-    >
-      <div
-        className={cn(
-          'h-1.5 w-1.5 rounded-full',
-          session.status === 'running' ? 'bg-status-ok' : 'bg-muted-foreground',
-        )}
-      />
-      <span className="truncate max-w-[80px]">{displayName}</span>
-      {shortcutKey && <span className="text-[10px] ml-1">{shortcutNumber}</span>}
-    </button>
-  );
-}
-
-export function SessionSwitcher({ currentSessionId, onSessionSwitch }: SessionSwitcherProps) {
+export function SessionSwitcher({ current, isFocused, onSessionSwitch }: SessionSwitcherProps) {
   const { selectedProjectId } = useSelectedProject();
   const apiFetch = useFetchFactory();
-
-  // Fetch all active sessions for the current project
-  const { data: activeSessions = [] } = useQuery({
+  const [open, setOpen] = useState(false);
+  const attention = useTerminalQuestions();
+  const { data: sessions = [] } = useQuery({
     queryKey: ['active-sessions', selectedProjectId],
     queryFn: () => fetchActiveSessions(selectedProjectId!, apiFetch),
-    enabled: Boolean(selectedProjectId),
-    refetchInterval: 10000, // Refresh every 10 seconds
+    enabled: Boolean(selectedProjectId && (isFocused || open)),
+    refetchInterval: isFocused ? 10000 : false,
   });
-
-  // Keyboard shortcuts for session switching
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Check for Ctrl+Shift+1-9 (avoiding browser conflicts)
-      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
-        // Use event.code instead of event.key to handle shifted characters
-        // e.g., Ctrl+Shift+1 gives key='!' but code='Digit1'
-        let numberKey: number | null = null;
-
-        if (e.code >= 'Digit1' && e.code <= 'Digit9') {
-          numberKey = parseInt(e.code.replace('Digit', ''));
-        }
-        // Also handle the shifted characters for backward compatibility
-        else if (['!', '@', '#', '$', '%', '^', '&', '*', '('].includes(e.key)) {
-          const shiftedKeys = ['!', '@', '#', '$', '%', '^', '&', '*', '('];
-          const index = shiftedKeys.indexOf(e.key);
-          if (index !== -1) {
-            numberKey = index + 1;
-          }
-        }
-
-        if (numberKey && numberKey >= 1 && numberKey <= 9) {
-          e.preventDefault();
-          e.stopPropagation();
-
-          // Find session at this position (1-indexed) from current ordering
-          const targetSession = activeSessions[numberKey - 1];
-          if (targetSession && targetSession.id !== currentSessionId) {
-            onSessionSwitch(targetSession);
-          }
-        }
-      }
-    };
-
-    document.addEventListener('keydown', handleKeyDown, { capture: true });
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown, { capture: true });
-    };
-  }, [activeSessions, currentSessionId, onSessionSwitch]);
-
-  // Don't show switcher if there's only one session or no project
-  if (!selectedProjectId || activeSessions.length <= 1) {
-    return null;
-  }
-
-  return (
-    <div className="flex items-center gap-1 mx-3">
-      <div className="h-4 w-px bg-border" />
-      <div className="flex items-center gap-1 flex-wrap">
-        {/* Debug indicator */}
-        <span className="text-[10px] text-destructive mr-1">
-          KB:Ctrl+Shift+1-{Math.min(activeSessions.length, 9)}
-        </span>
-        {activeSessions.map((session, index) => (
-          <SessionTabWithAgent
-            key={session.id}
-            session={session}
-            isActive={session.id === currentSessionId}
-            shortcutNumber={index + 1}
-            onSessionSwitch={onSessionSwitch}
-          />
-        ))}
-      </div>
-    </div>
+  const agentIds = [...new Set(sessions.flatMap((s) => (s.agentId ? [s.agentId] : [])))];
+  const agents = useQueries({
+    queries: agentIds.map((id) => ({
+      queryKey: ['terminal-window', 'agent', id],
+      queryFn: () => fetchAgentSummary(id, apiFetch),
+      enabled: open,
+      staleTime: 300000,
+    })),
+  });
+  const { data: tracks } = useQuery(
+    trackQueries.list(apiFetch, open ? (selectedProjectId ?? null) : null),
   );
-}
+  const sessionIds = sessions.map((session) => session.id);
+  const agentsById = new Map(agentIds.map((id, index) => [id, agents[index]?.data]));
+  const trackNames = new Map(tracks?.map(({ id, name }) => [id, name]));
 
-interface SessionTabWithAgentProps {
-  session: ActiveSession;
-  isActive: boolean;
-  shortcutNumber: number;
-  onSessionSwitch: (session: ActiveSession) => void;
-}
+  useEffect(() => {
+    if (!isFocused) return;
+    const switchByNumber = (event: KeyboardEvent) => {
+      if (
+        !event.ctrlKey ||
+        !event.shiftKey ||
+        event.altKey ||
+        event.metaKey ||
+        event.defaultPrevented ||
+        event.repeat ||
+        isTerminalControl(event.target) ||
+        terminalBlockedByDialog()
+      )
+        return;
+      if (
+        event.target instanceof Element &&
+        event.target !== document.body &&
+        event.target.closest<HTMLElement>('[data-terminal-session]')?.dataset.terminalSession !==
+          current.sessionId
+      )
+        return;
+      const index = /^Digit[1-9]$/.test(event.code)
+        ? Number(event.code.slice(-1)) - 1
+        : '!@#$%^&*('.indexOf(event.key);
+      const target = sessions[index];
+      if (!target) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (target.id !== current.sessionId) onSessionSwitch(target);
+    };
+    document.addEventListener('keydown', switchByNumber, true);
+    return () => document.removeEventListener('keydown', switchByNumber, true);
+  }, [isFocused, sessions, current.sessionId, onSessionSwitch]);
 
-function SessionTabWithAgent({
-  session,
-  isActive,
-  shortcutNumber,
-  onSessionSwitch,
-}: SessionTabWithAgentProps) {
-  const apiFetch = useFetchFactory();
-  // Fetch agent name for this session
-  const { data: agent } = useQuery({
-    queryKey: ['terminal-window', 'agent', session.agentId],
-    queryFn: () => fetchAgentSummary(session.agentId!, apiFetch),
-    enabled: Boolean(session.agentId),
-  });
-
+  const detail = (name: string) => current.details?.find((d) => d.label === name)?.value;
+  const { active: question } = selectSessionQuestions(attention, current.sessionId ?? '');
+  const agent = question?.agentName ?? detail('Agent') ?? current.title;
+  const track = question?.trackName ?? detail('Track') ?? 'Main';
+  const icon = detail('providerIcon');
+  const label = `${agent} • ${track} • ${current.sessionId?.slice(0, 8)}`;
   return (
-    <SessionTab
-      session={session}
-      isActive={isActive}
-      agentName={agent?.name || null}
-      shortcutNumber={shortcutNumber}
-      onClick={() => onSessionSwitch(session)}
-    />
+    <Menu.Root open={open} onOpenChange={setOpen} modal={false}>
+      <Menu.Trigger asChild>
+        <button
+          type="button"
+          aria-label={`Switch session, ${label}`}
+          title={label}
+          className="flex min-w-0 max-w-[65%] items-center gap-2 rounded px-1 py-1 text-xs hover:bg-accent"
+        >
+          {icon && <img src={icon} alt="" className="h-4 w-4 shrink-0" />}
+          <span className="truncate font-semibold">{agent}</span>
+          <span className="truncate border-l border-border pl-2 text-muted-foreground">
+            {track}
+          </span>
+          <ChevronDown className="h-3 w-3 shrink-0" />
+        </button>
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Content
+          align="start"
+          sideOffset={4}
+          collisionPadding={8}
+          onCloseAutoFocus={(event) => event.preventDefault()}
+          className="z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] max-w-[95vw] overflow-y-auto rounded-md border bg-popover p-1 text-sm text-popover-foreground shadow-lg"
+        >
+          {sessions.map((session, index) => {
+            const summary = session.agentId ? agentsById.get(session.agentId) : null;
+            const name = summary?.name ?? session.name ?? 'Session';
+            const scope = summary?.trackId
+              ? (trackNames.get(summary.trackId) ?? summary.trackId.slice(0, 8))
+              : 'Main';
+            return (
+              <Menu.Item
+                key={session.id}
+                disabled={current.sessionId === session.id}
+                onSelect={() => onSessionSwitch(session)}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 outline-none focus:bg-accent data-[disabled]:opacity-60"
+              >
+                <span className="truncate">{name}</span>
+                <span className="truncate text-muted-foreground">{scope}</span>
+                <span className="ml-auto font-mono text-xs">
+                  {sessionDiscriminator(session.id, sessionIds)}
+                </span>
+                {index < 9 && (
+                  <kbd className="text-xs text-muted-foreground">Ctrl+Shift+{index + 1}</kbd>
+                )}
+              </Menu.Item>
+            );
+          })}
+        </Menu.Content>
+      </Menu.Portal>
+    </Menu.Root>
   );
 }

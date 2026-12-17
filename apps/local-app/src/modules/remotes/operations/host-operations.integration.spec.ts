@@ -306,6 +306,11 @@ describe('claim and update_host operations', () => {
         useHealth: () => undefined,
         noteReport: () => undefined,
       } as never,
+      {
+        reconcile: () => undefined,
+        useHealth: () => undefined,
+        pushIfChanged: async () => undefined,
+      } as never,
     );
     host = new RemoteHostClient(storage, apiKeys);
     processExecutor = new FakeProcessExecutor();

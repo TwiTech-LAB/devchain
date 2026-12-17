@@ -40,10 +40,11 @@ function setup(owner: GitOwner = 'vm') {
       fence: () => ({ expectedGeneration: 0, transitionId: null }),
     } as never,
     {
-      assertRemoteEmpty: jest.fn().mockResolvedValue(null),
+      assertRemoteHandoff: jest.fn().mockResolvedValue(null),
       thawRemoteAdmission: jest.fn().mockResolvedValue(true),
     } as never,
     {} as never,
+    { recover: async () => [] } as never,
   );
   return { detach, fileSync, bindings, liveSync, copyBack, host, applier };
 }
@@ -286,10 +287,11 @@ describe('DetachOperation preflight', () => {
       unused,
       { clear: jest.fn() } as never,
       {
-        assertRemoteEmpty: jest.fn().mockResolvedValue(null),
+        assertRemoteHandoff: jest.fn().mockResolvedValue(null),
         freezeRemoteEmpty: jest.fn().mockResolvedValue(null),
       } as never,
       {} as never,
+      { recover: async () => [] } as never,
     );
     const step = detach.steps.find((definition) => definition.id === 'preflight')!;
     const saved: Record<string, unknown> = {};

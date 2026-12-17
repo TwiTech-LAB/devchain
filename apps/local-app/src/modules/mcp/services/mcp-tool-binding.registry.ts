@@ -4,6 +4,8 @@ import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-
 import { EpicsService } from '../../epics/services/epics.service';
 import { EpicRelationsService } from '../../epics/services/epic-relations.service';
 import { GuestsService } from '../../guests/services/guests.service';
+import { QuestionsService } from '../../questions/questions.service';
+import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import { ProjectCommunicationService } from '../../project-communication/project-communication.service';
 import { ReviewsService } from '../../reviews/services/reviews.service';
 import { ReviewSuggestionApplier } from '../../reviews/services/review-suggestion-applier.service';
@@ -20,10 +22,11 @@ import { VaultDiscoveryService } from '../../vault/vault-discovery.service';
 import { VaultRequestService } from '../../vault-requests/vault-request.service';
 import { ExternalTaskReferenceResolver } from '../../external-integrations/resolution/external-task-reference.resolver';
 import { allMetadata } from '../tool-descriptors';
+import type { TrackMcpBinding } from '../dtos/mcp.dto';
 import type { BoundMcpToolHandler, McpBindingRuntime } from '../tool-descriptors/binding-types';
 import { allBindingDefinitions } from '../tool-descriptors/runtime-bindings';
 import { InstructionsResolver } from './instructions-resolver';
-import { SessionContextResolver } from './utils/session-context-resolver';
+import { SessionContextResolver, type VerifiedTrackCaller } from './utils/session-context-resolver';
 import { EXTERNAL_TASK_ADMISSION, type ExternalTaskAdmission } from './external-task-admission';
 
 export interface ResolvedMcpToolBinding {
@@ -34,6 +37,7 @@ export interface ResolvedMcpToolBinding {
 @Injectable()
 export class McpToolBindingRegistry {
   private readonly bindings: ReadonlyMap<string, ResolvedMcpToolBinding>;
+  private readonly sessionContextResolver: SessionContextResolver;
 
   constructor(
     @Inject(STORAGE_SERVICE)
@@ -81,13 +85,16 @@ export class McpToolBindingRegistry {
     @Optional()
     @Inject(EXTERNAL_TASK_ADMISSION)
     externalTaskAdmission?: ExternalTaskAdmission,
+    @Optional() questionsService?: QuestionsService,
+    @Optional() terminals?: TerminalSessionRegistry,
   ) {
     const instructionsResolver = new InstructionsResolver(storage);
-    const sessionContextResolver = new SessionContextResolver(
+    this.sessionContextResolver = new SessionContextResolver(
       storage,
       sessionsService,
       guestsService,
       terminalIO,
+      terminals,
     );
     const runtime: McpBindingRuntime = Object.freeze({
       storage,
@@ -110,9 +117,11 @@ export class McpToolBindingRegistry {
       vaultRequestService,
       externalTaskResolver,
       externalTaskAdmission,
+      questionsService,
+      terminals,
       instructionsResolver,
       defaultInlineMaxBytes: 64 * 1024,
-      resolveSessionContext: (sessionId: string) => sessionContextResolver.resolve(sessionId),
+      resolveSessionContext: (sessionId: string) => this.sessionContextResolver.resolve(sessionId),
     });
 
     const metadataByName = new Map<string, (typeof allMetadata)[number]>();
@@ -149,6 +158,10 @@ export class McpToolBindingRegistry {
         { paramsSchema: metadataByName.get(name)?.paramsSchema ?? null, invoke },
       ]),
     );
+  }
+
+  verifyTrackCaller(binding: TrackMcpBinding): Promise<VerifiedTrackCaller | null> {
+    return this.sessionContextResolver.verifyTrackCaller(binding);
   }
 
   resolve(normalizedName: string): ResolvedMcpToolBinding | undefined {

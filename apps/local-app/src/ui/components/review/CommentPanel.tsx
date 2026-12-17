@@ -1,3 +1,4 @@
+import { useReviewHold } from './ReviewHold';
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ScrollArea } from '@/ui/components/ui/scroll-area';
@@ -47,6 +48,7 @@ export interface CommentPanelProps {
   reviewId: string;
   review?: Review;
   projectId?: string;
+  trackId?: string;
   selectedFile: string | null;
   /** @deprecated Use onNavigateToComment instead */
   onCommentSelect?: (comment: ReviewComment) => void;
@@ -230,6 +232,7 @@ export function CommentPanel({
   reviewId,
   review,
   projectId,
+  trackId,
   selectedFile,
   onCommentSelect,
   onNavigateToComment,
@@ -239,6 +242,7 @@ export function CommentPanel({
   isClosingReview,
   className,
 }: CommentPanelProps) {
+  const hold = useReviewHold();
   const fetchFn = useFetchFactory();
   const [activeFilter, setActiveFilter] = useState<CommentFilter>('all');
   const [isCommentDialogOpen, setIsCommentDialogOpen] = useState(false);
@@ -263,7 +267,7 @@ export function CommentPanel({
   } = useQuery({
     queryKey: ['review-comments', reviewId],
     queryFn: () => fetchReviewComments(fetchFn, reviewId),
-    enabled: !!reviewId,
+    enabled: !hold && !!reviewId,
   });
 
   const comments = useMemo(() => commentsData?.items ?? [], [commentsData]);
@@ -437,6 +441,7 @@ export function CommentPanel({
     lineEnd: number | null;
     side: 'old' | 'new' | null;
   }) => {
+    if (hold) return;
     await createMutation.mutateAsync({
       reviewId,
       content: data.content,
@@ -514,7 +519,7 @@ export function CommentPanel({
                   variant="outline"
                   size="sm"
                   className="h-7 text-xs"
-                  disabled={isClosingReview}
+                  disabled={!!hold || isClosingReview}
                 >
                   <X className="h-3 w-3 mr-1" />
                   Close Review
@@ -546,7 +551,7 @@ export function CommentPanel({
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction onClick={onCloseReview} disabled={isClosingReview}>
+                  <AlertDialogAction onClick={onCloseReview} disabled={!!hold || isClosingReview}>
                     {isClosingReview ? 'Closing...' : 'Close Review'}
                   </AlertDialogAction>
                 </AlertDialogFooter>
@@ -687,6 +692,7 @@ export function CommentPanel({
           lineEnd={null}
           side={null}
           projectId={projectId}
+          trackId={trackId}
           reviewId={reviewId}
           onSubmit={handleCreateComment}
           isSubmitting={createMutation.isPending}

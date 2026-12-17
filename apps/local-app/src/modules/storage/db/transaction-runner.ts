@@ -1,3 +1,4 @@
+import { operatorExecution } from '../../../common/http/operator-request';
 import type Database from 'better-sqlite3';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { types } from 'node:util';
@@ -179,6 +180,8 @@ export class TransactionRunner {
   private runInImmediateTransaction<T>(fn: () => T, entryPoint: SynchronousEntryPoint): T {
     this.rawClient.exec('BEGIN IMMEDIATE');
     try {
+      // A project may have moved while this writer waited for the SQLite queue.
+      operatorExecution()?.assertWrite();
       const result = fn();
       this.assertSynchronous(result, entryPoint);
       this.rawClient.exec('COMMIT');

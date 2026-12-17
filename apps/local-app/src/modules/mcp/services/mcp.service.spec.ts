@@ -1,9 +1,15 @@
 import { z } from 'zod';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
-import { UpdateEpicParamsSchema } from '../dtos/mcp.dto';
+import { logger } from '../../../common/logging/logger';
+import { AskUserParamsSchema, UpdateEpicParamsSchema } from '../dtos/mcp.dto';
 import type { McpToolBindingRegistry, ResolvedMcpToolBinding } from './mcp-tool-binding.registry';
 import { McpService } from './mcp.service';
 import { ResourceResolver } from './utils/resource-resolver';
+
+jest.mock('../../../common/logging/logger', () => {
+  const sink = { info: jest.fn(), error: jest.fn(), warn: jest.fn() };
+  return { createLogger: () => sink, logger: sink };
+});
 
 describe('McpService interface', () => {
   let resolve: jest.Mock<ResolvedMcpToolBinding | undefined, [string]>;
@@ -39,6 +45,29 @@ describe('McpService interface', () => {
     await service.handleToolCall('devchain_test', params);
 
     expect(invoke).toHaveBeenCalledWith({});
+  });
+
+  // The protocol layer handles unparsed arguments and validation failures before a handler runs.
+  it('omits question arguments and invalid payloads from diagnostic logs', async () => {
+    resolve.mockReturnValue({
+      paramsSchema: AskUserParamsSchema,
+      invoke: jest.fn().mockResolvedValue({ success: true }),
+    });
+    const text = 'private-question-marker';
+    const args = {
+      sessionId: '12345678',
+      requestKey: 'retry',
+      text,
+      choices: [{ id: 'one', label: text }],
+    };
+    await service.handleToolCall('devchain_ask_user', args);
+    await service.handleToolCall('devchain.ask-user', { ...args, [text]: true });
+    const logs = JSON.stringify([
+      jest.mocked(logger.info).mock.calls,
+      jest.mocked(logger.error).mock.calls,
+    ]);
+    expect(logs).toContain('devchain_ask_user');
+    expect(logs).not.toContain(text);
   });
 
   it('acknowledges initialization without consulting the registry', async () => {

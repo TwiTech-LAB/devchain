@@ -2,9 +2,8 @@
 //
 // Deliberately NOT using `Buffer` (absent in Hermes/RN) or `atob`/`btoa` (not
 // guaranteed in Node without globals, and lossy for binary). One implementation
-// must run byte-identically on Node (PC) and Hermes (mobile) so a value sealed on
-// one side decodes on the other. Operates only on the envelope's nonce/ciphertext
-// — never on key material or plaintext — so its timing carries no secret.
+// must run byte-identically on Node (PC) and Hermes (mobile) so a value encoded on
+// one side decodes on the other.
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -68,6 +67,36 @@ export function base64ToBytes(b64: string): Uint8Array {
     if (o < outLen) out[o++] = n & 0xff;
   }
   return out;
+}
+
+export function bytesToBase64Url(bytes: Uint8Array): string {
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** Decode canonical unpadded base64url. */
+export function base64UrlToBytes(value: string): Uint8Array {
+  if (/[^A-Za-z0-9_-]/.test(value) || value.length % 4 === 1) {
+    throw new InvalidBase64Error('invalid base64url');
+  }
+  const padded = value
+    .replace(/-/g, '+')
+    .replace(/_/g, '/')
+    .padEnd(Math.ceil(value.length / 4) * 4, '=');
+  const bytes = base64ToBytes(padded);
+  if (bytesToBase64Url(bytes) !== value) {
+    throw new InvalidBase64Error('non-canonical base64url');
+  }
+  return bytes;
+}
+
+/** Whether the value is canonical unpadded base64url of exactly `bytes` bytes. */
+export function isBase64UrlBytes(value: string, bytes: number): boolean {
+  if (value.length !== Math.ceil((bytes * 8) / 6)) return false;
+  try {
+    return base64UrlToBytes(value).length === bytes;
+  } catch {
+    return false;
+  }
 }
 
 export class InvalidBase64Error extends Error {

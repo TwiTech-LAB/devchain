@@ -31,9 +31,11 @@ import {
   type ProfileProviderConfigStorage,
   type ProjectStorage,
   type ProviderStorage,
+  type TrackStorage,
   type TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
 import type { Agent, Team, CreateTeam, UpdateTeam } from '../../storage/models/domain.models';
+import { trackScopeFor, type TrackScope } from '../../storage/models/track-scope';
 import {
   TeamsStore,
   type TeamMemberReadOptions,
@@ -42,7 +44,7 @@ import {
 } from '../storage/teams.store';
 import {
   dedupeProfileConfigSelections,
-  validateAgentsInProject,
+  validateAgentsInTrack,
   validateConfigProfileConsistency,
   validateConcurrentTasksCap,
   validateLeadInMembers,
@@ -73,6 +75,10 @@ export interface TeamWithLeadName extends Team {
   memberCount: number;
   teamLeadAgentName: string | null;
 }
+
+type TeamWithMemberIds = Pick<Team, 'id' | 'trackId' | 'name' | 'teamLeadAgentId'> & {
+  memberAgentIds: string[];
+};
 
 export type TeamMemberSessionAction = 'restart' | 'compact' | 'stop';
 
@@ -179,6 +185,7 @@ export class TeamsService {
       > &
       ProfileProviderConfigStorage &
       ProjectStorage &
+      Pick<TrackStorage, 'getTrack'> &
       Pick<ProviderStorage, 'listProviderModelsByProviderIds' | 'listProviderEffortsByProviderIds'>,
     private readonly moduleRef: ModuleRef,
     private readonly gate: ProjectWriteGate,
@@ -210,7 +217,7 @@ export class TeamsService {
 
     validateMemberNonEmpty(uniqueMembers);
     validateLeadInMembers(teamLeadAgentId, uniqueMembers);
-    validateAgentsInProject(this.storage, data.projectId, uniqueMembers);
+    validateAgentsInTrack(this.storage, data.projectId, data.trackId ?? null, uniqueMembers);
 
     if (uniqueProfileIds && uniqueProfileIds.length > 0) {
       validateProfilesInProject(this.storage, data.projectId, uniqueProfileIds);
@@ -249,8 +256,8 @@ export class TeamsService {
     return this.teamsStore.getTeamSync(id, options);
   }
 
-  listTeamsSync(projectId: string, options?: TeamsListOptions) {
-    return this.teamsStore.listTeamsSync(projectId, options);
+  listTeamsSync(projectId: string, scope: TrackScope, options?: TeamsListOptions) {
+    return this.teamsStore.listTeamsSync(projectId, scope, options);
   }
 
   async getTeam(id: string, options?: TeamMemberReadOptions): Promise<TeamWithDetails | null> {
@@ -289,14 +296,17 @@ export class TeamsService {
 
   async listTeams(
     projectId: string,
+    scope: TrackScope,
     options?: TeamsListOptions,
   ): Promise<ListResult<TeamWithLeadName>> {
-    const result = await this.teamsStore.listTeams(projectId, options);
+    const result = await this.teamsStore.listTeams(projectId, scope, options);
 
     // Single query to resolve lead agent names (no N+1)
-    const agentsResult = await this.storage.listAgents(projectId, {
-      limit: 1000,
-    });
+    const agentsResult = await this.storage.listAgents(
+      projectId,
+      scope,
+      scope === 'all' ? undefined : { limit: 1000 },
+    );
     const agentNameMap = new Map(agentsResult.items.map((a) => [a.id, a.name]));
 
     return {
@@ -310,32 +320,24 @@ export class TeamsService {
     };
   }
 
-  async findTeamByExactName(projectId: string, name: string): Promise<Team | null> {
-    return this.teamsStore.findTeamByExactName(projectId, name.trim());
+  async findTeamByExactName(
+    projectId: string,
+    name: string,
+    scope: TrackScope,
+  ): Promise<Team | null> {
+    return this.teamsStore.findTeamByExactName(projectId, name.trim(), scope);
   }
 
-  /**
-   * Batched read for mobile team grouping (`chat.listTeams`): every team in the
-   * project (in `listTeams` order) with its ordered member agent IDs, via a
-   * single batched `teamMembers` query (no N+1). Delegates to
-   * `TeamsStore.listTeamsWithMembers`; returns the minimal shape the mobile
-   * client needs (id / name / lead / memberAgentIds). `memberCount` is derived
-   * by the caller from `memberAgentIds.length`.
-   */
+  /** Empty teams have no members from which to infer their track. */
   async listTeamsWithMemberIds(
     projectId: string,
+    scope: TrackScope,
     options?: TeamMemberReadOptions,
-  ): Promise<
-    Array<{
-      id: string;
-      name: string;
-      teamLeadAgentId: string | null;
-      memberAgentIds: string[];
-    }>
-  > {
-    const rows = await this.teamsStore.listTeamsWithMembers(projectId, options);
+  ): Promise<TeamWithMemberIds[]> {
+    const rows = await this.teamsStore.listTeamsWithMembers(projectId, scope, options);
     return rows.map(({ team, memberAgentIds }) => ({
       id: team.id,
+      trackId: team.trackId,
       name: team.name,
       teamLeadAgentId: team.teamLeadAgentId,
       memberAgentIds,
@@ -363,10 +365,10 @@ export class TeamsService {
     validateLeadInMembers(effectiveLead, effectiveMembers);
 
     if (dedupedMembers !== undefined) {
-      validateAgentsInProject(this.storage, current.projectId, effectiveMembers);
+      validateAgentsInTrack(this.storage, current.projectId, current.trackId, effectiveMembers);
     } else if (data.teamLeadAgentId !== undefined && effectiveLead !== null) {
       // Only the lead changed — validate just the new lead, not all (stale) members.
-      validateAgentsInProject(this.storage, current.projectId, [effectiveLead]);
+      validateAgentsInTrack(this.storage, current.projectId, current.trackId, [effectiveLead]);
     }
 
     if (dedupedProfileIds !== undefined && dedupedProfileIds.length > 0) {
@@ -936,10 +938,14 @@ export class TeamsService {
       return { error: { code: 'TEAM_NOT_FOUND_OR_NOT_LED', message: 'Team no longer exists' } };
     }
     const memberAgentIds = teamDetail.members.map((m) => m.agentId);
-    const { items: projectAgents } = await this.storage.listAgents(input.projectId, {
-      limit: 10000,
-      excludeDisabled: true,
-    });
+    const { items: projectAgents } = await this.storage.listAgents(
+      input.projectId,
+      trackScopeFor(team.trackId),
+      {
+        limit: 10000,
+        excludeDisabled: true,
+      },
+    );
     const memberAgents = projectAgents.filter((a) => memberAgentIds.includes(a.id));
 
     const trimmedName = input.name.trim().toLowerCase();
@@ -1111,6 +1117,18 @@ export class TeamsService {
     const target = await this.resolveTeamMemberTarget(input, 'delete');
     if ('error' in target) return target;
     const { team, targetAgent } = target;
+
+    if (
+      targetAgent.trackId != null &&
+      (await this.storage.getTrack(targetAgent.trackId)).ownerAgentId === targetAgent.id
+    ) {
+      return {
+        error: {
+          code: 'AGENT_IS_TRACK_OWNER',
+          message: `"${targetAgent.name}" is the track owner`,
+        },
+      };
+    }
 
     // Auto-terminate running sessions (best-effort)
     try {

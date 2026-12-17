@@ -1,5 +1,5 @@
 import type { LucideIcon } from 'lucide-react';
-import { Cloud, User, Bell, Server } from 'lucide-react';
+import { User, Bell, Server } from 'lucide-react';
 import { useSubNavSearchParam } from '@/ui/hooks/useSubNavSearchParam';
 import { cn } from '@/ui/lib/utils';
 import { AccountSection } from './cloud/AccountSection';
@@ -27,15 +27,15 @@ export function CloudPage() {
       <nav
         className={cn(
           'flex flex-col shrink-0 lg:w-72',
-          'rounded-xl border border-border bg-card shadow-sm',
+          'overflow-hidden rounded-xl border border-border bg-card shadow-sm',
         )}
         aria-label="Cloud navigation"
       >
-        <div className="flex items-center gap-2 px-4 py-4">
-          <Cloud className="h-6 w-6 text-primary" />
-          <span className="text-base font-bold text-foreground">Cloud</span>
-        </div>
-        <div className="flex flex-row lg:flex-col" role="tablist" aria-label="Cloud sections">
+        <div
+          className="flex flex-wrap lg:flex-col lg:flex-nowrap"
+          role="tablist"
+          aria-label="Cloud sections"
+        >
           {NAV_ITEMS.map(({ key, label, icon: Icon }) => {
             const isSelected = activeSection === key;
             return (
@@ -68,7 +68,7 @@ export function CloudPage() {
         id="cloud-tabpanel"
         role="tabpanel"
         aria-labelledby={`cloud-tab-${activeSection}`}
-        className="flex-1 min-w-0 overflow-y-auto pt-4 lg:pt-0 lg:pl-6"
+        className="flex-1 min-w-0 overflow-y-auto pt-3 lg:pt-0 lg:pl-6"
       >
         {activeSection === 'account' && <AccountSection />}
         {activeSection === 'remote-vm' && <RemoteVmSection />}

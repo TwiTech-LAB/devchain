@@ -459,6 +459,7 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
       preflight: 'done',
       freeze_host: 'skipped',
       stop_host_sessions: 'skipped',
+      release_tracks: 'skipped',
       docker_stop_host: 'skipped',
       wait_time_batches: 'skipped',
       final_pull: 'skipped',
@@ -468,6 +469,7 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
       host_release: 'skipped',
       unbind: 'done',
       thaw_home: 'done',
+      materialize_tracks: 'done',
       thaw_lanes: 'done',
     });
     expect(done.details.forcedLoss).toEqual({

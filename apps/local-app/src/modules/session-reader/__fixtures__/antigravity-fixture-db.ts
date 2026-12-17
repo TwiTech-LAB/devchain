@@ -28,9 +28,10 @@ function varint(n: number): Buffer {
 
 const tag = (field: number, wireType: number): Buffer => varint(field * 8 + wireType);
 const vField = (field: number, n: number): Buffer => Buffer.concat([tag(field, 0), varint(n)]);
-const lenField = (field: number, buf: Buffer): Buffer =>
+export const lenField = (field: number, buf: Buffer): Buffer =>
   Buffer.concat([tag(field, 2), varint(buf.length), buf]);
-const strField = (field: number, s: string): Buffer => lenField(field, Buffer.from(s, 'utf8'));
+export const strField = (field: number, s: string): Buffer =>
+  lenField(field, Buffer.from(s, 'utf8'));
 
 /**
  * Build a `gen_metadata` blob:

@@ -194,6 +194,7 @@ function BoardProbe() {
   const location = useLocation();
   return (
     <div>
+      <span data-testid="board-state">{JSON.stringify(location.state)}</span>
       <span data-testid="board-probe-path">{`${location.pathname}${location.search}`}</span>
     </div>
   );
@@ -282,6 +283,33 @@ describe('EpicDetailPage route window', () => {
     expect(within(dialog).getByText('Not Found')).toBeInTheDocument();
   });
 
+  // The detail route mounts the real picker, using the roster returned for the requested scope.
+  it('offers the epic track roster in the assignee picker', async () => {
+    const trackId = 'track-1';
+    const trackAgent = { id: 'track-agent', name: 'Track Engineer', trackId };
+    const mainAgent = { id: 'main-agent', name: 'Main Engineer', trackId: null };
+    const originalMock = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === `/api/epics/${pageEpic.id}`) {
+        return jsonResponse({ ...pageEpic, trackId, agentId: trackAgent.id });
+      }
+      if (url.pathname === '/api/agents') {
+        return jsonResponse({
+          items: url.searchParams.get('track') === trackId ? [trackAgent] : [mainAgent],
+        });
+      }
+      return originalMock?.(input, init);
+    });
+    renderAt('/epics/epic-1');
+
+    const assignee = await screen.findByRole('combobox', { name: 'Assignee' });
+    expect(assignee).toHaveTextContent(trackAgent.name);
+    fireEvent.click(assignee);
+    expect(await screen.findByRole('option', { name: trackAgent.name })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: mainAgent.name })).toBeNull();
+  });
+
   it('keeps one window shell across loading, loaded, and source-loading states', async () => {
     epicPending = true;
     sourcesMode = 'pending';
@@ -326,6 +354,29 @@ describe('EpicDetailPage route window', () => {
       expect(screen.getByTestId('linked-location-state')).toHaveTextContent(
         JSON.stringify({ boardReturnUrl: '/board?st=s1' }),
       );
+    }
+  });
+
+  it.each(['switch', 'close'])('keeps only the validated Board context on %s', async (action) => {
+    const entry = { projectId: 'project-1', board: 'filters' };
+    const boardReturnUrl = '/board?st=s1&v=list';
+    renderAt('/epics/epic-1?edit=1', {
+      boardReturnUrl,
+      boardReturnEntry: { ...entry, extra: 1 },
+      unrelated: true,
+    });
+    await screen.findByRole('navigation', { name: 'Task view' });
+    if (action === 'switch') {
+      fireEvent.click(screen.getByRole('link', { name: 'Jira' }));
+      expect(screen.getByTestId('linked-location-state')).toHaveTextContent(
+        JSON.stringify({ boardReturnUrl, boardReturnEntry: entry }),
+      );
+    } else {
+      fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+      expect(await screen.findByTestId('board-state')).toHaveTextContent(
+        JSON.stringify({ trackEntry: entry }),
+      );
+      expect(screen.getByTestId('board-probe-path')).toHaveTextContent(boardReturnUrl);
     }
   });
 

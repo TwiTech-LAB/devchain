@@ -1,4 +1,6 @@
 import { Controller, Get, Param, Query, Inject, BadRequestException } from '@nestjs/common';
+import { z } from 'zod';
+import { ApiContract } from '../../../common/http/api-contract';
 import { RecordStorage, STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { EpicRecord } from '../../storage/models/domain.models';
 import { createLogger } from '../../../common/logging/logger';
@@ -10,6 +12,19 @@ export class RecordsController {
   constructor(@Inject(STORAGE_SERVICE) private readonly storage: RecordStorage) {}
 
   @Get()
+  @ApiContract({
+    id: 'records.list',
+    summary: 'List records for an epic with optional type and tag filters.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({
+      epicId: z.string().min(1),
+      type: z.string().optional(),
+      tags: z.string().optional(),
+      limit: z.string().optional(),
+      offset: z.string().optional(),
+    }),
+  })
   async listRecords(
     @Query('epicId') epicId: string,
     @Query('type') type?: string,
@@ -60,6 +75,12 @@ export class RecordsController {
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'records.get',
+    summary: 'Get an epic record by ID.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getRecord(@Param('id') id: string): Promise<EpicRecord> {
     logger.info({ id }, 'GET /api/records/:id');
     return this.storage.getRecord(id);

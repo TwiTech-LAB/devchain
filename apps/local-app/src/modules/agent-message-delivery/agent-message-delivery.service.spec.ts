@@ -395,12 +395,23 @@ describe('AgentMessageDeliveryService', () => {
     it('delivers guest messages through GuestDeliveryService', async () => {
       const { service, guestDelivery } = buildService();
 
-      const result = await service.deliverToGuest('guest-tmux', 'hello', ['Escape']);
+      const registration = {
+        guestId: 'guest-1',
+        sessionIdentity: '100 $0 1700000000',
+        projectId: 'project-1',
+        tmuxSessionId: 'guest-tmux',
+        isCurrent: async () => true,
+      };
+      const result = await service.deliverToGuest(registration, 'hello', ['Escape']);
 
       expect(result).toEqual({ delivered: true });
-      expect(guestDelivery.deliverToGuest).toHaveBeenCalledWith({ name: 'guest-tmux' }, 'hello', {
-        submitKeys: ['Escape'],
-      });
+      expect(guestDelivery.deliverToGuest).toHaveBeenCalledWith(
+        { name: 'guest-tmux', registration },
+        'hello',
+        {
+          submitKeys: ['Escape'],
+        },
+      );
     });
   });
 

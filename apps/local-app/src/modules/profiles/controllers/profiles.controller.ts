@@ -11,6 +11,7 @@ import {
   BadRequestException,
   ConflictException,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import {
   STORAGE_SERVICE,
   type AgentProfileStorage,
@@ -69,6 +70,10 @@ const ReplacePromptsSchema = z.object({
   promptIds: z.array(z.string()).default([]),
 });
 
+const ListProfilesQuerySchema = z.object({
+  projectId: z.string().min(1, 'projectId is required'),
+});
+
 @Controller('api/profiles')
 export class ProfilesController {
   constructor(
@@ -79,14 +84,19 @@ export class ProfilesController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'profiles.list',
+    summary: 'List the profiles and ordered prompt assignments for a project.',
+    effect: 'read',
+    routing: 'project',
+    query: ListProfilesQuerySchema,
+  })
   async listProfiles(@Query('projectId') projectId?: string): Promise<ProfilesResponse> {
     logger.info({ projectId }, 'GET /api/profiles');
 
-    // Zod-validated query parsing for parity with standards
-    const QuerySchema = z.object({ projectId: z.string().min(1, 'projectId is required') });
     let parsed: { projectId: string };
     try {
-      parsed = QuerySchema.parse({ projectId: projectId ?? '' });
+      parsed = ListProfilesQuerySchema.parse({ projectId: projectId ?? '' });
     } catch (err) {
       throw new BadRequestException({ message: 'projectId query parameter is required' });
     }
@@ -105,6 +115,12 @@ export class ProfilesController {
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'profiles.get',
+    summary: 'Get a profile and its ordered prompt assignments.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getProfile(@Param('id') id: string): Promise<AgentProfileWithPrompts> {
     logger.info({ id }, 'GET /api/profiles/:id');
     const prof = await this.storage.getAgentProfileWithPrompts(id);
@@ -116,6 +132,13 @@ export class ProfilesController {
   }
 
   @Post()
+  @ApiContract({
+    id: 'profiles.create',
+    summary: 'Create an agent profile in a project.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateProfileSchema,
+  })
   async createProfile(@Body() body: unknown): Promise<AgentProfile> {
     logger.info('POST /api/profiles');
     const data = CreateProfileSchema.parse(body) as CreateAgentProfile;
@@ -123,12 +146,26 @@ export class ProfilesController {
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'profiles.update',
+    summary: 'Update an agent profile.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateProfileSchema,
+  })
   async updateProfile(@Param('id') id: string, @Body() body: unknown): Promise<AgentProfile> {
     logger.info({ id }, 'PUT /api/profiles/:id');
     return this.profiles.updateProfile(id, UpdateProfileSchema.parse(body) as UpdateAgentProfile);
   }
 
   @Put(':id/prompts')
+  @ApiContract({
+    id: 'profiles.replace-prompts',
+    summary: 'Replace the ordered prompt assignments of a profile.',
+    effect: 'write',
+    routing: 'project',
+    body: ReplacePromptsSchema,
+  })
   async replaceProfilePrompts(
     @Param('id') id: string,
     @Body() body: unknown,
@@ -169,6 +206,12 @@ export class ProfilesController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'profiles.delete',
+    summary: 'Delete an unused agent profile.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteProfile(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/profiles/:id');
 
@@ -177,10 +220,7 @@ export class ProfilesController {
     // Admit before returning the profile-in-use conflict.
     this.gate.assertWritable(profile.projectId);
     if (profile.projectId) {
-      const agents = await this.storage.listAgents(profile.projectId, {
-        limit: 10000,
-        offset: 0,
-      });
+      const agents = await this.storage.listAgents(profile.projectId, 'all');
       const agentsUsingProfile = agents.items.filter((a) => a.profileId === id);
 
       if (agentsUsingProfile.length > 0) {
@@ -202,6 +242,13 @@ export class ProfilesController {
   // ============================================
 
   @Get(':id/provider-configs')
+  @ApiContract({
+    id: 'profiles.list-provider-configs',
+    summary: 'List the provider configs for a profile.',
+    effect: 'read',
+    routing: 'project',
+    secrets: { response: ['[].env', '[].options', '[].description'] },
+  })
   async listProviderConfigs(@Param('id') profileId: string): Promise<ProfileProviderConfig[]> {
     logger.info({ profileId }, 'GET /api/profiles/:id/provider-configs');
     // Verify profile exists first
@@ -211,6 +258,17 @@ export class ProfilesController {
   }
 
   @Post(':id/provider-configs')
+  @ApiContract({
+    id: 'profiles.create-provider-config',
+    summary: 'Add a provider config to a profile.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateProviderConfigSchema,
+    secrets: {
+      request: ['env', 'options', 'description'],
+      response: ['env', 'options', 'description'],
+    },
+  })
   async createProviderConfig(
     @Param('id') profileId: string,
     @Body() body: unknown,
@@ -236,6 +294,13 @@ export class ProfilesController {
   }
 
   @Put(':id/provider-configs/order')
+  @ApiContract({
+    id: 'profiles.reorder-provider-configs',
+    summary: 'Set the order of every provider config on a profile.',
+    effect: 'write',
+    routing: 'project',
+    body: ReorderProviderConfigsSchema,
+  })
   async reorderProviderConfigs(
     @Param('id') profileId: string,
     @Body() body: unknown,

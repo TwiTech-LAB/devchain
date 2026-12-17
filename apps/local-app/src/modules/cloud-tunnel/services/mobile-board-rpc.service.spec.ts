@@ -8,6 +8,7 @@ import { NotFoundError } from '../../../common/errors/error-types';
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_PROJECT_ID = '33333333-3333-4333-8333-333333333333';
 const EPIC_ID = '44444444-4444-4444-8444-444444444444';
+const TRACK_ID = '77777777-7777-4777-8777-777777777777';
 const AGENT_ID = '55555555-5555-4555-8555-555555555555';
 const COMMENT_ID = '66666666-6666-4666-8666-666666666666';
 
@@ -18,6 +19,7 @@ function epic(over: Partial<Epic> = {}): Epic {
   return {
     id: EPIC_ID,
     projectId: PROJECT_ID,
+    trackId: null,
     title: 'Epic title',
     description: null,
     statusId: 'status-1',
@@ -73,14 +75,16 @@ function build(
 
 describe('MobileBoardRpcService', () => {
   describe('updateEpicAssignment', () => {
-    it('updates via EpicsService and returns the DTO with new version + agentName', async () => {
+    it('updates a track epic and returns its track, new version and agent name', async () => {
       const { service, storage, epicsService } = build({
         storage: {
-          getEpic: jest.fn().mockResolvedValue(epic()),
+          getEpic: jest.fn().mockResolvedValue(epic({ trackId: TRACK_ID })),
           getAgent: jest.fn().mockResolvedValue({ id: AGENT_ID, name: 'Coder' }),
         },
         epicsService: {
-          updateEpic: jest.fn().mockResolvedValue(epic({ agentId: AGENT_ID, version: 4 })),
+          updateEpic: jest
+            .fn()
+            .mockResolvedValue(epic({ trackId: TRACK_ID, agentId: AGENT_ID, version: 4 })),
         },
       });
 
@@ -94,6 +98,7 @@ describe('MobileBoardRpcService', () => {
       expect(epicsService.updateEpic).toHaveBeenCalledWith(EPIC_ID, { agentId: AGENT_ID }, 3);
       expect(result).toMatchObject({
         id: EPIC_ID,
+        trackId: TRACK_ID,
         projectId: PROJECT_ID,
         agentId: AGENT_ID,
         agentName: 'Coder',
@@ -126,41 +131,23 @@ describe('MobileBoardRpcService', () => {
       expect(epicsService.updateEpic).toHaveBeenCalledWith(EPIC_ID, { agentId: null }, 3);
       expect(result).toMatchObject({ agentId: null, version: 4 });
       expect(result.agentName).toBeUndefined();
+      expect(result).not.toHaveProperty('trackId');
       expect(storage.getAgent).not.toHaveBeenCalled();
-    });
-
-    it('rejects a cross-project epic with a clean not-found (no update)', async () => {
-      const { service, epicsService } = build({
-        storage: {
-          getEpic: jest.fn().mockResolvedValue(epic({ projectId: OTHER_PROJECT_ID })),
-        },
-      });
-
-      await expect(
-        service.updateEpicAssignment({
-          projectId: PROJECT_ID,
-          epicId: EPIC_ID,
-          agentId: AGENT_ID,
-          version: 3,
-        }),
-      ).rejects.toBeInstanceOf(NotFoundError);
-      expect(epicsService.updateEpic).not.toHaveBeenCalled();
     });
   });
 
   describe('listEpicComments', () => {
-    it('rejects a cross-project epic without reading comments', async () => {
-      const { service, storage } = build({
+    it('returns comments for a track epic', async () => {
+      const page = { items: [{ id: COMMENT_ID, epicId: EPIC_ID }], total: 1, limit: 10, offset: 0 };
+      const { service } = build({
         storage: {
-          getEpic: jest.fn().mockResolvedValue(epic({ projectId: OTHER_PROJECT_ID })),
-          listEpicComments: jest.fn(),
+          getEpic: jest.fn().mockResolvedValue(epic({ trackId: TRACK_ID })),
+          listEpicComments: jest.fn().mockResolvedValue(page),
         },
       });
-
       await expect(
-        service.listEpicComments({ projectId: PROJECT_ID, epicId: EPIC_ID }),
-      ).rejects.toBeInstanceOf(NotFoundError);
-      expect(storage.listEpicComments).not.toHaveBeenCalled();
+        service.listEpicComments({ projectId: PROJECT_ID, epicId: EPIC_ID, limit: 10 }),
+      ).resolves.toEqual(page);
     });
   });
 
@@ -168,7 +155,7 @@ describe('MobileBoardRpcService', () => {
     it('adds a comment via EpicsService after project validation', async () => {
       const created = { id: COMMENT_ID, epicId: EPIC_ID, authorName: 'User', content: 'hi' };
       const { service, epicsService } = build({
-        storage: { getEpic: jest.fn().mockResolvedValue(epic()) },
+        storage: { getEpic: jest.fn().mockResolvedValue(epic({ trackId: TRACK_ID })) },
         epicsService: { addEpicCommentFromRest: jest.fn().mockResolvedValue(created) },
       });
 
@@ -182,29 +169,12 @@ describe('MobileBoardRpcService', () => {
       expect(epicsService.addEpicCommentFromRest).toHaveBeenCalledWith(EPIC_ID, 'User', 'hi');
       expect(result).toBe(created);
     });
-
-    it('rejects a cross-project epic without adding a comment', async () => {
-      const { service, epicsService } = build({
-        storage: {
-          getEpic: jest.fn().mockResolvedValue(epic({ projectId: OTHER_PROJECT_ID })),
-        },
-      });
-
-      await expect(
-        service.addEpicComment({
-          projectId: PROJECT_ID,
-          epicId: EPIC_ID,
-          authorName: 'User',
-          content: 'hi',
-        }),
-      ).rejects.toBeInstanceOf(NotFoundError);
-      expect(epicsService.addEpicCommentFromRest).not.toHaveBeenCalled();
-    });
   });
 
   describe('deleteEpicComment', () => {
     it('delegates to the scoped EpicsService.deleteEpicComment and returns { deleted: true }', async () => {
       const { service, epicsService } = build({
+        storage: { getEpic: jest.fn().mockResolvedValue(epic({ trackId: TRACK_ID })) },
         epicsService: { deleteEpicComment: jest.fn().mockResolvedValue(undefined) },
       });
 
@@ -218,6 +188,32 @@ describe('MobileBoardRpcService', () => {
       expect(result).toEqual({ deleted: true });
     });
   });
+
+  it.each([
+    ['updateEpicAssignment', { agentId: AGENT_ID, version: 3 }],
+    ['listEpicComments', {}],
+    ['addEpicComment', { authorName: 'User', content: 'hi' }],
+    ['deleteEpicComment', { commentId: COMMENT_ID }],
+  ] as const)(
+    '%s refuses an epic of another project before any comment read or write',
+    async (method, params) => {
+      const { service, storage, epicsService } = build({
+        storage: {
+          getEpic: jest
+            .fn()
+            .mockResolvedValue(epic({ trackId: TRACK_ID, projectId: OTHER_PROJECT_ID })),
+        },
+      });
+
+      await expect(
+        service[method]({ projectId: PROJECT_ID, epicId: EPIC_ID, ...params }),
+      ).rejects.toBeInstanceOf(NotFoundError);
+      expect(storage.listEpicComments).not.toHaveBeenCalled();
+      expect(epicsService.updateEpic).not.toHaveBeenCalled();
+      expect(epicsService.addEpicCommentFromRest).not.toHaveBeenCalled();
+      expect(epicsService.deleteEpicComment).not.toHaveBeenCalled();
+    },
+  );
 
   // Home holds only a stale mirror of a remote-owned project; the phone reaches
   // the live project on the host instance. Service unit tests prove the

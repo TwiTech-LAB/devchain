@@ -29,11 +29,12 @@ describe('agent.deleted catalog entry', () => {
       },
     },
     {
-      name: 'accepts a payload with team fields set to null',
+      name: 'accepts a Main scope snapshot with no team',
       payload: {
         agentId: 'agent-1',
         agentName: 'Test Agent',
         projectId: 'project-1',
+        trackId: null,
         actor: { type: 'guest' as const, id: 'guest-1' },
         teamId: null,
         teamName: null,

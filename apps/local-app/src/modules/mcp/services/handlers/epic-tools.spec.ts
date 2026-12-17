@@ -105,7 +105,7 @@ function makeAgentCtx(): AgentSessionContext {
       status: 'active',
       startedAt: '2024-01-01T00:00:00Z',
     },
-    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID },
+    agent: { id: AGENT_ID, name: AGENT_NAME, projectId: PROJECT_ID, trackId: null },
     project: { id: PROJECT_ID, name: 'Test Project', rootPath: '/tmp/test' },
   };
 }
@@ -683,6 +683,7 @@ describe('epic-tools handlers', () => {
         truncated: true,
       });
       expect(ctx.storage.listEpicRelations).toHaveBeenCalledWith(EPIC_ID, {
+        trackScope: 'main',
         excludeMcpHidden: true,
         limit: 50,
         offset: 0,
@@ -846,6 +847,7 @@ describe('epic-tools handlers', () => {
         },
       });
       expect(ctx.storage.listEpicRelations).toHaveBeenCalledWith(EPIC_ID, {
+        trackScope: 'main',
         excludeMcpHidden: true,
         limit: 1,
         offset: 1,
@@ -894,6 +896,7 @@ describe('epic-tools handlers', () => {
         data: { items: [{ id: RELATED_ID, shortId: RELATED_ID.slice(0, 8) }], total: 1 },
       });
       expect(ctx.storage.listEpicRelationCandidates).toHaveBeenCalledWith(EPIC_ID, {
+        trackScope: 'main',
         q: 'related',
         excludeMcpHidden: true,
         limit: 10,
@@ -930,7 +933,7 @@ describe('epic-tools handlers', () => {
       expect(ctx.storage.getWorkspaceEpicsByIdPrefix).toHaveBeenCalledWith(
         EPIC_ID,
         RELATED_ID.slice(0, 8),
-        { excludeMcpHidden: true },
+        { excludeMcpHidden: true, trackScope: 'main' },
       );
       expect(ctx.epicRelationsService.setRelation).toHaveBeenCalledWith(
         EPIC_ID,
@@ -996,6 +999,7 @@ describe('epic-tools handlers', () => {
       // The caller already holds the full ID, so the lookup stays workspace-bounded
       // but drops the MCP-hidden filter; a prefix keeps it (see the delete tests).
       expect(ctx.storage.getWorkspaceEpicsByIdPrefix).toHaveBeenCalledWith(EPIC_ID, RELATED_ID, {
+        trackScope: 'main',
         excludeMcpHidden: false,
       });
       expect(ctx.epicRelationsService.setRelation).toHaveBeenCalledWith(
@@ -1129,6 +1133,7 @@ describe('epic-tools handlers', () => {
 
       expect(result.error?.code).toBe('RELATED_EPIC_NOT_FOUND');
       expect(ctx.storage.getWorkspaceEpicsByIdPrefix).toHaveBeenCalledWith(EPIC_ID, '22222222', {
+        trackScope: 'main',
         excludeMcpHidden: true,
       });
       expect(ctx.epicRelationsService.deleteRelation).not.toHaveBeenCalled();
@@ -1260,7 +1265,7 @@ describe('epic-tools handlers', () => {
         EPIC_ID,
         { tags: ['tag2'] },
         1,
-        { actor: { type: 'agent', id: AGENT_ID } },
+        { actor: { type: 'agent', id: AGENT_ID }, trackId: null },
       );
       expect(result).toEqual({ success: true, data: { id: EPIC_ID, version: 2 } });
     });
@@ -1279,7 +1284,7 @@ describe('epic-tools handlers', () => {
         EPIC_ID,
         { tags: [] },
         1,
-        { actor: { type: 'agent', id: AGENT_ID } },
+        { actor: { type: 'agent', id: AGENT_ID }, trackId: null },
       );
       expect(result).toEqual({ success: true, data: { id: EPIC_ID, version: 2 } });
     });
@@ -1385,7 +1390,7 @@ describe('epic-tools handlers', () => {
           appendDescription: 'follow-up',
         },
         1,
-        { actor: { type: 'agent', id: AGENT_ID } },
+        { actor: { type: 'agent', id: AGENT_ID }, trackId: null },
       );
       expect(result.success).toBe(true);
     });
@@ -1499,9 +1504,10 @@ describe('epic-tools handlers', () => {
       const result = await handleDeleteEpic(ctx, { sessionId: SESSION_ID, id: 'abcd1234' });
 
       expect(result.success).toBe(true);
-      expect(resolveEpicIdMock).toHaveBeenCalledWith(ctx.storage, PROJECT_ID, 'abcd1234');
+      expect(resolveEpicIdMock).toHaveBeenCalledWith(ctx.storage, PROJECT_ID, 'abcd1234', 'main');
       expect(ctx.epicsService.deleteEpic).toHaveBeenCalledWith(EPIC_ID, {
         actor: { type: 'agent', id: AGENT_ID },
+        trackId: null,
       });
       expect(result.data).toEqual({ id: EPIC_ID, deleted: true });
     });

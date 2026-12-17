@@ -3,6 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parseArgs, validateCanonical, summarize, evaluate } = require('./transcript-load');
+const {
+  decodeCursor,
+  encodeCursor,
+} = require('../src/modules/session-reader/services/transcript-cursor.ts');
 
 // Pure contracts are the cheapest layer for rejecting misleading benchmark evidence.
 function validReport() {
@@ -206,14 +210,69 @@ test('combined response validation rejects mixed page generations and uncovered 
       },
     ],
   };
-  assert.equal(validateCanonical(index).messageCount, 3);
-  const mixed = structuredClone(index);
-  mixed.pages[0].response.chunks[1].id = 'chunk-new';
-  assert.throws(() => validateCanonical(mixed));
-  assert.throws(() => validateCanonical({ ...index, pages: [] }));
-  assert.throws(() =>
-    validateCanonical({ ...index, cursor: Buffer.from('123:4:2').toString('base64url') }),
-  );
+  const validate = (input) => validateCanonical(input, 10, decodeCursor);
+  const proof = {
+    fileIdentity: '12:34',
+    offset: 100,
+    anchors: { headDigest: 'ab'.repeat(32), tailDigest: 'cd'.repeat(32) },
+  };
+  const current = encodeCursor(123, 3, 2, proof);
+  const fields = Buffer.from(current, 'base64url').toString().split(':');
+  assert.equal(fields.length, 9);
+  for (const cursor of [index.cursor, encodeCursor(123, 3, 2), current]) {
+    assert.equal(validate({ ...index, cursor }).messageCount, 3);
+  }
+  for (const raw of [
+    '123:4:2',
+    '123:3:1:2',
+    '123:3:2:bad',
+    '123:3:2:2:0',
+    '123:3x:2',
+    '9007199254740992:3:2',
+    '-1:3:2',
+    fields.with(6, '-1').join(':'),
+    fields.with(8, 'bad').join(':'),
+  ]) {
+    assert.throws(() => validate({ ...index, cursor: Buffer.from(raw).toString('base64url') }));
+  }
+  for (const change of [
+    (i) => i.totals.chunkCount++,
+    (i) => i.pages.pop(),
+    (i) => i.pages.push(i.pages[0]),
+    (i) => (i.pages[0].cursor = 'chunk-1'),
+    (i) => i.pages[0].size++,
+    (i) => i.pages[0].response.totalCount++,
+    (i) => (i.pages[0].response.nextCursor = 'chunk-0'),
+    (i) => (i.pages[0].response.prevCursor = 'chunk-1'),
+    (i) => (i.pages[0].response.chunks[1].id = 'chunk-new'),
+  ]) {
+    const mixed = structuredClone(index);
+    change(mixed);
+    assert.throws(() => validate(mixed));
+  }
+});
+
+test('combined response rejects complete, aligned pages above the 200-body cap', () => {
+  const chunkIds = Array.from({ length: 210 }, (_, i) => String(i));
+  const pages = Array.from({ length: 21 }, (_, i) => ({
+    cursor: chunkIds[i * 10],
+    size: 10,
+    response: {
+      totalCount: 210,
+      nextCursor: chunkIds[i * 10 + 10] ?? null,
+      prevCursor: chunkIds[i * 10 - 1] ?? null,
+      chunks: chunkIds.slice(i * 10, i * 10 + 10).map((id) => ({ id })),
+    },
+  }));
+  const index = {
+    chunkIds,
+    totals: { messageCount: 300, chunkCount: 210 },
+    cursor: encodeCursor(123, 300, 210),
+    pages,
+  };
+  assert.throws(() => validateCanonical(index, 10, decodeCursor), /Unbounded combined response/);
+  pages.splice(5, 1);
+  assert.equal(validateCanonical(index, 10, decodeCursor).bodies, 200);
 });
 
 test('limits and shortened smoke runs cannot masquerade as acceptance scenarios', () => {

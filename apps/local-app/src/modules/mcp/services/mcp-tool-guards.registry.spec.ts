@@ -1,5 +1,6 @@
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 import type { McpBindingRuntime } from '../tool-descriptors/binding-types';
+import { allMetadata } from '../tool-descriptors';
 import { allBindingDefinitions } from '../tool-descriptors/runtime-bindings';
 import { SessionContextResolver } from './utils/session-context-resolver';
 import { createMcpToolBindingRegistryFixture } from './testing/mcp-tool-binding-registry.fixture';
@@ -18,6 +19,16 @@ const minimalParams: Record<string, Record<string, unknown>> = {
   devchain_list_agents: { sessionId: SESSION_ID },
   devchain_get_agent_by_name: { sessionId: SESSION_ID, name: 'Coder' },
   devchain_list_statuses: { sessionId: SESSION_ID },
+  devchain_ask_user: { sessionId: SESSION_ID, requestKey: 'ask', text: 'When?' },
+  devchain_question_status: { sessionId: SESSION_ID, requestId: EPIC_ID },
+  devchain_question_resolve: {
+    sessionId: SESSION_ID,
+    requestId: EPIC_ID,
+    runId: AGENT_ID,
+    revision: 1,
+    action: 'withdraw',
+    actionKey: 'stop',
+  },
   devchain_send_message: {
     sessionId: SESSION_ID,
     message: 'hello',
@@ -98,6 +109,9 @@ const minimalParams: Record<string, Record<string, unknown>> = {
 };
 
 const optionalServiceTools = new Set([
+  'devchain_ask_user',
+  'devchain_question_status',
+  'devchain_question_resolve',
   'devchain_external_tasks_get',
   'devchain_vault_list',
   'devchain_vault_request',
@@ -137,6 +151,9 @@ const optionalServiceTools = new Set([
   'devchain_worktrees_remove',
 ]);
 const agentRequiredTools = new Set([
+  'devchain_ask_user',
+  'devchain_question_status',
+  'devchain_question_resolve',
   'devchain_external_tasks_get',
   'devchain_vault_list',
   'devchain_vault_request',
@@ -219,6 +236,15 @@ function expectNoStorageCalls(storage: ReturnType<typeof createStorage>) {
 describe('McpToolBindingRegistry guards', () => {
   afterEach(() => jest.restoreAllMocks());
 
+  it('covers exactly the catalog tools with a top-level caller sessionId', () => {
+    const callers = allMetadata.filter(({ inputSchema }) =>
+      Object.hasOwn(inputSchema.properties ?? {}, 'sessionId'),
+    );
+    expect(sessionRows.map(({ name }) => name).sort()).toEqual(
+      callers.map(({ name }) => name).sort(),
+    );
+  });
+
   it.each(rows.filter(({ name }) => optionalServiceTools.has(name)))(
     '$name maps missing optional services to SERVICE_UNAVAILABLE',
     async ({ name, params }) => {
@@ -256,7 +282,7 @@ describe('McpToolBindingRegistry guards', () => {
       data: {
         type: 'agent',
         session: { id: SESSION_ID, agentId: AGENT_ID, status: 'running', startedAt: '' },
-        agent: { id: AGENT_ID, name: 'Coder', projectId: PROJECT_ID },
+        agent: { id: AGENT_ID, name: 'Coder', projectId: PROJECT_ID, trackId: null },
         project: null,
       },
     });

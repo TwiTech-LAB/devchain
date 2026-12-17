@@ -9,8 +9,11 @@ import {
 } from '../services/session-reader.service';
 import { SessionReaderAdapterFactory } from '../adapters/session-reader-adapter.factory';
 import { SessionCacheService } from '../services/session-cache.service';
+import { TranscriptWatcherService } from '../services/transcript-watcher.service';
 import { OpenCodeSessionReaderAdapter } from '../adapters/opencode-session-reader.adapter';
+import type { EventsService } from '../../events/services/events.service';
 import { OpencodeAdapter } from '../../providers/adapters/opencode.adapter';
+import { SessionStepStore } from '../../sessions/services/session-step.store';
 import type { TranscriptPathValidator } from '../services/transcript-path-validator.service';
 import type { SessionsService } from '../../sessions/services/sessions.service';
 import type { PricingServiceInterface } from '../services/pricing.interface';
@@ -51,18 +54,24 @@ function makePricing(): PricingServiceInterface {
   } as unknown as PricingServiceInterface;
 }
 
-/** Build a real SessionReaderService wired to a fixture DB; `rows` maps a DevChain session id → `ses_…`. */
-function buildService(
-  dbPath: string,
-  rows: Record<string, string>,
-): { service: SessionReaderService; cache: SessionCacheService } {
+function buildReadPipeline() {
   const mockMetricsService = {
     registerCacheStatsProvider: jest.fn(),
     registerStatsProvider: jest.fn(),
   } as never;
   const cache = new SessionCacheService(mockMetricsService);
   const factory = new SessionReaderAdapterFactory();
-  factory.registerAdapter(new OpenCodeSessionReaderAdapter(makePricing()));
+  const adapter = new OpenCodeSessionReaderAdapter(makePricing());
+  factory.registerAdapter(adapter);
+  return { cache, factory, adapter };
+}
+
+/** Build a real SessionReaderService wired to a fixture DB; `rows` maps a DevChain session id → `ses_…`. */
+function buildService(
+  dbPath: string,
+  rows: Record<string, string>,
+): { service: SessionReaderService; cache: SessionCacheService } {
+  const { cache, factory } = buildReadPipeline();
 
   const sessionsService = {
     getSession: jest.fn((id: string) => {
@@ -419,6 +428,130 @@ describe('OpenCode 2 DB pipeline integration (seeded v2 fixture DB)', () => {
     while (caches.length) caches.pop()?.onModuleDestroy();
     jest.restoreAllMocks();
     await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  // The watcher and cache must agree across actual SQLite revisions. Fake time
+  // drives the poll while the fixture writer controls when the revision changes.
+  describe('watcher revision polling', () => {
+    const sessionId = 'dc-a';
+    let adapter: OpenCodeSessionReaderAdapter;
+    let cache: SessionCacheService;
+    let watcher: TranscriptWatcherService;
+    let steps: SessionStepStore;
+    let publish: jest.Mock;
+    let parse: jest.SpiedFunction<SessionCacheService['getOrParseWithMeta']>;
+    let parseSnapshot: SessionCacheService['getOrParseWithMeta'];
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      seed([seedV2SessionA()]);
+      const pipeline = buildReadPipeline();
+      ({ adapter, cache } = pipeline);
+      steps = new SessionStepStore();
+      publish = jest.fn().mockResolvedValue('event-id');
+      watcher = new TranscriptWatcherService(
+        cache,
+        pipeline.factory,
+        { publish } as unknown as EventsService,
+        undefined,
+        steps,
+      );
+      parseSnapshot = cache.getOrParseWithMeta.bind(cache);
+      parse = jest.spyOn(cache, 'getOrParseWithMeta');
+    });
+
+    afterEach(() => {
+      watcher?.onModuleDestroy();
+      cache?.onModuleDestroy();
+      jest.useRealTimers();
+    });
+
+    function start(): Promise<void> {
+      return watcher.startWatching(sessionId, dbPath, 'opencode', 'ses_a');
+    }
+
+    async function poll(): Promise<void> {
+      parse.mockClear();
+      // One 3s poll followed by the 100ms refresh debounce. The fixture closes
+      // its writer before startup, so the watcher has no WAL handle to wake it.
+      await jest.advanceTimersByTimeAsync(3_100);
+      await parse.mock.results[0]?.value;
+    }
+
+    function writeRunningShell(id: string, timeUpdated: number): void {
+      updateV2MessageInPlace(dbPath, {
+        messageId: 'a_asst',
+        timeUpdated,
+        data: {
+          ...V2_ASSISTANT_A,
+          content: [
+            ...V2_ASSISTANT_A.content,
+            { type: 'tool', id, name: 'bash', state: { status: 'running' } },
+          ],
+        },
+      });
+    }
+
+    function writeAfterNextSnapshot(id: string, timeUpdated: number): void {
+      parse.mockImplementationOnce(async (...args) => {
+        const snapshot = await parseSnapshot(...args);
+        writeRunningShell(id, timeUpdated);
+        return snapshot;
+      });
+    }
+
+    it('applies a shell call written after the startup snapshot on the first poll', async () => {
+      writeAfterNextSnapshot('startup-shell', 3_000);
+      await start();
+      expect(steps.get(sessionId)).toEqual([]);
+
+      await poll();
+
+      expect(steps.get(sessionId)).toEqual([{ toolCallId: 'startup-shell', label: 'bash' }]);
+    });
+
+    it('applies the initial revision on the first poll if the seed parse failed', async () => {
+      writeRunningShell('shell', 3_000);
+      jest.spyOn(adapter, 'parseFullSession').mockRejectedValueOnce(new Error('read failed'));
+      await start();
+      expect(watcher.getLastKnownMessageCount(sessionId)).toBe(0);
+
+      await poll();
+
+      expect(watcher.getLastKnownMessageCount(sessionId)).toBe(2);
+      expect(steps.get(sessionId)).toEqual([{ toolCallId: 'shell', label: 'bash' }]);
+    });
+
+    it('seeds metrics and steps after a failed token pre-read and checks the revision on the first poll', async () => {
+      writeRunningShell('shell', 3_000);
+      jest.spyOn(adapter, 'getFreshnessToken').mockRejectedValueOnce(new Error('database busy'));
+      await start();
+      expect(watcher.getLastKnownMessageCount(sessionId)).toBe(2);
+      expect(watcher.getLastKnownSummaryMetrics(sessionId)).toMatchObject({
+        messageCount: 2,
+        inputTokens: 100,
+      });
+      expect(steps.get(sessionId)).toEqual([{ toolCallId: 'shell', label: 'bash' }]);
+
+      await poll();
+
+      expect(publish).toHaveBeenCalledWith(
+        'session.transcript.updated',
+        expect.objectContaining({ newMessageCount: 0 }),
+      );
+    });
+
+    it('applies a revision written during a change parse on the following poll', async () => {
+      await start();
+      writeRunningShell('first-shell', 3_000);
+      writeAfterNextSnapshot('second-shell', 4_000);
+
+      await poll();
+      expect(steps.get(sessionId)).toEqual([{ toolCallId: 'first-shell', label: 'bash' }]);
+      await poll();
+
+      expect(steps.get(sessionId)).toEqual([{ toolCallId: 'second-shell', label: 'bash' }]);
+    });
   });
 
   it('discovers a session on a v2-only DB (no legacy tables)', async () => {

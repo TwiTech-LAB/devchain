@@ -1,8 +1,9 @@
+import { memo } from 'react';
 import { AlertCircle, Edit, ListChecks, Plus, Search, Trash2 } from 'lucide-react';
 import type { ExternalTaskSourceSummary } from '@/modules/external-integrations/models/external-provider.models';
 import { Button } from '@/ui/components/ui/button';
 import EpicPreview from '@/ui/components/shared/EpicPreview';
-import { EpicCard } from '@/ui/components/board/EpicCard';
+import { EpicCard, type EpicCardProps } from '@/ui/components/board/EpicCard';
 import { cn } from '@/ui/lib/utils';
 import type { EpicRelationCounts } from '@/ui/hooks/useEpicRelationCountsBatch';
 import type { BoardCardDragBindings } from '@/ui/hooks/useBoardCardDrag';
@@ -31,6 +32,7 @@ export interface BoardColumnProps {
   externalSources?: ReadonlyMap<string, ExternalTaskSourceSummary>;
   /** Estimated-time totals in whole minutes by Epic ID (root epics only). */
   timeTotals?: ReadonlyMap<string, number>;
+  trackNames?: ReadonlyMap<string, string>;
   /** Relation counts by Epic ID for typed card badges. */
   relationCounts?: ReadonlyMap<string, EpicRelationCounts>;
   relationQuickLink?: BoardRelationQuickLinkBindings;
@@ -55,6 +57,7 @@ export function BoardColumn({
   isLightColor,
   getSubEpicCountsByStatus,
   externalSources,
+  trackNames,
   timeTotals,
   relationCounts,
   relationQuickLink,
@@ -119,7 +122,7 @@ export function BoardColumn({
           </div>
         )}
         {epics.map((epic) => (
-          <EpicCard
+          <ExpandedRow
             key={epic.id}
             epic={epic}
             onEdit={onEditEpic}
@@ -134,88 +137,100 @@ export function BoardColumn({
             statuses={statusOrder}
             subEpicCountsByStatus={getSubEpicCountsByStatus?.(epic.id)}
             source={externalSources?.get(epic.id)}
+            trackName={epic.trackId ? trackNames?.get(epic.trackId) : undefined}
             timeTotalMinutes={timeTotals?.get(epic.id)}
             relationCounts={relationCounts?.get(epic.id)}
             relationQuickLink={relationQuickLink}
             data-relation-epic-id={epic.id}
-            renderPreview={() => {
-              const agentName = getAgentName(epic.agentId);
-              const showFilterToggle = epic.parentId === null;
-              const actions = (
-                <>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 w-6 p-0"
-                    aria-label="Open epic details"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenEpicDetails(epic);
-                    }}
-                  >
-                    <Search className="h-4 w-4" />
-                  </Button>
-                  {showFilterToggle && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-6 w-6 p-0"
-                      title="Bulk edit parent and sub-epic status/assignee"
-                      aria-label="Bulk edit parent and sub-epics"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onBulkEdit(epic);
-                      }}
-                    >
-                      <ListChecks className="h-3 w-3" />
-                    </Button>
-                  )}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 w-6 p-0"
-                    aria-label="Edit epic"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onEditEpic(epic);
-                    }}
-                  >
-                    <Edit className="h-3 w-3" />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 w-6 p-0 text-destructive hover:text-destructive"
-                    aria-label="Delete epic"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteEpic(epic);
-                    }}
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </Button>
-                </>
-              );
-              return (
-                <EpicPreview
-                  agentName={agentName}
-                  description={epic.description}
-                  tags={epic.tags}
-                  maxLines={5}
-                  metaRight={actions}
-                />
-              );
-            }}
             statusLabel={status.label}
             statusColor={status.color}
             agentName={getAgentName(epic.agentId)}
-            onBulkEdit={(e) => {
-              e.stopPropagation();
-              onBulkEdit(epic);
-            }}
+            onBulkEdit={onBulkEdit}
           />
         ))}
       </div>
     </div>
   );
 }
+
+type ExpandedRowProps = Omit<EpicCardProps, 'renderPreview' | 'onBulkEdit'> & {
+  onBulkEdit: BoardColumnProps['onBulkEdit'];
+};
+
+const ExpandedRow = memo(function ExpandedRow({ onBulkEdit, ...cardProps }: ExpandedRowProps) {
+  const { epic, agentName, onOpenEpicDetails, onEdit, onDelete } = cardProps;
+  const handleBulkEdit: NonNullable<EpicCardProps['onBulkEdit']> = (event) => {
+    event.stopPropagation();
+    onBulkEdit(epic);
+  };
+  return (
+    <EpicCard
+      {...cardProps}
+      onBulkEdit={handleBulkEdit}
+      renderPreview={() => {
+        const showFilterToggle = epic.parentId === null;
+        const actions = (
+          <>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 w-6 p-0"
+              aria-label="Open epic details"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenEpicDetails(epic);
+              }}
+            >
+              <Search className="h-4 w-4" />
+            </Button>
+            {showFilterToggle && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 w-6 p-0"
+                title="Bulk edit parent and sub-epic status/assignee"
+                aria-label="Bulk edit parent and sub-epics"
+                onClick={handleBulkEdit}
+              >
+                <ListChecks className="h-3 w-3" />
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 w-6 p-0"
+              aria-label="Edit epic"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEdit(epic);
+              }}
+            >
+              <Edit className="h-3 w-3" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-6 w-6 p-0 text-destructive hover:text-destructive"
+              aria-label="Delete epic"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete(epic);
+              }}
+            >
+              <Trash2 className="h-3 w-3" />
+            </Button>
+          </>
+        );
+        return (
+          <EpicPreview
+            agentName={agentName}
+            description={epic.description}
+            tags={epic.tags}
+            maxLines={5}
+            metaRight={actions}
+          />
+        );
+      }}
+    />
+  );
+});

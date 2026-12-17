@@ -71,7 +71,7 @@ function createHarness(): Harness {
 function teamsAdapter(teamsStore: TeamsStore) {
   return {
     listTeams: async (projectId: string, options?: { limit?: number }) => {
-      const result = await teamsStore.listTeams(projectId, options);
+      const result = await teamsStore.listTeams(projectId, 'main', options);
       return {
         ...result,
         items: result.items.map((team) => ({ ...team, teamLeadAgentName: null })),
@@ -215,7 +215,7 @@ async function getProfileByName(h: Harness, projectId: string, name: string) {
 }
 
 async function getAgentByName(h: Harness, projectId: string, name: string) {
-  const { items } = await h.storage.listAgents(projectId, { limit: 10000 });
+  const { items } = await h.storage.listAgents(projectId, 'main', { limit: 10000 });
   return items.find((a) => a.name === name);
 }
 
@@ -292,7 +292,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       await expect(
         createFromTemplateWithHelper(
-          { name: 'Unreadable presets', rootPath: '/test/unreadable-presets', slug: 'empty' },
+          {
+            vaultAccess: 'apply',
+            name: 'Unreadable presets',
+            rootPath: '/test/unreadable-presets',
+            slug: 'empty',
+          },
           deps as never,
         ),
       ).rejects.toMatchObject({ statusCode: 400, code: 'PRESETS_UNREADABLE' });
@@ -336,7 +341,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const listProjects = () => h.sqlite.prepare('SELECT id FROM projects').all();
       const before = listProjects();
       const result = createFromTemplateWithHelper(
-        { name: 'Template with initial prompt', rootPath: '/test/prompt-map', slug: 'empty' },
+        {
+          vaultAccess: 'apply',
+          name: 'Template with initial prompt',
+          rootPath: '/test/prompt-map',
+          slug: 'empty',
+        },
         deps as never,
       );
 
@@ -369,7 +379,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       await expect(
         createFromTemplateWithHelper(
-          { name: 'Test Project', rootPath: '/test/duplicates', slug: 'duplicate-agents' },
+          {
+            vaultAccess: 'apply',
+            name: 'Test Project',
+            rootPath: '/test/duplicates',
+            slug: 'duplicate-agents',
+          },
           deps as never,
         ),
       ).rejects.toMatchObject({
@@ -385,14 +400,14 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       await expect(
         createFromTemplateWithHelper(
-          { name: 'Test Project', rootPath: '/test/a', slug: 'bad-template' },
+          { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test/a', slug: 'bad-template' },
           deps as never,
         ),
       ).rejects.toThrow(ValidationError);
 
       await expect(
         createFromTemplateWithHelper(
-          { name: 'Test Project', rootPath: '/test/b', slug: 'bad-template' },
+          { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test/b', slug: 'bad-template' },
           deps as never,
         ),
       ).rejects.toThrow('Invalid template format');
@@ -405,7 +420,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       await expect(
         createFromTemplateWithHelper(
-          { name: 'Test Project', rootPath: '/test', slug: 'nonexistent-template' },
+          {
+            vaultAccess: 'apply',
+            name: 'Test Project',
+            rootPath: '/test',
+            slug: 'nonexistent-template',
+          },
           deps as never,
         ),
       ).rejects.toThrow(NotFoundError);
@@ -419,7 +439,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
         const { deps } = buildDeps(h, unified);
 
         const result = await createFromTemplateWithHelper(
-          { name: `Project ${slug}`, rootPath: `/test/${slug}`, slug },
+          { vaultAccess: 'apply', name: `Project ${slug}`, rootPath: `/test/${slug}`, slug },
           deps as never,
         );
 
@@ -455,7 +475,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, bundledUnified(template));
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Prompt Project', rootPath: '/test/prompts', slug: 'prompt-template' },
+        {
+          vaultAccess: 'apply',
+          name: 'Prompt Project',
+          rootPath: '/test/prompts',
+          slug: 'prompt-template',
+        },
         deps as never,
       )) as AnyRec;
       const project = result.project as { id: string };
@@ -511,7 +536,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const createProjectShell = jest.spyOn(h.storage, 'createProjectShellInTransaction');
 
       const result = await createFromTemplateWithHelper(
-        { name: 'Unsafe Project', rootPath: '/test/unsafe', slug: 'unsafe' },
+        { vaultAccess: 'apply', name: 'Unsafe Project', rootPath: '/test/unsafe', slug: 'unsafe' },
         deps as never,
       );
 
@@ -530,7 +555,13 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, unified);
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'my-template', projectId },
+        {
+          vaultAccess: 'apply',
+          name: 'Test Project',
+          rootPath: '/test',
+          slug: 'my-template',
+          projectId,
+        },
         deps as never,
       )) as AnyRec;
 
@@ -548,6 +579,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Placed Project',
           rootPath: '/placed',
           slug: 'my-template',
@@ -566,7 +598,13 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, unified);
 
       await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'my-template', version: '1.2.0' },
+        {
+          vaultAccess: 'apply',
+          name: 'Test Project',
+          rootPath: '/test',
+          slug: 'my-template',
+          version: '1.2.0',
+        },
         deps as never,
       );
 
@@ -586,7 +624,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, unified);
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'bundled-template' },
+        { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test', slug: 'bundled-template' },
         deps as never,
       )) as AnyRec;
 
@@ -605,7 +643,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, unified);
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'legacy-template' },
+        { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test', slug: 'legacy-template' },
         deps as never,
       )) as AnyRec;
 
@@ -624,7 +662,13 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const registryUrl = h.settings.getRegistryConfig().url;
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'my-registry-template', version: '1.2.0' },
+        {
+          vaultAccess: 'apply',
+          name: 'Test Project',
+          rootPath: '/test',
+          slug: 'my-registry-template',
+          version: '1.2.0',
+        },
         deps as never,
       )) as AnyRec;
 
@@ -645,7 +689,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, unified);
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', templatePath: '/path/to/template.json' },
+        {
+          vaultAccess: 'apply',
+          name: 'Test Project',
+          rootPath: '/test',
+          templatePath: '/path/to/template.json',
+        },
         deps as never,
       )) as AnyRec;
 
@@ -670,6 +719,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Test Project',
           rootPath: '/test',
           templatePath: '/path/to/different-filename.json',
@@ -715,7 +765,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps, createWatcher } = buildDeps(h, unified);
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'watcher-test' },
+        { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test', slug: 'watcher-test' },
         deps as never,
       )) as AnyRec;
 
@@ -738,7 +788,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps, createWatcher } = buildDeps(h, unified);
 
       await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'disabled-watcher-test' },
+        {
+          vaultAccess: 'apply',
+          name: 'Test Project',
+          rootPath: '/test',
+          slug: 'disabled-watcher-test',
+        },
         deps as never,
       );
 
@@ -766,7 +821,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps, createWatcher } = buildDeps(h, unified);
 
       await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'unresolved-scope-test' },
+        {
+          vaultAccess: 'apply',
+          name: 'Test Project',
+          rootPath: '/test',
+          slug: 'unresolved-scope-test',
+        },
         deps as never,
       );
 
@@ -790,7 +850,12 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps, createWatcher } = buildDeps(h, unified);
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'duplicate-event-test' },
+        {
+          vaultAccess: 'apply',
+          name: 'Test Project',
+          rootPath: '/test',
+          slug: 'duplicate-event-test',
+        },
         deps as never,
       )) as AnyRec;
 
@@ -849,6 +914,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Template Project',
           rootPath: '/test/template-project',
           slug: 'scheduled-template',
@@ -898,7 +964,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, bundledUnified(template));
 
       await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'my-template' },
+        { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test', slug: 'my-template' },
         deps as never,
       );
 
@@ -923,7 +989,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, bundledUnified(template));
 
       await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'my-template' },
+        { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test', slug: 'my-template' },
         deps as never,
       );
 
@@ -977,14 +1043,20 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       await seedClaudeProvider(h);
       const bundle = buildDeps(h, bundledUnified(teamTemplate(teams, providerConfigs)));
       const result = (await createFromTemplateWithHelper(
-        { name: 'Team Project', rootPath: '/test/teams', slug: 'team-seed-test', ...input },
+        {
+          vaultAccess: 'apply',
+          name: 'Team Project',
+          rootPath: '/test/teams',
+          slug: 'team-seed-test',
+          ...input,
+        },
         bundle.deps as never,
       )) as AnyRec;
       return { result, ...bundle };
     }
 
     async function getPersistedTeam(projectId: string, teamName: string) {
-      const { items } = await h.teamsStore.listTeams(projectId);
+      const { items } = await h.teamsStore.listTeams(projectId, 'main');
       const summary = items.find((team) => team.name === teamName);
       expect(summary).toBeDefined();
       return h.teamsStore.getTeam(summary!.id);
@@ -1155,7 +1227,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       expect(result.success).toBe(true);
       expect(createTeam).not.toHaveBeenCalled();
       const projectId = (result.project as AnyRec).id as string;
-      expect((await h.teamsStore.listTeams(projectId)).items).toEqual([]);
+      expect((await h.teamsStore.listTeams(projectId, 'main')).items).toEqual([]);
     });
 
     it('passes maxMembers and maxConcurrentTasks to createTeam', async () => {
@@ -1212,6 +1284,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Family Test',
           rootPath: '/test',
           slug: 'family-test',
@@ -1301,6 +1374,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Rule3 Test',
           rootPath: '/test',
           slug: 'rule3-test',
@@ -1378,6 +1452,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Family Override Test',
           rootPath: '/test',
           slug: 'family-override',
@@ -1485,6 +1560,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Test Project',
           rootPath: '/test',
           slug: 'test-template',
@@ -1524,7 +1600,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, bundledUnified(template));
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'test-template' },
+        { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test', slug: 'test-template' },
         deps as never,
       )) as AnyRec;
 
@@ -1552,7 +1628,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, bundledUnified(template));
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'test-template' }, // no mappings
+        { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test', slug: 'test-template' }, // no mappings
         deps as never,
       )) as AnyRec;
 
@@ -1587,6 +1663,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Test Project',
           rootPath: '/test',
           slug: 'test-template',
@@ -1636,6 +1713,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Test Project',
           rootPath: '/test',
           slug: 'test-template',
@@ -1683,7 +1761,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, bundledUnified(template));
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'test-template' },
+        { vaultAccess: 'apply', name: 'Test Project', rootPath: '/test', slug: 'test-template' },
         deps as never,
       )) as AnyRec;
 
@@ -1732,7 +1810,13 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
       const { deps } = buildDeps(h, bundledUnified(template));
 
       const result = (await createFromTemplateWithHelper(
-        { name: 'Test Project', rootPath: '/test', slug: 'test-template', presetName: 'balanced' },
+        {
+          vaultAccess: 'apply',
+          name: 'Test Project',
+          rootPath: '/test',
+          slug: 'test-template',
+          presetName: 'balanced',
+        },
         deps as never,
       )) as AnyRec;
 
@@ -1779,6 +1863,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Test Project',
           rootPath: '/test',
           slug: 'test-template',
@@ -1847,6 +1932,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Provider Selection Project',
           rootPath: '/test/provider-selection',
           slug: 'provider-selection-test',
@@ -1872,6 +1958,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'BackCompat Project',
           rootPath: '/test/backcompat',
           slug: 'backcompat-test',
@@ -1922,6 +2009,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'RedTeam Project',
           rootPath: '/test/redteam',
           slug: 'redteam-test',
@@ -1993,6 +2081,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Elig Unpinned',
           rootPath: '/test/elig-unpinned',
           slug: 'elig-unpinned',
@@ -2024,6 +2113,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Elig Pinned',
           rootPath: '/test/elig-pinned',
           slug: 'elig-pinned',
@@ -2055,6 +2145,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Elig Override',
           rootPath: '/test/elig-override',
           slug: 'elig-override',
@@ -2090,6 +2181,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Installed Provider Override',
           rootPath: '/test/installed-provider-override',
           slug: 'installed-provider-override',
@@ -2119,6 +2211,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Elig Preset',
           rootPath: '/test/elig-preset',
           slug: 'elig-preset',
@@ -2170,6 +2263,7 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
 
       const result = (await createFromTemplateWithHelper(
         {
+          vaultAccess: 'apply',
           name: 'Watcher Elig',
           rootPath: '/test/watcher-elig',
           slug: 'watcher-elig',

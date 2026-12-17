@@ -22,6 +22,7 @@ import {
   SessionCacheService,
   TRANSCRIPT_CACHE_CONFIG,
 } from './services/session-cache.service';
+import { TranscriptReportCapture } from './services/transcript-report-capture';
 import { TranscriptWatcherService } from './services/transcript-watcher.service';
 import { TranscriptWatcherRehydrator } from './services/transcript-watcher-rehydrator.service';
 import { SubagentLocator } from './services/subagent-locator.service';
@@ -59,6 +60,7 @@ import { RuntimeContextCaptureModule } from '../runtime-context-capture/runtime-
     SessionCacheService,
     TranscriptWatcherService,
     TranscriptWatcherRehydrator,
+    TranscriptReportCapture,
     SubagentLocator,
     SubagentResolver,
   ],

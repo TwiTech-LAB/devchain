@@ -12,6 +12,7 @@ const fetchMock = jest.fn();
 
 jest.mock('@/ui/hooks/useFetchFactory', () => ({
   useFetchFactory: () => fetchMock,
+  useAmbientBackend: () => 'home',
 }));
 
 jest.mock('@/ui/components/shared/EpicTooltipWrapper', () => ({

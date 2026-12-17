@@ -294,6 +294,85 @@ describe('LocalStorageService', () => {
       defaultStatusId = statuses.find((s) => s.label === 'Proposed')!.id;
     });
 
+    // The storage facade on migrated SQLite exercises both read routing and SQL ranking.
+    it('finds the latest open epic for each assignee independently of the recent list', async () => {
+      const { agent: first } = await seedFullAgent(project.id, 'First');
+      const { agent: second } = await seedFullAgent(project.id, 'Second');
+      const done = await service.createStatus({
+        projectId: project.id,
+        label: ' dOnE ',
+        color: '#000000',
+        position: 100,
+      });
+      const archived = await service.createStatus({
+        projectId: project.id,
+        label: 'Archived',
+        color: '#000000',
+        position: 101,
+      });
+      const draft = await service.createStatus({
+        projectId: project.id,
+        label: 'Draft',
+        color: '#000000',
+        position: 102,
+        mcpHidden: true,
+      });
+      const setUpdatedAt = sqlite.prepare('UPDATE epics SET updated_at = ? WHERE id = ?');
+      const { firstTask, secondTask } = await service.runInSyncTransaction(() => {
+        function createTask(
+          title: string,
+          seconds: number,
+          agentId: string | null,
+          statusId = defaultStatusId,
+          parentId?: string,
+        ) {
+          const task = service.createEpicInTransaction({
+            projectId: project.id,
+            title,
+            statusId,
+            agentId,
+            parentId,
+            description: null,
+            data: null,
+            tags: [],
+          });
+          const updatedAt = new Date(seconds * 1000).toISOString();
+          setUpdatedAt.run(updatedAt, task.id);
+          return { ...task, updatedAt };
+        }
+
+        const phase = createTask('Draft phase', 0, null, draft.id);
+        createTask('Older assignment', 1, first.id);
+        const firstTask = createTask('Open sub-epic', 2, first.id, defaultStatusId, phase.id);
+        for (let seconds = 3; seconds < 23; seconds++) {
+          createTask(`Newer epic ${seconds}`, seconds, second.id);
+        }
+        const a = createTask('Tied assignment A', 23, second.id);
+        const b = createTask('Tied assignment B', 23, second.id);
+        createTask('Done assignment', 24, first.id, done.id);
+        createTask('Archived assignment', 25, first.id, archived.id);
+        createTask('Unassigned epic', 26, null);
+        return { firstTask, secondTask: a.id > b.id ? a : b };
+      });
+
+      const { items } = await service.listRecentProjectEpics(project.id);
+      expect(items).toHaveLength(20);
+      expect(items.map(({ id }) => id)).not.toContain(firstTask.id);
+      const current = await service.listAgentCurrentEpics(project.id);
+      expect(current).toHaveLength(2);
+      expect(current).toEqual(
+        expect.arrayContaining(
+          [firstTask, secondTask].map(({ agentId, id, title, updatedAt }) => ({
+            agentId,
+            id,
+            title,
+            statusLabel: 'Proposed',
+            updatedAt,
+          })),
+        ),
+      );
+    });
+
     it('creates an epic with version 1 and tags', async () => {
       const epic = await service.createEpic({
         projectId: project.id,
@@ -419,6 +498,7 @@ describe('LocalStorageService', () => {
       });
 
       const result = await service.listAssignedEpics(project.id, {
+        agentScope: 'main',
         agentName: agent.name,
       });
 
@@ -427,15 +507,15 @@ describe('LocalStorageService', () => {
     });
 
     it('throws ValidationError when agentName is blank', async () => {
-      await expect(service.listAssignedEpics(project.id, { agentName: '' })).rejects.toThrow(
-        ValidationError,
-      );
+      await expect(
+        service.listAssignedEpics(project.id, { agentScope: 'main', agentName: '' }),
+      ).rejects.toThrow(ValidationError);
     });
 
     it('propagates NotFoundError when agent does not exist', async () => {
-      await expect(service.listAssignedEpics(project.id, { agentName: 'Ghost' })).rejects.toThrow(
-        NotFoundError,
-      );
+      await expect(
+        service.listAssignedEpics(project.id, { agentScope: 'main', agentName: 'Ghost' }),
+      ).rejects.toThrow(NotFoundError);
     });
 
     it('creates epic for project using default status and agent resolution', async () => {
@@ -1097,11 +1177,10 @@ describe('LocalStorageService', () => {
       await service.updateAgent(first.agent.id, { isProjectOwner: true });
       await service.updateAgent(other.agent.id, { isProjectOwner: true });
 
-      let owners = await service.listProjectOwners([
-        project.id,
-        otherProject.id,
-        ownerlessProject.id,
-      ]);
+      let owners = await service.listProjectOwners(
+        [project.id, otherProject.id, ownerlessProject.id],
+        'main',
+      );
       expect(owners.map((agent) => agent.id).sort()).toEqual(
         [first.agent.id, other.agent.id].sort(),
       );
@@ -1109,20 +1188,20 @@ describe('LocalStorageService', () => {
       // Reassignment, explicit clearing, and deletion are all reflected by
       // the same batch read without exposing stale owner rows.
       await service.updateAgent(second.agent.id, { isProjectOwner: true });
-      owners = await service.listProjectOwners([project.id, otherProject.id]);
+      owners = await service.listProjectOwners([project.id, otherProject.id], 'main');
       expect(owners.map((agent) => agent.id).sort()).toEqual(
         [second.agent.id, other.agent.id].sort(),
       );
 
       await service.updateAgent(second.agent.id, { isProjectOwner: false });
-      owners = await service.listProjectOwners([project.id, otherProject.id]);
+      owners = await service.listProjectOwners([project.id, otherProject.id], 'main');
       expect(owners.map((agent) => agent.id)).toEqual([other.agent.id]);
 
       await service.updateAgent(first.agent.id, { isProjectOwner: true });
       await service.deleteAgent(first.agent.id, { presets: 'remove' });
-      owners = await service.listProjectOwners([project.id, otherProject.id]);
+      owners = await service.listProjectOwners([project.id, otherProject.id], 'main');
       expect(owners.map((agent) => agent.id)).toEqual([other.agent.id]);
-      expect(await service.listProjectOwners([])).toEqual([]);
+      expect(await service.listProjectOwners([], 'main')).toEqual([]);
     });
 
     it('validates profile belongs to the same project on create', async () => {

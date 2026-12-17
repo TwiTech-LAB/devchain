@@ -1,4 +1,8 @@
-import type { RemoteOperation, RemoteOperationKind } from '../../storage/models/domain.models';
+import type {
+  RemoteOperation,
+  RemoteOperationKind,
+  RemoteOperationStep,
+} from '../../storage/models/domain.models';
 
 export interface RemoteOperationStepRun {
   /** Snapshot of the operation as persisted before this step started. */
@@ -21,6 +25,8 @@ export interface RemoteOperationStepRun {
 export interface RemoteOperationStepDefinition {
   id: string;
   label: string;
+  /** Insert a missing step in saved plans only if execution has not passed this predecessor. */
+  backfillAfter?: string;
   /** Details to merge and save atomically with the step's start. Receives the prior step state. */
   detailsBeforeStart?(operation: RemoteOperation): Record<string, unknown> | undefined;
   /**
@@ -82,7 +88,10 @@ export function requireProjectId(operation: RemoteOperation): string {
  */
 export function stepStarted(operation: RemoteOperation, stepId: string): boolean {
   const step = operation.steps.find((candidate) => candidate.id === stepId);
-  if (!step) return false;
+  return step ? hasStarted(step) : false;
+}
+
+export function hasStarted(step: RemoteOperationStep): boolean {
   return step.startedAt !== null || (step.state !== 'pending' && step.state !== 'skipped');
 }
 

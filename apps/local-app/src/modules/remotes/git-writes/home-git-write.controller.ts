@@ -1,3 +1,4 @@
+import { ApiExcluded } from '../../../common/http/api-contract';
 import {
   Body,
   Controller,
@@ -29,6 +30,10 @@ const AcquireSchema = z
 
 /** The supervisor protocol for home Git writes; see docs/git-coordinator.md. */
 @ApiTags('Home Git writes')
+@ApiExcluded({
+  reason: 'machine',
+  note: 'Coordinates Git write permits for the Git shim and supervised Git processes.',
+})
 @Controller('api/git-writes')
 export class HomeGitWriteController {
   constructor(private readonly writes: HomeGitWriteService) {}

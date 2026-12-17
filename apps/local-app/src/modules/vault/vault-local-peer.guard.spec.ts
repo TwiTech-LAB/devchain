@@ -2,7 +2,7 @@
  * Which socket peers count as this machine. Unit layer: the rule is a pure function of
  * the socket's two addresses; the route spec checks the guard is wired to the route.
  */
-import { isLocalPeer } from './vault-local-peer.guard';
+import { isLocalPeer } from '../../common/http/local-peer';
 
 describe('isLocalPeer', () => {
   it.each([

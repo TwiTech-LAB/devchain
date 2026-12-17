@@ -108,7 +108,7 @@ describe('LocalStorageService - effort overrides and config defaults mapper roun
         name: 'agent-list-b',
       });
 
-      const result = await service.listAgents(chain.projectId);
+      const result = await service.listAgents(chain.projectId, 'main');
       const byName = Object.fromEntries(result.items.map((a) => [a.name, a.effortOverride]));
       expect(byName['agent-list-a']).toBe('medium');
       expect(byName['agent-list-b']).toBeNull();

@@ -48,6 +48,7 @@ export type UnifiedContentBlock =
 export interface UnifiedToolCall {
   id: string;
   name: string;
+  namespace?: string;
   input: Record<string, unknown>;
   isTask: boolean;
   taskDescription?: string;

@@ -1,4 +1,4 @@
-import { WorktreeAdmissionService } from './worktree-admission.service';
+import { WORKTREE_ON_VM, WorktreeAdmissionService } from './worktree-admission.service';
 import { FileSyncService } from '../file-sync/file-sync.service';
 import { FakeFileSyncService } from '../file-sync/testing/fake-file-sync.service';
 import { GitCoordinatorService } from '../remotes/git-coordinator/git-coordinator.service';
@@ -35,6 +35,7 @@ describe('WorktreesService admission', () => {
       providers: [
         WorktreesService,
         WorktreeAdmissionService,
+        { provide: WORKTREE_ON_VM, useValue: () => true },
         { provide: FileSyncService, useValue: files },
         { provide: GitCoordinatorService, useValue: {} },
         ProjectGitMutex,
@@ -48,6 +49,8 @@ describe('WorktreesService admission', () => {
     service = module.get(WorktreesService);
     gate = module.get(ProjectWriteGate);
   });
+
+  afterEach(() => jest.restoreAllMocks());
 
   it.each(['create', 'list', 'remove', 'commit', 'merge'] as const)(
     'refuses %s from a lead of another project',
@@ -98,8 +101,11 @@ describe('WorktreesService admission', () => {
     },
   );
 
-  it('rejects an epic from another project', async () => {
-    storage.getEpic.mockResolvedValue(createMockEpic({ projectId: 'other' }));
+  it.each([
+    ['from another project', { projectId: 'other' }],
+    ['of a track', { projectId: project.id, trackId: 'track' }],
+  ])('rejects an epic %s', async (_origin, epic) => {
+    storage.getEpic.mockResolvedValue(createMockEpic(epic));
     await expect(service.create(project.id, 'agent', { epicId: 'epic' })).rejects.toMatchObject({
       code: 'WORKTREE_INVALID_EPIC',
     });

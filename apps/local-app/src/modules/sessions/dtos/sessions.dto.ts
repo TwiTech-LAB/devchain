@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { TrackWorkingFolderErrorCode } from '../../storage/models/agent-working-folder';
 
 /**
  * Session DTOs and schemas
@@ -80,6 +81,7 @@ export interface AgentPresenceDto {
   lastActivityAt?: string | null;
   busySince?: string | null;
   currentActivityTitle?: string | null;
+  recentSteps?: string[];
   /** The session has an unanswered AskUserQuestion, however long it has waited. */
   pendingQuestion?: boolean;
   /**
@@ -144,7 +146,10 @@ export interface SessionTreeNodeDto extends Omit<SessionHistoryItemDto, 'status'
 
 export type SavePointAvailabilityDto =
   | { available: true }
-  | { available: false; reason: 'PROVIDER_UNSUPPORTED' | 'TEAM_MEMBER' };
+  | {
+      available: false;
+      reason: 'PROVIDER_UNSUPPORTED' | 'TEAM_MEMBER' | TrackWorkingFolderErrorCode;
+    };
 
 export interface SessionTreeResponseDto extends Omit<SessionHistoryResponseDto, 'items'> {
   items: SessionTreeNodeDto[];

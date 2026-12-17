@@ -1,8 +1,11 @@
+import { claudeTrackMcp } from './track-mcp';
+import { forkDestination } from './fork-destination';
 import { getProviderCliNoUpdateOptions } from './provider-cli-policy';
 import { Injectable } from '@nestjs/common';
 import { CLAUDE_TRAITS } from './claude.traits';
 import { randomUUID } from 'crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'fs/promises';
+import { encodeClaudeProjectPath } from '../../../common/claude-project-path';
 import { dirname, join } from 'path';
 import { IOError } from '../../../common/errors/error-types';
 import type {
@@ -31,6 +34,7 @@ import type {
 } from './capabilities';
 import type {
   CreateSessionSavePointInput,
+  ForkResumeInput,
   PrepareSessionForkLaunchInput,
   ProviderSessionTranscript,
   SessionSavePointCopy,
@@ -75,7 +79,7 @@ function trustProvisioningFailure(message: string): ProvisioningResult {
   };
 }
 
-function rewriteTranscriptSessionId(line: string, sessionId: string): string {
+function rewriteTranscriptSessionId(line: string, sessionId: string, destination?: string): string {
   let record: unknown;
   try {
     record = JSON.parse(line);
@@ -85,6 +89,7 @@ function rewriteTranscriptSessionId(line: string, sessionId: string): string {
   if (!isRecord(record)) {
     throw new IOError('Invalid JSON record in Claude transcript');
   }
+  if (destination && typeof record.cwd === 'string') record.cwd = destination;
   return JSON.stringify({ ...record, sessionId });
 }
 
@@ -104,6 +109,7 @@ export class ClaudeAdapter
     SessionForkCapability
 {
   readonly providerName = 'claude';
+  readonly trackMcp = claudeTrackMcp;
   readonly traits = CLAUDE_TRAITS;
   readonly sessionCommands = { compact: '/compact' } as const;
   // DevChain runs Claude as a line-streaming provider (alt-screen stripped, LF
@@ -380,6 +386,7 @@ export class ClaudeAdapter
   private async copyTranscript(
     transcriptPath: string,
     providerSessionId: string,
+    destination?: string,
   ): Promise<ProviderSessionTranscript> {
     const source = await readFile(transcriptPath, 'utf8');
     const lastNewline = source.lastIndexOf('\n');
@@ -391,10 +398,14 @@ export class ClaudeAdapter
       throw new IOError('Claude transcript has no complete records to save');
     }
 
-    const savedPath = join(dirname(transcriptPath), `${providerSessionId}.jsonl`);
+    const projectDir = destination
+      ? join(dirname(dirname(transcriptPath)), encodeClaudeProjectPath(destination))
+      : dirname(transcriptPath);
+    if (destination) await mkdir(projectDir, { recursive: true, mode: 0o700 });
+    const savedPath = join(projectDir, `${providerSessionId}.jsonl`);
     const tempPath = `${savedPath}.${randomUUID()}.tmp`;
     const content = lines
-      .map((line) => rewriteTranscriptSessionId(line, providerSessionId))
+      .map((line) => rewriteTranscriptSessionId(line, providerSessionId, destination))
       .join('\n');
 
     try {
@@ -407,15 +418,14 @@ export class ClaudeAdapter
     return { providerSessionId, transcriptPath: savedPath };
   }
 
-  async prepareForkLaunch({
-    transcriptPath,
-    profileOptionArgs,
-  }: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
-    const copyId = randomUUID();
-    const { argv } = this.buildLaunchArgs({
+  readonly trackForkConflicts =
+    /^(?:-w|-r|--(?:worktree|resume|session-id|fork-session|continue|cloud|teleport|from-pr)(?:=|$)|-c$)/;
+
+  buildForkResumeArgs(input: ForkResumeInput, providerSessionId: string) {
+    return this.buildLaunchArgs({
       mode: 'restore',
-      providerSessionId: copyId,
-      profileOptionArgs: stripPositionalPrompt(profileOptionArgs, {
+      providerSessionId,
+      profileOptionArgs: stripPositionalPrompt(input.profileOptionArgs, {
         valueFlags: [
           '--agent',
           '--agents',
@@ -458,6 +468,7 @@ export class ClaudeAdapter
           '-w',
           '--worktree',
         ],
+        variadicPromptFlags: ['--file', '-p', '--print'],
         variadicFlags: [
           '--add-dir',
           '--allowedTools',
@@ -465,13 +476,19 @@ export class ClaudeAdapter
           '--betas',
           '--disallowedTools',
           '--disallowed-tools',
-          '--file',
           '--mcp-config',
           '--tools',
         ],
       }),
     });
-    const child = await this.copyTranscript(transcriptPath, copyId);
+  }
+
+  async prepareForkLaunch(input: PrepareSessionForkLaunchInput): Promise<SessionForkLaunchResult> {
+    const { transcriptPath } = input;
+    const destination = await forkDestination(input, this.trackForkConflicts);
+    const copyId = randomUUID();
+    const { argv } = this.buildForkResumeArgs(input, copyId);
+    const child = await this.copyTranscript(transcriptPath, copyId, destination);
     return {
       argv,
       ...child,

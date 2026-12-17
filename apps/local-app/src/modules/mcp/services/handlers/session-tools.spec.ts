@@ -11,6 +11,7 @@ function createContext(): SessionToolContext {
         .fn()
         .mockResolvedValue({ id: 'agent-1', name: 'Coder', projectId: 'project-1' }),
       getProject: jest.fn().mockResolvedValue({ id: 'project-1', name: 'Project' }),
+      getTrack: jest.fn().mockResolvedValue({ id: 'track-1', name: 'Feature' }),
     } as unknown as SessionToolContext['storage'],
     sessionsService: {
       listActiveSessions: jest.fn().mockResolvedValue([
@@ -38,6 +39,20 @@ function dataOf<T>(result: McpResponse): T {
 }
 
 describe('session-tools handlers', () => {
+  it('includes the track name when the session agent belongs to a track', async () => {
+    const ctx = createContext();
+    jest.mocked(ctx.storage.getAgent).mockResolvedValue({
+      id: 'agent-1',
+      name: 'Coder',
+      projectId: 'project-1',
+      trackId: 'track-1',
+    } as never);
+    await expect(handleListSessions(ctx, {})).resolves.toMatchObject({
+      success: true,
+      data: { sessions: [{ agentName: 'Coder', trackName: 'Feature' }] },
+    });
+    expect(ctx.storage.getTrack).toHaveBeenCalledWith('track-1');
+  });
   it('lists active sessions with resolved names', async () => {
     const ctx = createContext();
 

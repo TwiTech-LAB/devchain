@@ -1,4 +1,4 @@
-import type { BuildLaunchArgsResult } from '../provider-adapter.interface';
+import type { BuildLaunchArgsInput, BuildLaunchArgsResult } from '../provider-adapter.interface';
 
 export interface ProviderSessionTranscript {
   providerSessionId: string;
@@ -22,6 +22,10 @@ export interface CreateSessionSavePointInput extends ProviderSessionTranscript {
 }
 
 export interface PrepareSessionForkLaunchInput extends CreateSessionSavePointInput {
+  /** For a cross-worktree fork, projectPath is the source and destinationPath is the launch root. */
+  destinationPath?: string;
+  /** Also set for a local fork or rollback that stays in this checkout. */
+  trackCheckoutPath?: string;
   profileOptionArgs: string[];
 }
 
@@ -36,7 +40,32 @@ export interface SessionForkLaunchResult extends SessionSavePointCopy, BuildLaun
   commitBoundTranscript?: () => Promise<void>;
 }
 
+// Resuming a bound conversation needs neither a source transcript nor a copy helper.
+export type ForkResumeInput = Pick<
+  BuildLaunchArgsInput,
+  | 'profileOptionArgs'
+  | 'sessionId'
+  | 'projectId'
+  | 'providerBinPath'
+  | 'cliVersion'
+  | 'env'
+  | 'trackCheckoutPath'
+>;
+
 export interface SessionForkCapability {
+  readonly trackForkConflicts?: RegExp;
+  /** Providers accepting positional directories must distinguish them from flag values. */
+  readonly trackPathOptions?: {
+    afterSeparator: 'directory' | 'prompt';
+    valueFlags: string[];
+    optionalValueFlags?: string[];
+  };
+  /** Rebuild a prompt-free launch for an already bound copy, without copying again. */
+  buildForkResumeArgs?(
+    input: ForkResumeInput,
+    providerSessionId: string,
+    destination?: string,
+  ): BuildLaunchArgsResult;
   /**
    * True when `prepareForkLaunch` reads the save point's stored transcript path. DevChain then
    * validates that path under the provider roots first. An ID-based fork leaves it unset.

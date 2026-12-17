@@ -418,25 +418,17 @@ export function AgentsPage() {
 
   return (
     <div>
-      <div className="mb-6 flex items-start justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-bold mb-2">Project Agents</h1>
-          {selectedProjectId ? (
-            <p className="text-muted-foreground">
-              Manage agents for{' '}
-              <span className="font-semibold text-foreground">
-                {activeProject?.name ?? 'the selected project'}
-              </span>
-              .
-            </p>
-          ) : (
-            <p className="text-muted-foreground">
-              Select a project from the header to view and manage its agents.
-            </p>
-          )}
+      {!selectedProjectId ? (
+        <div className="flex flex-col items-center justify-center py-12 text-center">
+          <AlertCircle className="h-12 w-12 text-muted-foreground mb-4" />
+          <p className="text-lg font-medium mb-2">No Project Selected</p>
+          <p className="text-muted-foreground">
+            Use the project selector in the header to choose a project and manage its agents here.
+          </p>
         </div>
-        {selectedProjectId && (
-          <div className="flex items-center gap-3">
+      ) : (
+        <>
+          <div className="mb-3 flex flex-wrap items-center gap-2">
             <PresetSelector
               projectId={selectedProjectId}
               agents={agentsData?.items ?? []}
@@ -449,30 +441,18 @@ export function AgentsPage() {
               onEditPreset={handleEditPreset}
               onDeletePreset={handleDeletePreset}
             />
-            <Button variant="outline" onClick={() => setPresetDialogOpen(true)}>
-              <Save className="h-4 w-4 mr-2" />
-              Save as Preset
-            </Button>
-            <Button onClick={() => setShowDialog(true)}>
-              <Plus className="h-4 w-4 mr-2" />
-              Create Agent
-            </Button>
+            <div className="ml-auto flex flex-wrap justify-end gap-2">
+              <Button variant="outline" onClick={() => setPresetDialogOpen(true)}>
+                <Save className="h-4 w-4 mr-2" />
+                Save as Preset
+              </Button>
+              <Button onClick={() => setShowDialog(true)}>
+                <Plus className="h-4 w-4 mr-2" />
+                Create Agent
+              </Button>
+            </div>
           </div>
-        )}
-      </div>
 
-      {!selectedProjectId && (
-        <div className="flex flex-col items-center justify-center py-12 text-center">
-          <AlertCircle className="h-12 w-12 text-muted-foreground mb-4" />
-          <p className="text-lg font-medium mb-2">No Project Selected</p>
-          <p className="text-muted-foreground">
-            Use the project selector in the header to choose a project and manage its agents here.
-          </p>
-        </div>
-      )}
-
-      {selectedProjectId && (
-        <>
           {isLoading && <p className="text-muted-foreground">Loading agents...</p>}
 
           {agentsData && (

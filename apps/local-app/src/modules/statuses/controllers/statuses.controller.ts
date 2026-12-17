@@ -10,6 +10,7 @@ import {
   Inject,
   BadRequestException,
 } from '@nestjs/common';
+import { ApiContract } from '../../../common/http/api-contract';
 import { StatusStorage, STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { CreateStatus, UpdateStatus, Status } from '../../storage/models/domain.models';
 import { z } from 'zod';
@@ -44,6 +45,13 @@ export class StatusesController {
   ) {}
 
   @Get()
+  @ApiContract({
+    id: 'statuses.list',
+    summary: 'List the statuses for a project.',
+    effect: 'read',
+    routing: 'project',
+    query: z.object({ projectId: z.string().min(1) }),
+  })
   async listStatuses(@Query('projectId') projectId: string) {
     logger.info({ projectId }, 'GET /api/statuses');
     if (!projectId) {
@@ -53,12 +61,25 @@ export class StatusesController {
   }
 
   @Get(':id')
+  @ApiContract({
+    id: 'statuses.get',
+    summary: 'Get a status by ID.',
+    effect: 'read',
+    routing: 'project',
+  })
   async getStatus(@Param('id') id: string): Promise<Status> {
     logger.info({ id }, 'GET /api/statuses/:id');
     return this.storage.getStatus(id);
   }
 
   @Post()
+  @ApiContract({
+    id: 'statuses.create',
+    summary: 'Create a status for a project.',
+    effect: 'write',
+    routing: 'project',
+    body: CreateStatusSchema,
+  })
   async createStatus(@Body() body: unknown): Promise<Status> {
     logger.info('POST /api/statuses');
     const data = CreateStatusSchema.parse(body) as CreateStatus;
@@ -66,6 +87,13 @@ export class StatusesController {
   }
 
   @Put(':id')
+  @ApiContract({
+    id: 'statuses.update',
+    summary: 'Update the label, color, position, or visibility of a status.',
+    effect: 'write',
+    routing: 'project',
+    body: UpdateStatusSchema,
+  })
   async updateStatus(@Param('id') id: string, @Body() body: unknown): Promise<Status> {
     logger.info({ id }, 'PUT /api/statuses/:id');
     const data = UpdateStatusSchema.parse(body) as UpdateStatus;
@@ -73,6 +101,12 @@ export class StatusesController {
   }
 
   @Delete(':id')
+  @ApiContract({
+    id: 'statuses.delete',
+    summary: 'Delete a status from a project.',
+    effect: 'destructive',
+    routing: 'project',
+  })
   async deleteStatus(@Param('id') id: string): Promise<void> {
     logger.info({ id }, 'DELETE /api/statuses/:id');
     // The delete is a no-op for an unknown id; this read answers 404.
@@ -81,6 +115,13 @@ export class StatusesController {
   }
 
   @Post('reorder')
+  @ApiContract({
+    id: 'statuses.reorder',
+    summary: 'Set the project status order from a list of status IDs.',
+    effect: 'write',
+    routing: 'project',
+    body: z.object({ projectId: z.string(), statusIds: z.array(z.string()) }),
+  })
   async reorderStatuses(@Body() body: { projectId: string; statusIds: string[] }) {
     logger.info({ projectId: body.projectId }, 'POST /api/statuses/reorder');
     // Admit the project and every status owner before the first status-position write.

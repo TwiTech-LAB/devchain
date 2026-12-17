@@ -73,6 +73,7 @@ import { ManagedSubtaskSyncController } from './connections/managed-subtask-sync
     ManagedSubtaskSyncHealthService,
   ],
   exports: [
+    ExternalEditSessionStore,
     ExternalTaskProviderRegistry,
     EXTERNAL_TASK_PROVIDERS,
     ProviderOperationGate,

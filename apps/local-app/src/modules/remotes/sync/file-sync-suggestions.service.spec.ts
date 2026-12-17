@@ -1,3 +1,4 @@
+import { RoutineCapacityBusy, type VmRead } from './remote-routine-scheduler.service';
 // Service units own the two-pass request contract; Git matching and translation have separate tests.
 import type {
   SyncInspectRequest,
@@ -73,6 +74,33 @@ function setup(
 }
 
 describe('FileSyncSuggestionsService', () => {
+  it('retains the VM scan on a denied pattern check and rechecks the candidate paths', async () => {
+    const s = setup(['a.egg-info']);
+    s.home.entries[0].foreignOwners = [];
+    const vm = inspection(['a.egg-info']);
+    s.host.syncInspect.mockImplementation(async (_remote, request) =>
+      request.patterns ? s.checked(vm, request.patterns) : vm,
+    );
+    const progress = {};
+    const denied: VmRead = async () => {
+      throw new RoutineCapacityBusy();
+    };
+    await expect(
+      s.service.vmSuggestions('p', 'r', [], { read: denied, progress }),
+    ).rejects.toBeInstanceOf(RoutineCapacityBusy);
+    const result = await s.service.vmSuggestions('p', 'r', [], {
+      read: (request) => request(),
+      progress,
+    });
+    expect(result.groups[0].selected).toBe(true);
+    expect(s.host.syncInspect.mock.calls.filter(([, request]) => request.scan)).toHaveLength(1);
+    expect(s.host.syncInspect).toHaveBeenCalledWith('r', {
+      path: '/checkout',
+      scan: false,
+      paths: ['a.egg-info'],
+    });
+  });
+
   it('checks explicit Docker targets along with the single VM ownership scan', async () => {
     const s = setup(['foreign', 'data']);
     const vm = inspection(['foreign', 'data']);

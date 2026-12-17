@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { SessionsMessagePoolService } from './sessions-message-pool.service';
-import type { DeliveryFailureCode } from './message-pool.types';
+import { MessageLogService } from './message-log.service';
+import type { DeliveryFailureCode, MessageLogEntry } from './message-pool.types';
 
 /**
  * One pending mobile message projected for `chat.getPendingMessages` — the wire
@@ -18,17 +18,19 @@ export interface PendingMobileMessage {
   failureCode?: DeliveryFailureCode;
 }
 
-/**
- * NARROW read-only facade over the in-memory message log, exposing ONLY the
- * mobile pending-message lookup `chat.getPendingMessages` needs. Exported by
- * {@link SessionsMessageLogReadModule} so `CloudTunnelModule` can read pending
- * state WITHOUT importing `SessionsModule` (and thus `SessionsMessagePoolService`)
- * wholesale — mirroring `TerminalViewportFacade`. Read-only by construction: it
- * only queries the log.
- */
 @Injectable()
 export class SessionsMessageLogReadFacade {
-  constructor(private readonly pool: SessionsMessagePoolService) {}
+  constructor(private readonly messageLog: MessageLogService) {}
+
+  /** The caller authorizes the agent against the project before looking up its receipt. */
+  findSendReceipt(
+    clientMessageId: string,
+    agentId: string,
+    source: string,
+  ): { messageId: string; status: MessageLogEntry['status'] } | null {
+    const entry = this.messageLog.findByClientMessageId(clientMessageId, agentId, source);
+    return entry ? { messageId: entry.id, status: entry.status } : null;
+  }
 
   /**
    * Pending mobile sends for `agentId`/`projectId` whose `clientMessageId` is in
@@ -42,8 +44,8 @@ export class SessionsMessageLogReadFacade {
     clientMessageIds: string[],
   ): PendingMobileMessage[] {
     const wanted = new Set(clientMessageIds);
-    return this.pool
-      .getMessageLog({ agentId, projectId, source: 'mobile' })
+    return this.messageLog
+      .query({ agentId, projectId, source: 'mobile' })
       .filter((entry) => !!entry.clientMessageId && wanted.has(entry.clientMessageId))
       .map((entry) => ({
         messageId: entry.id,
