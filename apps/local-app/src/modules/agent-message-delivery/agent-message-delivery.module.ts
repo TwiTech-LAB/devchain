@@ -5,6 +5,7 @@ import { DeliveryFormatter } from './ports/delivery-formatter';
 import { LegacyRecipientResolverAdapter } from './adapters/legacy-recipient-resolver.adapter';
 import { LegacyDeliveryFormatterAdapter } from './adapters/legacy-delivery-formatter.adapter';
 import { EventsCoreModule } from '../events/events-core.module';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import { StorageModule } from '../storage/storage.module';
 import { SettingsModule } from '../settings/settings.module';
 import { SessionsReadModule } from '../sessions/sessions-read.module';
@@ -14,6 +15,7 @@ import { TerminalDeliveryModule } from '../terminal/terminal-delivery.module';
 @Module({
   imports: [
     EventsCoreModule,
+    ProjectChangesModule,
     StorageModule,
     SettingsModule,
     SessionsReadModule,

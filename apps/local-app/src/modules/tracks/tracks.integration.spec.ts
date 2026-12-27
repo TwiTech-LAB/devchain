@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createTrackCheckoutFixture } from '../../../test/factories/track';
+import { EpicsService } from '../epics/services/epics.service';
 import { OpencodeAdapter } from '../providers/adapters/opencode.adapter';
 import { ProviderCliVersionProbe } from '../providers/services/provider-cli-version-probe.service';
 import { CodexAdapter } from '../providers/adapters/codex.adapter';
@@ -25,6 +26,7 @@ import {
   seedRemoteProject,
   type SeededRemoteProject,
 } from '../../common/test/remote-project.fixture';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
 import { REALTIME_BROADCASTER } from '../realtime/ports/realtime-broadcaster.port';
 import { ReviewSuggestionApplier } from '../reviews/services/review-suggestion-applier.service';
 import type { SessionDetailDto } from '../sessions/dtos/sessions.dto';
@@ -33,6 +35,11 @@ import { SessionLifecycleFacade } from '../sessions/services/session-lifecycle-f
 import { SessionRuntime } from '../sessions/services/session-runtime/session-runtime.service';
 import { SessionsMessagePoolService } from '../sessions/services/sessions-message-pool.service';
 import { TeamsStore } from '../teams/storage/teams.store';
+import {
+  FakeProcessExecutor,
+  UNCLEAR_TMUX_REPLIES,
+} from '../terminal/services/process-executor/fake-process-executor';
+import { checkSession } from '../terminal/services/terminal-io/lifecycle';
 import { TerminalIOService } from '../terminal/services/terminal-io/terminal-io.service';
 import { WorktreeError } from '../worktrees/worktrees.errors';
 import { WorktreesService } from '../worktrees/worktrees.service';
@@ -260,7 +267,7 @@ describe('Tracks lifecycle over HTTP', () => {
       jest.spyOn(api.app.get(PtyService), 'startStreaming').mockResolvedValue();
       terminal = jest.mocked(api.app.get(TerminalIOService));
       terminal.startHealthCheck = jest.fn();
-      terminal.sessionExists.mockResolvedValue(true);
+      terminal.checkSession.mockResolvedValue('alive');
     });
 
     // Read each protected script before the terminal consumes it. A correct pane cwd alone
@@ -362,6 +369,44 @@ describe('Tracks lifecycle over HTTP', () => {
       await launched('launch', { agentId, options: { silent: true } });
       await api.app.get(SessionLifecycleFacade).restart(agentId, projectId);
       expect(scripts).toHaveLength(8);
+      // Compare the stored snapshots to the actual launch scripts across retries and config switches.
+      const runs = api.sqlite.prepare(
+        'SELECT ordinal,kind,configured_model,provider_config_name,track_id FROM usage_runs WHERE session_id=? ORDER BY ordinal',
+      );
+      expect(runs.all(session.id)).toMatchObject([
+        { ordinal: 0, kind: 'fork', configured_model: 'first', track_id: track.id },
+        { ordinal: 1, kind: 'fork', configured_model: 'first' },
+        { ordinal: 2, kind: 'restore', configured_model: 'first' },
+        { ordinal: 3, kind: 'restore', configured_model: 'second', provider_config_name: 'second' },
+        { ordinal: 4, kind: 'rollback', configured_model: 'second' },
+      ]);
+      expect(runs.all(local.id)).toMatchObject([
+        { ordinal: 0, kind: 'fork', configured_model: 'second' },
+      ]);
+      expect(runs.all(savePointId)).toEqual([]);
+
+      const journal = api.app.get(ProjectChangeJournal);
+      const { generation } = journal.readAfter(projectId, null, 0);
+      const steps = journal
+        .readAfter(projectId, generation, 0)
+        .entries.flatMap((entry) => (entry.kind === 'session' ? [entry] : []));
+      expect(steps.every(({ trackId }) => trackId === track.id)).toBe(true);
+      expect(steps.every(({ related }) => related?.agentId === agentId)).toBe(true);
+      const codesOf = (id: string) =>
+        steps
+          .filter(({ ref }) => ref === id)
+          .map((entry) => (entry.code === 'ended' ? entry.reason : entry.code));
+      const start = ['starting', 'started'];
+      const restore = ['starting', 'restored'];
+      expect(codesOf(session.id)).toEqual([
+        ...['starting', 'launch_failed'],
+        ...[...start, 'stopped'],
+        ...[...restore, 'stopped'],
+        ...[...restore, 'stopped'],
+        ...[...restore, 'stopped'],
+      ]);
+      expect(codesOf(local.id)).toEqual([...start, 'stopped']);
+
       for (const [index, script] of scripts.entries()) {
         expect(script).toContain("'--cd' '" + track.checkoutPath + "'");
         expect(script).not.toContain('/main');
@@ -444,13 +489,38 @@ describe('Tracks lifecycle over HTTP', () => {
     it('reconciles an orphaned child without starting another provider', async () => {
       const first = await submit();
       const { session } = first.json<TrackForkResult>();
-      terminal.sessionExists.mockResolvedValueOnce(false);
+      terminal.checkSession.mockResolvedValueOnce('gone');
       expect((await submit()).json()).toMatchObject({
         session: { id: session.id, status: 'stopped' },
       });
       expect(sessionRow(session.id)).toMatchObject({ status: 'stopped' });
+      expect(
+        api.sqlite
+          .prepare('SELECT ordinal,capture_state,ended_at FROM usage_runs WHERE session_id=?')
+          .all(session.id),
+      ).toEqual([{ ordinal: 0, capture_state: 'final_pending', ended_at: expect.any(String) }]);
       expect(terminal.typeCommand).toHaveBeenCalledTimes(1);
     });
+
+    it.each(UNCLEAR_TMUX_REPLIES)(
+      'changes no source or child session when tmux gives %s',
+      async (_name, reply) => {
+        const executor = new FakeProcessExecutor();
+        executor.enqueueResponse(reply);
+        terminal.checkSession.mockImplementationOnce((target) => checkSession(executor, target));
+        const refused = await submit();
+        expect(refused.statusCode).toBe(409);
+        expect(refused.json()).toMatchObject({ code: 'TERMINAL_CHECK_FAILED' });
+        expect(await result()).toBeNull();
+
+        const { session } = (await submit()).json<TrackForkResult>();
+        executor.enqueueResponse(reply);
+        terminal.checkSession.mockImplementationOnce((target) => checkSession(executor, target));
+        expect((await submit()).statusCode).toBe(409);
+        expect(sessionRow(session.id)).toMatchObject({ status: 'running' });
+        expect(terminal.typeCommand).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it('refuses a replacement with the same name after destination preflight failed', async () => {
       const preflight = jest.mocked(api.app.get(PreflightService).runChecks);
@@ -492,7 +562,7 @@ describe('Tracks lifecycle over HTTP', () => {
         isTemplate: false,
       });
       expect((await submit({ projectId: other.id })).statusCode).toBe(403);
-      terminal.sessionExists.mockResolvedValueOnce(false);
+      terminal.checkSession.mockResolvedValueOnce('gone');
       expect((await submit()).statusCode).toBe(409);
       api.sqlite
         .prepare("UPDATE sessions SET activity_state='busy' WHERE id=?")
@@ -568,7 +638,7 @@ describe('Tracks lifecycle over HTTP', () => {
       });
       expect(failure.body).not.toContain('private details');
       expect(copy).not.toHaveBeenCalled();
-      terminal.sessionExists.mockResolvedValueOnce(false);
+      terminal.checkSession.mockResolvedValueOnce('gone');
       expect((await submit()).statusCode).toBe(409);
       expect(git.createTrackCheckout).toHaveBeenCalledTimes(1);
       expect((await submit()).json()).toMatchObject({
@@ -1158,6 +1228,30 @@ describe('Tracks lifecycle over HTTP', () => {
     },
   );
 
+  it('seals inaccessible pending usage in the same transaction that removes a track', async () => {
+    const track = await create();
+    const id = runningSession(track.ownerAgentId!, 'track-runtime');
+    api.sqlite
+      .prepare(
+        "INSERT INTO usage_runs(id,project_id,session_id,ordinal,kind,started_at,updated_at,track_id) VALUES (?,?,?,0,'launch','0','0',?)",
+      )
+      .run(id, seed.projectId, id, track.id);
+    api.sqlite
+      .prepare(
+        "INSERT INTO usage_run_models(run_id,observed_model,model_evidence,input) VALUES (?,'model','request',30)",
+      )
+      .run(id);
+    expect((await remove(track, true)).json()).toMatchObject({ outcome: 'removed' });
+    expect(api.sqlite.prepare('SELECT id FROM sessions WHERE id=?').get(id)).toBeUndefined();
+    expect(
+      api.sqlite
+        .prepare(
+          'SELECT capture_state,limitations,input FROM usage_runs JOIN usage_run_models ON run_id=id WHERE session_id=?',
+        )
+        .get(id),
+    ).toEqual({ capture_state: 'partial', limitations: '["source_gone_at_cleanup"]', input: 30 });
+  });
+
   it('returns protected files and restores active status when a merge starts after preflight', async () => {
     const track = await create();
     const id = runningSession(track.ownerAgentId!, 'track-runtime');
@@ -1174,29 +1268,44 @@ describe('Tracks lifecycle over HTTP', () => {
     expect((await api.storage.getTrack(track.id)).status).toBe('active');
   });
 
-  it.each([false, true])('refuses detached checkout preflight with discard=%s', async (discard) => {
-    const track = await create();
-    const sessionId = runningSession(track.ownerAgentId!, 'detached-track-runtime');
-    const state = await git.inspectTrackCheckout(seed.projectId, track.id);
-    git.inspectTrackCheckout.mockResolvedValueOnce({
-      ...state,
-      status: 'wrong_branch',
-      currentBranch: null,
-    });
+  it.each([
+    { problem: 'detached', discard: false },
+    { problem: 'detached', discard: true },
+    { problem: 'locked', discard: false },
+    { problem: 'locked', discard: true },
+  ])(
+    'refuses a $problem checkout preflight with discard=$discard',
+    async ({ problem, discard }) => {
+      const track = await create();
+      const sessionId = runningSession(track.ownerAgentId!, `${problem}-track-runtime`);
+      const state = await git.inspectTrackCheckout(seed.projectId, track.id);
+      git.inspectTrackCheckout.mockResolvedValueOnce({
+        ...state,
+        ...(problem === 'locked'
+          ? { locked: true }
+          : { status: 'wrong_branch' as const, currentBranch: null }),
+      });
 
-    const refused = await remove(track, discard);
-    expect(refused.statusCode).toBe(409);
-    expect(refused.json()).toMatchObject({
-      code: 'WORKTREE_WRONG_BRANCH',
-      details: { expectedBranch: track.branch, currentBranch: null },
-    });
-    expect(api.sqlite.prepare('SELECT status FROM sessions WHERE id = ?').get(sessionId)).toEqual({
-      status: 'running',
-    });
-    expect(api.app.get(TerminalIOService).destroyExpectedSession).not.toHaveBeenCalled();
-    expect(git.removeTrackCheckout).not.toHaveBeenCalled();
-    expect((await api.storage.getTrack(track.id)).status).toBe('active');
-  });
+      const refused = await remove(track, discard);
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toMatchObject(
+        problem === 'locked'
+          ? { code: 'WORKTREE_STATE_UNKNOWN', details: { path: state.path } }
+          : {
+              code: 'WORKTREE_WRONG_BRANCH',
+              details: { expectedBranch: track.branch, currentBranch: null },
+            },
+      );
+      expect(api.sqlite.prepare('SELECT status FROM sessions WHERE id = ?').get(sessionId)).toEqual(
+        {
+          status: 'running',
+        },
+      );
+      expect(api.app.get(TerminalIOService).destroyExpectedSession).not.toHaveBeenCalled();
+      expect(git.removeTrackCheckout).not.toHaveBeenCalled();
+      expect((await api.storage.getTrack(track.id)).status).toBe('active');
+    },
+  );
 
   it('retries teardown after removing the checkout and keeps Main and the detached epics', async () => {
     const track = await create();
@@ -1274,6 +1383,91 @@ describe('Tracks lifecycle over HTTP', () => {
     const wrong = await post(track, 'restore', { projectId: randomUUID() });
     expect(wrong.statusCode).toBe(403);
     expect(wrong.json()).toMatchObject({ details: { code: 'PROJECT_MISMATCH' } });
+  });
+
+  it('journals each step of the track lifecycle once, in commit order', async () => {
+    const { projectId, peerEpicId } = seed;
+    const journal = api.app.get(ProjectChangeJournal);
+    const lead = await api.storage.getAgent(seed.leadAgentId);
+    await api.storage.createAgent({
+      projectId,
+      name: 'Third',
+      profileId: lead.profileId,
+      providerConfigId: lead.providerConfigId,
+    });
+    const { generation, head } = journal.readAfter(projectId, null, 0);
+    const track = await create();
+    const copies = (await api.storage.listAgents(projectId, { trackId: track.id })).items;
+    const teams = (await api.app.get(TeamsStore).listTeams(projectId, { trackId: track.id })).items;
+    expect(copies).toHaveLength(3);
+    expect(teams).toHaveLength(1);
+    const announced = broadcastEvent.mock.calls.map(([, name]) => name as string);
+    expect(announced.filter((name) => name.endsWith('.created'))).toEqual([
+      ...copies.map(() => 'agent.created'),
+      'track.created',
+    ]);
+    expect((await post(track, 'restore')).statusCode).toBe(200);
+    await api.app.get(EpicsService).transferEpicGroup({
+      parentId: peerEpicId,
+      targetTrackId: track.id,
+      updates: [{ id: peerEpicId, version: 1, agentId: track.ownerAgentId }],
+    });
+    await api.storage.createReview(
+      createReviewInput(projectId, { trackId: track.id, status: 'pending' }),
+    );
+    const merged = await post(track, 'merge', { expectedHead: trackSha, removeAfterMerge: true });
+    expect(merged.json()).toMatchObject({ removal: { outcome: 'removed' } });
+
+    // The assignment starts the agent, which has no real checkout here. That start fails, which
+    // the session and message entries report.
+    const entries = journal
+      .readAfter(projectId, generation, head)
+      .entries.filter(({ kind }) => kind !== 'session' && kind !== 'message')
+      .map(({ seq: _seq, at: _at, ...entry }) => entry);
+    const step = { kind: 'track', ref: track.id, trackId: track.id };
+    const rosterEntry = (kind: string, { id }: { id: string }) => ({
+      kind,
+      code: 'created',
+      ref: id,
+      trackId: track.id,
+    });
+    expect(entries).toEqual([
+      { ...step, code: 'created' },
+      ...copies.map((copy) => rosterEntry('agent', copy)),
+      ...teams.map((team) => rosterEntry('team', team)),
+      {
+        kind: 'owner',
+        code: 'changed',
+        ref: track.id,
+        trackId: track.id,
+        changes: { owner: { before: null, after: track.ownerAgentId } },
+      },
+      { ...step, code: 'updated', reason: 'restored' },
+      {
+        kind: 'epic',
+        code: 'updated',
+        ref: peerEpicId,
+        trackId: track.id,
+        changes: {
+          assignee: { before: null, after: track.ownerAgentId },
+          track: { before: null, after: track.id },
+        },
+      },
+      { ...step, code: 'updated', reason: 'merged' },
+      {
+        ...step,
+        code: 'updated',
+        reason: 'status',
+        changes: { status: { before: 'active', after: 'removing' } },
+      },
+      {
+        ...step,
+        code: 'board_and_roster_invalidated',
+        trackId: null,
+        counters: { epics: 1, agents: 3, reviews: 1 },
+      },
+      { ...step, code: 'removed' },
+    ]);
   });
 
   it('retries setup when a previous Restore registered the checkout before failing', async () => {

@@ -11,6 +11,12 @@ import {
 import * as hostApiKey from '../../remotes/host-api-key';
 import { SessionStepStore } from '../../sessions/services/session-step.store';
 import { SessionsService } from '../../sessions/services/sessions.service';
+import {
+  PROVIDER_USAGE_CHECKERS,
+  type ProviderUsageCheckResult,
+} from '../../provider-usage/provider-usage.types';
+import { ProviderUsageAccountsService } from '../../provider-usage/services/provider-usage-accounts.service';
+import { ProviderUsageService } from '../../provider-usage/services/provider-usage.service';
 import { SettingsService } from '../../settings/services/settings.service';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { STORAGE_SERVICE, type StorageService } from '../../storage/interfaces/storage.interface';
@@ -36,13 +42,17 @@ describe('ProjectProgressService', () => {
   let module: TestingModule;
   let storage: StorageService;
   let progress: ProjectProgressService;
+  let checkUsage: jest.Mock<Promise<ProviderUsageCheckResult>, []>;
   let claimed: jest.SpiedFunction<typeof hostApiKey.isClaimedHost>;
 
   beforeEach(async () => {
     const database = createTestDatabase();
     sqlite = database.sqlite;
     claimed = jest.spyOn(hostApiKey, 'isClaimedHost').mockReturnValue(false);
+    checkUsage = jest.fn();
     module = await Test.createTestingModule({ imports: [ProjectsModule] })
+      .overrideProvider(PROVIDER_USAGE_CHECKERS)
+      .useValue([{ kind: 'codex', check: checkUsage }])
       .overrideProvider(DB_CONNECTION)
       .useValue(database.db)
       .overrideProvider(ProcessExecutor)
@@ -128,6 +138,7 @@ describe('ProjectProgressService', () => {
       admit: () => undefined,
     });
     records.markBusy(sessionId, startedAt);
+    module.get(TerminalSessionRegistry, { strict: false }).create(sessionId, agentId);
     return sessionId;
   }
 
@@ -480,6 +491,21 @@ describe('ProjectProgressService', () => {
       questions: 1,
       oldestQuestionAgeMs: age,
       vaultRequests: 0,
+      items: [
+        {
+          requestId: questions.getOpenQuestion(sessionId)!.requestId,
+          revision: 1,
+          agentId: agent.id,
+          sessionId,
+          kind: 'question',
+          source: 'native',
+          provider: 'claude',
+          subagent: false,
+          uncertain: false,
+          ageMs: age,
+          answerBy: 'terminal',
+        },
+      ],
     });
 
     const other = await createProject('Other local project');
@@ -500,6 +526,14 @@ describe('ProjectProgressService', () => {
     });
     expect(presence.mock.calls).toEqual([[]]);
 
+    const open = questions.getOpenQuestion(sessionId)!;
+    questions.setHook(open, 'waiting');
+    questions.setHook(open, 'lost');
+    expect((await progress.getProgress(project.id)).waitingOnUser).toMatchObject({
+      questions: 1,
+      uncertain: 1,
+      items: [{ uncertain: true, answerBy: 'terminal' }],
+    });
     questions.clearBySession(sessionId);
     expect((await progress.getProgress(project.id)).waitingOnUser).toMatchObject({
       questions: 0,
@@ -566,6 +600,146 @@ describe('ProjectProgressService', () => {
       });
     },
   );
+
+  it('names the enabled agents of the project, Main and tracks, whose account is at its limit', async () => {
+    const project = await createProject('Limited');
+    const other = await createProject('Same account');
+    const config = await createAgentConfig(project.id, 'codex');
+    const { providerId } = await storage.getProfileProviderConfig(config.providerConfigId);
+    await storage.updateProvider(providerId, { binPath: '/usr/bin/codex' });
+    const { id: claudeId } = await storage.createProvider({ name: 'claude' });
+    const { id: claudeConfigId } = await storage.createProfileProviderConfig({
+      profileId: config.profileId,
+      providerId: claudeId,
+      name: 'claude',
+      options: null,
+      env: null,
+    });
+    const track = await storage.createTrack(createTrackInput(project.id));
+    const { id: otherProfileId } = await storage.createAgentProfile({
+      projectId: other.id,
+      name: 'Coder',
+    });
+    const { id: otherConfigId } = await storage.createProfileProviderConfig({
+      profileId: otherProfileId,
+      providerId,
+      name: 'Default',
+      options: null,
+      env: null,
+    });
+    const agents = await storage.runInSyncTransaction(() => {
+      const create = (name: string, extra: { trackId?: string; providerConfigId?: string } = {}) =>
+        storage.createAgentInTransaction({ ...config, ...extra, name });
+      const main = Array.from({ length: 21 }, (_, index) => create(`Main ${index}`));
+      const copy = create('Copy', { trackId: track.id });
+      const disabled = create('Disabled');
+      create('Other provider', { providerConfigId: claudeConfigId });
+      storage.createAgentInTransaction({
+        projectId: other.id,
+        profileId: otherProfileId,
+        providerConfigId: otherConfigId,
+        name: 'Foreign',
+      });
+      return { enabled: [...main, copy].map(({ id }) => id), disabled };
+    });
+    sqlite.prepare('UPDATE agents SET disabled = 1 WHERE id = ?').run(agents.disabled.id);
+
+    const listAgents = jest.spyOn(storage, 'listAgents');
+    const readConfig = jest.spyOn(module.get(SettingsService), 'getProviderUsageConfig');
+    const quiet = await progress.getProgress(project.id);
+    expect(quiet).not.toHaveProperty('providerLimits');
+    expect(listAgents).not.toHaveBeenCalled();
+    expect(readConfig).not.toHaveBeenCalled();
+
+    checkUsage.mockResolvedValue({
+      kind: 'ok',
+      windows: [
+        { id: 'weekly', label: 'Weekly limit', kind: 'weekly', usedPercent: 93, resetsAt: null },
+      ],
+      extras: [],
+      plan: null,
+      source: 'cli',
+    });
+    const resolved = await module
+      .get(ProviderUsageAccountsService, { strict: false })
+      .resolveForAgent(agents.enabled[0]);
+    await module.get(ProviderUsageService, { strict: false }).requestCheck(resolved!);
+
+    const { providerLimits, ...rest } = await progress.getProgress(project.id);
+    expect({ ...rest, asOf: quiet.asOf }).toEqual(quiet);
+    expect(providerLimits?.accounts).toMatchObject([
+      {
+        provider: 'codex',
+        agentCount: 22,
+        windows: [{ state: 'near_limit', remainingPercent: 7 }],
+      },
+    ]);
+    const { agentIds } = providerLimits!.accounts[0];
+    expect(agentIds).toHaveLength(20);
+    expect(agents.enabled).toEqual(expect.arrayContaining(agentIds));
+    expect((await progress.getProgress(other.id)).providerLimits?.accounts[0].agentCount).toBe(1);
+    expect(checkUsage).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers without an agent whose account cannot be resolved, and leaves an idle agent idle', async () => {
+    const project = await createProject('Replaced profile');
+    const config = await createAgentConfig(project.id, 'codex');
+    const { providerId } = await storage.getProfileProviderConfig(config.providerConfigId);
+    await storage.updateProvider(providerId, { binPath: '/usr/bin/codex' });
+    const agent = await storage.createAgent({ ...config, name: 'Coder' });
+    const { id: brokenProfileId } = await storage.createAgentProfile({
+      projectId: project.id,
+      name: 'Broken',
+    });
+    const { id: brokenConfigId } = await storage.createProfileProviderConfig({
+      profileId: brokenProfileId,
+      providerId,
+      name: 'Default',
+      options: null,
+      env: null,
+    });
+    await storage.createAgent({
+      projectId: project.id,
+      profileId: brokenProfileId,
+      providerConfigId: brokenConfigId,
+      name: 'Broken',
+    });
+    const startedAt = new Date().toISOString();
+    module.get(SessionRowStore).markIdle(await startSession(agent.id, startedAt), startedAt);
+    const usage = module.get(ProviderUsageService, { strict: false });
+    const resolved = await module
+      .get(ProviderUsageAccountsService, { strict: false })
+      .resolveForAgent(agent.id);
+    const check = async (usedPercent: number) => {
+      const window = { id: 'weekly', label: 'Weekly limit', kind: 'weekly' as const };
+      checkUsage.mockResolvedValueOnce({
+        kind: 'ok',
+        windows: [{ ...window, usedPercent, resetsAt: null }],
+        extras: [],
+        plan: null,
+        source: 'cli',
+      });
+      await usage.requestCheck(resolved!);
+      return progress.getProgress(project.id);
+    };
+    const read = storage.listProfileProviderConfigsByProfile.bind(storage);
+    jest
+      .spyOn(storage, 'listProfileProviderConfigsByProfile')
+      .mockImplementation((id) =>
+        id === brokenProfileId ? Promise.reject(new Error('replaced')) : read(id),
+      );
+
+    const limited = await check(100);
+    expect(limited.providerLimits?.accounts).toMatchObject([
+      { agentIds: [agent.id], agentCount: 1 },
+    ]);
+    const cleared = await check(3);
+    expect(cleared).not.toHaveProperty('providerLimits');
+    expect(cleared.agents).toEqual(limited.agents);
+    expect(cleared.agents).toContainEqual(
+      expect.objectContaining({ id: agent.id, online: true, turnActivityState: 'idle' }),
+    );
+  });
 
   it('returns the original guide content from the first tagged import row even in the same millisecond', async () => {
     const project = await createProject('Guide');

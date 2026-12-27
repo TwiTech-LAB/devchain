@@ -1,5 +1,5 @@
 import type { PeerCertificate } from 'node:tls';
-import { Agent, fetch as undiciFetch } from 'undici';
+import { Agent, Dispatcher, fetch as undiciFetch } from 'undici';
 import { ConflictError } from '../../../common/errors/error-types';
 import { certificateFingerprint, fingerprintHex } from '../../../common/tls/certificate';
 import type { Remote } from '../../storage/models/domain.models';
@@ -74,7 +74,25 @@ function agentFor(certificatePem: string): Agent {
   return agent;
 }
 
-export type RemoteFetchInit = Omit<RequestInit, 'redirect' | 'dispatcher'> & { duplex?: 'half' };
+/** `fetch` has no option for the header limit, so this sets it on the way to the shared agent. */
+class HeadersTimeoutDispatcher extends Dispatcher {
+  constructor(
+    private readonly agent: Agent,
+    private readonly headersTimeout: number,
+  ) {
+    super();
+  }
+
+  dispatch(options: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandlers): boolean {
+    return this.agent.dispatch({ ...options, headersTimeout: this.headersTimeout }, handler);
+  }
+}
+
+export type RemoteFetchInit = Omit<RequestInit, 'redirect' | 'dispatcher'> & {
+  duplex?: 'half';
+  /** Replaces undici's 300 s wait for response headers, for this call only. */
+  headersTimeoutMs?: number;
+};
 
 /**
  * `fetch` to a VM over HTTPS pinned to `certificatePem`. The TLS handshake,
@@ -83,16 +101,20 @@ export type RemoteFetchInit = Omit<RequestInit, 'redirect' | 'dispatcher'> & { d
  */
 export async function remoteFetch(
   url: string,
-  init: RemoteFetchInit,
+  { headersTimeoutMs, ...init }: RemoteFetchInit,
   certificatePem: string,
 ): Promise<Response> {
   if (new URL(url).protocol !== 'https:') {
     throw new TypeError('A VM is reached over https only');
   }
+  const agent = agentFor(certificatePem);
   const response = await undiciFetch(url, {
     ...(init as Parameters<typeof undiciFetch>[1]),
     redirect: 'error',
-    dispatcher: agentFor(certificatePem),
+    dispatcher:
+      headersTimeoutMs === undefined
+        ? agent
+        : new HeadersTimeoutDispatcher(agent, headersTimeoutMs),
   });
   return response as unknown as Response;
 }

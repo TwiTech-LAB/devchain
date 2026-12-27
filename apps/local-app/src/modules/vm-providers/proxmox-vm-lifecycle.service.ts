@@ -7,13 +7,14 @@ import {
   type ProxmoxTarget,
   type ProxmoxVmConfig,
 } from '@devchain/proxmox-client';
-import { ConflictError } from '../../common/errors/error-types';
+import { ConflictError, NotFoundError } from '../../common/errors/error-types';
 import { normalizeCertificate } from '../../common/tls/certificate';
 import { STORAGE_SERVICE, type RemoteStorage } from '../storage/interfaces/storage.interface';
 import type { VmProviderConnection, VmSpec } from '../storage/models/domain.models';
 import { isSupportedHostImage } from '../remotes/host-image';
 import { HOST_CERTIFICATE_PATH } from '../remotes/host-install/host-install-block';
 import { isInPool, proxmoxTarget, vmTags } from './proxmox-vm.provider';
+import type { SaveVmDestroyRequest } from './vm-provider.port';
 import { VmProvidersService } from './vm-providers.service';
 
 const TASK_TIMEOUT_MS = 20 * 60_000;
@@ -355,22 +356,36 @@ export class ProxmoxVmLifecycleService {
     return config.description === `devchain-operation-id=${operationId}`;
   }
 
+  /**
+   * Deletes the clone that `operationId` created; a missing VM is already done. `requests.settle`
+   * throws while the outcome of an earlier stop or delete of this clone is unknown.
+   */
   async destroyCreated(
     connectionId: string,
     vmid: number,
     name: string,
     operationId: string,
+    requests: { settle: () => Promise<void>; save: SaveVmDestroyRequest },
   ): Promise<void> {
     const { connection, target } = await this.session(connectionId);
-    const vm = await this.findVmid(target, connection.node, vmid);
-    if (!vm) return;
-    const config = await this.client.getVmConfig(target, connection.node, vmid);
-    if (vm.name !== name || config.description !== `devchain-operation-id=${operationId}`) {
-      throw new ConflictError(
-        "The cancellation guard refused a VM that is not this operation's clone.",
-      );
-    }
-    await (await this.providers.forConnection(connectionId)).destroyOwnedVmid(vmid);
+    const isPresent = async () => {
+      const vm = await this.findVmid(target, connection.node, vmid);
+      if (!vm) return false;
+      const config = await this.client.getVmConfig(target, connection.node, vmid);
+      if (vm.name !== name || config.description !== `devchain-operation-id=${operationId}`) {
+        throw new ConflictError(
+          "The cancellation guard refused a VM that is not this operation's clone.",
+        );
+      }
+      return true;
+    };
+    if (!(await isPresent())) return;
+    await requests.settle();
+    if (!(await isPresent())) return;
+    const provider = await this.providers.forConnection(connectionId);
+    await provider.destroyOwnedVmid(vmid, requests.save, async () => {
+      if (!(await isPresent())) throw new NotFoundError('VM', String(vmid));
+    });
   }
 
   private async findTemplate(

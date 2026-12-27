@@ -16,7 +16,7 @@ jest.mock('../../../common/logging/logger', () => ({
 
 // Must import parser after mock is set up (jest.mock is hoisted but this makes intent clear)
 /* eslint-disable @typescript-eslint/no-require-imports */
-const { parseClaudeJsonl } =
+const { parseClaudeJsonl, extractClaudeUsage } =
   require('./claude-jsonl.parser') as typeof import('./claude-jsonl.parser');
 /* eslint-enable @typescript-eslint/no-require-imports */
 
@@ -564,6 +564,51 @@ describe('ClaudeJsonlParser', () => {
       }
     });
 
+    it('folds the displayed count over the main conversation when an inline child splits the turn', async () => {
+      const taskResult = {
+        ...toolResultUserEntry,
+        uuid: 'task-result',
+        timestamp: '2026-01-01T10:00:21.000Z',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'task-1', content: 'ok' }],
+        },
+      };
+      const continuation = {
+        ...assistantEntry,
+        uuid: 'asst-after-task',
+        timestamp: '2026-01-01T10:00:22.000Z',
+      };
+      const mainOnly = writeTempJsonl([userEntry, taskToolEntry, taskResult, continuation]);
+      const filePath = writeTempJsonl([
+        userEntry,
+        taskToolEntry,
+        sidechainEntry,
+        taskResult,
+        continuation,
+      ]);
+      try {
+        const own = await parseClaudeJsonl(mainOnly);
+        const result = await parseClaudeJsonl(filePath);
+        expect(own.metrics.messageCount).toBe(2);
+        expect(result.messages.map((m) => [m.role, m.isSidechain])).toEqual([
+          ['user', false],
+          ['assistant', false],
+          ['assistant', true],
+          ['user', false],
+          ['assistant', false],
+        ]);
+        expect(result.metrics).toEqual({
+          ...own.metrics,
+          messageCount: 5,
+          mainThreadMessageCount: 2,
+        });
+      } finally {
+        cleanup(mainOnly);
+        cleanup(filePath);
+      }
+    });
+
     it('over-merge guard: a compact summary between assistants starts a NEW turn', async () => {
       // toolUseAssistantEntry (tool_use, would otherwise allow a continuation fold) → compact
       // summary (user) → postCompactionAssistant. The compact summary nulls the fold target.
@@ -802,8 +847,12 @@ describe('ClaudeJsonlParser', () => {
   });
 
   describe('model identification', () => {
-    it('should track multiple models when different models used', async () => {
-      const filePath = writeTempJsonl([userEntry, assistantEntry, sidechainEntry]);
+    it('tracks multiple models used on the main thread', async () => {
+      const filePath = writeTempJsonl([
+        userEntry,
+        assistantEntry,
+        { ...sidechainEntry, isSidechain: false },
+      ]);
       try {
         const result = await parseClaudeJsonl(filePath);
         expect(result.metrics.modelsUsed).toBeDefined();
@@ -969,6 +1018,44 @@ describe('ClaudeJsonlParser', () => {
       }
     });
   });
+
+  // The summary recovers what it can; a usage read that skipped the torn record would undercount.
+  it.each([
+    ['without a line end', ''],
+    ['with a line end', '\n'],
+  ])(
+    'summarizes a file whose last record is torn %s and fails its usage read',
+    async (_name, end) => {
+      const last = JSON.stringify({
+        ...assistantEntry,
+        uuid: 'asst-2',
+        message: { ...assistantEntry.message, id: 'm2' },
+      });
+      const raw =
+        [userEntry, { ...assistantEntry, message: { ...assistantEntry.message, id: 'm1' } }]
+          .map((entry) => JSON.stringify(entry) + '\n')
+          .join('') +
+        last.slice(0, last.length / 2) +
+        end;
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-test-'));
+      const filePath = path.join(dir, 'test.jsonl');
+      fs.writeFileSync(filePath, raw, 'utf8');
+      try {
+        const result = await parseClaudeJsonl(filePath);
+        expect(result.messages).toHaveLength(2);
+        expect(result.metrics.inputTokens).toBe(100);
+        expect(extractClaudeUsage(raw)).toMatchObject({ ok: false, models: [] });
+        expect(
+          extractClaudeUsage(raw.slice(0, raw.length - last.length / 2 - end.length)),
+        ).toMatchObject({
+          ok: true,
+          models: [{ input: 100 }],
+        });
+      } finally {
+        cleanup(filePath);
+      }
+    },
+  );
 
   describe('incremental parsing', () => {
     it('should parse from byte offset', async () => {

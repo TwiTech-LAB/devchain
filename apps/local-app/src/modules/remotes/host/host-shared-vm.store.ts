@@ -4,6 +4,7 @@ import type Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { z } from 'zod';
 import { AppError, IOError } from '../../../common/errors/error-types';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
 import { TransactionRunner } from '../../storage/db/transaction-runner';
@@ -22,7 +23,10 @@ export class HostSharedVmStore {
   private readonly sqlite: Database.Database;
   private readonly transactions: TransactionRunner;
 
-  constructor(@Inject(DB_CONNECTION) db: BetterSQLite3Database) {
+  constructor(
+    @Inject(DB_CONNECTION) db: BetterSQLite3Database,
+    private readonly journal: ProjectChangeJournal,
+  ) {
     this.sqlite = getRawSqliteClient(db);
     this.transactions = new TransactionRunner(this.sqlite);
   }
@@ -64,6 +68,7 @@ export class HostSharedVmStore {
     await this.transactions.runImmediateQueued(() => {
       writeAbandonedProjects(this.sqlite, [...readAbandonedProjects(this.sqlite), projectId]);
     });
+    this.journal.replaceGeneration(projectId, 'owner_changed');
   }
 
   notices(): SharedVmNotice[] {

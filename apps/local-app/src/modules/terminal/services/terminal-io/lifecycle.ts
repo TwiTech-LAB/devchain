@@ -1,7 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { processIdsEnv } from '../../../../common/process-ids-env';
-import { TimeoutError } from '../../../../common/errors/error-types';
 import type { ExecutorResult, ProcessExecutor } from '../process-executor/process-executor.port';
-import type { SessionTarget, CreateSessionOptions, ExpectedSessionDestroyResult } from './types';
+import { TTY_COMMAND_TIMEOUT_MS } from './tmux-control-client';
+import type {
+  SessionTarget,
+  SessionPresence,
+  CreateSessionOptions,
+  ExpectedSessionDestroyResult,
+} from './types';
 
 const STRICT_HEX_RE = /^#[0-9a-fA-F]{6}$/;
 
@@ -27,6 +33,41 @@ function assertTmuxOptionApplied(
   throw new Error(`Failed to apply tmux ${optionName} for session "${target.name}": ${reason}`);
 }
 
+/**
+ * Reads the user's global `history-limit`, or null without a clear answer. When no server runs,
+ * a helper session starts one and keeps it alive for the next command: a server without a session
+ * ends itself. The helper ends by itself.
+ */
+async function readGlobalHistoryLimit(
+  executor: ProcessExecutor,
+  name: string,
+  env: CreateSessionOptions['env'],
+): Promise<number | null> {
+  const read = ['show-options', '-gv', 'history-limit'];
+  const run = (argv: string[]) =>
+    executor.run({
+      argv: ['tmux', ...argv],
+      mode: 'pipe',
+      env,
+      timeout: TTY_COMMAND_TIMEOUT_MS,
+    });
+  try {
+    let result = await run(read);
+    if (isAuthoritativeMissingTmuxResponse(result, { name })) {
+      const helper = `history-limit-${randomUUID()}`;
+      result = await run(['new-session', '-d', '-s', helper, 'sleep', '5', ';', ...read]);
+    }
+    const value = result.success ? /^\d+$/.exec(result.stdout.trim()) : null;
+    return value && Number(value[0]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * With `historyLimit`, only one call may run at a time in this process: the call changes the
+ * global `history-limit` for a moment.
+ */
 export async function createSession(
   executor: ProcessExecutor,
   name: string,
@@ -41,12 +82,30 @@ export async function createSession(
   ]);
   // Without a caller env, tmux inherits this process's env unvalidated, as before the ids existed.
   const env = options.env ? { ...options.env, ...idsEnv } : undefined;
-  const newSession = (envArgs: string[]) =>
-    executor.run({
-      argv: ['tmux', 'new-session', '-d', '-s', name, '-c', options.cwd, ...envArgs, ...command],
+  const { historyLimit } = options;
+  const userLimit =
+    historyLimit === undefined ? null : await readGlobalHistoryLimit(executor, name, env);
+  const raisesLimit = historyLimit !== undefined && userLimit !== null && userLimit < historyLimit;
+  const setLimit = (lines: number) => ['set-option', '-g', 'history-limit', String(lines)];
+  const newSession = async (envArgs: string[]) => {
+    const create = ['new-session', '-d', '-s', name, '-c', options.cwd, ...envArgs, ...command];
+    if (!raisesLimit) return executor.run({ argv: ['tmux', ...create], mode: 'pipe', env });
+
+    // tmux reads the global limit only when it makes a pane. The server runs one chain without
+    // another command between, so no other client sees the raised value.
+    const result = await executor.run({
+      argv: ['tmux', ...setLimit(historyLimit), ';', ...create, ';', ...setLimit(userLimit)],
       mode: 'pipe',
       env,
     });
+    if (!result.success) {
+      // tmux skips the rest of a chain after an error.
+      await executor
+        .run({ argv: ['tmux', ...setLimit(userLimit)], mode: 'pipe', env })
+        .catch(() => undefined);
+    }
+    return result;
+  };
   let createResult = await newSession(sessionEnvArgs);
   // tmux before 3.2 has no `new-session -e`; such a session gets the ids only from a caller env.
   if (
@@ -75,6 +134,29 @@ export async function createSession(
   });
 
   return { name };
+}
+
+/**
+ * For several waiting lines, tmux sends one "scroll by n lines" command (`ESC[<n>S`, terminfo
+ * `indn`), and xterm.js deletes the rows that leave the screen with it. Without this capability
+ * tmux sends line breaks, and xterm.js keeps the rows in its scrollback. The fixed index makes a
+ * repeat harmless and leaves the overrides of the user as they are.
+ */
+const KEEP_SCROLLED_LINES = ['terminal-overrides[900]', 'xterm-256color:indn@'];
+
+/**
+ * tmux reads this server option when a client attaches, so run it before each attach. Never chain
+ * it with the attach: after an error, tmux skips the rest of a chain.
+ */
+export async function keepScrolledLines(executor: ProcessExecutor): Promise<void> {
+  const result = await executor.run({
+    argv: ['tmux', 'set-option', '-s', ...KEEP_SCROLLED_LINES],
+    mode: 'pipe',
+    timeout: TTY_COMMAND_TIMEOUT_MS,
+  });
+  if (!result.success) {
+    throw new Error(result.timedOut ? 'tmux timed out' : result.stderr || 'tmux failed');
+  }
 }
 
 export async function destroySession(
@@ -141,6 +223,8 @@ export function isAuthoritativeMissingTmuxResponse(
   // Accept one exact diagnostic, without swallowing extra output.
   const stderr = result.stderr.replace(/\n$/, '');
   return (
+    // The server runs but holds no session at all (`exit-empty off`).
+    stderr === 'no current target' ||
     stderr === `can't find session: ${target.name}` ||
     stderr === `can't find session ${target.name}` ||
     /^no server running on \S+$/.test(stderr) ||
@@ -170,21 +254,28 @@ export async function listSessions(executor: ProcessExecutor): Promise<SessionTa
     .map((name) => ({ name }));
 }
 
-export async function sessionExists(
+export async function checkSession(
   executor: ProcessExecutor,
   target: SessionTarget,
   signal?: AbortSignal,
-): Promise<boolean> {
-  const result = await executor.run({
-    argv: ['tmux', 'has-session', '-t', `=${target.name}`],
-    mode: 'pipe',
-    signal,
-  });
+): Promise<SessionPresence> {
+  let result: ExecutorResult | undefined;
+  try {
+    result = await executor.run({
+      argv: ['tmux', 'has-session', '-t', `=${target.name}`],
+      mode: 'pipe',
+      timeout: TTY_COMMAND_TIMEOUT_MS,
+      signal,
+    });
+  } catch {
+    // A check that did not run says nothing about the session.
+  }
 
-  // Callers can retire a session on false. An interrupted probe has no answer.
   signal?.throwIfAborted();
-  if (result.timedOut) throw new TimeoutError('tmux session liveness check timed out');
-  return result.success;
+  if (!result) return 'unknown';
+  if (result.success && result.exitCode === 0 && !result.timedOut && !result.truncated)
+    return 'alive';
+  return isAuthoritativeMissingTmuxResponse(result, target) ? 'gone' : 'unknown';
 }
 
 // A false TTY result authorizes durable retirement and provider cleanup.

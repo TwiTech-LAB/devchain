@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { WsEnvelope } from '@/ui/lib/socket';
+import { epicQueryKeys } from '@/ui/lib/epics';
 import { epicRelationQueryKeys } from '@/ui/lib/epic-relations';
 import { epicTimeQueryKeys } from '@/ui/lib/epic-time';
 import {
@@ -18,6 +19,7 @@ export function createEpicRelationsInvalidationRegistry(
     { kind: 'invalidate', queryKey: epicRelationQueryKeys.detailRoot() },
     { kind: 'invalidate', queryKey: epicRelationQueryKeys.candidateRoot() },
     { kind: 'invalidate', queryKey: epicRelationQueryKeys.batchRoot() },
+    { kind: 'invalidate', queryKey: [...epicQueryKeys.root] },
     // A route change reshapes related-time rollups, so the Epic-time
     // families ride the same invalidation.
     { kind: 'invalidate', queryKey: epicTimeQueryKeys.detailRoot() },

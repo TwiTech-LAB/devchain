@@ -1,3 +1,4 @@
+import { EPIC_KINDS } from '../../storage/models/domain.models';
 import { z } from 'zod';
 
 // Actor schema: who triggered this event (null if unknown/system)
@@ -5,6 +6,7 @@ const actorSchema = z
   .object({
     type: z.enum(['agent', 'guest']),
     id: z.string().min(1),
+    sessionId: z.string().min(1).optional(),
   })
   .nullable()
   .optional();
@@ -15,6 +17,9 @@ export const epicCreatedEvent = {
     epicId: z.string().min(1),
     projectId: z.string().min(1),
     trackId: z.string().min(1).nullable().optional(),
+    kind: z.enum(EPIC_KINDS).nullable().optional(),
+    remediatesEpicId: z.string().min(1).nullable().optional(),
+    remediatesTaskId: z.string().min(1).nullable().optional(),
     title: z.string().min(1),
     statusId: z.string().min(1).nullable(),
     agentId: z.string().min(1).nullable().optional(),

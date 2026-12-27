@@ -14,6 +14,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import { createRef } from 'react';
 import { Terminal } from '@xterm/xterm';
@@ -263,6 +264,8 @@ describe('ChatTerminal', () => {
       actions: notice === 'failed' ? ['retryNotice'] : [],
       result: { choiceId: 'yes', actionKey: input.actionKey, responder: 'User', text: 'Ship' },
     });
+    const refused = { refused: true } as unknown as LiveQuestion;
+    const missing = { missing: true } as unknown as LiveQuestion;
     function setup(questions: LiveQuestion[] = [initial], inline = false) {
       const socket = createMockSocket();
       currentAppSocket = socket as unknown as Socket;
@@ -273,33 +276,41 @@ describe('ChatTerminal', () => {
       }));
       const api = {
         questions,
+        operatorAnswers: undefined as LiveQuestion[] | undefined,
         actions: [] as QuestionAction[],
         list: jest.fn<Promise<LiveQuestion[]>, []>(),
         read: jest.fn<Promise<{ readAt: number }>, []>().mockResolvedValue({ readAt: 123 }),
         bound: jest.fn((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init)),
-        status: jest.fn<Promise<LiveQuestion>, []>(),
+        status: jest.fn<Promise<LiveQuestion>, [requestId: string]>(),
         post: jest.fn<Promise<LiveQuestion>, [QuestionAction]>(),
         reconnect: () => act(() => socket.trigger('connect')),
+        setProject: (id: string | null) => rerender(view(id)),
         socket,
       };
       api.list.mockImplementation(async () => api.questions);
       global.fetch = jest.fn(async (url: string, init?: RequestInit) => {
         const path = url.split('?')[0];
         let value: unknown;
-        if (path.endsWith('/questions')) value = { items: await api.list() };
+        if (path.endsWith('/questions'))
+          value = { items: await api.list(), operatorAnswers: api.operatorAnswers };
         else if (path.endsWith('/read')) value = await api.read();
         else if (path.endsWith('/action')) {
           const input = JSON.parse(String(init?.body)) as QuestionAction;
           api.actions.push(input);
           value = await api.post(input);
-        } else if (path.includes('/questions/')) value = await api.status();
-        else if (path.endsWith('/sessions')) value = sessions;
+          if (value === refused)
+            return { ok: false, status: 409, json: async () => ({ message: 'Question changed.' }) };
+        } else if (path.includes('/questions/')) {
+          value = await api.status(path.slice(path.lastIndexOf('/') + 1));
+          if (value === missing)
+            return { ok: false, status: 404, json: async () => ({ message: 'Not found.' }) };
+        } else if (path.endsWith('/sessions')) value = sessions;
         else if (path.endsWith('/settings')) value = { terminal: { inputMode: 'form' } };
         else value = { id: 'a', name: 'Coder', projectId: 'p', providerName: 'codex' };
         return { ok: true, json: async () => value };
       }) as jest.Mock;
       const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-      render(
+      const view = (projectId: string | null) => (
         <BackendContext.Provider
           value={{
             activeBackend: HOME_BACKEND,
@@ -314,7 +325,7 @@ describe('ChatTerminal', () => {
         >
           <QueryClientProvider client={client}>
             <TerminalWindowsProvider>
-              <TerminalQuestionsProvider projectId="p">
+              <TerminalQuestionsProvider projectId={projectId}>
                 {inline && <QuestionButton sessionId="session-a" />}
                 {inline && (
                   <InlineTerminalPanel sessionId="session-a" projectId="p" isWindowOpen={false} />
@@ -333,8 +344,9 @@ describe('ChatTerminal', () => {
               </TerminalQuestionsProvider>
             </TerminalWindowsProvider>
           </QueryClientProvider>
-        </BackendContext.Provider>,
+        </BackendContext.Provider>
       );
+      const { rerender } = render(view('p'));
       return api;
     }
     function holdNext<T, Args extends unknown[]>(request: jest.Mock<Promise<T>, Args>) {
@@ -361,6 +373,7 @@ describe('ChatTerminal', () => {
     });
     const first = { ...initial, userOnly: true, readAt: null };
     const second = { ...first, requestId: 'request-b', text: 'Again?' };
+    const third = { ...first, requestId: 'request-c', text: 'Third?' };
 
     // Component timers can hold focus and the network stable across precise interruption boundaries.
     it('restarts on a dialog, survives polling and retries a failed native read only on redisplay', async () => {
@@ -512,7 +525,7 @@ describe('ChatTerminal', () => {
       expect(screen.queryByLabelText('Agent question')).toBeNull();
     });
 
-    it.each(['fresh', 'draft', 'restored', 'remote', 'replacement', 'reopened', 'inline'])(
+    it.each(['fresh', 'draft', 'restored', 'remote', 'replacement', 'reopened', 'inline', 'away'])(
       'preserves all but a fresh untouched local popup (%s)',
       async (scenario) => {
         const api = setup([initial], scenario === 'inline');
@@ -556,8 +569,13 @@ describe('ChatTerminal', () => {
           api.reconnect();
           await screen.findByText('New run');
         }
+        if (scenario === 'away') {
+          api.setProject(null);
+          await waitFor(() => expect(screen.queryByText('Ship?')).toBeNull());
+        }
         await act(async () => finish(result));
-        await waitFor(() => expect(screen.queryByText('Ship?')).toBeNull());
+        if (scenario === 'remote') await screen.findByText('Already answered');
+        else await waitFor(() => expect(screen.queryByText('Ship?')).toBeNull());
         if (scenario === 'fresh')
           expect(screen.queryByPlaceholderText('Type command...')).toBeNull();
         else if (scenario === 'reopened')
@@ -616,9 +634,361 @@ describe('ChatTerminal', () => {
       api.questions = [];
       api.status.mockResolvedValue(accepted({ ...api.actions[0], actionKey: 'elsewhere' }));
       fireEvent.click(retry);
-      await waitFor(() => expect(screen.queryByText('Ship?')).toBeNull());
+      await screen.findByText('Already answered');
+      expect(screen.queryByText('Answer recorded')).toBeNull();
       expect(api.actions).toHaveLength(1);
       expect(screen.getByPlaceholderText('Type command...')).toBe(area);
+    });
+    const elsewhere = (result: Partial<NonNullable<LiveQuestion['result']>> = {}): LiveQuestion => {
+      const decided = accepted({ actionKey: 'elsewhere' } as QuestionAction);
+      return {
+        ...decided,
+        result: { ...decided.result!, ...result },
+        ...(result.responder === 'Operator' && {
+          operatorAnswer: { reference: 'ABC01234', basis: 'project', at: 1700000000000 },
+        }),
+      };
+    };
+    it.each([
+      { from: 'another device', result: { choiceId: 'no', text: 'Wait' } },
+      {
+        from: 'the Operator',
+        result: { responder: 'Operator' as const, choiceId: null, text: 'Hold on' },
+      },
+      { from: 'another device, with the same choice', result: {} },
+      { from: 'another device, with a long text', result: { text: 'Wait. '.repeat(1300) + 'End' } },
+    ])('shows the recorded answer when the server refuses this one ($from)', async ({ result }) => {
+      const api = setup();
+      const choice = await open();
+      const decided = elsewhere(result);
+      api.post.mockImplementationOnce(async () => {
+        api.questions = [];
+        if (decided.operatorAnswer) api.operatorAnswers = [decided];
+        api.status.mockResolvedValue(decided);
+        return refused;
+      });
+      fireEvent.click(choice);
+
+      const card = await screen.findByLabelText('Agent question');
+      await waitFor(() => expect(card).not.toBeInTheDocument());
+      const closed = screen.getByLabelText('Agent question');
+      const messages = within(closed)
+        .getAllByRole('status')
+        .map((el) => el.textContent);
+      expect(messages).toEqual([
+        '◆ Already answered',
+        ...(decided.operatorAnswer ? [expect.stringContaining('Answered by the operator')] : []),
+        `Recorded answer: ${decided.result!.text}`,
+      ]);
+      expect(within(closed).queryByRole('button', { name: /Ship|Retry/ })).toBeNull();
+      expect(api.actions).toHaveLength(1);
+      expect(screen.getByPlaceholderText('Type command...')).toBeVisible();
+
+      api.reconnect();
+      await waitFor(() => expect(api.list.mock.calls.length).toBeGreaterThan(2));
+      expect(closed).toBeVisible();
+      fireEvent.click(within(closed).getByLabelText('Dismiss question'));
+      api.reconnect();
+      expect(screen.queryByLabelText('Agent question')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Already answered' })).toBeNull();
+    });
+    // The local refusal and the polled receipt represent the same request until dismissal.
+    it('shows an operator refusal beside the next question and moves it to history on dismissal', async () => {
+      const api = setup([initial, second], true);
+      const decided = elsewhere({ responder: 'Operator', choiceId: null, text: 'Hold on' });
+      api.post.mockImplementationOnce(async () => {
+        api.questions = [second];
+        api.operatorAnswers = [decided];
+        api.status.mockResolvedValue(decided);
+        return refused;
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /Ship.*Recommended/ }));
+      expect(await screen.findByText('Recorded answer: Hold on')).toBeVisible();
+      expect(screen.getByText('Already answered')).toBeVisible();
+      expect(screen.getByText(second.text)).toBeVisible();
+      fireEvent.click(screen.getByLabelText('Dismiss message'));
+      expect(screen.queryByText('Recorded answer: Hold on')).toBeNull();
+      expect(screen.getByText(second.text)).toBeVisible();
+      api.questions = [];
+      api.reconnect();
+      const history = await screen.findByRole('button', { name: 'Operator answer' });
+      expect(screen.queryByLabelText('Agent question')).toBeNull();
+      fireEvent.click(history);
+      expect(screen.getByText('ABC01234')).toBeVisible();
+      expect(screen.getByText('Hold on')).toBeVisible();
+      expect(screen.queryByText('Already answered')).toBeNull();
+    });
+    it.each(['withdrawn', 'resolved'] as const)(
+      'says that the answer was not used when the question was %s',
+      async (state) => {
+        const api = setup();
+        const choice = await open();
+        api.post.mockImplementationOnce(async () => {
+          api.questions = [];
+          api.status.mockResolvedValue({ ...initial, revision: 2, state, actions: [] });
+          return refused;
+        });
+        fireEvent.click(choice);
+
+        expect(await screen.findByText('Your answer was not used.')).toHaveAttribute(
+          'role',
+          'status',
+        );
+        expect(screen.getByText('Question closed')).toBeVisible();
+        expect(screen.queryByText(/Recorded answer|Already answered/)).toBeNull();
+        expect(api.actions).toHaveLength(1);
+      },
+    );
+    it('claims nothing until the server returns the other decision', async () => {
+      const api = setup();
+      const choice = await open();
+      api.post.mockResolvedValueOnce(refused);
+      api.status.mockRejectedValueOnce(Error('offline'));
+      fireEvent.click(choice);
+      expect(await screen.findByRole('alert')).toHaveTextContent('Could not confirm. Retry');
+      expect(screen.queryByText(/Already answered|Question closed/)).toBeNull();
+
+      api.questions = [];
+      api.status.mockResolvedValue(elsewhere({ text: 'Wait' }));
+      api.reconnect();
+      expect(await screen.findByText('Recorded answer: Wait')).toBeVisible();
+      expect(api.actions).toHaveLength(1);
+    });
+    it('does not call an own answer another one after its notice was sent again elsewhere', async () => {
+      const api = setup();
+      api.post.mockImplementationOnce(async (input) => {
+        api.questions = [];
+        api.status.mockResolvedValue({ ...accepted(input), revision: 3 });
+        throw Error('lost');
+      });
+      fireEvent.click(await open());
+      await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+      expect(api.status).toHaveBeenCalled();
+      expect(api.actions).toHaveLength(1);
+    });
+    const refuseFirst = async (api: ReturnType<typeof setup>) => {
+      api.post.mockImplementationOnce(async () => {
+        api.questions = api.questions.filter((q) => q.requestId !== initial.requestId);
+        api.status.mockResolvedValue(elsewhere({ text: 'Wait' }));
+        return refused;
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /Ship.*Recommended/ }));
+      await screen.findByText('Recorded answer: Wait');
+    };
+    const messages = () =>
+      within(screen.getByLabelText('Agent question'))
+        .getAllByRole('status')
+        .map((el) => el.textContent);
+    const waitingFirst = ['◆ Needs you (1)', 'Already answeredShip?Recorded answer: Wait'];
+    const refusedCard = ['◆ Already answered', 'Recorded answer: Wait'];
+
+    it.each(['already open', 'a later arrival'])(
+      'puts the waiting question in front of a refused answer (%s)',
+      async (order) => {
+        const api = setup(order === 'already open' ? [initial, second] : [initial], true);
+        await refuseFirst(api);
+        if (order === 'a later arrival') {
+          expect(messages()).toEqual(refusedCard);
+          api.questions = [second];
+          api.reconnect();
+        }
+        const choice = await screen.findByRole('button', { name: /Ship.*Recommended/ });
+        expect(screen.getByText(second.text)).toBeVisible();
+        expect(messages()).toEqual(waitingFirst);
+        expect(screen.queryByLabelText('Next question')).toBeNull();
+
+        api.post.mockImplementationOnce(async (input) => {
+          api.questions = [];
+          return { ...accepted(input), requestId: second.requestId };
+        });
+        fireEvent.click(choice);
+        await waitFor(() => expect(messages()).toEqual(refusedCard));
+        expect(screen.queryByText(second.text)).toBeNull();
+        const sent = (global.fetch as jest.Mock).mock.calls
+          .map(([url]) => String(url))
+          .filter((url) => url.endsWith('/action'));
+        expect(sent).toEqual([
+          '/api/projects/p/questions/request-a/action',
+          '/api/projects/p/questions/request-b/action',
+        ]);
+      },
+    );
+    it('removes only the refusal message and keeps the card in focus', async () => {
+      const api = setup([initial, second], true);
+      await refuseFirst(api);
+      const message = screen.getByText('Recorded answer: Wait');
+      api.list.mockClear();
+      api.reconnect();
+      await waitFor(() => expect(api.list).toHaveBeenCalled());
+      expect(message).toBeInTheDocument();
+      fireEvent.click(screen.getByLabelText('Dismiss message'));
+      expect(messages()).toEqual(['◆ Needs you (1)']);
+      expect(screen.getByText(second.text)).toBeVisible();
+      expect(screen.getByLabelText('Agent question')).toHaveFocus();
+
+      api.questions = [];
+      api.reconnect();
+      await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+      expect(screen.queryByRole('button', { name: 'Already answered' })).toBeNull();
+    });
+    it.each(['Dismiss question', 'Discuss in terminal'])(
+      'returns to the waiting question and the refusal after %s',
+      async (control) => {
+        const api = setup([initial, second], true);
+        await refuseFirst(api);
+        fireEvent.click(screen.getByRole('button', { name: control }));
+        expect(screen.queryByText(second.text)).toBeNull();
+        if (control === 'Dismiss question') expect(messages()).toEqual(refusedCard);
+        // Discuss also requests a read, which changes the count label.
+        fireEvent.click(screen.getByRole('button', { name: /^(Needs you|Questions) \(1\)/ }));
+        await screen.findByText(second.text);
+        expect(messages()).toContain(waitingFirst[1]);
+
+        api.questions = [];
+        api.reconnect();
+        await waitFor(() => expect(messages()).toEqual(refusedCard));
+      },
+    );
+    it.each([
+      { from: 'a new question', arrival: [second, third], left: [second] },
+      { from: 'a new revision', arrival: [{ ...second, revision: 2 }], left: [] },
+    ])(
+      'keeps the refusal in view after Discuss when $from showed it again and then closed',
+      async ({ arrival, left }) => {
+        const api = setup([initial, second], true);
+        await refuseFirst(api);
+        fireEvent.click(screen.getByText('Discuss in terminal'));
+        expect(screen.queryByLabelText('Agent question')).toBeNull();
+        api.questions = arrival;
+        api.reconnect();
+        await waitFor(() => expect(messages()).toContain(waitingFirst[1]));
+
+        api.questions = left;
+        api.reconnect();
+        await waitFor(() => expect(messages()).toEqual(refusedCard));
+      },
+    );
+    it.each([
+      {
+        card: 'another finished card',
+        questions: [initial, second, third],
+        order: ['c', 'a', 'b'],
+      },
+      {
+        card: 'a read question before an unread one',
+        questions: [initial, { ...second, readAt: 5 }, third],
+        order: ['b', 'c', 'a'],
+      },
+    ])('reaches $card from "Answer recorded"', async ({ questions, order }) => {
+      const api = setup(questions, true);
+      const closed = new Map<string, LiveQuestion>();
+      api.status.mockImplementation(async (id) => closed.get(id)!);
+      api.post.mockImplementation(async (input) => {
+        const [{ requestId, text }, ...others] = api.questions;
+        const result = { ...accepted(input, 'failed'), requestId, text };
+        closed.set(requestId, result);
+        api.questions = others;
+        return result;
+      });
+      const shown = () => screen.getByLabelText('Agent question').dataset.questionCard?.at(-1);
+      const answer = async () => {
+        fireEvent.click(await screen.findByRole('button', { name: /Ship.*Recommended/ }));
+        await screen.findByRole('button', { name: 'Retry notification' });
+      };
+      const attention = () => screen.getByRole('button', { name: /^Needs you \(\d\) →/ });
+      await answer();
+      if (order.at(-1) === 'b') {
+        fireEvent.click(attention());
+        await answer();
+      }
+
+      const seen = order.map(() => {
+        fireEvent.click(screen.queryByLabelText('Next question') ?? attention());
+        return shown();
+      });
+      expect(seen).toEqual(order);
+      expect(screen.getByRole('button', { name: 'Retry notification' })).toBeEnabled();
+      fireEvent.click(attention());
+      expect(shown()).toBe('c');
+    });
+    it('leads from "Answer recorded" to a question that is already read', async () => {
+      const api = setup([initial, { ...second, readAt: 5 }], true);
+      api.post.mockImplementationOnce(async (input) => {
+        api.questions = api.questions.slice(1);
+        const result = accepted(input, 'sending');
+        api.status.mockResolvedValue(result);
+        return result;
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /Ship.*Recommended/ }));
+      await screen.findByText('Answer recorded');
+      fireEvent.click(screen.getByRole('button', { name: /^Questions \(1\)/ }));
+      expect(screen.getByText(second.text)).toBeVisible();
+      expect(screen.getByLabelText('Next question')).toHaveTextContent('1 / 2');
+    });
+    // Only the provider with its real queries drops the list while the project is not available.
+    it.each(['before', 'while'])(
+      'keeps a refusal that came %s the project was not available for a moment',
+      async (when) => {
+        const api = setup([initial, second], true);
+        const refuse = holdNext(api.post);
+        fireEvent.click(await screen.findByRole('button', { name: /Ship.*Recommended/ }));
+        await waitFor(() => expect(api.actions).toHaveLength(1));
+        const finish = async () => {
+          api.questions = [second];
+          api.status.mockResolvedValue(elsewhere({ text: 'Wait' }));
+          await act(async () => refuse(refused));
+        };
+        if (when === 'before') {
+          await finish();
+          await screen.findByText('Recorded answer: Wait');
+        }
+        api.setProject(null);
+        expect(screen.queryByLabelText('Agent question')).toBeNull();
+        if (when === 'while') await finish();
+        api.setProject('p');
+        await waitFor(() => expect(messages()).toEqual(waitingFirst));
+
+        api.post.mockImplementationOnce(async (input) => {
+          api.questions = [];
+          return { ...accepted(input), requestId: second.requestId };
+        });
+        fireEvent.click(screen.getByRole('button', { name: /Ship.*Recommended/ }));
+        await waitFor(() => expect(messages()).toEqual(refusedCard));
+        expect(api.actions).toHaveLength(2);
+      },
+    );
+    it('retries a failed notice once after the project was not available for a moment', async () => {
+      const api = setup([initial], true);
+      api.post.mockImplementation(async (input) => {
+        const result = accepted(input, api.actions.length === 1 ? 'failed' : 'sent');
+        api.questions = [];
+        api.status.mockResolvedValue(result);
+        return result;
+      });
+      fireEvent.click(await screen.findByRole('button', { name: /Ship.*Recommended/ }));
+      await screen.findByRole('button', { name: 'Retry notification' });
+
+      api.setProject(null);
+      expect(screen.queryByLabelText('Agent question')).toBeNull();
+      api.setProject('p');
+      fireEvent.click(await screen.findByRole('button', { name: 'Retry notification' }));
+      await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+      expect(api.actions.map(({ action }) => action)).toEqual(['answer', 'retryNotice']);
+    });
+    it('drops the message with the run it belongs to and keeps its label after Discuss', async () => {
+      const api = setup([initial, second], true);
+      await refuseFirst(api);
+      fireEvent.click(screen.getByText('Discuss in terminal'));
+      api.questions = [];
+      api.reconnect();
+      fireEvent.click(await screen.findByRole('button', { name: 'Already answered' }));
+      expect(screen.getByText('Recorded answer: Wait')).toBeVisible();
+
+      api.questions = [{ ...initial, runId: 'run-b', text: 'New run' }];
+      api.reconnect();
+      await screen.findByText('New run');
+      expect(screen.queryByText('Recorded answer: Wait')).toBeNull();
+      expect(screen.queryByLabelText('Next question')).toBeNull();
     });
     it('keeps focus and the mounted input on the first Escape while giving dialogs priority', async () => {
       const api = setup([initial], true);
@@ -744,6 +1114,22 @@ describe('ChatTerminal', () => {
     // The provider reconciles answered requests separately from the open list and the draft.
     it('recovers a failed notice locally after Discuss and rechecks delivery before each retry', async () => {
       const api = setup([initial, second], true);
+      api.operatorAnswers = [
+        {
+          ...initial,
+          requestId: 'older-receipt',
+          state: 'answered',
+          actions: [],
+          notice: 'sent',
+          operatorAnswer: { basis: 'project', at: 1700000000000 },
+          result: {
+            responder: 'Operator',
+            actionKey: 'earlier',
+            text: 'Previous answer',
+            choiceId: null,
+          },
+        },
+      ];
       api.post.mockImplementationOnce(async (input) => {
         const result = accepted(input, 'failed');
         api.questions = [second];
@@ -752,7 +1138,7 @@ describe('ChatTerminal', () => {
       });
       fireEvent.click(await screen.findByRole('button', { name: /Ship.*Recommended/ }));
       await screen.findByRole('button', { name: 'Retry notification' });
-      fireEvent.click(screen.getByLabelText('Next question'));
+      fireEvent.click(screen.getByRole('button', { name: /^Needs you \(1\)/ }));
       expect(screen.getByText(second.text)).toBeVisible();
       fireEvent.click(screen.getByText('Discuss in terminal'));
       const input = screen.getByPlaceholderText('Type command...');
@@ -816,6 +1202,1036 @@ describe('ChatTerminal', () => {
       await waitFor(() => expect(second).toHaveFocus());
       expect(screen.getAllByPlaceholderText('Type command...')).toHaveLength(2);
       expect(api.actions).toHaveLength(0);
+    });
+    const part = {
+      text: 'Where?',
+      header: 'Destination',
+      multiSelect: false,
+      options: [
+        { id: 'east', label: 'East (recommended)', description: 'Sunrise' },
+        { id: 'west', label: 'West', description: 'Sunset' },
+      ],
+    };
+    const picker: LiveQuestion = {
+      ...initial,
+      source: 'native',
+      provider: 'claude',
+      kind: 'question',
+      choices: [],
+      parts: [part],
+      actions: ['answer', 'delegate'],
+      recommendedChoiceId: null,
+      text: part.text,
+    };
+
+    // The mounted card must keep its draft while the write and a second viewer change revisions.
+    it.each([initial, picker, { ...picker, provider: 'opencode' }])(
+      'reserves and releases $source $provider questions using only advertised actions',
+      async (question) => {
+        const openQuestion: LiveQuestion = { ...question, actions: ['answer', 'keep', 'delegate'] };
+        const api = setup([openQuestion], true);
+        api.post.mockImplementation(async (input) => {
+          const kept = input.action === 'keep';
+          const updated: LiveQuestion = {
+            ...openQuestion,
+            kept,
+            revision: input.revision + 1,
+            actions: ['answer', 'delegate', kept ? 'unkeep' : 'keep'],
+          };
+          api.questions = [updated];
+          return updated;
+        });
+        const keep = await screen.findByText('Keep this for me');
+        const native = question.source === 'native';
+        if (native)
+          fireEvent.change(screen.getByLabelText(/own words/), { target: { value: 'Draft' } });
+        fireEvent.click(keep);
+        const release = await screen.findByText('Use project default');
+        if (native) expect(screen.getByLabelText(/own words/)).toHaveValue('Draft');
+        fireEvent.click(release);
+        await screen.findByText('Keep this for me');
+        expect(api.actions.map(({ action, revision }) => [action, revision])).toEqual([
+          ['keep', 1],
+          ['unkeep', 2],
+        ]);
+        api.questions = [
+          { ...openQuestion, revision: 4, kept: true, actions: ['answer', 'unkeep', 'delegate'] },
+        ];
+        api.reconnect();
+        await screen.findByText('Use project default');
+        if (native) expect(screen.getByLabelText(/own words/)).toHaveValue('Draft');
+      },
+    );
+
+    it.each([
+      initial,
+      picker,
+      { ...picker, userOnly: true, actions: ['answer', 'keep'] as LiveQuestion['actions'] },
+      { ...picker, kind: 'permission' as const, actions: ['keep'] as LiveQuestion['actions'] },
+    ])('omits reservation controls for a legacy or ineligible card (case %#)', async (question) => {
+      setup([question], true);
+      await screen.findByLabelText('Agent question');
+      expect(screen.queryByText(/Keep this for me|Use project default/)).toBeNull();
+    });
+
+    // A receipt must survive refresh without becoming a waiting decision or hiding the next one.
+    it.each([initial, picker])(
+      'opens a $source receipt only on request and yields to the next question',
+      async (question) => {
+        const api = setup([question], true);
+        await screen.findByLabelText('Agent question');
+        api.questions = [];
+        api.operatorAnswers = [
+          {
+            ...question,
+            state: 'answered',
+            revision: 2,
+            notice: 'sent',
+            actions: [],
+            operatorAnswer: { basis: 'question', at: 1700000000000 },
+            result: {
+              responder: 'Operator',
+              actionKey: 'action',
+              choiceId: null,
+              text: 'Go ahead',
+            },
+          },
+        ];
+        api.reconnect();
+        const show = await screen.findByRole('button', { name: 'Operator answer' });
+        expect(screen.queryByLabelText('Agent question')).toBeNull();
+        fireEvent.click(show);
+        await screen.findByText('Answered by the operator');
+        expect(screen.getByText('Access from this question')).toBeVisible();
+        expect(screen.getByText('Go ahead')).toBeVisible();
+        expect(screen.queryByText(/Delivery has not been confirmed|Answer in terminal/)).toBeNull();
+        api.questions = [second];
+        api.reconnect();
+        await screen.findByText(second.text);
+        expect(screen.queryByText('Answered by the operator')).toBeNull();
+        api.questions = [];
+        api.operatorAnswers = [];
+        api.reconnect();
+        await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+      },
+    );
+
+    // The mounted provider exposes the exact network payload and revision through the real card.
+    it('submits four complete parts together, replacing choices with own words and vice versa', async () => {
+      const api = setup(
+        [
+          {
+            ...picker,
+            parts: [
+              part,
+              { ...part, text: 'When?', multiSelect: true },
+              { ...part, text: 'Why?' },
+              { ...part, text: 'Who?' },
+            ],
+          },
+        ],
+        true,
+      );
+      const send = await screen.findByRole('button', { name: 'Send answer' });
+      const radios = screen.getAllByRole('radio');
+      expect(radios[0]).not.toBeChecked();
+      fireEvent.click(radios[1]);
+      const boxes = screen.getAllByRole('checkbox');
+      boxes.forEach((box) => fireEvent.click(box));
+      fireEvent.click(radios[2]);
+      const words = screen.getAllByRole('textbox', { name: /own words/ });
+      fireEvent.change(words[2], { target: { value: 'My\nreason' } });
+      expect(radios[2]).not.toBeChecked();
+      fireEvent.change(words[3], { target: { value: '  ' } });
+      expect(send).toBeDisabled();
+      fireEvent.click(radios[4]);
+      expect(words[3]).toHaveValue('');
+      expect(send).toBeEnabled();
+      holdNext(api.post);
+      fireEvent.click(send);
+      fireEvent.click(send);
+      expect(api.actions).toEqual([
+        {
+          action: 'answer',
+          sessionId: picker.sessionId,
+          runId: picker.runId,
+          revision: 1,
+          actionKey: expect.any(String),
+          parts: [
+            { choiceIds: ['west'] },
+            { choiceIds: ['east', 'west'] },
+            { text: 'My\nreason' },
+            { choiceIds: ['east'] },
+          ],
+        },
+      ]);
+      expect(screen.getByText('Sending…')).toBeVisible();
+    });
+
+    // The card and query cache must agree on the payload and on removing a confirmed answer.
+    it.each([
+      { mode: 'multiple', expected: { choiceIds: ['east', 'west'] } },
+      { mode: 'text', expected: { text: 'Own words' } },
+    ])(
+      'submits one Claude part in $mode mode and closes on confirmation',
+      async ({ mode, expected }) => {
+        const api = setup([{ ...picker, parts: [{ ...part, multiSelect: true }] }], true);
+        api.post.mockImplementation(async (input) => {
+          api.questions = [];
+          return {
+            ...picker,
+            state: 'answered',
+            notice: 'sent',
+            revision: 2,
+            actions: [],
+            result: {
+              actionKey: input.actionKey,
+              responder: 'User',
+              choiceId: null,
+              text: 'Received',
+            },
+          };
+        });
+        const send = await screen.findByText('Send answer');
+        if (mode === 'multiple')
+          screen.getAllByRole('checkbox').forEach((box) => fireEvent.click(box));
+        else
+          fireEvent.change(screen.getByLabelText(/own words/), { target: { value: 'Own words' } });
+        fireEvent.click(send);
+        await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+        expect(api.actions).toEqual([
+          expect.objectContaining({ action: 'answer', parts: [expected] }),
+        ]);
+      },
+    );
+
+    // The card, submit guard and recovery read must agree even after the POST connection drops.
+    it.each(['sent', 'uncertain'] as const)(
+      'recovers one OpenCode submission as %s without replay',
+      async (notice) => {
+        const question: LiveQuestion = { ...picker, provider: 'opencode' };
+        const api = setup([question], true);
+        api.post.mockRejectedValueOnce(Error('offline'));
+        fireEvent.click(await screen.findByRole('radio', { name: /West/ }));
+        expect(screen.queryByText(/· Answer in terminal/)).toBeNull();
+        expect(screen.getByRole('button', { name: 'Answer in terminal' })).toBeEnabled();
+        fireEvent.click(screen.getByRole('button', { name: 'Send answer' }));
+        const check = await screen.findByRole('button', { name: 'Check status' });
+        const confirmed = notice === 'sent';
+        const result: LiveQuestion = {
+          ...question,
+          revision: 2,
+          actions: [],
+          notice,
+          state: confirmed ? 'answered' : 'open',
+          result: confirmed
+            ? {
+                responder: 'User',
+                choiceId: null,
+                text: 'West',
+                actionKey: api.actions[0].actionKey,
+              }
+            : null,
+        };
+        api.status.mockResolvedValueOnce(result);
+        api.questions = confirmed ? [] : [result];
+        fireEvent.click(check);
+        if (confirmed)
+          await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+        else expect(await screen.findByRole('alert')).toHaveTextContent(/may have arrived/);
+        expect(api.status).toHaveBeenCalledWith(question.requestId);
+        expect(api.actions).toEqual([
+          expect.objectContaining({ parts: [{ choiceIds: ['west'] }] }),
+        ]);
+      },
+    );
+
+    it('sends independent selections for two OpenCode parts with identical text', async () => {
+      const question: LiveQuestion = {
+        ...picker,
+        provider: 'opencode',
+        parts: [part, { ...part, header: 'Other' }],
+      };
+      const api = setup([question], true);
+      const west = await screen.findAllByRole('radio', { name: /West/ });
+      fireEvent.click(west[0]);
+      fireEvent.click(screen.getAllByRole('radio', { name: /East/ })[1]);
+      const send = screen.getByRole('button', { name: 'Send answer' });
+      expect(send).toBeEnabled();
+      fireEvent.click(send);
+      await waitFor(() =>
+        expect(api.actions).toEqual([
+          expect.objectContaining({ parts: [{ choiceIds: ['west'] }, { choiceIds: ['east'] }] }),
+        ]),
+      );
+    });
+
+    it.each(['opencode', 'agy', 'copilot'])(
+      'keeps %s terminal-only without an answer action',
+      async (provider) => {
+        setup([{ ...picker, provider, actions: [] }], true);
+        expect(await screen.findByRole('button', { name: 'Answer in terminal' })).toBeEnabled();
+        expect(screen.queryByRole('radio')).toBeNull();
+        expect(screen.queryByText('Send answer')).toBeNull();
+      },
+    );
+
+    // A claimed OpenCode picker remains listed briefly while its receipt is pending.
+    it('hides both terminal hints while OpenCode is sending and restores them on uncertainty', async () => {
+      const sending: LiveQuestion = {
+        ...picker,
+        provider: 'opencode',
+        notice: 'sending',
+        actions: [],
+      };
+      const api = setup([sending], true);
+      await screen.findByText('Sending…');
+      expect(screen.queryAllByText(/Answer in terminal/)).toHaveLength(0);
+      api.questions = [{ ...sending, notice: 'uncertain' }];
+      api.reconnect();
+      expect(await screen.findByRole('alert')).toHaveTextContent(/may have arrived/);
+      expect(screen.getByRole('button', { name: 'Answer in terminal' })).toBeEnabled();
+    });
+
+    // OpenCode can accept the competing claim before its database confirms which answer won.
+    it('provider race retains a refusal across the OpenCode sending revision', async () => {
+      const question = { ...picker, provider: 'opencode' };
+      const api = setup([question], true);
+      const sending: LiveQuestion = { ...question, revision: 2, notice: 'sending', actions: [] };
+      api.post.mockImplementationOnce(async () => {
+        api.questions = [sending];
+        api.status.mockResolvedValue(sending);
+        return refused;
+      });
+      fireEvent.click(await screen.findByRole('radio', { name: /East/ }));
+      fireEvent.click(screen.getByText('Send answer'));
+      await waitFor(() => expect(screen.queryByText(/Answer in terminal/)).toBeNull());
+      expect(screen.getByText('Sending…')).toBeVisible();
+      api.questions = [];
+      api.operatorAnswers = [
+        {
+          ...sending,
+          state: 'answered',
+          notice: 'sent',
+          operatorAnswer: { reference: 'ABC01234', basis: 'project', at: 1700000000000 },
+          result: {
+            responder: 'Operator',
+            actionKey: 'other',
+            choiceId: null,
+            text: 'West',
+            answers: { 'Where?': 'West' },
+          },
+        },
+      ];
+      api.reconnect();
+      expect(await screen.findByText('Recorded answer: West')).toBeVisible();
+      expect(api.status.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(api.actions).toHaveLength(1);
+    });
+
+    const pendingPicker: LiveQuestion = { ...picker, revision: 2, notice: 'sending', actions: [] };
+    function providerReceipt(responder: 'Operator' | 'User' | 'Unknown'): LiveQuestion {
+      return {
+        ...pendingPicker,
+        state: 'answered',
+        notice: 'sent',
+        result: {
+          responder,
+          actionKey: responder === 'User' ? 'terminal' : 'other',
+          choiceId: null,
+          text: 'West',
+        },
+        ...(responder === 'Operator' && {
+          operatorAnswer: { reference: 'ABC01234', basis: 'project', at: 1700000000000 },
+        }),
+      };
+    }
+    const sendEast = async () => {
+      fireEvent.click(await screen.findByRole('radio', { name: /East/ }));
+      fireEvent.click(screen.getByText('Send answer'));
+    };
+
+    // The mounted query observer must reconcile successive revisions without another POST.
+    it.each(['claude', 'opencode', 'beside'])(
+      'keeps a sent picker through uncertainty (%s)',
+      async (mode) => {
+        const provider = mode === 'opencode' ? 'opencode' : 'claude';
+        const api = setup([{ ...picker, provider }], true);
+        api.post.mockImplementationOnce(async () => {
+          api.questions = [{ ...pendingPicker, provider }];
+          return refused;
+        });
+        await sendEast();
+        await waitFor(() => expect(api.list.mock.calls.length).toBeGreaterThan(1));
+        await screen.findByText('Sending…');
+        api.questions = [{ ...pendingPicker, provider, notice: 'uncertain' }];
+        api.reconnect();
+        await screen.findByText(/may have arrived/);
+        expect(screen.queryByText('Already answered')).toBeNull();
+        if (mode === 'beside') {
+          fireEvent.click(screen.getByLabelText('Dismiss question'));
+          api.questions.push({
+            ...picker,
+            requestId: 'another',
+            parts: [{ ...part, header: 'Another' }],
+          });
+          api.reconnect();
+          await screen.findByText('Another');
+          fireEvent.change(screen.getByLabelText(/own words/), {
+            target: { value: 'Still typing' },
+          });
+        }
+        api.questions = api.questions.slice(1);
+        api.operatorAnswers = [{ ...providerReceipt('Operator'), provider }];
+        api.reconnect();
+        expect(await screen.findByText('Recorded answer: West')).toBeVisible();
+        expect(screen.getByText('Already answered')).toBeVisible();
+        if (mode === 'beside')
+          expect(screen.getByLabelText(/own words/)).toHaveValue('Still typing');
+        expect(api.status).not.toHaveBeenCalled();
+        expect(api.actions).toHaveLength(1);
+      },
+    );
+
+    it.each(['Operator', 'User', 'Unknown'] as const)(
+      'settles a sent picker after the log first reports %s',
+      async (winner) => {
+        const api = setup([picker], true);
+        api.status.mockResolvedValue(
+          winner === 'Unknown'
+            ? providerReceipt('Unknown')
+            : { ...pendingPicker, state: 'answered' },
+        );
+        api.post.mockImplementationOnce(async () => {
+          api.questions = [];
+          return refused;
+        });
+        await sendEast();
+        await waitFor(() => expect(api.status).toHaveBeenCalledTimes(1));
+        if (winner === 'Unknown') await screen.findByText(/cannot tell which one counted/);
+        expect(screen.queryByText('Already answered')).toBeNull();
+        if (winner === 'User') api.status.mockResolvedValue(providerReceipt('User'));
+        else api.operatorAnswers = [providerReceipt('Operator')];
+        api.reconnect();
+        expect(await screen.findByText('Recorded answer: West')).toBeVisible();
+        expect(
+          screen.getByText(winner === 'User' ? 'Answered in the terminal' : 'Already answered'),
+        ).toBeVisible();
+        expect(api.actions).toHaveLength(1);
+        expect(api.status).toHaveBeenCalledTimes(winner === 'User' ? 2 : 1);
+        expect(toast).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['conflict', 'POST'])(
+      'reports a sent picker that closes without a result (%s)',
+      async (source) => {
+        const api = setup([picker], true);
+        const closed: LiveQuestion = { ...pendingPicker, state: 'resolved', notice: 'failed' };
+        api.status.mockResolvedValue(closed);
+        api.post.mockImplementationOnce(async () => {
+          api.questions = [];
+          return source === 'POST' ? closed : refused;
+        });
+        await sendEast();
+        await waitFor(() =>
+          expect(toast).toHaveBeenCalledWith(
+            expect.objectContaining({ title: 'No longer pending. Answer not confirmed.' }),
+          ),
+        );
+        api.reconnect();
+        await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+        expect(toast).toHaveBeenCalledTimes(1);
+        expect(api.actions).toHaveLength(1);
+      },
+    );
+
+    describe('a picker that is over', () => {
+      const originalHit = document.elementFromPoint;
+      const originalRect = HTMLElement.prototype.getBoundingClientRect;
+      beforeEach(() => {
+        document.elementFromPoint = () => document.querySelector('[data-question-card]')!;
+        HTMLElement.prototype.getBoundingClientRect = () => new DOMRect(10, 10, 250, 100);
+      });
+      afterEach(() => {
+        document.elementFromPoint = originalHit;
+        HTMLElement.prototype.getBoundingClientRect = originalRect;
+      });
+      const refresh = async (api: ReturnType<typeof setup>) => {
+        api.list.mockClear();
+        api.reconnect();
+        await waitFor(() => expect(api.list).toHaveBeenCalled());
+        await act(async () => {});
+      };
+
+      // The list can show the claim at a newer revision before the POST returns.
+      it.each(['Escape', 'own answer'])(
+        'stays over after a list with a newer revision (%s)',
+        async (end) => {
+          const api = setup([picker], true);
+          const release = holdNext(api.post);
+          await sendEast();
+          api.questions = [pendingPicker];
+          await refresh(api);
+          const { actionKey } = api.actions[0];
+          const user = providerReceipt('User');
+          api.status.mockResolvedValue(missing);
+          await act(async () =>
+            release(
+              end === 'Escape'
+                ? { ...pendingPicker, state: 'resolved', notice: 'failed' }
+                : { ...user, result: { ...user.result!, actionKey } },
+            ),
+          );
+          await refresh(api);
+          expect(screen.queryByLabelText('Agent question')).toBeNull();
+          api.questions = [];
+          await refresh(api);
+          await refresh(api);
+          expect(api.status).not.toHaveBeenCalled();
+          expect(toast).toHaveBeenCalledTimes(end === 'Escape' ? 1 : 0);
+          expect(api.actions).toHaveLength(1);
+        },
+      );
+
+      // A restored terminal can have an empty list, so no new run retires the old question.
+      it.each(['sent answer', 'Unknown'])(
+        'is forgotten when the server no longer knows it (%s)',
+        async (kind) => {
+          const api = setup([picker], true);
+          if (kind === 'Unknown') {
+            await screen.findByLabelText('Agent question');
+            api.status.mockResolvedValueOnce(providerReceipt('Unknown'));
+            api.questions = [];
+            await refresh(api);
+            await screen.findByText(/cannot tell which one counted/);
+          } else {
+            api.post.mockImplementationOnce(async () => {
+              api.questions = [{ ...pendingPicker, notice: 'uncertain' }];
+              return refused;
+            });
+            await sendEast();
+            await screen.findByText(/may have arrived/);
+            api.questions = [];
+          }
+          api.status.mockClear();
+          api.status.mockResolvedValue(missing);
+          await refresh(api);
+          await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+          await refresh(api);
+          await refresh(api);
+          expect(api.status).toHaveBeenCalledTimes(1);
+          expect(toast).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    // A visible card is the only passive picker allowed to follow a provisional receipt.
+    it.each(['Operator', 'User', 'status', 'dismiss'] as const)(
+      'replaces a visible Unknown picker with a late %s result',
+      async (winner) => {
+        const api = setup([picker], true);
+        const card = await screen.findByLabelText('Agent question');
+        const originalHit = document.elementFromPoint;
+        try {
+          document.elementFromPoint = () => card;
+          card.getBoundingClientRect = () => new DOMRect(10, 10, 250, 100);
+          api.status.mockResolvedValue(providerReceipt('Unknown'));
+          api.questions = [];
+          api.reconnect();
+          await screen.findByText(/cannot tell which one counted/);
+          const current = screen.getByLabelText('Agent question');
+          document.elementFromPoint = () => current;
+          current.getBoundingClientRect = () => new DOMRect(10, 10, 250, 100);
+          if (winner === 'dismiss') {
+            fireEvent.click(screen.getByLabelText('Dismiss question'));
+            api.list.mockClear();
+            api.reconnect();
+            await waitFor(() => expect(api.list).toHaveBeenCalled());
+            expect(api.status).toHaveBeenCalledTimes(1);
+            expect(screen.queryByLabelText('Agent question')).toBeNull();
+            return;
+          }
+          if (winner === 'Operator') api.operatorAnswers = [providerReceipt('Operator')];
+          else
+            api.status.mockResolvedValue(
+              providerReceipt(winner === 'status' ? 'Operator' : 'User'),
+            );
+          api.reconnect();
+          await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+          if (winner !== 'User') {
+            const history = await screen.findByRole('button', { name: 'Operator answer' });
+            expect(api.status).toHaveBeenCalledTimes(winner === 'status' ? 2 : 1);
+            const escape = createEvent.keyDown(document.body, { key: 'Escape' });
+            fireEvent(document.body, escape);
+            expect(escape.defaultPrevented).toBe(false);
+            fireEvent.click(history);
+            await screen.findByText('ABC01234');
+          } else {
+            expect(toast).toHaveBeenCalledTimes(1);
+            expect(toast).toHaveBeenCalledWith(
+              expect.objectContaining({ title: 'Answered in the terminal' }),
+            );
+          }
+          expect(api.actions).toHaveLength(0);
+        } finally {
+          document.elementFromPoint = originalHit;
+        }
+      },
+    );
+
+    // A provisional POST may be the only indication that an accepted action is still settling.
+    it.each(['own', 'phone', 'terminal'] as const)(
+      'settles a successful but uncertain provider POST from the %s',
+      async (winner) => {
+        const api = setup([picker], true);
+        api.post.mockImplementationOnce(async (input) => {
+          const uncertain: LiveQuestion = { ...pendingPicker, notice: 'uncertain' };
+          api.questions = [uncertain];
+          const user = providerReceipt('User');
+          api.status.mockResolvedValue({
+            ...user,
+            result: { ...user.result!, actionKey: winner === 'own' ? input.actionKey : winner },
+          });
+          return uncertain;
+        });
+        await sendEast();
+        await screen.findByText(/may have arrived/);
+        expect(api.status).not.toHaveBeenCalled();
+        api.questions = [];
+        api.reconnect();
+        await waitFor(() => expect(api.status).toHaveBeenCalledTimes(1));
+        if (winner === 'own')
+          await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+        else
+          expect(
+            await screen.findByText(
+              winner === 'terminal' ? 'Answered in the terminal' : 'Already answered',
+            ),
+          ).toBeVisible();
+        expect(api.actions).toHaveLength(1);
+        expect(toast).not.toHaveBeenCalled();
+      },
+    );
+
+    it('can confirm a sent picker while the POST is still pending and ignores its later uncertainty', async () => {
+      const api = setup([picker], true);
+      const release = holdNext(api.post);
+      await sendEast();
+      api.questions = [];
+      api.status.mockResolvedValue(providerReceipt('User'));
+      api.reconnect();
+      await screen.findByText('Answered in the terminal');
+      await act(async () => release({ ...pendingPicker, notice: 'uncertain' }));
+      expect(screen.getByText('Recorded answer: West')).toBeVisible();
+      expect(api.status).toHaveBeenCalledTimes(1);
+      expect(api.actions).toHaveLength(1);
+    });
+
+    it('keeps the in-flight status read when the provider POST returns a conflict', async () => {
+      const api = setup([picker], true);
+      const post = holdNext(api.post);
+      const read = holdNext(api.status);
+      await sendEast();
+      api.questions = [];
+      api.reconnect();
+      await waitFor(() => expect(api.status).toHaveBeenCalledTimes(1));
+      await act(async () => post(refused));
+      await act(async () => read(providerReceipt('User')));
+      expect(await screen.findByText('Answered in the terminal')).toBeVisible();
+      expect(api.status).toHaveBeenCalledTimes(1);
+      expect(api.actions).toHaveLength(1);
+    });
+
+    // Drive the real query interval, including refreshes after the follow-up budget runs out.
+    it('stops checking a sent picker after one minute and still accepts operator history', async () => {
+      jest.useFakeTimers();
+      const api = setup([picker], true);
+      api.status.mockResolvedValue({ ...pendingPicker, state: 'answered', notice: 'uncertain' });
+      api.post.mockImplementationOnce(async () => {
+        api.questions = [];
+        return refused;
+      });
+      await sendEast();
+      await screen.findByText(/may have arrived/);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(61000);
+      });
+      const checks = api.status.mock.calls.length;
+      expect(checks).toBeGreaterThan(1);
+      expect(checks).toBeLessThanOrEqual(21);
+      api.reconnect();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(6100);
+      });
+      expect(api.status).toHaveBeenCalledTimes(checks);
+      expect(screen.getByText(/may have arrived/)).toBeVisible();
+      expect(screen.queryByText('Already answered')).toBeNull();
+      api.operatorAnswers = [providerReceipt('Operator')];
+      api.reconnect();
+      await screen.findByText('Recorded answer: West');
+      expect(api.actions).toHaveLength(1);
+    });
+
+    it.each(['operator', 'run', 'session'])(
+      'discards an old picker read overtaken by a new %s',
+      async (change) => {
+        const api = setup([picker], true);
+        const release = holdNext(api.status);
+        api.post.mockImplementationOnce(async () => {
+          api.questions = [];
+          return refused;
+        });
+        await sendEast();
+        await waitFor(() => expect(api.status).toHaveBeenCalledTimes(1));
+        if (change === 'operator') api.operatorAnswers = [providerReceipt('Operator')];
+        if (change === 'run') api.questions = [{ ...second, runId: 'new-run' }];
+        if (change === 'session')
+          act(() =>
+            api.socket.trigger('message', {
+              topic: 'session/session-a',
+              type: 'state_change',
+              payload: { status: 'ended' },
+            }),
+          );
+        api.list.mockClear();
+        api.reconnect();
+        await waitFor(() => expect(api.list).toHaveBeenCalled());
+        if (change === 'operator') await screen.findByText('Recorded answer: West');
+        if (change === 'run') await screen.findByText(second.text);
+        await act(async () => release(providerReceipt('Unknown')));
+        expect(screen.queryByText(/cannot tell which one counted/)).toBeNull();
+        expect(Boolean(screen.queryByText('Already answered'))).toBe(change === 'operator');
+        expect(api.actions).toHaveLength(1);
+        expect(toast).not.toHaveBeenCalled();
+      },
+    );
+
+    // The real query observer, gesture and POST can settle in either order.
+    it.each([
+      { provider: 'claude', listFirst: false, terminal: false, waiting: false },
+      { provider: 'opencode', listFirst: true, terminal: false, waiting: false },
+      { provider: 'claude', listFirst: true, terminal: false, waiting: true },
+      { provider: 'opencode', listFirst: false, terminal: true, waiting: false },
+      { provider: 'claude', listFirst: true, terminal: true, waiting: false },
+    ])(
+      'provider race $provider listFirst=$listFirst terminal=$terminal waiting=$waiting',
+      async ({ provider, listFirst, terminal, waiting }) => {
+        const question = { ...picker, provider };
+        const api = setup([question], true);
+        const winner: LiveQuestion = {
+          ...question,
+          state: 'answered',
+          revision: 2,
+          notice: 'sent',
+          actions: [],
+          result: {
+            responder: terminal ? 'User' : 'Operator',
+            actionKey: terminal ? 'terminal' : 'other',
+            choiceId: null,
+            text: 'West',
+            answers: { 'Where?': 'West' },
+          },
+          ...(!terminal && {
+            operatorAnswer: { reference: 'ABC01234', basis: 'project' as const, at: 1700000000000 },
+          }),
+        };
+        api.status.mockResolvedValue(winner);
+        const release = holdNext(api.post);
+        const originalHit = document.elementFromPoint;
+        const card = await screen.findByLabelText('Agent question');
+        (toast as jest.Mock).mockClear();
+        try {
+          document.elementFromPoint = () => card;
+          card.getBoundingClientRect = () => new DOMRect(10, 10, 250, 100);
+          fireEvent.click(screen.getByRole('radio', { name: /East/ }));
+          fireEvent.click(screen.getByText('Send answer'));
+          api.questions = waiting ? [second] : [];
+          if (!terminal) api.operatorAnswers = [winner];
+          if (listFirst) {
+            api.reconnect();
+            await waitFor(() => expect(screen.queryByText('Sending…')).toBeNull());
+          }
+          await act(async () => release(refused));
+          expect(await screen.findByText('Recorded answer: West')).toBeVisible();
+          if (waiting) expect(screen.getByText(second.text)).toBeVisible();
+          expect(
+            screen.getByText(terminal ? 'Answered in the terminal' : 'Already answered'),
+          ).toBeVisible();
+          if (!terminal) expect(screen.getByText('ABC01234')).toBeVisible();
+          expect(toast).not.toHaveBeenCalled();
+          api.list.mockClear();
+          api.reconnect();
+          await waitFor(() => expect(api.list).toHaveBeenCalled());
+          expect(screen.getByText('Recorded answer: West')).toBeVisible();
+          fireEvent.click(screen.getByLabelText(waiting ? 'Dismiss message' : 'Dismiss question'));
+          expect(screen.queryByText('Recorded answer: West')).toBeNull();
+          if (waiting) expect(screen.getByText(second.text)).toBeVisible();
+          else if (!terminal) expect(await screen.findByText('Operator answer')).toBeEnabled();
+          expect(api.actions).toHaveLength(1);
+          expect(api.status.mock.calls.length).toBeLessThanOrEqual(1);
+        } finally {
+          document.elementFromPoint = originalHit;
+        }
+      },
+    );
+
+    // A lost response must survive a list refresh and allow only a GET for the original question.
+    it('checks a lost Claude answer without replay and keeps an uncertain answer terminal-only', async () => {
+      const api = setup([picker], true);
+      api.post.mockRejectedValueOnce(Error('offline'));
+      fireEvent.click(await screen.findByRole('radio', { name: /West/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Send answer' }));
+      const check = await screen.findByRole('button', { name: 'Check status' });
+      expect(api.actions[0]).toMatchObject({ parts: [{ choiceIds: ['west'] }] });
+      api.status.mockResolvedValueOnce(picker);
+      fireEvent.click(check);
+      await screen.findByRole('button', { name: 'Check status' });
+      expect(api.status).toHaveBeenCalledWith(picker.requestId);
+      const uncertain: LiveQuestion = { ...picker, revision: 2, notice: 'uncertain', actions: [] };
+      api.status.mockResolvedValueOnce(uncertain);
+      api.questions = [uncertain];
+      fireEvent.click(screen.getByRole('button', { name: 'Check status' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(/may have arrived.*terminal/);
+      expect(screen.queryByText('Send answer')).toBeNull();
+      expect(screen.getByText('Answer in terminal')).toBeEnabled();
+      expect(api.actions).toHaveLength(1);
+    });
+
+    // A failed request can hide the card's only controls, while the server still has the old rights.
+    it.each(['delegate', 'revoke'] as const)(
+      'returns the draft and the controls after a %s that never arrived',
+      async (action) => {
+        const name = action === 'delegate' ? /Allow Operator/ : /Revoke Operator/;
+        const question: LiveQuestion = { ...picker, actions: ['answer', action] };
+        const api = setup([question], true);
+        fireEvent.click(await screen.findByRole('radio', { name: /West/ }));
+        api.post.mockRejectedValueOnce(Error('offline'));
+        fireEvent.click(screen.getByRole('button', { name }));
+        const check = await screen.findByRole('button', { name: 'Check status' });
+        expect(screen.queryByRole('button', { name })).toBeNull();
+        api.status.mockResolvedValueOnce(question);
+        fireEvent.click(check);
+        const again = await screen.findByRole('button', { name });
+        expect(screen.getByRole('radio', { name: /West/ })).toBeChecked();
+        expect(api.actions).toHaveLength(1);
+        holdNext(api.post);
+        fireEvent.click(again);
+        expect(api.actions.map((input) => input.action)).toEqual([action, action]);
+        expect(api.actions[1].actionKey).not.toBe(api.actions[0].actionKey);
+      },
+    );
+
+    // Polls and action responses share the same query cache and replace the mounted revision.
+    it('keeps a draft through delegation, clears it on replacement and loses controls with the hook', async () => {
+      const parts = [part, { ...part, text: 'Why?' }];
+      const api = setup([{ ...picker, parts }], true);
+      api.post.mockImplementation(async (input) => {
+        const delegated = input.action === 'delegate';
+        const updated: LiveQuestion = {
+          ...picker,
+          parts,
+          revision: input.revision + 1,
+          delegated,
+          actions: ['answer', delegated ? 'revoke' : 'delegate'],
+        };
+        api.questions = [updated];
+        return updated;
+      });
+      const words = () => screen.getAllByLabelText(/own words/)[1];
+      const expectDraft = () => {
+        expect(screen.getAllByRole('radio', { name: /West/ })[0]).toBeChecked();
+        expect(words()).toHaveValue('Draft');
+      };
+      fireEvent.click((await screen.findAllByRole('radio', { name: /West/ }))[0]);
+      fireEvent.change(words(), { target: { value: 'Draft' } });
+      fireEvent.click(screen.getByText(/Allow Operator/));
+      const revoke = await screen.findByText(/Revoke Operator/);
+      expectDraft();
+      fireEvent.click(revoke);
+      await screen.findByText(/Allow Operator/);
+      expectDraft();
+      expect(api.actions.map(({ action, revision }) => [action, revision])).toEqual([
+        ['delegate', 1],
+        ['revoke', 2],
+      ]);
+      // Another client changed the delegation. The server refuses the old revision.
+      api.post.mockImplementationOnce(async () => {
+        api.questions = [{ ...api.questions[0], revision: 4 }];
+        return refused;
+      });
+      fireEvent.click(screen.getByText('Send answer'));
+      await waitFor(() => expect(screen.getByText('Send answer')).toBeEnabled());
+      expectDraft();
+      expect(api.actions).toHaveLength(3);
+      holdNext(api.post);
+      fireEvent.click(screen.getByText('Send answer'));
+      const answer = { parts: [{ choiceIds: ['west'] }, { text: 'Draft' }] };
+      expect(api.actions.slice(2)).toEqual([
+        expect.objectContaining({ revision: 3, ...answer }),
+        expect.objectContaining({ revision: 4, ...answer }),
+      ]);
+      api.questions = [{ ...picker, requestId: 'next', parts: [{ ...part, header: 'Next' }] }];
+      api.reconnect();
+      await screen.findByText('Next');
+      expect(screen.getByLabelText(/own words/)).toHaveValue('');
+      expect(screen.getByText('Send answer')).toBeDisabled();
+      fireEvent.click(screen.getByRole('radio', { name: /West/ }));
+      api.questions = [
+        { ...api.questions[0], revision: 2, actions: [], answerBy: 'terminal', uncertain: true },
+      ];
+      api.reconnect();
+      await screen.findByText(/May still wait/);
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect(screen.queryByLabelText(/own words/)).toBeNull();
+      expect(screen.queryByText(/Allow Operator/)).toBeNull();
+      expect(screen.getByText('Answer in terminal')).toBeEnabled();
+      const answerable: LiveQuestion = { ...api.questions[0], revision: 3, actions: ['answer'] };
+      api.questions = [answerable];
+      api.reconnect();
+      expect(await screen.findByRole('radio', { name: /West/ })).not.toBeChecked();
+      fireEvent.click(screen.getByRole('radio', { name: /West/ }));
+      api.questions = [{ ...answerable, revision: 4, parts: [{ ...part, header: 'Other' }] }];
+      api.reconnect();
+      await screen.findByText('Other');
+      expect(screen.getByRole('radio', { name: /West/ })).not.toBeChecked();
+    });
+
+    // The cache subscription sees the visible half-filled card before React unmounts it.
+    it.each(['User', 'Unknown'] as const)(
+      'checks a vanished picker before attributing a %s receipt',
+      async (responder) => {
+        const api = setup([picker], true);
+        fireEvent.change(await screen.findByLabelText(/own words/), { target: { value: 'Draft' } });
+        const card = screen.getByLabelText('Agent question');
+        const originalHit = document.elementFromPoint;
+        try {
+          document.elementFromPoint = () => card;
+          card.getBoundingClientRect = () => new DOMRect(10, 10, 250, 100);
+          api.status.mockResolvedValue({
+            ...picker,
+            state: 'answered',
+            notice: 'sent',
+            actions: [],
+            result: { responder, choiceId: null, text: 'East', actionKey: 'terminal' },
+          });
+          api.questions = [];
+          api.reconnect();
+          if (responder === 'Unknown') {
+            expect(
+              await screen.findByText(
+                'Answered. The operator and the terminal chose the same answer. DevChain cannot tell which one counted.',
+              ),
+            ).toBeVisible();
+            expect(screen.getByText('East')).toBeVisible();
+            expect(screen.queryByText('Answered by the operator')).toBeNull();
+            expect(api.actions).toHaveLength(0);
+            return;
+          }
+          await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+          expect(toast).toHaveBeenCalledWith(
+            expect.objectContaining({ title: 'Answered in the terminal' }),
+          );
+          expect(api.actions).toHaveLength(0);
+        } finally {
+          document.elementFromPoint = originalHit;
+        }
+      },
+    );
+
+    it('shows a read-only Copilot form and reports its disappearance without claiming an answer', async () => {
+      const api = setup(
+        [
+          {
+            ...initial,
+            source: 'native',
+            provider: 'copilot',
+            uncertain: true,
+            actions: [],
+            answerBy: 'terminal',
+            parts: [
+              {
+                text: 'Color',
+                multiSelect: true,
+                options: [{ id: '1', label: 'Blue', description: 'Sky' }],
+              },
+              { text: 'Reason', multiSelect: false, options: [] },
+            ],
+          },
+        ],
+        true,
+      );
+      expect(await screen.findByText('Blue — Sky')).toBeVisible();
+      expect(screen.getByText('Reason')).toBeVisible();
+      expect(screen.queryByRole('button', { name: /Blue/ })).toBeNull();
+      expect(screen.getByText(/May still wait/)).toBeVisible();
+      const card = screen.getByLabelText('Agent question');
+      const originalHit = document.elementFromPoint;
+      const toast = jest.requireMock('@/ui/hooks/use-toast').toast as jest.Mock;
+      toast.mockClear();
+      try {
+        document.elementFromPoint = () => card;
+        card.getBoundingClientRect = () => new DOMRect(10, 10, 250, 100);
+        api.questions = [];
+        api.reconnect();
+        await waitFor(() => expect(screen.queryByLabelText('Agent question')).toBeNull());
+        expect(toast).toHaveBeenCalledTimes(1);
+        expect(toast).toHaveBeenCalledWith(
+          expect.objectContaining({ title: 'No longer pending. Answer not confirmed.' }),
+        );
+      } finally {
+        document.elementFromPoint = originalHit;
+      }
+      expect(api.actions).toHaveLength(0);
+    });
+
+    it('does not notify for permission prompts outside the visible card', async () => {
+      const permissions = Array.from(
+        { length: 5 },
+        (_, index): LiveQuestion => ({
+          ...initial,
+          source: 'native',
+          provider: 'copilot',
+          kind: 'permission',
+          requestId: 'permission-' + index,
+          actions: [],
+          text: 'Permission ' + index,
+        }),
+      );
+      const api = setup(permissions, true);
+      await screen.findByText('Permission 4');
+      const toast = jest.requireMock('@/ui/hooks/use-toast').toast as jest.Mock;
+      toast.mockClear();
+      api.questions = [initial];
+      api.reconnect();
+      await screen.findByText(initial.text);
+      expect(toast).not.toHaveBeenCalled();
+    });
+
+    it('shows each permission prompt beside a question of the same agent', async () => {
+      const permission: LiveQuestion = {
+        ...initial,
+        requestId: 'permission',
+        source: 'native',
+        kind: 'permission',
+        subagent: { id: 'sub-1', type: 'Explore' },
+        text: 'Bash waits for your approval in the terminal (sub-agent Explore)',
+        choices: [],
+        recommendedChoiceId: null,
+        userOnly: true,
+        actions: [],
+        uncertain: true,
+        answerBy: 'terminal',
+        createdAt: Date.now() - 3 * 60_000,
+      };
+      setup([initial, permission], true);
+      expect(await screen.findByText(permission.text)).toBeInTheDocument();
+      expect(screen.getByText('May still wait · 3m old')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Answer in terminal' })).toBeEnabled();
+      expect(screen.queryByRole('button', { name: /Ship|Operator|Owner/ })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Next question' }));
+      expect(await screen.findByRole('button', { name: /Ship/ })).toBeEnabled();
+      expect(screen.queryByText(/May still wait/)).toBeNull();
     });
     it.each(['native', 'personal'])(
       'never offers escalation or delegation for %s decisions',
@@ -918,6 +2334,12 @@ describe('ChatTerminal', () => {
 
     return { socket, history, viewport, utils };
   };
+
+  const formTextInput = (data: string, sessionId = 'chat-session') => [
+    'terminal:input',
+    { kind: 'form-text', sessionId, requestId: expect.any(String), data },
+    expect.any(Function),
+  ];
 
   const resolveInputMode = (inputMode: 'form' | 'tty') => {
     (global.fetch as jest.Mock).mockResolvedValueOnce({
@@ -1457,10 +2879,10 @@ describe('ChatTerminal', () => {
     socket.emit.mockClear();
     fireEvent.change(input, { target: { value: 'own authority' } });
     fireEvent.click(utils.getByRole('button', { name: /send/i }));
-    expect(socket.emit.mock.calls).toEqual([
-      ['terminal:input', { sessionId: 'chat-session', data: 'own authority' }],
-    ]);
+    expect(socket.emit.mock.calls).toEqual([formTextInput('own authority')]);
     await act(async () => {
+      const [, { requestId }, answer] = socket.emit.mock.calls[0];
+      answer(null, { ok: true, code: 'OK', requestId });
       socket.trigger('message', {
         ...envelope,
         type: 'focus_changed',
@@ -1472,7 +2894,7 @@ describe('ChatTerminal', () => {
     fireEvent.click(utils.getByRole('button', { name: /send/i }));
     expect(socket.emit.mock.calls).toEqual([
       ['terminal:focus', { sessionId: 'chat-session' }],
-      ['terminal:input', { sessionId: 'chat-session', data: 'claim authority' }],
+      formTextInput('claim authority'),
     ]);
   });
 
@@ -1824,7 +3246,7 @@ describe('ChatTerminal', () => {
 
     expect(socket.emit.mock.calls).toEqual([
       ['terminal:focus', { sessionId: 'chat-session' }],
-      ['terminal:input', { sessionId: 'chat-session', data: 'echo recovered' }],
+      formTextInput('echo recovered'),
     ]);
   });
 
@@ -1950,10 +3372,7 @@ describe('ChatTerminal', () => {
     await act(async () => handle.current!.insertPromptText('after'));
     expect(area).toHaveValue('after');
     fireEvent.keyDown(area, { key: 'Enter' });
-    expect(socket.emit).toHaveBeenCalledWith('terminal:input', {
-      sessionId: 'same-id',
-      data: 'after',
-    });
+    expect(socket.emit).toHaveBeenCalledWith(...formTextInput('after', 'same-id'));
   });
 
   it('keeps a login form independent of a suspended project draft under the window provider', async () => {
@@ -2123,6 +3542,60 @@ describe('ChatTerminal', () => {
       expect(socket.emit.mock.calls.filter(([name]) => name === 'terminal:input')).toHaveLength(1);
     },
   );
+
+  it('sends no image while a text waits, and keeps an image that was added meanwhile', async () => {
+    const { socket, area, handle } = await draftViews();
+    const inputs = () => socket.emit.mock.calls.filter(([name]) => name === 'terminal:input');
+    fireEvent.input(area, { target: { value: 'text first' } });
+    fireEvent.submit(area.closest('form')!);
+    (global.fetch as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ attachmentId: 'image' }),
+    });
+    fireEvent.paste(area, { clipboardData: { files: [pngFixture()] } });
+    await waitFor(() => expect(screen.queryByText('Preparing…')).toBeNull());
+    expect(area).toHaveValue('text first[Image 1]');
+    fireEvent.submit(area.closest('form')!);
+    expect(inputs()).toEqual([formTextInput('text first', 'same-id')]);
+
+    const [, { requestId }, answer] = inputs()[0];
+    await act(async () => answer(null, { ok: true, code: 'OK', requestId }));
+    expect(area).toHaveValue('[Image 1]');
+    await act(async () => handle.current!.insertPromptText(' after'));
+    expect(area).toHaveValue('[Image 1] after');
+    fireEvent.submit(area.closest('form')!);
+    expect(inputs()[1][1]).toMatchObject({
+      kind: 'form-send',
+      segments: [
+        { kind: 'image', attachmentId: 'image' },
+        { kind: 'text', text: ' after' },
+      ],
+    });
+  });
+
+  it('keeps the images and says why while the agent waits for an answer', async () => {
+    const { socket, area } = await draftViews();
+    (global.fetch as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ attachmentId: 'image' }),
+    });
+    fireEvent.paste(area, { clipboardData: { files: [pngFixture()] } });
+    await waitFor(() => expect(screen.queryByText('Preparing…')).toBeNull());
+    fireEvent.submit(area.closest('form')!);
+    const [, { sendId }, answer] = socket.emit.mock.calls.find(
+      ([name]) => name === 'terminal:input',
+    )!;
+    const rejected = { sendId, status: 'rejected', confirmedSegments: 0, acknowledgedImages: 0 };
+    await act(async () => answer(null, { ...rejected, code: 'PROMPT_NOT_CLEAR' }));
+    expect(area).toHaveValue('[Image 1]');
+    expect(area).not.toHaveAttribute('readonly');
+    expect(toast).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        title: 'Message not sent',
+        description: expect.stringContaining('press Escape to close the prompt'),
+      }),
+    );
+  });
 
   async function imageTerminal(
     mode: 'form' | 'tty' = 'tty',
@@ -2706,15 +4179,7 @@ describe('ChatTerminal', () => {
 
     expect(
       socket.emit.mock.calls.filter(([event]: [string]) => event === 'terminal:input'),
-    ).toEqual([
-      [
-        'terminal:input',
-        {
-          sessionId: 'chat-session',
-          data: 'echo hello',
-        },
-      ],
-    ]);
+    ).toEqual([formTextInput('echo hello')]);
 
     socket.emit.mockClear();
     fireEvent.change(textarea, { target: { value: 'line one' } });

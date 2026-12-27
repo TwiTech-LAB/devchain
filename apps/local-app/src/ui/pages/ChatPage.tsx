@@ -24,6 +24,8 @@ import {
   isForceEligible,
   ForceConflictError,
   HOLD_REASON_LABELS,
+  type DeferredHoldReason,
+  type PoolDetails,
   type ForceDeliveryResult,
 } from '@/ui/hooks/chat/useMessagePools';
 import {
@@ -36,7 +38,12 @@ import { InlineTerminalPanel } from '@/ui/components/chat/InlineTerminalPanel';
 import { MainForkMenu } from '@/ui/components/chat/MainForkMenu';
 import { SessionBar, SessionBarActions, SessionForkAction } from '@/ui/components/chat/SessionBar';
 import { SessionSwitcher } from '@/ui/components/chat/SessionSwitcher';
-import { showSavePointControls } from '@/ui/components/chat/SessionTree';
+import {
+  providerMismatchReason,
+  savePointsUnavailableReason,
+  sessionProviderMismatch,
+  showSavePointControls,
+} from '@/ui/components/chat/SessionTree';
 import { useAgentSessionTree } from '@/ui/hooks/useAgentSessionTree';
 import {
   CustomPromptPicker,
@@ -108,6 +115,10 @@ interface HumanReleaseTarget {
   agentId: string;
   agentName: string;
   messageCount: number;
+  holdReason?: DeferredHoldReason;
+  logPromptIds?: string[];
+  hasDraft?: boolean;
+  permissionMarks?: PoolDetails['permissionMarks'];
 }
 
 function recordsEqual<T>(left: Readonly<Record<string, T>>, right: Readonly<Record<string, T>>) {
@@ -116,10 +127,27 @@ function recordsEqual<T>(left: Readonly<Record<string, T>>, right: Readonly<Reco
   return leftKeys.length === rightKeys.length && rightKeys.every((key) => left[key] === right[key]);
 }
 
+const TYPED_TEXT_WARNING =
+  'Text that was typed in the terminal can also still be there. Then a message is added to it, and both are sent together.';
+
 function describeHumanRelease(target: HumanReleaseTarget | null): string {
   if (!target) return '';
   const noun = target.messageCount === 1 ? 'message' : 'messages';
-  return `${target.messageCount} queued ${noun} for ${target.agentName} will send when the terminal is quiet.`;
+  const effect = `${target.messageCount} queued ${noun} for ${target.agentName} will send when the terminal is quiet.`;
+  const draft = target.hasDraft ? ` ${TYPED_TEXT_WARNING}` : '';
+  if (target.permissionMarks?.length)
+    return `${effect} Claude Code may still wait for a permission. DevChain asks it first and refuses while it waits. Without an answer from it, the messages go out. Each message ends with Enter, and this Enter can approve the permission.${draft} Look at the terminal first.`;
+  if (target.holdReason === 'provider_prompt')
+    return `${effect} Answer an open prompt in the terminal first. DevChain refuses while it sees one, but it cannot always tell, and each message ends with Enter. So a message can answer a prompt.${draft} Look at the terminal first.`;
+  if (target.holdReason === 'terminal_menu') {
+    return `${effect} DevChain sees a menu in the terminal, and each message ends with Enter. This Enter can choose the marked option.${draft} Look at the terminal first.`;
+  }
+  if (target.holdReason === 'human_draft')
+    return `${effect} ${TYPED_TEXT_WARNING} Look at the terminal first.`;
+  if (target.holdReason === 'unsent_text')
+    return `${effect} Your draft or text from an earlier message may still be in the input box. Then the next message is added to this text, and both are sent together. Look at the terminal first.`;
+  if (target.holdReason !== 'operator_input') return effect;
+  return `${effect} A key of the operator may have left text or a menu in the prompt. DevChain does not check it again, and each message ends with Enter. Look at the terminal first.`;
 }
 
 export function ChatPage() {
@@ -654,6 +682,10 @@ function ChatContent({ selection }: { selection: ReturnType<typeof useSelectedPr
         agentId,
         agentName: pool.agentName,
         messageCount: pool.humanHeldMessageCount,
+        holdReason: pool.holdReason,
+        logPromptIds: pool.logPromptIds,
+        hasDraft: pool.hasDraft,
+        permissionMarks: pool.permissionMarks,
       });
     },
     [messagePools],
@@ -661,7 +693,17 @@ function ChatContent({ selection }: { selection: ReturnType<typeof useSelectedPr
 
   const handleConfirmHumanRelease = useCallback(() => {
     if (!humanReleaseTarget) return;
-    void releaseHumanHeldMessages(humanReleaseTarget.agentId)
+    void releaseHumanHeldMessages({
+      agentId: humanReleaseTarget.agentId,
+      ...(humanReleaseTarget.permissionMarks?.length && {
+        permissionWarningShown: true,
+        permissionMarks: humanReleaseTarget.permissionMarks,
+      }),
+      ...(humanReleaseTarget.hasDraft &&
+        humanReleaseTarget.logPromptIds?.length && { draftWarningShown: true }),
+      ...(humanReleaseTarget.logPromptIds && { logPromptIds: humanReleaseTarget.logPromptIds }),
+      menuWarningShown: humanReleaseTarget.holdReason === 'terminal_menu' || undefined,
+    })
       .then(() => {
         setHumanReleaseTarget(null);
         toast({
@@ -670,6 +712,8 @@ function ChatContent({ selection }: { selection: ReturnType<typeof useSelectedPr
         });
       })
       .catch((error: unknown) => {
+        if (humanReleaseTarget.permissionMarks?.length || humanReleaseTarget.logPromptIds?.length)
+          setHumanReleaseTarget(null);
         toast({
           title: 'Queued messages are still held',
           description: error instanceof Error ? error.message : 'Release failed.',
@@ -811,10 +855,10 @@ function ChatContent({ selection }: { selection: ReturnType<typeof useSelectedPr
 
       const session = queries.activeSessions.find((s) => s.id === presence.sessionId);
       if (session) {
-        openTerminalWindow(session);
+        openTerminalWindow(session, projectId);
       }
     },
-    [queries.agentPresence, queries.activeSessions, openTerminalWindow],
+    [queries.agentPresence, queries.activeSessions, openTerminalWindow, projectId],
   );
 
   const handleVerifyMcp = useCallback(async (): Promise<boolean> => {
@@ -1151,11 +1195,22 @@ function ChatContent({ selection }: { selection: ReturnType<typeof useSelectedPr
         sessionControls.rollingBackSessionIds[inlineTerminalSessionId];
       const savePoints = barSessionTree.savePoints;
       const liveNode = barSessionTree.byId.get(inlineTerminalSessionId)?.node;
+      const currentProviderName = selectedAgent.providerConfig?.providerName;
       let forkDisabledReason: string | undefined;
       if (otherActionPending) {
         forkDisabledReason = 'Wait until the current action completes.';
+      } else if (
+        liveNode &&
+        currentProviderName &&
+        sessionProviderMismatch(liveNode, currentProviderName)
+      ) {
+        forkDisabledReason = providerMismatchReason(
+          liveNode,
+          currentProviderName,
+          selectedAgent.name,
+        );
       } else if (savePoints?.available === false) {
-        forkDisabledReason = 'Save points are not available for this provider yet.';
+        forkDisabledReason = savePointsUnavailableReason(savePoints.reason);
       } else if (selectedAgentPresence?.activityState === 'busy') {
         forkDisabledReason = 'Wait until the agent completes its turn.';
       } else if (liveNode?.agentId && liveNode.agentId !== agentId) {
@@ -1235,7 +1290,7 @@ function ChatContent({ selection }: { selection: ReturnType<typeof useSelectedPr
                       liveSessionId={inlineTerminalSessionId}
                       liveSessionName={inlineTerminalSessionName}
                       activityState={selectedAgentPresence?.activityState}
-                      currentProviderName={selectedAgent.providerConfig?.providerName}
+                      currentProviderName={currentProviderName}
                       providerConfigs={selectedAgentConfigs}
                       controls={sessionControls}
                       open={sessionsModalOpen}

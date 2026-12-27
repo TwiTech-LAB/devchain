@@ -27,7 +27,16 @@ const logger = createLogger('RemoteLiveSyncService');
 const NO_ROWS_SINCE = '9999-12-31T00:00:00.000Z';
 
 /** Live tables the changes feed sends partially; every other live table arrives whole. */
-const PARTIAL_TABLES = ['epics', 'epic_tags', 'epic_comments', 'epic_time_segments'] as const;
+const PARTIAL_TABLES = [
+  'epics',
+  'epic_tags',
+  'epic_comments',
+  'epic_time_segments',
+  'work_events',
+  'gate_events',
+  'usage_runs',
+  'usage_run_models',
+] as const;
 
 const ID_SET_TABLES = ['epics', 'epic_comments', 'epic_time_segments'] as const;
 
@@ -370,7 +379,11 @@ export class RemoteLiveSyncService
     if (!response || !this.isCurrent(target)) return;
     const changes = response.value;
     const hash = wholeTablesHash(changes);
-    const apply = await this.needsApply(target, changes, hash);
+    const hasChanges = this.needsApply(target, changes, hash);
+    const home =
+      changes.idSets && !hasChanges ? await this.homeReconciliation(projectId) : undefined;
+    const apply =
+      hasChanges || (changes.idSets && !this.homeIdSetsMatch(home?.idSets, changes.idSets));
     if (!this.isCurrent(target)) return;
     if (apply) {
       try {
@@ -393,39 +406,61 @@ export class RemoteLiveSyncService
       await this.advanceCursor(binding, changes.cursor);
     }
     if (!this.isCurrent(target)) return;
+    if (
+      changes.workEventCount !== undefined ||
+      changes.gateEventCount !== undefined ||
+      changes.usageRunDigest !== undefined ||
+      changes.usageRunCount !== undefined
+    ) {
+      // A pull with rows may have repaired the gap itself. Only the ID-set
+      // comparison above needs a replica build.
+      const current =
+        !apply && home
+          ? home
+          : await this.builder.readReconciliation(
+              projectId,
+              changes.workEventCount !== undefined || changes.gateEventCount !== undefined,
+            );
+      if (!this.isCurrent(target)) return;
+      if (
+        (changes.workEventCount !== undefined &&
+          current.workEventCount !== changes.workEventCount) ||
+        (changes.gateEventCount !== undefined &&
+          current.gateEventCount !== changes.gateEventCount) ||
+        (changes.usageRunCount !== undefined && current.usageRunCount !== changes.usageRunCount) ||
+        (changes.usageRunDigest !== undefined && current.usageRunDigest !== changes.usageRunDigest)
+      ) {
+        await this.resnapshot(target, binding, read);
+        return;
+      }
+    }
     target.appliedHash = hash;
     if (response.full && changes.idSets) this.reconciled(target, response);
   }
 
-  /**
-   * A pull whose partial tables are empty, whose whole tables match the last
-   * apply and whose ID sets match home's changes nothing; skipping it keeps the
-   * event log and the clients quiet between host writes.
-   */
-  private async needsApply(
-    target: SyncTarget,
-    changes: ProjectReplicaChanges,
-    hash: string,
-  ): Promise<boolean> {
+  private needsApply(target: SyncTarget, changes: ProjectReplicaChanges, hash: string): boolean {
     const tables = changes.replica.tables;
-    if (PARTIAL_TABLES.some((table) => tables[table].length > 0)) return true;
-    if (hash !== target.appliedHash) return true;
-    if (!changes.idSets) return false;
-    return !(await this.homeIdSetsMatch(target.projectId, changes.idSets));
+    return (
+      hash !== target.appliedHash ||
+      PARTIAL_TABLES.some((table) => (tables[table]?.length ?? 0) > 0)
+    );
   }
 
-  private async homeIdSetsMatch(
-    projectId: string,
-    hostIdSets: ProjectReplicaIdSets,
-  ): Promise<boolean> {
+  private async homeReconciliation(projectId: string) {
     const home = await this.builder.build({
       projectIds: [projectId],
       scope: 'live',
       changedSince: NO_ROWS_SINCE,
       includeIdSets: true,
     });
-    if (!home.ok || !home.idSets) return false;
-    const homeIdSets = home.idSets;
+    return home.ok ? home : undefined;
+  }
+
+  private homeIdSetsMatch(
+    homeIdSets: ProjectReplicaIdSets | undefined,
+    hostIdSets: ProjectReplicaIdSets,
+  ): boolean {
+    if (!homeIdSets) return false;
     return ID_SET_TABLES.every((table) => sameIds(homeIdSets[table], hostIdSets[table]));
   }
 

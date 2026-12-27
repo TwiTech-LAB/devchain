@@ -10,6 +10,7 @@ import {
   providerConfigQueryKeys,
   providerConfigQueryPredicates,
 } from '@/ui/lib/provider-configs';
+import { MODEL_LIST_FAILED_MESSAGE, providerModelQueries } from '@/ui/lib/provider-models';
 import { providerEffortQueries } from '@/ui/lib/provider-efforts';
 import { Button } from '@/ui/components/ui/button';
 import { Input } from '@/ui/components/ui/input';
@@ -168,19 +169,6 @@ async function deleteProviderConfig(fetchFn: FetchFn, id: string): Promise<void>
   }
 }
 
-interface ProviderCatalogModel {
-  name: string;
-}
-
-async function fetchProviderModels(
-  fetchFn: FetchFn,
-  providerId: string,
-): Promise<ProviderCatalogModel[]> {
-  const res = await fetchFn(`/api/providers/${encodeURIComponent(providerId)}/models`);
-  if (!res.ok) throw new Error('Failed to fetch provider models');
-  return res.json() as Promise<ProviderCatalogModel[]>;
-}
-
 // Detect whether raw options text carries a conflicting flag for a structured
 // selection. Intentionally simple string/flag matching (full options parsing is
 // a registered backlog item).
@@ -215,9 +203,8 @@ export function ProviderConfigDefaultsFields({
 }) {
   const fetchFn = useFetchFactory();
   const backend = useAmbientBackend();
-  const { data: models } = useQuery({
-    queryKey: ['provider-models', providerId],
-    queryFn: () => fetchProviderModels(fetchFn, providerId),
+  const { data: models, isError: modelsFailed } = useQuery({
+    ...providerModelQueries.list(fetchFn, providerId, backend),
     enabled: !!providerId,
   });
 
@@ -249,12 +236,21 @@ export function ProviderConfigDefaultsFields({
             aria-label="Structured model default"
           >
             <option value="">None (use raw options)</option>
+            {/* With no list, the stored model needs its own option, or the select shows None. */}
+            {modelsFailed && model && !modelOptions.some((m) => m.name === model) && (
+              <option value={model}>{model}</option>
+            )}
             {modelOptions.map((m) => (
               <option key={m.name} value={m.name}>
                 {m.name}
               </option>
             ))}
           </select>
+          {modelsFailed && (
+            <p className="text-xs text-destructive mt-1" role="status">
+              {MODEL_LIST_FAILED_MESSAGE}
+            </p>
+          )}
         </div>
         {supportsEffort && (
           <div>

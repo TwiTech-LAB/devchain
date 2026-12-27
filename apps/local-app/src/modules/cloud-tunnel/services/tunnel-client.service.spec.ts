@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-require-imports, @typescript-eslint/no-empty-object-type, @typescript-eslint/no-unsafe-function-type, @typescript-eslint/no-wrapper-object-types */
 import { TunnelProgressReadService } from './tunnel-progress-read.service';
 import type { ActiveSessionLookup } from '../../sessions/services/active-session-lookup.service';
-import type { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
+import type { QuestionsService } from '../../questions/questions.service';
 import { TunnelClientService } from './tunnel-client.service';
 import { CloudSessionManagerService } from '../../cloud/services/cloud-session-manager.service';
 import { RefreshGateService } from '../../cloud/services/refresh-gate.service';
@@ -66,6 +66,7 @@ describe('TunnelClientService', () => {
   let service: TunnelClientService;
   let cloudSession: Partial<CloudSessionManagerService>;
   let refreshGate: Partial<RefreshGateService>;
+  let identity: jest.SpiedFunction<typeof fetch>;
   let keypair: Partial<TunnelKeypairService>;
   let handler: Partial<TunnelHandlerService>;
   let e2eeKeypair: Partial<E2eeKeypairService>;
@@ -100,6 +101,12 @@ describe('TunnelClientService', () => {
     refreshGate = {
       attemptRefresh: jest.fn().mockResolvedValue('success'),
     };
+    // Identity gives a relay token for each nonce.
+    identity = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        async () => new Response(JSON.stringify({ relay_token: 'relay-token' }), { status: 200 }),
+      );
 
     keypair = {
       getOrCreate: jest.fn().mockResolvedValue({
@@ -150,6 +157,7 @@ describe('TunnelClientService', () => {
       tokenSha256: 'c'.repeat(64),
       tokenCreatedAt: null,
       confirmDestructive: true,
+      codeReadingEnabled: true,
       publicAllowlist: ['192.0.2.1', '192.0.2.2'],
       publicLastConnection: null,
       approvedHelpers: [],
@@ -173,6 +181,8 @@ describe('TunnelClientService', () => {
     const settings = {
       getOperatorMcpSettings: () => operatorSettings,
       getOperatorVmBindings: () => vmBindings,
+      getOperatorVersionSalt: () => undefined,
+      saveOperatorVersionSalt: async () => undefined,
       updateOperatorMcpSettings: updateOperatorSettings,
     } as unknown as SettingsService;
     operatorAccess = new OperatorMcpAccessService(settings, operatorStatus);
@@ -223,7 +233,7 @@ describe('TunnelClientService', () => {
           listOperatorProgressBindings: () => assignments,
         },
         { listRunningMainSessions: () => [] } as unknown as ActiveSessionLookup,
-        {} as PendingAskUserQuestionService,
+        { waiting: () => [] } as unknown as QuestionsService,
         operatorAccess,
         operatorStatus,
         hostOperatorSettings,
@@ -264,6 +274,17 @@ describe('TunnelClientService', () => {
     service.onApplicationBootstrap();
 
     expect(WebSocket).toHaveBeenCalledTimes(1);
+  });
+
+  it('remembers the public settings from its start, also without a connection', () => {
+    operatorSettings = { ...operatorSettings, publicEnabled: true };
+    service.onModuleInit();
+    const { version } = operatorLink.read();
+    for (const codeReadingEnabled of [true, false, true]) {
+      operatorSettings = { ...operatorSettings, codeReadingEnabled };
+      service.handleOperatorPublicAccessChanged();
+    }
+    expect(operatorLink.read().version).not.toBe(version);
   });
 
   it('should disconnect on cloud.disconnected event', () => {
@@ -350,44 +371,425 @@ describe('TunnelClientService', () => {
     expect(WebSocket).toHaveBeenCalledTimes(2);
   });
 
-  it('should call refreshGate.attemptRefresh on 4001 close and reconnect on success', async () => {
+  it.each(['before', 'after'])(
+    'never refreshes or ends the login for a 4001 %s the challenge, and tries again',
+    async (when) => {
+      const WebSocket = require('ws').default;
+      service.handleCloudConnected();
+      const ws = mockInstances[0];
+      if (when === 'after') await attest(ws);
+
+      ws._emit('close', 4001, 'auth_failed');
+      await jest.advanceTimersByTimeAsync(2000);
+
+      expect(refreshGate.attemptRefresh).not.toHaveBeenCalled();
+      expect(WebSocket).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('waits 3 to 10 s after "busy", so that many PCs do not come back together', async () => {
     const WebSocket = require('ws').default;
+    jest.spyOn(Math, 'random').mockReturnValue(0);
     service.handleCloudConnected();
-
-    mockInstances[0]._emit('close', 4001, 'auth_failed');
-    await Promise.resolve();
-    await Promise.resolve();
-    await jest.advanceTimersByTimeAsync(0);
-
-    expect(refreshGate.attemptRefresh).toHaveBeenCalled();
-
-    jest.advanceTimersByTime(2000);
+    mockInstances[0]._emit('close', 1013, 'busy');
+    await jest.advanceTimersByTimeAsync(2_999);
+    expect(WebSocket).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
     expect(WebSocket).toHaveBeenCalledTimes(2);
   });
 
-  it('should reconnect on transient refresh failure after auth close', async () => {
-    (refreshGate.attemptRefresh as jest.Mock).mockResolvedValue('transient_failure');
-    const WebSocket = require('ws').default;
-    service.handleCloudConnected();
+  describe('relay token', () => {
+    const answer = (status: number, relay_token?: string) =>
+      new Response(JSON.stringify({ relay_token }), { status });
+    const nonces = () =>
+      identity.mock.calls.map(([, init]) => JSON.parse(String(init!.body)).nonce);
+    const relayAnswers = (ws: any) => sent(ws).filter(({ type }) => type === 'relay_auth');
+    const challenge = (nonce: string) => ({ type: 'relay_auth', v: 1, kind: 'challenge', nonce });
+    const accepted = { type: 'relay_auth', v: 1, kind: 'result', ok: true };
+    const status = (endsInMs: number) => ({
+      connected: true,
+      identityServiceUrl: 'https://identity.invalid',
+      expiresAt: new Date(Date.now() + endsInMs).toISOString(),
+    });
 
-    mockInstances[0]._emit('close', 4001, 'auth_failed');
-    await jest.advanceTimersByTimeAsync(100);
+    it('gives the account token only to Identity, and the relay token to the bridge', async () => {
+      (cloudSession.getStatus as jest.Mock).mockReturnValue(status(900_000));
+      service.handleCloudConnected();
+      const [, options] = require('ws').default.mock.calls[0];
+      expect(options.headers).toEqual({ 'x-devchain-relay-auth': '1' });
+      const ws = mockInstances[0];
+      await attest(ws);
+      expect(identity).toHaveBeenCalledWith(
+        'https://identity.invalid/auth/relay-token',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({ Authorization: 'Bearer valid-jwt' }),
+          body: JSON.stringify({ purpose: 'tunnel', nonce: 'operator-test' }),
+        }),
+      );
+      expect(sent(ws)[0]).toMatchObject({ type: 'attest', relayToken: 'relay-token' });
+      expect(JSON.stringify(sent(ws))).not.toContain('valid-jwt');
+    });
 
-    jest.advanceTimersByTime(2000);
-    expect(WebSocket).toHaveBeenCalledTimes(2);
-  });
+    it.each([
+      ['no answer', () => Promise.reject(new Error('down'))],
+      ['429', async () => answer(429)],
+      ['503', async () => answer(503)],
+    ])('closes without an attest and tries again after %s of Identity', async (_name, reply) => {
+      identity.mockImplementation(reply);
+      service.handleCloudConnected();
+      const ws = mockInstances[0];
+      await attest(ws);
+      expect(sent(ws)).toEqual([]);
+      expect(ws.close).toHaveBeenCalledTimes(1);
+      expect(refreshGate.attemptRefresh).not.toHaveBeenCalled();
+      ws._emit('close', 1005, '');
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(mockInstances).toHaveLength(2);
+    });
 
-  it('should stop reconnecting on permanent_failure from refreshGate', async () => {
-    (refreshGate.attemptRefresh as jest.Mock).mockResolvedValue('permanent_failure');
-    const WebSocket = require('ws').default;
-    service.handleCloudConnected();
-    expect(WebSocket).toHaveBeenCalledTimes(1);
+    it('refreshes the login once after a 401 of Identity and asks again', async () => {
+      identity.mockResolvedValueOnce(answer(401));
+      refreshGate.attemptRefresh = jest.fn(async () => {
+        (cloudSession.getAccessToken as jest.Mock).mockReturnValue('new-jwt');
+        return 'success' as const;
+      });
+      service.handleCloudConnected();
+      await attest(mockInstances[0]);
+      expect(refreshGate.attemptRefresh).toHaveBeenCalledTimes(1);
+      expect(identity.mock.calls[1][1]!.headers).toMatchObject({ Authorization: 'Bearer new-jwt' });
+      expect(sent(mockInstances[0])[0]).toMatchObject({ relayToken: 'relay-token' });
 
-    mockInstances[0]._emit('close', 4001, 'auth_failed');
-    await jest.advanceTimersByTimeAsync(100);
+      // A second 401 within 30 s does not ask for one more refresh.
+      identity.mockResolvedValueOnce(answer(401));
+      receive(mockInstances[0], challenge('n2'));
+      await flushMicrotasks();
+      expect(refreshGate.attemptRefresh).toHaveBeenCalledTimes(1);
+      expect(relayAnswers(mockInstances[0])).toEqual([{ type: 'relay_auth', v: 1, nonce: 'n2' }]);
+    });
 
-    jest.advanceTimersByTime(120_000);
-    expect(WebSocket).toHaveBeenCalledTimes(1);
+    it('refreshes a login that ends within a minute before it opens one socket', async () => {
+      const WebSocket = require('ws').default;
+      const getStatus = cloudSession.getStatus as jest.Mock;
+      getStatus.mockReturnValue(status(59_000));
+      let refreshed!: () => void;
+      refreshGate.attemptRefresh = jest.fn(
+        () => new Promise((resolve) => (refreshed = () => resolve('success'))),
+      );
+      service.handleCloudConnected();
+      service.onApplicationBootstrap();
+      expect(WebSocket).not.toHaveBeenCalled();
+      getStatus.mockReturnValue(status(900_000));
+      refreshed();
+      await flushMicrotasks();
+      expect(refreshGate.attemptRefresh).toHaveBeenCalledTimes(1);
+      expect(WebSocket).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits at most 10 s for the refresh and opens no socket with an ended login', async () => {
+      const WebSocket = require('ws').default;
+      (cloudSession.getStatus as jest.Mock).mockReturnValue(status(-1));
+      refreshGate.attemptRefresh = jest.fn(() => new Promise(() => {}));
+      service.handleCloudConnected();
+      await jest.advanceTimersByTimeAsync(10_000);
+      (cloudSession.getStatus as jest.Mock).mockReturnValue(status(900_000));
+      expect(WebSocket).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(WebSocket).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers the newest nonce of the open tunnel, one request at a time', async () => {
+      const ws = await driveToReady();
+      const waiting: ((response: Response) => void)[] = [];
+      identity.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
+      for (const nonce of ['n1', 'n2', 'n3']) receive(ws, challenge(nonce));
+      await flushMicrotasks();
+      expect(nonces()).toEqual(['n1']);
+      waiting[0](answer(200, 't1'));
+      await flushMicrotasks();
+      expect(nonces()).toEqual(['n1', 'n3']);
+      waiting[1](answer(503));
+      await flushMicrotasks();
+      expect(relayAnswers(ws)).toEqual([
+        { type: 'relay_auth', v: 1, nonce: 'n1', token: 't1' },
+        { type: 'relay_auth', v: 1, nonce: 'n3' },
+      ]);
+    });
+
+    it('answers a nonce of a new tunnel although an exchange of the old one still runs', async () => {
+      const old = await driveToReady();
+      const waiting: ((response: Response) => void)[] = [];
+      identity.mockImplementation(() => new Promise((resolve) => waiting.push(resolve)));
+      receive(old, challenge('n1'));
+      await flushMicrotasks();
+      const next: any = { readyState: 1, send: jest.fn(), close: jest.fn() };
+      (service as any).ws = next;
+      void (service as any).handleMessage(next, Buffer.from(JSON.stringify(challenge('n2'))));
+      waiting[0](answer(200, 't1'));
+      await flushMicrotasks();
+      waiting[1](answer(200, 't2'));
+      await flushMicrotasks();
+      expect(relayAnswers(old)).toEqual([]);
+      expect(relayAnswers(next)).toEqual([{ type: 'relay_auth', v: 1, nonce: 'n2', token: 't2' }]);
+    });
+
+    describe('what the settings page shows', () => {
+      const relay = () => operatorStatus.read(true).publicRelay;
+      const down = () => identity.mockRejectedValue(new Error('down'));
+      const tokenEnd = () => Date.now() + 900_000;
+      const twoHours = 7_200_000;
+      const outage = (end: number | null) => ({
+        problem: 'sign-in-unreachable',
+        endsAt: end && new Date(end + twoHours).toISOString(),
+        changeWaits: false,
+      });
+
+      beforeEach(() => {
+        (cloudSession.getStatus as jest.Mock).mockReturnValue(status(3_600_000));
+        identity.mockImplementation(
+          async () => new Response(JSON.stringify({ relay_token: 't', expires_in: 900 })),
+        );
+      });
+
+      async function open() {
+        service.handleCloudConnected();
+        const ws = mockInstances[0];
+        await attest(ws);
+        const end = tokenEnd();
+        receive(ws, { type: 'ready', instanceId: 'inst-42' });
+        await flushMicrotasks();
+        return { ws, end };
+      }
+
+      it('shows the end of the last token that the bridge accepted, plus 2 h', async () => {
+        const { ws, end } = await open();
+        expect(relay()).toBeUndefined();
+
+        await jest.advanceTimersByTimeAsync(5_000);
+        receive(ws, challenge('n1'));
+        await flushMicrotasks();
+        const newer = tokenEnd();
+        await jest.advanceTimersByTimeAsync(5_000);
+        down();
+        receive(ws, challenge('n2'));
+        await flushMicrotasks();
+        // The bridge has not said yes to n1.
+        expect(relay()).toEqual(outage(end));
+        receive(ws, { ...accepted, nonce: 'other' });
+        await flushMicrotasks();
+        expect(relay()).toEqual(outage(end));
+        receive(ws, { ...accepted, nonce: 'n1' });
+        await flushMicrotasks();
+        expect(relay()).toEqual(outage(newer));
+
+        // The next connection knows nothing of the old one.
+        ws._emit('close', 1013, 'identity_unavailable');
+        expect(relay()).toEqual(outage(null));
+        await jest.advanceTimersByTimeAsync(2_000);
+        await attest(mockInstances[1]);
+        expect(relay()).toEqual(outage(null));
+      });
+
+      it('sees an outage by its own login, and by the close of the bridge', async () => {
+        const { ws, end } = await open();
+        (cloudSession.getStatus as jest.Mock).mockReturnValue(status(-1));
+        expect(relay()).toEqual(outage(end));
+        (cloudSession.getStatus as jest.Mock).mockReturnValue(status(900_000));
+        expect(relay()).toBeUndefined();
+        ws._emit('close', 4001, 'relay_expired');
+        expect(relay()).toBeUndefined();
+        await jest.advanceTimersByTimeAsync(2_000);
+        mockInstances[1]._emit('close', 1013, 'identity_unavailable');
+        expect(relay()).toEqual(outage(null));
+        service.handleCloudDisconnected();
+        expect(relay()).toBeUndefined();
+      });
+
+      it.each(['a close with 4001', 'an old challenge'])(
+        'says that the relay server is too old after %s, until a new one answers',
+        async (sign) => {
+          const old = { problem: 'server-too-old', endsAt: null, changeWaits: false };
+          service.handleCloudConnected();
+          const ws = mockInstances[0];
+          if (sign === 'an old challenge') {
+            receive(ws, { type: 'challenge', nonce: 'n', ts: 't' });
+            await flushMicrotasks();
+            expect(sent(ws)).toEqual([]);
+            expect(ws.close).toHaveBeenCalled();
+            ws._emit('close', 1005, '');
+          } else ws._emit('close', 4001, 'auth_failed');
+          expect(relay()).toEqual(old);
+          expect(identity).not.toHaveBeenCalled();
+          expect(refreshGate.attemptRefresh).not.toHaveBeenCalled();
+
+          await jest.advanceTimersByTimeAsync(2_000);
+          expect(relay()).toEqual(old);
+          await attest(mockInstances[1]);
+          expect(relay()).toBeUndefined();
+        },
+      );
+    });
+
+    describe('link update without a proof', () => {
+      let ws: any;
+      const kid = 'a'.repeat(32);
+      const helper = { kid } as OperatorMcpSettings['approvedHelpers'][number];
+      const refuse = (id: string) =>
+        receive(ws, {
+          type: 'ctrl',
+          v: 1,
+          ctrl: 'operator_link_result',
+          id,
+          accepted: false,
+          acceptedVersion: null,
+          waiting: 'identity',
+        });
+      const change = (patch: Partial<OperatorMcpSettings>) => {
+        operatorSettings = { ...operatorSettings, ...patch };
+        service.handleOperatorPublicAccessChanged();
+      };
+
+      beforeEach(async () => {
+        (cloudSession.getStatus as jest.Mock).mockReturnValue(status(900_000));
+        setPublicLink(firstLink);
+        operatorSettings.approvedHelpers = [helper];
+        service.handleCloudConnected();
+        ws = mockInstances[0];
+        await attest(ws);
+        await readyForOperator(ws, true, operatorLink.read().version);
+        ws.send.mockClear();
+      });
+
+      it.each(['a refusal', '20 s without an answer'])(
+        'keeps the tunnel after %s and sends the newest state after the next proof',
+        async (what) => {
+          change({ publicLinkId: nextLink });
+          const [first] = operatorLinkCommands(ws);
+          if (what === 'a refusal') refuse(first.id);
+          else await jest.advanceTimersByTimeAsync(20_000);
+          await flushMicrotasks();
+          expect(operatorLinkCommands(ws)).toHaveLength(1);
+          expect(ws.close).not.toHaveBeenCalled();
+          expect(operatorStatus.read(true).publicStatus).not.toBe('active');
+
+          receive(ws, accepted);
+          await flushMicrotasks();
+          const again = operatorLinkCommands(ws)[1];
+          expect(again).toMatchObject({ linkHash: nextHash, helperKids: [kid] });
+          acknowledgeOperatorLink(ws, again.id, again.version);
+          await flushMicrotasks();
+          expect(operatorStatus.read(true).publicStatus).toBe('active');
+          receive(ws, accepted);
+          await flushMicrotasks();
+          expect(operatorLinkCommands(ws)).toHaveLength(2);
+        },
+      );
+
+      it('waits 20 s for the answer and not less, and shows that the change waits', async () => {
+        const waits = () => operatorStatus.read(true).publicRelay?.changeWaits;
+        change({ publicLinkId: nextLink });
+        await jest.advanceTimersByTimeAsync(19_999);
+        expect(waits()).toBeUndefined();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(waits()).toBe(true);
+        // "Off" needs no proof, so nothing waits after its answer.
+        change({ publicEnabled: false });
+        acknowledgeOperatorLink(ws, operatorLinkCommands(ws)[1].id, null, false);
+        await flushMicrotasks();
+        expect(waits()).toBeUndefined();
+      });
+
+      it('takes a yes that comes after more than 20 s at once', async () => {
+        change({ publicLinkId: nextLink });
+        const [update] = operatorLinkCommands(ws);
+        await jest.advanceTimersByTimeAsync(25_000);
+        expect(operatorStatus.read(true).publicRelay?.changeWaits).toBe(true);
+        acknowledgeOperatorLink(ws, update.id, update.version);
+        await flushMicrotasks();
+        expect(operatorStatus.read(true).publicRelay).toBeUndefined();
+        expect(operatorStatus.read(true).publicStatus).toBe('active');
+        operator.handle.mockResolvedValueOnce({
+          type: 'operator',
+          v: 1,
+          id: 'late',
+          status: 200,
+          headers: {},
+          body: '',
+        });
+        receive(ws, {
+          type: 'operator',
+          v: 1,
+          id: 'late',
+          linkHash: nextHash,
+          clientIp: '192.0.2.1',
+          headers: {},
+          body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+        });
+        await flushMicrotasks();
+        const [, isConfirmed] = operator.handle.mock.lastCall!;
+        expect(isConfirmed()).toBe(true);
+        receive(ws, accepted);
+        await flushMicrotasks();
+        expect(operatorLinkCommands(ws)).toHaveLength(1);
+      });
+
+      it('does not send the same state twice if the proof comes while a newer update waits', async () => {
+        change({ publicLinkId: nextLink });
+        refuse(operatorLinkCommands(ws)[0].id);
+        await flushMicrotasks();
+        change({ confirmDestructive: false });
+        const [, second] = operatorLinkCommands(ws);
+        receive(ws, accepted);
+        await flushMicrotasks();
+        acknowledgeOperatorLink(ws, second.id, second.version);
+        await flushMicrotasks();
+        expect(operatorLinkCommands(ws)).toHaveLength(2);
+        expect(operatorStatus.read(true)).toMatchObject({ publicStatus: 'active' });
+        expect(operatorStatus.read(true).publicRelay).toBeUndefined();
+      });
+
+      it('sends an update for a new VM that has no relay login, and none for a new name', async () => {
+        remotes = [{ id: 'vm-1', name: 'VM' }];
+        service.handleOperatorPublicAccessChanged();
+        const [update] = operatorLinkCommands(ws);
+        expect(update).toMatchObject({ members: [] });
+        acknowledgeOperatorLink(ws, update.id, update.version);
+        await flushMicrotasks();
+        remotes = [{ id: 'vm-1', name: 'Renamed' }];
+        service.handleOperatorPublicAccessChanged();
+        expect(operatorLinkCommands(ws)).toHaveLength(1);
+        change({ publicEnabled: false });
+        acknowledgeOperatorLink(ws, operatorLinkCommands(ws)[1].id, null, false);
+        await flushMicrotasks();
+        remotes = [];
+        service.handleOperatorPublicAccessChanged();
+        expect(operatorLinkCommands(ws)).toHaveLength(2);
+      });
+
+      it('sends "off" and a removed helper at once, and any other change after the wait', async () => {
+        change({ publicLinkId: nextLink });
+        change({ confirmDestructive: false });
+        expect(operatorLinkCommands(ws)).toHaveLength(1);
+        change({ approvedHelpers: [] });
+        expect(operatorLinkCommands(ws)).toHaveLength(2);
+        expect(operatorLinkCommands(ws)[1]).toMatchObject({ publicEnabled: true, helperKids: [] });
+
+        // The answer to the replaced update changes nothing.
+        refuse(operatorLinkCommands(ws)[0].id);
+        change({ approvedHelpers: [helper] });
+        await flushMicrotasks();
+        expect(operatorLinkCommands(ws)).toHaveLength(2);
+        refuse(operatorLinkCommands(ws)[1].id);
+        await flushMicrotasks();
+        expect(operatorLinkCommands(ws)).toHaveLength(3);
+        expect(operatorLinkCommands(ws)[2]).toMatchObject({ helperKids: [kid] });
+
+        change({ publicEnabled: false });
+        expect(operatorLinkCommands(ws)).toHaveLength(4);
+        expect(operatorLinkCommands(ws)[3]).toMatchObject({ publicEnabled: false });
+        expect(ws.close).not.toHaveBeenCalled();
+      });
+    });
   });
 
   it.each([
@@ -409,8 +811,11 @@ describe('TunnelClientService', () => {
     service.handleCloudConnected();
     const ws = mockInstances[0];
 
-    ws._emit('message', Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't' })));
-    for (let i = 0; i < 6; i++) await Promise.resolve();
+    ws._emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't', relayAuth: { v: 1 } })),
+    );
+    await flushMicrotasks();
 
     const attestCall = ws.send.mock.calls.find((c: any[]) => JSON.parse(c[0]).type === 'attest');
     expect(JSON.parse(attestCall[0]).label).toBe(label ?? require('os').hostname());
@@ -421,14 +826,19 @@ describe('TunnelClientService', () => {
     service.handleCloudConnected();
     const ws = mockInstances[0];
 
-    ws._emit('message', Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't' })));
-    for (let i = 0; i < 6; i++) await Promise.resolve();
+    ws._emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't', relayAuth: { v: 1 } })),
+    );
+    await flushMicrotasks();
 
     const attestCall = ws.send.mock.calls.find((c: any[]) => JSON.parse(c[0]).type === 'attest');
     if (claimed) {
       expect(JSON.parse(attestCall[0]).role).toBe('host');
+      expect(JSON.parse(attestCall[0])).not.toHaveProperty('operatorRoutineAnswers');
     } else {
       expect(JSON.parse(attestCall[0])).not.toHaveProperty('role');
+      expect(JSON.parse(attestCall[0]).operatorRoutineAnswers).toEqual({ v: 1 });
     }
   });
 
@@ -436,9 +846,12 @@ describe('TunnelClientService', () => {
     service.handleCloudConnected();
     const ws = mockInstances[0];
 
-    ws._emit('message', Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't' })));
+    ws._emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't', relayAuth: { v: 1 } })),
+    );
     // Flush the respondToChallenge microtask chain (getOrCreate → sign → exportPublic → send).
-    for (let i = 0; i < 6; i++) await Promise.resolve();
+    await flushMicrotasks();
 
     const attestCall = ws.send.mock.calls.find((c: any[]) => JSON.parse(c[0]).type === 'attest');
     const e2ee = JSON.parse(attestCall[0]).e2ee;
@@ -460,8 +873,11 @@ describe('TunnelClientService', () => {
     service.handleCloudConnected();
     const ws = mockInstances[0];
 
-    ws._emit('message', Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't' })));
-    for (let i = 0; i < 8; i++) await Promise.resolve();
+    ws._emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't', relayAuth: { v: 1 } })),
+    );
+    await flushMicrotasks();
 
     const attest = ws.send.mock.calls
       .map((call: any[]) => JSON.parse(call[0]))
@@ -478,9 +894,12 @@ describe('TunnelClientService', () => {
     service.handleCloudConnected();
     const ws = mockInstances[0];
 
-    ws._emit('message', Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't' })));
+    ws._emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'n', ts: 't', relayAuth: { v: 1 } })),
+    );
     // Flush the respondToChallenge microtask chain (getOrCreate → sign → exportPublic → send).
-    for (let i = 0; i < 6; i++) await Promise.resolve();
+    await flushMicrotasks();
 
     const attestCall = ws.send.mock.calls.find((c: any[]) => JSON.parse(c[0]).type === 'attest');
     expect(attestCall).toBeDefined();
@@ -557,7 +976,7 @@ describe('TunnelClientService', () => {
     return ws;
   }
 
-  async function flushMicrotasks(count = 8): Promise<void> {
+  async function flushMicrotasks(count = 30): Promise<void> {
     for (let i = 0; i < count; i++) await Promise.resolve();
   }
 
@@ -629,7 +1048,12 @@ describe('TunnelClientService', () => {
   }
 
   async function attest(ws: any): Promise<void> {
-    receive(ws, { type: 'challenge', nonce: 'operator-test', ts: 'test-time' });
+    receive(ws, {
+      type: 'challenge',
+      nonce: 'operator-test',
+      ts: 'test-time',
+      relayAuth: { v: 1 },
+    });
     await flushMicrotasks();
   }
 
@@ -730,6 +1154,55 @@ describe('TunnelClientService', () => {
       expect(updateOperatorSettings).not.toHaveBeenCalled();
     });
 
+    it('does not count a late yes for a removal as the accepted progress of a VM', async () => {
+      operatorSettings.publicAllowlist = ['192.0.2.1'];
+      operatorSettings.approvedHelpers = [
+        { kid: 'a'.repeat(32) } as OperatorMcpSettings['approvedHelpers'][number],
+      ];
+      service.handleCloudConnected();
+      const ws = mockInstances[0];
+      await attest(ws);
+      receive(ws, { ...ready, operatorProgress: { v: 2 } });
+      await flushMicrotasks();
+      const accept = async (update: any) => {
+        receive(ws, {
+          type: 'ctrl',
+          v: 1,
+          ctrl: 'operator_link_result',
+          id: update.id,
+          accepted: true,
+          acceptedVersion: update.version,
+          progressReceipt: {
+            revision: update.progressPolicy.revision,
+            confirmedAt: new Date().toISOString(),
+          },
+        });
+        await flushMicrotasks();
+      };
+      const change = (patch: Partial<OperatorMcpSettings>) => {
+        operatorSettings = { ...operatorSettings, ...patch };
+        service.handleOperatorPublicAccessChanged();
+      };
+      const [first] = operatorLinkCommands(ws);
+      await accept(first);
+      change({ publicAllowlist: ['192.0.2.1', '192.0.2.2'] });
+      expect(operatorStatus.getAcceptedProgress()).toMatchObject({ onlyAdds: true });
+      const [, wider] = operatorLinkCommands(ws);
+      await accept(wider);
+
+      change({ approvedHelpers: [] });
+      const [, , removal] = operatorLinkCommands(ws);
+      await jest.advanceTimersByTimeAsync(20_000);
+      change({ publicAllowlist: ['192.0.2.1', '192.0.2.2', '192.0.2.3'] });
+      expect(operatorLinkCommands(ws)).toHaveLength(4);
+      await accept(removal);
+      // The VMs still hold the state with the helper, so nothing may keep a push from them.
+      expect(operatorStatus.getAcceptedProgress()).toMatchObject({
+        policy: { revision: wider.progressPolicy.revision },
+        onlyAdds: false,
+      });
+    });
+
     it('isolates typed Home reads from MCP and RPC and requires the accepted socket revision', async () => {
       service.handleCloudConnected();
       const ws = mockInstances[0];
@@ -784,6 +1257,17 @@ describe('TunnelClientService', () => {
         code: 'stale',
       });
       expect(await readResult({ expiresAt: Date.now() })).toEqual({ op: 'error', code: 'expired' });
+
+      // A change that waits for its proof stops nothing, but an address that was away waits too.
+      const allow = (publicAllowlist: string[]) => {
+        operatorSettings = { ...operatorSettings, publicAllowlist };
+        service.handleOperatorSettingsChanged();
+        return readResult();
+      };
+      const known = operatorSettings.publicAllowlist;
+      expect(await allow([...known, '192.0.2.77'])).toMatchObject({ op: 'home-page' });
+      expect(await allow(['192.0.2.77'])).toEqual({ op: 'error', code: 'forbidden' });
+      expect(await allow(known)).toEqual({ op: 'error', code: 'stale' });
       const before = ws.send.mock.calls.length;
       await readResult({ method: 'chat.getPendingMessages', jsonrpc: '2.0' });
       await readResult({ v: 1 });
@@ -863,7 +1347,8 @@ describe('TunnelClientService', () => {
       assignments.push({ remoteId, projectId });
       ack(first.id, first.progressPolicy.revision);
       await flushMicrotasks();
-      expect(operatorStatus.getAcceptedProgress()).toBeUndefined();
+      expect(operatorStatus.getAcceptedProgress()?.policy).toEqual(first.progressPolicy);
+      expect(operatorStatus.read(true).publicProgressPublishState).toBe('pending');
       const [, second] = operatorLinkCommands(ws);
       expect(second.version).toBe(first.version);
       expect(second.progressPolicy.assignments[0].projectIds).toEqual([projectId]);
@@ -877,7 +1362,8 @@ describe('TunnelClientService', () => {
       expect(operatorStatus.getAcceptedProgress()?.policy).toEqual(second.progressPolicy);
       assignments = [];
       service.reconcileOperatorLink();
-      expect(operatorStatus.getAcceptedProgress()).toBeUndefined();
+      expect(operatorStatus.getAcceptedProgress()?.policy).toEqual(second.progressPolicy);
+      expect(operatorStatus.read(true).publicProgressPublishState).toBe('pending');
       expect(operatorLinkCommands(ws).at(-1).progressPolicy.assignments[0].projectIds).toEqual([]);
     });
 
@@ -1186,6 +1672,7 @@ describe('TunnelClientService', () => {
         linkHash,
         tokenSha256: null,
         version,
+        helperKids: [],
       },
     ]);
     const [initial] = operatorLinkCommands(ws);
@@ -1209,6 +1696,7 @@ describe('TunnelClientService', () => {
       linkHash,
       tokenSha256: null,
       version: updatedVersion,
+      helperKids: [],
     });
     acknowledgeOperatorLink(ws, setLink.id, null);
 
@@ -1242,6 +1730,7 @@ describe('TunnelClientService', () => {
       publicEnabled: false,
       linkHash: null,
       tokenSha256: null,
+      helperKids: [],
     });
     acknowledgeOperatorLink(ws, clearLink.id, null, false);
     expect(ws.close).not.toHaveBeenCalled();
@@ -1411,7 +1900,9 @@ describe('TunnelClientService', () => {
       });
       receive(ws, call);
       await flushMicrotasks();
-      expect(operator.handle.mock.calls).toEqual(status === 200 ? [[call]] : []);
+      expect(operator.handle.mock.calls).toEqual(
+        status === 200 ? [[call, expect.any(Function), expect.any(Function)]] : [],
+      );
       expect(sent(ws)).toContainEqual({
         type: 'operator',
         v: 1,
@@ -1453,10 +1944,10 @@ describe('TunnelClientService', () => {
     ];
     for (const [index, mutate] of mutations.entries()) {
       mutate();
-      const { version, linkHash, tokenSha256 } = operatorLink.read();
-      expect(version).not.toBe(accepted);
       service.handleOperatorPublicAccessChanged();
       service.reconcileOperatorLink();
+      const { version, linkHash, tokenSha256 } = operatorLink.read();
+      expect(version).not.toBe(accepted);
       const commands = operatorLinkCommands(ws);
       expect(commands).toHaveLength(index + 2);
       expect(commands[index + 1]).toMatchObject({ version, linkHash, tokenSha256 });
@@ -1706,10 +2197,13 @@ describe('TunnelClientService', () => {
 
     acknowledgeOperatorLink(ws, first.id, changed);
     const [, , reverted] = operatorLinkCommands(ws);
-    expect(reverted).toMatchObject({ version: original });
-    expect(operatorStatus.isVersionAccepted(original)).toBe(false);
-    acknowledgeOperatorLink(ws, reverted.id, original);
-    expect(operatorStatus.isVersionAccepted(original)).toBe(true);
+    const { version } = operatorLink.read();
+    expect(reverted).toMatchObject({ version });
+    // The bridge accepted "changed", and this PC took a right of it away.
+    expect([original, changed]).not.toContain(version);
+    expect(operatorStatus.isVersionAccepted(version)).toBe(false);
+    acknowledgeOperatorLink(ws, reverted.id, version);
+    expect(operatorStatus.isVersionAccepted(version)).toBe(true);
   });
 
   it.each([
@@ -1805,45 +2299,39 @@ describe('TunnelClientService', () => {
     expect(operatorStatus.read(true).publicStatus).toBe('unsupported');
   });
 
-  it.each(['timeout', 'send error'] as const)(
-    'closes the tunnel once and reattests after an operator link %s',
-    async (failure) => {
-      (cloudSession.getStatus as jest.Mock).mockReturnValue({ connected: true });
-      setPublicLink(firstLink);
-      service.handleCloudConnected();
-      const ws = mockInstances[0];
-      await attest(ws);
-      await readyForOperator(ws, true, operatorLink.read().version);
-      expect(operatorStatus.read(true).publicStatus).toBe('active');
+  it('closes the tunnel once and reattests after an operator link send error', async () => {
+    (cloudSession.getStatus as jest.Mock).mockReturnValue({ connected: true });
+    setPublicLink(firstLink);
+    service.handleCloudConnected();
+    const ws = mockInstances[0];
+    await attest(ws);
+    await readyForOperator(ws, true, operatorLink.read().version);
+    expect(operatorStatus.read(true).publicStatus).toBe('active');
 
-      if (failure === 'send error') {
-        ws.send.mockImplementationOnce((_payload: string, callback: (error: Error) => void) => {
-          callback(new Error('socket error'));
-        });
-      }
-      setPublicLink(nextLink);
-      service.handleOperatorPublicAccessChanged();
-      expect(operatorLinkCommands(ws)).toHaveLength(2);
-      jest.advanceTimersByTime(5_001);
-      expect(ws.close).toHaveBeenCalledTimes(1);
-      expect(ws.close).toHaveBeenCalledWith(1012, 'operator_link_reconcile_failed');
-      expect(operatorStatus.read(true).publicStatus).toBe('connecting');
+    ws.send.mockImplementationOnce((_payload: string, callback: (error: Error) => void) => {
+      callback(new Error('socket error'));
+    });
+    setPublicLink(nextLink);
+    service.handleOperatorPublicAccessChanged();
+    expect(operatorLinkCommands(ws)).toHaveLength(2);
+    expect(ws.close).toHaveBeenCalledTimes(1);
+    expect(ws.close).toHaveBeenCalledWith(1012, 'operator_link_reconcile_failed');
+    expect(operatorStatus.read(true).publicStatus).toBe('connecting');
 
-      ws._emit('close', 1012);
-      jest.advanceTimersByTime(2_000);
-      const replacement = mockInstances[1];
-      await attest(replacement);
-      expect(operatorLinkCommands(replacement)).toEqual([]);
-      await readyForOperator(replacement, false);
-      expect(operatorLinkCommands(replacement)).toEqual([
-        expect.objectContaining({
-          publicEnabled: true,
-          linkHash: nextHash,
-          version: operatorLink.read().version,
-        }),
-      ]);
-    },
-  );
+    ws._emit('close', 1012);
+    jest.advanceTimersByTime(2_000);
+    const replacement = mockInstances[1];
+    await attest(replacement);
+    expect(operatorLinkCommands(replacement)).toEqual([]);
+    await readyForOperator(replacement, false);
+    expect(operatorLinkCommands(replacement)).toEqual([
+      expect.objectContaining({
+        publicEnabled: true,
+        linkHash: nextHash,
+        version: operatorLink.read().version,
+      }),
+    ]);
+  });
 
   it('processes operator calls independently and drops a late answer from a closed socket', async () => {
     const ws = await driveToReady();
@@ -1952,7 +2440,9 @@ describe('TunnelClientService', () => {
       });
       receive(ws, frame);
       await flushMicrotasks();
-      expect(operator.handleSealed.mock.calls).toEqual(forwarded ? [[frame, instanceId]] : []);
+      expect(operator.handleSealed.mock.calls).toEqual(
+        forwarded ? [[frame, instanceId, expect.any(Function), expect.any(Function)]] : [],
+      );
       expect(sent(ws)).toContainEqual(
         expect.objectContaining({
           type: 'operator_sealed',
@@ -2200,7 +2690,14 @@ describe('TunnelClientService', () => {
     const reconnected = mockInstances[1];
     reconnected._emit(
       'message',
-      Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'next', ts: 'attestation' })),
+      Buffer.from(
+        JSON.stringify({
+          type: 'challenge',
+          nonce: 'next',
+          ts: 'attestation',
+          relayAuth: { v: 1 },
+        }),
+      ),
     );
     await flushMicrotasks();
     const attest = reconnected.send.mock.calls

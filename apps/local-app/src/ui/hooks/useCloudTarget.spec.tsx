@@ -8,7 +8,7 @@ import { CLOUD_TARGET_STORAGE_KEY } from '@/ui/lib/cloud-target';
 import type { RemoteListItemDto } from '@/modules/remotes/dtos/remote.dto';
 
 jest.mock('./useRemotes', () => ({
-  useRemotes: () => ({ remotes: mockRemotes, remotesLoading: false }),
+  useRemotes: () => ({ remotes: mockRemotes, remotesLoading: false, remotesLoaded: true }),
 }));
 
 let mockRemotes: RemoteListItemDto[];

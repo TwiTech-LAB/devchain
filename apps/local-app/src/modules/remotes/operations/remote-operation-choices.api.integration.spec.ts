@@ -8,6 +8,7 @@ import type { RemoteOperation } from '../../storage/models/domain.models';
 import { RemotesService } from '../services/remotes.service';
 import { RemoteHostClient } from './remote-host.client';
 import { RemoteOperationRunner } from './remote-operation.runner';
+import { VM_SIGN_INS_LOST_TEXT } from '../dtos/shared-vm.dto';
 
 jest.mock('node:os', () => {
   const actual = jest.requireActual<typeof import('node:os')>('node:os');
@@ -251,8 +252,40 @@ describe('Remote operation choices over HTTP', () => {
     expect(operation).toMatchObject({
       kind: 'reset_vm',
       remoteId: remote.id,
-      details: { force: true },
+      details: { force: true, signInWarning: VM_SIGN_INS_LOST_TEXT },
     });
+  });
+
+  it('keeps the sign-in warning on a failed Reset and after its Retry', async () => {
+    const remote = await createManagedRemote('reset-retry');
+    const { id } = await postOperation(`/api/remotes/${remote.id}/reset`, {});
+    await api.storage.updateRemoteOperation(id, { state: 'failed' });
+
+    const read = await api.app.inject({ method: 'GET', url: `/api/remotes/operations/${id}` });
+    expect(read.json()).toMatchObject({
+      state: 'failed',
+      details: { signInWarning: VM_SIGN_INS_LOST_TEXT },
+    });
+    const retried = await postOperation(`/api/remotes/operations/${id}/retry`, {});
+
+    expect(retried.details.signInWarning).toBe(VM_SIGN_INS_LOST_TEXT);
+  });
+
+  it('gives a Destroy without a VM to delete no sign-in warning', async () => {
+    const remote = await createManagedRemote('destroy-nothing');
+    const create = await api.storage.createRemoteOperation({
+      kind: 'create_vm',
+      remoteId: remote.id,
+      projectId: null,
+      details: {},
+      steps: [],
+    });
+    await api.storage.updateRemoteOperation(create.id, { state: 'failed' });
+    await api.storage.updateRemoteVmIdentity(remote.id, null);
+
+    const operation = await postOperation(`/api/remotes/${remote.id}/destroy-vm`, {});
+
+    expect(operation.details).not.toHaveProperty('signInWarning');
   });
 
   it('stores explicit and default force values for VM destroy', async () => {
@@ -265,12 +298,12 @@ describe('Remote operation choices over HTTP', () => {
     expect(withForce).toMatchObject({
       kind: 'destroy_vm',
       remoteId: forced.id,
-      details: { force: true },
+      details: { force: true, signInWarning: VM_SIGN_INS_LOST_TEXT },
     });
     expect(withoutForce).toMatchObject({
       kind: 'destroy_vm',
       remoteId: normal.id,
-      details: { force: false },
+      details: { force: false, signInWarning: VM_SIGN_INS_LOST_TEXT },
     });
   });
 });

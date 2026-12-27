@@ -20,12 +20,18 @@ describe('provider auth family write-back through the health poll', () => {
   let waitForValue: typeof import('../../common/test/two-instance.fixture').waitForValue;
   let homeHome: string;
 
-  const CODEX_V1 = '{"auth_mode":"chatgpt","tokens":{"refresh_token":"codex-r1"}}';
-  const CODEX_V2 = '{"auth_mode":"chatgpt","tokens":{"refresh_token":"codex-r2"}}';
-  const CODEX_V3 = '{"auth_mode":"chatgpt","tokens":{"refresh_token":"codex-r3"}}';
-  const CODEX_V4 = '{"auth_mode":"chatgpt","tokens":{"refresh_token":"codex-r4"}}';
-  const AGY_V1 = '{"token":"agy-t1"}';
-  const AGY_V2 = '{"token":"agy-t2"}';
+  // Codex and OpenCode Console rotate the refresh token and name the user; Google keeps its token.
+  const idToken = `e30.${Buffer.from('{"iss":"https://issuer.example","sub":"user-1"}').toString('base64url')}.s`;
+  const codexFile = (refresh: string) =>
+    `{"auth_mode":"chatgpt","tokens":{"id_token":"${idToken}","refresh_token":"${refresh}"}}`;
+  const agyFile = (access: string) =>
+    `{"token":{"access_token":"${access}","refresh_token":"agy-r"},"auth_method":"consumer"}`;
+  const CODEX_V1 = codexFile('codex-r1');
+  const CODEX_V2 = codexFile('codex-r2');
+  const CODEX_V3 = codexFile('codex-r3');
+  const CODEX_V4 = codexFile('codex-r4');
+  const AGY_V1 = agyFile('agy-t1');
+  const AGY_V2 = agyFile('agy-t2');
 
   beforeAll(async () => {
     rootDir = mkdtempSync(join(tmpdir(), 'devchain-family-writeback-'));
@@ -129,8 +135,13 @@ describe('provider auth family write-back through the health poll', () => {
   it('updates only the checked-out OpenCode oauth entry and leaves imported api entries alone', async () => {
     const oauthEntry = await checkedOutFamily('opencode', {
       payloadKind: 'opencode-entry',
-      providerId: 'github',
-      entry: { type: 'oauth', access: 'oc-old-access', refresh: 'oc-old-refresh' },
+      providerId: 'opencode',
+      entry: {
+        type: 'oauth',
+        access: 'oc-old-access',
+        refresh: 'oc-old-refresh',
+        accountId: 'user-1',
+      },
     });
     const apiEntry = await instances.home.storage.createProviderAuthEntry({
       provider: 'opencode',
@@ -149,7 +160,12 @@ describe('provider auth family write-back through the health poll', () => {
       '.local/share/opencode/auth.json',
       `${JSON.stringify(
         {
-          github: { type: 'oauth', access: 'oc-new-access', refresh: 'oc-new-refresh' },
+          opencode: {
+            type: 'oauth',
+            access: 'oc-new-access',
+            refresh: 'oc-new-refresh',
+            accountId: 'user-1',
+          },
           openrouter: { type: 'api', key: 'sk-openrouter-static' },
         },
         null,

@@ -22,6 +22,7 @@ import {
 } from '@/ui/lib/operator-mcp';
 import { Disclosure } from './ConnectionFields';
 import { HelperRequest } from './HelperRequest';
+import { RelayNotice } from './RelayNotice';
 import { useConfirmationFocus } from './useConfirmationFocus';
 
 function setupDisabledReason(settings: OperatorMcpConfig): string | null {
@@ -114,6 +115,8 @@ export function HelpersCard({
   const error = approved.error ?? pending.error ?? revoke.error;
 
   const summary = helperSummary(settings, pending.data?.length ?? 0);
+  // An approved helper gets the answer of a waiting one until the bridge has accepted it.
+  const canWait = !!pending.data?.length || !!approved.data?.length;
 
   return (
     <Disclosure title="End-to-end encrypted access" icon={ShieldCheck} summary={summary}>
@@ -151,6 +154,7 @@ export function HelpersCard({
           <AlertDescription>{error.message}</AlertDescription>
         </Alert>
       )}
+      {canWait && <RelayNotice settings={settings} role="note" />}
       <section className="space-y-2">
         <h4 ref={heading} tabIndex={-1} className="text-sm font-medium">
           Approved helpers

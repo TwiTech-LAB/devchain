@@ -31,9 +31,10 @@ export interface RemoteOperationStepDefinition {
   detailsBeforeStart?(operation: RemoteOperation): Record<string, unknown> | undefined;
   /**
    * Must be idempotent: after a crash or a retry the step runs again from the
-   * start, possibly after some of its effects already happened.
+   * start, possibly after some of its effects already happened. A step that finds
+   * out only now that it must not act returns `'skipped'`; its details hold the reason.
    */
-  run(context: RemoteOperationStepRun): Promise<void>;
+  run(context: RemoteOperationStepRun): Promise<void | 'skipped'>;
   /** Evaluated at creation; retry reconciliation may update unfinished skip decisions. */
   skip?(details: Record<string, unknown>): boolean;
 }
@@ -75,6 +76,12 @@ export interface RemoteOperationDefinition {
   cancellationRequested?(operation: RemoteOperation): boolean;
 }
 
+/** An operation as a reply or a live update states it. */
+export type RemoteOperationView = RemoteOperation & {
+  /** Whether a Cancel request would be accepted now. */
+  cancellable: boolean;
+};
+
 export function requireProjectId(operation: RemoteOperation): string {
   if (!operation.projectId) {
     throw new Error(`Remote operation ${operation.id} has no project.`);
@@ -89,6 +96,11 @@ export function requireProjectId(operation: RemoteOperation): string {
 export function stepStarted(operation: RemoteOperation, stepId: string): boolean {
   const step = operation.steps.find((candidate) => candidate.id === stepId);
   return step ? hasStarted(step) : false;
+}
+
+/** The step runs now, so its next effect can happen at any time. */
+export function stepRunning(operation: RemoteOperation, stepId: string): boolean {
+  return operation.steps.some((step) => step.id === stepId && step.state === 'running');
 }
 
 export function hasStarted(step: RemoteOperationStep): boolean {

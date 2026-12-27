@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useState, type ReactNode } from 'react';
 import { ExternalLink } from 'lucide-react';
 import type { ExternalTaskDetail } from '@/modules/external-integrations/models/external-provider.models';
 import { Button } from '@/ui/components/ui/button';
@@ -10,11 +10,10 @@ import {
   DialogTitle,
 } from '@/ui/components/ui/dialog';
 import { ExternalRichDocument } from '@/ui/components/board/rich/ExternalRichDocument';
-import type { Content } from '@tiptap/react';
-import { canonicalToTipTapJson, tipTapJsonToCanonical } from '@/ui/lib/rich/tiptap-json';
+import { sameContent } from '@/ui/lib/rich/rich-edit-baseline';
+import { canonicalToTipTapJson, editorPlainText } from '@/ui/lib/rich/tiptap-json';
 import type { useExternalRichDescriptionEdit } from '@/ui/hooks/board/useExternalRichDescriptionEdit';
 import type { ExternalRichDescriptionRead } from '@/ui/lib/external-rich-edit';
-import type { ExternalRichDocumentV1 } from '@/modules/external-integrations/models/external-rich-document';
 import { safeExternalTaskUrl, type ExternalBoardProvider } from '@/ui/lib/external-board';
 
 /**
@@ -32,27 +31,8 @@ type RichEditController = ReturnType<typeof useExternalRichDescriptionEdit>;
 
 const descriptionSectionClassName = 'space-y-3 rounded-lg border bg-card p-4 sm:p-5';
 
-function statusMessage(controller: RichEditController): string | null {
-  const { state } = controller;
-  if (state.error !== null) {
-    return state.error;
-  }
-  switch (state.phase) {
-    case 'saving':
-      return 'Saving…';
-    case 'saved':
-      return 'Saved.';
-    case 'diverged':
-      return 'The remote content changed elsewhere. Save is blocked.';
-    case 'unknown':
-      return 'The save result could not be confirmed. Verify or retry the same content.';
-    case 'blocked':
-      return 'The save could not be completed. Verify the remote state.';
-    case 'expired':
-      return 'The editing session expired.';
-    default:
-      return null;
-  }
+function statusMessage({ phase, message }: RichEditController['state']): string | null {
+  return message ?? (phase === 'saving' ? 'Saving…' : null);
 }
 
 /**
@@ -79,7 +59,6 @@ export function ExternalTaskRichDescription({
   const { state, draft } = controller;
   const [confirmClose, setConfirmClose] = useState(false);
   const [copied, setCopied] = useState(false);
-  const draftTextRef = useRef('');
 
   const editing = state.phase !== 'idle' && state.phase !== 'saved';
   const dirty = draft !== null;
@@ -98,37 +77,41 @@ export function ExternalTaskRichDescription({
     </a>
   );
 
-  // Keep a plain-text shadow of the draft for Copy my draft.
-  useEffect(() => {
-    if (draft !== null) {
-      const canonical = tipTapJsonToCanonical(draft.document);
-      if (canonical !== null) {
-        draftTextRef.current = canonicalPlainText(canonical.blocks);
-      }
-    }
-  }, [draft]);
+  const copyDraftButton =
+    draft !== null ? (
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() => {
+          void navigator.clipboard
+            ?.writeText(editorPlainText(draft.content))
+            .then(() => setCopied(true))
+            .catch(() => setCopied(false));
+        }}
+      >
+        {copied ? 'Draft copied' : 'Copy my draft'}
+      </Button>
+    ) : null;
 
   const requestClose = () => {
-    if (
-      dirty &&
-      (state.phase === 'editing' || state.phase === 'unknown' || state.phase === 'diverged')
-    ) {
+    if (dirty) {
       setConfirmClose(true);
       return;
     }
     controller.cancelEdit();
   };
 
-  const message = statusMessage(controller);
+  const message = statusMessage(state);
 
   if (editing) {
-    // The editor seeds from the draft when one exists (session refresh,
-    // pending unknown state) and otherwise from the session baseline.
-    const seedSource: ExternalRichDocumentV1 =
-      draft !== null && draft.document !== null && draft.document !== undefined
-        ? (draft.document as ExternalRichDocumentV1)
-        : (controller.description?.document ?? { version: 1, blocks: [] });
-    const initial = canonicalToTipTapJson(seedSource) as Content;
+    // The editor seeds from the draft when one exists (session refresh) and
+    // otherwise from the checked baseline of the session.
+    const initial =
+      draft?.content ?? (state.baseline !== null ? canonicalToTipTapJson(state.baseline) : null);
+    // Until the refetch lands, the query can still hold the content that the edit started from.
+    const loaded = readOnlyContent?.document ?? null;
+    const remoteChange =
+      state.phase === 'diverged' && !sameContent(loaded, state.baseline) ? loaded : null;
     return (
       <section
         className={descriptionSectionClassName}
@@ -152,20 +135,14 @@ export function ExternalTaskRichDescription({
             <Button
               size="sm"
               onClick={controller.submitSave}
-              disabled={
-                controller.savePending ||
-                !dirty ||
-                state.phase === 'diverged' ||
-                state.phase === 'expired' ||
-                state.phase === 'saving'
-              }
+              disabled={controller.savePending || !dirty || state.phase !== 'editing'}
             >
               {controller.savePending ? 'Saving…' : 'Save'}
             </Button>
           </div>
         </div>
 
-        {state.phase === 'opening' ? (
+        {state.phase === 'opening' || initial === null ? (
           <div
             className="min-h-[8rem] animate-pulse rounded-md border bg-muted/30"
             aria-hidden="true"
@@ -180,7 +157,7 @@ export function ExternalTaskRichDescription({
             }
           >
             <ExternalRichEditor
-              key={state.session?.sessionId ?? 'session'}
+              key={state.editorInstance}
               initialDocument={initial}
               onChange={controller.saveDraft}
               ariaLabel="Edit task description"
@@ -200,28 +177,16 @@ export function ExternalTaskRichDescription({
             role="region"
             aria-label="Diverged remote content"
           >
-            <p>The remote description changed since your session started.</p>
+            {remoteChange !== null ? (
+              <div className="space-y-1">
+                <p className="font-medium">Current remote description</p>
+                <div className="max-h-60 overflow-y-auto rounded-md bg-muted/30 p-2">
+                  <ExternalRichDocument document={remoteChange} />
+                </div>
+              </div>
+            ) : null}
             <div className="flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={controller.retrySamePayload}
-                disabled={controller.savePending}
-              >
-                Retry same content
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  void navigator.clipboard
-                    ?.writeText(draftTextRef.current)
-                    .then(() => setCopied(true))
-                    .catch(() => setCopied(false));
-                }}
-              >
-                {copied ? 'Draft copied' : 'Copy my draft'}
-              </Button>
+              {copyDraftButton}
               <Button
                 size="sm"
                 variant="secondary"
@@ -230,6 +195,7 @@ export function ExternalTaskRichDescription({
               >
                 {controller.reloadPending ? 'Reloading…' : 'Reload remote'}
               </Button>
+              {openInSource}
             </div>
             <p className="text-muted-foreground">
               Reload replaces the editor with the remote content. Copy my draft keeps your text.
@@ -237,34 +203,32 @@ export function ExternalTaskRichDescription({
           </div>
         ) : null}
 
-        {(state.phase === 'unknown' || state.phase === 'blocked') && state.lastOutcome !== null ? (
+        {state.phase === 'unknown' || state.phase === 'unverified' ? (
           <div
-            className="space-y-2 rounded-md border p-3 text-xs"
+            className="flex flex-wrap items-center gap-2 rounded-md border p-3 text-xs"
             role="region"
             aria-label="Unconfirmed save"
           >
-            <p>The save outcome is not confirmed.</p>
-            <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => controller.verify.mutate()}
+              disabled={controller.verifyPending}
+            >
+              {controller.verifyPending ? 'Verifying…' : 'Verify'}
+            </Button>
+            {state.phase === 'unknown' ? (
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => controller.verify.mutate()}
-                disabled={controller.verifyPending}
+                onClick={controller.retrySamePayload}
+                disabled={controller.savePending || controller.verifyPending}
               >
-                {controller.verifyPending ? 'Verifying…' : 'Verify'}
+                Retry same content
               </Button>
-              {state.phase === 'unknown' ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={controller.retrySamePayload}
-                  disabled={controller.savePending}
-                >
-                  Retry same content
-                </Button>
-              ) : null}
-              {openInSource}
-            </div>
+            ) : null}
+            {copyDraftButton}
+            {openInSource}
           </div>
         ) : null}
 
@@ -283,20 +247,16 @@ export function ExternalTaskRichDescription({
               >
                 {controller.openPending ? 'Refreshing…' : 'Refresh session'}
               </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  void navigator.clipboard
-                    ?.writeText(draftTextRef.current)
-                    .then(() => setCopied(true))
-                    .catch(() => setCopied(false));
-                }}
-              >
-                {copied ? 'Draft copied' : 'Copy my draft'}
-              </Button>
+              {copyDraftButton}
               {openInSource}
             </div>
+          </div>
+        ) : null}
+
+        {state.phase === 'gone' ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {copyDraftButton}
+            {openInSource}
           </div>
         ) : null}
 
@@ -374,6 +334,11 @@ export function ExternalTaskRichDescription({
           </Button>
         ) : null}
       </div>
+      {message !== null ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          {message}
+        </p>
+      ) : null}
       <ReadOnlyDescription
         read={readOnlyContent}
         loading={controller.descriptionLoading}
@@ -416,43 +381,4 @@ function ReadOnlyDescription({
       {fallback.description ?? 'No description'}
     </p>
   );
-}
-
-/** Plain-text shadow of a canonical document for clipboard copying. */
-function canonicalPlainText(blocks: Array<{ type: string }>): string {
-  const lines: string[] = [];
-  for (const block of blocks) {
-    const record = block as unknown as Record<string, unknown>;
-    const inlineText = (runs: unknown): string =>
-      Array.isArray(runs)
-        ? runs
-            .map((run) =>
-              typeof run === 'object' && run !== null && 'text' in run
-                ? String((run as Record<string, unknown>).text ?? '')
-                : '',
-            )
-            .join('')
-        : '';
-    switch (block.type) {
-      case 'paragraph':
-        lines.push(inlineText(record.content));
-        break;
-      case 'heading':
-        lines.push(
-          `#${'='.repeat(Math.max(1, Number(record.level ?? 1)))} ${inlineText(record.content)}`,
-        );
-        break;
-      case 'bulletList':
-        for (const item of Array.isArray(record.items) ? record.items : []) {
-          lines.push(`- ${inlineText(item)}`);
-        }
-        break;
-      case 'blockquote':
-        for (const paragraph of Array.isArray(record.paragraphs) ? record.paragraphs : []) {
-          lines.push(`> ${inlineText(paragraph)}`);
-        }
-        break;
-    }
-  }
-  return lines.join('\n');
 }

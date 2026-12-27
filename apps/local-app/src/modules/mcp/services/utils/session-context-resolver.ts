@@ -245,11 +245,11 @@ export class SessionContextResolver {
         }
       }
 
-      const sessionAlive = await this.terminalIO.sessionExists({ name: guest.tmuxSessionId });
-      if (!sessionAlive) {
+      const presence = await this.terminalIO.checkSession({ name: guest.tmuxSessionId });
+      if (presence !== 'alive') {
         logger.warn(
-          { guestId: guest.id, tmuxSessionId: guest.tmuxSessionId },
-          'Guest tmux session no longer exists',
+          { guestId: guest.id, tmuxSessionId: guest.tmuxSessionId, presence },
+          'Guest tmux session is not confirmed alive',
         );
         return null;
       }

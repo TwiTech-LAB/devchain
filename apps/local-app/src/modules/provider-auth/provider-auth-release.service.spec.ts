@@ -65,6 +65,18 @@ describe('ProviderAuthReleaseService', () => {
     expect(vault.release).toHaveBeenCalledWith(ENTRY_ID);
   });
 
+  it.each([
+    ['not-needed', 'the ambiguous provider', { ambiguous: ['codex'] }],
+    ['pulled', 'another provider', { ambiguous: ['agy'] }],
+    ['offline', 'a login that could not be stored', { ambiguous: ['agy'], notStored: ['codex'] }],
+  ])('reports %s for %s and still releases it', async (pullStatus, _case, pull) => {
+    writeback.pullFamiliesNow.mockResolvedValue({ pulled: false, ...pull, families: [] });
+
+    await expect(service.release(ENTRY_ID)).resolves.toMatchObject({ pullStatus });
+
+    expect(vault.release).toHaveBeenCalledWith(ENTRY_ID);
+  });
+
   it('does not pull for an entry that is not checked out', async () => {
     vault.get.mockResolvedValue(makeEntry(null));
 

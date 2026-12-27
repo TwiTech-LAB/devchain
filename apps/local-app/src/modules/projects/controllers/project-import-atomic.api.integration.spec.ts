@@ -21,6 +21,7 @@ import { WatcherRunnerService } from '../../watchers/services/watcher-runner.ser
 import { ProjectProviderProvisioningService } from '../services/project-provider-provisioning.service';
 import { ProjectTemplateUpgradeService } from '../services/project-template-upgrade.service';
 import { ProjectsService } from '../services/projects.service';
+import { createTrackInput } from '../../../../test/factories/track';
 
 const profileId = '11111111-1111-4111-8111-111111111111';
 const tables = [
@@ -1917,6 +1918,67 @@ describe('Atomic project import API', () => {
     const retry = await importTemplate(project.id, { ...incoming, presetName: 'Fresh' });
     expect(retry.json()).toMatchObject({ success: true });
     expect(api.app.get(SettingsService).getProjectActivePreset(project.id)).toBe('Fresh');
+  });
+
+  // Only HTTP over real SQLite runs the real team writer inside the import rollback.
+  it('rolls back a failed track rebind and re-points the track rows on retry', async () => {
+    const { project, worker, reviewer } = await seed();
+    const teams = api.app.get(TeamsService);
+    const track = await api.storage.createTrack(createTrackInput(project.id, 'feature'));
+    const trackWorker = await api.storage.createAgent({
+      projectId: project.id,
+      trackId: track.id,
+      name: 'Worker',
+      profileId: worker.profileId,
+      providerConfigId: reviewer.providerConfigId,
+      modelOverride: 'track-model',
+    });
+    const trackTeam = await teams.createTeam({
+      projectId: project.id,
+      trackId: track.id,
+      name: 'Building',
+      teamLeadAgentId: trackWorker.id,
+      memberAgentIds: [trackWorker.id],
+      profileIds: [worker.profileId],
+      profileConfigSelections: [
+        { profileId: worker.profileId, configIds: [worker.providerConfigId] },
+      ],
+    });
+    const before = readRows();
+    api.sqlite.exec(`
+      CREATE TRIGGER fail_track_rebind BEFORE INSERT ON team_profile_configs
+      WHEN NEW.team_id = '${trackTeam.id}'
+      BEGIN SELECT RAISE(ABORT, 'Track rebind failed'); END;
+    `);
+
+    const failed = await importTemplate(project.id, template('2.0.0'));
+
+    expect(failed.statusCode).toBe(500);
+    expect(readRows()).toEqual(before);
+
+    api.sqlite.exec('DROP TRIGGER fail_track_rebind');
+    const retry = await importTemplate(project.id, template('2.0.0'));
+
+    expect(retry.json()).toMatchObject({ success: true });
+    const [builder, ...parked] = (await api.storage.listAgentProfiles({ projectId: project.id }))
+      .items;
+    expect(parked).toEqual([]);
+    const configs = new Map(
+      (await api.storage.listProfileProviderConfigsByProfile(builder.id)).map(({ name, id }) => [
+        name,
+        id,
+      ]),
+    );
+    expect(await api.storage.getAgent(trackWorker.id)).toMatchObject({
+      profileId: builder.id,
+      providerConfigId: configs.get('Second'),
+      modelOverride: 'track-model',
+    });
+    expect(await teams.getTeam(trackTeam.id)).toMatchObject({
+      teamLeadAgentId: trackWorker.id,
+      profileIds: [builder.id],
+      profileConfigSelections: [{ profileId: builder.id, configIds: [configs.get('Default')] }],
+    });
   });
 
   it('commits the replacement and preserves previous vault access if its savepoint fails', async () => {

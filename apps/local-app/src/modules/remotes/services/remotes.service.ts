@@ -23,6 +23,7 @@ import {
   type CreateRemoteData,
 } from '../dtos/remote.dto';
 import { RemoteOperationRunner } from '../operations/remote-operation.runner';
+import { HOST_LIFECYCLE_KINDS } from '../operations/remote-operation.types';
 
 const logger = createLogger('RemotesService');
 
@@ -107,6 +108,7 @@ export class RemotesService {
 
   async delete(id: string): Promise<void> {
     await this.storage.getRemote(id);
+    await this.assertNoRunningHostOperation(id);
     await assertNoOpenShareOperation(this.storage, id);
     if (
       (await this.storage.listRemoteProjectBindings()).some((binding) => binding.remoteId === id)
@@ -124,8 +126,33 @@ export class RemotesService {
       if (error instanceof NotFoundError || error instanceof VaultUnavailableError) throw error;
       logger.warn({ err: error, remoteId: id }, 'Family pull before remote delete failed');
     });
+    // The pull can take seconds, and a setup can start meanwhile.
+    await this.assertNoRunningHostOperation(id);
     await this.storage.deleteRemote(id);
     await this.sharedFolders?.forgetRemote(id);
+  }
+
+  /**
+   * The VM would finish a running setup without this PC: nobody would hold its API key, and the
+   * logins on it would count as free. A failed operation does not block here, because Remove can
+   * be the only way out of it.
+   */
+  private async assertNoRunningHostOperation(remoteId: string): Promise<void> {
+    const [running] = await this.storage.listRemoteOperations({
+      remoteId,
+      kinds: HOST_LIFECYCLE_KINDS,
+      states: ['running'],
+      limit: 1,
+    });
+    if (running) {
+      throw new ConflictError('An operation is running on this VM. Wait until it ends.', {
+        code: 'REMOTE_OPERATION_IN_PROGRESS',
+        remoteId,
+        operationId: running.id,
+        kind: running.kind,
+        state: running.state,
+      });
+    }
   }
 
   /**

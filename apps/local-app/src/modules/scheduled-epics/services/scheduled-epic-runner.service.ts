@@ -17,6 +17,7 @@ import { EventsService } from '../../events/services/events.service';
 import { createLogger } from '../../../common/logging/logger';
 import { NotFoundError } from '../../../common/errors/error-types';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { getNextRunAt } from '../helpers/cron-helpers';
 import { renderScheduledEpicTemplate } from '../helpers/template-helpers';
 import type { ScheduledEpicRunnerRefresh } from './scheduled-epics.service';
@@ -49,6 +50,7 @@ export class ScheduledEpicRunnerService
     private readonly epicsService: EpicsService,
     private readonly eventsService: EventsService,
     private readonly gate: ProjectWriteGate,
+    private readonly journal: ProjectChangeJournal,
   ) {}
 
   onModuleInit(): void {
@@ -498,6 +500,18 @@ export class ScheduledEpicRunnerService
       createdEpicTitle: string | null;
     },
   ): Promise<void> {
+    // Before the publication, which is best effort. A successful run shows as its new epic.
+    if (outcome.status === 'failed') {
+      this.journal.append(schedule.projectId, {
+        kind: 'automation',
+        code: 'scheduled_run_failed',
+        ref: schedule.id,
+        trackId: null,
+        details: { failure: outcome.errorCode ?? 'UNKNOWN' },
+        related: { runId: run.id },
+      });
+    }
+
     const lagMs = new Date(outcome.finishedAt).getTime() - new Date(run.plannedFor).getTime();
     try {
       await this.eventsService.publish('scheduled_epic.executed', {

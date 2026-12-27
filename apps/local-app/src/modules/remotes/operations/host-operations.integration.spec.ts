@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { getAppVersion } from '../../../common/app-version';
-import { resetEnvConfig } from '../../../common/config/env.config';
+import { getEnvConfig, resetEnvConfig } from '../../../common/config/env.config';
 import { PROVIDER_AUTH_ADAPTERS } from '../../provider-auth/provider-auth-adapters';
 import type {
   ProviderAuthGeneration,
@@ -35,15 +35,24 @@ import type { RemoteOperationTiming } from './remote-operation.timing';
 import { RemoteOperationsService } from './remote-operations.service';
 import { UpdateHostOperation } from './update-host.operation';
 import { CreateVmOperation } from './create-vm.operation';
+import { ResetVmOperation } from './reset-vm.operation';
 import { VmOperationsService } from './vm-operations.service';
 import type { ProxmoxVmLifecycleService } from '../../vm-providers/proxmox-vm-lifecycle.service';
 import type { VmProvidersService } from '../../vm-providers/vm-providers.service';
 import { FakeBootstrapServer } from '../../../common/test/fake-bootstrap.server';
 import { otherTls } from '../../../common/test/tls-fixture';
 import { InstallHostOperation, type InstallHostDetails } from './install-host.operation';
+import { InstallHostSchema } from './remote-operation.dto';
 import type { SshCommandResult, SshSession } from '../host-install/ssh-runner';
 
 const mockClaimInfo = jest.fn();
+/** A DevChain update of this PC: the version that home reports from then on. */
+let mockAppVersion: string | null = null;
+
+jest.mock('../../../common/app-version', () => {
+  const actual = jest.requireActual('../../../common/app-version');
+  return { getAppVersion: () => mockAppVersion ?? actual.getAppVersion() };
+});
 
 jest.mock('node:os', () => {
   const actual = jest.requireActual('node:os');
@@ -124,6 +133,7 @@ class FakeGenerator {
 
 class InstalledHostSshSession implements SshSession {
   readonly fingerprint = 'SHA256:integration-host';
+  checkFails = false;
 
   constructor(private readonly certificate: () => string) {}
 
@@ -135,6 +145,7 @@ class InstalledHostSshSession implements SshSession {
     if (command.includes('__DEVCHAIN_HOST_STATE__'))
       return { code: 0, stdout: '__DEVCHAIN_HOST_STATE__unclaimed', stderr: '' };
     if (command.includes(' --check')) {
+      if (this.checkFails) return { code: 1, stdout: 'Not enough memory.\n', stderr: '' };
       return { code: 0, stdout: 'Pre-validation passed.\n', stderr: '' };
     }
     if (command.includes('getent passwd')) return { code: 2, stdout: '', stderr: '' };
@@ -152,7 +163,7 @@ class InstalledHostSshSession implements SshSession {
 }
 
 class InstalledHostSsh {
-  private readonly session: InstalledHostSshSession;
+  readonly session: InstalledHostSshSession;
 
   constructor(certificate: () => string) {
     this.session = new InstalledHostSshSession(certificate);
@@ -185,6 +196,7 @@ describe('claim and update_host operations', () => {
   let service: RemoteOperationsService;
   let vm: FakeBootstrapServer;
   let installDefinition: InstallHostOperation;
+  let installSsh: InstalledHostSsh;
 
   const adapters = {
     isSupported: (provider: string) => provider.toLowerCase() in PROVIDER_AUTH_ADAPTERS,
@@ -209,8 +221,9 @@ describe('claim and update_host operations', () => {
       host,
       TIMING,
     );
+    installSsh = new InstalledHostSsh(() => vm.certificate);
     installDefinition = new InstallHostOperation(
-      new InstalledHostSsh(() => vm.certificate) as never,
+      installSsh as never,
       { render: async () => 'host install block' } as never,
       host,
       claim,
@@ -269,6 +282,7 @@ describe('claim and update_host operations', () => {
 
   beforeEach(async () => {
     mockClaimInfo.mockClear();
+    mockAppVersion = null;
     secretDir = mkdtempSync(join(tmpdir(), 'devchain-claim-op-'));
     const database = createTestDatabase();
     sqlite = database.sqlite;
@@ -311,6 +325,7 @@ describe('claim and update_host operations', () => {
         useHealth: () => undefined,
         pushIfChanged: async () => undefined,
       } as never,
+      { exchange: async () => undefined, useHealth: () => undefined } as never,
     );
     host = new RemoteHostClient(storage, apiKeys);
     processExecutor = new FakeProcessExecutor();
@@ -598,6 +613,42 @@ describe('claim and update_host operations', () => {
     );
   });
 
+  /** Reconnecting a project refuses a VM on another version, as the real Connect does. */
+  const attach = {
+    kind: 'attach',
+    interrupt: async () => undefined,
+    forget: () => undefined,
+    steps: [
+      {
+        id: 'bind',
+        label: 'Bind',
+        run: async ({ operation }: { operation: RemoteOperation }) => {
+          if (!(await health.refresh(operation.remoteId)).versionMatches)
+            throw new Error('Connect refuses another version.');
+          bindings.push({
+            projectId: operation.projectId!,
+            remoteId: operation.remoteId,
+            state: 'remote',
+          });
+        },
+      },
+    ],
+  };
+  const detach = {
+    kind: 'detach',
+    steps: [],
+    interrupt: async () => undefined,
+    stepsFor: () => [
+      {
+        id: 'unbind',
+        label: 'Unbind',
+        run: async ({ operation }: { operation: RemoteOperation }) => {
+          bindings = bindings.filter(({ projectId }) => projectId !== operation.projectId);
+        },
+      },
+    ],
+  };
+
   async function prepareCreate(): Promise<{
     vmOperations: VmOperationsService;
     connectionId: string;
@@ -641,6 +692,10 @@ describe('claim and update_host operations', () => {
     } as unknown as ProxmoxVmLifecycleService;
     const providers = {
       checkPermissions: async () => ({ ok: true, missing: [] }),
+      forConnection: async () => ({
+        assertOwnedVmIdentity: async () => 100,
+        destroyVm: async () => undefined,
+      }),
     } as unknown as VmProvidersService;
     const claim = new ClaimOperation(
       storage,
@@ -653,6 +708,18 @@ describe('claim and update_host operations', () => {
       TIMING,
     );
     const create = new CreateVmOperation(storage, lifecycle, providers, claim, host);
+    const reset = new ResetVmOperation(
+      storage,
+      providers,
+      { pullFamiliesNow: async () => ({ pulled: true, families: [] }) } as never,
+      detach as never,
+      create,
+      attach as never,
+      { deleteRemote: () => undefined } as never,
+      { assertRemoteHandoff: async () => undefined } as never,
+      sharedVmGuardStub(),
+      { keepBeforeReset: async () => 'unreadable', forgetVersion: () => undefined } as never,
+    );
     runner.onApplicationShutdown();
     runner = new RemoteOperationRunner(
       storage,
@@ -662,6 +729,7 @@ describe('claim and update_host operations', () => {
       claim,
       { kind: 'update_host', steps: [] } as never,
       create,
+      reset,
     );
     service = makeService();
     return {
@@ -1416,6 +1484,610 @@ describe('claim and update_host operations', () => {
         statusCode: 409,
         details: { code: 'REMOTE_OPERATION_IN_PROGRESS' },
       });
+    });
+  });
+
+  // Layer: integration. The versions of this PC, the saved operation and the VM must agree over a
+  // real runner, storage and HTTPS client; only the VM and Proxmox are fakes.
+  describe('DevChain on this PC is updated while an operation is open', () => {
+    const OLD = '1.5.0';
+    const NEW = '1.6.0';
+    const USABLE_DOCKER = {
+      installed: true,
+      engineVersion: '29',
+      composeVersion: '2',
+      userInGroup: true,
+      dataRootFreeBytes: 1000,
+    };
+    const UPDATE_NOTE = `The VM runs DevChain ${OLD}. Update it to ${NEW} before you connect a project.`;
+    /** Requests to the VM as `METHOD /path`, in order. */
+    let requests: string[];
+
+    beforeEach(() => {
+      mockAppVersion = OLD;
+      requests = [];
+      vm.server.on('request', ({ method, url }) => requests.push(`${method} ${url}`));
+    });
+
+    const count = (route: string) => requests.filter((request) => request === route).length;
+    const errorOf = (operation: RemoteOperation) =>
+      operation.steps.find(({ state }) => state === 'failed')?.error;
+    const until = async (reached: () => boolean) => {
+      for (let i = 0; i < 200 && !reached(); i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(reached()).toBe(true);
+    };
+    const lostAnswer = () =>
+      new RemoteHostRequestError('Connection lost.', {
+        remoteId: vm.url,
+        path: '/',
+        status: null,
+        hostCode: null,
+      });
+
+    type Start = 'claim' | 'install_host' | 'create_vm';
+    const startSetup = async (
+      kind: Start,
+      providerAuth: Record<string, string>,
+      installDocker = false,
+    ): Promise<RemoteOperation> => {
+      if (kind === 'install_host') return installAt(providerAuth, installDocker);
+      const port = Number(new URL(vm.url).port);
+      if (kind === 'claim') {
+        return service.claim({
+          baseUrl: vm.url,
+          certificateFingerprint: certificateFingerprint(vm.certificate),
+          name: 'vm-1',
+          port,
+          providerAuth,
+          installDocker,
+        });
+      }
+      const { vmOperations, connectionId } = await prepareCreate();
+      return vmOperations.create(connectionId, {
+        name: 'alpha',
+        cores: 2,
+        memory: 4096,
+        disk: 30,
+        port,
+        providerAuth,
+        installDocker,
+      });
+    };
+
+    /** Stops the operation at the login test, then updates this PC and repairs the login. */
+    async function stopAtLoginTest(started: RemoteOperation, home = NEW): Promise<void> {
+      const failed = await settle(started.id);
+      expect(errorOf(failed)?.code).toBe('PROVIDER_AUTH_VERIFY_FAILED');
+      delete vm.verifyAnswers.codex;
+      mockAppVersion = home;
+    }
+    const failLogin = () => {
+      vm.verifyAnswers.codex = { ok: false, summary: 'no', hint: 'Codex is not logged in.' };
+    };
+    const retry = async (id: string) => {
+      await runner.retry(id);
+      return settle(id);
+    };
+
+    it.each(['claim', 'install_host', 'create_vm'] as const)(
+      'finishes a stopped %s and leaves the update of the VM to the user',
+      async (kind) => {
+        failLogin();
+        const started = await startSetup(kind, { codex: 'generate' });
+        await stopAtLoginTest(started);
+
+        const done = await retry(started.id);
+
+        expect(done.state).toBe('done');
+        expect(done.details).toMatchObject({ version: OLD, versionNote: UPDATE_NOTE });
+        expect(vm.updateRequests).toEqual([]);
+        // The VM row shows "Update needed" for this state.
+        expect(health.getState(done.remoteId)).toMatchObject({
+          online: true,
+          version: OLD,
+          versionMatches: false,
+        });
+      },
+    );
+
+    it('keeps the agents of a connected project and installs Docker with the later update', async () => {
+      failLogin();
+      const started = await startSetup('claim', { codex: 'generate' }, true);
+      bindings = [{ projectId: 'p-1', remoteId: started.remoteId, state: 'remote' }];
+      await stopAtLoginTest(started);
+      const { bootId } = vm;
+
+      const done = await retry(started.id);
+
+      expect(done.state).toBe('done');
+      expect(stepStates(done).docker).toBe('skipped');
+      expect(vm).toMatchObject({ updateRequests: [], dockerRequests: 0, freezeLog: [], bootId });
+      expect(done.details.versionNote).toBe(
+        `${UPDATE_NOTE} Docker is not installed yet. Select Install Docker in the menu of the VM: it updates DevChain and installs Docker.`,
+      );
+
+      const updated = await settle((await service.updateHost(started.remoteId, true)).id);
+      expect(updated.state).toBe('done');
+      expect(vm).toMatchObject({
+        version: NEW,
+        dockerRequests: 1,
+        freezeLog: ['freeze:p-1', 'thaw:p-1'],
+      });
+      expect(vm.updateRequests).toHaveLength(1);
+    });
+
+    it('names only the update when Docker is usable already', async () => {
+      failLogin();
+      const started = await startSetup('claim', { codex: 'generate' }, true);
+      await stopAtLoginTest(started);
+      vm.docker = USABLE_DOCKER;
+
+      const done = await retry(started.id);
+
+      expect(stepStates(done).docker).toBe('done');
+      expect(done.details.versionNote).toBe(UPDATE_NOTE);
+      expect(vm.dockerRequests).toBe(0);
+    });
+
+    it('leaves Docker to the update also when only the Docker step was open', async () => {
+      const request = jest.spyOn(host, 'requestDocker').mockRejectedValueOnce(
+        new RemoteHostRequestError('Refused.', {
+          remoteId: vm.url,
+          path: '/api/host/docker',
+          status: 500,
+          hostCode: null,
+        }),
+      );
+      const started = await startSetup('claim', {}, true);
+      expect(stepStates(await settle(started.id)).docker).toBe('failed');
+      mockAppVersion = NEW;
+
+      const done = await retry(started.id);
+
+      expect(done.state).toBe('done');
+      expect(stepStates(done).docker).toBe('skipped');
+      expect(done.details.versionNote).toContain('Select Install Docker');
+      expect(request).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for a Docker job that was running when this PC restarted', async () => {
+      const saved = await startSetup('claim', {}, true);
+      await until(() => vm.dockerRequests === 1);
+      runner.onApplicationShutdown();
+      await runner.whenIdle(saved.id);
+      vm.docker = { ...USABLE_DOCKER, installed: false };
+      vm.dockerStatus = { jobId: 'job-1', state: 'installing', at: 'now' };
+      mockAppVersion = NEW;
+      runner = makeRunner();
+
+      await runner.onApplicationBootstrap();
+      const polls = count('GET /api/host/docker');
+      await until(() => count('GET /api/host/docker') > polls + 2);
+      vm.docker = USABLE_DOCKER;
+      vm.dockerStatus = { jobId: 'job-1', state: 'done', at: 'now' };
+      const done = await settle(saved.id);
+
+      expect(done.state).toBe('done');
+      expect(stepStates(done).docker).toBe('done');
+      expect(vm.dockerRequests).toBe(1);
+      expect(done.details.versionNote).toBe(UPDATE_NOTE);
+    });
+
+    it('claims with the new version when the setup stopped before the claim', async () => {
+      const { codex } = await seedLogins();
+      const other = await storage.createRemote({
+        name: 'vm-other',
+        baseUrl: 'https://10.9.9.9:3000',
+        kind: 'address',
+      });
+      await vault.checkout(codex.id, other.id);
+      const started = await startSetup('claim', { codex: `reuse:${codex.id}` });
+      expect(errorOf(await settle(started.id))?.code).toBe('PROVIDER_AUTH_ALREADY_CHECKED_OUT');
+      await vault.release(codex.id);
+      mockAppVersion = NEW;
+
+      const done = await retry(started.id);
+
+      expect(done.state).toBe('done');
+      expect(vm.claims[0].version).toBe(NEW);
+      expect(done.details.version).toBe(NEW);
+      expect(done.details).not.toHaveProperty('versionNote');
+    });
+
+    it('keeps the saved version while the VM may have accepted the claim', async () => {
+      let release!: () => void;
+      vm.claimGate = new Promise((resolve) => (release = resolve));
+      const started = await startSetup('claim', {});
+      await until(() => vm.claims.length === 1);
+      runner.onApplicationShutdown();
+      vm.claiming = true;
+      mockAppVersion = NEW;
+      runner = makeRunner();
+      // The bootstrap serves one claim at a time; the second request gets no answer.
+      jest.spyOn(host, 'claim').mockRejectedValueOnce(lostAnswer());
+
+      const before = count('GET /api/runtime');
+      await runner.onApplicationBootstrap();
+      await until(() => count('GET /api/runtime') > before + 1);
+      release();
+      const done = await settle(started.id);
+
+      expect(done.state).toBe('done');
+      expect(done.details).toMatchObject({ version: OLD, versionNote: UPDATE_NOTE });
+      expect(vm.claims).toHaveLength(1);
+    });
+
+    it('finishes after a lost claim answer with the version that the VM installed', async () => {
+      jest.spyOn(host, 'claim').mockRejectedValueOnce(lostAnswer());
+      const started = await startSetup('claim', {});
+      expect(errorOf(await settle(started.id))?.code).toBe('HOST_START_TIMEOUT');
+      vm.version = OLD;
+      mockAppVersion = NEW;
+
+      const done = await retry(started.id);
+
+      expect(done.state).toBe('done');
+      expect(done.details).toMatchObject({ version: OLD, versionNote: UPDATE_NOTE });
+      expect(vm.claims).toHaveLength(0);
+    });
+
+    describe('a Reset with a project', () => {
+      async function startReset(
+        providerAuth: Record<string, string> = { codex: 'generate' },
+        installDocker = false,
+      ): Promise<RemoteOperation> {
+        const { connectionId } = await prepareCreate();
+        const spec = { cores: 2, memory: 4096, disk: 30 };
+        const remote = await storage.createRemote({
+          name: 'vm-a',
+          kind: 'proxmox',
+          baseUrl: vm.url,
+          vmProviderConnectionId: connectionId,
+          vmIdentity: 'old-vm',
+          vmSpec: spec,
+        });
+        bindings = [{ projectId: 'p-1', remoteId: remote.id, state: 'remote' }];
+        jest
+          .spyOn(storage, 'listRemoteProjectBindings')
+          .mockImplementation(async () => bindings as never);
+        const claim = await service.claimDetails({
+          bootstrapUrl: '',
+          port: Number(new URL(vm.url).port),
+          providerAuth,
+          installDocker,
+        });
+        return runner.start({
+          kind: 'reset_vm',
+          remoteId: remote.id,
+          projectId: null,
+          details: {
+            ...claim,
+            connectionId,
+            vmName: 'dc-vm-a',
+            spec,
+            oldIdentity: 'old-vm',
+            projectIds: ['p-1'],
+            force: false,
+          },
+        });
+      }
+      const expectConnected = (operation: RemoteOperation) => {
+        expect(errorOf(operation)).toBeUndefined();
+        expect(operation.state).toBe('done');
+        expect(bindings).toEqual([
+          { projectId: 'p-1', remoteId: operation.remoteId, state: 'remote' },
+        ]);
+      };
+      /** The VM accepts the update and works on it until `finish`; home loses the answer. */
+      function loseUpdateAnswer() {
+        const request = host.requestHostUpdate.bind(host);
+        let finish!: () => void;
+        const held = new Promise<void>((resolve) => (finish = resolve));
+        (vm as unknown as { effects: object }).effects = { update: () => held };
+        jest.spyOn(host, 'requestHostUpdate').mockImplementationOnce(async (...args) => {
+          await request(...args);
+          throw lostAnswer();
+        });
+        return () => {
+          (vm as unknown as { effects: object }).effects = {};
+          finish();
+        };
+      }
+
+      it('installs the new version on the new VM and connects the project', async () => {
+        failLogin();
+        const started = await startReset({ codex: 'generate' }, true);
+        await stopAtLoginTest(started);
+
+        const done = await retry(started.id);
+
+        expectConnected(done);
+        expect(vm.updateRequests).toEqual([{ version: NEW }]);
+        expect(vm.version).toBe(NEW);
+        expect(stepStates(done).create_claim_docker).toBe('done');
+        expect(vm.dockerRequests).toBe(1);
+        expect(done.details).not.toHaveProperty('versionNote');
+      });
+
+      it.each([
+        ['is back on the old version', OLD],
+        ['has a third version', '1.7.0'],
+      ])('waits for its running update when this PC %s', async (_case, home) => {
+        failLogin();
+        const started = await startReset();
+        await stopAtLoginTest(started);
+        const finish = loseUpdateAnswer();
+        expect((await retry(started.id)).state).toBe('failed');
+        expect(vm.update).toEqual({ state: 'installing', version: NEW });
+        mockAppVersion = home;
+
+        await runner.retry(started.id);
+        const polls = count('GET /api/host/update');
+        await until(() => count('GET /api/host/update') > polls + 2);
+        expect(vm.updateRequests).toHaveLength(1);
+        finish();
+        const settled = await settle(started.id);
+
+        if (home === OLD) {
+          expect(errorOf(settled)).toMatchObject({
+            code: 'REMOTE_VERSION_NEWER',
+            message: `DevChain on the VM is newer (${NEW}) than on this PC (${OLD}). Update DevChain on this PC, then retry.`,
+          });
+          expect(vm.updateRequests).toHaveLength(1);
+          mockAppVersion = NEW;
+          expectConnected(await retry(started.id));
+          expect(vm.updateRequests).toHaveLength(1);
+        } else {
+          expectConnected(settled);
+          expect(vm.updateRequests).toEqual([{ version: NEW }, { version: home }]);
+        }
+      });
+
+      it('installs nothing on a VM that is newer than this PC', async () => {
+        failLogin();
+        const started = await startReset();
+        await stopAtLoginTest(started, '1.4.9');
+
+        const failed = await retry(started.id);
+
+        expect(errorOf(failed)?.code).toBe('REMOTE_VERSION_NEWER');
+        expect(vm.updateRequests).toEqual([]);
+      });
+
+      it('goes on with Retry after the VM could not install the version', async () => {
+        failLogin();
+        const started = await startReset();
+        await stopAtLoginTest(started);
+        const effects = vm as unknown as { effects: object };
+        effects.effects = { update: () => Promise.reject(new Error('ETARGET')) };
+        expect(errorOf(await retry(started.id))?.code).toBe('HOST_UPDATE_FAILED');
+        effects.effects = {};
+
+        expectConnected(await retry(started.id));
+        expect(vm.updateRequests).toHaveLength(2);
+      });
+
+      it('installs the version also when the Reset stopped at the Docker step', async () => {
+        jest.spyOn(host, 'requestDocker').mockRejectedValueOnce(
+          new RemoteHostRequestError('Refused.', {
+            remoteId: vm.url,
+            path: '/api/host/docker',
+            status: 500,
+            hostCode: null,
+          }),
+        );
+        const started = await startReset({}, true);
+        expect(stepStates(await settle(started.id)).create_claim_docker).toBe('failed');
+        mockAppVersion = NEW;
+
+        expectConnected(await retry(started.id));
+        expect(vm.updateRequests).toEqual([{ version: NEW }]);
+        expect(vm.dockerRequests).toBe(1);
+      });
+
+      it('sends no request about versions while no version changes', async () => {
+        expectConnected(await settle((await startReset({}, true)).id));
+        expect(requests.filter((request) => request.includes('/api/host/update'))).toEqual([]);
+        // The same number as for a Reset without the version rules.
+        expect(count('GET /api/runtime')).toBe(7);
+      });
+    });
+
+    it('sends no request about versions in a setup while no version changes', async () => {
+      const done = await settle((await startSetup('claim', {})).id);
+      expect(done.state).toBe('done');
+      // Adding the VM, its check, the start of DevChain and the health of the new row.
+      expect(count('GET /api/runtime')).toBe(4);
+      expect(requests.filter((request) => request.includes('/api/host/update'))).toEqual([]);
+    });
+  });
+
+  // Layer: integration. The rule reads real rows, operations and keys. The SSH session is fake
+  // and its VM check fails, so nothing connects to the address.
+  describe('an SSH install after an earlier try', () => {
+    const HOST = '192.0.2.10';
+    const address = () => `https://${HOST}:${getEnvConfig().PORT}`;
+    const install = (input: Record<string, unknown> = {}) =>
+      service.installHost(
+        InstallHostSchema.parse({
+          address: HOST,
+          ssh: { user: 'alice', password: 'ssh-secret' },
+          minDiskGib: 12,
+          providerAuth: {},
+          ...input,
+        }),
+      );
+    const rows = async () => (await storage.listRemotes()).items;
+    /** The dialog sends the name of the row; the CLI sends none. */
+    const DEFAULT_NAME = `${HOST} (alice)`;
+
+    beforeEach(() => {
+      installSsh.session.checkFails = true;
+    });
+
+    async function cancelledInstall(input: Record<string, unknown> = {}): Promise<string> {
+      const started = await install(input);
+      expect((await settle(started.id)).state).toBe('failed');
+      expect((await runner.cancel(started.id)).state).toBe('cancelled');
+      return started.remoteId;
+    }
+
+    it.each([
+      ['the name of the dialog', { name: 'my-vm' }, { name: 'My-VM' }],
+      ['no name, as the CLI', {}, {}],
+    ])('starts again on the same row with %s', async (_case, first, second) => {
+      const remoteId = await cancelledInstall(first);
+
+      const again = await install(second);
+
+      expect(again).toMatchObject({ remoteId, state: 'running' });
+      expect(await rows()).toHaveLength(1);
+      await settle(again.id);
+    });
+
+    it('moves the row of a cancelled join back to the address of the install', async () => {
+      const remoteId = await cancelledInstall();
+      await storage.updateRemoteBaseUrl(remoteId, `https://${HOST}:3999`);
+
+      const again = await install();
+
+      expect(again.remoteId).toBe(remoteId);
+      expect(await rows()).toEqual([
+        expect.objectContaining({ id: remoteId, name: DEFAULT_NAME, baseUrl: address() }),
+      ]);
+      await settle(again.id);
+    });
+
+    const savedOperation = (remoteId: string, kind: 'claim', state: 'done' | 'cancelled') =>
+      storage
+        .createRemoteOperation({ kind, remoteId, projectId: null, details: {}, steps: [] })
+        .then(({ id }) => storage.updateRemoteOperation(id, { state }));
+    it.each<[string, string, (remoteId: string) => Promise<unknown>]>([
+      ['a finished setup', HOST, (id) => savedOperation(id, 'claim', 'done')],
+      [
+        'a saved API key and a cancelled claim',
+        HOST,
+        async (id) => {
+          await savedOperation(id, 'claim', 'cancelled');
+          await apiKeys.getOrCreate(id);
+        },
+      ],
+      [
+        'an API key that cannot be read',
+        HOST,
+        async (id) => {
+          await savedOperation(id, 'claim', 'cancelled');
+          sqlite.prepare("UPDATE remotes SET credential_ciphertext = 'x' WHERE id = ?").run(id);
+        },
+      ],
+      ['no setup operation', HOST, async () => undefined],
+      ['another host', '192.0.2.11', (id) => savedOperation(id, 'claim', 'cancelled')],
+    ])('does not take over a row with %s', async (_case, host, prepare) => {
+      const { id } = await storage.createRemote({
+        name: 'my-vm',
+        baseUrl: `https://${host}:3999`,
+        kind: 'address',
+      });
+      await prepare(id);
+      const before = await rows();
+
+      await expect(install({ name: 'my-vm' })).rejects.toMatchObject({
+        statusCode: 409,
+        message: 'Remote "my-vm" already exists.',
+      });
+      expect(await rows()).toEqual(before);
+    });
+
+    it('refuses a row whose failed install is still open, and leaves the row as it is', async () => {
+      const started = await install();
+      expect((await settle(started.id)).state).toBe('failed');
+      await storage.updateRemoteBaseUrl(started.remoteId, `https://${HOST}:3999`);
+      const before = await rows();
+
+      await expect(install()).rejects.toMatchObject({
+        statusCode: 409,
+        details: { code: 'REMOTE_OPERATION_IN_PROGRESS', operationId: started.id },
+      });
+      expect(await rows()).toEqual(before);
+    });
+
+    it('creates no row when a login choice is refused', async () => {
+      await expect(install({ providerAuth: { claude: 'generate' } })).rejects.toMatchObject({
+        details: { reason: 'provider_auth_paste_only' },
+      });
+      expect(await rows()).toEqual([]);
+    });
+  });
+
+  // Layer: integration. Remove races a real claim against real storage; only the VM is fake.
+  describe('Remove and a running setup', () => {
+    const remotesWith = (pullFamiliesNow: () => Promise<unknown>) =>
+      new RemotesService(
+        storage,
+        {} as never,
+        host,
+        { pullFamiliesNow } as never,
+        runner,
+        {} as never,
+        apiKeys,
+      );
+    const RUNNING = {
+      statusCode: 409,
+      details: { code: 'REMOTE_OPERATION_IN_PROGRESS', kind: 'claim', state: 'running' },
+    };
+    let release: () => void;
+    const claimArrived = async () => {
+      for (let i = 0; i < 200 && vm.claims.length === 0; i++)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(vm.claims).toHaveLength(1);
+    };
+
+    beforeEach(() => {
+      vm.claimGate = new Promise((resolve) => (release = resolve));
+    });
+
+    it.each(['done', 'failed'] as const)(
+      'refuses while the claim runs, and works after it is %s',
+      async (end) => {
+        if (end === 'failed') vm.verifyAnswers.codex = { ok: false, summary: 'no', hint: null };
+        const remotes = remotesWith(async () => undefined);
+        const started = await claimAt({ codex: 'generate' });
+        await claimArrived();
+
+        await expect(remotes.delete(started.remoteId)).rejects.toMatchObject(RUNNING);
+        expect((await storage.getRemoteOperation(started.id)).state).toBe('running');
+        expect(await apiKeys.get(started.remoteId)).not.toBeNull();
+
+        release();
+        expect((await settle(started.id)).state).toBe(end);
+        await remotes.delete(started.remoteId);
+        expect((await storage.listRemotes()).items).toEqual([]);
+      },
+    );
+
+    it('refuses when a claim starts during the login pull', async () => {
+      const remote = await storage.createRemote({
+        name: 'vm-1',
+        baseUrl: vm.url,
+        kind: 'address',
+        tlsCertificate: vm.certificate,
+      });
+      let started!: RemoteOperation;
+      const remotes = remotesWith(async () => {
+        started = await service.claim({
+          remoteId: remote.id,
+          port: Number(new URL(vm.url).port),
+          providerAuth: {},
+        });
+        await claimArrived();
+      });
+
+      await expect(remotes.delete(remote.id)).rejects.toMatchObject(RUNNING);
+
+      release();
+      expect((await settle(started.id)).state).toBe('done');
+      expect(await storage.getRemote(remote.id)).toMatchObject({ name: 'vm-1' });
     });
   });
 });

@@ -14,8 +14,10 @@ import { readSettingValue, writeSettingValue } from '../project-settings-slices'
 const KEY = 'operatorMcp';
 const REPLAY_CUTOFF_KEY = 'operatorMcp.helperAdmittedHigh';
 const DIRECTORY_VERSION_KEY = 'operatorMcp.vmDirectoryVersion';
+const VERSION_SALT_KEY = 'operatorMcp.publicVersionSalt';
 export const OPERATOR_MCP_PUBLIC_ACCESS_CHANGED_EVENT = 'operator-mcp.public-access.changed';
 
+const VersionSaltSchema = z.string().uuid();
 const ReplayCutoffSchema = z.number().int().safe().nonnegative();
 const DirectoryVersionSchema = z.object({
   dirVersion: z.number().int().safe().positive(),
@@ -57,6 +59,7 @@ const StoredSettingsSchema = z.object({
   localEnabled: z.boolean(),
   remoteEnabled: z.boolean(),
   confirmDestructive: z.boolean().default(true),
+  codeReadingEnabled: z.boolean().default(true),
   tokenSha256: z
     .string()
     .regex(/^[a-f0-9]{64}$/)
@@ -82,6 +85,7 @@ const DEFAULTS: z.input<typeof StoredSettingsSchema> = {
   localEnabled: true,
   remoteEnabled: false,
   confirmDestructive: true,
+  codeReadingEnabled: true,
   tokenSha256: null,
   tokenCreatedAt: null,
 };
@@ -103,7 +107,11 @@ export class OperatorMcpSettingsDelegate {
       return StoredSettingsSchema.parse(JSON.parse(raw));
     } catch {
       // An unreadable row must never reopen access.
-      return StoredSettingsSchema.parse({ ...DEFAULTS, localEnabled: false });
+      return StoredSettingsSchema.parse({
+        ...DEFAULTS,
+        localEnabled: false,
+        codeReadingEnabled: false,
+      });
     }
   }
 
@@ -121,6 +129,23 @@ export class OperatorMcpSettingsDelegate {
       if ((previous?.generation ?? 0) + 1 !== head.generation) return;
       writeSettingValue(this.sqlite, headKey(identity), HeadSchema.parse(head));
     });
+  }
+
+  readVersionSalt(): string | undefined {
+    const raw = readSettingValue(this.sqlite, VERSION_SALT_KEY);
+    if (raw === undefined) return;
+    try {
+      return VersionSaltSchema.parse(JSON.parse(raw));
+    } catch {
+      // Without a salt, a version could come back that must not.
+      return 'unreadable';
+    }
+  }
+
+  saveVersionSalt(salt: string): Promise<void> {
+    return this.transactions.runImmediateQueued(() =>
+      writeSettingValue(this.sqlite, VERSION_SALT_KEY, VersionSaltSchema.parse(salt)),
+    );
   }
 
   readReplayCutoff(): number {
@@ -181,6 +206,7 @@ export class OperatorMcpSettingsDelegate {
         next.publicLinkId !== current.publicLinkId ||
         next.tokenSha256 !== current.tokenSha256 ||
         next.confirmDestructive !== current.confirmDestructive ||
+        next.codeReadingEnabled !== current.codeReadingEnabled ||
         JSON.stringify([...next.publicAllowlist].sort()) !==
           JSON.stringify([...current.publicAllowlist].sort()) ||
         (next.approvedHelpers !== current.approvedHelpers &&

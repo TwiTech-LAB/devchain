@@ -5,7 +5,11 @@ import { getEnvConfig } from '../../../common/config/env.config';
 import { ConflictError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
 import type { RemoteOperation } from '../../storage/models/domain.models';
-import { REMOTE_HEALTH_PORT, type RemoteHealthPort } from '../ports/remote-health.port';
+import {
+  REMOTE_HEALTH_PORT,
+  type RemoteHealthPort,
+  type RemoteHealthState,
+} from '../ports/remote-health.port';
 import { RemoteBindingsService } from '../services/remote-bindings.service';
 import { RemoteHostClient } from './remote-host.client';
 import { HOST_API_KEY_REJECTED, HOST_API_KEY_REJECTED_MESSAGE } from '../host-api-key';
@@ -52,6 +56,58 @@ export function resolveHostUpdateTarget() {
     npmRegistry,
     registryOrigin: npmRegistry === undefined ? undefined : new URL(npmRegistry).origin,
   };
+}
+
+/** A plain runtime probe: health.refresh would also flip the shared online state on each restart miss. */
+async function hostVersion(host: RemoteHostClient, remoteId: string): Promise<string | null> {
+  const runtime = await host.remoteRuntime(remoteId).catch(() => null);
+  return runtime?.version ?? null;
+}
+
+/**
+ * Waits until the host runs `version` after an update request, and returns its health. The host
+ * restarts during the update, so failed polls are expected until it is back.
+ */
+export async function waitForHostVersion(input: {
+  host: RemoteHostClient;
+  health: RemoteHealthPort;
+  timing: RemoteOperationTiming;
+  remoteId: string;
+  version: string;
+  registryIgnored?: boolean;
+}): Promise<RemoteHealthState> {
+  const { host, timing, remoteId, version } = input;
+  const deadline = Date.now() + timing.hostUpdateTimeoutMs;
+  for (;;) {
+    if ((await hostVersion(host, remoteId)) === version) break;
+    const status = await host.hostUpdateStatus(remoteId).catch(() => null);
+    if (status?.state === 'failed' && status.version === version) {
+      const registryNote = input.registryIgnored
+        ? " This VM's version ignores HOST_NPM_REGISTRY and installed from its image's registry."
+        : '';
+      // A VM with an older helper writes a registry URL with its credentials into this text.
+      const reason = status.error?.replace(/(https?:\/\/)[^/\s@]+@/g, '$1') ?? 'unknown error';
+      throw new RemoteOperationStepRefusedError(
+        'HOST_UPDATE_FAILED',
+        `The host could not install ${version}: ${reason}.${registryNote}`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      throw new RemoteOperationStepRefusedError(
+        'HOST_UPDATE_TIMEOUT',
+        `The host did not come back on ${version} in time.`,
+      );
+    }
+    await sleep(timing.pollIntervalMs);
+  }
+  const health = await input.health.refresh(remoteId);
+  if (!health.versionMatches) {
+    throw new RemoteOperationStepRefusedError(
+      'REMOTE_VERSION_MISMATCH',
+      `The remote runs ${health.version ?? 'an unknown version'}, which differs from this instance.`,
+    );
+  }
+  return health;
 }
 
 /** The host has no row for the project: it was disconnected while the update was open. */
@@ -178,7 +234,7 @@ export class UpdateHostOperation implements RemoteOperationDefinition {
     if (registryOrigin === undefined) delete updateDetails.npmRegistry;
     else updateDetails.npmRegistry = registryOrigin;
     delete updateDetails.npmRegistryIgnored;
-    const remote = await this.hostRuntime(operation);
+    const remote = await hostVersion(this.host, operation.remoteId);
     if (remote === version) return;
     const { outcome, registryIgnored } = await this.host.requestHostUpdate(
       operation.remoteId,
@@ -192,37 +248,16 @@ export class UpdateHostOperation implements RemoteOperationDefinition {
     );
   }
 
-  /** The host restarts during the update, so failed polls are expected until it is back. */
   private async waitHealthy({ operation, details }: RemoteOperationStepRun): Promise<void> {
     const { version, npmRegistryIgnored } = details as unknown as UpdateHostDetails;
-    const deadline = Date.now() + this.timing.hostUpdateTimeoutMs;
-    for (;;) {
-      if ((await this.hostRuntime(operation)) === version) break;
-      const status = await this.host.hostUpdateStatus(operation.remoteId).catch(() => null);
-      if (status?.state === 'failed' && status.version === version) {
-        const registryNote = npmRegistryIgnored
-          ? " This VM's version ignores HOST_NPM_REGISTRY and installed from its image's registry."
-          : '';
-        throw new RemoteOperationStepRefusedError(
-          'HOST_UPDATE_FAILED',
-          `The host could not install ${version}: ${status.error ?? 'unknown error'}.${registryNote}`,
-        );
-      }
-      if (Date.now() >= deadline) {
-        throw new RemoteOperationStepRefusedError(
-          'HOST_UPDATE_TIMEOUT',
-          `The host did not come back on ${version} in time.`,
-        );
-      }
-      await sleep(this.timing.pollIntervalMs);
-    }
-    const health = await this.health.refresh(operation.remoteId);
-    if (!health.versionMatches) {
-      throw new RemoteOperationStepRefusedError(
-        'REMOTE_VERSION_MISMATCH',
-        `The remote runs ${health.version ?? 'an unknown version'}, which differs from this instance.`,
-      );
-    }
+    await waitForHostVersion({
+      host: this.host,
+      health: this.health,
+      timing: this.timing,
+      remoteId: operation.remoteId,
+      version,
+      registryIgnored: npmRegistryIgnored,
+    });
   }
 
   private async thawProjects({ operation }: RemoteOperationStepRun): Promise<void> {
@@ -238,11 +273,5 @@ export class UpdateHostOperation implements RemoteOperationDefinition {
         if (!isProjectGone(error)) throw error;
       }
     }
-  }
-
-  /** A plain runtime probe: health.refresh would also flip the shared online state on each restart miss. */
-  private async hostRuntime(operation: RemoteOperation): Promise<string | null> {
-    const remote = await this.host.remoteRuntime(operation.remoteId).catch(() => null);
-    return remote?.version ?? null;
   }
 }

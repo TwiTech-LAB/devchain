@@ -11,14 +11,21 @@ import {
 } from '../dtos/ws-envelope.dto';
 import type { WsEnvelope } from '../dtos/ws-envelope.dto';
 import { TerminalSessionRegistry } from './terminal-session/terminal-session-registry';
-import { PtyService } from './pty.service';
+import { PtyService, type OutputStart } from './pty.service';
+import { chunkUtf8 } from '../utils/chunk-utf8';
 import { normalizeLineEndings, stripFinalLineEnding } from '../utils/normalize-line-endings';
+import type { CursorPosition, SessionTarget } from './terminal-io/types';
 
 const logger = createLogger('TerminalSeedService');
 
-interface CaptureCache {
-  snapshot: string;
-  timestamp: number;
+const MAX_CAPTURE_ATTEMPTS = 3;
+const MAX_QUIET_CHECKS = 5;
+
+export interface SequencedCapture {
+  output: string;
+  cursor: CursorPosition;
+  /** The sequence of the last output that the capture shows. */
+  sequence: number;
 }
 
 export interface TerminalRecoverySeedWatermark {
@@ -43,7 +50,8 @@ interface TerminalSeedOptions {
   cols?: number;
   rows?: number;
   allowEmpty?: boolean;
-  /** Samples the sequence after capture for a successful empty ordinary seed. */
+  /** Receives the sequence of the last output that the seed shows, before the first chunk. */
+  onCapturedSequence?: (capturedSequence: number) => void;
   getCurrentSequence?: () => number;
   recovery?: TerminalSeedRecoveryOptions;
 }
@@ -61,7 +69,6 @@ export type TerminalSeedDeliver = (envelope: WsEnvelope) => TerminalSeedDelivery
 /**
  * Service responsible for terminal seeding logic:
  * - Config resolution (maxBytes from settings)
- * - Capture caching (2s TTL to reduce expensive tmux captures)
  * - Snapshot preparation (capture, strip newlines, chunk into 64KB pieces)
  * - Seed delivery through the caller-owned socket scheduler
  *
@@ -71,9 +78,7 @@ export type TerminalSeedDeliver = (envelope: WsEnvelope) => TerminalSeedDelivery
  */
 @Injectable()
 export class TerminalSeedService {
-  private readonly captureCache = new Map<string, CaptureCache>();
   private seedCaptureCount = 0;
-  private readonly CAPTURE_CACHE_TTL = 2000; // 2 seconds
   private readonly SEED_CHUNK_SIZE = 64 * 1024; // 64KB chunks
 
   constructor(
@@ -108,50 +113,58 @@ export class TerminalSeedService {
   }
 
   /**
-   * Get tmux capture with short-lived caching.
-   * Cache is per-session and expires after 2 seconds.
-   * This prevents expensive captures when multiple clients subscribe simultaneously.
+   * The one way to capture a screen that live output continues: the seed, the recovery seed and the
+   * full history. Send only the output after `sequence`. A program that moves its cursor up and
+   * draws again damages the screen when one redraw is missing or comes twice.
    */
-  private async getCachedCapture(
+  async captureWithSequence(
     sessionId: string,
-    tmuxSessionId: string,
-    scrollbackLines: number,
-  ): Promise<string | null> {
-    const cached = this.captureCache.get(sessionId);
-    const now = Date.now();
+    tmuxSessionName: string,
+    lines: number,
+    getCurrentSequence: () => number,
+  ): Promise<SequencedCapture | null> {
+    const target = { name: tmuxSessionName };
+    const getStart = () => ({
+      ...this.ptyService.getReceivedOutput(sessionId),
+      sequence: getCurrentSequence(),
+    });
+    for (let attempt = 1; ; attempt += 1) {
+      const start = getStart();
+      const capture = await this.terminalIO.captureScreen(target, lines);
+      if (!capture) return null;
+      await this.receivePendingOutput();
 
-    // Return cached if recent
-    if (cached && now - cached.timestamp < this.CAPTURE_CACHE_TTL) {
-      logger.debug({ sessionId, age: now - cached.timestamp }, 'Using cached tmux capture');
-      return cached.snapshot;
-    }
-
-    // Capture fresh
-    try {
-      this.seedCaptureCount += 1;
-      const result = await this.terminalIO.captureHistory(
-        { name: tmuxSessionId },
-        scrollbackLines,
-        true,
-        { joinWrappedLines: true },
-      );
-      const snapshot = result.ok ? result.output : null;
-
-      if (snapshot && snapshot.length > 0) {
-        // Cache for future requests
-        this.captureCache.set(sessionId, {
-          snapshot,
-          timestamp: now,
-        });
-
-        logger.debug({ sessionId, bytes: snapshot.length }, 'Cached fresh tmux capture');
+      const { output, cursor, clients } = capture;
+      let place = this.ptyService.findCaptureSequence(sessionId, clients, start);
+      if (place === 'unknown') {
+        await this.learnDroppedBytes(sessionId, target, getStart);
+        place = this.ptyService.findCaptureSequence(sessionId, clients, start);
       }
-      return snapshot;
-    } catch (error) {
-      logger.warn({ sessionId, error }, 'tmux capture failed');
+      if (typeof place === 'number') return { output, cursor, sequence: place };
+      if (place === 'unknown' || attempt === MAX_CAPTURE_ATTEMPTS) {
+        logger.warn({ sessionId, attempt }, 'No exact place for a capture; output can show twice');
+        return { output, cursor, sequence: start.sequence };
+      }
     }
+  }
 
-    return null;
+  /** After a drop, one short tmux call without output during it shows the place again. */
+  private async learnDroppedBytes(
+    sessionId: string,
+    target: SessionTarget,
+    getStart: () => OutputStart,
+  ): Promise<void> {
+    for (let check = 0; check < MAX_QUIET_CHECKS; check += 1) {
+      const start = getStart();
+      const clients = await this.terminalIO.getClientOutputs(target);
+      await this.receivePendingOutput();
+      if (this.ptyService.findCaptureSequence(sessionId, clients, start) !== 'unknown') return;
+    }
+  }
+
+  /** Output that tmux sent before its answer can still wait in the PTY. */
+  private receivePendingOutput(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
   }
 
   getCaptureStats(): { terminalSeedCaptures: number } {
@@ -281,15 +294,9 @@ export class TerminalSeedService {
       maxBytes,
       allowEmpty,
       options.recovery,
-      options.getCurrentSequence,
+      options.recovery?.getCurrentSequence ?? options.getCurrentSequence,
+      options.recovery?.onCapturedSequence ?? options.onCapturedSequence,
     );
-  }
-
-  /**
-   * Invalidate cache for a session
-   */
-  invalidateCache(sessionId: string): void {
-    this.captureCache.delete(sessionId);
   }
 
   /**
@@ -323,8 +330,9 @@ export class TerminalSeedService {
     sessionId: string,
     maxBytes: number,
     allowEmpty: boolean,
-    recovery?: TerminalSeedRecoveryOptions,
-    getCurrentSequence?: () => number,
+    recovery: TerminalSeedRecoveryOptions | undefined,
+    getCurrentSequence: () => number = () => 0,
+    onCapturedSequence?: (capturedSequence: number) => void,
   ): Promise<TerminalInitialSeedResult | TerminalRecoverySeedWatermark | undefined> {
     let snapshot: string | null = null;
     let captureSucceeded = false;
@@ -349,23 +357,28 @@ export class TerminalSeedService {
         'Capturing tmux ANSI scrollback for seed',
       );
 
-      // Use cached capture if available (2s TTL)
-      snapshot = await this.getCachedCapture(sessionId, tmuxSessionName, scrollbackLines);
-      captureSucceeded = snapshot !== null;
-      // Sample the sequence AFTER capture completes: frames stamped while capture-pane
-      // ran are already inside the snapshot, so the baseline must sit at or below them.
-      if (captureSucceeded && recovery) {
-        recoveryWatermark = {
-          sequenceEpoch: recovery.sequenceEpoch,
-          recoveryEpoch: recovery.recoveryEpoch,
-          capturedSequence: recovery.getCurrentSequence(),
-        };
-        recovery.onCapturedSequence?.(recoveryWatermark.capturedSequence);
-      } else if (captureSucceeded && getCurrentSequence) {
+      this.seedCaptureCount += 1;
+      const capture = await this.captureWithSequence(
+        sessionId,
+        tmuxSessionName,
+        scrollbackLines,
+        getCurrentSequence,
+      );
+      snapshot = capture?.output ?? null;
+      captureSucceeded = capture !== null;
+      if (capture) {
+        if (recovery) {
+          const { sequenceEpoch, recoveryEpoch } = recovery;
+          recoveryWatermark = { sequenceEpoch, recoveryEpoch, capturedSequence: capture.sequence };
+        }
+        onCapturedSequence?.(capture.sequence);
+        // The browser keeps its screen for an empty capture, so nothing is sent again.
         emptyCompletionSequence = getCurrentSequence();
+        tmuxCursorX = capture.cursor.x;
+        tmuxCursorY = capture.cursor.y;
       }
 
-      // Strip tmux capture-pane's final separator and capture cursor position for metadata.
+      // Strip tmux capture-pane's final separator.
       if (snapshot && snapshot.length > 0) {
         snapshot = normalizeLineEndings(stripFinalLineEnding(snapshot));
 
@@ -373,22 +386,9 @@ export class TerminalSeedService {
         snapshot = truncateResult.truncated;
         wasTruncated = truncateResult.wasTruncated;
 
-        const cursorPos = await this.terminalIO.getCursorPosition({
-          name: tmuxSessionName,
-        });
-        if (cursorPos) {
-          tmuxCursorX = cursorPos.x;
-          tmuxCursorY = cursorPos.y;
-
-          logger.info(
-            { sessionId, cursorX: tmuxCursorX, cursorY: tmuxCursorY },
-            'Captured cursor position (stripped trailing newlines)',
-          );
-        }
-
         logger.info(
           { sessionId, snapshotBytes: snapshot.length, source: 'tmux-ansi', wasTruncated },
-          'Got tmux ANSI scrollback (cached or fresh)',
+          'Got tmux ANSI scrollback',
         );
       }
     } catch (error) {
@@ -474,13 +474,13 @@ export class TerminalSeedService {
     allowEmpty: boolean = false,
     recoveryWatermark?: TerminalRecoverySeedWatermark,
   ): TerminalSeedDeliveryDecision {
-    const buffer = Buffer.from(snapshot, 'utf8');
-    if (buffer.length === 0 && !allowEmpty) {
+    if (snapshot.length === 0 && !allowEmpty) {
       logger.debug({ sessionId }, 'Seed snapshot empty; skipping emit');
       return TerminalSeedDelivery.Abort;
     }
 
-    const totalChunks = Math.max(1, Math.ceil(buffer.length / this.SEED_CHUNK_SIZE));
+    const chunks = chunkUtf8(snapshot, this.SEED_CHUNK_SIZE);
+    const totalChunks = chunks.length;
 
     // Calculate metadata from the actual snapshot content
     // Count lines by splitting on newlines (both \n and \r\n)
@@ -493,7 +493,7 @@ export class TerminalSeedService {
     logger.info(
       {
         sessionId,
-        bytes: buffer.length,
+        bytes: Buffer.byteLength(snapshot, 'utf8'),
         totalChunks,
         totalLines,
         hasHistory,
@@ -505,12 +505,8 @@ export class TerminalSeedService {
     );
 
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
-      const start = chunkIndex * this.SEED_CHUNK_SIZE;
-      const end = Math.min(start + this.SEED_CHUNK_SIZE, buffer.length);
-      const chunkBuffer = buffer.subarray(start, end);
-
       const payload: TerminalSeedPayload = {
-        data: chunkBuffer.toString('utf8'),
+        data: chunks[chunkIndex],
         chunk: chunkIndex,
         totalChunks,
         ...recoveryWatermark,

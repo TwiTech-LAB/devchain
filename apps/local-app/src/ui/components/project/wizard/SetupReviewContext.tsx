@@ -3,6 +3,7 @@ import type { ExportData } from '@devchain/shared';
 import type { SetupPreviewResponse } from '@/ui/pages/projects/lib/project-contracts';
 import type { BackendId } from '@/ui/lib/api-transport';
 import type { WizardConfigHandlers, WizardConfigState } from './wizardConfigTypes';
+import { MODEL_LIST_FAILED_MESSAGE } from '@/ui/lib/provider-models';
 import { useProviderCatalogs, type ProviderCatalogs } from './useProviderCatalogs';
 import { setupProviderList, type SetupProvider } from './providerSelection';
 
@@ -43,7 +44,16 @@ export function SetupReviewProvider({
     () => ({ preview, state, handlers, catalogs, providers }),
     [preview, state, handlers, catalogs, providers],
   );
-  return <SetupReviewContext.Provider value={value}>{children}</SetupReviewContext.Provider>;
+  return (
+    <SetupReviewContext.Provider value={value}>
+      {catalogs.modelListFailed && (
+        <p className="text-sm text-destructive" role="status">
+          {MODEL_LIST_FAILED_MESSAGE}
+        </p>
+      )}
+      {children}
+    </SetupReviewContext.Provider>
+  );
 }
 
 export function useSetupReview(): SetupReviewContextValue {

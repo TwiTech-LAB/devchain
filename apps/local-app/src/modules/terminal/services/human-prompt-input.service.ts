@@ -1,14 +1,17 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { waitWithSignal } from '../../../common/wait-with-signal';
 import { emitHumanPromptStateChangedBarrier } from '../../events/catalog/session.human-prompt-state-changed';
+import { PromptNotClearError } from './terminal-io/delivery';
 import {
   HumanPromptStateService,
   type AwaitingStableIdleHumanPromptState,
   type DraftActiveHumanPromptState,
   type PromptAwaitingTransitionResult,
   type PromptControlInputResult,
+  type TerminalInputState,
 } from './human-prompt-state.service';
+import { ProviderPromptPort } from './provider-prompt/provider-prompt.port';
 
 export type PromptInput =
   | { kind: 'text'; characterCount?: number; signal?: AbortSignal }
@@ -36,12 +39,20 @@ export class HumanPromptInputService {
   constructor(
     private readonly humanPromptState: HumanPromptStateService,
     private readonly eventEmitter: EventEmitter2,
+    @Optional() private readonly providerPrompt?: ProviderPromptPort,
   ) {}
 
   // Observe before any liveness await so a delayed key cannot clear a newer draft.
   observe(tmuxSessionName: string): number | null {
     const state = this.humanPromptState.getState(tmuxSessionName);
     return state.phase === 'draft_active' ? state.generation : null;
+  }
+
+  /** Then an Enter answers the prompt, and the draft of the person can stay in the input box. */
+  private isPromptKnown(terminal: TerminalInputState, name: string): boolean {
+    return (
+      terminal.hasReportedPrompt || this.providerPrompt?.findOpenQuestion({ name }) !== undefined
+    );
   }
 
   async run<T>(
@@ -54,7 +65,22 @@ export class HumanPromptInputService {
     const terminal = this.humanPromptState.captureTerminalInput(tmuxSessionName);
     if (input.kind === 'control') {
       input.signal?.throwIfAborted();
+      const prompts = this.providerPrompt?.logPrompts?.(session.sessionId) ?? [];
+      // A navigation key in the next picker can arrive during the previous answer's quiet period.
+      const completedPrevious =
+        prompts.length > 0 &&
+        terminal.logAnswerEnded(this.humanPromptState.getState(tmuxSessionName));
       session.signalInput();
+      const log = input.tmuxKey === 'Enter' || input.tmuxKey === 'Escape' ? prompts : [];
+      terminal.noteLogKeys(log);
+      const epoch = this.humanPromptState.getState(tmuxSessionName).executedInputEpoch;
+      const endsDraft =
+        completedPrevious ||
+        (input.tmuxKey === 'Enter' &&
+          !log.length &&
+          !this.isPromptKnown(terminal, tmuxSessionName));
+      if ((input.tmuxKey === 'Enter' && !endsDraft) || log.length)
+        terminal.keyCanHaveAnswered = true;
       const value = input.signal
         ? await this.writeTty(tmuxSessionName, input.expectedGeneration, input.signal, write)
         : await write();
@@ -63,18 +89,26 @@ export class HumanPromptInputService {
       // Restores can reuse both the tmux name and the draft generation.
       input.signal?.throwIfAborted();
       if (input.expectedGeneration !== null) {
-        await this.publishIfAccepted(
-          session,
-          input.tmuxKey === 'Enter'
-            ? this.humanPromptState.transitionToAwaiting(tmuxSessionName, input.expectedGeneration)
-            : this.humanPromptState.recordControlInput(
-                tmuxSessionName,
-                input.expectedGeneration,
-                input.tmuxKey,
-                input.providerName,
-              ),
-          { lifetime: input.signal },
-        );
+        const result = endsDraft
+          ? this.humanPromptState.transitionToAwaiting(tmuxSessionName, input.expectedGeneration)
+          : this.humanPromptState.recordControlInput(
+              tmuxSessionName,
+              input.expectedGeneration,
+              input.tmuxKey,
+              input.providerName,
+            );
+        if (
+          log.length &&
+          result.accepted &&
+          result.state.phase === 'draft_active' &&
+          result.state.executedInputEpoch === epoch
+        )
+          terminal.recordLogAnswer(
+            log.length === 1 ? log[0].requestId : undefined,
+            result.state,
+            input.tmuxKey,
+          );
+        await this.publishIfAccepted(session, result, { lifetime: input.signal });
       }
       return value;
     }
@@ -83,13 +117,21 @@ export class HumanPromptInputService {
     const retired = () => terminal.signal.aborted || session.disposedSignal?.aborted;
     const signal = imageInput || input.kind === 'text' ? input.signal : undefined;
     signal?.throwIfAborted();
-    const imageStartsDraft =
-      imageInput && this.humanPromptState.getState(tmuxSessionName).phase !== 'draft_active';
+    const before = this.humanPromptState.getState(tmuxSessionName);
+    const startsDraft = before.phase !== 'draft_active';
     const state = this.humanPromptState.recordPromptText(
       tmuxSessionName,
       input.kind === 'text' ? input.characterCount : undefined,
       true,
     );
+    if (startsDraft || terminal.logAnswerEnded(before))
+      terminal.beginLogDraft(
+        state.generation,
+        input.kind === 'text' || input.kind === 'paste'
+          ? (this.providerPrompt?.logPrompts?.(session.sessionId) ?? [])
+          : [],
+      );
+    if (input.kind === 'text' || input.kind === 'paste') terminal.noteLogText();
     let value: T;
     try {
       const activation = this.publish(session, state, signal);
@@ -109,10 +151,11 @@ export class HumanPromptInputService {
       }
     } catch (error) {
       // Image delivery returns an explicit uncertain outcome once a write is possible.
-      // A rejection here can therefore release just this unexecuted reservation.
-      if (imageInput && !retired()) {
+      // A rejection here can therefore release just this unexecuted reservation. A refusal because
+      // of an open prompt wrote nothing either.
+      if ((imageInput || error instanceof PromptNotClearError) && !retired()) {
         this.humanPromptState.confirmPromptTextWritten(tmuxSessionName, state.generation);
-        if (imageStartsDraft)
+        if (startsDraft)
           await this.publishIfAccepted(
             session,
             this.humanPromptState.transitionToAwaiting(

@@ -26,12 +26,18 @@ export function renderLaunchScript(
   commandArgs: readonly string[],
   pathPrependDirs: readonly string[] = [],
   cwd?: string,
+  defaultOpencodeConfig?: string,
 ): string {
   const lines = ['#!/bin/sh', '/bin/rm -f -- "$0"'];
   // Shell startup files can change the pane directory before the provider runs.
   if (cwd !== undefined) lines.push(`cd -P ${quoteShellArg(cwd)} || exit 1`);
   if (pathPrependDirs.length > 0) {
     lines.push(`export PATH=${pathPrependDirs.map(quoteShellArg).join(':')}:"$PATH"`);
+  }
+  if (defaultOpencodeConfig !== undefined) {
+    lines.push(
+      `if [ -z "\${OPENCODE_CONFIG_CONTENT+x}" ]; then export OPENCODE_CONFIG_CONTENT=${quoteShellArg(defaultOpencodeConfig)}; fi`,
+    );
   }
   lines.push(`exec ${commandArgs.map(quoteShellArg).join(' ')}`, '');
   return lines.join('\n');
@@ -42,14 +48,19 @@ export async function writeLaunchScript(
   commandArgs: readonly string[],
   pathPrependDirs: readonly string[] = [],
   cwd?: string,
+  defaultOpencodeConfig?: string,
 ): Promise<void> {
   for (const directory of [dirname(dirname(path)), dirname(path)]) {
     await mkdir(directory, { recursive: true, mode: PRIVATE_DIRECTORY_MODE });
     await chmod(directory, PRIVATE_DIRECTORY_MODE);
   }
-  await writeFile(path, renderLaunchScript(commandArgs, pathPrependDirs, cwd), {
-    encoding: 'utf8',
-    mode: PRIVATE_FILE_MODE,
-    flag: 'wx',
-  });
+  await writeFile(
+    path,
+    renderLaunchScript(commandArgs, pathPrependDirs, cwd, defaultOpencodeConfig),
+    {
+      encoding: 'utf8',
+      mode: PRIVATE_FILE_MODE,
+      flag: 'wx',
+    },
+  );
 }

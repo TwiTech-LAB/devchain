@@ -247,6 +247,7 @@ describe('TranscriptPersistenceListener', () => {
       | 'backfillTranscriptProviderSessionId'
       | 'bindProviderSessionIdIfAbsent'
       | 'getSessionProjectScope'
+      | 'usageAttempt'
     >
   >;
   let mockStorage: ReturnType<typeof createMockStorage>;
@@ -291,6 +292,7 @@ describe('TranscriptPersistenceListener', () => {
         agentId: sessionStartedPayload.agentId,
         projectId: 'project-1',
       }),
+      usageAttempt: jest.fn(),
     };
     const db = createMockDb();
     mockPrepare = db.mockPrepare;
@@ -1106,6 +1108,25 @@ describe('TranscriptPersistenceListener', () => {
       expect(mockReadFileHead).not.toHaveBeenCalled();
     });
 
+    it('stops without an event when the session started a new run during discovery', async () => {
+      mockStore.usageAttempt.mockReturnValue('run-at-start');
+      mockStore.bindDiscoveredTranscript.mockResolvedValue({ kind: 'staleAttempt' });
+      mockAdapter.discoverSessionFile.mockResolvedValue([makeFileInfo()]);
+
+      const promise = listener.handleSessionStarted(sessionStartedPayload);
+      await jest.advanceTimersByTimeAsync(60_000);
+      await promise;
+
+      expect(mockStore.bindDiscoveredTranscript).toHaveBeenCalledTimes(1);
+      expect(mockStore.bindDiscoveredTranscript).toHaveBeenCalledWith(
+        expect.objectContaining({ expectedRunId: 'run-at-start' }),
+      );
+      expect(mockEvents.publish).not.toHaveBeenCalledWith(
+        'session.transcript.discovered',
+        expect.anything(),
+      );
+    });
+
     it('should match non-Claude transcript by full session UUID content', async () => {
       mockStorage.getProvider.mockResolvedValue(
         createMockProvider({
@@ -1249,6 +1270,37 @@ describe('TranscriptPersistenceListener', () => {
       expect(mockReadFileHead).toHaveBeenCalledTimes(200);
       expect(mockReadFileHead).not.toHaveBeenCalledWith('/tmp/custom-200.jsonl', expect.anything());
       expect(mockValidator.validateShape).toHaveBeenCalledWith('/tmp/custom-199.jsonl', 'custom');
+    });
+
+    it('skips a native Codex child even when its content matches the full session ID', async () => {
+      mockStorage.getProvider.mockResolvedValue(createMockProvider({ name: 'codex' }));
+      mockGetStartedAt.mockReturnValue({ started_at: '2026-02-25T10:00:00.000Z' });
+      mockAdapter.discoverSessionFile.mockResolvedValue(
+        ['child', 'parent'].map((id) =>
+          makeFileInfo({ filePath: '/tmp/' + id + '.jsonl', providerName: 'codex' }),
+        ),
+      );
+      mockReadFileHead
+        .mockResolvedValueOnce(
+          JSON.stringify({
+            type: 'session_meta',
+            payload: {
+              id: 'child',
+              source: { subagent: { thread_spawn: { parent_thread_id: 'parent' } } },
+              timestamp: '2026-02-25T10:00:00.000Z',
+              cwd: '/home/user/my-project',
+            },
+          }) +
+            '\n' +
+            sessionStartedPayload.sessionId,
+        )
+        .mockResolvedValue(codexSessionMetaContent({ providerSessionId: 'parent' }));
+      const promise = listener.handleSessionStarted(sessionStartedPayload);
+      await jest.advanceTimersByTimeAsync(0);
+      await promise;
+      expect(mockStore.bindDiscoveredTranscript).toHaveBeenCalledWith(
+        expect.objectContaining({ providerSessionId: 'parent' }),
+      );
     });
 
     it('should discover Codex transcript by session_meta metadata without session UUID content', async () => {

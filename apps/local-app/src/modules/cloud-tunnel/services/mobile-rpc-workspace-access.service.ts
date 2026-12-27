@@ -27,7 +27,10 @@ import { ViewportStreamerService } from './viewport-streamer.service';
 
 type WorkspaceBearingMobileRpcMethod = Exclude<
   MobileRpcMethod,
-  'e2ee.adoptDeviceKey' | 'e2ee.revokeDeviceKey' | 'e2ee.bindNotificationRoutingIdentity'
+  | 'e2ee.adoptDeviceKey'
+  | 'e2ee.revokeDeviceKey'
+  | 'e2ee.bindNotificationRoutingIdentity'
+  | 'e2ee.listVmKeys'
 >;
 
 export type MobileRpcWorkspaceScope =
@@ -113,6 +116,7 @@ export const MOBILE_RPC_WORKSPACE_SCOPES = {
 export interface MobileRpcWorkspaceAuthorization {
   readonly allowedWorkspaceIds: ReadonlySet<string> | null;
   readonly projectListWorkspaceId?: string;
+  readonly projectWorkspaceId?: string;
 }
 
 const UNRESTRICTED_AUTHORIZATION: MobileRpcWorkspaceAuthorization = {
@@ -140,7 +144,8 @@ export class MobileRpcWorkspaceAccessService {
     if (
       method === 'e2ee.adoptDeviceKey' ||
       method === 'e2ee.revokeDeviceKey' ||
-      method === 'e2ee.bindNotificationRoutingIdentity'
+      method === 'e2ee.bindNotificationRoutingIdentity' ||
+      method === 'e2ee.listVmKeys'
     ) {
       return UNRESTRICTED_AUTHORIZATION;
     }
@@ -193,7 +198,15 @@ export class MobileRpcWorkspaceAccessService {
     const projectId = await this.resolveProjectId(scope, params);
     const workspaceId = await this.resolveCurrentProjectWorkspace(projectId);
     this.assertWorkspaceAllowed(workspaceId, allowedWorkspaceIds);
-    return { allowedWorkspaceIds };
+    return { allowedWorkspaceIds, projectWorkspaceId: workspaceId };
+  }
+
+  /** Reuse the resolved workspace, but never a grant read before the last await. */
+  assertQuestionWrite(kid: string, authorization: MobileRpcWorkspaceAuthorization): void {
+    if (authorization.allowedWorkspaceIds === null) return;
+    const workspaceId = authorization.projectWorkspaceId;
+    if (!workspaceId || !canAccessWorkspace(this.deviceAccess.getAccess(kid), workspaceId))
+      throw this.accessDenied();
   }
 
   private async resolveAuthenticatedWorkspaceIds(

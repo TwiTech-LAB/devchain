@@ -91,6 +91,11 @@ export class CodexAdapter
    * the last screen. A Codex without this key ignores it.
    */
   private static readonly INLINE_SCREEN_OVERRIDE = ['-c', 'tui.alternate_screen="never"'];
+  /**
+   * The usage limit menu takes a delivered message as its answer. Goes before the
+   * profile options, so a profile can turn the menu on again (Codex: last `-c` wins).
+   */
+  private static readonly NO_RATE_LIMIT_MENU = ['-c', 'notice.hide_rate_limit_model_nudge=true'];
   readonly transcriptDiscoveryStrategy = 'all' as const;
   readonly transcriptContentSearchMaxBytes = 65_536;
   readonly contentMatchMaxCandidates = 200;
@@ -169,9 +174,17 @@ export class CodexAdapter
     if (mode === 'restore') {
       // Codex uses a `resume` subcommand; session ID goes LAST after profile args.
       // The final config override wins over profile args; the session ID stays last.
-      return { argv: ['resume', ...options, ...overrides, providerSessionId!] };
+      return {
+        argv: [
+          'resume',
+          ...CodexAdapter.NO_RATE_LIMIT_MENU,
+          ...options,
+          ...overrides,
+          providerSessionId!,
+        ],
+      };
     }
-    return { argv: [...options, ...overrides] };
+    return { argv: [...CodexAdapter.NO_RATE_LIMIT_MENU, ...options, ...overrides] };
   }
 
   async createSavePoint(input: CreateSessionSavePointInput): Promise<SessionSavePointCopy> {

@@ -117,6 +117,7 @@ export function makeOperation(): RemoteOperationDto {
     remoteId: 'r1',
     projectId: 'p1',
     state: 'running',
+    cancellable: true,
     details: {},
     createdAt: '',
     updatedAt: '',
@@ -228,6 +229,7 @@ export class InMemoryRemoteVmApi implements RemoteVmApi {
     resetVm: [],
     destroyVm: [],
     readSharedVm: [],
+    readPhonesBeforeReset: [],
     notifySharedVm: [],
     updateLogins: [],
     claimHost: [],
@@ -405,7 +407,7 @@ export class InMemoryRemoteVmApi implements RemoteVmApi {
           remoteId,
           steps: [
             step('preflight', 'Check the VM and its logins', 'running'),
-            step('pull_families', 'Save the logins from the VM'),
+            step('pull_families', 'Save the logins that DevChain manages'),
             step('release_replaced', 'Release replaced logins'),
             step('claim', 'Apply the logins on the VM'),
             step('verify_providers', 'Verify the logins'),
@@ -421,7 +423,7 @@ export class InMemoryRemoteVmApi implements RemoteVmApi {
         details: { force: true },
         steps: [
           step('preflight', 'Check the VM', 'done'),
-          step('pull_families', 'Save the logins from the VM', 'running'),
+          step('pull_families', 'Save the logins that DevChain manages', 'running'),
           step('detach:p1:preflight', 'Disconnect p1: Check connection'),
           step('destroy', 'Destroy the old VM'),
           step('create_vm_preflight', 'Check VM settings and permissions'),
@@ -437,6 +439,7 @@ export class InMemoryRemoteVmApi implements RemoteVmApi {
       occupancy: { unavailable: false, instances: [] },
       lastRoster: null,
     }),
+    readPhonesBeforeReset: async () => ({ readable: true, phones: [], notSaved: 0 }),
     notifySharedVm: async () => ({ results: [] }),
     destroyVm: async (remoteId, input) =>
       this.startOperation({
@@ -453,7 +456,7 @@ export class InMemoryRemoteVmApi implements RemoteVmApi {
         createdAt: '2026-09-25T00:00:00.000Z',
         steps: [
           step('preflight', 'Check VM ownership and projects', 'running'),
-          step('pull_families', 'Save the logins from the VM'),
+          step('pull_families', 'Save the logins that DevChain manages'),
           step('destroy', 'Destroy the VM'),
         ],
       }),
@@ -714,6 +717,7 @@ export class InMemoryRemoteVmApi implements RemoteVmApi {
   readonly resetVm = this.method('resetVm');
   readonly destroyVm = this.method('destroyVm');
   readonly readSharedVm = this.method('readSharedVm');
+  readonly readPhonesBeforeReset = this.method('readPhonesBeforeReset');
   readonly notifySharedVm = this.method('notifySharedVm');
   readonly updateLogins = this.method('updateLogins');
   readonly claimHost = this.method('claimHost');
@@ -875,10 +879,11 @@ export class InMemoryRemoteVmApi implements RemoteVmApi {
       this.operationsData.find((operation) => operation.id === operationId) ?? makeOperation();
     const operation: RemoteOperationDto =
       action === 'cancel'
-        ? { ...current, state: 'cancelled' }
+        ? { ...current, state: 'cancelled', cancellable: false }
         : {
             ...current,
             state: 'running',
+            cancellable: true,
             steps: current.steps.map((step) => ({ ...step, state: 'running', error: null })),
           };
     if (action === 'cancel') {

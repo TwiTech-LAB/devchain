@@ -2,11 +2,19 @@ import { Inject, Injectable } from '@nestjs/common';
 import { STORAGE_SERVICE, type TrackStorage } from '../../storage/interfaces/storage.interface';
 import { FileSyncService, projectFolderId } from '../../file-sync/file-sync.service';
 import { WorktreesService } from '../../worktrees/worktrees.service';
-import { REMOTE_HEALTH_PORT, type RemoteHealthPort } from '../ports/remote-health.port';
+import {
+  REMOTE_HEALTH_PORT,
+  type RemoteHealthPort,
+  type RemoteHealthState,
+} from '../ports/remote-health.port';
 import { RemoteHostClient } from './remote-host.client';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
 
 export const UNKNOWN_VM_LANES_WARNING = 'Lanes on the VM are unknown and may be lost.';
+
+/** Offline, or online with an API key that this PC does not have: no lane call can succeed. */
+const cannotReach = (health: RemoteHealthState): boolean =>
+  !health.online || health.apiKeyRejected === true;
 
 type WorktreeListing = Awaited<ReturnType<RemoteHostClient['listWorktrees']>>;
 
@@ -126,7 +134,7 @@ export class RemoteWorktreeGuard {
     projectId: string,
     recordFreeze: () => Promise<void>,
   ): Promise<string | null> {
-    if (!this.health.getState(remoteId).online) return this.offlineWarning(projectId);
+    if (cannotReach(this.health.getState(remoteId))) return this.offlineWarning(projectId);
     await recordFreeze();
     try {
       await this.host.setLaneAdmission(remoteId, projectId, true);
@@ -163,8 +171,7 @@ export class RemoteWorktreeGuard {
 
   private async unreachable(remoteId: string): Promise<boolean> {
     try {
-      const health = await this.health.refresh(remoteId);
-      return !health.online && !health.apiKeyRejected;
+      return cannotReach(await this.health.refresh(remoteId));
     } catch {
       return false;
     }

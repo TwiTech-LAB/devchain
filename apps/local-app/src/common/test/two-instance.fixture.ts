@@ -1,4 +1,5 @@
 import './cache-operator-validators';
+import { CLAUDE_HOOKS_ROOT } from '../../modules/hooks/services/hooks-config.service';
 import { PROVIDER_CLI_INSTALL_ROOT } from '../../modules/providers/services/provider-cli-install-state.service';
 import {
   RUNTIME_DIRECTORY_HOST,
@@ -19,6 +20,7 @@ import { resetEnvConfig } from '../config/env.config';
 import { normalizeFastifyFrameworkError } from '../http/runtime-route-classification';
 import { registerHostApiKeyBoundary } from '../../modules/remotes/host/host-api-key.setup';
 import { registerHostTls } from '../../modules/remotes/host/host-tls.setup';
+import { HOME_ROOTS } from '../../modules/remotes/operations/claim.operation';
 import { certificateFingerprint } from '../tls/certificate';
 import { FIXTURE_TLS_DIR, fixtureTls } from './tls-fixture';
 import { DB_CONNECTION } from '../../modules/storage/db/db.provider';
@@ -168,6 +170,8 @@ async function startInstance(
       .useValue(db)
       .overrideProvider(PROVIDER_CLI_INSTALL_ROOT)
       .useValue(join(dataDir, 'provider-clis'))
+      .overrideProvider(CLAUDE_HOOKS_ROOT)
+      .useValue(join(dataDir, 'claude-hooks'))
       .overrideProvider(RUNTIME_DIRECTORY_HOST)
       .useValue({
         ...systemRuntimeDirectoryHost(join(dataDir, 'devchain.db')),
@@ -312,6 +316,8 @@ export async function startTwoInstances(options: TwoInstanceOptions = {}): Promi
 
   mkdirSync(join(root, 'shared-home'), { recursive: true });
   process.env.HOME = join(root, 'shared-home');
+  // DevChain claims a VM only from a home folder under one of these roots.
+  HOME_ROOTS.push(`${tmpdir()}/`);
   process.env.REMOTES_HEALTH_INTERVAL_MS = String(options.healthIntervalMs ?? 200);
   if (options.syncIntervalMs !== undefined) {
     process.env.REMOTES_SYNC_INTERVAL_MS = String(options.syncIntervalMs);

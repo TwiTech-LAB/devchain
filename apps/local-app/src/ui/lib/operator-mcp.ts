@@ -6,6 +6,7 @@ import type {
   OperatorPermissionsRequest,
   OperatorTokenRequest,
 } from '@/modules/operator-mcp/operator-mcp-access.service';
+import type { RoutineAnswersChange } from '@/modules/settings/local/delegates/operator-routine-answers.delegate';
 import type { OperatorMcpConfigController } from '@/modules/operator-mcp/operator-mcp.controller';
 import type { PendingOperatorHelper } from '@/modules/events/catalog/operator.helper';
 import type {
@@ -69,6 +70,31 @@ export function updateOperatorMcpConfig(patch: OperatorMcpConfigPatch) {
       body: JSON.stringify(patch),
     },
     'Could not update Operator MCP.',
+    homeFetch,
+  );
+}
+
+const routineAnswersPath = '/api/operator-mcp/routine-answers';
+type RoutineAnswers = ReturnType<OperatorMcpConfigController['routineAnswers']>;
+
+export function fetchRoutineAnswers({ signal }: { signal: AbortSignal }) {
+  return fetchJsonOrThrow<RoutineAnswers>(
+    routineAnswersPath,
+    { signal },
+    'Could not load routine questions.',
+    homeFetch,
+  );
+}
+
+export function updateRoutineAnswers(change: RoutineAnswersChange) {
+  return fetchJsonOrThrow<RoutineAnswers>(
+    routineAnswersPath,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(change),
+    },
+    'Could not update routine questions.',
     homeFetch,
   );
 }

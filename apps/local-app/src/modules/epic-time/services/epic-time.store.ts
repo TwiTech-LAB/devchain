@@ -1042,6 +1042,24 @@ export class EpicTimeStore {
   }
 
   /**
+   * Settled time of exactly these epics, without their children or routes. Epics with no settled
+   * row are absent. The filter must stay equal to the one of the `settledTimeMs` deletion snapshot.
+   */
+  sumSettledDurations(projectId: string, epicIds: readonly string[]): Map<string, number> {
+    if (!epicIds.length) return new Map();
+    const rows = this.rawClient
+      .prepare<[string, string], { epicId: string; durationMs: number }>(
+        `SELECT epic_id AS epicId, SUM(duration_ms) AS durationMs
+         FROM epic_time_segments
+         WHERE project_id = ? AND epic_id IN (SELECT value FROM json_each(?))
+           AND closed_at IS NOT NULL AND team_batch_id IS NULL
+         GROUP BY epic_id`,
+      )
+      .all(projectId, JSON.stringify(epicIds));
+    return new Map(rows.map((row) => [row.epicId, row.durationMs]));
+  }
+
+  /**
    * One shared resolved-scope loader for detail and batch: a single prepared
    * recursive statement returns the deduplicated closed segments AND the
    * routed-root scope metadata from one database snapshot, so totals and

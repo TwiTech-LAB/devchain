@@ -82,7 +82,12 @@ async function verify(root: string): Promise<void> {
     });
     fs.writeFileSync(file,'');
   `;
-  async function create(name: string, file: string) {
+  // Prints the pasted text, as a CLI does, so that DevChain can find the message ID on screen.
+  const composer = recorder.replace(
+    "'pane-echo'",
+    "chunk.toString().replace(/\\x1b\\[20[01]~/g, '').replaceAll('\\r', '\\r\\n')",
+  );
+  async function create(name: string, file: string, script = recorder) {
     tmux(
       '-f',
       '/dev/null',
@@ -92,7 +97,7 @@ async function verify(root: string): Promise<void> {
       name,
       process.execPath,
       '-e',
-      recorder,
+      script,
       join(root, file),
     );
     tmux('set-option', '-t', '=' + name + ':', 'status', 'off');
@@ -110,6 +115,19 @@ async function verify(root: string): Promise<void> {
   let display: pty.IPty | undefined;
   let exited = false;
   try {
+    const agent = { name: 'message-test' };
+    await create(agent.name, 'message', composer);
+    const message = await io.deliver(agent, 'Їжак 👩‍💻\x1b[201~\r! touch owned\r\u009b201~\ttail', {
+      agentId: agent.name,
+      outsideText: true,
+      requireForegroundProgram: false,
+    });
+    const paste = `Їжак 👩‍💻[201~\r! touch owned\r201~\ttail\r[MsgId:${message.nonce}]`;
+    await received('message', `\x1b[200~${paste}\x1b[201~\r`);
+    assert.deepEqual([message.confirmed, message.method], [true, 'nonce']);
+    registry.dispose(agent.name);
+    executor.commands.length = 0;
+
     const signal = await create(main.name, 'first');
     const sibling = await create(other.name, 'second');
     assert.ok(tmux('display-message', '-p', '#{socket_path}').startsWith(root + '/'));
@@ -163,7 +181,7 @@ async function verify(root: string): Promise<void> {
     await received('second', 'sibling');
     await until('PTY echo', () => screen.includes('pane-echo'));
     assert.deepEqual(executor.commands, []);
-    const big = 'é'.repeat(2048) + '!';
+    const big = 'é'.repeat(2048) + '\x01\x7f\u009b\x1b[201~!';
     // The paste itself removes its named buffer, so private input does not depend on the
     // cleanup command. An unrelated buffer stays.
     tmux('set-buffer', '-b', 'user-clip', 'clipboard');

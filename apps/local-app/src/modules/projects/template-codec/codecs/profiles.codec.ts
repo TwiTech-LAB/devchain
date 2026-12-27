@@ -19,6 +19,7 @@ import { createLogger } from '../../../../common/logging/logger';
 import {
   buildProviderConfigLookupKey,
   planStoredProfileConfigs,
+  templateProfileKey,
 } from '../../helpers/template-agent-binding.helpers';
 import {
   PlannedTemplateCodec,
@@ -158,7 +159,7 @@ class ProfilesCodec extends PlannedTemplateCodec<ProfilesSection, ProfilePlan[]>
           'Provider not found for config, skipping',
         );
       }
-      return { key: profile.id || `name:${profile.name.trim().toLowerCase()}`, profile, configs };
+      return { key: templateProfileKey(profile), profile, configs };
     });
   }
 

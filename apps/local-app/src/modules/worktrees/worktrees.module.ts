@@ -2,6 +2,7 @@ import { FileSyncModule } from '../file-sync/file-sync.module';
 import { WORKTREE_ON_VM, WorktreeAdmissionService } from './worktree-admission.service';
 import { HostWorktreesController } from './host-worktrees.controller';
 import { Module } from '@nestjs/common';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import { StorageModule } from '../storage/storage.module';
 import { TeamsStore } from '../teams/storage/teams.store';
 import { ProcessExecutorModule } from '../terminal/services/process-executor/process-executor.module';
@@ -12,7 +13,7 @@ import { getEnvConfig } from '../../common/config/env.config';
 import { isClaimedHost } from '../remotes/host-api-key';
 
 @Module({
-  imports: [StorageModule, ProcessExecutorModule, FileSyncModule],
+  imports: [StorageModule, ProjectChangesModule, ProcessExecutorModule, FileSyncModule],
   controllers: [HostWorktreesController],
   providers: [
     WorktreeAdmissionService,

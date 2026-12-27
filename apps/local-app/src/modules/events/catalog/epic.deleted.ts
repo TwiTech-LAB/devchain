@@ -4,6 +4,7 @@ const actorSchema = z
   .object({
     type: z.enum(['agent', 'guest']),
     id: z.string().min(1),
+    sessionId: z.string().min(1).optional(),
   })
   .nullable()
   .optional();

@@ -418,6 +418,32 @@ describe("ProxmoxClient over a controlled HTTPS endpoint", () => {
     expect(seenAuthHeaders).toEqual([]);
   });
 
+  it.each([
+    ["an answer without a task", '{"data":null}', false, null],
+    [
+      "an answer that is cut off",
+      '{"data":"UPID:del',
+      false,
+      "proxmox_response",
+    ],
+    ["an empty answer", "", false, "proxmox_response"],
+    [
+      "a connection that breaks in the answer",
+      '{"data":null}',
+      true,
+      "proxmox_transport",
+    ],
+  ])("reads %s to a delete", async (_name, body, breaks, expected) => {
+    await startServer((_req, res) => {
+      res.writeHead(200, { "Content-Length": body.length + (breaks ? 1 : 0) });
+      res.write(body, () => (breaks ? res.destroy() : res.end()));
+    });
+    const answer = await client()
+      .deleteVm(target(), "hw", 102)
+      .catch(({ code }: ProxmoxRemoteError) => code);
+    expect(answer).toBe(expected);
+  });
+
   it("deletes a VM with purge and disk cleanup query flags", async () => {
     await startServer((req, res) => {
       expect([req.method, req.url]).toEqual([
@@ -518,9 +544,10 @@ describe("ProxmoxClient over a controlled HTTPS endpoint", () => {
       )
       .catch((error: unknown) => error);
     expect(configError).toBeInstanceOf(ProxmoxRemoteError);
-    expect((configError as ProxmoxRemoteError).code).toBe(
-      "proxmox_digest_conflict",
-    );
+    expect(configError).toMatchObject({
+      code: "proxmox_digest_conflict",
+      details: { refused: true },
+    });
 
     const resizeError = await client()
       .resizeVmDisk(
@@ -533,9 +560,10 @@ describe("ProxmoxClient over a controlled HTTPS endpoint", () => {
       )
       .catch((error: unknown) => error);
     expect(resizeError).toBeInstanceOf(ProxmoxRemoteError);
-    expect((resizeError as ProxmoxRemoteError).code).toBe(
-      "proxmox_digest_conflict",
-    );
+    expect(resizeError).toMatchObject({
+      code: "proxmox_digest_conflict",
+      details: { refused: true },
+    });
   });
 
   it("keeps unrelated API failures classified as proxmox_api", async () => {
@@ -728,6 +756,127 @@ describe("ProxmoxClient over a controlled HTTPS endpoint", () => {
     };
     await expect(client(2000).getVersion(unreachable)).rejects.toMatchObject({
       code: "proxmox_transport",
+    });
+  });
+
+  // Real HTTPS: a caller sends a destructive request again only after a proven refusal.
+  describe("tells a proven refusal from an open outcome", () => {
+    const stop = (overrides = {}, timeoutMs = 2000) =>
+      client(timeoutMs)
+        .stopVm({ ...target(), ...overrides }, "hw", 101)
+        .catch((error: ProxmoxRemoteError) => error);
+    const beforeStart = [
+      "unable to fork worker - Cannot allocate memory",
+      "got no worker upid - start worker failed",
+      "starting worker failed: unable to redirect STDIN",
+      "VM 101 is running - destroy failed",
+      "can't remove VM 101 - protection mode enabled",
+      "unable to remove VM 101 - used in HA resources and purge parameter not set.",
+      "unable to destroy VM 101 - got timeout",
+      "Configuration file 'nodes/hw/qemu-server/101.conf' does not exist",
+      "VM is locked (backup)",
+      "VM is paused - cannot shutdown",
+      "unable to create VM 101: config file already exists",
+      "Linked clone feature is not supported for 'lvm:base-100-disk-0' (scsi0)",
+      "cluster not ready - no quorum?",
+      "There is a replication job '101-0' for guest '101' - Please remove that first.",
+    ];
+    const possiblyStarted = [
+      "can't lock file '/var/log/pve/tasks/.active.lock' - got timeout",
+      "unable to open file '/var/log/pve/tasks/active.tmp.7' - No space left on device",
+      "task ended: VM is locked (backup)",
+      "task ended: VM 101 is running - destroy failed",
+    ];
+    type Answer = [
+      name: string,
+      status: number,
+      text: string | undefined,
+      body: string | object,
+      refused: boolean,
+    ];
+    const with500 = (message: string, refused: boolean): Answer[] => [
+      [`500, status text: ${message}`, 500, message, { data: null }, refused],
+      [
+        `500, body: ${message}`,
+        500,
+        undefined,
+        { data: null, message },
+        refused,
+      ],
+    ];
+
+    it.each<Answer>([
+      ["400", 400, undefined, { data: null }, true],
+      ["401", 401, undefined, { data: null }, true],
+      ["403 without JSON", 403, undefined, "<html>no</html>", true],
+      ...beforeStart.flatMap((message) => with500(message, true)),
+      ...possiblyStarted.flatMap((message) => with500(message, false)),
+      ["500 without a message", 500, undefined, { data: null }, false],
+      ["500 without JSON", 500, beforeStart[0], "<html>no</html>", false],
+      ["502", 502, "Bad", { data: null, message: "no" }, false],
+      ["504", 504, undefined, "<html>no</html>", false],
+      ["595", 595, "Connection refused", { data: null }, false],
+      ["599", 599, "Too many redirections", { data: null }, false],
+      ["200 without a task", 200, undefined, { data: null }, false],
+      ["200 cut off", 200, undefined, '{"data":"UP', false],
+    ])("%s", async (_name, status, text, body, refused) => {
+      await startServer((_req, res) => {
+        if (text) res.writeHead(status, text);
+        else res.writeHead(status);
+        res.end(typeof body === "string" ? body : JSON.stringify(body));
+      });
+      const error = await stop();
+      expect(error).toBeInstanceOf(ProxmoxRemoteError);
+      expect((error as ProxmoxRemoteError).details?.refused === true).toBe(
+        refused,
+      );
+    });
+
+    it.each(["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH"])(
+      "counts %s only while no connection was up",
+      (code) => {
+        const error = Object.assign(new Error("no route"), { code });
+        const mapped = (connected: boolean) =>
+          ProxmoxRemoteError.fromTransportError(
+            error,
+            "DELETE",
+            "/vm",
+            connected,
+          );
+        expect(mapped(false)).toMatchObject({
+          code: "proxmox_transport",
+          message: `Proxmox host could not be reached for DELETE /vm (${code})`,
+          details: { refused: true },
+        });
+        expect(mapped(true).details).toBeUndefined();
+      },
+    );
+
+    it("counts a connection that was not made, but no reset and no timeout", async () => {
+      expect(await stop({ origin: "https://127.0.0.1:9" })).toMatchObject({
+        details: { refused: true },
+      });
+
+      let requests = 0;
+      await startServer((req) => {
+        requests += 1;
+        if (requests === 1) req.socket.destroy();
+      });
+      expect(await stop({ tlsFingerprint: "00".repeat(32) })).toMatchObject({
+        code: "proxmox_tls",
+        details: { refused: true },
+      });
+      expect(requests).toBe(0);
+      expect(await stop()).toMatchObject({
+        code: "proxmox_transport",
+        details: undefined,
+      });
+      expect(await stop({}, 150)).toMatchObject({
+        code: "proxmox_timeout",
+        details: undefined,
+      });
+      expect(requests).toBe(2);
+      server!.closeAllConnections();
     });
   });
 

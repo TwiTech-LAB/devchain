@@ -172,11 +172,11 @@ describe('SessionCacheService file replacement classification', () => {
     const oldResult = await service.getOrParseWithMeta(SESSION_ID, filePath, adapter);
     expect(oldResult.session.metrics.messageCount).toBe(70);
     expect(oldResult).toMatchObject({ sourceChangeKind: 'unknown-full-parse' });
-    const oldSourceVersion = service.getEntry(SESSION_ID)!.sourceVersion;
+    const oldGeneration = service.getEntry(SESSION_ID)!.generation;
 
     const oldChunks: UnifiedChunk[] = [];
-    service.setChunks(SESSION_ID, oldSourceVersion, oldChunks);
-    expect(service.getChunks(SESSION_ID, oldSourceVersion)).toBe(oldChunks);
+    service.setChunks(SESSION_ID, oldGeneration, oldChunks);
+    expect(service.getChunks(SESSION_ID, oldGeneration)).toBe(oldChunks);
 
     await atomicReplace(transcript(4, 76));
     const newStat = await stat(filePath);
@@ -191,10 +191,10 @@ describe('SessionCacheService file replacement classification', () => {
     expect(observedMarkers(current)).toEqual(['GEN:1337:0:4']);
     expect(adapter.parseFullSession).toHaveBeenCalledTimes(2);
     expect(adapter.parseIncremental).not.toHaveBeenCalled();
-    const newSourceVersion = service.getEntry(SESSION_ID)!.sourceVersion;
-    expect(newSourceVersion).not.toBe(oldSourceVersion);
-    expect(service.getChunks(SESSION_ID, newSourceVersion)).toBeUndefined();
-    expect(service.getChunks(SESSION_ID, oldSourceVersion)).toBeUndefined();
+    const newGeneration = service.getEntry(SESSION_ID)!.generation;
+    expect(currentResult.sourceVersion).not.toBe(oldResult.sourceVersion);
+    expect(service.getChunks(SESSION_ID, newGeneration)).toBeUndefined();
+    expect(service.getChunks(SESSION_ID, oldGeneration)).toBeUndefined();
   });
 
   it.each([

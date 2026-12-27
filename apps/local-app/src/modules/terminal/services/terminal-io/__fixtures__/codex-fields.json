@@ -1,0 +1,1421 @@
+[
+ {
+  "version": "0.156.1",
+  "name": "MCP question, text",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\"' --dange\nrously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hmtext/.codex\"))\n\u001b[2m╭───────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)            │\u001b[0m\n\u001b[2m│                                       │\u001b[0m\n\u001b[2m│ model:     \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory: \u001b[0m/work/wmtext\u001b[2m    │\u001b[0m\n\u001b[2m╰───────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m Press \u001b[38;2;166;227;161mctrl+g\u001b[39m to edit your current draft in an external editor.\n\n\n\u001b[1;2m› \u001b[0mCASE_MTEXT\n\n\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"text\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mWhich name should I use?\u001b[39m\n\n  \u001b[38;5;75mName\u001b[39m\n\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "MCP question, two texts",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\"' --dange\nrously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hmtwo/.codex\"))\n\u001b[2m╭───────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)            │\u001b[0m\n\u001b[2m│                                       │\u001b[0m\n\u001b[2m│ model:     \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory: \u001b[0m/work/wmtwo\u001b[2m     │\u001b[0m\n\u001b[2m╰───────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m Use \u001b[1m/title\u001b[0m to choose what appears in your terminal’s title.\n\n\n\u001b[1;2m› \u001b[0mCASE_MTWO\n\n\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unanswered)\u001b[0m\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n\n  \u001b[1menter\u001b[0m to submit answer\u001b[2m | \u001b[0;1mctrl+p / ctrl+n\u001b[0m change field\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "MCP question, number",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 32,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\"' --dange\nrously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hmnum/.codex\"))\n\u001b[2m╭───────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)            │\u001b[0m\n\u001b[2m│                                       │\u001b[0m\n\u001b[2m│ model:     \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory: \u001b[0m/work/wmnum\u001b[2m     │\u001b[0m\n\u001b[2m╰───────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m Use \u001b[1m/fork\u001b[0m to branch the current chat into a new thread.\n\n\n\u001b[1;2m› \u001b[0mCASE_MNUM\n\n\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"number\"}\u001b[0m)\n\n\n  \u001b[1mlab needs your approval.\u001b[0m\n\n  Server: \u001b[1mlab\u001b[0m\n\n  How many?\n\n\n\u001b[1;7m› 1. Yes, provide the requested info (y)\n\u001b[0m  2. No, but continue without it (\u001b[1mesc\u001b[0m)\n  3. Cancel this request (\u001b[1mesc\u001b[0m)\n\n  \u001b[2mPress \u001b[0;1menter\u001b[0;2m to confirm or \u001b[0;1mesc\u001b[0;2m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "MCP question, choice",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 1,
+   "y": 28,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\"' --dange\nrously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hmcho/.codex\"))\n\u001b[2m╭───────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)            │\u001b[0m\n\u001b[2m│                                       │\u001b[0m\n\u001b[2m│ model:     \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory: \u001b[0m/work/wmcho\u001b[2m     │\u001b[0m\n\u001b[2m╰───────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mCASE_MCHO\n\n\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"choice\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mWhich color?\u001b[39m\n\n  \u001b[38;5;75mColor\u001b[39m\n  \u001b[1;7m› 1. red                                                                                                            \u001b[0m\n    2. blue\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "question, own words",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 29,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hnotes/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wnotes\u001b[2m    │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m NEW: Prevent sleep while running is now available in /experimental.\n\n\u001b[2m• \u001b[0mModel changed to gpt-5.5 medium for Plan mode.\n\n\n\u001b[1;2m› \u001b[0mCASE_ASK\n\n\n\n  \u001b[2mQuestion 1/1 (1 unanswered)\u001b[0m\n  \u001b[38;5;75mWhich color?\u001b[39m\n\n  \u001b[1;7m› 1. Red                \u001b[0;7mr\u001b[1m                                                                                           \u001b[0m\n    2. Blue               \u001b[2mb\u001b[0m\n    3. None of the above  \u001b[2mOptionally, add details in notes (tab).\u001b[0m\n\n  \u001b[1m›\u001b[0m \u001b[2mAdd notes\u001b[0m\n\n  \u001b[1mtab\u001b[0;2m or \u001b[0;1mesc\u001b[0;2m to clear notes | \u001b[0;1menter\u001b[0m to submit answer",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/review, custom instructions",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 2,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hreviewc/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wreviewc\u001b[2m  │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n  \u001b[1mCustom review instructions\u001b[0m\n\n\u001b[38;5;75m›\u001b[39m \u001b[2mType instructions and press Enter\u001b[0m\n\n  \u001b[1menter\u001b[0;2m submit · \u001b[0;1mesc\u001b[0;2m back\u001b[0m",
+  "operatorKeys": "usual"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/resume",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 99,
+   "y": 37,
+   "visible": false
+  },
+  "styled": " \u001b[1mResume a previous session\u001b[0m\n\n Filter: \u001b[1;4m Cwd \u001b[0m All    Status: \u001b[1m Active \u001b[0m Archived    Sort: \u001b[1m Updated \u001b[0m Created\n\n Type to search\n\n  \u001b[1;7m› \u001b[0;7m13s ago     \u001b[1mhello                                                                                                 \u001b[0m\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u001b[2m─────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m 1 / 1 · 100% \u001b[2m─\n\u001b[0m \u001b[1menter\u001b[0m resume   \u001b[1mctrl+a\u001b[0m archive   \u001b[1mesc\u001b[0m exit   \u001b[1mctrl+c\u001b[0m exit   \u001b[1mtab\u001b[0m focus sort/filter   \u001b[1m←/→\u001b[0m change option\n \u001b[1mctrl+o\u001b[0m comfortable view   \u001b[1mctrl+t\u001b[0m transcript   \u001b[1mctrl+e\u001b[0m expand   \u001b[1m↑/↓\u001b[0m browse",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/theme",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 38,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/htheme/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wtheme\u001b[2m    │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m Use \u001b[1m/subagents\u001b[0m to switch between this session’s subagents.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n  \u001b[1mSelect Syntax Theme\u001b[0m\n  \u001b[2mMove up/down to live preview themes\u001b[0m\n\n  \u001b[2mType to filter themes...\u001b[0m                                     \u001b[2m31 \u001b[0m \u001b[38;5;183mfn\u001b[38;5;189m \u001b[38;5;111msummarize\u001b[38;5;103m(\u001b[38;5;217musers\u001b[38;5;103m:\u001b[38;5;217m \u001b[38;5;116m&\u001b[38;5;217m[User]\u001b[38;5;103m)\u001b[38;5;189m \u001b[38;5;103m->\u001b[38;5;189m String \u001b[38;5;103m{\u001b[39m\n\u001b[38;5;75m↑\u001b[39m                                                              \u001b[2m\u001b[48;5;52m32 \u001b[0m\u001b[38;5;1m\u001b[48;5;52m-\u001b[38;5;189m    \u001b[38;5;183mlet\u001b[38;5;189m active \u001b[38;5;116m=\u001b[38;5;189m users\u001b[38;5;116m.\u001b[38;5;111miter\u001b[38;5;146m()\u001b[38;5;116m.\u001b[38;5;111mfilter\u001b[38;5;146m(\u001b[38;5;116m|\u001b[38;5;217mu\u001b[38;5;116m|\u001b[38;5;189m u\u001b[38;5;116m.\u001b[38;5;189mis_activ\u001b[39m\u001b[49m\n  base16-eighties-dark                                         \u001b[2m\u001b[48;5;22m32 \u001b[0m\u001b[38;5;2m\u001b[48;5;22m+\u001b[38;5;189m    \u001b[38;5;219mlet\u001b[38;5;189m active \u001b[38;5;116m=\u001b[38;5;189m users\u001b[38;5;116m.\u001b[38;5;153miter\u001b[38;5;251m()\u001b[38;5;116m.\u001b[38;5;153mfilter\u001b[38;5;251m(\u001b[38;5;116m|\u001b[38;5;217mu\u001b[38;5;116m|\u001b[38;5;189m u\u001b[38;5;116m.\u001b[38;5;153mis_activ\u001b[39m\u001b[49m\n  base16-mocha-dark                                            \u001b[2m33 \u001b[0m \u001b[38;5;189m    \u001b[38;5;183mlet\u001b[38;5;189m names\u001b[38;5;103m:\u001b[38;5;189m \u001b[38;5;223mVec\u001b[38;5;116m<&\u001b[38;5;183mstr\u001b[38;5;116m>\u001b[38;5;189m \u001b[38;5;116m=\u001b[38;5;189m users\u001b[38;5;116m.\u001b[38;5;111miter\u001b[38;5;103m()\u001b[38;5;116m.\u001b[38;5;111mmap\u001b[38;5;103m(\u001b[38;5;189mUser\u001b[38;5;116m::\u001b[38;5;189mn\u001b[39m\n  base16-ocean-dark                                            \u001b[2m\u001b[48;5;52m34 \u001b[0m\u001b[38;5;1m\u001b[48;5;52m-\u001b[38;5;189m    \u001b[38;5;111mformat!\u001b[38;5;146m(\u001b[38;5;150m\"\u001b[38;5;225m{}\u001b[38;5;150m active: \u001b[38;5;225m{}\u001b[38;5;150m\"\u001b[38;5;146m,\u001b[38;5;189m active\u001b[38;5;146m,\u001b[38;5;189m names\u001b[38;5;116m.\u001b[38;5;111mjoin\u001b[38;5;146m(\u001b[38;5;150m\", \u001b[39m\u001b[49m\n  base16-ocean-light                                           \u001b[2m\u001b[48;5;22m34 \u001b[0m\u001b[38;5;2m\u001b[48;5;22m+\u001b[38;5;189m    \u001b[38;5;153mformat!\u001b[38;5;251m(\u001b[38;5;150m\"\u001b[38;5;225m{active}\u001b[38;5;150m active users: \u001b[38;5;225m{}\u001b[38;5;150m\"\u001b[38;5;251m,\u001b[38;5;189m names\u001b[38;5;116m.\u001b[38;5;153mjoin\u001b[39m\u001b[49m\n  catppuccin-frappe                                            \u001b[2m\u001b[48;5;22m35 \u001b[0m\u001b[38;5;2m\u001b[48;5;22m+\u001b[38;5;189m        \u001b[38;5;116m.\u001b[38;5;153mtrim\u001b[38;5;251m()\u001b[39m                                    \u001b[49m\n  catppuccin-latte                                             \u001b[2m36 \u001b[0m \u001b[38;5;103m}\u001b[39m\n  catppuccin-macchiato\n\u001b[1;7m› catppuccin-mocha (current)                               \u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/statusline",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 39,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hstatus/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wstatus\u001b[2m   │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n  \u001b[1mConfigure Status Line\u001b[0m\n  \u001b[2mSelect which items to display in the status line.\u001b[0m\n\n  \u001b[2mType to search\u001b[0m\n\n\u001b[1;7m› [x] Use theme colors      \u001b[0;7mApply colors from the active /theme\u001b[1m\n\u001b[0;2m  ───────────────────────\u001b[0m\n  [x] model-with-reasoning  \u001b[2mCurrent model name with reasoning level\u001b[0m\n  [x] current-dir           \u001b[2mCurrent working directory\u001b[0m\n  [x] thread-name           \u001b[2mCurrent thread name (omitted when unnamed)\u001b[0m\n  [ ] model                 \u001b[2mCurrent model name\u001b[0m\n  [ ] reasoning             \u001b[2mCurrent reasoning level\u001b[0m\n  [ ] project-name          \u001b[2mProject name (omitted when unavailable)\u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wstatus\u001b[39m · \u001b[38;5;116mthread name\u001b[39m\n  \u001b[1mspace\u001b[0;2m toggle · \u001b[0;1m←/→\u001b[0;2m reorder · \u001b[0;1menter\u001b[0;2m save · \u001b[0;1mesc\u001b[0;2m cancel",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/keymap",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 39,
+   "visible": false
+  },
+  "styled": "\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n  \u001b[1mKeymap\u001b[0m\n  \u001b[2mAll configurable shortcuts.\u001b[0m\n  \u001b[2m151 actions, 0 customized, 6 unbound.\u001b[0m\n\n  \u001b[1;4m All \u001b[0m \u001b[2m Common \u001b[0m \u001b[2m Customized (0) \u001b[0m \u001b[2m Unbound (6) \u001b[0m \u001b[2m App \u001b[0m \u001b[2m Composer \u001b[0m \u001b[2m Editor \u001b[0m \u001b[2m Vim \u001b[0m \u001b[2m Navigation \u001b[0m \u001b[2m Agents \u001b[0m \u001b[2m Approval \u001b[0m     \u001b[2m›\u001b[0m\n\n  \u001b[2mType to search shortcuts\u001b[0m\n\n\u001b[1;7m› \u001b[0;7mGlobal       - \u001b[1mOpen Agents                \u001b[0;7munbound\u001b[1m\n\u001b[0m  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mOpen Transcript            \u001b[2mctrl-t\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mFind Transcript            \u001b[2mf3\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mFocus Activity             \u001b[2mf4\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mOpen External Editor       \u001b[2mctrl-g\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mCopy                       \u001b[2mctrl-o\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mClear Terminal             \u001b[2mctrl-l\u001b[0m\n  \u001b[2mGlobal       - \u001b[0mToggle Vim Mode            \u001b[2munbound\u001b[0m\n  \u001b[2mGlobal       - \u001b[0mToggle Fast Mode           \u001b[2munbound\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mToggle Raw Output          \u001b[2malt-r\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mToggle Side Conversation   \u001b[2mctrl-/\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mInterrupt Turn             \u001b[2mesc\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mDecrease Reasoning Effort  \u001b[2malt-,, shift-down\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mIncrease Reasoning Effort  \u001b[2malt-., shift-up\u001b[0m\n  \u001b[2mChat         - \u001b[0mPrevious Permission Mode   \u001b[2munbound\u001b[0m\n  \u001b[2mChat         - \u001b[0mNext Permission Mode       \u001b[2munbound\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mEdit Queued Message        \u001b[2malt-up, shift-left\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mPrompt Stack Back          \u001b[2malt-down, shift-right\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mSkip Question              \u001b[2mctrl-]\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mToggle Voice               \u001b[2mf8\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mToggle Voice Mute          \u001b[2mctrl-x\u001b[0m\n  \u001b[2mComposer     \u001b[0m \u001b[2m \u001b[0mSubmit                     \u001b[2menter\u001b[0m\n  \u001b[2mComposer     \u001b[0m \u001b[2m \u001b[0mQueue                      \u001b[2mtab\u001b[0m\n  \u001b[2mComposer     \u001b[0m \u001b[2m \u001b[0mToggle Shortcuts           \u001b[2m?, shift-?\u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n  \u001b[1mleft/right\u001b[0m group · \u001b[1menter\u001b[0m edit shortcut · \u001b[1m*\u001b[0m custom · \u001b[1m-\u001b[0m unbound · \u001b[1mesc\u001b[0m close\u001b[2m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/experimental",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 38,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hexper/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wexper\u001b[2m    │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n  \u001b[1mExperimental features\u001b[0m\n  \u001b[2mChecked features are configured on. Some experimental features take effect only in new tasks or after restarting the\u001b[0m\n  \u001b[2mCodex server.\u001b[0m\n\n\n\u001b[1;7m› [ ] Analytics plan history                     \u001b[0;7mPreview five-hour and weekly allowance history for consumer accounts\u001b[1m\n                                                 \u001b[0;7min /analytics.\u001b[1m\n\u001b[0m  [ ] Automatically start the background server  \u001b[2mUse the shared local server for new, resumed, and forked sessions.\u001b[0m\n                                                 \u001b[2mTakes effect next launch.\u001b[0m\n  [ ] Network proxy                              \u001b[2mApply network proxy restrictions to sandboxed sessions that already\u001b[0m\n                                                 \u001b[2mhave network access.\u001b[0m\n  [ ] Prevent sleep while running                \u001b[2mKeep your computer awake while Codex is running a thread.\u001b[0m\n\n\n  \u001b[1mspace\u001b[0;2m toggle · \u001b[0;1menter\u001b[0;2m save · \u001b[0;1mesc\u001b[0;2m save/close",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/hooks",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 39,
+   "visible": false
+  },
+  "styled": "\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hhooks/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/whooks\u001b[2m    │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n  \u001b[1mHooks\u001b[0m\n  \u001b[2mLifecycle hooks from config and enabled plugins.\u001b[0m\n\n  \u001b[38;5;3m⚠ 9 hooks need review before they can run.\u001b[39m\n\n  Event                 Installed   Active      Review      Description\n\n\u001b[1;7m› PreToolUse            1           0           1           Before a tool executes\n\u001b[0m  PermissionRequest     \u001b[2m1           0           \u001b[0m\u001b[38;5;3m1           \u001b[2m\u001b[39mWhen permission is requested\u001b[0m\n  PostToolUse           \u001b[2m1           0           \u001b[0m\u001b[38;5;3m1           \u001b[2m\u001b[39mAfter a tool executes\u001b[0m\n  PreCompact            \u001b[2m0           0           0           Before context compaction\u001b[0m\n  PostCompact           \u001b[2m0           0           0           After context compaction\u001b[0m\n  SessionStart          \u001b[2m1           0           \u001b[0m\u001b[38;5;3m1           \u001b[2m\u001b[39mWhen a new session starts\u001b[0m\n  SessionEnd            \u001b[2m0           0           0           Right before a session ends\u001b[0m\n  UserPromptSubmit      \u001b[2m1           0           \u001b[0m\u001b[38;5;3m1           \u001b[2m\u001b[39mWhen the user submits a prompt\u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n\n  \u001b[1mt\u001b[0;2m trust all · \u001b[0;1menter\u001b[0;2m review · \u001b[0;1mesc\u001b[0;2m close",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/agent",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 32,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hagent/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wagent\u001b[2m    │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n  \u001b[1mShared agents unavailable\u001b[0m\n  \u001b[2mThis session isn’t connected to a shared background server.\u001b[0m\n\n\n\u001b[1;7m› 1. Start background server  \u001b[0;7mOpen `codex agents` in another terminal afterward.\u001b[1m\n\u001b[0m  2. Return to this session\n\n  \u001b[2mStarting a background server will not interrupt or move this session.\u001b[0m\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "transcript browser",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 89,
+   "y": 39,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / /\n╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wback\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n\n\u001b[1;2m› \u001b[0;7mhello\u001b[0m\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u001b[0m\u001b[38;5;75mBrowsing transcript\u001b[2m\u001b[39m · \u001b[0;1m↑↓/jk\u001b[0;2m scroll · \u001b[0;1m←→/hl\u001b[0;2m prompts · \u001b[0;1mctrl+t\u001b[0;2m details · \u001b[0;1m↵\u001b[0;2m rewind · \u001b[0;1mesc\u001b[0;2m back\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "transcript overlay",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 39,
+   "y": 38,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / /\n╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/woverlay\u001b[2m  │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\u001b[1m⚠ `--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without review for this invocation.\u001b[0m\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u001b[0;1mCtrl+Space\u001b[0;2m select\u001b[0m\n\u001b[2m \u001b[0;1m↑/↓\u001b[0;2m to scroll · \u001b[0;1mpgup/pgdn\u001b[0;2m to page · \u001b[0;1mhome/end\u001b[0;2m to jump\u001b[0m\n\u001b[2m \u001b[0;1mq\u001b[0;2m close · \u001b[0;1mf3\u001b[0;2m find · \u001b[0;1mesc\u001b[0;2m browse prompts\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "idle",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 24,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hidle/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/widle\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/widle\u001b[39m                                                     ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.156.1",
+  "name": "shortcut help",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 37,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hhelp/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/whelp\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n  \u001b[1mKeyboard shortcuts\u001b[0m\n\n  \u001b[1mCompose\u001b[0m                       \u001b[1mSession\u001b[0m                      \u001b[1mTranscript (open first)\u001b[0m\n  \u001b[38;5;75m/\u001b[39m        Commands             \u001b[38;5;75mtab\u001b[39m        Send message      \u001b[38;5;75mctrl+t\u001b[39m                     Open transcript\n  \u001b[38;5;75m@\u001b[39m        Mention files        \u001b[38;5;75mshift+tab\u001b[39m  Change mode       \u001b[38;5;75mf3\u001b[39m                         Find text\n  \u001b[38;5;75m!\u001b[39m        Shell command        \u001b[38;5;75malt+,\u001b[39m      Less reasoning    \u001b[38;5;75mpgup / pgdn\u001b[39m                Scroll\n  \u001b[38;5;75mctrl+j\u001b[39m   New line             \u001b[38;5;75malt+.\u001b[39m      More reasoning    \u001b[38;5;75mctrl+space\u001b[39m                 Start selection\n  \u001b[38;5;75mctrl+v\u001b[39m   Paste image          \u001b[38;5;75mctrl+c\u001b[39m     Quit              \u001b[38;5;75mctrl+home / ctrl+end\u001b[39m       Top / latest\n  \u001b[38;5;75mctrl+g\u001b[39m   External editor                                   \u001b[38;5;75mshift+alt+, / shift+alt+.\u001b[39m  Top / latest\n  \u001b[38;5;75mctrl+r\u001b[39m   Search history\n  \u001b[38;5;75mesc esc\u001b[39m  Edit last message\n\n  \u001b[38;5;75m/keymap\u001b[39m customize\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[1m?\u001b[0m / \u001b[1mesc\u001b[0m close"
+ },
+ {
+  "version": "0.156.1",
+  "name": "after one Escape",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 24,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hesc1/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wesc1\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m Use \u001b[1m/copy\u001b[0m or press \u001b[38;2;166;227;161mctrl+o\u001b[39m to copy the latest agent response as Markdown.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[1mesc\u001b[0m again to edit previous message"
+ },
+ {
+  "version": "0.156.1",
+  "name": "after one Ctrl+C",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 24,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hctrlc/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wctrlc\u001b[2m    │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m Use \u001b[1m/rename\u001b[0m to rename your threads for easier thread resuming.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wctrlc\u001b[39m                                                    ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.156.1",
+  "name": "shell mode",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 4,
+   "y": 24,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hshell/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wshell\u001b[2m    │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m When goals are enabled, use \u001b[1m/goal\u001b[0m to set or inspect the objective for a long-running task.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n\u001b[1m\u001b[38;5;9m!\u001b[0m ls\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wshell\u001b[39m                                      \u001b[38;5;9mShell mode\u001b[39m    ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.156.1",
+  "name": "file popup",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 5,
+   "y": 37,
+   "visible": true
+  },
+  "styled": "\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wat\u001b[2m       │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m Use the OpenAI docs MCP for API questions; enable it with \u001b[38;2;166;227;161mcodex mcp add openaiDeveloperDocs --url\u001b[39m\n  \u001b[38;2;166;227;161mhttps://developers.openai.com/mcp\u001b[39m.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n  \u001b[1mMentions\u001b[0m\n  \u001b[2mFiles, directories, plugins, skills and tasks\u001b[0m\n\n  \u001b[1;4m All Results \u001b[0m \u001b[2m Filesystem Only \u001b[0m \u001b[2m Plugins \u001b[0m\n\n  \u001b[2mre\u001b[0m\n\n\u001b[1;7m› Review Agent    Find actionable bugs in code changes                                                            Skill\n\u001b[0m  \u001b[2mPlugin C\u001b[1mre\u001b[0;2mator  Scaffold plugins and marketplace entries                                                        Skill\n\u001b[0m  \u001b[2mSkill C\u001b[1mre\u001b[0;2mator   Create or update a skill                                                                        Skill\n\u001b[0m\n\n\n\n\n\n  \u001b[1menter/tab\u001b[0;2m insert · \u001b[0;1mesc\u001b[0;2m close · \u001b[0;1m↑/↓\u001b[0;2m select · \u001b[0;1m←/→\u001b[0;2m filter\u001b[0m\n\n\u001b[1m›\u001b[0m @re\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wat\u001b[39m"
+ },
+ {
+  "version": "0.156.1",
+  "name": "working with a draft",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 15,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hworkdraft/.codex\"))\n\u001b[2m╭──────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)               │\u001b[0m\n\u001b[2m│                                          │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change  │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wworkdraft\u001b[2m │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                   │\u001b[0m\n\u001b[2m╰──────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mCASE_WORK\n\n\n\u001b[2m◦\u001b[0m \u001b[2mWorking\u001b[0m \u001b[2m(7s • \u001b[0;1mesc\u001b[0;2m to interrupt) · 1 background terminal running · /ps to view · /stop to close\u001b[0m\n\n\n\u001b[1m›\u001b[0m and then this\n\n  \u001b[1mtab\u001b[0m to queue message                                                                               100% context left"
+ },
+ {
+  "version": "0.156.1",
+  "name": "working",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hwork/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wwork\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mCASE_WORK\n\n\n• \u001b[2mWorking\u001b[0m \u001b[2m(7s • \u001b[0;1mesc\u001b[0;2m to interrupt) · 1 background terminal running · /ps to view · /stop to close\u001b[0m\n\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wwork\u001b[39m                                                     ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.156.1",
+  "name": "plan mode",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hplanidle/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wplanidle\u001b[2m │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\u001b[2m• \u001b[0mModel changed to gpt-5.5 medium for Plan mode.\n\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[38;5;223mGPT-5.5 medium\u001b[39m · \u001b[38;5;151m/work/wplanidle\u001b[39m                \u001b[38;5;5mPlan mode\u001b[39m (\u001b[1mshift+tab\u001b[0m to cycle)    ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.156.1",
+  "name": "answer that imitates the hint line",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/himit/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wimit\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mCASE_FAKE\n\n\n\u001b[2m• \u001b[0mUse these keys:\n\n  enter to submit | f6 to decline | esc to cancel\n\n\u001b[2m  21:28\u001b[0m\n\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wimit\u001b[39m                                                     ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.156.1",
+  "name": "draft that imitates the hint line",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 33,
+   "y": 24,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hdraftimit/.codex\"))\n\u001b[2m╭──────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)               │\u001b[0m\n\u001b[2m│                                          │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change  │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wdraftimit\u001b[2m │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                   │\u001b[0m\n\u001b[2m╰──────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m Switch models or reasoning effort quickly with \u001b[1m/model\u001b[0m.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n\u001b[1m›\u001b[0m enter to submit | esc to cancel\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wdraftimit\u001b[39m                                                ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.156.1",
+  "name": "command popup",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 10,
+   "y": 25,
+   "visible": true
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hcompact/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wcompact\u001b[2m  │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\u001b[1;7m› /compact  \u001b[0;7msummarize conversation to prevent hitting the context limit\u001b[1m\n\u001b[0m\n\u001b[1m›\u001b[0m /compact\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wcompact\u001b[39m"
+ },
+ {
+  "version": "0.156.1",
+  "name": "MCP question, text",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "  external editor.\n\n\n\u001b[1;2m› \u001b[0mCASE_MTEXT\n\n\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"text\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mWhich name should I use?\u001b[39m\n\n  \u001b[38;5;75mName\u001b[39m\n\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "MCP question, two texts",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 13,
+   "visible": true
+  },
+  "styled": "\n\n\u001b[1;2m› \u001b[0mCASE_MTWO\n\n\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unanswered)\u001b[0m\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n\n  \u001b[1menter\u001b[0m to submit answer\u001b[2m | \u001b[0;1mctrl+p / ctrl+n\u001b[0m change field\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/experimental",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 60,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n  \u001b[1mExperimental features\u001b[0m\n  \u001b[2mChecked features are configured on. Some experimental\u001b[0m\n  \u001b[2mfeatures take effect only in new tasks or after\u001b[0m\n  \u001b[2mrestarting the Codex server.\u001b[0m\n\n\n\u001b[1;7m› [ ] Analytics plan history\n\u001b[0m  [ ] Automatically start the background server\n  [ ] Network proxy\n  [ ] Prevent sleep while running\n\n\n  \u001b[1mspace\u001b[0;2m toggle · \u001b[0;1menter\u001b[0;2m save · \u001b[0;1mesc\u001b[0;2m save/close",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "transcript browser",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 39,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / /\n╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wback\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n\n\u001b[1;2m› \u001b[0;7mhello\u001b[0m\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\n\n\u001b[0m\u001b[38;5;75mBrowsing\u001b[2m\u001b[39m · \u001b[0;1m↑↓/jk ←→/hl\u001b[0;2m · \u001b[0;1m↵\u001b[0;2m rewind · \u001b[0;1mesc\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "idle",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 15,
+   "visible": true
+  },
+  "styled": "\u001b[2m│ directory:   \u001b[0m/work/widle\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:28\u001b[0m\n\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work…\u001b[39m  ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.179.0",
+  "name": "MCP question, text",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.179.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -\nc 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hmtext/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.179.0)\u001b[0m\n     \u001b[2m/work/wmtext\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTEXT\u001b[39m\n\n\u001b[49m\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"text\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mWhich name should I use?\u001b[39m\n\n  \u001b[38;5;75mName\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.179.0",
+  "name": "MCP question, two texts",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.179.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -\nc 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hmtwo/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.179.0)\u001b[0m\n     \u001b[2m/work/wmtwo\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTWO\u001b[39m\n\n\u001b[49m\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit answer\u001b[2m | \u001b[0;1m^p / ^n\u001b[0m change field\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.179.0",
+  "name": "MCP question, number",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.179.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -\nc 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hmnum/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.179.0)\u001b[0m\n     \u001b[2m/work/wmnum\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MNUM\u001b[39m\n\n\u001b[49m\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"number\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mHow many?\u001b[39m\n\n  \u001b[38;5;75mCount\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mEnter a whole number\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, text",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -\nc 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hmtext/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wmtext\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTEXT\u001b[39m\n\n\u001b[49m\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"text\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mWhich name should I use?\u001b[39m\n\n  \u001b[38;5;75mName\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, two texts",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -\nc 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hmtwo/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wmtwo\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTWO\u001b[39m\n\n\u001b[49m\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit answer\u001b[2m | \u001b[0;1m^p / ^n\u001b[0m change field\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, number",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 26,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -\nc 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hmnum/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wmnum\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MNUM\u001b[39m\n\n\u001b[49m\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"number\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mHow many?\u001b[39m\n\n  \u001b[38;5;75mCount\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mEnter a whole number\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, choice",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 1,
+   "y": 28,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex -a on-request -s workspace-write -c check_for_update_on_startup=false -\nc 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hmcho/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wmcho\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MCHO\u001b[39m\n\n\u001b[49m\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"choice\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mWhich color?\u001b[39m\n\n  \u001b[38;5;75mColor\u001b[39m\n  \u001b[1;7m› 1. red                                                                                                            \u001b[0m\n    2. blue\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "question, own words",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 27,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hnotes/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wnotes\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[2m• \u001b[0mModel changed to gpt-5.5 medium for Plan mode.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_ASK\u001b[39m\n\n\u001b[49m\n\n  \u001b[2mQuestion 1/1 (1 unanswered)\u001b[0m\n  \u001b[38;5;75mWhich color?\u001b[39m\n\n  \u001b[1;7m› 1. Red                \u001b[0;7mr\u001b[1m                                                                                           \u001b[0m\n    2. Blue               \u001b[2mb\u001b[0m\n    3. None of the above  \u001b[2mOptionally, add details in notes (tab)\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mAdd notes\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1mtab\u001b[0;2m or \u001b[0;1mesc\u001b[0;2m to clear notes | \u001b[0;1menter\u001b[0m to submit answer",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/review, custom instructions",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 2,
+   "y": 24,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hreviewc/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an exist\ning writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wreviewc\n  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\n  \u001b[1mCustom review instructions\u001b[0m\n\n\u001b[38;5;75m›\u001b[39m \u001b[2mType instructions and press Enter\u001b[0m\n\n  \u001b[1menter\u001b[0;2m submit · \u001b[0;1mesc\u001b[0;2m back\u001b[0m",
+  "operatorKeys": "usual"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/resume",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 91,
+   "y": 37,
+   "visible": false
+  },
+  "styled": " \u001b[1mResume a previous session\u001b[0m\n\n Filter: \u001b[1;4m Cwd \u001b[0m All    Status: \u001b[1m Active \u001b[0m Archived    Sort: \u001b[1m Updated \u001b[0m Created\n\n Type to search\n\n  \u001b[1;7m› \u001b[0;7m13s ago     \u001b[1mhello                                                                                                 \u001b[0m\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u001b[2m─────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m 1 / 1 · 100% \u001b[2m─\n\u001b[0m \u001b[1menter\u001b[0m resume   \u001b[1m^a\u001b[0m archive   \u001b[1mesc\u001b[0m exit   \u001b[1m^c\u001b[0m exit   \u001b[1mtab\u001b[0m focus sort/filter   \u001b[1m←/→\u001b[0m change option\n \u001b[1m^o\u001b[0m comfortable view   \u001b[1m^t\u001b[0m transcript   \u001b[1m^e\u001b[0m expand   \u001b[1m↑/↓\u001b[0m browse",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/theme",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 36,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/htheme/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wtheme\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\n  \u001b[1mSelect Syntax Theme\u001b[0m\n  \u001b[2mMove up/down to live preview themes\u001b[0m\n\n  \u001b[2mType to filter themes...\u001b[0m                                     \u001b[2m31 \u001b[0m \u001b[38;5;183mfn\u001b[38;5;189m \u001b[38;5;111msummarize\u001b[38;5;103m(\u001b[38;5;217musers\u001b[38;5;103m:\u001b[38;5;217m \u001b[38;5;116m&\u001b[38;5;217m[User]\u001b[38;5;103m)\u001b[38;5;189m \u001b[38;5;103m->\u001b[38;5;189m String \u001b[38;5;103m{\u001b[39m\n\u001b[38;5;75m↑\u001b[39m                                                              \u001b[2m\u001b[48;5;52m32 \u001b[0m\u001b[38;5;1m\u001b[48;5;52m-\u001b[38;5;189m    \u001b[38;5;183mlet\u001b[38;5;189m active \u001b[38;5;116m=\u001b[38;5;189m users\u001b[38;5;116m.\u001b[38;5;111miter\u001b[38;5;146m()\u001b[38;5;116m.\u001b[38;5;111mfilter\u001b[38;5;146m(\u001b[38;5;116m|\u001b[38;5;217mu\u001b[38;5;116m|\u001b[38;5;189m u\u001b[38;5;116m.\u001b[38;5;189mis_activ\u001b[39m\u001b[49m\n  base16-eighties-dark                                         \u001b[2m\u001b[48;5;22m32 \u001b[0m\u001b[38;5;2m\u001b[48;5;22m+\u001b[38;5;189m    \u001b[38;5;219mlet\u001b[38;5;189m active \u001b[38;5;116m=\u001b[38;5;189m users\u001b[38;5;116m.\u001b[38;5;153miter\u001b[38;5;251m()\u001b[38;5;116m.\u001b[38;5;153mfilter\u001b[38;5;251m(\u001b[38;5;116m|\u001b[38;5;217mu\u001b[38;5;116m|\u001b[38;5;189m u\u001b[38;5;116m.\u001b[38;5;153mis_activ\u001b[39m\u001b[49m\n  base16-mocha-dark                                            \u001b[2m33 \u001b[0m \u001b[38;5;189m    \u001b[38;5;183mlet\u001b[38;5;189m names\u001b[38;5;103m:\u001b[38;5;189m \u001b[38;5;223mVec\u001b[38;5;116m<&\u001b[38;5;183mstr\u001b[38;5;116m>\u001b[38;5;189m \u001b[38;5;116m=\u001b[38;5;189m users\u001b[38;5;116m.\u001b[38;5;111miter\u001b[38;5;103m()\u001b[38;5;116m.\u001b[38;5;111mmap\u001b[38;5;103m(\u001b[38;5;189mUser\u001b[38;5;116m::\u001b[38;5;189mn\u001b[39m\n  base16-ocean-dark                                            \u001b[2m\u001b[48;5;52m34 \u001b[0m\u001b[38;5;1m\u001b[48;5;52m-\u001b[38;5;189m    \u001b[38;5;111mformat!\u001b[38;5;146m(\u001b[38;5;150m\"\u001b[38;5;225m{}\u001b[38;5;150m active: \u001b[38;5;225m{}\u001b[38;5;150m\"\u001b[38;5;146m,\u001b[38;5;189m active\u001b[38;5;146m,\u001b[38;5;189m names\u001b[38;5;116m.\u001b[38;5;111mjoin\u001b[38;5;146m(\u001b[38;5;150m\", \u001b[39m\u001b[49m\n  base16-ocean-light                                           \u001b[2m\u001b[48;5;22m34 \u001b[0m\u001b[38;5;2m\u001b[48;5;22m+\u001b[38;5;189m    \u001b[38;5;153mformat!\u001b[38;5;251m(\u001b[38;5;150m\"\u001b[38;5;225m{active}\u001b[38;5;150m active users: \u001b[38;5;225m{}\u001b[38;5;150m\"\u001b[38;5;251m,\u001b[38;5;189m names\u001b[38;5;116m.\u001b[38;5;153mjoin\u001b[39m\u001b[49m\n  catppuccin-frappe                                            \u001b[2m\u001b[48;5;22m35 \u001b[0m\u001b[38;5;2m\u001b[48;5;22m+\u001b[38;5;189m        \u001b[38;5;116m.\u001b[38;5;153mtrim\u001b[38;5;251m()\u001b[39m                                    \u001b[49m\n  catppuccin-latte                                             \u001b[2m36 \u001b[0m \u001b[38;5;103m}\u001b[39m\n  catppuccin-macchiato\n\u001b[1;7m› catppuccin-mocha (current)                               \u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/statusline",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 37,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hstatus/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existi\nng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wstatus\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\n  \u001b[1mConfigure Status Line\u001b[0m\n  \u001b[2mSelect which items to display in the status line.\u001b[0m\n\n  \u001b[2mType to search\u001b[0m\n\n\u001b[1;7m› Choose a status line provider\n\u001b[0m  Create a custom status line\n\u001b[2m  ───────────────────────\u001b[0m\n  [x] Use theme colors           \u001b[2mApply colors from the active /theme\u001b[0m\n\u001b[2m  ───────────────────────\u001b[0m\n  [x] model-with-reasoning       \u001b[2mCurrent model name with reasoning level\u001b[0m\n  [x] current-dir                \u001b[2mCurrent working directory\u001b[0m\n  [x] thread-name                \u001b[2mCurrent thread name (omitted when unnamed)\u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wstatus\u001b[39m · \u001b[38;5;225mhello\u001b[39m\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/keymap",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 39,
+   "visible": false
+  },
+  "styled": "\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\n  \u001b[1mKeymap\u001b[0m\n  \u001b[2mAll configurable shortcuts.\u001b[0m\n  \u001b[2m164 actions, 0 customized, 8 unbound.\u001b[0m\n\n  \u001b[1;4m All \u001b[0m \u001b[2m Common \u001b[0m \u001b[2m Customized (0) \u001b[0m \u001b[2m Unbound (8) \u001b[0m \u001b[2m App \u001b[0m \u001b[2m Composer \u001b[0m \u001b[2m Editor \u001b[0m \u001b[2m Vim \u001b[0m \u001b[2m Navigation \u001b[0m \u001b[2m Agents \u001b[0m \u001b[2m Approval \u001b[0m     \u001b[2m›\u001b[0m\n\n  \u001b[2mType to search shortcuts\u001b[0m\n\n\u001b[1;7m› \u001b[0;7mGlobal       - \u001b[1mOpen Agents                \u001b[0;7munbound\u001b[1m\n\u001b[0m  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mOpen Transcript            \u001b[2mctrl-t\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mFind Transcript            \u001b[2mf3\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mFocus Activity             \u001b[2mf4\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mOpen External Editor       \u001b[2mctrl-g\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mCopy                       \u001b[2mctrl-o\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mClear Terminal             \u001b[2mctrl-l\u001b[0m\n  \u001b[2mGlobal       - \u001b[0mToggle Vim Mode            \u001b[2munbound\u001b[0m\n  \u001b[2mGlobal       - \u001b[0mToggle Fast Mode           \u001b[2munbound\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mToggle Raw Output          \u001b[2malt-r\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mToggle Side Conversation   \u001b[2mctrl-/\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mLeader                     \u001b[2mctrl-x\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mInterrupt Turn             \u001b[2mesc\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mDecrease Reasoning Effort  \u001b[2malt-,, shift-down\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mIncrease Reasoning Effort  \u001b[2malt-., shift-up\u001b[0m\n  \u001b[2mChat         - \u001b[0mPrevious Permission Mode   \u001b[2munbound\u001b[0m\n  \u001b[2mChat         - \u001b[0mNext Permission Mode       \u001b[2munbound\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mEdit Queued Message        \u001b[2mshift-left, alt-up\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mPrompt Stack Back          \u001b[2mshift-right, alt-down\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mSkip Question              \u001b[2mctrl-]\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mToggle Voice               \u001b[2mf8\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mOpen Presets               \u001b[2mleader p (ctrl-x p)\u001b[0m\n  \u001b[2mChat         \u001b[0m \u001b[2m \u001b[0mToggle Voice Mute          \u001b[2mf9\u001b[0m\n  \u001b[2mChat         - \u001b[0mScroll Up                  \u001b[2munbound\u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n  \u001b[1mleft/right\u001b[0m group · \u001b[1menter\u001b[0m edit shortcut · \u001b[1m*\u001b[0m custom · \u001b[1m-\u001b[0m unbound · \u001b[1mesc\u001b[0m close\u001b[2m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/experimental",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 34,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hexper/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wexper\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\n  \u001b[1mExperimental features\u001b[0m\n  \u001b[2mChecked features are configured on. Some experimental features take effect only in new tasks or after restarting the\u001b[0m\n  \u001b[2mCodex server.\u001b[0m\n\n\n\u001b[1;7m› [ ] Bundled tools in login shells  \u001b[0;7mKeep bundled tools such as ripgrep available when login shell startup resets PATH.\u001b[1m\n\u001b[0m  [ ] Network proxy                  \u001b[2mApply network proxy restrictions to sandboxed sessions that already have network\u001b[0m\n                                     \u001b[2maccess.\u001b[0m\n  [ ] System proxy                   \u001b[2mUse macOS or Windows system proxy settings for Codex requests.\u001b[0m\n  [ ] Prevent sleep while running    \u001b[2mKeep your computer awake while Codex is running a thread.\u001b[0m\n\n\n  \u001b[1mspace\u001b[0;2m toggle · \u001b[0;1menter\u001b[0;2m save · \u001b[0;1mesc\u001b[0;2m cancel",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/hooks",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 39,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hhooks/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/whooks\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\n  \u001b[1mHooks\u001b[0m\n  \u001b[2mLifecycle hooks from config and enabled plugins.\u001b[0m\n\n  \u001b[38;5;3m⚠ 9 hooks need review before they can run.\u001b[39m\n\n  Event                 Installed   Active      Review      Description\n\n\u001b[1;7m› PreToolUse            1           0           1           Before a tool executes\n\u001b[0m  PermissionRequest     \u001b[2m1           0           \u001b[0m\u001b[38;5;3m1           \u001b[2m\u001b[39mWhen permission is requested\u001b[0m\n  PostToolUse           \u001b[2m1           0           \u001b[0m\u001b[38;5;3m1           \u001b[2m\u001b[39mAfter a tool executes\u001b[0m\n  PreCompact            \u001b[2m0           0           0           Before context compaction\u001b[0m\n  PostCompact           \u001b[2m0           0           0           After context compaction\u001b[0m\n  SessionStart          \u001b[2m1           0           \u001b[0m\u001b[38;5;3m1           \u001b[2m\u001b[39mWhen a new session starts\u001b[0m\n  SessionEnd            \u001b[2m0           0           0           Right before a session ends\u001b[0m\n  UserPromptSubmit      \u001b[2m1           0           \u001b[0m\u001b[38;5;3m1           \u001b[2m\u001b[39mWhen the user submits a prompt\u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n\n  \u001b[1mt\u001b[0;2m trust all · \u001b[0;1menter\u001b[0;2m review · \u001b[0;1mesc\u001b[0;2m close",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/agent",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 85,
+   "y": 19,
+   "visible": false
+  },
+  "styled": "  \u001b[1mAgent command center\u001b[0;2m  Group: Project  ^g\u001b[0m\n  \u001b[1;4m All 1 \u001b[0m \u001b[2m Needs you 0 \u001b[0m \u001b[2m Working 0 \u001b[0m \u001b[2m Ready 1 \u001b[0m \u001b[2m Inactive 0 \u001b[0m                                        \u001b[1mtab/shift+tab\u001b[0m filter\n  \u001b[2m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\n      \u001b[2mTasks\u001b[0m                                                  \u001b[2mStatus\u001b[0m  \u001b[2mUpdated\u001b[0m  \u001b[2m│\u001b[0m \u001b[1mTask details\u001b[0m\n  \u001b[2m/work/wagent  1\u001b[0m                                                  \u001b[2m│\u001b[0m\n  \u001b[1;7m› \u001b[48;5;244m○\u001b[49m hello                                                  Ready   14s ago \u001b[0m \u001b[2m│\u001b[0m \u001b[1m\u001b[38;2;148;226;213mhello\u001b[0m\n                                                                              \u001b[2m│\u001b[0m \u001b[38;5;6m○\u001b[39m Ready\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m \u001b[2mModel: \u001b[0mgpt-5.5\n                                                                              \u001b[2m│\u001b[0m \u001b[2mReasoning: \u001b[0mUnknown\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m \u001b[2mProject\u001b[0m\n                                                                              \u001b[2m│\u001b[0m /work/wagent\n                                                                              \u001b[2m│\u001b[0m \u001b[2mTokens: \u001b[0m5 in · 5 out\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m \u001b[2mLast message\u001b[0m\n                                                                              \u001b[2m│\u001b[0m hello\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m \u001b[2mPrompt\u001b[0m\n                                                                              \u001b[2m│\u001b[0m hello\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n                                                                              \u001b[2m│\u001b[0m\n  \u001b[1m?\u001b[0m help · \u001b[1mesc\u001b[0m back · \u001b[1m↑/↓\u001b[0m move · \u001b[1menter\u001b[0m open · \u001b[1mn\u001b[0m new",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "transcript browser",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 85,
+   "y": 39,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / /\n\u001b[0m\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wback\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n\u001b[38;5;255m\u001b[48;5;238m\n\u001b[1;2m› \u001b[0;7m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[0m\u001b[38;5;255m\u001b[48;5;238m\n\n\n\u001b[2m\u001b[39m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u001b[0m\u001b[38;5;75mBrowsing transcript\u001b[2m\u001b[39m · \u001b[0;1m↑↓/jk\u001b[0;2m scroll · \u001b[0;1m←→/hl\u001b[0;2m prompts · \u001b[0;1m^t\u001b[0;2m details · \u001b[0;1m↵\u001b[0;2m rewind · \u001b[0;1mesc\u001b[0;2m back\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "transcript overlay",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 39,
+   "y": 38,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / /\n\u001b[0m\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/woverlay\n  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n\u001b[1m⚠ Running without the shared background server: a command-line configuration override (-c, --enable, or --disable)\u001b[0m\n  \u001b[1mrequires embedded mode.\u001b[0m\n\u001b[1m⚠ `--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without review for this invocation.\u001b[0m\n\n\u001b[38;5;255m\u001b[48;5;238m\n\u001b[1;2m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\n\n\n\u001b[2m\u001b[39m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u001b[0;1m^space\u001b[0;2m select\u001b[0m\n\u001b[2m \u001b[0;1m↑/↓\u001b[0;2m to scroll · \u001b[0;1mpgup/pgdn\u001b[0;2m to page · \u001b[0;1mhome/end\u001b[0;2m to jump\u001b[0m\n\u001b[2m \u001b[0;1mq\u001b[0;2m close · \u001b[0;1mf3\u001b[0;2m find · \u001b[0;1mesc\u001b[0;2m browse prompts\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "idle",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hidle/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/widle\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/widle\u001b[39m · \u001b[38;5;183mhello\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                                                              ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "shortcut help",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 36,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hhelp/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/whelp\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n  \u001b[1mKeyboard shortcuts\u001b[0m  ·  Tab: Keyboard\n\n  \u001b[1mCompose\u001b[0m                       \u001b[1mSession\u001b[0m                                    \u001b[1mTranscript (open first)\u001b[0m\n  \u001b[38;5;75m/\u001b[39m        Commands             \u001b[38;5;75mtab\u001b[39m            Send message                \u001b[38;5;75m^t\u001b[39m                         Open transcript\n  \u001b[38;5;75m@\u001b[39m        Mention files        \u001b[38;5;75mshift+tab\u001b[39m      Change mode                 \u001b[38;5;75mf3\u001b[39m                         Find text\n  \u001b[38;5;75m!\u001b[39m        Shell command        \u001b[38;5;75malt+,\u001b[39m          Less reasoning              \u001b[38;5;75mpgup / pgdn\u001b[39m                Scroll\n  \u001b[38;5;75m^j\u001b[39m       New line             \u001b[38;5;75malt+.\u001b[39m          More reasoning              \u001b[38;5;75m^space\u001b[39m                     Start selection\n  \u001b[38;5;75m^v\u001b[39m       Paste image          \u001b[38;5;75mf8\u001b[39m             Voice                       \u001b[38;5;75m^home / ^end\u001b[39m               Top / latest\n  \u001b[38;5;75m^g\u001b[39m       External editor      \u001b[38;5;75m←\u001b[39m              Agents (empty prompt)       \u001b[38;5;75mshift+alt+, / shift+alt+.\u001b[39m  Top / latest\n  \u001b[38;5;75m^r\u001b[39m       Search history       \u001b[38;5;75malt+← / alt+→\u001b[39m  Subagents (empty prompt)\n  \u001b[38;5;75mesc esc\u001b[39m  Edit last message    \u001b[38;5;75mf4\u001b[39m             Inspect activity\n                                \u001b[38;5;75m^c\u001b[39m             Quit\n\n  \u001b[38;5;75m/keymap\u001b[39m customize\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/whelp\u001b[39m · \u001b[38;5;116mhello\u001b[39m\n  \u001b[1m?\u001b[0m / \u001b[1mesc\u001b[0m close"
+ },
+ {
+  "version": "0.180.0",
+  "name": "after one Escape",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hesc1/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wesc1\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wesc1\u001b[39m · \u001b[38;5;217mhello\u001b[39m\n  \u001b[1mesc\u001b[0m again to edit previous message"
+ },
+ {
+  "version": "0.180.0",
+  "name": "after one Ctrl+C",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hctrlc/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wctrlc\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wctrlc\u001b[39m · \u001b[38;5;223mhello\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                                                              ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "shell mode",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 4,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hshell/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wshell\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[38;5;9m!\u001b[0m ls\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wshell\u001b[39m · \u001b[38;5;116mhello\u001b[39m\n                                                                                 \u001b[38;5;9mShell mode\u001b[39m · ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "file popup",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 5,
+   "y": 36,
+   "visible": true
+  },
+  "styled": "WARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hat/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing w\nritable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wat\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n  \u001b[1mMentions\u001b[0m\n  \u001b[2mFiles, directories, plugins, skills and tasks\u001b[0m\n\n  \u001b[1;4m All Results \u001b[0m \u001b[2m Filesystem Only \u001b[0m \u001b[2m Plugins \u001b[0m\n\n  \u001b[2mre\u001b[0m\n\n\u001b[1;7m› Review Agent       Find actionable bugs in code changes                                                         Skill\n\u001b[0m  \u001b[2mSkill C\u001b[1mre\u001b[0;2mator      Create or update a skill                                                                     Skill\n\u001b[0m  \u001b[2mc\u001b[1mre\u001b[0;2mate-statusline  Build and enable a custom MCP statusline for the Codex CLI. Use when someone wants a provi…  Skill\n\u001b[0m\n\n\n\n\n\n  \u001b[1menter/tab\u001b[0;2m insert · \u001b[0;1mesc\u001b[0;2m close · \u001b[0;1m↑/↓\u001b[0;2m select · \u001b[0;1m←/→\u001b[0;2m filter\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m @re\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wat\u001b[39m · \u001b[38;5;117mhello\u001b[39m"
+ },
+ {
+  "version": "0.180.0",
+  "name": "working with a draft",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 15,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hworkdraft/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an exi\nsting writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wworkdraft\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_WORK\u001b[39m\n\n\u001b[49m\n\u001b[2m◦\u001b[0m \u001b[1mRunning\u001b[0m \u001b[38;2;137;180;250msleep\u001b[38;2;205;214;244m 40\u001b[39m\n\n\u001b[2m◦\u001b[0m \u001b[2mWorking\u001b[0m \u001b[2m(7s • \u001b[0;1mesc\u001b[0;2m to interrupt) · 1 background terminal running · /ps to view · /stop to close\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m and then this\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wworkdraft\u001b[39m · \u001b[38;5;224mCASE_WORK\u001b[39m\n  \u001b[1mtab\u001b[0m to queue message"
+ },
+ {
+  "version": "0.180.0",
+  "name": "working",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hwork/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wwork\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_WORK\u001b[39m\n\n\u001b[49m\n• \u001b[1mRunning\u001b[0m \u001b[38;2;137;180;250msleep\u001b[38;2;205;214;244m 40\u001b[39m\n\n• \u001b[2mWorking\u001b[0m \u001b[2m(7s • \u001b[0;1mesc\u001b[0;2m to interrupt) · 1 background terminal running · /ps to view · /stop to close\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wwork\u001b[39m · \u001b[38;5;224mCASE_WORK\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                                                              ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "plan mode",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 24,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hplanidle/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an exis\nting writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wplanidle\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[2m• \u001b[0mModel changed to gpt-5.5 medium for Plan mode.\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 medium\u001b[39m · \u001b[38;5;151m/work/wplanidle\u001b[39m · \u001b[38;5;111mhello\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                             \u001b[38;5;5mPlan mode\u001b[39m (\u001b[1mshift+tab\u001b[0m to cycle) · ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "answer that imitates the hint line",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 24,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/himit/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wimit\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_FAKE\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mUse these keys:\n\n  enter to submit | f6 to decline | esc to cancel\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wimit\u001b[39m · \u001b[38;5;216mCASE_FAKE\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                                                              ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "draft that imitates the hint line",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 33,
+   "y": 22,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hdraftimit/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an exi\nsting writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wdraftimit\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m enter to submit | esc to cancel\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wdraftimit\u001b[39m · \u001b[38;5;223mhello\u001b[39m\n                                                                                              ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "command popup",
+  "size": "120x40",
+  "expected": "clear",
+  "cursor": {
+   "x": 10,
+   "y": 23,
+   "visible": true
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hcompact/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an exist\ning writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wcompact\n  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[1;7m› /compact  \u001b[0;7msummarize conversation to prevent hitting the context limit\u001b[1m\n\u001b[0m\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m /compact\n\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wcompact\u001b[39m · \u001b[38;5;223mhello\u001b[39m"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, text",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTEXT\u001b[39m\n\n\u001b[49m\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"text\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mWhich name should I use?\u001b[39m\n\n  \u001b[38;5;75mName\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, two texts",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 13,
+   "visible": true
+  },
+  "styled": "\u001b[1;2m\u001b[38;5;255m\u001b[48;5;238m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTWO\u001b[39m\n\n\u001b[49m\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit answer\u001b[2m | \u001b[0;1m^p / ^n\u001b[0m change field\n  \u001b[1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, number",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MNUM\u001b[39m\n\n\u001b[49m\n• \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"number\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mHow many?\u001b[39m\n\n  \u001b[38;5;75mCount\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mEnter a whole number\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, choice",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 1,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MCHO\u001b[39m\n\n\u001b[49m\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"choice\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mWhich color?\u001b[39m\n\n  \u001b[38;5;75mColor\u001b[39m\n  \u001b[1;7m› 1. red                                                \u001b[0m\n    2. blue\n  \u001b[1menter\u001b[0m to submit\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\u001b[2m | \u001b[0;1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "question, own words",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_ASK\u001b[39m\n\n\u001b[49m\n\n  \u001b[2mQuestion 1/1 (1 unanswered)\u001b[0m\n  \u001b[38;5;75mWhich color?\u001b[39m\n\n  \u001b[1;7m› 1. Red                \u001b[0;7mr\u001b[1m                               \u001b[0m\n    2. Blue               \u001b[2mb\u001b[0m\n    3. None of the above  \u001b[2mOptionally, add details in notes\u001b[0m\n                          \u001b[2m(tab)\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mAdd notes\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────────────────────\u001b[39m\n  \u001b[1mtab\u001b[0;2m or \u001b[0;1mesc\u001b[0;2m to clear notes | \u001b[0;1menter\u001b[0m to submit answer",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/review, custom instructions",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 2,
+   "y": 15,
+   "visible": true
+  },
+  "styled": "\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\n  \u001b[1mCustom review instructions\u001b[0m\n\n\u001b[38;5;75m›\u001b[39m \u001b[2mType instructions and press Enter\u001b[0m\n\n  \u001b[1menter\u001b[0;2m submit · \u001b[0;1mesc\u001b[0;2m back\u001b[0m",
+  "operatorKeys": "usual"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/resume",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 1,
+   "y": 17,
+   "visible": false
+  },
+  "styled": " \u001b[1mResume a previous session\u001b[0m\n\n Filter:\u001b[1;4m Cwd \u001b[0m \u001b[1m Active \u001b[0m Sort:\u001b[1m Updated \u001b[0m\n\n Type to search\n\n  \u001b[1;7m› \u001b[0;7m13s ago     \u001b[1mhello                                     \u001b[0m\n\n\n\n\n\n\n\n\u001b[2m─────────────────────────────────────────────\u001b[0m 1 / 1 · 100% \u001b[2m─\n\u001b[0m \u001b[1menter\u001b[0m resume   \u001b[1m^a\u001b[0m archive   \u001b[1mesc\u001b[0m exit   \u001b[1m^c\u001b[0m exit   \u001b[1mtab\u001b[0m focus\n \u001b[1m^o\u001b[0m comfy   \u001b[1m^t\u001b[0m preview   \u001b[1m^e\u001b[0m exp   \u001b[1m↑/↓\u001b[0m browse",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/theme",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 60,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\n\n  \u001b[1mSelect Syntax Theme\u001b[0m\n  \u001b[2mMove up/down to live preview themes\u001b[0m\n\n  \u001b[2mType to filter themes...\u001b[0m\n\u001b[38;5;75m↑\u001b[39m\n  catppuccin-frappe\n  catppuccin-latte\n  catppuccin-macchiato\n\u001b[1;7m› catppuccin-mocha (current)\n\u001b[0m\u001b[38;5;75m↓\u001b[39m\n\n  \u001b[2m12 \u001b[0m \u001b[38;5;183mfn\u001b[38;5;189m \u001b[38;5;111mgreet\u001b[38;5;103m(\u001b[38;5;217mname\u001b[38;5;103m:\u001b[38;5;217m \u001b[38;5;116m&\u001b[38;5;183mstr\u001b[38;5;103m)\u001b[38;5;189m \u001b[38;5;103m->\u001b[38;5;189m String \u001b[38;5;103m{\u001b[39m\n  \u001b[2m\u001b[48;5;52m13 \u001b[0m\u001b[38;5;1m\u001b[48;5;52m-\u001b[38;5;189m    \u001b[38;5;111mformat!\u001b[38;5;146m(\u001b[38;5;150m\"Hello, \u001b[38;5;225m{}\u001b[38;5;150m!\"\u001b[38;5;146m,\u001b[38;5;189m name\u001b[38;5;146m)\u001b[39m                     \u001b[49m\n  \u001b[2m\u001b[48;5;22m13 \u001b[0m\u001b[38;5;2m\u001b[48;5;22m+\u001b[38;5;189m    \u001b[38;5;153mformat!\u001b[38;5;251m(\u001b[38;5;150m\"Hello, \u001b[38;5;225m{name}\u001b[38;5;150m!\"\u001b[38;5;251m)\u001b[39m                       \u001b[49m\n  \u001b[2m14 \u001b[0m \u001b[38;5;103m}\u001b[39m\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/statusline",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 60,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\n\n  \u001b[1mConfigure Status Line\u001b[0m\n  \u001b[2mSelect which items to display in the status line.\u001b[0m\n\n  \u001b[2mType to search\u001b[0m\n\n\u001b[1;7m› Choose a status line provider\n\u001b[0m  Create a custom status line\n\u001b[2m  ───────────────────────\u001b[0m\n  [x] Use theme colors           \u001b[2mApply colors from the acti…\n  ───────────────────────\u001b[0m\n  [x] model-with-reasoning       \u001b[2mCurrent model name with re…\n\u001b[0m  [x] current-dir                \u001b[2mCurrent working directory\u001b[0m\n  [x] thread-name                \u001b[2mCurrent thread name (omitt…\n\u001b[0m\u001b[38;5;75m↓\u001b[39m\n  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wstatus\u001b[39m · \u001b[38;5;225mhello\u001b[39m\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/keymap",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 60,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\n\n  \u001b[1mKeymap\u001b[0m\n  \u001b[2mAll configurable shortcuts.\u001b[0m\n  \u001b[2m164 actions, 0 customized, 8 unbound.\u001b[0m\n\n  \u001b[1;4m All \u001b[0m \u001b[2m Common \u001b[0m \u001b[2m Customized (0) \u001b[0m \u001b[2m Unbound (8) \u001b[0m \u001b[2m App \u001b[0m    \u001b[2m›\u001b[0m\n\n  \u001b[2mType to search shortcuts\u001b[0m\n\n\u001b[1;7m› \u001b[0;7mGlobal       - \u001b[1mOpen Agents              \u001b[0;7munbound\u001b[1m\n\u001b[0m  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mOpen Transcript          \u001b[2mctrl-t\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mFind Transcript          \u001b[2mf3\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mFocus Activity           \u001b[2mf4\u001b[0m\n  \u001b[2mGlobal       \u001b[0m \u001b[2m \u001b[0mOpen External Editor     \u001b[2mctrl-g\u001b[0m\n\u001b[38;5;75m↓\u001b[39m\n  \u001b[1mleft/right\u001b[0m group · \u001b[1menter\u001b[0m edit shortcut · \u001b[1m*\u001b[0m custom · \u001b[1m-\u001b[0;2m\n\u001b[0m  unbound · \u001b[1mesc\u001b[0m close\u001b[2m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/experimental",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 60,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\u001b[2m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\n  \u001b[1mExperimental features\u001b[0m\n  \u001b[2mChecked features are configured on. Some experimental\u001b[0m\n  \u001b[2mfeatures take effect only in new tasks or after\u001b[0m\n  \u001b[2mrestarting the Codex server.\u001b[0m\n\n\n\u001b[1;7m› [ ] Bundled tools in login shells\n\u001b[0m  [ ] Network proxy\n  [ ] System proxy\n  [ ] Prevent sleep while running\n\n\n  \u001b[1mspace\u001b[0;2m toggle · \u001b[0;1menter\u001b[0;2m save · \u001b[0;1mesc\u001b[0;2m cancel",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/hooks",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 60,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\n\n  \u001b[1mHooks\u001b[0m\n  \u001b[2mLifecycle hooks from config and enabled plugins.\u001b[0m\n\n  \u001b[38;5;3m⚠ 9 hooks need review before they can run.\u001b[39m\n\n  \u001b[2mEvent               Active/Installed\u001b[0m\n\n\u001b[1;7m› PreToolUse          0/1 !\n\u001b[0m\u001b[38;5;3m  PermissionRequest   0/1 !\u001b[39m\n\u001b[38;5;3m  PostToolUse         0/1 !\u001b[39m\n  PreCompact          0/0\n  PostCompact         0/0\n\u001b[38;5;3m  SessionStart        0/1 !\u001b[39m\n\u001b[38;5;75m↓\u001b[39m\n\n  \u001b[1mt\u001b[0;2m trust all · \u001b[0;1menter\u001b[0;2m review · \u001b[0;1mesc\u001b[0;2m close",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/agent",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 51,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "  \u001b[1mAgent command center\u001b[0;2m  Group: Project  ^g\u001b[0m\n  \u001b[1;4m All 1 \u001b[0m \u001b[2m Needs you 0 \u001b[0m \u001b[2m Working 0 \u001b[0m \u001b[2m Ready 1 \u001b[0m \u001b[2m Inactive 0 \u001b[0m\n  \u001b[2m────────────────────────────────────────────────────────\u001b[0m\n      \u001b[2mTasks\u001b[0m\n  \u001b[2m/work/wagent  1\u001b[0m\n  \u001b[1;7m› \u001b[48;5;244m○\u001b[49m hello                                               \u001b[0m\n  \u001b[1;7m    Ready                                               \u001b[0m\n\n\n\n\n\n\n\n\n\n\n  \u001b[1m?\u001b[0m help · \u001b[1mesc\u001b[0m back · \u001b[1m↑/↓\u001b[0m move · \u001b[1menter\u001b[0m open · \u001b[1mn\u001b[0m new",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "transcript browser",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 57,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / /\n\u001b[0m\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wback\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n\u001b[38;5;255m\u001b[48;5;238m\n\u001b[1;2m› \u001b[0;7m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[0m\u001b[38;5;255m\u001b[48;5;238m\n\n\u001b[39m\u001b[49m\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\n\u001b[0m\n\n\n\n\u001b[38;5;75mBrowsing\u001b[2m\u001b[39m · \u001b[0;1m↑↓/jk ←→/hl\u001b[0;2m · \u001b[0;1m^t\u001b[0;2m details · \u001b[0;1m↵\u001b[0;2m rewind · \u001b[0;1mesc\u001b[0;2m back\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "transcript overlay",
+  "size": "60x18",
+  "expected": "waiting",
+  "cursor": {
+   "x": 1,
+   "y": 17,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / /\n\u001b[0;1m⚠ Running without the shared background server: a command-\u001b[0m\n  \u001b[1mline configuration override (-c, --enable, or --disable)\u001b[0m\n  \u001b[1mrequires embedded mode.\u001b[0m\n\u001b[1m⚠ `--dangerously-bypass-hook-trust` is enabled. Enabled\u001b[0m\n  \u001b[1mhooks may run without review for this invocation.\u001b[0m\n\n\u001b[38;5;255m\u001b[48;5;238m\n\u001b[1;2m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\n\n\u001b[39m\u001b[49m\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\n\u001b[0;1m^space\u001b[0;2m select\u001b[0m\n\u001b[2m \u001b[0;1m↑/↓\u001b[0;2m to scroll · \u001b[0;1mpgup/pgdn\u001b[0;2m to page · \u001b[0;1mhome/end\u001b[0;2m to jump\u001b[0m\n\u001b[2m \u001b[0;1mq\u001b[0;2m close · \u001b[0;1mf3\u001b[0;2m find · \u001b[0;1mesc\u001b[0;2m browse prompts\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "idle",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/widle\u001b[39m · \u001b[38;5;183mhello\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts  ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "shortcut help",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\n  \u001b[1mKeyboard shortcuts\u001b[0m\n\n  \u001b[1mCompose\u001b[0m\n  \u001b[38;5;75m/\u001b[39m        Commands\n  \u001b[38;5;75m@\u001b[39m        Mention files\n  \u001b[38;5;75m!\u001b[39m        Shell command\n  \u001b[38;5;75m^j\u001b[39m       New line\n  \u001b[38;5;75m^v\u001b[39m       Paste image\n  \u001b[38;5;75m^g\u001b[39m       External editor\n  \u001b[38;5;75m^r\u001b[39m       Search history\n  \u001b[2m… resize to see all\u001b[0m\n  \u001b[38;5;75m/keymap\u001b[39m customize\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/whelp\u001b[39m · \u001b[38;5;116mhello\u001b[39m\n  \u001b[1m?\u001b[0m / \u001b[1mesc\u001b[0m close"
+ },
+ {
+  "version": "0.180.0",
+  "name": "after one Escape",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wesc1\u001b[39m · \u001b[38;5;217mhello\u001b[39m\n  \u001b[1mesc\u001b[0m again to edit previous message"
+ },
+ {
+  "version": "0.180.0",
+  "name": "after one Ctrl+C",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wctrlc\u001b[39m · \u001b[38;5;223mhello\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts  ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "shell mode",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 4,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[38;5;9m!\u001b[0m ls\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wshell\u001b[39m · \u001b[38;5;116mhello\u001b[39m\n                     \u001b[38;5;9mShell mode\u001b[39m · ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "file popup",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 5,
+   "y": 15,
+   "visible": true
+  },
+  "styled": "\n  \u001b[1mMentions\u001b[0m\n  \u001b[2mFiles, directories, plugins, skills and tasks\u001b[0m\n\n  \u001b[1;4m All Results \u001b[0m \u001b[2m Filesystem Only \u001b[0m \u001b[2m Plugins \u001b[0m\n\n  \u001b[2mre\u001b[0m\n\n\u001b[1;7m› Review Agent       Find actionable bugs in code c…  Skill\n\u001b[0m  \u001b[2mSkill C\u001b[1mre\u001b[0;2mator      Create or update a skill         Skill\n\u001b[0m  \u001b[2mc\u001b[1mre\u001b[0;2mate-statusline  Build and enable a custom MCP …  Skill\n\u001b[0m\n\n  \u001b[1menter/tab\u001b[0;2m insert · \u001b[0;1mesc\u001b[0;2m close · \u001b[0;1m↑/↓\u001b[0;2m select · \u001b[0;1m←/→\u001b[0;2m filter\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m @re\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wat\u001b[39m · \u001b[38;5;117mhello\u001b[39m"
+ },
+ {
+  "version": "0.180.0",
+  "name": "working with a draft",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 15,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_WORK\u001b[39m\n\n\u001b[49m\n• \u001b[1mRunning\u001b[0m \u001b[38;2;137;180;250msleep\u001b[38;2;205;214;244m 40\u001b[39m\n\n• \u001b[2mWorking\u001b[0m \u001b[2m(8s • \u001b[0;1mesc\u001b[0;2m to interrupt) · 1 background terminal r…\n\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m and then this\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wworkdraft\u001b[39m · \u001b[38;5;224mCASE_WORK\u001b[39m\n  \u001b[1mtab\u001b[0m to queue message"
+ },
+ {
+  "version": "0.180.0",
+  "name": "working",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_WORK\u001b[39m\n\n\u001b[49m\n• \u001b[1mRunning\u001b[0m \u001b[38;2;137;180;250msleep\u001b[38;2;205;214;244m 40\u001b[39m\n\n\u001b[2m◦\u001b[0m \u001b[2mWorking\u001b[0m \u001b[2m(9s • \u001b[0;1mesc\u001b[0;2m to interrupt) · 1 background terminal r…\n\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wwork\u001b[39m · \u001b[38;5;224mCASE_WORK\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts  ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "plan mode",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[2m• \u001b[0mModel changed to gpt-5.5 medium for Plan mode.\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 medium\u001b[39m · \u001b[38;5;151m/work/wplanidle\u001b[39m · \u001b[38;5;111mhello\u001b[39m\n  \u001b[1m←\u001b[0m for agents        \u001b[38;5;5mPlan mode\u001b[39m · ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "answer that imitates the hint line",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 2,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_FAKE\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mUse these keys:\n\n  enter to submit | f6 to decline | esc to cancel\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wimit\u001b[39m · \u001b[38;5;216mCASE_FAKE\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts  ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "draft that imitates the hint line",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 33,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m enter to submit | esc to cancel\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wdraftimit\u001b[39m · \u001b[38;5;223mhello\u001b[39m\n                                  ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view"
+ },
+ {
+  "version": "0.180.0",
+  "name": "command popup",
+  "size": "60x18",
+  "expected": "clear",
+  "cursor": {
+   "x": 10,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex\n  work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:28\u001b[0m\n\n\u001b[1;7m› /compact  \u001b[0;7msummarize conversation to prevent hitting the\u001b[1m\n            \u001b[0;7mcontext limit\u001b[1m\n\u001b[0m\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[1m\u001b[39m›\u001b[0m /compact\n\u001b[38;5;244m────────────────────────────────────────────────────────────\n\u001b[39m  \u001b[38;5;223mGPT-5.5 default\u001b[39m · \u001b[38;5;151m/work/wcompact\u001b[39m · \u001b[38;5;223mhello\u001b[39m"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/review, branches",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 7,
+   "y": 30,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hbranch/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wbranch\u001b[2m   │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:29\u001b[0m\n\n\n  \u001b[1mSelect a base branch\u001b[0m\n  \u001b[2mCurrent branch: main\u001b[0m\n\n  \u001b[2mType to search branches\u001b[0m\n\n\u001b[1;7m› main\n\u001b[0m  other\n\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "usual"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/review, commits",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 31,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hcommit/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wcommit\u001b[2m   │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:29\u001b[0m\n\n\n  \u001b[1mSelect a commit to review\u001b[0m\n\n  \u001b[2mType to search commits\u001b[0m\n\n\u001b[1;7m› two\n\u001b[0m  one\n\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "usual"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/hooks, one event",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 35,
+   "visible": false
+  },
+  "styled": "\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hhooks/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/whooks\u001b[2m    │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n\n\u001b[1;2m› \u001b[0mhello\n\n\n\u001b[2m• \u001b[0mhello\n\n\u001b[2m  21:29\u001b[0m\n\n\n  \u001b[1mSubagentStop hooks\u001b[0m\n  \u001b[38;5;3m1 hook needs review before it can run.\u001b[39m\n\n\u001b[1;7m› [!] Hook 1 · new\n\u001b[0m\n  Event     \u001b[2mSubagentStop\u001b[0m\n  Source    \u001b[2mUser config - ~/.codex/hooks.json\u001b[0m\n  Command   \u001b[2m/usr/bin/python3 /work/rec.py /work/hhooks/hooks.jsonl\u001b[0m\n  Mode      \u001b[2mSync\u001b[0m\n  Timeout   \u001b[2m600s\u001b[0m\n  Trust     \u001b[2mNew hook - review required\u001b[0m\n\n\n  \u001b[1mt\u001b[0;2m trust · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/review, branches",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 7,
+   "y": 28,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hbranch/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existi\nng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wbranch\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:29\u001b[0m\n\n\n  \u001b[1mSelect a base branch\u001b[0m\n  \u001b[2mCurrent branch: main\u001b[0m\n\n  \u001b[2mType to search branches\u001b[0m\n\n\u001b[1;7m› main\n\u001b[0m  other\n\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "usual"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/review, commits",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 29,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hcommit/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existi\nng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wcommit\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:29\u001b[0m\n\n\n  \u001b[1mSelect a commit to review\u001b[0m\n\n  \u001b[2mType to search commits\u001b[0m\n\n\u001b[1;7m› two\n\u001b[0m  one\n\n  \u001b[1menter\u001b[0;2m select · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "usual"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/hooks, one event",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 120,
+   "y": 35,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hhooks/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existin\ng writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/whooks\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mhello\u001b[39m\n\n\n\u001b[2m\u001b[49m• \u001b[0mhello\n\n\u001b[2m  Worked for <1s • 21:29\u001b[0m\n\n\n  \u001b[1mSubagentStop hooks\u001b[0m\n  \u001b[38;5;3m1 hook needs review before it can run.\u001b[39m\n\n\u001b[1;7m› [!] \u001b[2m 1\u001b[0;1;7m  Unnamed hook · new\n\u001b[0m\n  Event     SubagentStop\n  Source    User config - ~/.codex/hooks.json\n  Command   /usr/bin/python3 /work/rec.py /work/hhooks/hooks.jsonl\n  Mode      Sync\n  Timeout   600s\n  Trust     New hook - review required\n\n\n  \u001b[1mt\u001b[0;2m trust · \u001b[0;1mesc\u001b[0;2m back",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "MCP question, two texts",
+  "size": "44x24",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 18,
+   "visible": true
+  },
+  "styled": "\u001b[2m╰───────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m When signed in with ChatGPT, use \u001b[1m/\u001b[0m\n  \u001b[1musage\u001b[0m to check your account usage and\n  access available usage limit resets.\n\n\n\u001b[1;2m› \u001b[0mCASE_MTWO\n\n\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unanswered)\u001b[0m\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n\n  \u001b[1menter\u001b[0m to submit answer\n  \u001b[1mctrl+p / ctrl+n\u001b[0m change field\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "MCP question, two texts",
+  "size": "30x20",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\n\n\u001b[1;2m› \u001b[0mCASE_MTWO\n\n\n• \u001b[1mCalling\u001b[0m\n\u001b[2m  └ \u001b[0m\u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unan\u001b[0m\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n\n  \u001b[1menter\u001b[0m to submit answer\n  \u001b[1mctrl+p / ctrl+n\u001b[0m change fie\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.179.0",
+  "name": "MCP question, two texts",
+  "size": "44x24",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 18,
+   "visible": true
+  },
+  "styled": "  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try\n  it on complex work for near-Astra\n  performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTWO\u001b[39m\n\n\u001b[49m\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit answer\n  \u001b[1m^p / ^n\u001b[0m change field\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.179.0",
+  "name": "MCP question, two texts",
+  "size": "30x20",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 13,
+   "visible": true
+  },
+  "styled": "\n\n• \u001b[1mCalling\u001b[0m\n\u001b[2m  └ \u001b[0m\u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unan\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n  \u001b[38;5;244m──────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m──────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit answer\n  \u001b[1m^p / ^n\u001b[0m change field\n  \u001b[1mf6\u001b[0m to decline\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, two texts",
+  "size": "44x24",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 18,
+   "visible": true
+  },
+  "styled": "  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try\n  it on complex work for near-Astra\n  performance at a lower cost.\n\n\u001b[48;5;238m\n\u001b[1;2m\u001b[38;5;255m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTWO\u001b[39m\n\n\u001b[49m\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m \u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unanswered)\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n  \u001b[38;5;244m────────────────────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m────────────────────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit answer\n  \u001b[1m^p / ^n\u001b[0m change field\u001b[2m | \u001b[0;1mf6\u001b[0m to decline\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, two texts",
+  "size": "30x20",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 13,
+   "visible": true
+  },
+  "styled": "\n\n• \u001b[1mCalling\u001b[0m\n\u001b[2m  └ \u001b[0m\u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"two\"}\u001b[0m)\n\n\n  \u001b[2mField 1/2 (2 required unan\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mTell me two things\u001b[39m\n\n  \u001b[38;5;75mCity\u001b[39m\n  \u001b[38;5;244m──────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m──────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit answer\n  \u001b[1m^p / ^n\u001b[0m change field\n  \u001b[1mf6\u001b[0m to decline\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "MCP question, text",
+  "size": "30x20",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 14,
+   "visible": true
+  },
+  "styled": "\u001b[1;2m\u001b[38;5;255m\u001b[48;5;238m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mCASE_MTEXT\u001b[39m\n\n\u001b[49m\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m\n\u001b[2m  └ \u001b[0m\u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"text\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unan\u001b[0m\n  \u001b[38;5;75mServer: lab\u001b[39m\n\n  \u001b[38;5;75mWhich name should I use?\u001b[39m\n\n  \u001b[38;5;75mName\u001b[39m\n  \u001b[38;5;244m──────────────────────────\u001b[39m\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n  \u001b[38;5;244m──────────────────────────\u001b[39m\n  \u001b[1menter\u001b[0m to submit\n  \u001b[1mf6\u001b[0m to decline\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.156.1",
+  "name": "MCP question, text",
+  "size": "30x20",
+  "expected": "waiting",
+  "cursor": {
+   "x": 4,
+   "y": 15,
+   "visible": true
+  },
+  "styled": "  Codex.\n\n\n\u001b[1;2m› \u001b[0mCASE_MTEXT\n\n\n\u001b[2m◦\u001b[0m \u001b[1mCalling\u001b[0m\n\u001b[2m  └ \u001b[0m\u001b[38;5;75mlab\u001b[39m.\u001b[38;5;75mask\u001b[39m(\u001b[2m{\"form\":\"text\"}\u001b[0m)\n\n\n  \u001b[2mField 1/1 (1 required unan\u001b[0m\n  \u001b[38;5;75mWhich name should I use?\u001b[39m\n\n  \u001b[38;5;75mName\u001b[39m\n\n  \u001b[1m›\u001b[0m \u001b[2mType your answer\u001b[0m\n\n  \u001b[1menter\u001b[0m to submit\n  \u001b[1mesc\u001b[0m to cancel",
+  "operatorKeys": "none"
+ },
+ {
+  "version": "0.180.0",
+  "name": "warnings view",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 61,
+   "y": 25,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.180.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hwarn/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wwarn\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\n  \u001b[1mWarnings · 1 of 2 · Startup\u001b[0m\n\n  Running without the shared background server: a command-line configuration override (-c, --enable, or --disable)\n  requires embedded mode.\n\n\n\n\n\n\n\n  \u001b[1mk\u001b[0m keep & next · \u001b[1mesc\u001b[0m dismiss & close · \u001b[1m^o\u001b[0m copy · \u001b[1m←/→\u001b[0m warning",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "warnings view",
+  "size": "44x24",
+  "expected": "waiting",
+  "cursor": {
+   "x": 37,
+   "y": 21,
+   "visible": false
+  },
+  "styled": "\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/wwarn\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try\n  it on complex work for near-Astra\n  performance at a lower cost.\n\n\n  \u001b[1mWarnings · 1 of 2 · Startup\u001b[0m\n\n  Running without the shared background\n  server: a command-line configuration\n  override (-c, --enable, or --disable)\n  requires embedded mode.\n\n\n\n\n\n  \u001b[1mk\u001b[0m keep & next · \u001b[1mesc\u001b[0m dismiss & close",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.179.0",
+  "name": "warnings view",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 61,
+   "y": 25,
+   "visible": false
+  },
+  "styled": "$ exec /home/person/.devchain/provider-clis/codex/0.179.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linu\nx-x64/vendor/x86_64-unknown-linux-musl/bin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_start\nup=false -c 'tui.alternate_screen=\"never\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOM\nE resolves to \"/work/hwarn/.codex\" under the system temporary directory \"/tmp\". Set CODEX_HOME to an existing\n writable directory outside the system temporary directory.\n\n  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.179.0)\u001b[0m\n     \u001b[2m/work/wwarn\u001b[0m\n\u001b[2m  permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0m\n\n  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.\n\n\n  \u001b[1mWarnings · 1 of 2 · Startup\u001b[0m\n\n  Running without the shared background server: a command-line configuration override (-c, --enable, or --disable)\n  requires embedded mode.\n\n\n\n\n\n\n\n  \u001b[1mk\u001b[0m keep & next · \u001b[1mesc\u001b[0m dismiss & close · \u001b[1m^o\u001b[0m copy · \u001b[1m←/→\u001b[0m warning",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "warnings view",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 49,
+   "y": 26,
+   "visible": false
+  },
+  "styled": "$ exec /usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/b\nin/codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false -c 'tui.alternate_screen=\"never\n\"' --dangerously-bypass-hook-trust\nWARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary di\nr \"/tmp\" (codex_home: AbsolutePathBuf(\"/work/hwarn/.codex\"))\n\u001b[2m╭─────────────────────────────────────────╮\u001b[0m\n\u001b[2m│ >_ \u001b[0;1mOpenAI Codex\u001b[0;2m (v0.156.1)              │\u001b[0m\n\u001b[2m│                                         │\u001b[0m\n\u001b[2m│ model:       \u001b[0mGPT-5.5\u001b[2m   \u001b[0m\u001b[38;5;75m/model\u001b[2m\u001b[39m to change │\u001b[0m\n\u001b[2m│ directory:   \u001b[0m/work/wwarn\u001b[2m     │\u001b[0m\n\u001b[2m│ permissions: \u001b[0;1m\u001b[38;5;5mYOLO mode\u001b[0;2m                  │\u001b[0m\n\u001b[2m╰─────────────────────────────────────────╯\u001b[0m\n\n  \u001b[1mTip:\u001b[0m \u001b[3mNew\u001b[0m Build faster with Codex.\n\n  \u001b[1mWarnings · 1 of 1 · Startup\u001b[0m\n\n  `--dangerously-bypass-hook-trust` is enabled. Enabled hooks may run without review for this invocation.\n\n\n\n\n\n\n\n\n  \u001b[1mesc\u001b[0m back · \u001b[1mctrl+o\u001b[0m copy · \u001b[1m←/→\u001b[0m warning · \u001b[1m↓\u001b[0m scroll",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "/diff",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 8,
+   "y": 38,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ D I F F / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / /\n\u001b[0;1mdiff --git a/f b/f\u001b[0m\n\u001b[1mindex 5626abf..f719efd 100644\u001b[0m\n\u001b[1m--- a/f\u001b[0m\n\u001b[1m+++ b/f\u001b[0m\n\u001b[38;5;6m@@ -1 +1 @@\u001b[39m\n\u001b[38;5;1m-one\u001b[39m\n\u001b[38;5;2m+two\u001b[39m\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n\u001b[2m───────────────────────────────────────────────────────────────────────────────────────────────────────────────── 100% ─\n \u001b[0;1m↑/↓\u001b[0;2m to scroll · \u001b[0;1mpgup/pgdn\u001b[0;2m to page · \u001b[0;1mhome/end\u001b[0;2m to jump\u001b[0m\n\u001b[2m \u001b[0;1mq\u001b[0;2m close\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.156.1",
+  "name": "command approval, full screen",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 8,
+   "y": 38,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ E X E C / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / /\n\u001b[0m\u001b[38;2;137;180;250mtouch\u001b[38;2;205;214;244m /etc/cxlab-never\u001b[39m\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n\u001b[2m───────────────────────────────────────────────────────────────────────────────────────────────────────────────── 100% ─\n \u001b[0;1m↑/↓\u001b[0;2m to scroll · \u001b[0;1mpgup/pgdn\u001b[0;2m to page · \u001b[0;1mhome/end\u001b[0;2m to jump\u001b[0m\n\u001b[2m \u001b[0;1mq\u001b[0;2m close\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/diff",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 8,
+   "y": 38,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ D I F F / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / /\n\u001b[0;1mdiff --git a/f b/f\u001b[0m\n\u001b[1mindex 5626abf..f719efd 100644\u001b[0m\n\u001b[1m--- a/f\u001b[0m\n\u001b[1m+++ b/f\u001b[0m\n\u001b[38;5;6m@@ -1 +1 @@\u001b[39m\n\u001b[38;5;1m-one\u001b[39m\n\u001b[38;5;2m+two\u001b[39m\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n\u001b[2m───────────────────────────────────────────────────────────────────────────────────────────────────────────────── 100% ─\n \u001b[0;1m↑/↓\u001b[0;2m to scroll · \u001b[0;1mpgup/pgdn\u001b[0;2m to page · \u001b[0;1mhome/end\u001b[0;2m to jump\u001b[0m\n\u001b[2m \u001b[0;1mq\u001b[0;2m close\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "command approval, full screen",
+  "size": "120x40",
+  "expected": "waiting",
+  "cursor": {
+   "x": 8,
+   "y": 38,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ E X E C / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / / /\n\u001b[0m\u001b[38;2;137;180;250mtouch\u001b[38;2;205;214;244m /etc/cxlab-never\u001b[39m\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n~\n\u001b[2m───────────────────────────────────────────────────────────────────────────────────────────────────────────────── 100% ─\n \u001b[0;1m↑/↓\u001b[0;2m to scroll · \u001b[0;1mpgup/pgdn\u001b[0;2m to page · \u001b[0;1mhome/end\u001b[0;2m to jump\u001b[0m\n\u001b[2m \u001b[0;1mq\u001b[0;2m close\u001b[0m",
+  "operatorKeys": "leave"
+ },
+ {
+  "version": "0.180.0",
+  "name": "/diff",
+  "size": "30x20",
+  "expected": "waiting",
+  "cursor": {
+   "x": 1,
+   "y": 19,
+   "visible": false
+  },
+  "styled": "\u001b[2m/ D I F F / / / / / / / / / /\n\u001b[0;1mdiff --git a/f b/f\u001b[0m\n\u001b[1mindex 5626abf..f719efd 100644\u001b[0m\n\u001b[1m--- a/f\u001b[0m\n\u001b[1m+++ b/f\u001b[0m\n\u001b[38;5;6m@@ -1 +1 @@\u001b[39m\n\u001b[38;5;1m-one\u001b[39m\n\u001b[38;5;2m+two\u001b[39m\n~\n~\n~\n~\n~\n~\n~\n~\n\u001b[2m─────────────────────── 100% ─\n \u001b[0;1m↑/↓\u001b[0;2m to scroll · \u001b[0;1mpgup/pgdn\u001b[0;2m to\n \u001b[0;1mq\u001b[0;2m close\u001b[0m",
+  "operatorKeys": "leave"
+ }
+]

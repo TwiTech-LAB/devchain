@@ -8,7 +8,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { discovery, freePort, legacyToolList, modernToolList, startRelay } from './relay.fixture.mjs';
+import {
+  discovery,
+  freePort,
+  legacyToolList,
+  modernToolList,
+  startRelay,
+} from './relay.fixture.mjs';
 
 const binary = fileURLToPath(new URL('../dist/helper.mjs', import.meta.url));
 const testOptions = { timeout: 20_000 };
@@ -658,3 +664,55 @@ test(
     );
   },
 );
+
+test('serve-http holds at most three waiting change reads', testOptions, async (t) => {
+  const home = await homeDirectory(t);
+  const relay = await startRelay(t);
+  await enroll(t, home, relay);
+  const { port } = await serveHttp(t, home, relay);
+  const held = new Map();
+  const forwarded = new Map();
+  let arrived;
+  relay.onCall = async ({ plaintext, complete }) => {
+    const { id, params } = plaintext.body;
+    const waitMs = params.arguments.query?.waitMs;
+    forwarded.set(id, waitMs);
+    if (waitMs) {
+      const { promise, resolve } = Promise.withResolvers();
+      held.set(id, resolve);
+      arrived();
+      await promise;
+    }
+    return complete();
+  };
+  const changes = (id) =>
+    post(port, {
+      headers: legacy,
+      body: read(id, {
+        arguments: { operation: 'projects.get-changes', query: { waitMs: 20_000 } },
+      }),
+    });
+  /** Resolves once the relay holds the read; the answer stays wrapped so it is not awaited. */
+  const hold = async (id) => {
+    const reached = new Promise((resolve) => (arrived = resolve));
+    const reply = changes(id);
+    await reached;
+    return { reply };
+  };
+
+  const waiting = [await hold(1), await hold(2), await hold(3)];
+  assert.equal((await changes(4)).status, 200);
+  assert.equal((await post(port, { headers: legacy, body: write(5) })).status, 200);
+  assert.deepEqual(
+    [1, 2, 3, 4].map((id) => forwarded.get(id)),
+    [20_000, 20_000, 20_000, 0],
+  );
+
+  // An answered wait gives its place to the next one.
+  held.get(1)();
+  assert.equal((await waiting[0].reply).status, 200);
+  waiting.push(await hold(6));
+  assert.equal(forwarded.get(6), 20_000);
+  for (const release of held.values()) release();
+  await Promise.all(waiting.map(({ reply }) => reply));
+});

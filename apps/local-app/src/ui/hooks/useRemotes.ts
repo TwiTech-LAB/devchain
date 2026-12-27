@@ -61,6 +61,7 @@ export function useRemotes() {
                     ...remote,
                     online: state.online ?? remote.online,
                     apiKeyRejected: state.apiKeyRejected ?? remote.apiKeyRejected,
+                    apiKeyUnreadable: state.apiKeyUnreadable ?? remote.apiKeyUnreadable,
                     version: state.version ?? remote.version,
                     versionMatches: state.versionMatches ?? remote.versionMatches,
                     uid: 'uid' in state ? (state.uid ?? null) : remote.uid,
@@ -169,6 +170,8 @@ export function useRemotes() {
   return {
     remotes: remotesQuery.data ?? [],
     remotesLoading: remotesQuery.isLoading,
+    // As `bindingsLoaded`: false until the first answer, also after an error.
+    remotesLoaded: remotesQuery.data !== undefined,
     bindings: bindingsQuery.data ?? [],
     bindingsLoading: bindingsQuery.isLoading,
     // A failed background poll keeps the last data, so it stays loaded; before any data it is not.

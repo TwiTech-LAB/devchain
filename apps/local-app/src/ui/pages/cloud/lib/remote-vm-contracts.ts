@@ -2,6 +2,8 @@ import type {
   OpencodeLoginDto,
   PerProviderIdImportResult,
   ProviderAuthEntryDto,
+  ProviderAuthListItem,
+  UnsavedLogin,
 } from '@/modules/provider-auth/provider-auth.dto';
 import type { ProviderAuthGeneration } from '@/modules/provider-auth/provider-auth-generator.service';
 import type { ForceSyncSource } from '@/modules/remotes/operations/remote-operation.dto';
@@ -10,6 +12,7 @@ import type { DockerCopyBackRequest } from '@/modules/remotes/docker/docker-copy
 import type { ConnectProxmoxResult } from '@/modules/vm-providers/vm-providers.service';
 import type { SharedVmOccupancy } from '@/modules/remotes/dtos/shared-vm.dto';
 export type { SharedVmGuardContext, SharedVmOccupancy } from '@/modules/remotes/dtos/shared-vm.dto';
+export type { PhonesBeforeReset } from '@/modules/remotes/dtos/phones-before-reset.dto';
 export type { SharedVmNotifyResult } from '@/modules/remotes/host/shared-vm.contract';
 
 export interface SharedVmForceRequest {
@@ -54,6 +57,8 @@ export interface RemoteOperationDto {
     error: { message: string; code: string | null } | null;
   }[];
   details: Record<string, unknown>;
+  /** The server's word on whether a Cancel would be accepted; absent means no. */
+  cancellable?: boolean;
   /** Complete child rows for a batch, including those outside recent history. */
   children?: RemoteOperationDto[];
   createdAt: string;
@@ -123,7 +128,7 @@ export type OperationAction =
   | { action: 'updateLogins'; remoteId: string; body: UpdateLoginsRequestBody }
   | { action: 'claim'; body: ClaimRequestBody }
   | ({ action: 'retry'; operationId: string } & RetryOperationRequest)
-  | { action: 'cancel'; operationId: string };
+  | { action: 'cancel'; operationId: string; ssh?: SshCredentials };
 
 export interface VmProviderConnectionView {
   id: string;
@@ -223,17 +228,21 @@ export interface ForceSyncRequest {
 }
 
 export interface RetryOperationRequest {
-  vm?: SharedVmForceRequest;
+  vm?:
+    | SharedVmForceRequest
+    | { confirmedUnsavedLogins: UnsavedLogin[] }
+    | { saveAsNewLogins: UnsavedLogin[] };
   providerAuth?: Record<string, string>;
   ssh?: SshCredentials;
 }
 
 /** Vault metadata only; the server never sends payloads or ciphertext. */
-export type ProviderAuthEntryItem = ProviderAuthEntryDto;
+export type ProviderAuthEntryItem = ProviderAuthEntryDto &
+  Partial<Pick<ProviderAuthListItem, 'savedFrom'>>;
 
 export interface ProviderAuthReleaseView {
   entry: ProviderAuthEntryItem;
-  pullStatus: 'pulled' | 'offline' | 'not-needed';
+  pullStatus: 'pulled' | 'offline' | 'not-needed' | 'not-saved' | 'no-login';
 }
 
 export type ImportResult = PerProviderIdImportResult;

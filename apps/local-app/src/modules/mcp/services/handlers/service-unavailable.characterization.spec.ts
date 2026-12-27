@@ -3,6 +3,7 @@ import { handleGetAgentByName } from './agent-tools';
 import type { McpResponse } from '../../dtos/mcp.dto';
 import { missingSessionResolver } from '../utils/session-context-helpers';
 import { createNullAdapter } from './null-adapter';
+import type { EpicsService } from '../../../epics/services/epics.service';
 import type { TeamsService } from '../../../teams/services/teams.service';
 import type { SettingsService } from '../../../settings/services/settings.service';
 import type { AgentMessageDeliveryService } from '../../../agent-message-delivery/agent-message-delivery.service';
@@ -74,6 +75,7 @@ function storageWithAgent(): Record<string, jest.Mock> {
 function createNullChatContext(overrides: Partial<ChatToolContext> = {}): ChatToolContext {
   return {
     storage: createNullAdapter('StorageService'),
+    epicsService: createNullAdapter<EpicsService>('EpicsService'),
     teamsService: createNullAdapter<TeamsService>('TeamsService'),
     agentMessageDelivery: createNullAdapter<AgentMessageDeliveryService>(
       'AgentMessageDeliveryService',

@@ -16,6 +16,7 @@ import type {
   AgentProfileStorage,
   AgentStorage,
   EpicStorage,
+  GateEventStorage,
   GuestStorage,
   IntegrationStorage,
   ProfileProviderConfigStorage,
@@ -27,6 +28,7 @@ import type {
   SessionStorage,
   StatusStorage,
   TrackStorage,
+  WorkEventStorage,
   WorktreeStorage,
 } from '../../storage/interfaces/storage.interface';
 import type { TeamsService } from '../../teams/services/teams.service';
@@ -53,6 +55,8 @@ export interface McpBindingRuntime {
   readonly storage: AgentProfileStorage &
     AgentStorage &
     EpicStorage &
+    GateEventStorage &
+    Pick<WorkEventStorage, 'listRemediationCreations'> &
     GuestStorage &
     Pick<IntegrationStorage, 'listExternalTaskLinksForEpic'> &
     ProfileProviderConfigStorage &

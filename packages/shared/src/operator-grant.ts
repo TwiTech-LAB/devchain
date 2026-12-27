@@ -78,6 +78,7 @@ export const OperatorScopedContextSchema = z
     homeInstanceId: operatorId,
     connectionTag: operatorId,
     permission: OperatorPermissionSchema,
+    routineAnswers: z.literal(true).optional(),
     policy: OperatorGrantPolicySchema.refine((policy) => !isOperatorGrantSuspended(policy)),
   })
   .strict();

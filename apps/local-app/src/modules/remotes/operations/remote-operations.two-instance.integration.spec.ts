@@ -5,6 +5,7 @@
  * directory, which only booted apps exercise.
  */
 import { BUILT_IN_SKILL_SOURCE_NAMES } from '../../../common/constants/built-in-skill-sources';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
 import { homedir } from 'node:os';
 import type Database from 'better-sqlite3';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -25,6 +26,8 @@ import type {
   RemoteOperation,
   UpdateRemoteOperation,
 } from '../../storage/models/domain.models';
+import { SettingsService } from '../../settings/services/settings.service';
+import { readSettingValue } from '../../settings/local/project-settings-slices';
 import { ProjectFreezeService } from '../host/project-freeze.service';
 import { TerminalActivityService } from '../../terminal/services/terminal-activity.service';
 import {
@@ -36,7 +39,9 @@ import {
 import { RemoteLiveSyncService } from '../sync/remote-live-sync.service';
 import { FileSyncService } from '../../file-sync/file-sync.service';
 import type { FakeFileSyncService } from '../../file-sync/testing/fake-file-sync.service';
+import { hostRoutes } from '../contract/host-routes';
 import { AttachOperation } from './attach.operation';
+import { DetachOperation } from './detach.operation';
 import { FileSyncHandoff } from './file-sync-handoff';
 import { RemoteHostClient } from './remote-host.client';
 
@@ -133,6 +138,66 @@ describe('remote operations between two instances', () => {
 
   const hostHasProject = (projectId: string) =>
     Boolean(instances.host.sqlite.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId));
+
+  /** Connects a project with a Git folder; `layout` reads its folders on both instances. */
+  async function connectWithGit(projectId: string) {
+    replicaSeeder(home().sqlite).seedProject(projectId);
+    fileSyncOf(home()).gitProjects.add(projectId);
+    const attach = await startOperation('attach', { projectId });
+    await waitForState(attach.id, 'done');
+    const layout = () =>
+      [home(), instances.host].map((instance) =>
+        [`code:${projectId}`, `git:${projectId}`].map((id) => {
+          const folder = fileSyncOf(instance).folders.get(id);
+          return folder && { type: folder.type, paused: folder.paused };
+        }),
+      );
+    return { layout, connected: layout() };
+  }
+
+  /**
+   * `running` is true from the start of the project's final sync until its rollback starts. The
+   * upkeep can scan this project before and after that, and other projects at any time.
+   */
+  function watchFinalSync(projectId: string) {
+    const watch = { running: false, events: [] as string[] };
+    const handoff = home().app.get(FileSyncHandoff);
+    const final = handoff.final.bind(handoff);
+    jest.spyOn(handoff, 'final').mockImplementation((run, id) => {
+      watch.running = id === projectId;
+      return final(run, id);
+    });
+    const detach = home().app.get(DetachOperation);
+    const rollback = detach.rollback.bind(detach);
+    jest.spyOn(detach, 'rollback').mockImplementation((operation) => {
+      watch.running = false;
+      watch.events.push('rollback started');
+      return rollback(operation);
+    });
+    return watch;
+  }
+
+  /** A cancel during the final sync left the project connected and unlocked on the VM. */
+  function expectGivenBack(
+    projectId: string,
+    cancel: { status: number; body: RemoteOperation },
+    { layout, connected }: Awaited<ReturnType<typeof connectWithGit>>,
+  ): void {
+    expect(cancel).toMatchObject({ status: 200, body: { state: 'cancelled' } });
+    expect(cancel.body.steps.find((step) => step.id === 'file_sync_final')).toMatchObject({
+      state: 'failed',
+      error: { message: 'The Disconnect was cancelled.' },
+    });
+    expect(cancel.body.details).not.toHaveProperty('cancelError');
+    expect(layout()).toEqual(connected);
+    expect(connected.flat().every((folder) => folder?.paused === false)).toBe(true);
+    expect(bindingRow(projectId)?.state).toBe('remote');
+    expect(hostHasProject(projectId)).toBe(true);
+    expect(
+      instances.host.sqlite.prepare('SELECT frozen_at FROM projects WHERE id = ?').get(projectId),
+    ).toEqual({ frozen_at: null });
+    expect(home().app.get(RemoteLiveSyncService).isRunning(projectId)).toBe(true);
+  }
 
   const readPresetMap = (sqlite: Database.Database) =>
     (
@@ -241,6 +306,10 @@ describe('remote operations between two instances', () => {
     await instances?.close();
   }, 30_000);
 
+  const routineAnswers = (enabled: boolean) =>
+    api(home(), 'PUT', '/api/operator-mcp/routine-answers', { projectId: 'A', enabled });
+  const routineEnabled = () => home().app.get(SettingsService).isOperatorRoutineAnswersEnabled('A');
+
   describe('attach then detach', () => {
     it('refuses attach when the preset map is unreadable and leaves the host unchanged', async () => {
       const homeSqlite = home().sqlite;
@@ -277,6 +346,7 @@ describe('remote operations between two instances', () => {
       );
       expect(runtime.homePath).toBe(homedir());
 
+      expect((await routineAnswers(false)).status).toBe(200);
       const started = await startOperation('attach', { projectId: 'A' });
       const done = await waitForState(started.id, 'done');
 
@@ -312,6 +382,14 @@ describe('remote operations between two instances', () => {
         ),
       ).toBe(true);
 
+      // Only Home owns the switch even while the VM holds all project writes.
+      expect(routineEnabled()).toBe(false);
+      expect(
+        readSettingValue(instances.host.sqlite, 'operatorMcp.routineAnswersOff'),
+      ).toBeUndefined();
+      expect((await routineAnswers(true)).status).toBe(200);
+      expect(routineEnabled()).toBe(true);
+      expect((await routineAnswers(false)).status).toBe(200);
       const host = instances.host.sqlite;
       expect(host.prepare("SELECT id FROM epics WHERE project_id = 'A' ORDER BY id").all()).toEqual(
         [{ id: 'epic-1' }, { id: 'epic-2' }],
@@ -541,6 +619,7 @@ describe('remote operations between two instances', () => {
       const started = await startOperation('detach', { projectId: 'A' });
       const done = await waitForState(started.id, 'done');
 
+      expect(routineEnabled()).toBe(false);
       expect(done.steps.every((step) => step.state === 'done')).toBe(true);
       expect(home().sqlite.prepare("SELECT title FROM epics WHERE id = 'epic-2'").get()).toEqual({
         title: 'Edited on host',
@@ -785,6 +864,122 @@ describe('remote operations between two instances', () => {
     expect(home().app.get(ProjectFreezeService).isFrozen('M')).toBe(false);
   }, 30_000);
 
+  // The runner, the handoff and the rollback share the operation row and both sides' folders, so
+  // only the booted apps show that the rollback completes after a cancel ends the waits.
+  it('cancels a Disconnect while both folders wait in the final sync, and gives the project back', async () => {
+    const project = await connectWithGit('N');
+    for (const id of ['code:N', 'git:N'])
+      fileSyncOf(home()).need.set(id, { needItems: 1, needBytes: 64 });
+    const wait = jest.spyOn(fileSyncOf(home()), 'waitForComplete');
+    const changes = [home(), instances.host].flatMap((instance) => [
+      jest.spyOn(fileSyncOf(instance), 'removeFolder'),
+      jest.spyOn(fileSyncOf(instance), 'revertLocalChanges'),
+    ]);
+
+    const started = await startOperation('detach', { projectId: 'N' });
+    await waitForValue(async () => (wait.mock.calls.length === 2 ? true : null), 15_000);
+    const cancel = await api(home(), 'POST', `/api/remotes/operations/${started.id}/cancel`);
+
+    expectGivenBack('N', cancel, project);
+    for (const change of changes) expect(change).not.toHaveBeenCalled();
+  }, 30_000);
+
+  // The HTTP client reports each real request, so this covers the path from the caller to it.
+  it('waits longer than 300 s only for the VM scans of a Disconnect, not of the upkeep', async () => {
+    const scans: { folder: string; headersTimeout?: number }[] = [];
+    const record = (message: unknown) => {
+      const { request } = message as { request: { path: string; headersTimeout?: number } };
+      const folder = /\/folders\/(\w+)%3AQ\/scan/.exec(request.path)?.[1];
+      if (folder) scans.push({ folder, headersTimeout: request.headersTimeout });
+    };
+    subscribe('undici:request:create', record);
+    try {
+      await connectWithGit('Q');
+      // After the Connect, the upkeep scans the VM Git folder.
+      await waitForValue(async () => scans.length > 0, 15_000);
+      expect(scans.splice(0)).toEqual([{ folder: 'git', headersTimeout: undefined }]);
+
+      const detach = await startOperation('detach', { projectId: 'Q' });
+      await waitForState(detach.id, 'done');
+      const longWait = hostRoutes.syncScan.timeoutMs + 60_000;
+      expect(scans.sort((a, b) => a.folder.localeCompare(b.folder))).toEqual([
+        { folder: 'code', headersTimeout: longWait },
+        { folder: 'git', headersTimeout: longWait },
+      ]);
+    } finally {
+      unsubscribe('undici:request:create', record);
+    }
+  }, 30_000);
+
+  // Only the VM's real host routes show which scan holds the Git queue that the rollback needs.
+  it('cancels a Disconnect during both VM scans: the rollback waits for the Git scan only', async () => {
+    const project = await connectWithGit('O');
+    const finalSync = watchFinalSync('O');
+    const vm = fileSyncOf(instances.host);
+    const answer = new Map<string, () => void>();
+    const rescan = vm.rescan.bind(vm);
+    jest.spyOn(vm, 'rescan').mockImplementation(async (id) => {
+      if (finalSync.running && id.endsWith(':O')) {
+        await new Promise<void>((resolve) => answer.set(id, resolve));
+        finalSync.events.push(`${id} scan ended`);
+      }
+      return rescan(id);
+    });
+    const interrupt = jest.spyOn(home().app.get(FileSyncHandoff), 'interrupt');
+
+    try {
+      const started = await startOperation('detach', { projectId: 'O' });
+      await waitForValue(async () => answer.size === 2, 15_000);
+      const cancelling = api(home(), 'POST', `/api/remotes/operations/${started.id}/cancel`);
+      await waitForValue(async () => interrupt.mock.calls.length > 0, 10_000);
+      // Time for a rollback that does not wait to start before the scan ends.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      answer.get('git:O')!();
+      const cancel = await cancelling;
+
+      expect(finalSync.events).toEqual(['git:O scan ended', 'rollback started']);
+      expectGivenBack('O', cancel, project);
+    } finally {
+      for (const end of answer.values()) end();
+    }
+  }, 30_000);
+
+  // Only the booted apps show both the scans that the step requests and the finished rollback.
+  it('starts no VM scan when a Disconnect is cancelled while the VM unpauses its folders', async () => {
+    const project = await connectWithGit('P');
+    const finalSync = watchFinalSync('P');
+    const vm = fileSyncOf(instances.host);
+    const update = vm.updateFolder.bind(vm);
+    let answer: (() => void) | undefined;
+    jest.spyOn(vm, 'updateFolder').mockImplementation(async (id, patch) => {
+      if (finalSync.running && id === 'git:P' && patch.paused === false)
+        await new Promise<void>((resolve) => (answer = resolve));
+      return update(id, patch);
+    });
+    // Recorded at home, because a scan requested before the rollback can reach the VM after it.
+    const client = home().app.get(RemoteHostClient);
+    const syncScan = client.syncScan.bind(client);
+    jest.spyOn(client, 'syncScan').mockImplementation((remoteId, id, ...options) => {
+      if (finalSync.running && id.endsWith(':P')) finalSync.events.push(`${id} scan started`);
+      return syncScan(remoteId, id, ...options);
+    });
+    const interrupt = jest.spyOn(home().app.get(FileSyncHandoff), 'interrupt');
+
+    try {
+      const started = await startOperation('detach', { projectId: 'P' });
+      await waitForValue(async () => answer !== undefined, 15_000);
+      const cancelling = api(home(), 'POST', `/api/remotes/operations/${started.id}/cancel`);
+      await waitForValue(async () => interrupt.mock.calls.length > 0, 10_000);
+      answer!();
+      const cancel = await cancelling;
+
+      expect(finalSync.events).toEqual(['rollback started']);
+      expectGivenBack('P', cancel, project);
+    } finally {
+      answer?.();
+    }
+  }, 30_000);
+
   it('cancelling a detach after its file flip makes the remote the file writer again', async () => {
     const attach = await startOperation('attach', { projectId: 'K' });
     await waitForState(attach.id, 'done');
@@ -994,6 +1189,7 @@ describe('remote operations between two instances', () => {
   });
 
   it('forced detach with the host stopped replaces the refused detach, unbinds, thaws home and records the mirror age', async () => {
+    expect((await routineAnswers(false)).status).toBe(200);
     const attach = await startOperation('attach', { projectId: 'A' });
     await waitForState(attach.id, 'done');
     // What home's Syncthing last knew it still needed from the host.
@@ -1030,6 +1226,7 @@ describe('remote operations between two instances', () => {
       materialize_tracks: 'done',
       thaw_lanes: 'done',
     });
+    expect(routineEnabled()).toBe(false);
     expect(done.details.forcedLoss).toEqual({
       hostCursor: expect.any(String),
       mirrorAgeMs: expect.any(Number),

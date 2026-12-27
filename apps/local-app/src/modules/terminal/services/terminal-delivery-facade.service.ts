@@ -29,19 +29,17 @@ export class TerminalDeliveryFacade {
     options?: TerminalDeliveryOptions,
   ): Promise<TerminalDeliveryResult> {
     try {
-      await this.terminalIO.deliverImmediate(sessionRef, message, {
+      const { confirmed } = await this.terminalIO.deliverImmediate(sessionRef, message, {
         ...options,
         humanPrompt: false,
         submitKeys: options?.submitKeys ?? ['Enter'],
         confirm: options?.confirm ?? false,
       });
-      return { delivered: true };
+      return confirmed
+        ? { delivered: true }
+        : { delivered: false, error: 'Part of the message may have reached the terminal.' };
     } catch (error) {
       return { delivered: false, error: error instanceof Error ? error.message : String(error) };
     }
-  }
-
-  async sessionExists(sessionRef: TerminalSessionRef): Promise<boolean> {
-    return this.terminalIO.sessionExists(sessionRef);
   }
 }

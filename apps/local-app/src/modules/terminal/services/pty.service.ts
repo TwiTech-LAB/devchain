@@ -5,9 +5,11 @@ import { TerminalActivityService } from './terminal-activity.service';
 import { SettingsService } from '../../settings/services/settings.service';
 import { SessionTerminalRuntimeService } from '../../session-terminal-runtime/session-terminal-runtime.service';
 import { stripAlternateScreenSequences } from '../utils/ansi-sanitizer';
-import { normalizeLineEndings } from '../utils/normalize-line-endings';
 import { MetricsService } from '../../metrics/services/metrics.service';
 import type { PtyStats } from '../../metrics/types/metrics.types';
+import { ProcessExecutor } from './process-executor/process-executor.port';
+import { keepScrolledLines } from './terminal-io/lifecycle';
+import type { ClientOutputs } from './terminal-io/types';
 import type { Dimensions } from './terminal-session/terminal-session';
 
 const logger = createLogger('PtyService');
@@ -15,17 +17,49 @@ const logger = createLogger('PtyService');
 /** Activity suppression window after startStreaming/resize to ignore spurious output (ms) */
 const ACTIVITY_SUPPRESSION_MS = 750;
 
-type PtyOutputHandler = (sessionId: string, data: string) => void;
+/** More output than this during one capture is no longer in the replay buffer either. */
+const MAX_OUTPUT_POSITIONS = 100;
+
+/** Returns the sequence of this output. */
+type PtyOutputHandler = (sessionId: string, data: string) => number;
+type PtyExitHandler = (sessionId: string) => void;
+
+/** A place in the output stream of one PTY: the bytes up to it, and the sequence of the last frame. */
+export interface OutputPosition {
+  readonly bytes: number;
+  readonly sequence: number;
+}
+
+/** The position directly before a tmux command, and the process of the PTY that counted it. */
+export interface OutputStart extends OutputPosition {
+  readonly pid?: number;
+}
+
+/**
+ * The sequence of the last output that a capture shows, or why there is none:
+ * - `unknown`: tmux dropped output, and nobody knows how much. A tmux call without output during it
+ *   shows it again.
+ * - `not_clear`: the count is known, but no chunk ends there. Only a new capture helps.
+ */
+export type CapturePlace = number | 'unknown' | 'not_clear';
 
 interface PtySession {
   sessionId: string;
   tmuxSessionName: string;
   ptyProcess: pty.IPty;
-  needsLfNormalize: boolean;
   /** Resolved once at startStreaming: full-screen TUI provider → skip the alt-screen strip. */
   usesAlternateScreen: boolean;
   loggedPath?: boolean;
   redraw?: symbol;
+  receivedBytes: number;
+  /** The end of each recent output chunk. */
+  positions: OutputPosition[];
+  discarded: number;
+  /**
+   * How many of the bytes that tmux counted for this client never came: tmux drops its queue when
+   * the client reads too slowly. Undefined: not known since the last drop.
+   */
+  dropped?: number;
 }
 
 /**
@@ -36,13 +70,17 @@ interface PtySession {
 @Injectable()
 export class PtyService implements OnModuleDestroy, OnModuleInit {
   private activeSessions: Map<string, PtySession> = new Map();
+  /** Starts that wait for tmux before they attach. A stop removes its entry. */
+  private readonly startingSessions = new Map<string, Promise<void>>();
   private outputHandler?: PtyOutputHandler;
+  private exitHandler?: PtyExitHandler;
 
   constructor(
     private readonly terminalActivity: TerminalActivityService,
     private readonly settingsService: SettingsService,
     private readonly sessionTerminalRuntime: SessionTerminalRuntimeService,
     private readonly metricsService: MetricsService,
+    private readonly executor: ProcessExecutor,
   ) {
     let engine = 'xterm';
     try {
@@ -67,7 +105,16 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
     this.outputHandler = handler;
   }
 
+  /** The handler runs only when a current PTY ends by itself, not when it is stopped or replaced. */
+  setExitHandler(handler: PtyExitHandler): void {
+    if (this.exitHandler) {
+      throw new Error('PTY exit handler is already registered');
+    }
+    this.exitHandler = handler;
+  }
+
   onModuleDestroy() {
+    this.startingSessions.clear();
     // Clean up all PTY processes
     for (const session of this.activeSessions.values()) {
       this.stopStreaming(session.sessionId);
@@ -75,8 +122,8 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
   }
 
   /**
-   * Start streaming terminal output from a tmux session
-   * Attaches to the tmux session and pipes output through MarkerParser
+   * Start streaming terminal output from a tmux session. A second call while the first one still
+   * waits joins it. A stop during the wait cancels the start, and the call resolves without a stream.
    */
   async startStreaming(
     sessionId: string,
@@ -92,7 +139,30 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
       logger.warn({ sessionId }, 'PTY session already active');
       return;
     }
+    const pending = this.startingSessions.get(sessionId);
+    if (pending) return pending;
 
+    const start: Promise<void> = keepScrolledLines(this.executor)
+      .catch((error: unknown) => {
+        logger.warn({ sessionId, error }, 'tmux option not set; the scrollback can miss lines');
+      })
+      .then(() => {
+        // Stopped, or stopped and started again.
+        if (this.startingSessions.get(sessionId) !== start) return;
+        this.startingSessions.delete(sessionId);
+        this.attach(sessionId, tmuxSessionName, outputHandler, options);
+      });
+    this.startingSessions.set(sessionId, start);
+    return start;
+  }
+
+  /** Attaches to the tmux session and pipes its output to the handler. */
+  private attach(
+    sessionId: string,
+    tmuxSessionName: string,
+    outputHandler: PtyOutputHandler,
+    options?: { cols?: number; rows?: number },
+  ): void {
     const { cols, rows } = options ?? {};
     const initialCols = cols && Number.isInteger(cols) && cols > 0 ? cols : 80;
     const initialRows = rows && Number.isInteger(rows) && rows > 0 ? rows : 24;
@@ -113,17 +183,18 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
         env: process.env as { [key: string]: string },
       });
 
-      // Store the session. Both per-provider terminal policies are resolved ONCE here
-      // (never per-frame in the onData hot path): LF normalization, and whether this
-      // provider is a full-screen TUI that keeps the alternate screen.
+      // Resolved once per stream, not for each frame.
       const runtimeDescriptor = this.sessionTerminalRuntime.getDescriptor(sessionId);
       const sess: PtySession = {
         sessionId,
         tmuxSessionName,
         ptyProcess,
-        needsLfNormalize: runtimeDescriptor.normalizeLf,
         usesAlternateScreen: runtimeDescriptor.usesAlternateScreen,
         loggedPath: false,
+        receivedBytes: 0,
+        positions: [],
+        discarded: 0,
+        dropped: 0,
       };
       this.activeSessions.set(sessionId, sess);
 
@@ -146,7 +217,6 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
           logger.info(
             {
               sessionId,
-              lfNormalize: sess.needsLfNormalize,
               usesAlternateScreen: sess.usesAlternateScreen,
             },
             sess.usesAlternateScreen
@@ -157,12 +227,13 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
         }
         // Skip the strip for full-screen TUI providers so the combined `?1049;1000h`
         // (alt-screen + mouse-tracking) is preserved; strip for everyone else.
-        let processed = sess.usesAlternateScreen ? data : stripAlternateScreenSequences(data);
-        if (sess.needsLfNormalize) {
-          processed = normalizeLineEndings(processed);
-        }
+        // A line feed stays as it is: tmux uses it to move the cursor down in the same column.
+        const processed = sess.usesAlternateScreen ? data : stripAlternateScreenSequences(data);
         // Broadcast so client xterm also preserves scrollback
-        outputHandler(sessionId, processed);
+        const sequence = outputHandler(sessionId, processed);
+        sess.receivedBytes += Buffer.byteLength(data);
+        sess.positions.push({ bytes: sess.receivedBytes, sequence });
+        if (sess.positions.length > MAX_OUTPUT_POSITIONS) sess.positions.shift();
       });
 
       // Handle PTY exit
@@ -172,6 +243,7 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
         if (this.activeSessions.get(sessionId) !== sess) return;
         this.activeSessions.delete(sessionId);
         this.terminalActivity.clearSession(sessionId);
+        this.exitHandler?.(sessionId);
       });
 
       logger.info({ sessionId, tmuxSessionName }, 'PTY streaming started successfully');
@@ -185,6 +257,7 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
    * Stop streaming for a session
    */
   stopStreaming(sessionId: string): void {
+    if (this.startingSessions.delete(sessionId)) return;
     const session = this.activeSessions.get(sessionId);
     if (!session) {
       logger.warn({ sessionId }, 'No active PTY session to stop');
@@ -229,16 +302,52 @@ export class PtyService implements OnModuleDestroy, OnModuleInit {
   }
 
   /**
-   * Check if a session is actively streaming
+   * Check if a session is actively streaming, or about to: a start that waits for tmux counts, so
+   * that a stop also reaches it. It has no dimensions yet.
    */
   isStreaming(sessionId: string): boolean {
-    return this.activeSessions.has(sessionId);
+    return this.activeSessions.has(sessionId) || this.startingSessions.has(sessionId);
   }
 
   getDimensions(sessionId: string): Dimensions | undefined {
     const process = this.activeSessions.get(sessionId)?.ptyProcess;
     if (!process) return;
     return { cols: process.cols, rows: process.rows };
+  }
+
+  /** Bytes received from tmux since this PTY attached, and its process. */
+  getReceivedOutput(sessionId: string): { bytes: number; pid?: number } {
+    const session = this.activeSessions.get(sessionId);
+    return { bytes: session?.receivedBytes ?? 0, pid: session?.ptyProcess.pid };
+  }
+
+  /**
+   * tmux counts the bytes that it queues for each client, so the count from the capture call is the
+   * exact place in this stream. A place inside a chunk means that tmux was in the middle of its
+   * output, and the cursor of its client was not at the cursor of the pane.
+   */
+  findCaptureSequence(sessionId: string, clients: ClientOutputs, start: OutputStart): CapturePlace {
+    const session = this.activeSessions.get(sessionId);
+    const client = session && clients.get(session.ptyProcess.pid);
+    // Without the counters, repeat the output since the start: it can show twice, but none is lost.
+    if (!client) return start.sequence;
+    // A new PTY counts from zero, so its bytes say nothing about the start.
+    if (session.ptyProcess.pid !== start.pid) return 'not_clear';
+
+    // Counters from before the last drop, read by an earlier call.
+    if (client.discarded < session.discarded) return 'not_clear';
+    if (client.discarded > session.discarded) {
+      session.discarded = client.discarded;
+      session.dropped = undefined;
+    }
+    // No output came during the command, so both counts are for the same place. This also corrects a
+    // known number: Node makes three bytes from one byte of invalid UTF-8.
+    if (session.receivedBytes === start.bytes) session.dropped = client.written - start.bytes;
+    if (session.dropped === undefined) return 'unknown';
+
+    const place = client.written - session.dropped;
+    const later = session.positions.filter(({ bytes }) => bytes > start.bytes);
+    return [start, ...later].find(({ bytes }) => bytes === place)?.sequence ?? 'not_clear';
   }
 
   cancelRedraw(sessionId: string): void {

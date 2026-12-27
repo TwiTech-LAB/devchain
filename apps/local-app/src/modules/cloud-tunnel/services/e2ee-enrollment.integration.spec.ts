@@ -13,6 +13,7 @@ import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { E2eeKeypairService } from '../../e2ee/services/e2ee-keypair.service';
 import { E2eeDeviceStoreService } from '../../e2ee/services/e2ee-device-store.service';
+import { E2eeVmLinksStore } from '../../e2ee/services/e2ee-vm-links.store';
 import { E2eeTrustService } from '../../e2ee/services/e2ee-trust.service';
 import { E2eePairingService } from '../../e2ee/services/e2ee-pairing.service';
 import { REALTIME_BROADCASTER } from '../../realtime/ports/realtime-broadcaster.port';
@@ -81,6 +82,8 @@ describe('E2EE enrollment RPC enforcement', () => {
         ),
         E2eeTrustService,
         E2eeDeviceStoreService,
+        E2eeVmLinksStore,
+        { provide: STORAGE_SERVICE, useValue: { listRemoteOperatorLinkRegistrations: () => [] } },
         E2eePairingService,
         { provide: DB_CONNECTION, useValue: drizzle(sqlite) },
         {
@@ -98,7 +101,6 @@ describe('E2EE enrollment RPC enforcement', () => {
         },
         { provide: ProjectWriteGate, useValue: {} },
         ...[
-          STORAGE_SERVICE,
           MobileChatRpcService,
           MobileBoardRpcService,
           MobileTrackRpcService,

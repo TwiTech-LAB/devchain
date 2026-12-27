@@ -68,6 +68,7 @@ const resCtx = (method: string): E2eeContext => ({
 function makeService(deviceLookup?: (kid: string) => unknown, opts?: { e2eeRequired?: boolean }) {
   const keypair = { getOrCreate: jest.fn().mockResolvedValue(pc) };
   const deviceStore = {
+    isUnpaired: () => false,
     get: jest.fn((kid: string) =>
       deviceLookup
         ? deviceLookup(kid)

@@ -7,10 +7,18 @@ import { StorageModule } from '../storage/storage.module';
 import { EventsCoreModule } from '../events/events-core.module';
 import { GitModule } from '../git/git.module';
 import { AgentMessageDeliveryModule } from '../agent-message-delivery/agent-message-delivery.module';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import { TeamsModule } from '../teams/teams.module';
 
 @Module({
-  imports: [StorageModule, EventsCoreModule, GitModule, AgentMessageDeliveryModule, TeamsModule],
+  imports: [
+    StorageModule,
+    EventsCoreModule,
+    GitModule,
+    AgentMessageDeliveryModule,
+    ProjectChangesModule,
+    TeamsModule,
+  ],
   controllers: [ReviewsController],
   providers: [ReviewsService, ReviewSuggestionApplier, ReviewCommentNotifierSubscriber],
   exports: [ReviewsService, ReviewSuggestionApplier],

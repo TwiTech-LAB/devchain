@@ -8,10 +8,12 @@ import {
   type SessionTarget,
   type PinnedPane,
   type CaptureResult,
-  type CursorPosition,
+  type ClientOutputs,
+  type ScreenCapture,
+  type WindowSize,
 } from './types';
 
-const MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
+export const MAX_OUTPUT_BYTES = 5 * 1024 * 1024;
 const MAX_STRICT_OUTPUT_BYTES = 256 * 1024;
 
 export interface CaptureHistoryOptions {
@@ -22,6 +24,8 @@ export interface CaptureHistoryOptions {
    * so a copied selection stays one line. Without it, each wrapped row is a hard line.
    */
   joinWrappedLines?: boolean;
+  /** tmux commands that run directly before the capture, in the same step. Their output comes first. */
+  before?: readonly string[];
 }
 
 export async function captureHistory(
@@ -31,30 +35,32 @@ export async function captureHistory(
   includeEscapes = true,
   options: CaptureHistoryOptions = {},
 ): Promise<CaptureResult> {
-  const start = `-${Math.max(0, Math.floor(lines))}`;
-  const baseArgv = ['tmux', 'capture-pane', '-p', '-S', start, '-t', tmuxPaneTarget(target)];
-  if (options.joinWrappedLines) baseArgv.push('-J');
-  const preferredArgv = includeEscapes ? [...baseArgv, '-e'] : baseArgv;
+  const capture = async (escapes: boolean) => {
+    for (let count = Math.max(0, Math.floor(lines)); ; count = Math.floor(count / 2)) {
+      const argv = ['tmux', ...(options.before ?? []), 'capture-pane', '-p', '-S', `-${count}`];
+      argv.push('-t', tmuxPaneTarget(target));
+      if (options.joinWrappedLines) argv.push('-J');
+      if (escapes) argv.push('-e');
+      const result = await executor.run({
+        argv,
+        mode: 'pipe',
+        signal: options.signal,
+        outputLimits: { maxBytes: MAX_OUTPUT_BYTES },
+      });
+      // The executor keeps the first bytes, so a capture that is too large misses the newest
+      // lines. Ask for less history instead.
+      const retry = result.success && result.truncated && count > 0 && !options.signal?.aborted;
+      if (!retry) return result;
+    }
+  };
 
-  const result = await executor.run({
-    argv: preferredArgv,
-    mode: 'pipe',
-    signal: options.signal,
-    outputLimits: { maxBytes: MAX_OUTPUT_BYTES },
-  });
-
+  const result = await capture(includeEscapes);
   if (result.success) {
     return { ok: !options.signal?.aborted, output: result.stdout ?? '' };
   }
 
   if (includeEscapes && /unknown option|invalid option/i.test(result.stderr)) {
-    const fallback = await executor.run({
-      argv: baseArgv,
-      mode: 'pipe',
-      signal: options.signal,
-      outputLimits: { maxBytes: MAX_OUTPUT_BYTES },
-    });
-
+    const fallback = await capture(false);
     return { ok: fallback.success, output: fallback.stdout ?? '', error: fallback.stderr };
   }
 
@@ -81,27 +87,75 @@ export async function captureStrict(
   return { ok: false, output: '', error: result.stderr };
 }
 
-export async function getCursorPosition(
+function listClientOutputs(target: SessionTarget): string[] {
+  const format = '#{client_pid} #{client_written} #{client_discarded}';
+  return ['list-clients', '-t', `=${target.name}`, '-F', format];
+}
+
+function parseClientOutputs(lines: string): ClientOutputs {
+  return new Map(
+    [...lines.matchAll(/^(\d+) (\d+) (\d+)$/gm)].map(([, pid, written, discarded]) => [
+      Number(pid),
+      { written: Number(written), discarded: Number(discarded) },
+    ]),
+  );
+}
+
+export async function getClientOutputs(
   executor: ProcessExecutor,
   target: SessionTarget,
-): Promise<CursorPosition | null> {
+): Promise<ClientOutputs> {
   const result = await executor.run({
-    argv: ['tmux', 'display-message', '-p', '-t', `=${target.name}:`, '#{cursor_x} #{cursor_y}'],
+    argv: ['tmux', ...listClientOutputs(target)],
     mode: 'pipe',
   });
+  return parseClientOutputs(result.success ? result.stdout : '');
+}
 
+/**
+ * The screen with its history, the cursor, and the output counters of the attached clients. Read
+ * them in one tmux call: a redraw between two calls makes them belong to different screens.
+ */
+export async function captureScreen(
+  executor: ProcessExecutor,
+  target: SessionTarget,
+  lines: number,
+): Promise<ScreenCapture | null> {
+  const cursor = ['display-message', '-p', '-t', tmuxPaneTarget(target)];
+  cursor.push('cursor #{cursor_x} #{cursor_y}');
+  const result = await captureHistory(executor, target, lines, true, {
+    joinWrappedLines: true,
+    before: [...listClientOutputs(target), ';', ...cursor, ';'],
+  });
+  const header = result.ok && /^([\d \n]*)cursor (\d+) (\d+)\n/.exec(result.output);
+  if (!header) return null;
+
+  return {
+    output: result.output.slice(header[0].length),
+    cursor: { x: Number(header[2]), y: Number(header[3]) },
+    clients: parseClientOutputs(header[1]),
+  };
+}
+
+export async function getWindowSize(
+  executor: ProcessExecutor,
+  target: SessionTarget,
+): Promise<WindowSize | null> {
+  const result = await executor.run({
+    argv: [
+      'tmux',
+      'display-message',
+      '-p',
+      '-t',
+      `=${target.name}:`,
+      '#{window_width} #{window_height}',
+    ],
+    mode: 'pipe',
+  });
   if (!result.success) return null;
 
-  const parts = (result.stdout ?? '').trim().split(/\s+/);
-  if (parts.length >= 2) {
-    const x = parseInt(parts[0], 10);
-    const y = parseInt(parts[1], 10);
-    if (Number.isFinite(x) && Number.isFinite(y)) {
-      return { x, y };
-    }
-  }
-
-  return null;
+  const size = /^([1-9]\d*) ([1-9]\d*)$/.exec((result.stdout ?? '').trim());
+  return size && { cols: Number(size[1]), rows: Number(size[2]) };
 }
 
 export async function composerSnapshot(

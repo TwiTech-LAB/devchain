@@ -61,6 +61,7 @@ describe('CloudTunnelModule', () => {
     if (previousPolicy === undefined) delete process.env.E2EE_REQUIRED;
     else process.env.E2EE_REQUIRED = previousPolicy;
     jest.useRealTimers();
+    jest.restoreAllMocks();
   });
 
   async function resolveModule(): Promise<TestingModule> {
@@ -204,7 +205,14 @@ describe('CloudTunnelModule', () => {
       data: Buffer,
     ) => void;
 
-    onMessage(Buffer.from(JSON.stringify({ type: 'challenge', nonce: 'nonce', ts: 'ts' })));
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(JSON.stringify({ relay_token: 'relay-token' })));
+    onMessage(
+      Buffer.from(
+        JSON.stringify({ type: 'challenge', nonce: 'nonce', ts: 'ts', relayAuth: { v: 1 } }),
+      ),
+    );
     await jest.advanceTimersByTimeAsync(0);
 
     const attest = JSON.parse(socket.send.mock.calls[0][0]);

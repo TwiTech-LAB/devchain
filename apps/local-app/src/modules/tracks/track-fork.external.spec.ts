@@ -128,9 +128,10 @@ exec /bin/sh -i
     terminal.typeCommand.mockImplementation(async ({ name }, argv) =>
       send(name, argv.map(quoteShellArg).join(' ')),
     );
-    terminal.sessionExists.mockImplementation(
-      async ({ name }) =>
-        spawnSync('tmux', ['-S', socket, 'has-session', '-t', '=' + name], { env }).status === 0,
+    terminal.checkSession.mockImplementation(async ({ name }) =>
+      spawnSync('tmux', ['-S', socket, 'has-session', '-t', '=' + name], { env }).status === 0
+        ? 'alive'
+        : 'gone',
     );
     terminal.destroyExpectedSession.mockImplementation(async ({ name }) => {
       tmux('kill-session', '-t', '=' + name);

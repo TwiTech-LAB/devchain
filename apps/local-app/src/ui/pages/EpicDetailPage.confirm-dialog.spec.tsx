@@ -24,6 +24,8 @@ let externalSources: unknown[] = [];
 let epicVersion = 7;
 let epicDescription: string | null = null;
 let epicTitle = 'Parent Epic';
+let childVersion = 3;
+let childTitle = 'Child Epic';
 
 jest.mock('@/ui/hooks/useProjectSelection', () => ({
   useSelectedProject: () => mockUseSelectedProject(),
@@ -46,10 +48,28 @@ jest.mock('@/ui/components/skills/SkillDetailDrawer', () => ({
 }));
 
 jest.mock('@/ui/components/shared/SubEpicsBoard', () => ({
-  SubEpicsBoard: ({ onDeleteSubEpic }: { onDeleteSubEpic?: (subEpicId: string) => void }) => (
-    <button type="button" onClick={() => onDeleteSubEpic?.('sub-epic-1')}>
-      Delete child work item
-    </button>
+  SubEpicsBoard: ({
+    subEpics,
+    onAssignAgent,
+    onDeleteSubEpic,
+  }: {
+    subEpics: { id: string; title: string }[];
+    onAssignAgent?: (subEpicId: string, agentId: string | null) => void;
+    onDeleteSubEpic?: (subEpicId: string) => void;
+  }) => (
+    <>
+      <ul aria-label="Sub-epics">
+        {subEpics.map(({ id, title }) => (
+          <li key={id}>{title}</li>
+        ))}
+      </ul>
+      <button type="button" onClick={() => onAssignAgent?.('sub-epic-1', 'agent-1')}>
+        Assign child work item
+      </button>
+      <button type="button" onClick={() => onDeleteSubEpic?.('sub-epic-1')}>
+        Delete child work item
+      </button>
+    </>
   ),
 }));
 
@@ -175,10 +195,10 @@ function mockEpicFetches() {
           {
             id: 'sub-epic-1',
             projectId: 'project-1',
-            title: 'Child Epic',
+            title: childTitle,
             description: null,
             statusId: 'status-1',
-            version: 3,
+            version: childVersion,
             parentId: 'epic-1',
             agentId: null,
             tags: [],
@@ -236,6 +256,8 @@ describe('EpicDetailPage confirm dialogs', () => {
     epicVersion = 7;
     epicDescription = null;
     epicTitle = 'Parent Epic';
+    childVersion = 3;
+    childTitle = 'Child Epic';
     mockEpicFetches();
   });
 
@@ -412,6 +434,72 @@ describe('EpicDetailPage confirm dialogs', () => {
       );
       expect(JSON.parse(put![1].body)).toMatchObject({ title: 'Renamed', version: 8 });
     });
+  });
+
+  it.each(['a child update', 'a reconnect'])(
+    'shows the current sub-epics after %s',
+    async (cause) => {
+      const { Wrapper } = createWrapper();
+      render(
+        <Wrapper>
+          <EpicDetailPage />
+        </Wrapper>,
+      );
+      await screen.findByText('Child Epic');
+
+      childTitle = 'Renamed child';
+      const handlers = useAppSocketMock.mock.lastCall![0];
+      act(() => {
+        if (cause === 'a reconnect') handlers.connect();
+        else
+          handlers.message({
+            topic: 'project/project-1/epics',
+            type: 'updated',
+            payload: {
+              epicId: 'sub-epic-1',
+              projectId: 'project-1',
+              parentId: 'epic-1',
+              version: 4,
+            },
+            ts: '2026-11-23T00:00:00.000Z',
+          });
+      });
+      expect(await screen.findByText('Renamed child')).toBeInTheDocument();
+    },
+  );
+
+  it('assigns with the current version after a conflict, only when the user tries again', async () => {
+    const serve = mockApiFetch.getMockImplementation()!;
+    mockApiFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input !== '/api/epics/sub-epic-1' || init?.method !== 'PUT') return serve(input, init);
+      const { version }: { version: number } = JSON.parse(String(init.body));
+      if (version === childVersion) return jsonResponse({});
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({ statusCode: 409, code: 'optimistic_lock_error', message: 'Stale' }),
+      } as Response;
+    });
+    const sentVersions = () =>
+      mockApiFetch.mock.calls
+        .filter(([, init]) => (init as RequestInit | undefined)?.method === 'PUT')
+        .map(([, init]) => (JSON.parse(String(init.body)) as { version: number }).version);
+    const { Wrapper } = createWrapper();
+    render(
+      <Wrapper>
+        <EpicDetailPage />
+      </Wrapper>,
+    );
+    await screen.findByText('Child Epic');
+
+    childVersion = 4;
+    childTitle = 'Changed elsewhere';
+    fireEvent.click(screen.getByRole('button', { name: 'Assign child work item' }));
+    await screen.findByText('Changed elsewhere');
+    expect(sentVersions()).toEqual([3]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Assign child work item' }));
+    await waitFor(() => expect(sentVersions()).toEqual([3, 4]));
   });
 
   it('keeps an unsaved title edit when another change refreshes the epic', async () => {

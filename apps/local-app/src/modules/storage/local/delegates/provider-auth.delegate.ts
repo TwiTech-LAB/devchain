@@ -12,10 +12,13 @@ import {
   type StoredSecretBinding,
   type StoredSecretCodec,
 } from '../stored-secret-codec';
+import { loginsInPayload, sameLogin } from '../../../provider-auth/vm-logins';
 import type {
   CreateProviderAuthEntry,
   ProviderAuthEntry,
+  ProviderAuthLoginRefresh,
   ProviderAuthPayload,
+  ProviderAuthRefreshOutcome,
   VaultStoreMigrationResult,
 } from '../../models/domain.models';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
@@ -80,12 +83,19 @@ export class ProviderAuthStorageDelegate
 
   /** Decrypts one entry's payload; only the claim/compose path may call this. */
   async readProviderAuthPayload(id: string): Promise<ProviderAuthPayload> {
-    const row = this.getEntrySync(id);
+    return this.openPayloadSync(this.getEntrySync(id));
+  }
+
+  private openPayloadSync({
+    id,
+    payloadCiphertext,
+    payloadKind,
+  }: ProviderAuthEntry): ProviderAuthPayload {
     try {
       const parsed = JSON.parse(
-        this.codec.open(payloadBinding(id), row.payloadCiphertext),
+        this.codec.open(payloadBinding(id), payloadCiphertext),
       ) as ProviderAuthPayload;
-      if (this.payloadKindOf(parsed) !== row.payloadKind) {
+      if (this.payloadKindOf(parsed) !== payloadKind) {
         throw new Error('payload kind mismatch');
       }
       return parsed;
@@ -133,33 +143,59 @@ export class ProviderAuthStorageDelegate
     });
   }
 
-  /**
-   * Re-encrypts one entry's payload and stamps `last_writeback_at`. The family
-   * write-back path only; the mtime bookkeeping of the pull lives at home's
-   * pull service, this row is the durable record of the last write-back.
-   */
-  async updateProviderAuthPayload(
-    id: string,
-    payload: ProviderAuthPayload,
-  ): Promise<ProviderAuthEntry> {
+  async deleteUnchangedProviderAuthEntry(id: string, updatedAt: string): Promise<boolean> {
     return this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.getEntrySync(id);
+      const { changes } = this.rawClient
+        .prepare(
+          `DELETE FROM provider_auth_entries
+           WHERE id = ? AND updated_at = ? AND checked_out_remote_id IS NULL`,
+        )
+        .run(id, updatedAt);
+      if (changes > 0) {
+        logger.info({ entryId: id }, 'Deleted auth entry');
+        return true;
+      }
+      return !this.rawClient.prepare('SELECT 1 FROM provider_auth_entries WHERE id = ?').get(id);
+    });
+  }
+
+  /**
+   * Replaces a stored login with the refresh of it that a VM reported, and stamps
+   * `last_writeback_at`. The payload is compared as it is stored now, not by `updated_at`:
+   * two changes in one millisecond have the same time.
+   */
+  async refreshProviderAuthLogin(
+    id: string,
+    { remoteId, login, seen, content }: ProviderAuthLoginRefresh,
+  ): Promise<ProviderAuthRefreshOutcome> {
+    return this.txRunner.runImmediateQueuedOrJoin(() => {
+      const entry = this.getEntrySync(id);
+      const payload = this.openPayloadSync(entry);
+      const stored = loginsInPayload(entry.provider, payload).find(({ name }) => name === login);
+      if (stored?.content === content) return 'unchanged';
+      if (
+        !stored ||
+        entry.checkedOutRemoteId !== remoteId ||
+        stored.content !== seen ||
+        sameLogin(login, stored.content, content) !== 'same'
+      ) {
+        return 'kept';
+      }
+      let refreshed: ProviderAuthPayload;
+      if (payload.payloadKind === 'files') refreshed = { ...payload, content };
+      else if (payload.payloadKind === 'opencode-entry')
+        refreshed = { ...payload, entry: JSON.parse(content) as Record<string, unknown> };
+      else return 'kept';
       const now = new Date().toISOString();
       this.rawClient
         .prepare(
           `UPDATE provider_auth_entries
-             SET payload_ciphertext = ?, payload_kind = ?, last_writeback_at = ?, updated_at = ?
+             SET payload_ciphertext = ?, last_writeback_at = ?, updated_at = ?
            WHERE id = ?`,
         )
-        .run(
-          this.codec.seal(payloadBinding(id), JSON.stringify(payload)),
-          payload.payloadKind,
-          now,
-          now,
-          id,
-        );
+        .run(this.codec.seal(payloadBinding(id), JSON.stringify(refreshed)), now, now, id);
       logger.info({ entryId: id, payloadKind: payload.payloadKind }, 'Updated auth payload');
-      return this.getEntrySync(id);
+      return 'updated';
     });
   }
 

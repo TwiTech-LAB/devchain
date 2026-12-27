@@ -33,6 +33,7 @@ import { ReauthDialog } from './ReauthDialog';
 import { RemoteDeleteDialog } from './RemoteDeleteDialog';
 import { RenameVmDialog } from './RenameVmDialog';
 import { ResetVmDialog } from './ResetVmDialog';
+import { StartError } from './StartError';
 import { VmDetailsDrawer } from './VmDetailsDrawer';
 import { VmList } from './VmList';
 import { VmSummary } from './VmSummary';
@@ -222,6 +223,14 @@ export function RemoteVmSectionView({
       <ActivityDialog {...dialogs.activity} />
       {dialogs.loginAttach && <GenerateLoginDialog {...dialogs.loginAttach} />}
       <ConfirmDialog {...dialogs.docker} />
+      {dialogs.unsavedLogins && (
+        <ConfirmDialog {...dialogs.unsavedLogins.confirm}>
+          {dialogs.unsavedLogins.saveText && (
+            <p className="text-sm text-muted-foreground">{dialogs.unsavedLogins.saveText}</p>
+          )}
+          <StartError error={dialogs.unsavedLogins.error} />
+        </ConfirmDialog>
+      )}
       {dialogs.deleteVm && <RemoteDeleteDialog {...dialogs.deleteVm} />}
     </div>
   );

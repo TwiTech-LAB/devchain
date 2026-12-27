@@ -1,3 +1,12 @@
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SessionUsageCaptureService } from '../../session-usage/session-usage-capture.service';
+import { SessionUsageDrainService } from '../../session-usage/session-usage-drain.service';
+import { UsageExtractorRegistry } from '../../session-usage/usage-extractor.registry';
+import { TranscriptPathValidator } from '../../session-reader/services/transcript-path-validator.service';
+import { SessionUsageStore } from './session-usage.store';
+import { TransactionRunner } from '../db/transaction-runner';
 import { Test, type TestingModule } from '@nestjs/testing';
 import type Database from 'better-sqlite3';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
@@ -70,15 +79,23 @@ describe('SessionRowStore queries', () => {
   let sqlite: Database.Database;
   let module: TestingModule;
   let store: SessionRowStore;
+  let dir: string;
+  let usage: SessionUsageStore;
+  let capture: SessionUsageCaptureService;
 
   beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'session-usage-'));
     const database = createTestDatabase();
     sqlite = database.sqlite;
     module = await Test.createTestingModule({ imports: [SessionRowsModule] })
+      .overrideProvider(TranscriptPathValidator)
+      .useValue(new TranscriptPathValidator({ claude: [dir] }))
       .overrideProvider(DB_CONNECTION)
       .useValue(database.db)
       .compile();
     store = module.get(SessionRowStore);
+    usage = module.get(SessionUsageStore);
+    capture = module.get(SessionUsageCaptureService);
 
     sqlite
       .prepare(
@@ -149,8 +166,395 @@ describe('SessionRowStore queries', () => {
   afterEach(async () => {
     await module.close();
     sqlite.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
+  describe('usage in the owning session transaction', () => {
+    const launch = {
+      sessionId: 'child',
+      agentId: 'agent-new',
+      epicId: null,
+      providerName: 'claude',
+      tmuxSessionName: 'child',
+      now: T1,
+      admit: () => undefined,
+      configuredModel: 'configured',
+      configuredEffort: 'high',
+    };
+    beforeEach(() => {
+      sqlite.exec(
+        "UPDATE sessions SET status='stopped'; UPDATE agent_profiles SET family_slug='coder'",
+      );
+    });
+
+    function file(name: string, ...counts: number[]) {
+      const transcriptPath = join(dir, name + '.jsonl');
+      writeFileSync(
+        transcriptPath,
+        counts
+          .map((input, i) =>
+            JSON.stringify({
+              type: 'assistant',
+              message: { id: String(i), model: 'observed', usage: { input_tokens: input } },
+            }),
+          )
+          .join('\n'),
+      );
+      return { providerName: 'claude', providerSessionId: name, transcriptPath };
+    }
+    function bind(source: ReturnType<typeof file>, clear = false) {
+      store.bindTranscriptFromHook({ ...source, sessionId: 'child', updatedAt: T2, clear });
+    }
+    function current() {
+      return usage.currentRunSync('child')!;
+    }
+
+    it('records launch labels separately and keeps observed usage after a failed launch', async () => {
+      await store.insertSession(launch);
+      const run = current();
+      expect(run).toMatchObject({
+        kind: 'launch',
+        agentId: 'agent-new',
+        agentName: 'agent-new',
+        agentRole: 'coder',
+        providerConfigName: 'Config',
+        configuredModel: 'configured',
+        configuredEffort: 'high',
+        trackId: null,
+        providerName: 'claude',
+        sourceKey: null,
+      });
+      expect(usage.modelRowsSync([run.id])).toEqual([]);
+      const source = file('original', 10);
+      await store.bindDiscoveredTranscript({ ...source, sessionId: 'child', updatedAt: T2 });
+      await capture.captureRun(run.id, source);
+      store.markLaunchFailed('child', T3);
+      expect(current()).toMatchObject({
+        id: run.id,
+        endReason: 'failed_launch',
+        captureState: 'partial',
+        endedAt: T3,
+        configuredModel: 'configured',
+      });
+      expect(usage.modelRowsSync([run.id])).toMatchObject([{ model: 'observed', input: 10 }]);
+    });
+
+    it('rolls back the session when the usage insert fails', async () => {
+      sqlite.exec(
+        "CREATE TEMP TRIGGER fail_usage BEFORE INSERT ON usage_runs BEGIN SELECT RAISE(ABORT,'usage rejected'); END",
+      );
+      await expect(store.insertSession(launch)).rejects.toThrow('usage rejected');
+      expect(store.getSession('child')).toBeNull();
+      expect(current()).toBeUndefined();
+    });
+
+    it('rolls back a standalone stop if the usage close fails, then stops both rows on retry', async () => {
+      await store.insertSession(launch);
+      const before = current();
+      sqlite.exec(
+        "CREATE TEMP TRIGGER fail_close BEFORE UPDATE ON usage_runs BEGIN SELECT RAISE(ABORT,'usage close failed'); END",
+      );
+      expect(() => store.stopSession('child', T2, 42)).toThrow('usage close failed');
+      expect(store.getSession('child')).toMatchObject({ status: 'running', endedAt: null });
+      expect(current()).toEqual(before);
+      sqlite.exec('DROP TRIGGER fail_close');
+      store.stopSession('child', T3, 42);
+      expect(store.getSession('child')).toMatchObject({ status: 'stopped', endedAt: T3 });
+      expect(current()).toMatchObject({ captureState: 'final_pending', endedAt: T3, revision: 2 });
+    });
+
+    it.each(['immediate', 'queued'])(
+      'joins the %s caller and rolls back both rows on a later failure',
+      async (mode) => {
+        await store.insertSession(launch);
+        const before = current();
+        const tx = module.get(TransactionRunner);
+        const stop = () => {
+          store.stopSession('child', T2, 42);
+          expect(current()).toMatchObject({ captureState: 'final_pending', endedAt: T2 });
+          throw new Error('caller failed');
+        };
+        if (mode === 'queued')
+          await expect(tx.runImmediateQueued(stop)).rejects.toThrow('caller failed');
+        else expect(() => tx.runImmediate(stop)).toThrow('caller failed');
+        expect(store.getSession('child')).toMatchObject({ status: 'running', endedAt: null });
+        expect(current()).toEqual(before);
+      },
+    );
+
+    it.each(['stopOrphan', 'retireConfirmedLoss'] as const)(
+      'leaves a pending run on %s',
+      async (end) => {
+        await store.insertSession(launch);
+        store[end]('child', T2);
+        expect(current()).toMatchObject({ captureState: 'final_pending', endedAt: T2 });
+      },
+    );
+
+    it('binds the fork destination prefix, restores under a new owner and keeps both snapshots', async () => {
+      await store.insertForkedSession({ ...launch, parentSessionId: 'old' });
+      const fork = current();
+      expect(fork).toMatchObject({ kind: 'fork', sourceKey: null, parentSessionId: 'old' });
+      const source = file('fork', 80);
+      const prefix = await capture.readBaseline(source);
+      await store.bindForkTranscript({ ...launch, ...source, prefix, updatedAt: T2 });
+      file('parent', 900);
+      file('fork', 80, 40);
+      store.stopOrphan('child', T3);
+      await store.usage!.finishBeforeReuse('child', source);
+      const before = store.getRestoreSourceRow('child')!;
+      await store.claimRestore({
+        ...launch,
+        ownerId: 'agent-new',
+        targetId: 'agent-old',
+        now: T4,
+        prefix: await capture.readBaseline(source),
+      });
+      expect(current()).toMatchObject({
+        kind: 'restore',
+        ordinal: 1,
+        agentId: 'agent-old',
+        baseline: [{ input: 120 }],
+      });
+      expect(usage.getRunSync(fork.id)).toMatchObject({
+        agentId: 'agent-new',
+        configuredModel: 'configured',
+        captureState: 'complete',
+        baseline: [{ input: 80 }],
+      });
+      expect(usage.modelRowsSync([fork.id])).toMatchObject([{ input: 40 }]);
+      await store.rollbackRestore(before, T4);
+      expect(current()).toMatchObject({ captureState: 'unavailable', endReason: 'failed_launch' });
+    });
+
+    it('captures the abandoned branch before rollback and excludes both save point rows', async () => {
+      await store.insertSession(launch);
+      const original = file('original', 80, 20);
+      bind(original);
+      const old = current();
+      const saved = file('saved', 80);
+      await store.insertSavePoint({
+        ...saved,
+        sessionId: 'saved',
+        sourceSessionId: 'child',
+        sourceBusySince: null,
+        sizeBytes: 1,
+        now: T2,
+        admit: launch.admit,
+      });
+      store.stopOrphan('child', T3);
+      await store.usage!.finishBeforeReuse('child', original);
+      const copy = file('rollback', 80);
+      await store.commitRollback({
+        ...launch,
+        ...copy,
+        ownerId: 'agent-new',
+        now: T4,
+        record: { ...original, sizeBytes: 1 },
+        prefix: await capture.readBaseline(copy),
+      });
+      expect(usage.modelRowsSync([old.id])).toMatchObject([{ input: 100 }]);
+      expect(current()).toMatchObject({ kind: 'rollback', baseline: [{ input: 80 }] });
+      expect(usage.currentRunSync('saved')).toBeUndefined();
+      expect(usage.currentRunSync(beforeRollbackRecordId('child'))).toBeUndefined();
+    });
+
+    function trackFork() {
+      sqlite.exec(`
+        INSERT INTO tracks(id,project_id,name,slug,branch,base_branch,base_sha,status,fork_request_id,fork_source_session_id,fork_source_agent_id,fork_copied_agent_id,created_at,updated_at)
+        VALUES ('track','project-a','track','track','work','main','sha','active','request','old','agent-old','agent-new','0','0');
+        INSERT INTO worktrees(id,project_id,name,path,branch,base_branch,base_sha,track_id,created_by_type,created_at,updated_at)
+        VALUES ('tree','project-a','tree','/checkout','work','main','sha','track','user','0','0');
+        UPDATE agents SET track_id='track' WHERE id='agent-new';`);
+      const runner = module.get(TransactionRunner);
+      const source = file('track', 10);
+      async function start(retry: boolean) {
+        const prefix = await capture.readBaseline(source);
+        const started = await runner.runImmediateQueued(() =>
+          store.startTrackForkInTransaction({
+            ...launch,
+            ...source,
+            prefix,
+            retry,
+            projectId: 'project-a',
+            trackId: 'track',
+            requestId: 'request',
+            sourceSessionId: 'old',
+            expectedAgentId: 'agent-old',
+            checkoutPath: '/checkout',
+          }),
+        );
+        if (!retry) sqlite.exec("UPDATE tracks SET fork_child_session_id='child'");
+        return started;
+      }
+      return { source, start };
+    }
+
+    it.each(['markLaunchFailed', 'retireConfirmedLoss'] as const)(
+      'opens one new ordinal only on a winning track fork retry and seals once (%s)',
+      async (end) => {
+        const { start } = trackFork();
+        expect(await start(false)).toBe(true);
+        expect(current()).toMatchObject({
+          kind: 'fork',
+          ordinal: 0,
+          trackId: 'track',
+          baseline: [{ input: 10 }],
+        });
+        const first = current();
+        store[end]('child', T2);
+        file('track', 15);
+        expect(await start(true)).toBe(true);
+        const retry = current();
+        const sealed = usage.getRunSync(first.id)!;
+        expect(sealed.captureState).not.toMatch(/^(open|final_pending)$/);
+        expect(await start(true)).toBe(false);
+        expect(current()).toEqual(retry);
+        expect(retry).toMatchObject({ ordinal: 1, baseline: [{ input: 15 }] });
+        expect(usage.getRunSync(first.id)).toEqual(sealed);
+      },
+    );
+
+    it('keeps the usage of a pending track fork child out of its retry', async () => {
+      const { source, start } = trackFork();
+      const drain = module.get(SessionUsageDrainService);
+      await start(false);
+      const child = current();
+      file('track', 15);
+      await capture.captureRun(child.id, source);
+      store.retireConfirmedLoss('child', T2);
+      rmSync(source.transcriptPath);
+      await drain.pass();
+      expect(usage.getRunSync(child.id)?.captureState).toBe('final_pending');
+
+      file('track', 15);
+      await start(true);
+      const retry = current();
+      file('track', 15, 20);
+      await drain.pass();
+      await capture.captureRun(retry.id, source);
+      await drain.pass();
+
+      expect([child.id, retry.id].map((id) => usage.modelRowsSync([id])[0]?.input)).toEqual([
+        5, 20,
+      ]);
+      expect(usage.getRunSync(child.id)).toMatchObject({
+        captureState: 'partial',
+        limitations: ['source_gone_at_cleanup'],
+      });
+      expect(retry).toMatchObject({ ordinal: 1, baseline: [{ input: 15 }] });
+    });
+
+    it('subtracts the destination prefix for a non-clear rebind and seals just its missing predecessor', async () => {
+      await store.insertSession(launch);
+      const old = file('old', 100);
+      bind(old);
+      const first = current();
+      await capture.captureRun(first.id, old);
+      rmSync(old.transcriptPath);
+      const next = file('next', 80);
+      const finalizer = jest.spyOn(store.usage!, 'finalizeRebind');
+      store.bindTranscriptFromHook({
+        ...next,
+        sessionId: 'child',
+        updatedAt: T3,
+        prefix: await capture.readBaseline(next),
+      });
+      await finalizer.mock.results[0].value;
+      expect(usage.getRunSync(first.id)).toMatchObject({
+        captureState: 'partial',
+        limitations: ['source_gone_at_cleanup'],
+      });
+      expect(usage.modelRowsSync([first.id])).toMatchObject([{ input: 100 }]);
+      expect(current()).toMatchObject({
+        captureState: 'open',
+        limitations: ['rebind_overlap_unverified'],
+        baseline: [{ input: 80 }],
+      });
+      file('next', 80, 15);
+      await capture.captureRun(current().id, next);
+      expect(usage.modelRowsSync([current().id])).toMatchObject([{ input: 15 }]);
+    });
+
+    it('seals the unfinished run of a source before a rebind returns to that source', async () => {
+      await store.insertSession(launch);
+      const first = file('first', 10);
+      bind(first);
+      const original = current();
+      await capture.captureRun(original.id, first);
+      // The final read of the replaced binding is still in flight.
+      jest
+        .spyOn(module.get(UsageExtractorRegistry), 'read')
+        .mockReturnValueOnce(new Promise(() => undefined));
+      bind(file('next', 30));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(usage.getRunSync(original.id)?.captureState).toBe('final_pending');
+
+      store.bindTranscriptFromHook({ ...first, sessionId: 'child', updatedAt: T3 });
+
+      expect(usage.getRunSync(original.id)).toMatchObject({
+        captureState: 'partial',
+        limitations: ['source_gone_at_cleanup'],
+      });
+      expect(usage.modelRowsSync([original.id])).toMatchObject([{ input: 10 }]);
+      expect(current()).toMatchObject({ kind: 'rebind', ordinal: 2, captureState: 'open' });
+    });
+
+    it('keeps the previous binding and open run when rebind insertion fails', async () => {
+      await store.insertSession(launch);
+      const old = file('old', 100);
+      bind(old);
+      const before = current();
+      sqlite.exec(
+        "CREATE TEMP TRIGGER fail_usage BEFORE INSERT ON usage_runs BEGIN SELECT RAISE(ABORT,'usage rejected'); END",
+      );
+      expect(() => bind(file('new', 10), true)).toThrow('usage rejected');
+      expect(store.getTranscriptMetadata('child')?.transcript_path).toBe(old.transcriptPath);
+      expect(current()).toEqual(before);
+    });
+
+    it.each([true, false])(
+      'seals only the old binding once (old finishes first: %s)',
+      async (oldFirst) => {
+        await store.insertSession(launch);
+        const source = file('first', 100);
+        bind(source);
+        const first = current();
+        bind(source);
+        expect(current()).toEqual(first);
+        const next = file('next', 20, 30);
+        const lifecycle = store.usage!;
+        const finalize = lifecycle.finalizeRebind.bind(lifecycle);
+        let release!: () => void;
+        const wait = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const spy = jest.spyOn(lifecycle, 'finalizeRebind').mockImplementationOnce(async (old) => {
+          await wait;
+          await finalize(old);
+        });
+        bind(next, true);
+        const second = current();
+        expect(second).toMatchObject({ kind: 'rebind', ordinal: 1, baseline: null });
+        expect(usage.getRunSync(first.id)).toMatchObject({
+          captureState: 'final_pending',
+          endedAt: T2,
+        });
+        if (!oldFirst) await capture.captureRun(second.id, next);
+        release();
+        await spy.mock.results[0].value;
+        if (oldFirst) await capture.captureRun(second.id, next);
+        const sealed = usage.getRunSync(first.id);
+        expect(sealed?.captureState).toBe('complete');
+        await lifecycle.finalizeRebind(spy.mock.calls[0][0]);
+        expect(usage.getRunSync(first.id)).toEqual(sealed);
+        expect(await capture.captureRun(second.id, source)).toEqual({ status: 'stale' });
+        expect(await capture.captureRun(first.id, next)).toEqual({ status: 'stale' });
+        expect(usage.modelRowsSync([first.id])).toMatchObject([{ input: 100 }]);
+        expect(usage.modelRowsSync([second.id])).toMatchObject([{ input: 50 }]);
+      },
+    );
+  });
   it('resolves only real sessions of the current Main owner, including completed sessions', () => {
     sqlite.exec(`
       UPDATE agents SET is_project_owner = 1 WHERE id = 'agent-new';
@@ -489,8 +893,10 @@ describe('SessionRowStore queries', () => {
       inherited_session_ids: JSON.stringify(['new', 'fork']),
     });
 
-    expect(store.deleteRecord('new')).toBe(true);
-    expect(store.deleteRecord('saved')).toBe(true);
+    expect(module.get(TransactionRunner).runImmediate(() => store.deleteRecord('new'))).toBe(true);
+    expect(module.get(TransactionRunner).runImmediate(() => store.deleteRecord('saved'))).toBe(
+      true,
+    );
     expect(store.getSessionTreeRow('fork')).toMatchObject({ parentSessionId: null });
     expect(inheritedIds.get('fork')).toEqual({ inherited_session_ids: JSON.stringify(['new']) });
   });
@@ -575,7 +981,9 @@ describe('SessionRowStore queries', () => {
       }),
     ).resolves.toBe('inserted');
     store.stopSession('old', T3, null);
-    expect(store.deleteRecord('saved')).toBe(true);
+    expect(module.get(TransactionRunner).runImmediate(() => store.deleteRecord('saved'))).toBe(
+      true,
+    );
 
     await expect(
       store.insertForkedSession({

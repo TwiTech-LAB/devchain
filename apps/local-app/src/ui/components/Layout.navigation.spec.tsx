@@ -134,6 +134,48 @@ describe('Board navigation', () => {
 
     afterEach(() => {
       cleanup();
+      window.localStorage.clear();
+    });
+
+    it('starts collapsed, keeps a click on the toggle, and ignores the value of the old key', async () => {
+      const toggle = (name: string) => screen.getByRole('button', { name });
+      // Every page load wrote this key, so it does not show a choice.
+      window.localStorage.setItem('devchain:sidebarCollapsed', 'false');
+      const first = await renderLayoutAt('/board');
+      expect(toggle('Expand sidebar')).toBeInTheDocument();
+
+      fireEvent.click(toggle('Expand sidebar'));
+      first.unmount();
+      const second = await renderLayoutAt('/board');
+      expect(toggle('Collapse sidebar')).toBeInTheDocument();
+
+      fireEvent.click(toggle('Collapse sidebar'));
+      second.unmount();
+      await renderLayoutAt('/board');
+      expect(toggle('Expand sidebar')).toBeInTheDocument();
+    });
+
+    it('opens fully on a small screen and is collapsed again on a wide one', async () => {
+      let onChange: (event: { matches: boolean }) => void = () => {};
+      const matchMedia = window.matchMedia;
+      window.matchMedia = ((media: string) => ({
+        media,
+        matches: true,
+        addEventListener: (_type: string, listener: typeof onChange) => {
+          if (media === '(min-width: 1024px)') onChange = listener;
+        },
+        removeEventListener: () => {},
+      })) as unknown as typeof window.matchMedia;
+      try {
+        await renderLayoutAt('/board');
+        act(() => onChange({ matches: false }));
+        expect(screen.getByRole('button', { name: 'Collapse sidebar' })).toBeInTheDocument();
+        act(() => onChange({ matches: true }));
+        expect(screen.getByRole('button', { name: 'Expand sidebar' })).toBeInTheDocument();
+      } finally {
+        cleanup();
+        window.matchMedia = matchMedia;
+      }
     });
 
     // Layout and the real portal must share a router for navigation to remove the control.
@@ -211,6 +253,19 @@ describe('Board navigation', () => {
         expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
       },
     );
+
+    it('lists Analytics directly after Reviews and uses its label for the primary heading', async () => {
+      await renderLayoutAt('/analytics');
+
+      const sidebar = within(screen.getByRole('navigation', { name: 'Main navigation' }));
+      const names = sidebar.getAllByRole('link').map((link) => link.textContent?.trim());
+      expect(names[names.indexOf('Reviews') + 1]).toBe('Analytics');
+      expect(sidebar.getByRole('link', { name: 'Analytics' })).toHaveAttribute(
+        'aria-current',
+        'page',
+      );
+      expect(screen.getByRole('heading', { level: 1 })).toHaveAccessibleName('Analytics');
+    });
 
     it('leaves the Board item inactive outside board routes', async () => {
       await renderLayoutAt('/projects');
@@ -306,6 +361,7 @@ describe('Cloud sidebar navigation', () => {
   });
 
   afterEach(() => {
+    window.localStorage.clear();
     cloudUiEnabled = false;
     cleanup();
   });
@@ -340,6 +396,8 @@ describe('Cloud sidebar navigation', () => {
   // Only the mounted shell ties the real Radix menu and router to the primary heading.
   it('switches Settings destinations from the keyboard and keeps the sidebar active', async () => {
     const user = userEvent.setup();
+    // The expanded sidebar has the second Preflight link.
+    window.localStorage.setItem('devchain:sidebarExpanded', 'true');
     await renderLayout(['/settings?section=system&tab=operator-mcp&mcp=public&keep=1#focus']);
     const trail = within(screen.getByRole('navigation', { name: 'Breadcrumb' }));
     const sidebar = within(screen.getByRole('navigation', { name: 'Main navigation' }));

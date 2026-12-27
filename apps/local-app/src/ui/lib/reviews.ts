@@ -468,6 +468,8 @@ export function isTrackCheckoutRefusal(error: unknown): error is SessionApiError
 }
 
 export const reviewQueryKeys = {
+  /** The active review of every scope of the project: Main and each track. */
+  activeOfProject: (projectId: string) => ['active-review', projectId] as const,
   active: (projectId: string, trackId?: string) =>
     ['active-review', projectId, trackId ?? 'main'] as const,
   workingTree: (projectId: string, trackId: string | undefined, filter: WorkingTreeFilter) =>

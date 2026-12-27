@@ -1,3 +1,5 @@
+import type { GateEventStorageDelegate } from './delegates/gate-event.delegate';
+import type { WorkEventStorageDelegate } from './delegates/work-event.delegate';
 import {
   combineScopes,
   entityProjects,
@@ -5,7 +7,11 @@ import {
   projectIds,
 } from '../write-gate/storage-write-scope';
 import type { StorageScopeResolver } from '../write-gate/storage-write-scope';
-import type { StorageService, TransactionalStorage } from '../interfaces/storage.interface';
+import type {
+  StorageService,
+  TransactionalStorage,
+  GateEventStorage,
+} from '../interfaces/storage.interface';
 import type { SnapshotPromptWriter } from '../interfaces/snapshot-prompt-writer.interface';
 import type { ProjectStorageDelegate } from './delegates/project.delegate';
 import type { ProjectWorkspaceStorageDelegate } from './delegates/project-workspace.delegate';
@@ -64,6 +70,8 @@ export type LocalStorageDelegates = {
   watcher: WatcherStorageDelegate;
   subscriber: SubscriberStorageDelegate;
   guest: GuestStorageDelegate;
+  gateEvent: GateEventStorageDelegate;
+  workEvent: WorkEventStorageDelegate;
   track: TrackStorageDelegate;
   worktree: WorktreeStorageDelegate;
   review: ReviewStorageDelegate;
@@ -87,6 +95,7 @@ type RouteFor<K extends keyof StorageContract> = {
 }[keyof LocalStorageDelegates];
 
 type SynchronousStorageMethod =
+  | keyof GateEventStorage
   | keyof TransactionalStorage
   | 'createPromptFromSnapshotInTransaction';
 
@@ -117,6 +126,7 @@ const STANDARD_STORAGE_ROUTES = {
   listProjects: { delegate: 'project', scope: 'read' },
   listProgressProjects: { delegate: 'project', scope: 'read' },
   isProjectAbandoned: { delegate: 'project', scope: 'read' },
+  listForeignIds: { delegate: 'project', scope: 'read' },
   getProjectsByIdPrefix: { delegate: 'project', scope: 'read' },
   getProjectWorkspaceSnapshot: { delegate: 'project', scope: 'read' },
   updateProject: { delegate: 'project', scope: projectIds(([id]) => [id]) },
@@ -129,6 +139,8 @@ const STANDARD_STORAGE_ROUTES = {
   deleteProjectWorkspace: { delegate: 'projectWorkspace', scope: 'global' },
   readRemoteApiKey: { delegate: 'remote', scope: 'read' },
   saveRemoteApiKey: { delegate: 'remote', scope: 'global' },
+  readPendingRemoteApiKey: { delegate: 'remote', scope: 'read' },
+  savePendingRemoteApiKey: { delegate: 'remote', scope: 'global' },
   createRemote: { delegate: 'remote', scope: 'global' },
   getRemote: { delegate: 'remote', scope: 'read' },
   listRemotes: { delegate: 'remote', scope: 'read' },
@@ -152,7 +164,8 @@ const STANDARD_STORAGE_ROUTES = {
   readProviderAuthPayload: { delegate: 'providerAuth', scope: 'read' },
   createProviderAuthEntry: { delegate: 'providerAuth', scope: 'global' },
   deleteProviderAuthEntry: { delegate: 'providerAuth', scope: 'global' },
-  updateProviderAuthPayload: { delegate: 'providerAuth', scope: 'global' },
+  deleteUnchangedProviderAuthEntry: { delegate: 'providerAuth', scope: 'global' },
+  refreshProviderAuthLogin: { delegate: 'providerAuth', scope: 'global' },
   renameProviderAuthEntry: { delegate: 'providerAuth', scope: 'global' },
   checkoutProviderAuthEntry: { delegate: 'providerAuth', scope: 'global' },
   releaseProviderAuthEntry: { delegate: 'providerAuth', scope: 'global' },
@@ -252,6 +265,7 @@ const STANDARD_STORAGE_ROUTES = {
   getRemoteOperation: { delegate: 'remote', scope: 'read' },
   listRemoteOperations: { delegate: 'remote', scope: 'read' },
   updateRemoteOperation: { delegate: 'remote', scope: 'global' },
+  readReplicaReconciliation: { delegate: 'projectReplicaRead', scope: 'read' },
   readProjectReplicaSource: { delegate: 'projectReplicaRead', scope: 'read' },
   applyProjectReplica: {
     delegate: 'projectReplica',
@@ -288,6 +302,7 @@ const STANDARD_STORAGE_ROUTES = {
   getEpic: { delegate: 'epic', scope: 'read' },
   listEpics: { delegate: 'epic', scope: 'read' },
   listRecentProjectEpics: { delegate: 'epic', scope: 'read' },
+  listEpicTitles: { delegate: 'epic', scope: 'read' },
   listAgentCurrentEpics: { delegate: 'epic', scope: 'read' },
   listEpicsByStatus: { delegate: 'epic', scope: 'read' },
   listProjectEpics: { delegate: 'epic', scope: 'read' },
@@ -341,6 +356,8 @@ const STANDARD_STORAGE_ROUTES = {
     scope: entityProjects('epic', ([epicId, relatedEpicId]) => [epicId, relatedEpicId]),
   },
   listEpicRelations: { delegate: 'epic', scope: 'read' },
+  getRemediationStates: { delegate: 'epic', scope: 'read' },
+  getEpicScopes: { delegate: 'epic', scope: 'read' },
   summarizeEpicRelationsBatch: { delegate: 'epic', scope: 'read' },
   listEpicRelationCandidates: { delegate: 'epic', scope: 'read' },
   getWorkspaceEpicsByIdPrefix: { delegate: 'epic', scope: 'read' },
@@ -530,6 +547,12 @@ const STANDARD_STORAGE_ROUTES = {
   isForkTrack: { delegate: 'track', scope: 'read' },
   getTrack: { delegate: 'track', scope: 'read' },
   getTrackBySlug: { delegate: 'track', scope: 'read' },
+  ensureAnalyticsTrackingStartedAt: { delegate: 'workEvent', scope: 'global' },
+  listWorkRoots: { delegate: 'workEvent', scope: 'read' },
+  listGatePhases: { delegate: 'workEvent', scope: 'read' },
+  listRemediationCreations: { delegate: 'workEvent', scope: 'read' },
+  listWorkHistory: { delegate: 'workEvent', scope: 'read' },
+  getWorkCoverage: { delegate: 'workEvent', scope: 'read' },
   listTracks: { delegate: 'track', scope: 'read' },
   updateTrack: { delegate: 'track', scope: ownedBy('track') },
   deleteTrack: { delegate: 'track', scope: ownedBy('track') },
@@ -806,6 +829,37 @@ const STANDARD_STORAGE_ROUTES = {
 
 export const STORAGE_ROUTES = {
   ...STANDARD_STORAGE_ROUTES,
+  firstGateEventAt: { delegate: 'gateEvent', synchronous: true, scope: 'read' },
+  listGateEvents: { delegate: 'gateEvent', synchronous: true, scope: 'read' },
+  listGateEventsByPhase: { delegate: 'gateEvent', synchronous: true, scope: 'read' },
+  listGateEventsByEpic: { delegate: 'gateEvent', synchronous: true, scope: 'read' },
+  listGateEventsByRequest: { delegate: 'gateEvent', synchronous: true, scope: 'read' },
+  getGateRequestByRef: { delegate: 'gateEvent', synchronous: true, scope: 'read' },
+  appendGateFindingInTransaction: {
+    delegate: 'gateEvent',
+    synchronous: true,
+    scope: projectIds(([data]) => [data.projectId]),
+  },
+  appendGateReplyInTransaction: {
+    delegate: 'gateEvent',
+    synchronous: true,
+    scope: projectIds(([data]) => [data.projectId]),
+  },
+  appendGateDeliveryInTransaction: {
+    delegate: 'gateEvent',
+    synchronous: true,
+    scope: projectIds(([data]) => [data.projectId]),
+  },
+  appendGateAttemptInTransaction: {
+    delegate: 'gateEvent',
+    synchronous: true,
+    scope: projectIds(([data]) => [data.projectId]),
+  },
+  appendGateRequestInTransaction: {
+    delegate: 'gateEvent',
+    synchronous: true,
+    scope: projectIds(([data]) => [data.projectId]),
+  },
   createProjectShellInTransaction: {
     ...STANDARD_STORAGE_ROUTES.createProjectShell,
     synchronous: true,
@@ -858,6 +912,11 @@ export const STORAGE_ROUTES = {
   },
   deleteAgentProfileInTransaction: {
     ...STANDARD_STORAGE_ROUTES.deleteAgentProfile,
+    synchronous: true,
+  },
+  parkAgentProfilesInTransaction: {
+    delegate: 'agentProfile',
+    scope: projectIds(([projectId]) => [projectId]),
     synchronous: true,
   },
   createProfileProviderConfigInTransaction: {

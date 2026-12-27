@@ -489,7 +489,7 @@ describe('RPC lane E2EE — fresh email-login (EMPTY device store → first encr
     expect(deviceStore.list()).toHaveLength(0);
 
     // 2. The mobile generates its keypair and delivers its public key to the PC via the
-    //    relayed adopt sink (the RE2E1 fix: POST /api/e2ee/devices/adopt → adoptPeerKeyTofu).
+    //    relayed adopt sink (the RE2E1 fix: e2ee.adoptDeviceKey → adoptPeerKeyTofu).
     const pc = await keypair.getOrCreate();
     const mobile = generateX25519KeyPair(makeRng(0xe5a11));
     const adoptResult = trust.adoptPeerKeyTofu({
@@ -680,7 +680,7 @@ describe('QR first-start arrival-order convergence (Remediation 10) — real sto
     expect(stored?.publicKeyB64).toBe(phone.publicKeyB64);
   });
 
-  it('a local alias survives reported-label refresh without affecting encrypted RPC', async () => {
+  it('a local alias survives a delivery with another name without affecting encrypted RPC', async () => {
     const phone = await mobileEnvelopeFor(0xa5);
     trust.adoptPeerKeyTofu({
       kid: phone.kid,
@@ -695,7 +695,7 @@ describe('QR first-start arrival-order convergence (Remediation 10) — real sto
     });
 
     expect(trust.listDevices()[0]).toMatchObject({
-      label: 'Refreshed label',
+      label: 'Original label',
       localAlias: 'My phone',
     });
 

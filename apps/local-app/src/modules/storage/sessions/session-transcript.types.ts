@@ -14,10 +14,19 @@ export interface TranscriptBindInput {
   updatedAt: string;
 }
 
+export interface DiscoveredTranscriptInput extends TranscriptBindInput {
+  /**
+   * The session's usage run when the discovery started. A different current
+   * run means a later launch attempt, and the binding is refused.
+   */
+  expectedRunId?: string;
+}
+
 export type TranscriptBindOutcome =
   | { kind: 'bound' }
   | { kind: 'needsBackfill' }
   | { kind: 'sessionNotFound' }
+  | { kind: 'staleAttempt' }
   | { kind: 'providerSessionIdTaken'; conflictingSessionId: string };
 
 export interface TranscriptBackfillInput extends TranscriptBindInput {

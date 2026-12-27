@@ -97,6 +97,7 @@ export interface MobileChatAgent {
    * however long it has waited.
    */
   pendingQuestion?: true;
+  waitingPrompts?: number;
   /** Present (true) only for a disabled agent; such an agent always reports offline. */
   disabled?: true;
   /** Present (true) only for the Project Owner agent. */
@@ -214,6 +215,11 @@ function lifecycleErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : 'Lifecycle operation failed';
 }
 
+interface QuestionWriteAccess {
+  check(): void;
+  refresh(): Promise<void>;
+}
+
 /**
  * Single composition point for the mobile `chat.*` RPCs.
  *
@@ -289,6 +295,14 @@ export class MobileChatRpcService {
       this.resolveProfileNames(agents.map((agent) => agent.profileId)),
     ]);
 
+    const counts = new Map<string, number>();
+    const native = params['native'] === true;
+    if (native) {
+      for (const { sessionId } of this.questions.waiting(new Set([projectId]))) {
+        counts.set(sessionId, (counts.get(sessionId) ?? 0) + 1);
+      }
+    }
+
     return agents.map((agent) => {
       // Disable sets the flag shortly before it stops the session, so a still-running
       // session row of a disabled agent must not make it look online.
@@ -317,6 +331,7 @@ export class MobileChatRpcService {
 
       if (presence?.sessionId) {
         item.sessionId = presence.sessionId;
+        if (native) item.waitingPrompts = counts.get(presence.sessionId) ?? 0;
         // Best-effort: surface the watcher's cached message count so mobile can
         // derive an unread badge WITHOUT parsing the transcript. A missing entry
         // (null) or a thrown error → omit the field entirely (no badge); a
@@ -631,11 +646,11 @@ export class MobileChatRpcService {
     return { id: prompt.id, title: prompt.title, content: prompt.content };
   }
 
-  sendMessage(
+  async sendMessage(
     params: Record<string, unknown>,
     cryptoCtx?: RpcCryptoContext,
   ): Promise<SendUserMessageResult> {
-    return this.userMessaging.sendMessage(
+    const receipt = await this.userMessaging.sendMessage(
       {
         agentId: params['agentId'] as string,
         projectId: params['projectId'] as string,
@@ -653,6 +668,8 @@ export class MobileChatRpcService {
         };
       },
     );
+    // This result has no `unconfirmed`. The phone reads it from `chat.getPendingMessages`.
+    return receipt.status === 'unconfirmed' ? { ...receipt, status: 'queued' } : receipt;
   }
 
   /**
@@ -860,7 +877,7 @@ export class MobileChatRpcService {
   async replyToAskQuestion(
     params: Record<string, unknown>,
     cryptoCtx: RpcCryptoContext | undefined,
-    authorize: () => Promise<void>,
+    access: QuestionWriteAccess,
   ) {
     if (!cryptoCtx?.senderKid) throw new ForbiddenError('Encrypted picker reply required');
     const input = params as MobileRpcParams<'chat.replyToAskQuestion'>;
@@ -873,17 +890,21 @@ export class MobileChatRpcService {
     return this.questions.replyToAskQuestion(
       input,
       scope.agentId,
-      authorize,
+      access.refresh,
       this.e2eeTrust.resolveEffectiveDeviceName(cryptoCtx.senderKid),
+      access.check,
     );
   }
 
   async listLiveQuestions(params: Record<string, unknown>): Promise<LiveQuestion[]> {
-    const { projectId, sessionId } = params as MobileRpcParams<'chat.listLiveQuestions'>;
+    const { projectId, sessionId, native } = params as MobileRpcParams<'chat.listLiveQuestions'>;
     const scope = await assertSessionInProject(this.activeSessions, sessionId, projectId);
     const { items } = await this.questions.list(projectId, 'User', sessionId);
     return items.filter(
-      (q) => q.sessionId === sessionId && q.agentId === scope.agentId && q.source === 'agent',
+      (q) =>
+        q.sessionId === sessionId &&
+        q.agentId === scope.agentId &&
+        (native === true || q.source === 'agent'),
     );
   }
 
@@ -894,14 +915,14 @@ export class MobileChatRpcService {
     if (
       question.sessionId !== sessionId ||
       question.agentId !== scope.agentId ||
-      question.source !== 'agent'
+      (params['native'] !== true && question.source !== 'agent')
     ) {
       throw new NotFoundError('Question', requestId);
     }
     return question;
   }
 
-  async markQuestionRead(params: Record<string, unknown>, authorize: () => Promise<void>) {
+  async markQuestionRead(params: Record<string, unknown>, access: QuestionWriteAccess) {
     const input = params as MobileRpcParams<'chat.markQuestionRead'>;
     const { agentId } = await assertSessionInProject(
       this.activeSessions,
@@ -909,14 +930,23 @@ export class MobileChatRpcService {
       input.projectId,
     );
     if (!agentId) throw new ForbiddenError('Question session has no agent');
-    await authorize();
+    await access.refresh();
+    access.check();
     return this.questions.markRead(input, { agentId });
   }
 
-  async applyQuestionAction(params: Record<string, unknown>): Promise<LiveQuestion> {
+  async applyQuestionAction(
+    params: Record<string, unknown>,
+    check: () => void,
+  ): Promise<LiveQuestion> {
     const { projectId, requestId, input } = params as MobileRpcParams<'chat.applyQuestionAction'>;
-    await assertSessionInProject(this.activeSessions, input.sessionId, projectId);
-    return this.questions.act(projectId, requestId, 'User', input);
+    const { agentId } = await assertSessionInProject(
+      this.activeSessions,
+      input.sessionId,
+      projectId,
+    );
+    if (!agentId) throw new ForbiddenError('Question session has no agent');
+    return this.questions.act(projectId, requestId, 'User', input, { agentId, check });
   }
 
   /**

@@ -10,6 +10,8 @@ import {
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import { E2eeDeviceStoreService } from './e2ee-device-store.service';
+import { E2eeVmLinksStore } from './e2ee-vm-links.store';
+import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { E2eeKeypairService } from './e2ee-keypair.service';
 import { E2eeTrustService } from './e2ee-trust.service';
 
@@ -65,6 +67,8 @@ describe('E2eeTrustService (Task:8 — safety-number + TOFU + verify)', () => {
       providers: [
         E2eeTrustService,
         E2eeDeviceStoreService,
+        E2eeVmLinksStore,
+        { provide: STORAGE_SERVICE, useValue: { listRemoteOperatorLinkRegistrations: () => [] } },
         { provide: DB_CONNECTION, useValue: db },
         { provide: E2eeKeypairService, useValue: fakeKeypair },
       ],
@@ -348,20 +352,25 @@ describe('E2eeTrustService (Task:8 — safety-number + TOFU + verify)', () => {
       expect(deviceStore.list()).toHaveLength(1);
     });
 
-    // M2 supersede (paired-device-dedup, Task:3): the TOFU seam threads installId through
-    // to the store with evictVerified:false — a plaintext bootstrap adopt.
-    describe('installId supersede (M2)', () => {
+    // The installId of a plaintext adopt only groups records; it removes nothing.
+    describe('a new key with the installId of a saved phone', () => {
       const INSTALL = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
       const device2 = fromX25519PrivateKey(bytes(0xc0ffee));
 
-      it('supersedes the phone’s prior UNVERIFIED row on re-login (same install, new kid)', () => {
+      it('keeps the prior UNVERIFIED row and shows it as an older entry', () => {
+        jest.useFakeTimers({ now: new Date('2026-01-01T00:00:00Z') });
         service.adoptPeerKeyTofu({ kid: deviceKid, publicKeyB64: devicePubB64 }, INSTALL);
+        jest.setSystemTime(new Date('2026-01-02T00:00:00Z'));
         service.adoptPeerKeyTofu(
           { kid: device2.kid, publicKeyB64: bytesToBase64(device2.publicKey) },
           INSTALL,
         );
-        // The dead pre-login row is gone; exactly one live entry remains.
-        expect(deviceStore.list().map((d) => d.kid)).toEqual([device2.kid]);
+        jest.useRealTimers();
+
+        expect(service.listDevices().map((d) => [d.kid, d.olderEntry])).toEqual([
+          [device2.kid, undefined],
+          [deviceKid, true],
+        ]);
       });
 
       it('SECURITY INVARIANT: a plaintext TOFU adopt must NEVER force-unpair a verified device', () => {

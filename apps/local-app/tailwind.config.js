@@ -63,6 +63,13 @@ module.exports = {
         'status-danger': 'hsl(var(--status-danger) / <alpha-value>)',
         'status-info': 'hsl(var(--status-info) / <alpha-value>)',
         'switch-off': 'hsl(var(--switch-off))',
+        // Series colours of the Analytics charts. For marks only, never for text.
+        role: {
+          planning: 'hsl(var(--role-planning) / <alpha-value>)',
+          building: 'hsl(var(--role-building) / <alpha-value>)',
+          review: 'hsl(var(--role-review) / <alpha-value>)',
+          managing: 'hsl(var(--role-managing) / <alpha-value>)',
+        },
       },
       // `text-destructive` reads --destructive-text, a text-safe red; fills, borders and rings keep
       // the button red --destructive. In Dark the two values differ.

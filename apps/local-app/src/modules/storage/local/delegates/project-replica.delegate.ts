@@ -70,14 +70,14 @@ function sameLinkTask(a: LinkTask, b: LinkTask): boolean {
     a.remote_task_id === b.remote_task_id
   );
 }
-/** Live-tier tables are always present; the others depend on the scope. */
+/** Configuration and session tables depend on the replica scope. */
 type Tables = ProjectReplicaLiveTables &
   Partial<Omit<ProjectReplicaTables, keyof ProjectReplicaLiveTables>>;
 
 /**
  * Applies a `ProjectReplicaV1` with preserved IDs. Contract: parents before
- * children, deletes last, `ON CONFLICT DO UPDATE` only (epics are never deleted
- * and reinserted: `external_task_links` cascade from them). Global rows
+ * children, deletes last, insert-only work events. Epics are updated in place
+ * because `external_task_links` cascade on deletion. Global rows
  * (`project_id NULL`) and open or batch segments are kept. Sessions of a pruned
  * agent move to a kept namesake or family heir, or are deleted if neither exists.
  */
@@ -235,6 +235,9 @@ class ReplicaApplyRun {
     }
     if (t.source_project_enabled) this.applySourceProjectEnabled(t.source_project_enabled);
     this.upsertAll('epic_time_segments', t.epic_time_segments);
+    this.insertHistory('work_events');
+    this.insertHistory('gate_events');
+    this.applyUsage();
     if (t.sessions) this.applySessions(t.sessions);
     this.upsertAll('epic_time_session_watermarks', t.epic_time_session_watermarks, undefined, [
       'session_id',
@@ -1150,6 +1153,60 @@ class ReplicaApplyRun {
       ...this.tables.epics.map((epic) => epic.id),
     ]);
     return (epicId) => keep.has(epicId);
+  }
+
+  private applyUsage(): void {
+    const { usage_runs: runs, usage_run_models: models } = this.tables;
+    // The digest covers revisions only. Advancing one without its model set
+    // would hide a dropped update and prevent a same-revision retry.
+    if (!runs || !models) return;
+    const incoming = new Set<string>();
+    const accepted = new Set<string>();
+    for (const run of runs) {
+      this.assertInPayload('usage_runs', run);
+      if (incoming.has(run.id)) throw new ReplicaApplyError('usage_runs', run.id, 'duplicate run');
+      incoming.add(run.id);
+      const local = this.get<{ project_id: string; revision: number }>(
+        'SELECT project_id, revision FROM usage_runs WHERE id=?',
+        run.id,
+      );
+      if (local && local.project_id !== run.project_id)
+        throw new ReplicaApplyError('usage_runs', run.id, 'run belongs to another project');
+      if (this.full || !local || run.revision > local.revision) accepted.add(run.id);
+    }
+    if (this.full) this.inProjects('DELETE FROM usage_runs WHERE project_id IN');
+    this.upsertAll(
+      'usage_runs',
+      runs.filter((row) => accepted.has(row.id)),
+    );
+    if (!this.full && accepted.size) {
+      this.run(
+        'DELETE FROM usage_run_models WHERE run_id IN (SELECT value FROM json_each(?))',
+        JSON.stringify([...accepted]),
+      );
+    }
+    for (const row of models) {
+      if (!incoming.has(row.run_id))
+        throw new ReplicaApplyError('usage_run_models', row.run_id, 'missing run in payload');
+    }
+    this.upsertAll(
+      'usage_run_models',
+      models.filter((row) => accepted.has(row.run_id)),
+      undefined,
+      ['run_id', 'observed_model', 'model_evidence'],
+    );
+  }
+
+  private insertHistory(table: 'work_events' | 'gate_events'): void {
+    const rows = this.tables[table];
+    if (!rows?.length) return;
+    const columns = Object.keys(rows[0]) as Array<keyof (typeof rows)[number]>;
+    const sql = `INSERT OR IGNORE INTO ${table} (${columns.join(', ')})
+                 VALUES (${columns.map(() => '?').join(', ')})`;
+    for (const row of rows) {
+      this.assertInPayload(table, row);
+      this.write(table, row.id, () => this.run(sql, ...columns.map((column) => row[column])));
+    }
   }
 
   private assertInPayload(table: string, row: { id: string; project_id: string }): void {

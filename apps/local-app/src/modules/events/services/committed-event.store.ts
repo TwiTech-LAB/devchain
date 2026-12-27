@@ -1,10 +1,12 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
+import { recordProjectChange } from '../../storage/db/record-project-change';
 import { TransactionRunner } from '../../storage/db/transaction-runner';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import type { EventName } from '../catalog';
 import {
   DurableEventRegistryService,
@@ -13,6 +15,7 @@ import {
   type RegisteredDurableEventSubscriber,
 } from './durable-event-registry.service';
 import { parseCommittedEventPayloadForReplay } from './committed-event-replay';
+import { toEventProjectChange, type EventChangeDetail } from './event-project-change';
 
 export interface ClaimedDurableDelivery {
   deliveryId: string;
@@ -31,18 +34,31 @@ export class CommittedEventStore {
   constructor(
     @Inject(DB_CONNECTION) db: BetterSQLite3Database,
     private readonly registry: DurableEventRegistryService,
+    @Optional() private readonly journal: ProjectChangeJournal = new ProjectChangeJournal(),
   ) {
     this.rawClient = getRawSqliteClient(db);
     this.transactionRunner = new TransactionRunner(this.rawClient);
   }
 
-  appendInCurrentTransaction(event: PreparedEvent): void {
+  /** `detail` feeds the project change journal only. It is not stored with the event. */
+  appendInCurrentTransaction(event: PreparedEvent, detail?: EventChangeDetail): void {
     if (!this.rawClient.inTransaction) {
       throw new Error('Committed event append requires an active SQLite transaction.');
     }
     this.insertRows(event);
+    const fact = toEventProjectChange(event, detail);
+    if (fact) {
+      recordProjectChange(
+        this.transactionRunner,
+        this.journal,
+        fact.projectId,
+        fact.change,
+        this.rawClient,
+      );
+    }
   }
 
+  /** Does not feed the project change journal. The writer of such a fact appends it. */
   appendCommitted(event: PreparedEvent): Promise<void> {
     return this.transactionRunner.runImmediateQueued(() => this.insertRows(event));
   }

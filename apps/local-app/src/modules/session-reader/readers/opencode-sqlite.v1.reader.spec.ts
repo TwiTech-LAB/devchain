@@ -1,9 +1,11 @@
+import { readOpencodeUsage } from './opencode-usage';
 import Database from 'better-sqlite3';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { OpencodeSqliteV1Reader } from './opencode-sqlite.v1.reader';
 import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
+import { PricingService } from '../services/pricing.service';
 import type { PricingServiceInterface } from '../services/pricing.interface';
 import { coalesceAssistantTurns } from '../adapters/utils/coalesce-turns';
 import { toStepLabel } from '../adapters/utils/turn-steps';
@@ -152,6 +154,42 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('OpencodeSqliteV1Reader', () => {
+  // Only a relational fixture exercises the step-to-message join.
+  it('counts step-finish per parent model without also counting message tokens', () => {
+    const dbPath = seedDb(newDbPath(), {
+      messages: ['a', 'b'].map((modelID, i) => ({
+        id: modelID,
+        timeCreated: i + 1,
+        data: { role: 'assistant', modelID, tokens: { input: 900 } },
+        parts: [
+          { data: { type: 'step-finish', tokens: { input: 7 + i, output: 1 }, cost: i * 0.25 } },
+        ],
+      })),
+    });
+    const reader = new OpencodeSqliteV1Reader(undefined, { busyTimeoutMs: 1, openRetries: 0 });
+    expect(readOpencodeUsage(dbPath, 'ses_test').models).toMatchObject([
+      { model: 'a', input: 7, output: 1, recordedCostUsd: null, evidence: 'request' },
+      { model: 'b', input: 8, output: 1, recordedCostUsd: 0.25, evidence: 'request' },
+    ]);
+    expect(reader.readSummary(dbPath, 'ses_test').metrics.totalTokens).toBe(17);
+    expect(reader.readSession(dbPath, 'ses_test').session.metrics.totalTokens).toBe(17);
+    expect(readOpencodeUsage(dbPath, 'absent').ok).toBe(false);
+  });
+
+  it('fails the usage read on a locked container', () => {
+    const dbPath = seedDb(newDbPath(), { messages: [] });
+    const db = new Database(dbPath);
+    try {
+      db.pragma('journal_mode = DELETE');
+      db.exec('BEGIN EXCLUSIVE');
+      expect(
+        readOpencodeUsage(dbPath, 'ses_test', { busyTimeoutMs: 1, openRetries: 0 }),
+      ).toMatchObject({ ok: false, models: [] });
+    } finally {
+      db.close();
+    }
+  });
+
   describe('model catalog, context usage and cost', () => {
     /** A GLM session whose assistant rows carry OpenCode's recorded cost and (optionally) tokens. */
     function glmMessages(
@@ -260,7 +298,115 @@ describe('OpencodeSqliteV1Reader', () => {
     });
   });
 
+  describe('recorded cost of a model without a price', () => {
+    const pricing = new PricingService();
+    const tokens = { input: 100_000, output: 1_000 };
+
+    interface CostMessage {
+      model?: string;
+      messageCost?: number;
+      /** One step-finish part for each entry; undefined is a step that reports no cost. */
+      stepCosts: (number | undefined)[];
+    }
+
+    function seedCosts(messages: CostMessage[]): string {
+      return seedDb(newDbPath(), {
+        messages: messages.map(({ model = 'unlisted-model', messageCost, stepCosts }, i) => ({
+          id: `msg_${i + 1}`,
+          timeCreated: 1_000 + i,
+          data: { role: 'assistant', modelID: model, cost: messageCost },
+          parts: [
+            { data: { type: 'text', text: 'Hi' } },
+            ...stepCosts.map((cost) => ({ data: { type: 'step-finish', tokens, cost } })),
+          ],
+        })),
+      });
+    }
+
+    function sessionCost(dbPath: string): number {
+      const reader = new OpencodeSqliteV1Reader(pricing);
+      const full = reader.readSession(dbPath, 'ses_test').session.metrics.costUsd;
+      expect(reader.readSummary(dbPath, 'ses_test').metrics.costUsd).toBe(full);
+      return full;
+    }
+
+    function usageCost(dbPath: string): number {
+      const usage = readOpencodeUsage(dbPath, 'ses_test');
+      expect(usage.ok).toBe(true);
+      return usage.models.reduce((sum, row) => sum + (row.recordedCostUsd ?? 0), 0);
+    }
+
+    it('adds it to the priced cost of another model', () => {
+      const dbPath = seedCosts([
+        { model: 'gpt-5.4', stepCosts: [undefined] },
+        { stepCosts: [0.5] },
+      ]);
+
+      expect(sessionCost(dbPath)).toBeCloseTo(0.765, 10);
+      expect(usageCost(dbPath)).toBe(0.5);
+    });
+
+    it.each([
+      { name: 'on the step only', stepCosts: [0.5], messageCost: undefined, expected: 0.5 },
+      { name: 'on the message only', stepCosts: [undefined], messageCost: 0.5, expected: 0.5 },
+      { name: 'on both, once', stepCosts: [0.5], messageCost: 0.7, expected: 0.5 },
+      { name: 'on one of two steps', stepCosts: [undefined, 0.5], messageCost: 0.7, expected: 0.5 },
+      { name: 'of 0 on the step', stepCosts: [0], messageCost: 0.7, expected: 0 },
+    ])('takes a recorded cost $name', ({ stepCosts, messageCost, expected }) => {
+      const dbPath = seedCosts([{ stepCosts, messageCost }]);
+
+      expect(sessionCost(dbPath)).toBe(expected);
+      expect(usageCost(dbPath)).toBe(expected);
+    });
+
+    it('takes the message cost when the message has no step-finish part', () => {
+      expect(sessionCost(seedCosts([{ stepCosts: [], messageCost: 0.5 }]))).toBe(0.5);
+    });
+
+    it('takes the step cost when another part of the message holds malformed JSON', () => {
+      const dbPath = seedCosts([{ stepCosts: [0.5], messageCost: 0.7 }]);
+      withWritable(dbPath, (db) => {
+        db.prepare("UPDATE part SET data = '{' WHERE json_extract(data,'$.type') = 'text'").run();
+      });
+
+      expect(sessionCost(dbPath)).toBe(0.5);
+    });
+
+    it('keeps the recorded cost of each of two models', () => {
+      const dbPath = seedCosts([
+        { model: 'unlisted-a', stepCosts: [0.5] },
+        { model: 'unlisted-b', stepCosts: [0.25], messageCost: 0.7 },
+      ]);
+
+      expect(sessionCost(dbPath)).toBe(0.75);
+      expect(usageCost(dbPath)).toBe(0.75);
+    });
+  });
+
   describe('readSummary — native aggregate parity', () => {
+    it('keeps the summary when an unrelated part holds malformed JSON, and fails the capture', () => {
+      const dbPath = seedDb(newDbPath(), {
+        messages: [
+          {
+            id: 'msg_assistant',
+            timeCreated: 2_000,
+            data: { role: 'assistant', modelID: 'glm-5.1' },
+            parts: [
+              { data: { type: 'text', text: 'Hi' } },
+              { data: { type: 'step-finish', tokens: { input: 80, output: 1 } } },
+            ],
+          },
+        ],
+      });
+      const db = new Database(dbPath);
+      db.prepare("UPDATE part SET data = '{' WHERE json_extract(data,'$.type') = 'text'").run();
+      db.close();
+
+      const summary = new OpencodeSqliteV1Reader(makePricing()).readSummary(dbPath, 'ses_test');
+      expect(summary.metrics.inputTokens).toBe(80);
+      expect(readOpencodeUsage(dbPath, 'ses_test').ok).toBe(false);
+    });
+
     it('matches every exact full-parse metric without constructing message graphs', () => {
       const pricing = makePricing();
       const dbPath = seedDb(newDbPath(), {
@@ -814,6 +960,8 @@ describe('OpencodeSqliteV1Reader', () => {
       withWritable(dbPath, (db) => {
         db.exec(SCHEMA_SQL);
         seedCandidate(db, 'ses_close', '/home/me/proj', 10_000);
+        seedCandidate(db, 'ses_child', '/home/me/proj', 10_100);
+        db.exec("UPDATE session SET parent_id='ses_close' WHERE id='ses_child'");
         seedCandidate(db, 'ses_near', '/home/me/proj', 10_500);
         seedCandidate(db, 'ses_other_dir', '/home/me/elsewhere', 10_050);
         seedCandidate(db, 'ses_out_of_window', '/home/me/proj', 999_999);
@@ -839,6 +987,7 @@ describe('OpencodeSqliteV1Reader', () => {
           `INSERT INTO session (id, title, model, agent, parent_id, directory, project_id, time_created, time_updated)
            VALUES ('ses_wt', '', NULL, '', NULL, '/somewhere/else', 'p1', 10000, 10000)`,
         ).run();
+        db.exec('ALTER TABLE session DROP COLUMN parent_id');
       });
 
       const candidates = new OpencodeSqliteV1Reader().findSessionCandidates(dbPath, {

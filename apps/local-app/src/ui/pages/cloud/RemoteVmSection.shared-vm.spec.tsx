@@ -1,6 +1,6 @@
 // The page with an in-memory API is the cheapest reliable layer for entry points,
 // explicit Force confirmation, refreshed refusal context and Activity Retry routing.
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
   REMOTE,
@@ -10,11 +10,14 @@ import {
   renderSection,
   resetRemoteVmFixture,
 } from './testing/remote-vm-section.fixture';
+import { useHomeSocket } from '@/ui/hooks/useHomeSocket';
+import type { PhonesBeforeReset } from '@/modules/remotes/dtos/phones-before-reset.dto';
 import type { SharedVmGuardContext } from './lib/remote-vm-contracts';
 import { SharedVmGuardApiError } from './lib/remote-vm-errors';
 
 const mockUseAllProjects = jest.fn();
 const mockUseWorkspaces = jest.fn();
+import { VM_SIGN_INS_LOST_TEXT } from '@/modules/remotes/dtos/shared-vm.dto';
 jest.mock('@/ui/hooks/useAllProjects', () => ({
   useAllProjects: () => mockUseAllProjects(),
   useWorkspaces: () => mockUseWorkspaces(),
@@ -115,6 +118,20 @@ describe('Shared VM Reset and Destroy', () => {
     },
   );
 
+  it.each(['Reset VM', 'Destroy VM'])(
+    'says before %s which sign-ins are lost, also without a warning to accept',
+    async (action) => {
+      fx.overrides.readSharedVm = async () => context([]);
+      renderSection();
+      await pickVmMenu('lab-vm', action);
+      const dialog = screen.getByRole('dialog');
+      await waitFor(() =>
+        expect(within(dialog).getByRole('button', { name: action })).toBeEnabled(),
+      );
+      expect(dialog).toHaveTextContent(VM_SIGN_INS_LOST_TEXT);
+    },
+  );
+
   it('allows zero-project users without Force', async () => {
     fx.overrides.readSharedVm = async () => context([]);
     renderSection();
@@ -128,6 +145,103 @@ describe('Shared VM Reset and Destroy', () => {
       'r1',
       { force: false, forceOccupied: false, confirmedOccupancy: context([]).occupancy },
     ]);
+  });
+
+  describe('the phones that use only this VM', () => {
+    const openReset = async (action = 'Reset VM') => {
+      fx.overrides.readSharedVm = async () => context([]);
+      renderSection();
+      await pickVmMenu('lab-vm', action);
+      const dialog = screen.getByRole('dialog');
+      const button = within(dialog).getByRole('button', { name: action });
+      await waitFor(() => expect(button).toBeEnabled());
+      return { dialog, button };
+    };
+    const SAVED = 'DevChain saves them as known, not verified.';
+    const NOT_SAVED = 'They were never verified or scanned, so DevChain does not save their names.';
+    const UNREADABLE = 'DevChain could not read the phones of this VM.';
+
+    it('names the phones that the reset saves, and counts the others', async () => {
+      fx.overrides.readPhonesBeforeReset = async () => ({
+        readable: true,
+        phones: [{ kid: 'k1', name: 'Pixel' }, { kid: 'k2' }],
+        notSaved: 50,
+      });
+      const { dialog } = await openReset();
+      await waitFor(() =>
+        expect(dialog).toHaveTextContent(
+          `These phones use only this VM: Pixel, Mobile device. ${SAVED}`,
+        ),
+      );
+      expect(dialog).toHaveTextContent(`50 more phones use only this VM. ${NOT_SAVED}`);
+      expect(fx.calls.readPhonesBeforeReset.map(([id]) => id)).toEqual(['r1']);
+    });
+
+    it('shows nothing if Home knows each phone', async () => {
+      const { dialog } = await openReset();
+      await waitFor(() => expect(dialog).not.toHaveTextContent('Checking the phones'));
+      expect(dialog).not.toHaveTextContent(/use only this VM|could not read the phones/);
+    });
+
+    it.each([
+      ['a failure', () => Promise.reject(new Error('HTTP 500'))],
+      [
+        'an answer without the phones',
+        () => Promise.resolve({ readable: false, phones: [], notSaved: 0 }),
+      ],
+    ])(
+      'says that it could not read them after %s, and the reset can start',
+      async (_name, read) => {
+        fx.overrides.readPhonesBeforeReset = read;
+        const { dialog, button } = await openReset();
+        expect(dialog).toHaveTextContent(UNREADABLE);
+        await userEvent.click(button);
+        expect(fx.calls.resetVm).toHaveLength(1);
+      },
+    );
+
+    it('waits for the phones before the reset can start, at most 10 seconds', async () => {
+      let answer!: (phones: PhonesBeforeReset) => void;
+      fx.overrides.readPhonesBeforeReset = () => new Promise((resolve) => (answer = resolve));
+      fx.overrides.readSharedVm = async () => context([]);
+      renderSection();
+      const setTimer = window.setTimeout;
+      let tenSecondsOver!: () => void;
+      const timers = jest.spyOn(window, 'setTimeout').mockImplementation(((
+        call: () => void,
+        ms?: number,
+      ) => {
+        if (ms !== 10_000) return setTimer(call, ms);
+        tenSecondsOver = call;
+        return 0;
+      }) as typeof window.setTimeout);
+      try {
+        await pickVmMenu('lab-vm', 'Reset VM');
+        const dialog = screen.getByRole('dialog');
+        const button = within(dialog).getByRole('button', { name: 'Reset VM' });
+        await waitFor(() => expect(dialog).not.toHaveTextContent('Checking other users…'));
+        expect(dialog).toHaveTextContent('Checking the phones of this VM…');
+        expect(button).toBeDisabled();
+
+        act(() => tenSecondsOver());
+        expect(dialog).toHaveTextContent(UNREADABLE);
+        expect(button).toBeEnabled();
+
+        // A late answer is still better than none.
+        answer({ readable: true, phones: [{ kid: 'k1', name: 'Pixel' }], notSaved: 0 });
+        await waitFor(() =>
+          expect(dialog).toHaveTextContent('These phones use only this VM: Pixel.'),
+        );
+        expect(button).toBeEnabled();
+      } finally {
+        timers.mockRestore();
+      }
+    });
+
+    it('does not ask for a Destroy', async () => {
+      await openReset('Destroy VM');
+      expect(fx.calls.readPhonesBeforeReset).toEqual([]);
+    });
   });
 
   it('uses one confirmation for both offline login loss and unknown occupancy', async () => {
@@ -299,5 +413,226 @@ describe('Shared VM Reset and Destroy', () => {
       ]),
     );
     expect(fx.calls.destroyVm).toEqual([]);
+  });
+
+  it.each([
+    ['reset_vm', false],
+    ['destroy_vm', true],
+  ] as const)(
+    'retries %s without a Force when the outcome of its last request is unknown',
+    async (kind, force) => {
+      fx.operationsData = [
+        {
+          ...makeOperation(),
+          kind,
+          projectId: null,
+          state: 'failed',
+          details: { force },
+          steps: [
+            {
+              id: 'destroy',
+              label: 'Destroy the VM',
+              state: 'failed',
+              error: {
+                code: 'VM_DELETE_OUTCOME_UNKNOWN',
+                message: 'Look at the task history of this VM in Proxmox.',
+              },
+            },
+          ],
+        },
+      ];
+      renderSection();
+      await userEvent.click(await screen.findByRole('button', { name: /^Activity/ }));
+      const activity = screen.getByRole('dialog');
+      await userEvent.click(await within(activity).findByRole('button', { name: /lab-vm/ }));
+      expect(activity).toHaveTextContent('Look at the task history of this VM in Proxmox.');
+      expect(within(activity).queryByRole('button', { name: /force/i })).toBeNull();
+      await userEvent.click(within(activity).getByRole('button', { name: 'Retry' }));
+      await waitFor(() => expect(fx.calls.retryOperation).toHaveLength(1));
+      expect(JSON.stringify(fx.calls.retryOperation)).not.toMatch(/force/i);
+      expect(screen.queryByRole('checkbox', { name: /force/i })).toBeNull();
+    },
+  );
+
+  describe('a stopped Reset or Destroy whose VM has logins that DevChain does not store', () => {
+    const codex = { name: 'codex', id: 'b'.repeat(32) };
+    const xai = { name: 'opencode:xai', id: 'c'.repeat(32) };
+    const failOperation = (
+      kind: 'reset_vm' | 'destroy_vm' | 'update_logins',
+      details: Record<string, unknown>,
+    ) => {
+      fx.operationsData = [
+        {
+          ...makeOperation(),
+          kind,
+          projectId: null,
+          state: 'failed',
+          details: { force: false, ...details },
+          steps: [
+            {
+              id: 'pull_families',
+              label: 'Save logins',
+              state: 'failed',
+              error: { code: 'PROVIDER_AUTH_LOGIN_NOT_STORED', message: 'Not stored' },
+            },
+          ],
+        },
+      ];
+    };
+    const clickRetry = async () => {
+      renderSection();
+      await userEvent.click(await screen.findByRole('button', { name: /^Activity/ }));
+      await userEvent.click(
+        await within(screen.getByRole('dialog')).findByRole('button', { name: /lab-vm/ }),
+      );
+      await userEvent.click(
+        within(screen.getByRole('dialog')).getByRole('button', { name: 'Retry' }),
+      );
+    };
+    const question = () => screen.findByRole('dialog', { name: 'Go on without these logins?' });
+    const openConfirmation = async (kind: 'reset_vm' | 'destroy_vm' | 'update_logins') => {
+      failOperation(kind, { familyPull: { unsavedLogins: [codex, xai] } });
+      await clickRetry();
+      const dialog = await question();
+      expect(dialog).toHaveTextContent('Codex, OpenCode (xai)');
+      expect(fx.calls.retryOperation).toEqual([]);
+      return dialog;
+    };
+
+    it.each([
+      ['reset_vm', 'Reset without saving them'],
+      ['destroy_vm', 'Destroy without saving them'],
+    ] as const)('retries %s with the named logins and without Force', async (kind, confirm) => {
+      const dialog = await openConfirmation(kind);
+      await userEvent.click(within(dialog).getByRole('button', { name: confirm }));
+      await waitFor(() =>
+        expect(fx.calls.retryOperation).toEqual([
+          ['op1', { vm: { confirmedUnsavedLogins: [codex, xai] } }],
+        ]),
+      );
+    });
+
+    // Change logins replaces only the login: the VM stays.
+    it('retries Change logins with the named logins and does not speak of a lost VM', async () => {
+      const dialog = await openConfirmation('update_logins');
+      expect(dialog).not.toHaveTextContent(/lost with the VM|Destroy|Reset/);
+      await userEvent.click(within(dialog).getByRole('button', { name: /without saving them/ }));
+      await waitFor(() =>
+        expect(fx.calls.retryOperation).toEqual([
+          ['op1', { vm: { confirmedUnsavedLogins: [codex, xai] } }],
+        ]),
+      );
+    });
+
+    it.each([
+      ['every login', [codex, xai], [codex, xai]],
+      ['only the readable one', [codex, xai], [xai]],
+    ])('offers to save %s as a new login', async (_case, asked, savable) => {
+      failOperation('reset_vm', {
+        familyPull: {
+          unsavedLogins: asked.map((login) =>
+            savable.includes(login) ? { ...login, savable: true } : login,
+          ),
+        },
+      });
+      await clickRetry();
+      const dialog = await question();
+      expect(dialog).toHaveTextContent('DevChain cannot show whose login it is');
+      expect(dialog).toHaveTextContent('not assigned to any VM');
+      const partly = /can save only OpenCode \(xai\)/;
+      if (savable.length < asked.length) expect(dialog).toHaveTextContent(partly);
+      else expect(dialog).not.toHaveTextContent(partly);
+      expect(
+        within(dialog).getByRole('button', { name: 'Reset without saving them' }),
+      ).toBeEnabled();
+
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Save as a new login' }));
+      await waitFor(() =>
+        expect(fx.calls.retryOperation).toEqual([['op1', { vm: { saveAsNewLogins: savable } }]]),
+      );
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    });
+
+    it('does not offer to save a login that DevChain cannot read', async () => {
+      const dialog = await openConfirmation('reset_vm');
+      expect(within(dialog).queryByRole('button', { name: /Save as a new login/ })).toBeNull();
+      expect(dialog).not.toHaveTextContent('whose login it is');
+    });
+
+    it('asks only for the login that changed after the user confirmed, and says so', async () => {
+      const confirmed = [{ ...codex, id: 'a'.repeat(32) }, xai];
+      failOperation('destroy_vm', {
+        familyPull: { unsavedLogins: [codex, xai] },
+        confirmedUnsavedLogins: confirmed,
+      });
+      await clickRetry();
+      const dialog = await question();
+      expect(dialog).toHaveTextContent('a Codex login');
+      expect(dialog).toHaveTextContent('This login changed after you confirmed.');
+      expect(dialog).not.toHaveTextContent('xai');
+      await userEvent.click(within(dialog).getByRole('button', { name: /without saving them/ }));
+      await waitFor(() =>
+        expect(fx.calls.retryOperation).toEqual([
+          ['op1', { vm: { confirmedUnsavedLogins: [codex] } }],
+        ]),
+      );
+    });
+
+    it('confirms the logins of the open question, not newer ones that arrive meanwhile', async () => {
+      const newer = { ...codex, id: 'd'.repeat(32) };
+      failOperation('destroy_vm', { familyPull: { unsavedLogins: [codex] } });
+      fx.overrides.retryOperation = async () => fx.operationsData[0];
+      await clickRetry();
+      const dialog = await question();
+      failOperation('destroy_vm', { familyPull: { unsavedLogins: [newer] } });
+      act(() => {
+        for (const [handlers] of jest.mocked(useHomeSocket).mock.calls)
+          handlers.message?.({
+            topic: 'remote-operations',
+            type: 'progress',
+            payload: fx.operationsData[0],
+          });
+      });
+      await userEvent.click(within(dialog).getByRole('button', { name: /without saving them/ }));
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+
+      await userEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+      await userEvent.click(
+        within(await question()).getByRole('button', { name: /without saving them/ }),
+      );
+      await waitFor(() =>
+        expect(fx.calls.retryOperation).toEqual([
+          ['op1', { vm: { confirmedUnsavedLogins: [codex] } }],
+          ['op1', { vm: { confirmedUnsavedLogins: [newer] } }],
+        ]),
+      );
+    });
+
+    it('retries without a question when an older build saved only names', async () => {
+      failOperation('destroy_vm', {
+        familyPull: { unsavedLogins: ['codex'] },
+      });
+      await clickRetry();
+      await waitFor(() => expect(fx.calls.retryOperation).toHaveLength(1));
+      expect(JSON.stringify(fx.calls.retryOperation)).not.toContain('confirmedUnsavedLogins');
+    });
+
+    it('does not retry after Cancel', async () => {
+      const dialog = await openConfirmation('destroy_vm');
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(fx.calls.retryOperation).toEqual([]);
+    });
+
+    it('keeps the question open with the reason when the server refuses the Retry', async () => {
+      fx.overrides.retryOperation = async () => {
+        throw new Error('Only a failed operation can be retried.');
+      };
+      const dialog = await openConfirmation('destroy_vm');
+      const confirm = within(dialog).getByRole('button', { name: 'Destroy without saving them' });
+      await userEvent.click(confirm);
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent('Only a failed operation');
+      expect(confirm).toBeEnabled();
+    });
   });
 });

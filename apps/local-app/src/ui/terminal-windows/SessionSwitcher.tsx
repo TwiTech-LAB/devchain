@@ -17,10 +17,11 @@ import {
   useTerminalQuestions,
 } from '@/ui/components/terminal/questions/context';
 
-interface SessionSwitcherProps {
+export interface SessionSwitcherProps {
   current: TerminalWindowState;
   isFocused: boolean;
-  onSessionSwitch: (session: ActiveSession) => void;
+  /** `projectId` is the project whose list has the session. */
+  onSessionSwitch: (session: ActiveSession, projectId: string | null) => void;
 }
 
 export function SessionSwitcher({ current, isFocused, onSessionSwitch }: SessionSwitcherProps) {
@@ -78,11 +79,11 @@ export function SessionSwitcher({ current, isFocused, onSessionSwitch }: Session
       if (!target) return;
       event.preventDefault();
       event.stopPropagation();
-      if (target.id !== current.sessionId) onSessionSwitch(target);
+      if (target.id !== current.sessionId) onSessionSwitch(target, selectedProjectId ?? null);
     };
     document.addEventListener('keydown', switchByNumber, true);
     return () => document.removeEventListener('keydown', switchByNumber, true);
-  }, [isFocused, sessions, current.sessionId, onSessionSwitch]);
+  }, [isFocused, sessions, current.sessionId, onSessionSwitch, selectedProjectId]);
 
   const detail = (name: string) => current.details?.find((d) => d.label === name)?.value;
   const { active: question } = selectSessionQuestions(attention, current.sessionId ?? '');
@@ -125,7 +126,7 @@ export function SessionSwitcher({ current, isFocused, onSessionSwitch }: Session
               <Menu.Item
                 key={session.id}
                 disabled={current.sessionId === session.id}
-                onSelect={() => onSessionSwitch(session)}
+                onSelect={() => onSessionSwitch(session, selectedProjectId ?? null)}
                 className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 outline-none focus:bg-accent data-[disabled]:opacity-60"
               >
                 <span className="truncate">{name}</span>

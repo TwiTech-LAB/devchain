@@ -101,6 +101,7 @@ const timestamp = z.string().min(1);
 const sqliteBool = z.union([z.literal(0), z.literal(1)]);
 const int = z.number().int();
 const text = z.string();
+const epicKind = z.enum(['phase', 'remediation', 'backlog', 'general']);
 /**
  * `sessions.inherited_session_ids`: the save point SQL appends to this JSON array, and the
  * row store reads only full 36-character session ids from it.
@@ -440,8 +441,133 @@ export const ReplicaEpicRowSchema = z
     version: int,
     data: text.nullable(),
     skills_required: text.nullable(),
+    kind: epicKind.nullable().optional(),
+    remediates_epic_id: id.nullable().optional(),
+    remediates_task_id: id.nullable().optional(),
     created_at: timestamp,
     updated_at: timestamp,
+  })
+  .strict();
+
+export const ReplicaUsageRunRowSchema = z
+  .object({
+    id,
+    project_id: id,
+    session_id: id,
+    ordinal: int.nonnegative(),
+    kind: z.enum(['launch', 'restore', 'fork', 'rollback', 'rebind', 'adopted']),
+    parent_session_id: id.nullable(),
+    agent_id: id.nullable(),
+    agent_name: text.nullable(),
+    agent_role: text.nullable(),
+    track_id: id.nullable(),
+    provider_name: text.nullable(),
+    provider_config_name: text.nullable(),
+    configured_model: text.nullable(),
+    configured_effort: text.nullable(),
+    started_at: timestamp,
+    ended_at: timestamp.nullable(),
+    end_reason: text.nullable(),
+    capture_state: z.enum(['open', 'final_pending', 'complete', 'partial', 'unavailable']),
+    limitations: text,
+    source_key: text.nullable(),
+    baseline_json: text.nullable(),
+    carried_json: text.nullable(),
+    last_good_json: text.nullable(),
+    checkpoint_json: text.nullable(),
+    revision: int.positive(),
+    updated_at: timestamp,
+  })
+  .strict();
+
+export const ReplicaUsageRunModelRowSchema = z
+  .object({
+    run_id: id,
+    observed_model: text,
+    model_evidence: z.enum(['request', 'turn_context', 'run_summary', 'none']),
+    input: int.nullable(),
+    output: int.nullable(),
+    cache_read: int.nullable(),
+    cache_write: int.nullable(),
+    request_count: int.nullable(),
+    first_seen_at: timestamp.nullable(),
+    last_seen_at: timestamp.nullable(),
+    recorded_cost_usd: z.number().nullable(),
+    native_amount: z.number().nullable(),
+    native_unit: text.nullable(),
+  })
+  .strict();
+
+export const ReplicaGateEventRowSchema = z
+  .object({
+    id,
+    project_id: id,
+    recorded_at: timestamp,
+    fact: z.enum([
+      'request',
+      'request_epic',
+      'delivery',
+      'reply',
+      'triage',
+      'finding',
+      'finding_event',
+    ]),
+    request_id: id.nullable(),
+    ref: text.nullable(),
+    kind: z.enum(['plan_validation', 'code_review', 'peer_review']).nullable(),
+    track_id: id.nullable(),
+    epic_id: id.nullable(),
+    phase_root_id: id.nullable(),
+    agent_id: id.nullable(),
+    agent_name: text.nullable(),
+    agent_role: text.nullable(),
+    session_id: id.nullable(),
+    run_id: id.nullable(),
+    attempt_id: id.nullable(),
+    outcome: z.enum(['pending', 'queued', 'delivered', 'failed']).nullable(),
+    decision: z.enum(['approved', 'changes_requested']).nullable(),
+    tier: text.nullable(),
+  })
+  .strict();
+
+export const ReplicaWorkEventRowSchema = z
+  .object({
+    id,
+    project_id: id,
+    source_event_id: id,
+    recorded_at: timestamp,
+    occurred_at: timestamp,
+    fact: z.enum(['epic_created', 'epic_updated', 'epic_deleted']),
+    epic_id: id,
+    parent_epic_id: id.nullable(),
+    root_epic_id: id,
+    root_kind: epicKind.nullable(),
+    remediates_epic_id: id.nullable(),
+    remediates_task_id: id.nullable(),
+    track_id: id.nullable(),
+    actor_type: z.enum(['agent', 'guest']).nullable(),
+    actor_agent_id: id.nullable(),
+    actor_session_id: id.nullable(),
+    actor_run_id: id.nullable(),
+    actor_name: text.nullable(),
+    actor_role: text.nullable(),
+    actor_provider: text.nullable(),
+    actor_model: text.nullable(),
+    from_status_id: id.nullable(),
+    from_status_label: text.nullable(),
+    to_status_id: id.nullable(),
+    to_status_label: text.nullable(),
+    from_agent_id: id.nullable(),
+    from_agent_name: text.nullable(),
+    from_agent_role: text.nullable(),
+    from_agent_provider: text.nullable(),
+    from_agent_model: text.nullable(),
+    to_agent_id: id.nullable(),
+    to_agent_name: text.nullable(),
+    to_agent_role: text.nullable(),
+    to_agent_provider: text.nullable(),
+    to_agent_model: text.nullable(),
+    detail_json: text.nullable(),
   })
   .strict();
 
@@ -672,6 +798,10 @@ const liveTablesShape = {
   tracks: z.array(ReplicaTrackRowSchema).optional(),
   agents: z.array(ReplicaAgentRowSchema),
   epics: z.array(ReplicaEpicRowSchema),
+  work_events: z.array(ReplicaWorkEventRowSchema).optional(),
+  gate_events: z.array(ReplicaGateEventRowSchema).optional(),
+  usage_runs: z.array(ReplicaUsageRunRowSchema).optional(),
+  usage_run_models: z.array(ReplicaUsageRunModelRowSchema).optional(),
   epic_tags: z.array(ReplicaEpicTagEntrySchema),
   epic_comments: z.array(ReplicaEpicCommentRowSchema),
   epic_relations: z.array(ReplicaEpicRelationRowSchema),
@@ -934,6 +1064,10 @@ export const ProjectReplicaChangesSchema = z
       message: 'changes carry a live replica',
     }),
     idSets: ProjectReplicaIdSetsSchema.optional(),
+    workEventCount: int.nonnegative().optional(),
+    gateEventCount: int.nonnegative().optional(),
+    usageRunCount: int.nonnegative().optional(),
+    usageRunDigest: text.regex(/^[0-9a-f]{64}$/).optional(),
   })
   .strict();
 

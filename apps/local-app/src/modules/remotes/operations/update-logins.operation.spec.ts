@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { HostProviderAuthService } from '../host/host-provider-auth.service';
 import { RemoteApiKeyService } from '../auth/remote-api-key.service';
 import { Test } from '@nestjs/testing';
 import { NotFoundError } from '../../../common/errors/error-types';
@@ -47,7 +51,12 @@ describe('UpdateLoginsOperation', () => {
     applyProviderAuth: jest.fn(),
     verifyProviderAuth: jest.fn(),
   };
-  const writeback = { pause: jest.fn(), resume: jest.fn(), pullFamiliesNow: jest.fn() };
+  const writeback = {
+    pause: jest.fn(),
+    resume: jest.fn(),
+    pullFamiliesNow: jest.fn(),
+    loginsOnlyOnVm: jest.fn(),
+  };
   const vault = {
     get: jest.fn(),
     familiesOfRemote: jest.fn(),
@@ -121,6 +130,7 @@ describe('UpdateLoginsOperation', () => {
     host.remoteRuntime.mockResolvedValue({ version: '1.0.0' });
     host.verifyProviderAuth.mockResolvedValue({ ok: true });
     writeback.pullFamiliesNow.mockResolvedValue({ pulled: true });
+    writeback.loginsOnlyOnVm.mockResolvedValue([]);
     vault.get.mockImplementation(async (id: string) => ({
       id,
       label: id,
@@ -287,8 +297,39 @@ describe('UpdateLoginsOperation', () => {
 
   it('refuses an offline pull without releasing a family', async () => {
     writeback.pullFamiliesNow.mockResolvedValue({ pulled: false });
-    await expect(run('pull_families')).rejects.toMatchObject({ code: 'PROVIDER_AUTH_PULL_FAILED' });
+    await expect(run('pull_families')).rejects.toMatchObject({
+      code: 'PROVIDER_AUTH_PULL_FAILED',
+      message: expect.stringContaining('must be online'),
+    });
     expect(vault.release).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'refuses to change a provider with two held logins (force: %s)',
+    async (force) => {
+      details.force = force;
+      writeback.pullFamiliesNow.mockResolvedValue({ pulled: false, ambiguous: ['agy', 'codex'] });
+      await expect(run('pull_families')).rejects.toMatchObject({
+        code: 'PROVIDER_AUTH_LOGIN_AMBIGUOUS',
+        message: expect.stringContaining('more than one codex login'),
+      });
+      expect(vault.release).not.toHaveBeenCalled();
+    },
+  );
+
+  it('changes a provider while another one has two held logins, unless a login was not stored', async () => {
+    writeback.pullFamiliesNow.mockResolvedValue({ pulled: false, ambiguous: ['agy'] });
+    await expect(run('pull_families')).resolves.toBeUndefined();
+
+    writeback.pullFamiliesNow.mockResolvedValue({
+      pulled: false,
+      ambiguous: ['agy'],
+      notStored: ['codex'],
+    });
+    await expect(run('pull_families')).rejects.toMatchObject({
+      code: 'PROVIDER_AUTH_PULL_FAILED',
+      message: expect.stringMatching(/newest codex login.*not store it\. Sign in again on the VM/),
+    });
   });
 
   it('removes the prior custom env key on replacement without rewriting unchanged providers', async () => {
@@ -445,6 +486,64 @@ describe('UpdateLoginsOperation', () => {
       details: expect.objectContaining({ applyStarted: true }),
     });
   });
+  // The VM holds its own list of the files it removes; a file that only one side knows fails here.
+  it.each(Object.keys(PROVIDER_AUTH_ADAPTERS))(
+    'asks the VM to remove only %s files that the VM accepts',
+    async (provider) => {
+      const home = mkdtempSync(join(tmpdir(), 'devchain-logins-'));
+      const savedEnv = { ...process.env };
+      process.env.HOME = home;
+      const vm = new HostProviderAuthService(
+        { assertClaimedHost: () => undefined } as never,
+        { run: async () => ({ exitCode: 0 }) } as never,
+        {} as never,
+        { listProviders: async () => ({ items: [] }) } as never,
+        { probe: async () => '1.0.0' } as never,
+      );
+      host.applyProviderAuth.mockImplementation((_remoteId, bundle) => vm.apply(bundle));
+      details.homePath = home;
+      details.changedProviders = details.reauth = [provider];
+      details.previousProviderAuth = { [provider]: { choice: 'reuse', entryId: 'deleted' } };
+      details.providerAuth = { [provider]: { choice: 'skip' } };
+
+      try {
+        await expect(all()).resolves.toBeUndefined();
+        const spec = PROVIDER_AUTH_ADAPTERS[provider];
+        const placesFile = spec.payloadKind !== 'env' || Boolean(spec.claimFile);
+        const [, removal] = host.applyProviderAuth.mock.calls.at(-1)!;
+        expect(removal.remove.files).toHaveLength(placesFile ? 1 : 0);
+      } finally {
+        process.env = savedEnv;
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // A VM of an older version refuses to remove the Devin file.
+  it('finishes a refused Devin removal when a retry picks a Devin login', async () => {
+    const devinFile = '/home/dev/.local/share/devin/credentials.toml';
+    host.applyProviderAuth.mockImplementation(async (_remoteId, bundle) => {
+      if (bundle.remove?.files.includes(devinFile)) throw new Error('not a provider login file');
+    });
+    entries.devin = { provider: 'devin', kind: 'static' };
+    details.changedProviders = details.reauth = ['devin'];
+    details.previousProviderAuth = { devin: { choice: 'reuse', entryId: 'devin' } };
+    details.providerAuth = { devin: { choice: 'skip' } };
+    await expect(all()).rejects.toThrow('not a provider login file');
+
+    details.providerAuth.devin = { choice: 'reuse', entryId: 'devin' };
+    details.choicesReplaced = true;
+    operation.steps = definition.steps.map(({ id }) => ({
+      id,
+      state: id === 'remove_dropped' ? 'failed' : 'pending',
+    })) as RemoteOperation['steps'];
+    expect(definition.retryFrom(operation)).toBe('provider_auth_resolve');
+    const ids = definition.steps.map((step) => step.id);
+    for (const id of ids.slice(ids.indexOf('provider_auth_resolve'))) await run(id);
+
+    expect(details.appliedManifest?.devin.files).toEqual([devinFile]);
+  });
+
   it('falls back to the adapter env key for a deleted dropped entry', async () => {
     details.changedProviders = details.reauth = ['claude'];
     details.providerAuth.claude = { choice: 'skip' };

@@ -16,7 +16,11 @@ import {
   OperatorPublicLinkService,
 } from '../../operator-mcp/operator-public-link.service';
 import { OPERATOR_MCP_PUBLIC_ACCESS_CHANGED_EVENT } from '../../settings/local/delegates/operator-mcp-settings.delegate';
-import type { OperatorPublicSettings } from '../../settings/operator-public-settings';
+import {
+  codeReadingFromWire,
+  codeReadingToWire,
+  type OperatorPublicSettings,
+} from '../../settings/operator-public-settings';
 import {
   OPERATOR_DIRECTORY_CHANGED_EVENT,
   REMOTE_REGISTRATIONS_CHANGED_EVENT,
@@ -128,11 +132,23 @@ export class RemoteOperatorPublicSettingsService implements OnModuleDestroy {
     );
     if (!isCurrent()) return;
 
+    // Before the settings, because this can give them a new version.
+    const last = this.tunnel.getAcceptedProgress();
     const link = this.link.read();
     const remote = link.remotes.find(({ id }) => id === remoteId);
     if (!remote || remote.tlsFingerprint !== certificateFingerprint) return;
     this.tunnel.recordVmStatus(remoteId, status);
     if (changed) this.reconcile();
+    // This VM holds the accepted state, and the waiting change only adds access. The bridge asks
+    // the VM with the accepted proof until then, and the accepted event starts this push again.
+    const own = last?.onlyAdds && last.policy.assignments.find((a) => a.remoteId === remoteId);
+    if (own && status.progress?.digest === operatorProgressProof(last.policy, own).digest) {
+      // The progress proof does not show the rights of apps. The bridge can accept less while this
+      // VM is off, and the VM then still holds more.
+      const held = status.permissions?.digest;
+      const apps = last.apps && operatorVmPermission(last.apps, own.instanceId);
+      if (!held || held === apps?.digest) return;
+    }
     const {
       publicEnabled,
       tokenAccessEnabled,
@@ -152,6 +168,7 @@ export class RemoteOperatorPublicSettingsService implements OnModuleDestroy {
       allowlist,
       confirmDestructive,
       approvedHelpers,
+      ...codeReadingToWire(codeReadingFromWire(link)),
       remoteId,
       name: remote.name,
     };

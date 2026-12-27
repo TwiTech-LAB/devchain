@@ -20,7 +20,9 @@ import {
   type SequenceCursor,
 } from '../services/terminal-stream.service';
 import { PtyService } from '../services/pty.service';
+import { PromptNotClearError } from '../services/terminal-io/delivery';
 import { TerminalIOService } from '../services/terminal-io/terminal-io.service';
+import type { SessionPresence } from '../services/terminal-io/types';
 import { TerminalSessionRegistry } from '../services/terminal-session/terminal-session-registry';
 import { TerminalSeedDelivery, TerminalSeedService } from '../services/terminal-seed.service';
 import { isControlKey, toTmuxKeys } from '../utils/control-keys';
@@ -39,9 +41,15 @@ import {
   TerminalResyncAbortPayloadSchema,
   TerminalResyncCompletePayloadSchema,
   TerminalResyncRequestPayloadSchema,
-  TerminalPromptPasteInputSchema,
+  PROMPT_PASTE_RETRY_WINDOW_MS,
+  TerminalAcknowledgedInputSchema,
 } from '../dtos/ws-envelope.dto';
-import type { TerminalPromptPasteAck, TerminalPromptPasteInput } from '../dtos/ws-envelope.dto';
+import type {
+  TerminalAcknowledgedInput,
+  TerminalPromptPasteAck,
+  TerminalSeedPayload,
+  WsEnvelope,
+} from '../dtos/ws-envelope.dto';
 import type { FrameEvent } from '../services/terminal-session/terminal-frame-stream';
 import type { Dimensions, TerminalSession } from '../services/terminal-session/terminal-session';
 import { SessionTerminalRuntimeService } from '../../session-terminal-runtime/session-terminal-runtime.service';
@@ -99,15 +107,21 @@ interface LifecycleCleanupPolicy {
   disposeTerminalState: boolean;
 }
 
+/** Wait of a subscribe between two checks while tmux gives no clear answer. */
+const TMUX_RECHECK_MS = 2000;
+/** Lets a tmux session that is ending end first, so its stream is not started again. */
+const STREAM_RESTART_DELAY_MS = 1000;
+/** Bounds the fight with a client that detaches DevChain again and again. */
+const STREAM_RESTART_WINDOW_MS = 60000;
+const STREAM_RESTART_MAX = 3;
 const INPUT_RATE_WINDOW_MS = 5000;
 const INPUT_RATE_MSG_THRESHOLD = 500; // >100 msg/sec sustained over 5s = 500 msgs in window
 const INPUT_RATE_BYTES_THRESHOLD = 512000; // >100KB/sec sustained over 5s = 500KB in window
-export const PROMPT_PASTE_RETRY_WINDOW_MS = 60000;
 export const PROMPT_PASTE_MAX_REQUESTS_PER_SESSION = 64;
 
 type TerminalInputPayload =
   | { sessionId: string; data: string; ttyMode?: boolean; kind?: never }
-  | TerminalPromptPasteInput
+  | TerminalAcknowledgedInput
   | ImagePasteInput
   | FormSendInput;
 
@@ -177,6 +191,12 @@ function classifySubscribeCursor(lastSequence: unknown, sequenceEpoch: unknown):
   return { kind: 'first-attach' };
 }
 
+function isLastSeedChunk(envelope: WsEnvelope): boolean {
+  if (envelope.type !== 'seed_ansi') return false;
+  const { chunk, totalChunks } = envelope.payload as TerminalSeedPayload;
+  return chunk === totalChunks - 1;
+}
+
 @WebSocketGateway({ cors: false, transports: ['websocket'] })
 @Injectable()
 export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect, OnModuleInit {
@@ -197,12 +217,16 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
   private readonly recoveries = new Map<string, TerminalRecoveryState>();
   private readonly targetedSeedAttempts = new Map<string, symbol>();
   /**
-   * In-process at-most-once proof for acknowledged prompt pastes. Normal session retirement must
+   * In-process at-most-once proof for acknowledged prompt pastes and form texts. Normal session retirement must
    * retain these entries because restore may reuse the session ID; module/process teardown is the
    * durability boundary.
    */
   private readonly promptPasteLedger = new Map<string, Map<string, PromptPasteLedgerEntry>>();
   private readonly promptPasteExpiryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly streamRestartTimers = new Map<string, NodeJS.Timeout>();
+  /** Times of the recent stream restarts of a session. */
+  private readonly streamRestarts = new WeakMap<TerminalSession, number[]>();
+  private destroyed = false;
 
   constructor(
     private readonly streamService: TerminalStreamService,
@@ -231,9 +255,11 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
   }
 
   onModuleInit(): void {
-    this.ptyService.setOutputHandler((sessionId, data) =>
-      this.broadcastTerminalData(sessionId, data),
-    );
+    this.ptyService.setOutputHandler((sessionId, data) => {
+      this.broadcastTerminalData(sessionId, data);
+      return this.streamService.getCurrentSequence(sessionId);
+    });
+    this.ptyService.setExitHandler((sessionId) => this.scheduleStreamRestart(sessionId));
   }
 
   afterInit() {
@@ -372,9 +398,16 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     session.recordSubscribeDimensions(client.id, { cols, rows });
     const isCurrentSubscribe = () => this.isCurrentAttach(client.id, sessionId, attach, session);
 
-    const tmuxAlive = await this.terminalIO.sessionExists({ name: session.tmuxSessionName });
+    const target = { name: session.tmuxSessionName };
+    let presence = await this.terminalIO.checkSession(target);
+    // The client does not subscribe again by itself, so a refusal would leave an empty terminal.
+    while (presence === 'unknown' && isCurrentSubscribe()) {
+      logger.warn({ sessionId, clientId: client.id }, 'No clear tmux answer — subscribe waits');
+      await new Promise<void>((resolve) => setTimeout(resolve, TMUX_RECHECK_MS).unref());
+      if (isCurrentSubscribe()) presence = await this.terminalIO.checkSession(target);
+    }
     if (!isCurrentSubscribe()) return;
-    if (!tmuxAlive) {
+    if (presence === 'gone') {
       await this.handleDeadTmuxSession(sessionId, client);
       return;
     }
@@ -398,7 +431,6 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     const wonInitialAuthority = attach.pendingInitialAuthority === session;
     this.applyPtyDimensions(session, initialDimensions ?? session.getAuthorityDimensions());
     if (wonInitialAuthority && isSeedAttach) {
-      this.seedService.invalidateCache(sessionId);
       await new Promise((r) => setTimeout(r, this.seedSettleMs));
       if (!isCurrentSubscribe()) return;
     }
@@ -591,6 +623,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     this.targetedSeedAttempts.set(recoveryKey, seedAttempt);
     let failedAdmission: TerminalSendAdmissionResult | undefined;
     let captureFailed = false;
+    let capturedSequence: number | undefined;
     try {
       const result = await this.seedService.emitSeedToClient({
         deliver: (envelope) => {
@@ -599,6 +632,9 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
           }
           const admission = this.sendScheduler.enqueueRecovery(client, envelope);
           if (admission === TerminalSendAdmission.Accepted) {
+            if (capturedSequence !== undefined && isLastSeedChunk(envelope)) {
+              this.replayAfterSeed(client, sessionId, capturedSequence);
+            }
             return TerminalSeedDelivery.Continue;
           }
           failedAdmission ??= admission;
@@ -611,6 +647,9 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
         // A successful empty first capture must still complete the client's seed attempt:
         // allowEmpty routes it to a non-writing `seed_empty` carrying this baseline sequence.
         allowEmpty: true,
+        onCapturedSequence: (sequence) => {
+          capturedSequence = sequence;
+        },
         getCurrentSequence: () => this.streamService.getCurrentSequence(sessionId),
       });
       captureFailed = result === 'capture_failed';
@@ -630,6 +669,20 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       'Initial targeted seed failed; starting bounded recovery',
     );
     await this.startRecovery(client, sessionId, cols, rows);
+  }
+
+  /**
+   * The browser resets its screen for the seed, so the output that reached it since the capture
+   * is gone there. Call this in the same synchronous step as the last seed chunk:
+   * later live output must not get before these frames.
+   */
+  private replayAfterSeed(client: Socket, sessionId: string, capturedSequence: number): void {
+    const replay = this.streamService.getFramesSince(sessionId, capturedSequence);
+    if (replay.status === 'gap') {
+      void this.startRecovery(client, sessionId);
+      return;
+    }
+    for (const frame of replay.frames) this.enqueueLiveOrRecover(client, sessionId, frame);
   }
 
   @SubscribeMessage('terminal:resync_request')
@@ -756,7 +809,6 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       this.disconnectUnrecoverableRecovery(client, state, 'recovery_begin_rejected');
       return;
     }
-    this.seedService.invalidateCache(sessionId);
 
     const { maxBytes } = this.seedService.resolveSeedingConfig();
     let admissionFailed = false;
@@ -1018,17 +1070,18 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     const session = this.registry.get(sessionId);
     if (!clientSession || !attach || !session?.resize(client.id, { cols, rows })) return;
 
-    const tmuxAlive = await this.terminalIO.sessionExists({ name: session.tmuxSessionName });
+    const presence = await this.terminalIO.checkSession({ name: session.tmuxSessionName });
     if (
       !this.isCurrentAttach(client.id, sessionId, attach, session) ||
       !session.hasSubscriber(client.id)
     )
       return;
-    if (!tmuxAlive) {
+    if (presence === 'gone') {
       await this.handleDeadTmuxSession(sessionId, client);
       return;
     }
 
+    // Without a clear answer, resize as well: this changes only the local PTY.
     this.applyPtyDimensions(session, session.getAuthorityDimensions());
   }
 
@@ -1090,7 +1143,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
             index: payload.index,
             status: 'stale',
           } satisfies ImagePasteAck;
-        return payload.kind === 'prompt-paste'
+        return payload.kind === 'prompt-paste' || payload.kind === 'form-text'
           ? this.promptPasteFailure(payload.requestId, 'UNKNOWN_SESSION')
           : undefined;
       }
@@ -1125,8 +1178,8 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     payload: Exclude<TerminalInputPayload, FormSendInput>,
   ): Promise<void | TerminalPromptPasteAck | ImagePasteAck> {
     if (payload.kind === 'image-paste') return this.imageInput.paste(client.id, payload);
-    if (payload.kind === 'prompt-paste') {
-      return this.handlePromptPasteInput(client, payload);
+    if (payload.kind === 'prompt-paste' || payload.kind === 'form-text') {
+      return this.handleAcknowledgedInput(client, payload);
     }
 
     const session = this.admitInput(client, payload.sessionId, payload.data);
@@ -1166,11 +1219,19 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     const providerName =
       data === '\x03' ? this.sessionTerminalRuntime.getProviderNameAtLaunch(sessionId) : null;
 
-    const tmuxAlive = ttyLifetime
-      ? await this.terminalIO.ttySessionExists(target, ttyLifetime)
-      : await this.terminalIO.sessionExists(target);
-    ttyLifetime?.throwIfAborted();
-    if (!tmuxAlive) {
+    let presence: SessionPresence;
+    if (ttyLifetime) {
+      const exists = await this.terminalIO.ttySessionExists(target, ttyLifetime);
+      ttyLifetime.throwIfAborted();
+      presence = exists ? 'alive' : 'gone';
+    } else {
+      presence = await this.terminalIO.checkSession(target);
+    }
+    if (presence === 'unknown') {
+      logger.warn({ sessionId }, 'No clear tmux answer — input not sent');
+      return;
+    }
+    if (presence === 'gone') {
       await this.handleDeadTmuxSession(sessionId, client);
       return;
     }
@@ -1214,6 +1275,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
         await this.humanPromptInput.run(session, { kind: 'submit-text' }, () =>
           this.terminalIO.deliverImmediate(target, data, {
             humanPrompt: true,
+            refuseOpenPrompt: true,
             bracketed: true,
             requireForegroundProgram: false,
           }),
@@ -1225,11 +1287,11 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     }
   }
 
-  private handlePromptPasteInput(
+  private handleAcknowledgedInput(
     client: Socket,
-    rawPayload: TerminalPromptPasteInput,
+    rawPayload: TerminalAcknowledgedInput,
   ): Promise<TerminalPromptPasteAck> {
-    const parsed = TerminalPromptPasteInputSchema.safeParse(rawPayload);
+    const parsed = TerminalAcknowledgedInputSchema.safeParse(rawPayload);
     if (!parsed.success) {
       return Promise.resolve({
         ok: false,
@@ -1255,7 +1317,9 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
 
     this.trackInputRate(client.id, payload.sessionId, payload.data.length);
 
-    const fingerprint = createHash('sha256').update(payload.data, 'utf8').digest('hex');
+    const fingerprint = createHash('sha256')
+      .update(`${payload.kind}:${payload.data}`, 'utf8')
+      .digest('hex');
     const requests = this.getPromptPasteRequests(payload.sessionId);
     this.pruneExpiredPromptPastes(payload.sessionId, requests);
 
@@ -1283,9 +1347,9 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       promise,
     };
 
-    // Publish the single-flight promise before sessionExists/delivery reaches its first await.
+    // Publish the single-flight promise before checkSession/delivery reaches its first await.
     requests.set(payload.requestId, pending);
-    void this.executePromptPaste(session, client, payload).then((outcome) => {
+    void this.deliverAcknowledgedInput(session, client, payload).then((outcome) => {
       const current = requests.get(payload.requestId);
       if (current === pending) {
         const expiresAt = Date.now() + PROMPT_PASTE_RETRY_WINDOW_MS;
@@ -1305,34 +1369,48 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     return promise;
   }
 
-  private async executePromptPaste(
+  private async deliverAcknowledgedInput(
     session: TerminalSession,
     client: Socket,
-    payload: TerminalPromptPasteInput,
+    payload: TerminalAcknowledgedInput,
   ): Promise<TerminalPromptPasteAck> {
     try {
       const target = { name: session.tmuxSessionName };
-      const tmuxAlive = await this.terminalIO.sessionExists(target);
-      if (!tmuxAlive) {
-        await this.handleDeadTmuxSession(payload.sessionId, client);
+      const presence = await this.terminalIO.checkSession(target);
+      if (presence !== 'alive') {
+        if (presence === 'gone') await this.handleDeadTmuxSession(payload.sessionId, client);
         return this.promptPasteFailure(payload.requestId, 'TMUX_UNAVAILABLE');
       }
 
-      await this.humanPromptInput.run(session, { kind: 'paste' }, () =>
-        this.terminalIO.deliverImmediate(target, payload.data, {
-          humanPrompt: true,
-          bracketed: true,
-          submitKeys: [],
-          requireForegroundProgram: false,
-        }),
+      const submit = payload.kind === 'form-text';
+      const { confirmed } = await this.humanPromptInput.run(
+        session,
+        { kind: submit ? 'submit-text' : 'paste' },
+        () =>
+          this.terminalIO.deliverImmediate(target, payload.data, {
+            humanPrompt: true,
+            bracketed: true,
+            ...(submit ? { refuseOpenPrompt: true } : { submitKeys: [] }),
+            requireForegroundProgram: false,
+          }),
       );
-      return { ok: true, code: 'OK', requestId: payload.requestId };
+      return confirmed
+        ? { ok: true, code: 'OK', requestId: payload.requestId }
+        : this.promptPasteFailure(payload.requestId, 'DELIVERY_ERROR');
     } catch (error) {
       logger.warn(
-        { sessionId: payload.sessionId, requestId: payload.requestId, error: String(error) },
-        'Prompt paste delivery failed',
+        {
+          sessionId: payload.sessionId,
+          requestId: payload.requestId,
+          kind: payload.kind,
+          error: String(error),
+        },
+        'Acknowledged input delivery failed',
       );
-      return this.promptPasteFailure(payload.requestId, 'DELIVERY_ERROR');
+      return this.promptPasteFailure(
+        payload.requestId,
+        error instanceof PromptNotClearError ? 'PROMPT_NOT_CLEAR' : 'DELIVERY_ERROR',
+      );
     }
   }
 
@@ -1425,22 +1503,20 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     const session = this.registry.get(sessionId);
     if (!session) return;
 
-    const target = { name: session.tmuxSessionName };
-
-    // Sample the domain epoch before capture; if it changes across the capture/cursor awaits the
+    // Sample the domain epoch before capture; if it changes across the capture the
     // snapshot belongs to a retired domain and its lower `capturedSequence` would mislead the
     // client, so we drop the response rather than emit under the wrong (or new) epoch.
     const beforeEpoch = this.streamService.sampleCursor(sessionId).sequenceEpoch;
 
-    const captureResult = await this.terminalIO.captureHistory(target, maxLines, true, {
-      joinWrappedLines: true,
-    });
-    // Sample the sequence AFTER the tmux capture completes (and before the cursor
-    // lookup): frames stamped while capture-pane ran are already inside the snapshot,
-    // so they must fall at or below capturedSequence or the client replays them on
-    // top of the snapshot and duplicates the tail.
-    const capturedSequence = this.streamService.getCurrentSequence(sessionId);
-    let history = captureResult.ok ? captureResult.output : '';
+    const getCurrentSequence = () => this.streamService.getCurrentSequence(sessionId);
+    const capture = await this.seedService.captureWithSequence(
+      sessionId,
+      session.tmuxSessionName,
+      maxLines,
+      getCurrentSequence,
+    );
+    const capturedSequence = capture?.sequence ?? getCurrentSequence();
+    let history = capture?.output ?? '';
     history = normalizeLineEndings(stripFinalLineEnding(history));
 
     const { maxBytes } = this.seedService.resolveSeedingConfig();
@@ -1450,7 +1526,6 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       history = truncated;
       hasHistory = wasTruncated;
     }
-    const cursorPos = await this.terminalIO.getCursorPosition(target);
 
     const afterEpoch = this.streamService.sampleCursor(sessionId).sequenceEpoch;
     if (afterEpoch !== beforeEpoch) {
@@ -1465,8 +1540,8 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
       'message',
       createEnvelope(`terminal/${sessionId}`, 'full_history', {
         history,
-        cursorX: cursorPos?.x,
-        cursorY: cursorPos?.y,
+        cursorX: capture?.cursor.x,
+        cursorY: capture?.cursor.y,
         hasHistory,
         capturedSequence,
         // The (unchanged) domain this snapshot belongs to, so the client can accept a fresh
@@ -1547,6 +1622,7 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     this.sessionTerminalRuntime.retireConfirmedLoss(
       payload.sessionId,
       'tmux session lost (health check)',
+      'crashed',
     );
     this.cleanupSessionLifecycle(payload.sessionId, {
       replayRetentionMs: 0,
@@ -1697,7 +1773,11 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
 
   private async handleDeadTmuxSession(sessionId: string, client: Socket): Promise<void> {
     logger.warn({ sessionId }, 'Dead tmux detected — marking session failed');
-    this.sessionTerminalRuntime.retireConfirmedLoss(sessionId, 'tmux session no longer exists');
+    this.sessionTerminalRuntime.retireConfirmedLoss(
+      sessionId,
+      'tmux session no longer exists',
+      'crashed',
+    );
     this.cleanupSessionLifecycle(sessionId, {
       replayRetentionMs: 0,
       disposeTerminalState: true,
@@ -1725,7 +1805,6 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     this.inputQueues.delete(sessionId);
 
     this.unwireFrameListener(sessionId);
-    this.seedService.invalidateCache(sessionId);
     this.themeCache.delete(sessionId);
     this.viewportRestoreAt.delete(sessionId);
     this.pruneInputRateEntries((key) => key.endsWith(`:${sessionId}`));
@@ -1771,9 +1850,62 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
     tmuxSessionName: string,
     options?: { cols?: number; rows?: number },
   ): Promise<boolean> {
-    if (this.ptyService.isStreaming(sessionId)) return false;
+    // A stream that still starts has no size yet. `startStreaming` then waits for it.
+    if (this.ptyService.isStreaming(sessionId) && this.ptyService.getDimensions(sessionId)) {
+      return false;
+    }
     await this.ptyService.startStreaming(sessionId, tmuxSessionName, options);
     return true;
+  }
+
+  /** A PTY ended by itself: its tmux session is gone, or another tmux client detached DevChain. */
+  private scheduleStreamRestart(sessionId: string): void {
+    const session = this.registry.get(sessionId);
+    if (this.destroyed || !session) return;
+    clearTimeout(this.streamRestartTimers.get(sessionId));
+    const timer = setTimeout(() => {
+      this.streamRestartTimers.delete(sessionId);
+      void this.restartStream(session);
+    }, STREAM_RESTART_DELAY_MS);
+    timer.unref();
+    this.streamRestartTimers.set(sessionId, timer);
+  }
+
+  /** Tries one time. If it starts nothing, the next subscribe starts the stream. */
+  private async restartStream(session: TerminalSession): Promise<void> {
+    const { sessionId, tmuxSessionName } = session;
+    const target = { name: tmuxSessionName };
+    const canStart = () =>
+      !this.destroyed &&
+      this.registry.get(sessionId) === session &&
+      !this.ptyService.isStreaming(sessionId);
+    try {
+      if (!canStart()) return;
+      const presence = await this.terminalIO.checkSession(target);
+      if (presence !== 'alive' || !canStart()) return;
+      const size =
+        session.getAuthorityDimensions() ?? (await this.terminalIO.getWindowSize(target));
+      if (!size || !canStart()) return;
+
+      const now = Date.now();
+      const recent = (this.streamRestarts.get(session) ?? []).filter(
+        (startedAt) => now - startedAt < STREAM_RESTART_WINDOW_MS,
+      );
+      if (recent.length >= STREAM_RESTART_MAX) {
+        logger.warn({ sessionId }, 'Terminal stream ended too often — not started again');
+        return;
+      }
+      this.streamRestarts.set(session, [...recent, now]);
+      logger.info({ sessionId }, 'Terminal stream ended — starting it again');
+      await this.ptyService.startStreaming(sessionId, tmuxSessionName, size);
+    } catch (error) {
+      logger.warn({ sessionId, error }, 'Failed to start the terminal stream again');
+      return;
+    }
+    // The views missed the output of the gap.
+    for (const { socket, subscriptions } of this.clientSessions.values()) {
+      if (subscriptions.has(`terminal/${sessionId}`)) void this.startRecovery(socket, sessionId);
+    }
   }
 
   private applyPtyDimensions(session: TerminalSession, dimensions?: Dimensions): void {
@@ -1858,6 +1990,9 @@ export class TerminalGateway implements OnGatewayConnection, OnGatewayDisconnect
   }
 
   onModuleDestroy() {
+    this.destroyed = true;
+    for (const timer of this.streamRestartTimers.values()) clearTimeout(timer);
+    this.streamRestartTimers.clear();
     if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
     // Scheduled replay clears are owned by TerminalStreamService now and retired in its own
     // onModuleDestroy.

@@ -16,6 +16,10 @@ import { TracksService } from '../../tracks/tracks.service';
 import { WorktreesService } from '../../worktrees/worktrees.service';
 import type { ProjectCheckoutInspection } from '../../worktrees/worktrees.types';
 
+// The longest test runs 231 real Git processes in sequence, so a busy machine can exceed Jest's
+// 5 s default. The limit stays above the 30 s that WorktreeGitRunner allows one Git command.
+jest.setTimeout(60_000);
+
 describe('Project deletion over HTTP', () => {
   let api: ApiTestApp;
   let projectId: string;

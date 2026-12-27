@@ -1,11 +1,18 @@
 import { z } from 'zod';
 import { AskQuestionInputSchema, ResolveQuestionInputSchema } from '@devchain/shared';
 import {
+  EPIC_KINDS,
+  GATE_DECISIONS,
   INTEGRATION_PROVIDER_IDS,
+  UPDATABLE_EPIC_KINDS,
+  type EpicKind,
   type IntegrationProvider,
 } from '../../storage/models/domain.models';
 import { SkillSlugSchema, SkillsRequiredInputSchema } from '../../skills/dtos/skill.dto';
 import type { SyncResult } from '../../skills/services/skill-sync.types';
+import type { RemediationSource } from '../../storage/interfaces/storage.interface';
+import type { DeliveryState } from '../../review-gates/gate-state';
+import { FINDING_REF_PATTERN } from '../../review-gates/finding-state';
 
 /**
  * MCP Tool Request schemas
@@ -19,6 +26,9 @@ const EpicIdPrefixSchema = z
   .min(8)
   .max(36)
   .regex(/^[a-f0-9-]+$/, 'Epic ID prefix must contain only hex characters and hyphens');
+
+export const REVIEW_EPIC_LIMIT = 20;
+export const REVIEW_FINDING_LIMIT = 30;
 
 const EpicRelationTypeSchema = z.enum(['related', 'blocks', 'blocked_by']);
 const EpicRelationInputSchema = z
@@ -220,6 +230,12 @@ export interface ExternalTaskGetResponse {
   linkedEpicId: string | null;
 }
 
+const kindIsOnRoot = (data: { kind?: string; parentId?: string }) => !(data.kind && data.parentId);
+const kindOnRootMessage = () => ({
+  message: 'Only a root epic has a kind: do not send kind with parentId',
+  path: ['kind'],
+});
+
 // devchain_create_epic
 export const CreateEpicParamsSchema = z
   .object({
@@ -235,8 +251,10 @@ export const CreateEpicParamsSchema = z
     relation: EpicRelationInputSchema.optional(),
     relations: z.array(EpicRelationInputSchema).min(1).max(20).optional(),
     externalTask: ExternalTaskRefInputSchema.optional(),
+    kind: z.enum(EPIC_KINDS).optional(),
   })
   .strict()
+  .refine(kindIsOnRoot, kindOnRootMessage)
   .refine((data) => !(data.relation && data.relations), {
     message: 'Cannot specify both relation and relations',
     path: ['relation'],
@@ -373,8 +391,11 @@ export const UpdateEpicParamsSchema = z
     externalTask: z
       .union([ExternalTaskRefInputSchema, z.object({ clear: z.literal(true) }).strict()])
       .optional(),
+    // A remediation is set only at create, with its source.
+    kind: z.enum(UPDATABLE_EPIC_KINDS).optional(),
   })
   .strict()
+  .refine(kindIsOnRoot, kindOnRootMessage)
   .refine((data) => !(data.parentId && data.clearParent), {
     message: 'Cannot specify both parentId and clearParent',
     path: ['parentId'],
@@ -794,9 +815,19 @@ export interface EpicSummary {
   tags?: string[];
   // Optional required skill slugs attached to this epic
   skillsRequired?: string[];
+  /** Present only on a root epic that has a kind. */
+  kind?: EpicKind;
+  /** Present only on a remediation. */
+  remediates?: RemediatesSummary;
   // Optional nested sub-epics for hierarchical list response
   subEpics?: EpicChildSummary[];
 }
+
+/**
+ * The recorded source of a remediation and the state of its live Related route.
+ * A caller whose track scope does not hold the source gets only `outside_scope`.
+ */
+export type RemediatesSummary = RemediationSource | { state: 'outside_scope' };
 
 /**
  * Item of devchain_list_epics. By default the description ships as a bounded
@@ -872,6 +903,27 @@ export interface GetEpicByIdResponse {
   worktreeInstruction?: string;
   /** Remote tasks linked to the epic, from local rows; omitted when there are none. */
   externalLinks?: EpicExternalLinkSummary[];
+  /** Unresolved code review requests; omitted when there are none. */
+  reviewRequests?: ReviewRequestsPage;
+}
+
+export interface ReviewRequestSummary {
+  ref: string;
+  /** The epics that the request covers, without those that are deleted or in another track. */
+  epicIds: string[];
+  /** The refs that the last decisions on its phases left open, as in the text of the request. */
+  openFindings: string[];
+  senderName: string | null;
+  /** Agent names, or the agent ID when the agent is gone and no snapshot holds its name. */
+  recipients: string[];
+  state: DeliveryState;
+  createdAt: string;
+}
+
+export interface ReviewRequestsPage {
+  items: ReviewRequestSummary[];
+  total: number;
+  truncated: boolean;
 }
 
 export interface EpicExternalLinkSummary {
@@ -1054,6 +1106,34 @@ export type AskUserParams = z.infer<typeof AskUserParamsSchema>;
 export type QuestionStatusParams = z.infer<typeof QuestionStatusParamsSchema>;
 export type QuestionResolveParams = z.infer<typeof QuestionResolveParamsSchema>;
 
+const reviewSchema = z
+  .object({
+    request: z
+      .object({ epicIds: z.array(EpicIdPrefixSchema).min(1).max(REVIEW_EPIC_LIMIT) })
+      .strict()
+      .optional(),
+    reply: z
+      .object({
+        to: z.string().regex(/^rv-[0-9a-f]{8}$/),
+        decision: z.enum(GATE_DECISIONS),
+        findings: z
+          .array(z.string().regex(FINDING_REF_PATTERN, 'Use the short ref only, like C1 or D2'))
+          .max(REVIEW_FINDING_LIMIT)
+          .optional(),
+        statusName: z.string().min(1).optional(),
+      })
+      .strict()
+      .refine(({ decision, findings }) => decision !== 'approved' || !findings?.length, {
+        message: 'An approval closes every finding: leave findings out, or request changes',
+        path: ['findings'],
+      })
+      .optional(),
+  })
+  .strict()
+  .refine(({ request, reply }) => Boolean(request) !== Boolean(reply), {
+    message: 'Provide exactly one of review.request or review.reply',
+  });
+
 // devchain_send_message
 // Sender identity is derived from sessionId (ctx.agent).
 // Allows:
@@ -1066,6 +1146,7 @@ export const SendMessageParamsSchema = z
     recipientAgentNames: z.array(z.string().min(1)).min(1).optional(), // Target agents to message
     teamName: z.string().min(1).optional(),
     recipientProjectId: ProjectIdPrefixSchema.optional(),
+    review: reviewSchema.optional(),
     message: z.string().min(1),
   })
   .strict()
@@ -1104,6 +1185,13 @@ export type SendMessageParams = z.infer<typeof SendMessageParamsSchema>;
 
 export type SendMessageResponse =
   | {
+      review?: {
+        ref: string;
+        /** The epics that the decision covers. */
+        epicIds: string[];
+        /** The status that they have now, when the reply asked for one. */
+        statusName?: string;
+      };
       mode: 'pooled';
       queuedCount: number;
       queued: Array<{

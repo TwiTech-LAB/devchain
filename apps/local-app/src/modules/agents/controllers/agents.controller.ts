@@ -125,6 +125,9 @@ const UpdateAgentSchema = z.object({
   effortOverride: z.string().min(1).nullable().optional(),
 });
 
+const PROVIDER_CHANGE_NOTE =
+  'A config of another provider needs modelOverride and effortOverride in the same request, each a value or null, when the agent stores it. Otherwise the reply is 409 and nothing changes.';
+
 @ApiTags('Agents')
 @Controller('api/agents')
 export class AgentsController {
@@ -147,6 +150,11 @@ export class AgentsController {
   @ApiContract({
     id: 'agents.send-message',
     summary: 'Send a user message to a running agent session.',
+    description:
+      'The message is never an answer to an open prompt: DevChain refuses it with PROMPT_NOT_CLEAR. ' +
+      'The status unconfirmed means that a prompt opened while DevChain wrote the message, so it did ' +
+      'not press Enter, and the text can still be in the input box. Do not send it again. Read the ' +
+      'screen and tell the user.',
     effect: 'write',
     routing: 'project',
     body: SendUserMessageSchema,
@@ -338,6 +346,7 @@ export class AgentsController {
     summary: 'Update an agent and its provider or model selection.',
     effect: 'write',
     routing: 'project',
+    description: PROVIDER_CHANGE_NOTE,
     body: UpdateAgentSchema,
   })
   async updateAgent(@Param('id') id: string, @Body() body: unknown): Promise<Agent> {
@@ -351,6 +360,7 @@ export class AgentsController {
     summary: 'Update selected fields of an agent.',
     effect: 'write',
     routing: 'project',
+    description: PROVIDER_CHANGE_NOTE,
     body: UpdateAgentSchema,
   })
   async patchAgent(@Param('id') id: string, @Body() body: unknown): Promise<Agent> {

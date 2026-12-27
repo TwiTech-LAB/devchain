@@ -144,6 +144,7 @@ const LINES: string[] = [
 
 const PARITY_FIELDS: (keyof UnifiedMetrics)[] = [
   'messageCount',
+  'mainThreadMessageCount',
   'inputTokens',
   'outputTokens',
   'cacheReadTokens',
@@ -202,19 +203,19 @@ describe('metrics-only lane ↔ body-path parity (Claude)', () => {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   });
 
-  async function bodyMetrics(cut: number, file: string): Promise<UnifiedMetrics> {
+  async function bodySession(cut: number, file: string, lines = LINES) {
     const cache = newCache();
     try {
       const factory = new SessionReaderAdapterFactory();
       const adapter = new ClaudeSessionReaderAdapter(mockPricing);
       factory.registerAdapter(adapter);
-      await fsp.writeFile(file, LINES.slice(0, cut).join('\n') + '\n', 'utf8');
+      await fsp.writeFile(file, lines.slice(0, cut).join('\n') + '\n', 'utf8');
       await cache.getOrParseWithMeta('body', file, adapter); // seed an entry at the prefix
       await flush();
-      await fsp.writeFile(file, LINES.join('\n') + '\n', 'utf8'); // append the remainder
+      await fsp.writeFile(file, lines.join('\n') + '\n', 'utf8'); // append the remainder
       const result = await cache.getOrParseWithMeta('body', file, adapter); // incremental merge
       await flush();
-      return result.session.metrics;
+      return result.session;
     } finally {
       cache.onModuleDestroy();
     }
@@ -223,14 +224,15 @@ describe('metrics-only lane ↔ body-path parity (Claude)', () => {
   async function laneMetrics(
     cut: number,
     file: string,
+    lines = LINES,
   ): Promise<{ metrics: UnifiedMetrics; cacheEntries: number; budgetUsedBytes: number }> {
     const cache = newCache();
     const watcher = newWatcher(cache);
     try {
-      await fsp.writeFile(file, LINES.slice(0, cut).join('\n') + '\n', 'utf8');
+      await fsp.writeFile(file, lines.slice(0, cut).join('\n') + '\n', 'utf8');
       await watcher.startWatching('lane', file, 'claude'); // seeds the lane, no entry
       await flush();
-      await fsp.writeFile(file, LINES.join('\n') + '\n', 'utf8');
+      await fsp.writeFile(file, lines.join('\n') + '\n', 'utf8');
       await advancePollCycle(watcher, 'lane');
       const metrics = watcher.getLastKnownSummaryMetrics('lane');
       if (!metrics) throw new Error('lane produced no summary metrics');
@@ -249,10 +251,10 @@ describe('metrics-only lane ↔ body-path parity (Claude)', () => {
   it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])(
     'lane summary equals the body-path summary when cut at line %i',
     async (cut) => {
-      const body = await bodyMetrics(cut, path.join(tmpDir, `body-${cut}.jsonl`));
+      const body = await bodySession(cut, path.join(tmpDir, `body-${cut}.jsonl`));
       const lane = await laneMetrics(cut, path.join(tmpDir, `lane-${cut}.jsonl`));
 
-      expect(pick(lane.metrics)).toEqual(pick(body));
+      expect(pick(lane.metrics)).toEqual(pick(body.metrics));
       // The lane never touches the parsed cache.
       expect(lane.cacheEntries).toBe(0);
       expect(lane.budgetUsedBytes).toBe(0);
@@ -260,8 +262,79 @@ describe('metrics-only lane ↔ body-path parity (Claude)', () => {
     20_000,
   );
 
+  // A Task call whose inline child runs before the tool result: the child splits the structural
+  // fold, but the displayed count follows the main conversation.
+  const INLINE_CHILD: string[] = [
+    userLine('u1', null, '2026-01-15T10:00:00.000Z', 'Research this'),
+    assistantLine('t1', 'u1', '2026-01-15T10:00:05.000Z', 'Delegating', {
+      stopReason: 'tool_use',
+      toolUse: true,
+    }),
+    assistantLine('s1', 't1', '2026-01-15T10:00:06.000Z', 'child work', { sidechain: true }),
+    toolResultLine('r1', 't1', '2026-01-15T10:00:08.000Z', 'tool-t1'),
+    assistantLine('c1', 'r1', '2026-01-15T10:00:09.000Z', 'Findings'),
+  ];
+
+  it.each([1, 2, 3, 4])(
+    'keeps the main-thread display count across an inline child when cut at line %i',
+    async (cut) => {
+      const file = path.join(tmpDir, `full-${cut}.jsonl`);
+      await fsp.writeFile(file, INLINE_CHILD.join('\n') + '\n', 'utf8');
+      const full = await new ClaudeSessionReaderAdapter(mockPricing).parseFullSession(file);
+      const body = await bodySession(cut, path.join(tmpDir, `body-${cut}.jsonl`), INLINE_CHILD);
+      const lane = await laneMetrics(cut, path.join(tmpDir, `lane-${cut}.jsonl`), INLINE_CHILD);
+      const counts = { messageCount: 5, mainThreadMessageCount: 2 };
+      expect(full.metrics).toMatchObject(counts);
+      expect(body.messages.map((m) => m.id)).toEqual(full.messages.map((m) => m.id));
+      expect(body.metrics).toMatchObject({
+        ...counts,
+        totalTokens: full.metrics.totalTokens,
+        totalContextTokens: full.metrics.totalContextTokens,
+      });
+      expect(pick(lane.metrics)).toEqual(pick(body.metrics));
+    },
+    20_000,
+  );
+
+  it('preserves parent metrics across a child compact marker and a child-only append', async () => {
+    const file = path.join(tmpDir, 'sidechain.jsonl');
+    const cache = newCache();
+    const watcher = newWatcher(cache);
+    const adapter = new ClaudeSessionReaderAdapter(mockPricing);
+    try {
+      await fsp.writeFile(file, LINES.slice(0, 4).join('\n') + '\n');
+      const parent = (await cache.getOrParseWithMeta('body', file, adapter)).session.metrics;
+      await watcher.startWatching('lane', file, 'claude');
+      const marker = JSON.stringify({ ...JSON.parse(LINES[11]), isSidechain: true });
+      await fsp.appendFile(file, marker + '\n' + LINES[10] + '\n');
+      await advancePollCycle(watcher, 'lane');
+      const expected = {
+        ...parent,
+        messageCount: parent.messageCount + 2,
+        mainThreadMessageCount: parent.messageCount,
+      };
+      expect(watcher.getLastKnownSummaryMetrics('lane')).toEqual(expected);
+      expect((await cache.getOrParseWithMeta('body', file, adapter)).session.metrics).toEqual(
+        expected,
+      );
+      await fsp.appendFile(file, LINES[4] + '\n');
+      await advancePollCycle(watcher, 'lane');
+      const full = await adapter.parseFullSession(file);
+      expect(watcher.getLastKnownSummaryMetrics('lane')?.visibleContextTokens).toBe(
+        full.metrics.visibleContextTokens,
+      );
+      expect(
+        (await cache.getOrParseWithMeta('body', file, adapter)).session.metrics
+          .visibleContextTokens,
+      ).toBe(full.metrics.visibleContextTokens);
+    } finally {
+      watcher.onModuleDestroy();
+      cache.onModuleDestroy();
+    }
+  });
+
   it('reports a non-trivial, ongoing-consistent summary (sanity anchor for parity)', async () => {
-    const body = await bodyMetrics(4, path.join(tmpDir, 'body-anchor.jsonl'));
+    const { metrics: body } = await bodySession(4, path.join(tmpDir, 'body-anchor.jsonl'));
     expect(body.messageCount).toBeGreaterThan(3);
     expect(body.totalTokens).toBeGreaterThan(0);
     // The final assistant (a7) ends with end_turn → the session is not ongoing.

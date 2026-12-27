@@ -42,15 +42,20 @@ import {
   type ApprovedOperatorHelper,
   type OperatorHelperApproval,
 } from '../settings/operator-helper-settings';
-import { findApprovedOperatorHelper } from '../settings/operator-public-settings';
+import {
+  codeReadingFromWire,
+  findApprovedOperatorHelper,
+} from '../settings/operator-public-settings';
 import { SettingsService } from '../settings/services/settings.service';
 import {
   buildForwardedOperatorRequest,
+  isOperatorRead,
   OperatorMcpRequestHandler,
 } from './operator-mcp-request-handler';
 import { buildHelperInstallBlock } from './operator-helper-install-block';
 import { OperatorMcpTunnelStatus } from './operator-mcp-tunnel-status';
 import type { OperatorCaller } from './operator-mcp.service';
+import type { OperatorHeldAccess } from './operator-workspace-resources';
 import { OperatorPublicLinkService } from './operator-public-link.service';
 
 const logger = createLogger('OperatorHelper');
@@ -281,6 +286,9 @@ export class OperatorHelperService implements OnModuleDestroy {
     request: OperatorSealedRequest,
     instanceId: string,
     clientIp: string | null,
+    // The bridge has no accepted approval for this key ID. A local approval is not enough yet.
+    waits: () => boolean,
+    held: () => OperatorHeldAccess,
     fallback?: OperatorFallbackContext,
   ): Promise<SealedReply> {
     const { op, helperKid } = request;
@@ -371,6 +379,9 @@ export class OperatorHelperService implements OnModuleDestroy {
         ? { dirVersion: (await this.publicLink.readVmDirectory()).dirVersion }
         : undefined;
     if (!admission.ok) return seal(admission.refusal, versionField);
+    if (call?.success && waits() && !allowsPendingMessage(call.data.body)) {
+      return seal({ code: 'HELPER_PENDING_APPROVAL', serverTime: Date.now() }, versionField);
+    }
     if (call?.success) {
       if (fallback) {
         const current = this.getVmCallSettings(request, fallback.version);
@@ -385,7 +396,12 @@ export class OperatorHelperService implements OnModuleDestroy {
             {
               kind: 'helper',
               kid: helperKid,
-              fallback: { remoteId, confirmDestructive, peers: fallback.peers },
+              fallback: {
+                remoteId,
+                confirmDestructive,
+                codeReadingEnabled: codeReadingFromWire(current),
+                peers: fallback.peers,
+              },
             },
             call.data,
           ),
@@ -399,7 +415,21 @@ export class OperatorHelperService implements OnModuleDestroy {
         return seal({ code: 'HELPER_PENDING_APPROVAL', serverTime: Date.now() }, versionField);
       }
 
-      const result = await this.dispatchCall({ kind: 'helper', kid: helperKid }, call.data);
+      const isAdmitted = () =>
+        this.isPublicEnabled() &&
+        this.getHelperIdentity(helperKid)?.state === 'approved' &&
+        !waits();
+      const result = await this.dispatchCall(
+        { kind: 'helper', kid: helperKid, held, isAdmitted },
+        call.data,
+      );
+      // A write already ran, so its caller must get the answer.
+      if (isOperatorRead(call.data.body) && !isAdmitted()) {
+        if (!this.isPublicEnabled()) return { status: 404, body: null };
+        const after = this.getHelperIdentity(helperKid);
+        if (!after || !allowsOperatorCall(after) || !allowsPendingMessage(call.data.body))
+          return { status: 404, body: OPERATOR_UNKNOWN_HELPER };
+      }
       if (current.state === 'approved') {
         await this.recordLastSeen(helperKid).catch(() => {
           logger.warn('Failed to record operator helper activity');

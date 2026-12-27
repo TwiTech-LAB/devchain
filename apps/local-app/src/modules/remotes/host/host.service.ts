@@ -24,6 +24,7 @@ import {
   type TransactionalStorage,
 } from '../../storage/interfaces/storage.interface';
 import { EventsService } from '../../events/services/events.service';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import type { PreparedEvent } from '../../events/services/durable-event-registry.service';
 import type { HostExternalTaskImport, HostExternalTaskImportResult } from '../contract/host-routes';
 import { ProjectSessionsStopper } from '../services/project-sessions-stopper.service';
@@ -74,6 +75,7 @@ export class HostService {
     private readonly gitCoordinator: GitCoordinatorService,
     private readonly integrationCache: IntegrationVmCacheService,
     private readonly events: EventsService,
+    private readonly journal: ProjectChangeJournal,
   ) {}
 
   async importProject(
@@ -113,6 +115,8 @@ export class HostService {
       if (!heldBefore) this.freeze.forget(projectId);
       throw error;
     }
+    // A cursor that home issued must report the new owner here, not a restart.
+    this.journal.replaceGeneration(projectId, 'owner_changed');
     this.skillSettings.syncSourcesTurnedOn(sourcesEnabledBefore);
     // A new connection starts with the VM owning Git at generation 0.
     if (!options.resnapshot) await this.gitCoordinator.forget(projectId);
@@ -150,7 +154,13 @@ export class HostService {
     return {
       cursor: result.replica.generatedAt,
       replica: result.replica,
-      ...(result.idSets && { idSets: result.idSets }),
+      usageRunCount: result.usageRunCount,
+      usageRunDigest: result.usageRunDigest,
+      ...(result.idSets && {
+        idSets: result.idSets,
+        workEventCount: result.workEventCount,
+        gateEventCount: result.gateEventCount,
+      }),
     };
   }
 

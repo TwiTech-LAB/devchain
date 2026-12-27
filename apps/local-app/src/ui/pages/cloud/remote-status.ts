@@ -271,6 +271,7 @@ export type VmState =
   | 'powered-off'
   | 'starting'
   | 'api-key-rejected'
+  | 'api-key-unreadable'
   | 'offline'
   | 'update-needed'
   | 'home-mismatch'
@@ -336,6 +337,9 @@ function offlineLabel(remote: RemoteListItemDto, ctx: StatusContext): string {
   return `Offline since ${ctx.formatTime(remote.lastSeenAt)}`;
 }
 
+const API_KEY_UNREADABLE_TEXT =
+  'DevChain cannot open the stored API key of this VM. Enter it again.';
+
 export function vmStatus(remote: RemoteListItemDto, ctx: StatusContext): VmStatus {
   const status = (
     state: VmState,
@@ -373,6 +377,16 @@ export function vmStatus(remote: RemoteListItemDto, ctx: StatusContext): VmStatu
       kind: 'enter-api-key',
       label: 'Enter API key',
     });
+  }
+
+  if (remote.apiKeyUnreadable) {
+    return status(
+      'api-key-unreadable',
+      'API key not readable',
+      'error',
+      { kind: 'enter-api-key', label: 'Enter API key' },
+      { note: API_KEY_UNREADABLE_TEXT },
+    );
   }
 
   const hostOperations = ctx.open.filter(
@@ -593,6 +607,7 @@ function remoteProjectNote(
 ): [string, StatusTone] {
   if (binding.syncError) return [`Sync failed: ${binding.syncError}`, 'error'];
   if (remote?.apiKeyRejected) return ['API key rejected', 'error'];
+  if (remote?.apiKeyUnreadable) return ['API key not readable', 'error'];
   if (!remote?.online) return ['VM offline', 'warn'];
   if (!remote.versionMatches) return [`Blocked until ${vm} is updated`, 'warn'];
   if (binding.fileSyncWarning) return [binding.fileSyncWarning, 'warn'];
@@ -725,17 +740,15 @@ export function projectStatus(projectId: string, ctx: StatusContext): ProjectSta
 
 // ── Recovery of a stopped project ───────────────────────────────────────────
 
-export type RecoveryAction = 'retry' | 'cancel' | 'disconnect-instead' | 'force-disconnect';
+export type RecoveryAction = 'retry' | 'disconnect-instead' | 'force-disconnect';
 
 /** Null leaves the operation's own recovery policy in charge. */
 export function projectRecovery(operation: RemoteOperationDto): RecoveryAction[] | null {
   if (operation.state !== 'failed') return null;
-  if (operation.kind === 'detach') return ['retry', 'cancel', 'force-disconnect'];
+  if (operation.kind === 'detach') return ['retry', 'force-disconnect'];
   if (operation.kind !== 'attach') return null;
-  const bindState = operation.steps.find((step) => step.id === 'bind_remote')?.state;
-  if (bindState === 'done') return ['retry', 'disconnect-instead'];
-  if (bindState === 'running' || bindState === 'failed') return ['retry'];
-  return ['retry', 'cancel'];
+  const bound = operation.steps.some((step) => step.id === 'bind_remote' && step.state === 'done');
+  return bound ? ['retry', 'disconnect-instead'] : ['retry'];
 }
 
 // ── Needs attention ─────────────────────────────────────────────────────────
@@ -816,11 +829,13 @@ export function attentionItems(
   }
 
   for (const remote of ctx.remotes) {
-    if (!remote.apiKeyRejected) continue;
+    if (!remote.apiKeyRejected && !remote.apiKeyUnreadable) continue;
     items.push({
       key: `api-key:${remote.id}`,
       tone: 'error',
-      text: `${remote.name}: API key rejected. Enter a key from the VM to restore access.`,
+      text: remote.apiKeyUnreadable
+        ? `${remote.name}: ${API_KEY_UNREADABLE_TEXT}`
+        : `${remote.name}: API key rejected. Enter a key from the VM to restore access.`,
       action: { kind: 'enter-api-key', label: 'Enter API key', remoteId: remote.id },
     });
   }

@@ -65,6 +65,10 @@ describe('global.css theme variable completeness', () => {
     'overlay',
     'status-info',
     'switch-off',
+    'role-planning',
+    'role-building',
+    'role-review',
+    'role-managing',
   ];
 
   it.each([
@@ -219,6 +223,16 @@ describe('theme palette contrast', () => {
     ['input on white', () => ocean('input'), () => WHITE],
     ['input on group', () => ocean('input'), () => ocean('group')],
     ['switch-off track and its white thumb', () => ocean('switch-off'), () => WHITE],
+    ...[':root {', '.dark {', '.theme-ocean {'].flatMap((selector) =>
+      ['planning', 'building', 'review', 'managing'].map((role): [string, () => Rgb, () => Rgb] => {
+        const token = (name: string) => hslToRgb(variableValue(blockFor(selector), name));
+        return [
+          `${selector} role-${role} on card`,
+          () => token(`role-${role}`),
+          () => token('card'),
+        ];
+      }),
+    ),
   ];
 
   it.each(graphicPairs)('%s is at least 3:1', (_label, graphic, surface) => {

@@ -7,6 +7,7 @@ import {
   type CreateEpicForProjectInput,
   type ListOptions,
   type EpicListOptions,
+  type RemediationSource,
   type ListResult,
   type EpicAgentCascadeUpdateResult,
   type EpicGroupTransfer,
@@ -22,7 +23,6 @@ import {
 import type {
   Epic,
   EpicComment,
-  EpicRelationCandidate,
   ExternalTaskLink,
   ExternalTaskLinkInput,
   ExternalTaskLinkWriteOptions,
@@ -122,12 +122,14 @@ interface EpicCreatedLookup {
   createdBy?: string | null;
 }
 
-/**
- * Context for epic operations, providing caller/actor information.
- */
+export type EpicRead = Epic & {
+  remediates?: RemediationSource;
+};
+
 export interface EpicOperationContext {
   /** Actor who triggered this operation (agent or guest), null if unknown/system */
   actor?: { type: 'agent' | 'guest'; id: string } | null;
+  sessionId?: string;
   /** Trusted agent-name snapshot captured at the operation boundary. */
   creatorAgentName?: string;
   /** Main is null. An omitted track leaves REST operations unscoped. */
@@ -192,6 +194,24 @@ export interface CreateEpicForProjectOperationInput extends CreateEpicForProject
   relations?: EpicRelationInputOperation[];
   /** Written in the epic's own create transaction; see `setEpicExternalTaskLinkInTransaction`. */
   externalTaskLink?: ExternalTaskLinkInput;
+}
+
+/** `details.code` of each refused remediation source. MCP returns it as the error code. */
+export const REMEDIATION_SOURCE_ERROR_CODES = {
+  notDelivery: 'REMEDIATION_SOURCE_NOT_DELIVERY',
+  originalUnavailable: 'REMEDIATION_SOURCE_UNAVAILABLE',
+} as const;
+
+/**
+ * A refusal tied to one relation entry. The index sits in the details, so REST and
+ * MCP both return it with the specific code.
+ */
+function sourceRefusal(
+  message: string,
+  relationIndex: number,
+  details: Record<string, unknown> = {},
+): ValidationError {
+  return new ValidationError(message, { ...details, relationIndex });
 }
 
 @Injectable()
@@ -606,26 +626,38 @@ export class EpicsService {
     parentId?: string;
     type?: 'active' | 'archived' | 'all';
     options?: EpicListOptions;
-  }): Promise<ListResult<Epic>> {
+  }): Promise<ListResult<EpicRead>> {
     const { projectId, statusId, parentId, type = 'active', options = {} } = params;
+    if (parentId) return this.storage.listSubEpics(parentId, options);
 
-    if (parentId) {
-      return this.storage.listSubEpics(parentId, options);
-    }
-
+    let page: ListResult<Epic>;
     if (statusId) {
-      return this.storage.listEpicsByStatus(statusId, options);
-    }
-
-    if (!projectId) {
+      page = await this.storage.listEpicsByStatus(statusId, options);
+    } else if (projectId) {
+      page = await this.storage.listProjectEpics(projectId, { ...options, type });
+    } else {
       throw new ValidationError('Provide projectId, statusId, or parentId to list epics.');
     }
-
-    return this.storage.listProjectEpics(projectId, { ...options, type });
+    return { ...page, items: await this.withRemediations(page.items) };
   }
 
-  async getEpicById(id: string): Promise<Epic> {
-    return this.storage.getEpic(id);
+  async getEpicById(id: string): Promise<EpicRead> {
+    const [epic] = await this.withRemediations([await this.storage.getEpic(id)]);
+    return epic;
+  }
+
+  private async withRemediations(epics: Epic[]): Promise<EpicRead[]> {
+    const ids = epics.filter((epic) => epic.kind === 'remediation').map((epic) => epic.id);
+    if (!ids.length) return epics;
+    const states = await this.storage.getRemediationStates(ids);
+    return epics.map((epic) => {
+      const state = states.get(epic.id);
+      if (!state || !epic.remediatesEpicId) return epic;
+      return {
+        ...epic,
+        remediates: { epicId: epic.remediatesEpicId, taskId: epic.remediatesTaskId, state },
+      };
+    });
   }
 
   async listSubEpics(parentId: string, options: ListOptions = {}): Promise<ListResult<Epic>> {
@@ -663,13 +695,17 @@ export class EpicsService {
     // Admit before emitting status/name lookup warnings.
     this.gate.assertWritable(projectId);
     const { relation, relations, externalTaskLink, ...epicInput } = input;
+    if (relation && relations) throw new ValidationError('Specify either relation or relations.');
+    if (epicInput.kind && epicInput.parentId)
+      throw new ValidationError('Only root epics may have a kind.');
     const relationList: EpicRelationInputOperation[] = relations ?? (relation ? [relation] : []);
-    // Clear agentId if creating in an auto-clean status
-    this.applyAutoCleanIfNeeded(projectId, epicInput.statusId, epicInput);
     const statusSnapshot = await this.resolveEpicCreatedStatusSnapshot(
       projectId,
       epicInput.statusId,
     );
+    // The effective status, explicit or default, decides the cleanup. A named
+    // assignment is resolved after it and still assigns.
+    this.applyAutoCleanIfNeeded(projectId, statusSnapshot.statusId, epicInput);
     let agentId = epicInput.agentId;
     let agentName: string | undefined;
     if (!agentId && epicInput.agentName?.trim()) {
@@ -708,7 +744,12 @@ export class EpicsService {
     let preparedLink: PreparedEvent<'epic.external_link.changed'> | null = null;
     let relationWorkspaceId: string | null = null;
     let epic: Epic;
-    if (beforeInsert || relationList.length > 0 || externalTaskLink) {
+    if (
+      createInput.kind === 'remediation' ||
+      beforeInsert ||
+      relationList.length > 0 ||
+      externalTaskLink
+    ) {
       epic = await this.storage.runInSyncTransaction(() => {
         // The check protects references resolved before the writer took the queue.
         beforeInsert?.();
@@ -723,6 +764,15 @@ export class EpicsService {
             projectId,
           });
         }
+        const source =
+          createInput.kind === 'remediation'
+            ? this.resolveRemediationSource(
+                projectId,
+                createInput.trackId ?? null,
+                relationList,
+                context,
+              )
+            : undefined;
         return this.storage.createEpicInTransaction(
           {
             projectId,
@@ -735,7 +785,9 @@ export class EpicsService {
             createdBy: createInput.createdBy,
             skillsRequired: createInput.skillsRequired ?? null,
             tags: createInput.tags ?? [],
-            data: null,
+            data: createInput.data ?? null,
+            kind: createInput.kind,
+            ...source,
           },
           (created) => (prepared = this.prepareEpicCreatedEvent(created, context, names)),
           (created) => {
@@ -803,6 +855,85 @@ export class EpicsService {
     }
   }
 
+  private resolveRemediationSource(
+    projectId: string,
+    trackId: string | null,
+    relations: EpicRelationInputOperation[],
+    context?: EpicOperationContext,
+  ): Pick<Epic, 'remediatesEpicId' | 'remediatesTaskId'> {
+    const relatedIndexes = relations.flatMap((entry, index) =>
+      entry.relation === 'related' ? [index] : [],
+    );
+    if (relatedIndexes.length === 0) {
+      throw new ValidationError('A remediation requires exactly one related epic.');
+    }
+    if (relatedIndexes.length > 1) {
+      throw sourceRefusal('A remediation requires exactly one related epic.', relatedIndexes[1]);
+    }
+    const [relatedIndex] = relatedIndexes;
+    let target: Pick<Epic, 'id'>;
+    let root: Epic;
+    try {
+      target = resolveEpicRelationTargetSync(
+        this.storage,
+        { projectId },
+        relations[relatedIndex].relatedEpicId,
+        trackScopeFor(trackId),
+      );
+      root = this.storage.getEpicSync(target.id);
+      const visited = new Set<string>();
+      while (root.parentId) {
+        if (visited.has(root.id)) throw new ValidationError('Cyclic remediation source hierarchy.');
+        visited.add(root.id);
+        root = this.storage.getEpicSync(root.parentId);
+      }
+      if (root.projectId !== projectId || root.trackId !== trackId)
+        throw new NotFoundError('Related Epic');
+      this.assertInContextTrack(root, root.id, context);
+    } catch (error) {
+      throw this.indexRelationError(error, relatedIndex);
+    }
+    if (root.kind === 'backlog') {
+      throw sourceRefusal(
+        'A backlog epic is not reviewed work. Relate the remediation to the reviewed epic.',
+        relatedIndex,
+        { code: REMEDIATION_SOURCE_ERROR_CODES.notDelivery },
+      );
+    }
+    if (root.kind === 'remediation') {
+      const remediatesEpicId = this.remediatedEpicId(root, projectId, trackId);
+      if (!remediatesEpicId)
+        throw sourceRefusal(
+          'The reviewed epic behind this remediation is deleted or in another track. Relate the new epic to a reviewed epic of this track, or create it without a kind.',
+          relatedIndex,
+          { code: REMEDIATION_SOURCE_ERROR_CODES.originalUnavailable },
+        );
+      return { remediatesEpicId, remediatesTaskId: null };
+    }
+    return {
+      remediatesEpicId: root.id,
+      remediatesTaskId: target.id === root.id ? null : target.id,
+    };
+  }
+
+  /** The epic that the remediation fixes, when it still exists in this project and track. */
+  private remediatedEpicId(
+    { remediatesEpicId }: Epic,
+    projectId: string,
+    trackId: string | null,
+  ): string | undefined {
+    if (!remediatesEpicId) return undefined;
+    try {
+      const original = this.storage.getEpicSync(remediatesEpicId);
+      return original.projectId === projectId && original.trackId === trackId
+        ? original.id
+        : undefined;
+    } catch (error) {
+      if (error instanceof NotFoundError) return undefined;
+      throw error;
+    }
+  }
+
   /**
    * Resolves every relation target (rejecting duplicate resolved targets),
    * then writes each relation in input order inside the caller's create
@@ -820,14 +951,17 @@ export class EpicsService {
     const seenTargetIds = new Set<string>();
     for (let index = 0; index < relationList.length; index += 1) {
       const relationInput = relationList[index];
-      let target: EpicRelationCandidate;
+      let target: Pick<Epic, 'id'>;
       try {
-        target = resolveEpicRelationTargetSync(
-          this.storage,
-          created.id,
-          relationInput.relatedEpicId,
-          context?.actor ? trackScopeFor(created.trackId) : undefined,
-        );
+        target =
+          created.remediatesEpicId && relationInput.relation === 'related'
+            ? { id: created.remediatesEpicId }
+            : resolveEpicRelationTargetSync(
+                this.storage,
+                created.id,
+                relationInput.relatedEpicId,
+                context?.actor ? trackScopeFor(created.trackId) : undefined,
+              );
       } catch (error) {
         throw this.indexRelationError(error, index);
       }
@@ -855,7 +989,7 @@ export class EpicsService {
             createdBy: context?.actor?.type === 'agent' ? 'agent' : 'user',
             createdByAgentId: context?.actor?.type === 'agent' ? context.actor.id : null,
           },
-          context?.actor ? { actor: context.actor } : {},
+          context?.actor ? { actor: context.actor } : { trustedLocalHuman: true },
         );
         workspaceId = result.workspaceId;
       } catch (error) {
@@ -1019,7 +1153,7 @@ export class EpicsService {
       if (Object.keys(changes).length === 0 && !tagsChanged) {
         return null;
       }
-      prepared = this.prepareEpicUpdated(current, changes, projectName, context?.actor);
+      prepared = this.prepareEpicUpdated(current, changes, projectName, this.eventActor(context));
       return prepared;
     };
 
@@ -1332,23 +1466,31 @@ export class EpicsService {
     }
   }
 
-  async deleteEpic(id: string, context?: EpicOperationContext): Promise<void> {
+  async deleteEpic(
+    id: string,
+    context?: EpicOperationContext,
+    expectedParentId?: string,
+  ): Promise<void> {
     const prepared: Array<PreparedEvent<'epic.deleted'>> = [];
     let workspaceId: string | null = null;
-    await this.storage.deleteEpic(id, (deleted, currentWorkspaceId) => {
-      this.assertInContextTrack(deleted, id, context);
-      workspaceId = currentWorkspaceId;
-      const event = this.eventsService.prepareCommitted('epic.deleted', {
-        epicId: deleted.id,
-        projectId: deleted.projectId,
-        trackId: deleted.trackId ?? null,
-        title: deleted.title,
-        parentId: deleted.parentId ?? null,
-        actor: context?.actor ?? null,
-      });
-      prepared.push(event);
-      return event;
-    });
+    await this.storage.deleteEpic(
+      id,
+      (deleted, currentWorkspaceId) => {
+        this.assertInContextTrack(deleted, id, context);
+        workspaceId = currentWorkspaceId;
+        const event = this.eventsService.prepareCommitted('epic.deleted', {
+          epicId: deleted.id,
+          projectId: deleted.projectId,
+          trackId: deleted.trackId ?? null,
+          title: deleted.title,
+          parentId: deleted.parentId ?? null,
+          actor: this.eventActor(context),
+        });
+        prepared.push(event);
+        return event;
+      },
+      expectedParentId,
+    );
 
     if (!workspaceId) {
       this.logger.error({ epicId: id }, 'Committed epic deletion is missing its workspace scope');
@@ -1659,6 +1801,11 @@ export class EpicsService {
     return result;
   }
 
+  private eventActor(context?: EpicOperationContext) {
+    if (!context?.actor) return null;
+    return context.sessionId ? { ...context.actor, sessionId: context.sessionId } : context.actor;
+  }
+
   private prepareEpicCreatedEvent(
     epic: Epic,
     context?: EpicOperationContext,
@@ -1668,12 +1815,17 @@ export class EpicsService {
       epicId: epic.id,
       projectId: epic.projectId,
       trackId: epic.trackId,
+      ...(epic.kind && { kind: epic.kind }),
+      ...(epic.remediatesEpicId && {
+        remediatesEpicId: epic.remediatesEpicId,
+        remediatesTaskId: epic.remediatesTaskId,
+      }),
       title: epic.title,
       epicTitle: epic.title,
       statusId: epic.statusId ?? null,
       agentId: epic.agentId ?? null,
       parentId: epic.parentId ?? null,
-      actor: context?.actor ?? null,
+      actor: this.eventActor(context),
       assignmentRecipientIds: this.buildAgentRecipientIds(epic.agentId, context?.actor),
       subEpicRecipientIds: this.buildAgentRecipientIds(names.parentAgentId, context?.actor),
       ...names,
@@ -1812,6 +1964,9 @@ export class EpicsService {
     names: EpicUpdatedChangeNames = {},
   ): EpicUpdatedChanges {
     const changes: EpicUpdatedChanges = {};
+    if (before.kind !== after.kind) {
+      changes.kind = { previous: before.kind, current: after.kind };
+    }
     if (before.trackId !== after.trackId) {
       changes.trackId = { previous: before.trackId, current: after.trackId };
     }

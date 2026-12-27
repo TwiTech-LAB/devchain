@@ -1,15 +1,39 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { LiveQuestion, QuestionAction } from '@devchain/shared';
+import { useToast } from '@/ui/hooks/use-toast';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { fetchJsonOrThrow, SessionApiError } from '@/ui/lib/http-json';
 import { terminalBlockedByDialog } from '../terminal-controls';
-import { questionKey, sameRequest, terminalQuestionsQueryKey, type QuestionWrite } from './context';
+import {
+  isProviderQuestion,
+  type AnswerParts,
+  questionKey,
+  sameRequest,
+  terminalQuestionsQueryKey,
+  type QuestionWrite,
+} from './context';
 import { useTerminalWindows } from '@/ui/terminal-windows';
+
+const PROVIDER_STATUS_WINDOW_MS = 60_000;
+
+/** The question no longer belongs to a run of this project. */
+function isGone(error: unknown) {
+  return error instanceof SessionApiError && [403, 404, 409, 410].includes(error.status);
+}
 
 interface LocalRequest {
   question: LiveQuestion;
   write?: QuestionWrite;
+  /** A submitted provider answer outlives the write controls of its original revision. */
+  follow?: { sentKey?: string; missingSince?: number; reading?: boolean };
+  /** The server closed the question without the user's answer. `question` is the closed one. */
+  refused?: boolean;
+  /**
+   * A provider question ends once. The record stays until the next run, so an older list, a late
+   * read or another revision cannot start it again.
+   */
+  over?: boolean;
 }
 
 function localAnswer(q: LiveQuestion, input: QuestionAction, result: LiveQuestion) {
@@ -25,10 +49,23 @@ function localAnswer(q: LiveQuestion, input: QuestionAction, result: LiveQuestio
   );
 }
 
-function receipt(
+function refusal(
   { question, write }: LocalRequest,
   result: LiveQuestion,
 ): LocalRequest | undefined {
+  if (write?.input.action !== 'answer' || !sameRequest(question, result)) return;
+  const closed = result.state === 'withdrawn' || result.state === 'resolved';
+  const decidedElsewhere =
+    result.state === 'answered' &&
+    result.result &&
+    result.result.actionKey !== write.input.actionKey;
+  if (closed || decidedElsewhere) return { question: result, refused: true };
+}
+
+function receipt(entry: LocalRequest, result: LiveQuestion): LocalRequest | undefined {
+  const refused = refusal(entry, result);
+  if (refused) return refused;
+  const { question, write } = entry;
   if (!sameRequest(question, result) || result.state !== 'answered' || result.notice === 'sent')
     return;
   if (
@@ -45,6 +82,7 @@ export function useQuestionWrites(
   refreshedAt: number,
 ) {
   const apiFetch = useFetchFactory();
+  const { toast } = useToast();
   const client = useQueryClient();
   const windows = useTerminalWindows();
   const latest = useRef(windows);
@@ -61,7 +99,7 @@ export function useQuestionWrites(
   useLayoutEffect(() => {
     const active = requests.current;
     return () => active.clear();
-  }, [projectId]);
+  }, []);
 
   const status = useCallback(
     (q: LiveQuestion) =>
@@ -74,21 +112,143 @@ export function useQuestionWrites(
     [apiFetch],
   );
 
-  // The list contains only open decisions. A lost POST response and a notice
+  const endProvider = useCallback(
+    (question: LiveQuestion) => update(question.requestId, { question, over: true }),
+    [update],
+  );
+
+  // The POST, the list and the detail read can arrive in any order. Only a final
+  // result consumes the sent key. A passive card never turns into a refusal.
+  const reconcileProvider = useCallback(
+    (entry: LocalRequest, result: LiveQuestion, fromRead = false) => {
+      const { question: q, follow } = entry;
+      const id = q.requestId;
+      if (!follow || requests.current.get(id)?.follow !== follow || !sameRequest(q, result)) return;
+      const { sentKey } = follow;
+      const decision = result.result;
+      if (decision && decision.responder !== 'Unknown') {
+        // A detail read can see an operator receipt before the next list does.
+        if (fromRead && result.operatorAnswer) {
+          client.setQueryData<LiveQuestion[]>(terminalQuestionsQueryKey(q.projectId), (list) =>
+            list && !list.some((item) => sameRequest(q, item)) ? [...list, result] : list,
+          );
+        }
+        if (sentKey && decision.actionKey !== sentKey) {
+          update(id, { question: result, refused: true });
+        } else {
+          endProvider(q);
+          if (!sentKey && decision.actionKey === 'terminal')
+            toast({ title: 'Answered in the terminal', description: q.agentName });
+        }
+        return;
+      }
+      const closed = result.state === 'resolved' || result.state === 'withdrawn';
+      if (!closed && q.result?.responder === 'Unknown' && !decision) return;
+      if (closed || (!sentKey && decision?.responder !== 'Unknown')) {
+        endProvider(q);
+        toast({
+          title:
+            result.notice === 'uncertain' || result.notice === 'sending'
+              ? 'Answer not confirmed. It may have arrived. Check the terminal.'
+              : 'No longer pending. Answer not confirmed.',
+          description: q.agentName,
+        });
+        return;
+      }
+      // A provisional read must leave a pending POST free to deliver its own result.
+      if (fromRead && requests.current.get(id)?.write?.sending) return;
+      update(id, { question: result, follow });
+    },
+    [client, endProvider, toast, update],
+  );
+
+  // Only an actual list refresh triggers a follow-up read. A new list entry
+  // replaces the tracking record so an older read cannot change the new view.
+  const refreshProviders = useCallback(
+    (list: LiveQuestion[], visible: LiveQuestion[], onScreen: (q: LiveQuestion) => boolean) => {
+      for (const q of visible) {
+        if (!requests.current.has(q.requestId))
+          requests.current.set(q.requestId, { question: q, follow: {} });
+      }
+      for (const [id, entry] of requests.current) {
+        const { question: q, follow } = entry;
+        if (q.projectId !== projectId || !follow) continue;
+        if (list.some((item) => item.sessionId === q.sessionId && item.runId !== q.runId)) {
+          update(id);
+          continue;
+        }
+        const listed = list.find((item) => sameRequest(q, item));
+        if (listed) {
+          if (listed.operatorAnswer) reconcileProvider(entry, listed);
+          else if (
+            follow.missingSince !== undefined ||
+            (!entry.write?.sending &&
+              (listed.revision !== q.revision || listed.notice !== q.notice))
+          ) {
+            update(
+              id,
+              follow.sentKey
+                ? { question: listed, follow: { sentKey: follow.sentKey } }
+                : undefined,
+            );
+          }
+          continue;
+        }
+        if (
+          !follow.sentKey &&
+          !visible.some((item) => sameRequest(item, q)) &&
+          !(q.result?.responder === 'Unknown' && onScreen(q))
+        )
+          continue;
+        follow.missingSince ??= Date.now();
+        if (follow.reading || Date.now() - follow.missingSince >= PROVIDER_STATUS_WINDOW_MS)
+          continue;
+        follow.reading = true;
+        void status(q)
+          .then((result) => {
+            if (result) reconcileProvider(entry, result, true);
+          })
+          .catch((error) => {
+            if (requests.current.get(id)?.follow !== follow) return;
+            // A restored terminal can have an empty list, which does not name its new run.
+            const gone = isGone(error);
+            if (!gone && (follow.sentKey || q.result?.responder === 'Unknown')) return;
+            endProvider(q);
+            if (!gone)
+              toast({
+                title: 'No longer pending. Answer not confirmed.',
+                description: q.agentName,
+              });
+          })
+          .finally(() => {
+            follow.reading = false;
+          });
+      }
+    },
+    [endProvider, projectId, reconcileProvider, status, toast, update],
+  );
+
+  // The list omits user decisions. A lost POST response and a notice
   // still being delivered both need the closed request, even after reconnect.
   useEffect(() => {
     if (!data || !projectId) return;
     for (const [id, entry] of requests.current) {
       const { question: q, write } = entry;
-      const open = data.find((item) => item.requestId === id);
+      const listed = data.find((item) => sameRequest(q, item));
+      const open = listed?.state === 'open' ? listed : undefined;
+      if (entry.follow) continue;
       if (
         data.some((item) => item.sessionId === q.sessionId && item.runId !== q.runId) ||
-        (open && questionKey(open) !== questionKey(q))
+        (open && !entry.refused && !entry.over && questionKey(open) !== questionKey(q))
       ) {
         update(id);
         continue;
       }
-      if (write?.sending || open) continue;
+      if (isProviderQuestion(q)) {
+        if (!open && !entry.refused && !entry.over && !write?.sending) update(id);
+        continue;
+      }
+      if (write?.sending || open || entry.refused) continue;
       void status(q)
         .then((result) => {
           if (
@@ -99,12 +259,7 @@ export function useQuestionWrites(
           update(id, receipt(entry, result));
         })
         .catch((error) => {
-          if (
-            requests.current.get(id) === entry &&
-            error instanceof SessionApiError &&
-            [403, 404, 409, 410].includes(error.status)
-          )
-            update(id);
+          if (requests.current.get(id) === entry && isGone(error)) update(id);
         });
     }
   }, [data, refreshedAt, projectId, status, update]);
@@ -118,14 +273,20 @@ export function useQuestionWrites(
     [update],
   );
 
-  const submit = async (q: LiveQuestion, action: QuestionAction['action'], choiceId?: string) => {
+  const submit = async (
+    q: LiveQuestion,
+    action: QuestionAction['action'],
+    answer?: string | AnswerParts,
+  ) => {
+    const picker = isProviderQuestion(q);
+    const choiceId = typeof answer === 'string' ? answer : undefined;
     const key = questionKey(q);
     const id = q.requestId;
     const queryKey = terminalQuestionsQueryKey(projectId);
     const pending = requests.current.get(id);
     const previous = pending?.write;
     const current =
-      q.state === 'open'
+      q.state === 'open' || q.operatorAnswer
         ? client.getQueryData<LiveQuestion[]>(queryKey)?.find((item) => item.requestId === id)
         : pending?.question;
     if (
@@ -140,30 +301,51 @@ export function useQuestionWrites(
           previous.input.action !== action ||
           ('choiceId' in previous.input && previous.input.choiceId !== choiceId))) ||
       projectId !== q.projectId ||
-      q.source !== 'agent' ||
+      (q.source !== 'agent' && !picker) ||
       !q.actions.includes(action) ||
       (q.userOnly && action !== 'answer' && action !== 'retryNotice') ||
       (action === 'retryNotice' && q.notice !== 'failed')
     )
       return;
-    if (action === 'answer' && (!choiceId || !q.choices.some((c) => c.id === choiceId))) return;
+    if (action === 'answer' && !previous) {
+      if (picker ? !Array.isArray(answer) : !choiceId || !q.choices.some((c) => c.id === choiceId))
+        return;
+    }
     const base = {
       sessionId: q.sessionId,
       runId: q.runId,
       revision: q.revision,
-      actionKey: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
-        b.toString(16).padStart(2, '0'),
-      ).join(''),
+      actionKey:
+        previous?.input.actionKey ??
+        Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+          b.toString(16).padStart(2, '0'),
+        ).join(''),
     };
     const input: QuestionAction =
       previous?.input ??
-      (action === 'answer' ? { ...base, action, choiceId: choiceId! } : { ...base, action });
+      (action !== 'answer'
+        ? { ...base, action }
+        : Array.isArray(answer)
+          ? { ...base, action, parts: answer }
+          : { ...base, action, choiceId: choiceId! });
     const popup = latest.current.windows.find((w) => w.sessionId === q.sessionId)?.attention;
-    const entry = { question: q, write: { input, sending: true } };
+    const entry: LocalRequest = {
+      question: q,
+      write: { input, sending: true },
+      follow: picker && action === 'answer' ? { sentKey: input.actionKey } : undefined,
+    };
     const active = () => requests.current.get(id) === entry;
+    const checkPicker = async () => {
+      if (entry.follow) entry.follow.reading = true;
+      try {
+        return await status(q);
+      } finally {
+        if (entry.follow) entry.follow.reading = false;
+      }
+    };
     update(id, entry);
     try {
-      if (previous || action === 'retryNotice') {
+      if (!picker && (previous || action === 'retryNotice')) {
         const checked = await status(q);
         if (!active()) return;
         if (
@@ -175,20 +357,39 @@ export function useQuestionWrites(
           return;
         }
       }
-      const result = await fetchJsonOrThrow<LiveQuestion>(
-        `/api/projects/${projectId}/questions/${id}/action`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
-          signal: AbortSignal.timeout?.(15000),
-        },
-        'Question action failed',
-        apiFetch,
-      );
+      // Provider answers are single-use. A lost response permits only a status read.
+      const result =
+        picker && previous
+          ? await checkPicker()
+          : await fetchJsonOrThrow<LiveQuestion>(
+              `/api/projects/${projectId}/questions/${id}/action`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(input),
+                signal: AbortSignal.timeout?.(15000),
+              },
+              'Question action failed',
+              apiFetch,
+            );
       if (!active()) return;
       if (!sameRequest(q, result)) {
         update(id);
+        return;
+      }
+      if (
+        picker &&
+        previous &&
+        result.state === 'open' &&
+        result.revision === q.revision &&
+        result.actions.includes(action)
+      ) {
+        // Only an answer can still arrive and count. A delegation is safe to choose again: its
+        // revision admits it once.
+        update(
+          id,
+          action === 'answer' ? { ...entry, write: { input, sending: false } } : undefined,
+        );
         return;
       }
       const manager = latest.current;
@@ -202,35 +403,90 @@ export function useQuestionWrites(
         !view.handle?.hasDraft?.() &&
         manager.focusedWindowId === view.id &&
         !terminalBlockedByDialog() &&
-        !client
+        // No list while the project is not available, so another question can wait unseen.
+        client
           .getQueryData<LiveQuestion[]>(queryKey)
-          ?.some((other) => other.sessionId === q.sessionId && questionKey(other) !== key)
+          ?.every(
+            (other) =>
+              other.state !== 'open' ||
+              other.sessionId !== q.sessionId ||
+              questionKey(other) === key,
+          )
       )
         manager.minimizeWindow(view.id);
-      update(id, receipt(entry, result));
+      if (!picker) update(id, receipt(entry, result));
       await client.cancelQueries({ queryKey });
+      if (picker && !active()) return;
       client.setQueryData<LiveQuestion[]>(queryKey, (old) =>
         old?.flatMap((item) =>
-          questionKey(item) !== key ? [item] : result.state === 'open' ? [result] : [],
+          questionKey(item) !== key
+            ? [item]
+            : result.state === 'open' || result.operatorAnswer
+              ? [result]
+              : [],
         ),
       );
-    } catch {
-      if (active()) update(id, { question: q, write: { input, sending: false } });
+      if (entry.follow) reconcileProvider(entry, result);
+      else if (picker) update(id);
+    } catch (error) {
+      if (!active()) return;
+      const conflict =
+        action === 'answer' && error instanceof SessionApiError && error.status === 409;
+      const checked = !picker && conflict ? await status(q).catch(() => undefined) : undefined;
+      if (active())
+        update(
+          id,
+          (checked && refusal(entry, checked)) ?? {
+            ...entry,
+            write: { input, sending: false },
+          },
+        );
     } finally {
       void client.invalidateQueries({ queryKey });
     }
   };
 
   const writes = new Map<string, QuestionWrite>();
-  const items = [...(data ?? [])];
-  for (const { question, write } of local) {
-    if (question.projectId !== projectId) continue;
-    if (write) writes.set(questionKey(question), write);
+  const refused = new Set<string>();
+  const items = (data ?? []).filter(
+    (q) =>
+      q.state !== 'open' || !local.some((entry) => entry.over && sameRequest(entry.question, q)),
+  );
+  for (const { question, write, refused: isRefused, follow, over } of local) {
     if (
-      question.state === 'answered' &&
-      !items.some((q) => q.sessionId === question.sessionId && q.runId !== question.runId)
+      over ||
+      question.projectId !== projectId ||
+      items.some((q) => q.sessionId === question.sessionId && q.runId !== question.runId)
     )
-      items.push(question);
+      continue;
+    if (write) writes.set(questionKey(question), write);
+    if (isRefused) refused.add(questionKey(question));
+    const pending =
+      follow?.sentKey &&
+      follow.missingSince !== undefined &&
+      (question.notice === 'sending' || question.notice === 'uncertain');
+    if (question.state === 'open' && !pending) continue;
+    const listed = items.findIndex((q) => sameRequest(q, question));
+    if (listed !== -1) {
+      // A provisional provider view must never hide a newer list entry.
+      if (isProviderQuestion(question) && !isRefused) continue;
+      items.splice(listed, 1);
+    }
+    items.push(question);
   }
-  return { items, writes, submit, forget: update, forgetSession };
+  return {
+    items,
+    writes,
+    refused,
+    submit,
+    refreshProviders,
+    // Closing a card does not end a sent answer. Its winner still gets a message.
+    forget: (id: string) => {
+      const entry = requests.current.get(id);
+      if (!entry || entry.follow?.sentKey) return;
+      if (isProviderQuestion(entry.question)) endProvider(entry.question);
+      else update(id);
+    },
+    forgetSession,
+  };
 }

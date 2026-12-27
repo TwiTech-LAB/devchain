@@ -102,7 +102,9 @@ it('isolates two parallel tracks across MCP delivery, Git merges, and track remo
     const now = new Date().toISOString();
     const liveTerminals = new Set<string>();
     const terminal = api.app.get<jest.Mocked<TerminalIOService>>(TerminalIOService);
-    terminal.sessionExists.mockImplementation(async ({ name }) => liveTerminals.has(name));
+    terminal.checkSession.mockImplementation(async ({ name }) =>
+      liveTerminals.has(name) ? 'alive' : 'gone',
+    );
     function seedSession(agentId: string, status: 'running' | 'stopped'): string {
       const sessionId = randomUUID();
       const tmux = `track-test-${sessionId}`;

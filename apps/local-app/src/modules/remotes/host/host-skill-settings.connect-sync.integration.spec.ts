@@ -32,6 +32,7 @@ import { GitCoordinatorService } from '../git-coordinator/git-coordinator.servic
 import { IntegrationVmCacheService } from '../../external-integrations/vm-cache/integration-vm-cache.service';
 import { HostService } from './host.service';
 import { EventsService } from '../../events/services/events.service';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { ProjectFreezeService } from './project-freeze.service';
 import { ProjectReplicaBuilder } from '../replica/project-replica.builder';
 import { ManagedProjectionLock } from '../../external-integrations/subscribers/managed-projection-lock';
@@ -88,6 +89,7 @@ describe('Host skill settings Connect enablement', () => {
       providers: [
         HostSkillSettingsService,
         HostService,
+        ProjectChangeJournal,
         ProjectFreezeService,
         ProjectWriteGate,
         SettingsService,

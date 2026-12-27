@@ -1,5 +1,6 @@
 import { ProviderStorageDelegate } from './provider.delegate';
 import type { StorageDelegateContext } from './base-storage.delegate';
+import { ProjectChangeJournal } from '../../../project-changes/project-change-journal';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON } from '@devchain/shared';
 
@@ -14,6 +15,7 @@ function createDelegate() {
   const context: StorageDelegateContext = {
     db: mockDb,
     rawClient: null as never,
+    journal: new ProjectChangeJournal(),
   };
 
   const delegate = new ProviderStorageDelegate(context, {

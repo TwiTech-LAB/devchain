@@ -1,4 +1,7 @@
 /**
+ * Reads the developer's real DevChain store, so it needs the real home folder.
+ * @jest-environment node
+ *
  * Live vendor probe for rich description and owned-comment mutation contracts.
  *
  * Runs only in the opt-in external lane (`pnpm --filter local-app test:external`)

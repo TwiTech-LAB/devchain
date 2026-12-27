@@ -1,5 +1,12 @@
-import { Injectable, Inject, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Inject, OnModuleDestroy, Optional } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
 import { OnCatalogEvent } from '../../events/catalog/on-catalog-event';
+import {
+  SESSION_TRANSCRIPT_TURN_SIGNAL,
+  SESSION_TURN_HOOK_SIGNAL,
+  type SessionTranscriptTurnSignal,
+  type SessionTurnHookSignal,
+} from '../../events/signals/session-turn-signals';
 import { randomUUID } from 'crypto';
 import { SessionsService } from './sessions.service';
 import { SessionCoordinatorService } from './session-coordinator.service';
@@ -14,7 +21,12 @@ import {
   DEFAULT_MESSAGE_POOL_MAX_WAIT_MS,
   DEFAULT_MESSAGE_POOL_SEPARATOR,
 } from '../../settings/services/settings.constants';
-import { STORAGE_SERVICE, type AgentStorage } from '../../storage/interfaces/storage.interface';
+import {
+  STORAGE_SERVICE,
+  type AgentStorage,
+  type TransactionalStorage,
+} from '../../storage/interfaces/storage.interface';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { createLogger } from '../../../common/logging/logger';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
 import { assignmentFailureNotice, type AssignmentFailureNotice } from './assignment-failure-notice';
@@ -27,6 +39,8 @@ import {
   DeliveryRefusedError,
   ForegroundUnavailableError,
   isForegroundRefusal,
+  PromptHeldError,
+  PromptNotClearError,
   ShellForegroundError,
 } from '../../terminal/services/terminal-io/delivery';
 import { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
@@ -34,11 +48,15 @@ import {
   type MessagePoolConfig,
   type MessageDeliveryMode,
   type CommandGuardError,
+  isCommandGuardError,
+  type MessageOrigin,
   deliveryModeFromLegacyImmediate,
   isMessageDeliveryMode,
   type PooledMessage,
   type ProtectedDeliveryTarget,
   type AssignmentIdentity,
+  reviewDelivery,
+  type ReviewDelivery,
   assignmentForRecipient,
   FAILURE_NOTICE_SOURCE,
   type EnqueueOptions,
@@ -50,6 +68,9 @@ import {
   type MessageLogEntry,
   type PoolDetails,
   AGENT_DISABLED_DELIVERY_ERROR,
+  PROMPT_REFUSALS,
+  isPromptRefusal,
+  repeatedRefusal,
 } from './message-pool.types';
 import type { SessionActivityChangedEventPayload } from '../../events/catalog/session.activity.changed';
 import type { SessionStoppedEventPayload } from '../../events/catalog/session.stopped';
@@ -61,15 +82,23 @@ import {
 import {
   HUMAN_DRAFT_IDLE_GRACE_MS,
   HumanPromptStateService,
+  sanitizeTmuxSessionName,
   type HumanPromptQuietSnapshot,
   type ForcePromptSnapshot,
   type HumanPromptState,
+  type HoldReason,
+  type TerminalInputState,
 } from '../../terminal/services/human-prompt-state.service';
 import {
   classifyDeliveryFailure,
   getStrictestFailureDisclosure,
   PROJECT_SAFE_DELIVERY_ERROR,
 } from './delivery-failure-disclosure';
+import {
+  recordMessageFailure,
+  recordMessagesHeld,
+  type MessageFailureCode,
+} from './message-failure-change';
 export {
   FAILURE_NOTICE_SOURCE,
   type MessageDeliveryMode,
@@ -89,6 +118,7 @@ export {
 const logger = createLogger('SessionsMessagePoolService');
 
 interface QueuedMessage extends PooledMessage {
+  readonly origin: MessageOrigin;
   // Separate lanes can admit multiple messages in the same clock tick.
   readonly admissionOrder: number;
 }
@@ -113,6 +143,8 @@ interface AgentDeferredLane {
   quietTimer: NodeJS.Timeout | null;
   quietBaseline: HumanPromptQuietSnapshot | null;
   activeClaim: DeferredLaneClaim | null;
+  /** The messages waited for a clear prompt, so no later message may overtake them. */
+  keepsOrder: boolean;
 }
 
 interface HumanSubmitTarget {
@@ -122,7 +154,8 @@ interface HumanSubmitTarget {
   readonly lifetime: AbortSignal;
 }
 
-interface ResolvedEnqueueInput {
+interface ResolvedEnqueueInput extends ReviewDelivery {
+  readonly origin: MessageOrigin;
   readonly assignment?: AssignmentIdentity;
   readonly agentId: string;
   readonly text: string;
@@ -144,7 +177,26 @@ interface ResolvedEnqueueInput {
   readonly outsideText?: boolean;
   readonly admissionFence?: number;
   readonly protectedTarget?: ProtectedDeliveryTarget;
+  /** Never waits: a prompt that is not clear refuses it. */
+  readonly command?: true;
 }
+
+/** What a lane needs to know of the session that it is bound to. */
+type LaneTarget = Pick<ProtectedDeliveryTarget, 'projectId' | 'sessionId' | 'tmuxSessionName'>;
+
+interface HeldNotices {
+  readonly sessionId: string;
+  readonly terminalName: string;
+  readonly holdReason: HoldReason;
+  readonly agentName: string;
+  readonly projectId: string;
+  readonly count: number;
+  /** Epoch ms. */
+  readonly since: number;
+}
+
+/** The part of a message that its final outcome needs. */
+type Receipt = Pick<QueuedMessage, 'logEntryId' | 'origin'>;
 
 class DeferredBeforeInput extends Error {
   constructor() {
@@ -209,20 +261,31 @@ interface DeferredLaneDetachment {
 export type ManualHumanHoldReleaseResult =
   | { readonly status: 'released' }
   | { readonly status: 'not_found' }
-  | { readonly status: 'not_ready'; readonly eligibleAt: number | null };
+  | { readonly status: 'not_ready'; readonly eligibleAt: number | null }
+  /** The provider reports an open prompt, or a recent question has no known end. */
+  | { readonly status: 'prompt_open' };
 
 export { HUMAN_DRAFT_IDLE_GRACE_MS };
 export const FORCE_ELIGIBLE_DELAY_MS = 30_000;
 const FORCE_REFUSED_DISABLED_REASON = 'Agent is disabled';
+export const PROMPT_OPEN_REASON = 'Answer the prompt in the terminal first';
+const PROMPT_NOT_CLEAR_REASON = 'Text or a menu may be open in the prompt';
+const HELD_REASONS: Readonly<Record<HoldReason, string>> = {
+  provider_prompt: PROMPT_OPEN_REASON,
+  unsent_text: 'Unsent text may still be in the input box',
+  operator_input: PROMPT_NOT_CLEAR_REASON,
+};
 
 // Only contiguous ordinary messages with identical submit keys may share a paste.
-// A notice always owns its paste budget, submission and receipt.
-function firstDeliveryGroup(messages: QueuedMessage[]): QueuedMessage[] {
+// A notice always owns its paste budget, submission and receipt. A message for an idle provider
+// can be a command such as `/compact`, which would take the rest of the paste as its argument.
+function firstDeliveryGroup(messages: readonly QueuedMessage[]): QueuedMessage[] {
   const first = messages[0];
   if (first.source === FAILURE_NOTICE_SOURCE) return [first];
   const end = messages.findIndex(
     (message) =>
       message.source === FAILURE_NOTICE_SOURCE ||
+      Boolean(message.requiresProviderIdle) !== Boolean(first.requiresProviderIdle) ||
       message.submitKeys.length !== first.submitKeys.length ||
       message.submitKeys.some((key, i) => key !== first.submitKeys[i]),
   );
@@ -274,6 +337,14 @@ function deliveryFailureCode(error: unknown, fallback: DeliveryFailureCode): Del
   return error instanceof ShellForegroundError ? 'shell_foreground' : fallback;
 }
 
+/** The log keeps a disabled agent and a refusal only as error text. */
+function recordedFailureCode({ error, failureCode }: MessageLogEntry): MessageFailureCode {
+  if (error === AGENT_DISABLED_DELIVERY_ERROR) return 'agent_disabled';
+  if (isPromptRefusal(error)) return 'prompt_not_clear';
+  if (isCommandGuardError(error)) return error.toLowerCase() as Lowercase<CommandGuardError>;
+  return failureCode ?? 'delivery_failed';
+}
+
 function foregroundDiagnostic(error: unknown) {
   if (!isForegroundRefusal(error)) return undefined;
   const { stage, attempt, writePossible } = error;
@@ -303,21 +374,25 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
   private readonly peerWork = new Set<Promise<void>>();
   private readonly shutdownDeadline = new AbortController();
   private readonly preparing = new Set<DeliveryPreparation>();
+  private readonly unwatchHolds: () => void;
 
   constructor(
     private readonly sessions: SessionsService,
     private readonly coordinator: SessionCoordinatorService,
     private readonly terminalIO: TerminalIOService,
     private readonly settings: SettingsService,
-    @Inject(STORAGE_SERVICE) private readonly storage: AgentStorage,
+    @Inject(STORAGE_SERVICE)
+    private readonly storage: AgentStorage & Pick<TransactionalStorage, 'getAgentSync'>,
     private readonly activityStream: MessageActivityStreamService,
     private readonly providerAdapterFactory: ProviderAdapterFactory,
     private readonly messageLog: MessageLogService,
     private readonly failureNotifier: DeliveryFailureNotifierService,
     private readonly humanPromptState: HumanPromptStateService,
     private readonly terminals: TerminalSessionRegistry,
+    @Optional() private readonly journal: ProjectChangeJournal = new ProjectChangeJournal(),
   ) {
     this.config = this.loadConfigFromSettings();
+    this.unwatchHolds = this.humanPromptState.watchHolds((name) => this.followHold(name));
     logger.info({ config: this.config }, 'SessionsMessagePoolService initialized with config');
   }
 
@@ -445,10 +520,6 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
           }
         : undefined;
     const { projectId, agentName } = await this.resolveProjectInfo(agentId, options);
-    // No await between this check and the pool push below, so a Disable that commits later
-    // finds the message in the pool and discards it.
-    const refused = this.refuseDisabledAgent(agentId, admissionFence);
-    if (refused) return refused;
     const logEntryId = randomUUID();
     const timestamp = Date.now();
     const deliveryMode = this.resolveDeliveryMode(options);
@@ -468,6 +539,8 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       logEntryId,
       timestamp,
       deliveryMode,
+      ...reviewDelivery(options),
+      origin: options.origin ?? { projectId, sender: senderAgentId ?? 'system' },
       assignment: protect
         ? assignmentForRecipient(options.assignment, projectId, agentId)
         : undefined,
@@ -491,9 +564,14 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       admissionFence,
     };
 
+    // No await between this check and the pool push below, so a Disable that commits later
+    // finds the message in the pool and discards it.
+    const refused = this.refuseDisabledAgent(input);
+    if (refused) return refused;
+
     if (options.commandGuard) {
       return this.enqueueCommand(
-        { ...input, deliveryMode: 'immediate', humanPromptSubmit: false },
+        { ...input, deliveryMode: 'immediate', humanPromptSubmit: false, command: true },
         options.commandGuard,
       );
     }
@@ -523,18 +601,28 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       this.recordEnqueued(this.createLogEntry(input, true));
 
       try {
-        const delivery = await this.coordinator.withAgentLock(agentId, async () =>
-          this.refuseDisabledAgent(agentId, input.admissionFence)
-            ? null
-            : this.deliverMessageUnderAgentLock(agentId, text, submitKeys, {
-                skipConfirmation: immediateDelivery,
-                preKeys,
-                preDelayMs,
-                outsideText: input.outsideText,
-              }),
-        );
-        if (!delivery) return this.refuseImmediateAsDisabled(logEntryId);
-        return this.recordImmediateDelivered(logEntryId, delivery);
+        return await this.coordinator.withAgentLock(agentId, async () => {
+          if (this.isRefusedAsDisabled(input)) return this.refuseImmediateAsDisabled(input);
+          const line = this.findLine(agentId);
+          if (line) {
+            const result = this.deferImmediateUnderAgentLock(input, line);
+            this.requestPromptCheck(line);
+            return result;
+          }
+          try {
+            const delivery = await this.deliverMessageUnderAgentLock(agentId, text, submitKeys, {
+              skipConfirmation: immediateDelivery,
+              preKeys,
+              preDelayMs,
+              outsideText: input.outsideText,
+            });
+            return this.recordImmediateDelivered(input, delivery);
+          } catch (error) {
+            const target = error instanceof PromptHeldError && this.laneTarget(input);
+            if (!target || this.closing) throw error;
+            return this.deferImmediateUnderAgentLock(input, target);
+          }
+        });
       } catch (error) {
         return this.recordImmediateFailed(input, error);
       }
@@ -602,6 +690,9 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       if (!flushResult.success) {
         return { status: 'failed', error: flushResult.reason };
       }
+      if (flushResult.outcome === 'deferred') {
+        return { status: 'queued', poolSize: this.getSharedQueuedCount(agentId), logEntryId };
+      }
       return { status: flushResult.outcome === 'unconfirmed' ? 'unconfirmed' : 'delivered' };
     }
 
@@ -615,7 +706,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     commandGuard: NonNullable<EnqueueOptions['commandGuard']>,
   ): Promise<EnqueueResult> {
     return this.coordinator.withAgentLock(input.agentId, async () => {
-      const refused = this.refuseDisabledAgent(input.agentId, input.admissionFence);
+      const refused = this.refuseDisabledAgent(input);
       if (refused) return refused;
       const activeSession = this.sessions.getActiveSessionForAgent(input.agentId);
       let error: CommandGuardError | undefined;
@@ -642,7 +733,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       this.recordEnqueued(logEntry);
       return error
         ? this.recordImmediateFailed(input, error)
-        : this.deliverImmediateUnderAgentLock(input, logEntry);
+        : this.deliverImmediateUnderAgentLock(input);
     });
   }
 
@@ -707,7 +798,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
         return { status: 'failed', error: PROJECT_SAFE_DELIVERY_ERROR };
       }
     }
-    const refused = this.refuseDisabledAgent(input.agentId, input.admissionFence);
+    const refused = this.refuseDisabledAgent(input);
     if (refused) return refused;
     const duplicate = this.findDuplicate(input);
     if (duplicate) return duplicate;
@@ -717,12 +808,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       ? this.getCurrentTarget(input.agentId, input.protectedTarget)
       : this.sessions.getActiveSessionForAgent(input.agentId);
     if (input.deferWhileHumanTyping && (!input.protectedTarget || !activeSession || this.closing)) {
-      const failure = classifyDeliveryFailure(
-        input.failureDisclosure,
-        'No active session',
-        'no_active_session',
-      );
-      return { status: 'failed', error: failure.error };
+      return this.refuseWithoutSession(input);
     }
     const promptState = activeSession?.tmuxSessionId
       ? this.humanPromptState.getState(activeSession.tmuxSessionId)
@@ -732,7 +818,13 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
         ? promptState.generation
         : undefined;
 
-    if (heldGeneration !== undefined || input.deliveryMode === 'on_idle') {
+    const mustWait =
+      input.deferWhileHumanTyping &&
+      !!activeSession?.tmuxSessionId &&
+      (this.humanPromptState.getHoldReason(activeSession.tmuxSessionId) !== undefined ||
+        this.findLine(input.agentId) !== undefined);
+
+    if (heldGeneration !== undefined || mustWait || input.deliveryMode === 'on_idle') {
       return this.enqueueDeferredUnderAgentLock(
         input,
         projectConfig,
@@ -749,7 +841,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     ) {
       const logEntry = this.createLogEntry(input, true);
       this.recordEnqueued(logEntry);
-      return this.deliverImmediateUnderAgentLock(input, logEntry, notices);
+      return this.deliverImmediateUnderAgentLock(input, notices);
     }
 
     return this.enqueueProtectedPoolUnderAgentLock(input, projectConfig, notices);
@@ -766,7 +858,14 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       input.agentId,
       input.source,
     );
-    return existing ? { status: existing.status, logEntryId: existing.id, duplicate: true } : null;
+    return existing
+      ? {
+          status: existing.status,
+          logEntryId: existing.id,
+          duplicate: true,
+          ...repeatedRefusal(existing),
+        }
+      : null;
   }
 
   private recordEnqueued(logEntry: MessageLogEntry): void {
@@ -776,9 +875,10 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
   }
 
   private recordImmediateDelivered(
-    logEntryId: string,
+    receipt: Receipt,
     delivery: Awaited<ReturnType<SessionsMessagePoolService['deliverMessageUnderAgentLock']>>,
   ): EnqueueResult {
+    const { logEntryId } = receipt;
     const status = delivery.unconfirmed ? 'unconfirmed' : 'delivered';
     const deliveredAt = Date.now();
     this.messageLog.update(logEntryId, {
@@ -791,15 +891,17 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     });
     const updated = this.messageLog.getById(logEntryId);
     if (updated) {
-      if (delivery.unconfirmed) this.activityStream.broadcastUnconfirmed(logEntryId, [updated]);
-      else this.activityStream.broadcastDelivered(logEntryId, [updated]);
+      if (delivery.unconfirmed) {
+        this.activityStream.broadcastUnconfirmed(logEntryId, [updated]);
+        this.recordOutcome('unconfirmed', receipt, updated);
+      } else this.activityStream.broadcastDelivered(logEntryId, [updated]);
     }
     return { status, logEntryId };
   }
 
   private recordImmediateFailed(input: ResolvedEnqueueInput, error: unknown): EnqueueResult {
     if (error instanceof DeliveryRefusedError) {
-      return this.refuseImmediateAsDisabled(input.logEntryId);
+      return this.refuseImmediateAsDisabled(input);
     }
     const errorMsg = error instanceof Error ? error.message : String(error);
     const failure = classifyDeliveryFailure(
@@ -817,17 +919,70 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       },
       'Immediate delivery failed',
     );
-    return this.failImmediateReceipt(input.logEntryId, failure);
+    return this.failImmediateReceipt(input, failure);
   }
 
   private failImmediateReceipt(
-    logEntryId: string,
+    receipt: Receipt,
     failure: ReturnType<typeof classifyDeliveryFailure>,
   ): EnqueueResult {
-    this.messageLog.update(logEntryId, { status: 'failed', ...failure });
-    const failed = this.messageLog.getById(logEntryId);
-    if (failed) this.activityStream.broadcastFailed(failed);
-    return { status: 'failed', error: failure.error, logEntryId };
+    this.failReceipt(receipt, failure);
+    return { status: 'failed', error: failure.error, logEntryId: receipt.logEntryId };
+  }
+
+  /** Every failure of a message that has a log entry ends here. */
+  private failReceipt(
+    receipt: Receipt,
+    failure: Pick<MessageLogEntry, 'error' | 'failureCode' | 'batchId'>,
+  ): void {
+    this.messageLog.update(receipt.logEntryId, { status: 'failed', ...failure });
+    const failed = this.messageLog.getById(receipt.logEntryId);
+    if (!failed) return;
+    this.activityStream.broadcastFailed(failed);
+    this.recordOutcome('failed', receipt, failed);
+  }
+
+  private recordOutcome(
+    outcome: 'failed' | 'unconfirmed',
+    { origin }: Receipt,
+    entry: MessageLogEntry,
+  ): void {
+    recordMessageFailure(this.journal, this.storage, {
+      outcome,
+      failure: recordedFailureCode(entry),
+      origin,
+      recipient: entry,
+      messageId: entry.id,
+      reviewRequestId: entry.requestId,
+    });
+  }
+
+  /** Every refusal before a log entry exists ends here. */
+  private refuse(
+    input: ResolvedEnqueueInput,
+    error: string,
+    failure: MessageFailureCode,
+  ): EnqueueResult {
+    // A notice tells of a failure that is already recorded.
+    if (input.source !== FAILURE_NOTICE_SOURCE) {
+      recordMessageFailure(this.journal, this.storage, {
+        outcome: 'failed',
+        failure,
+        origin: input.origin,
+        recipient: input,
+        reviewRequestId: input.requestId,
+      });
+    }
+    return { status: 'failed', error };
+  }
+
+  private refuseWithoutSession(input: ResolvedEnqueueInput): EnqueueResult {
+    const { error, failureCode } = classifyDeliveryFailure(
+      input.failureDisclosure,
+      'No active session',
+      'no_active_session',
+    );
+    return this.refuse(input, error, failureCode);
   }
 
   private createLogEntry(input: ResolvedEnqueueInput, immediate: boolean): MessageLogEntry {
@@ -840,6 +995,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       text: input.text,
       source: input.source,
       senderAgentId: input.senderAgentId,
+      ...reviewDelivery(input),
       clientMessageId: input.clientMessageId,
       status: 'queued',
       immediate,
@@ -858,6 +1014,8 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       submitKeys: input.submitKeys,
       senderAgentId: input.senderAgentId,
       logEntryId: input.logEntryId,
+      ...reviewDelivery(input),
+      origin: input.origin,
       clientMessageId: input.clientMessageId,
       failureDisclosure: input.failureDisclosure,
       deferWhileHumanTyping: input.deferWhileHumanTyping,
@@ -875,7 +1033,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     notices: PeerNotice[],
   ): Promise<EnqueueResult> {
     if (this.getSharedQueuedCount(input.agentId) >= projectConfig.maxMessages) {
-      return this.capacityFailure(input.failureDisclosure);
+      return this.capacityFailure(input);
     }
 
     let pool = this.pools.get(input.agentId);
@@ -925,16 +1083,11 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     heldGeneration: number | undefined,
   ): Promise<EnqueueResult> {
     if (!activeSession?.tmuxSessionId) {
-      const failure = classifyDeliveryFailure(
-        input.failureDisclosure,
-        'No active session',
-        'no_active_session',
-      );
-      return { status: 'failed', error: failure.error };
+      return this.refuseWithoutSession(input);
     }
 
     if (this.getSharedQueuedCount(input.agentId) >= projectConfig.maxMessages) {
-      return this.capacityFailure(input.failureDisclosure);
+      return this.capacityFailure(input);
     }
 
     let lane = this.deferredLanes.get(input.agentId);
@@ -950,10 +1103,15 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
         quietTimer: null,
         quietBaseline: null,
         activeClaim: null,
+        keepsOrder: false,
       };
       this.deferredLanes.set(input.agentId, lane);
     }
     lane.separator = projectConfig.separator;
+    const terminal = this.humanPromptState.findTerminalInput(lane.tmuxSessionName);
+    const held = lane.keepsOrder || this.mustKeepOrder(terminal);
+    // An older message of the pool would otherwise go out after this one.
+    if (held) this.movePoolToLaneUnderAgentLock(lane);
 
     const logEntry = this.createLogEntry(
       input,
@@ -965,9 +1123,13 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     });
     lane.messages.push(message);
     if (heldGeneration !== undefined) this.rebindLaneGeneration(lane, heldGeneration);
+    this.reportWaitingQueueUnderAgentLock(lane);
     this.recordEnqueued(logEntry);
 
-    if (lane.requiredGeneration !== null) {
+    if (held) {
+      this.requestPromptCheck(lane);
+      this.resumeDeferredLaneUnderAgentLock(lane);
+    } else if (lane.requiredGeneration !== null) {
       this.ensureHumanQuietTimerUnderAgentLock(lane);
     }
 
@@ -978,17 +1140,15 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     };
   }
 
-  private capacityFailure(
-    failureDisclosure: FailureDisclosurePolicy,
-    immediateReceipt?: MessageLogEntry,
-  ): EnqueueResult {
+  private capacityFailure(input: ResolvedEnqueueInput, hasReceipt = false): EnqueueResult {
     const failure = classifyDeliveryFailure(
-      failureDisclosure,
+      input.failureDisclosure,
       'Message pool capacity reached',
       'pool_capacity_exceeded',
     );
-    if (immediateReceipt) return this.failImmediateReceipt(immediateReceipt.id, failure);
-    return { status: 'failed', error: failure.error };
+    return hasReceipt
+      ? this.failImmediateReceipt(input, failure)
+      : this.refuse(input, failure.error, failure.failureCode);
   }
 
   private getSharedQueuedCount(agentId: string): number {
@@ -1083,26 +1243,24 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     if (!pool || pool.messages.length === 0) return 0;
     this.clearPoolTimers(pool);
     this.pools.delete(agentId);
-    this.failAsDisabled(pool.messages.map((message) => message.logEntryId));
+    this.failAsDisabled(pool.messages);
     this.broadcastPoolsUpdate();
     logger.info({ agentId, count: pool.messages.length }, 'Discarded pooled messages');
     return pool.messages.length;
   }
 
-  private failAsDisabled(logEntryIds: readonly string[]): void {
-    for (const logEntryId of logEntryIds) {
-      this.messageLog.update(logEntryId, {
-        status: 'failed',
+  private failAsDisabled(receipts: readonly Receipt[]): void {
+    for (const receipt of receipts) {
+      this.failReceipt(receipt, {
         error: AGENT_DISABLED_DELIVERY_ERROR,
         failureCode: 'no_active_session',
       });
-      const entry = this.messageLog.getById(logEntryId);
-      if (entry) this.activityStream.broadcastFailed(entry);
     }
   }
 
-  private refuseImmediateAsDisabled(logEntryId: string): EnqueueResult {
-    this.failAsDisabled([logEntryId]);
+  private refuseImmediateAsDisabled(receipt: Receipt): EnqueueResult {
+    this.failAsDisabled([receipt]);
+    const { logEntryId } = receipt;
     return { status: 'failed', error: AGENT_DISABLED_DELIVERY_ERROR, logEntryId };
   }
 
@@ -1163,6 +1321,17 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     if (!current.length && discarded) return discarded;
 
     const bound = current.find((message) => message.protectedTarget)?.protectedTarget;
+    const line = this.findLine(agentId);
+    if (line) {
+      this.moveMessagesToDeferredLaneUnderAgentLock(agentId, pool.config.separator, line, current);
+      this.requestPromptCheck(line);
+      return {
+        success: true,
+        deliveredCount: 0,
+        outcome: 'deferred',
+        ...(discarded && { discardedCount: expired.length }),
+      };
+    }
     const result = bound
       ? await this.deliverBatchToTarget(agentId, current, pool.config.separator, bound, notices)
       : await this.deliverBatch(agentId, current, pool.config.separator, notices);
@@ -1213,19 +1382,29 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     const PREVIEW_LENGTH = 100;
     const details: PoolDetails[] = [];
 
-    const agentIds = new Set([...this.pools.keys(), ...this.deferredLanes.keys()]);
+    const allNotices = this.listHeldNotices();
+    const agentIds = new Set([
+      ...this.pools.keys(),
+      ...this.deferredLanes.keys(),
+      ...allNotices.keys(),
+    ]);
     for (const agentId of agentIds) {
       const pool = this.pools.get(agentId);
       const deferredLane = this.deferredLanes.get(agentId);
+      const notices = allNotices.get(agentId);
       const pooledMessages = messagesInAdmissionOrder(pool?.messages, deferredLane?.messages);
-      if (!pooledMessages.length) continue;
+      if (!pooledMessages.length && !notices) continue;
 
-      const firstMessage = pooledMessages[0];
-      const logEntry = this.messageLog.getById(firstMessage.logEntryId);
+      const firstMessage = pooledMessages.at(0);
+      const logEntry = firstMessage && this.messageLog.getById(firstMessage.logEntryId);
 
       const poolProjectId =
-        logEntry?.projectId ?? pool?.projectId ?? deferredLane?.projectId ?? 'unknown';
-      const agentName = logEntry?.agentName ?? 'unknown';
+        logEntry?.projectId ??
+        pool?.projectId ??
+        deferredLane?.projectId ??
+        notices?.projectId ??
+        'unknown';
+      const agentName = logEntry?.agentName ?? notices?.agentName ?? 'unknown';
 
       if (projectId && poolProjectId !== projectId) continue;
 
@@ -1239,38 +1418,79 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
           timestamp: msg.timestamp,
         };
       });
-      const humanHeldMessageCount =
-        deferredLane && deferredLane.requiredGeneration !== null ? deferredLane.messages.length : 0;
+      const holdReason =
+        deferredLane && this.humanPromptState.getHoldReason(deferredLane.tmuxSessionName);
+      const heldInLane =
+        deferredLane && (deferredLane.requiredGeneration !== null || holdReason)
+          ? deferredLane.messages.length
+          : 0;
+      const humanHeldMessageCount = heldInLane + (notices?.count ?? 0);
+      const heldTerminal = heldInLane > 0 ? deferredLane?.tmuxSessionName : notices?.terminalName;
       const humanReleaseEligibleAt =
-        humanHeldMessageCount > 0 && deferredLane
-          ? this.humanPromptState.getManualReleaseEligibleAt(deferredLane.tmuxSessionName)
-          : null;
+        heldTerminal === undefined ? null : this.getManualReleaseEligibleAt(heldTerminal);
 
       const detail: PoolDetails = {
         agentId,
         agentName,
         projectId: poolProjectId,
-        messageCount: pooledMessages.length,
+        messageCount: pooledMessages.length + (notices?.count ?? 0),
         humanHeldMessageCount,
-        waitingMs: now - firstMessage.timestamp,
+        waitingMs: now - Math.min(firstMessage?.timestamp ?? now, notices?.since ?? now),
         messages,
       };
       if (humanReleaseEligibleAt !== null) {
         detail.humanReleaseEligibleAt = humanReleaseEligibleAt;
       }
+      const input =
+        heldTerminal === undefined
+          ? undefined
+          : this.humanPromptState.findTerminalInput(heldTerminal);
+      const drafting =
+        heldTerminal !== undefined &&
+        this.humanPromptState.getState(heldTerminal).phase === 'draft_active';
+      const heldSessionId = heldInLane > 0 ? deferredLane?.sessionId : notices?.sessionId;
+      const logIds =
+        heldSessionId && (drafting || input?.promptHold?.logPromptIds)
+          ? this.terminalIO.logPromptIds?.(heldSessionId)
+          : undefined;
+      const seesMenu = !!logIds?.length || input?.seesMenu;
+      const marks = heldTerminal && this.terminalIO.permissionMarks?.({ name: heldTerminal });
+      if (marks && marks.length) detail.permissionMarks = marks;
+      if (seesMenu && logIds?.length) {
+        detail.logPromptIds = logIds;
+        if (drafting) detail.hasDraft = true;
+      }
+      if (
+        heldTerminal &&
+        input?.draftEndUnproven &&
+        (seesMenu || marks?.length || input.hasReportedPrompt) &&
+        this.terminalIO.hasUnprovenDraft(heldTerminal)
+      )
+        detail.hasDraft = true;
       if (deferredLane && deferredLane.messages.length > 0) {
         const promptState = this.humanPromptState.getState(deferredLane.tmuxSessionName);
         detail.activeSessionId = deferredLane.sessionId;
         detail.deferredMessageIds = deferredLane.messages.map((m) => m.logEntryId);
-        if (promptState.phase === 'draft_active') {
+        // A person can have typed into a menu, so the menu comes before the draft.
+        if (seesMenu) {
+          detail.holdReason = 'terminal_menu';
+        } else if (promptState.phase === 'draft_active' && holdReason !== 'unsent_text') {
           detail.holdReason = 'human_draft';
+        } else if (holdReason) {
+          detail.holdReason = holdReason;
         } else {
-          detail.holdReason = deferredLane.messages.some((m) => m.requiresProviderIdle)
+          detail.holdReason = deferredLane.messages.every((m) => m.requiresProviderIdle)
             ? 'awaiting_idle'
             : 'awaiting_quiet';
           // Force delivery is never offered over an active human draft.
           detail.forceEligibleAt = deferredLane.messages[0].timestamp + FORCE_ELIGIBLE_DELAY_MS;
         }
+      } else if (notices) {
+        detail.holdReason = seesMenu
+          ? 'terminal_menu'
+          : drafting
+            ? 'human_draft'
+            : notices.holdReason;
       }
       details.push(detail);
     }
@@ -1279,50 +1499,101 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     return details;
   }
 
+  /** Releases everything that waits for the prompt of the agent, inside and outside the queue. */
   async releaseHumanHeldMessages(
     agentId: string,
     projectId: string,
+    {
+      menuWarningShown,
+      draftWarningShown,
+      logPromptIds,
+      permissionMarks,
+      permissionWarningShown,
+    }: {
+      menuWarningShown?: boolean;
+      draftWarningShown?: boolean;
+      logPromptIds?: string[];
+      permissionMarks?: PoolDetails['permissionMarks'];
+      permissionWarningShown?: boolean;
+    } = {},
   ): Promise<ManualHumanHoldReleaseResult> {
     return this.coordinator.withAgentLock(agentId, async () => {
-      const lane = this.deferredLanes.get(agentId);
       const activeSession = this.sessions.getActiveSessionForAgent(agentId);
-      if (
-        !lane ||
-        lane.projectId !== projectId ||
-        !activeSession?.tmuxSessionId ||
-        activeSession.id !== lane.sessionId ||
-        activeSession.tmuxSessionId !== lane.tmuxSessionName ||
-        lane.requiredGeneration === null
-      ) {
+      const tmuxSessionName = activeSession?.tmuxSessionId;
+      if (!activeSession || !tmuxSessionName) return { status: 'not_found' };
+      const bound = this.deferredLanes.get(agentId);
+      const lane =
+        bound?.sessionId === activeSession.id && bound.tmuxSessionName === tmuxSessionName
+          ? bound
+          : undefined;
+      const terminal = this.humanPromptState.findTerminalInput(tmuxSessionName);
+      const held = terminal?.holdReason !== undefined;
+      const isWaiting = lane
+        ? lane.requiredGeneration !== null || held
+        : held && terminal.waitingNotices > 0;
+      if (!isWaiting || (lane ?? this.storage.getAgentSync(agentId)).projectId !== projectId) {
         return { status: 'not_found' };
       }
 
-      const eligibleAt = this.humanPromptState.getManualReleaseEligibleAt(lane.tmuxSessionName);
+      const eligibleAt = this.getManualReleaseEligibleAt(tmuxSessionName);
       if (eligibleAt === null || Date.now() < eligibleAt) {
         return { status: 'not_ready', eligibleAt };
       }
 
-      const state = this.humanPromptState.getState(lane.tmuxSessionName);
+      const target = { name: tmuxSessionName };
+      const lifetime = this.humanPromptState.captureTerminalInput(tmuxSessionName);
+      const before = this.humanPromptState.getState(tmuxSessionName);
+      const released = await this.terminalIO.releaseHolds(target, {
+        menuWarningShown,
+        draftWarningShown,
+        logPromptIds,
+        permissionMarks,
+        permissionWarningShown,
+      });
+      // Input during the check also refuses the release, but it says nothing about a prompt.
+      if (
+        this.humanPromptState.findTerminalInput(tmuxSessionName) !== lifetime ||
+        !this.humanPromptState.sameInput(tmuxSessionName, before)
+      )
+        return {
+          status: 'not_ready',
+          eligibleAt: this.getManualReleaseEligibleAt(tmuxSessionName),
+        };
+      if (!released) return { status: 'prompt_open' };
+      const state = this.humanPromptState.getState(tmuxSessionName);
       if (state.phase !== 'draft_active') {
+        if (held || terminal?.promptHold) {
+          if (lane) this.resumeDeferredLaneUnderAgentLock(lane);
+          this.broadcastPoolsUpdate();
+          return { status: 'released' };
+        }
         return { status: 'not_ready', eligibleAt: null };
       }
       const transition = this.humanPromptState.transitionToAwaiting(
-        lane.tmuxSessionName,
+        tmuxSessionName,
         state.generation,
         true,
+        'verified',
       );
       if (!transition.accepted) {
         return { status: 'not_ready', eligibleAt: null };
       }
 
       this.handleHumanPromptStateChangedUnderAgentLock(agentId, {
-        sessionId: lane.sessionId,
-        tmuxSessionName: lane.tmuxSessionName,
+        sessionId: activeSession.id,
+        tmuxSessionName,
         generation: transition.state.generation,
         phase: 'awaiting_stable_idle',
       });
       return { status: 'released' };
     });
+  }
+
+  /** Null when no person has to confirm anything. */
+  private getManualReleaseEligibleAt(tmuxSessionName: string): number | null {
+    const draft = this.humanPromptState.getManualReleaseEligibleAt(tmuxSessionName);
+    const hold = this.humanPromptState.findTerminalInput(tmuxSessionName)?.releaseEligibleAt;
+    return hold === undefined ? draft : Math.max(draft ?? 0, hold);
   }
 
   async forceDeferredDelivery(
@@ -1359,10 +1630,21 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
         ) {
           return { status: 'conflict', reason: 'Message batch has changed' };
         }
+        if (this.humanPromptState.getOperatorHold(lane.tmuxSessionName)) {
+          return { status: 'conflict', reason: PROMPT_NOT_CLEAR_REASON };
+        }
         const oldest = lane.messages[0];
         if (!oldest || Date.now() - oldest.timestamp < FORCE_ELIGIBLE_DELAY_MS) {
           return { status: 'conflict', reason: 'Messages not yet eligible for force send' };
         }
+        const hasDraft = () =>
+          this.humanPromptState.getForceSnapshot(lane.tmuxSessionName) === null;
+        const target = { name: lane.tmuxSessionName };
+        // Only Release warns about unsent text, so here the box is still checked.
+        const options = { keepsStoppedText: true };
+        if (!hasDraft() && !(await this.terminalIO.releaseHolds(target, options)))
+          return { status: 'conflict', reason: PROMPT_OPEN_REASON, promptOpen: true };
+        // A person can start a draft during the request.
         const forceSnapshot = this.humanPromptState.getForceSnapshot(lane.tmuxSessionName);
         if (!forceSnapshot) {
           return { status: 'conflict', reason: 'Active human draft prevents force send' };
@@ -1388,13 +1670,16 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       return { status: 'unconfirmed', deliveredCount: result.deliveredCount ?? 0 };
     }
     if (result.outcome === 'deferred') {
-      return { status: 'deferred', reason: 'Input changed before paste' };
+      const { heldBy } = result;
+      const reason = heldBy ? HELD_REASONS[heldBy] : 'Input changed before paste';
+      return { status: 'deferred', reason };
     }
     return { status: 'failed', reason: result.reason ?? 'Delivery failed' };
   }
 
   async onModuleDestroy(): Promise<void> {
     this.closing = true;
+    this.unwatchHolds();
     this.noticeShutdown.abort();
     for (const pending of this.preparing) pending.controller.abort();
     const poolStats = this.getPoolStats();
@@ -1564,11 +1849,20 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
   }
 
   private takeProtectedMessages(agentId: string, target: ProtectedDeliveryTarget): QueuedMessage[] {
+    return this.takePooledMessages(
+      agentId,
+      (message) =>
+        message.protectedTarget?.lifetime === target.lifetime &&
+        message.protectedTarget.admissionFence === target.admissionFence,
+    );
+  }
+
+  private takePooledMessages(
+    agentId: string,
+    matches: (message: QueuedMessage) => boolean,
+  ): QueuedMessage[] {
     const pool = this.pools.get(agentId);
     if (!pool) return [];
-    const matches = (message: QueuedMessage) =>
-      message.protectedTarget?.lifetime === target.lifetime &&
-      message.protectedTarget.admissionFence === target.admissionFence;
     const held = pool.messages.filter(matches);
     pool.messages = pool.messages.filter((message) => !matches(message));
     if (pool.messages.length === 0) {
@@ -1581,9 +1875,150 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
   @OnCatalogEvent('session.activity.changed', { async: true })
   async handleSessionActivityChanged(event: SessionActivityChangedEventPayload): Promise<void> {
     const session = this.sessions.getSession(event.sessionId);
-    if (!session?.agentId || event.state !== 'idle') return;
+    if (!session?.agentId) return;
+    // A turn that starts or ends can have cleared the prompt or answered the provider.
+    if (session.tmuxSessionId)
+      this.humanPromptState.findTerminalInput(session.tmuxSessionId)?.requestHoldCheck();
+    if (event.state !== 'idle') return;
 
     await this.flushDeferredLane(session.agentId, event.sessionId);
+  }
+
+  @OnEvent(SESSION_TURN_HOOK_SIGNAL)
+  handleTurnHook({ sessionId, kind, firedAtMs }: SessionTurnHookSignal): void {
+    if (kind === 'prompt-submitted') this.recordTurnStart(sessionId, firedAtMs);
+    const terminal = this.terminals.get(sessionId);
+    if (terminal)
+      this.humanPromptState.findTerminalInput(terminal.tmuxSessionName)?.requestPromptCheck();
+  }
+
+  @OnEvent(SESSION_TRANSCRIPT_TURN_SIGNAL)
+  handleTranscriptTurn({ sessionId, turn }: SessionTranscriptTurnSignal): void {
+    if (turn?.open && turn.atMs !== null) this.recordTurnStart(sessionId, turn.atMs);
+  }
+
+  private recordTurnStart(sessionId: string, startedAt: number): void {
+    const terminal = this.terminals.get(sessionId);
+    if (!terminal) return;
+    this.humanPromptState.findTerminalInput(terminal.tmuxSessionName)?.recordTurnStart(startedAt);
+  }
+
+  /** Runs after each change of a hold, also from inside a pane operation: never wait here. */
+  private followHold(name: string): void {
+    const agentId = this.closing ? undefined : this.findAgentOfTerminal(name);
+    if (!agentId) return;
+    // The lock lets a delivery that was just refused put its messages back into the lane first.
+    void this.coordinator
+      .withAgentLock(agentId, async () => {
+        const lane = this.deferredLanes.get(agentId);
+        if (lane && sanitizeTmuxSessionName(lane.tmuxSessionName) === name) {
+          this.resumeDeferredLaneUnderAgentLock(lane);
+        }
+        this.broadcastPoolsUpdate();
+        this.reportHoldUnderAgentLock(agentId, name);
+      })
+      .catch((error) => logger.error({ agentId, error }, 'Could not follow a prompt hold'));
+  }
+
+  private findAgentOfTerminal(name: string): string | undefined {
+    for (const sessionId of this.terminals.list()) {
+      const terminal = this.terminals.get(sessionId);
+      if (terminal && sanitizeTmuxSessionName(terminal.tmuxSessionName) === name)
+        return this.sessions.getSession(sessionId)?.agentId ?? undefined;
+    }
+    return undefined;
+  }
+
+  /** By agent: what waits outside the queue for a clear prompt. */
+  private listHeldNotices(): Map<string, HeldNotices> {
+    const held = new Map<string, HeldNotices>();
+    for (const sessionId of this.terminals.list()) {
+      const terminalName = this.terminals.get(sessionId)?.tmuxSessionName;
+      const input = terminalName
+        ? this.humanPromptState.findTerminalInput(terminalName)
+        : undefined;
+      if (!terminalName || !input?.holdReason || input.waitingNotices === 0) continue;
+      const agentId = this.sessions.getSession(sessionId)?.agentId;
+      if (!agentId) continue;
+      const { name: agentName, projectId } = this.storage.getAgentSync(agentId);
+      const { holdReason, waitingNotices: count, noticesWaitSince: since = Date.now() } = input;
+      held.set(agentId, {
+        sessionId,
+        terminalName,
+        holdReason,
+        agentName,
+        projectId,
+        count,
+        since,
+      });
+    }
+    return held;
+  }
+
+  private reportHoldUnderAgentLock(agentId: string, name: string): void {
+    const terminal = this.humanPromptState.findTerminalInput(name);
+    if (!terminal) return;
+    const waiting = this.getSharedQueuedCount(agentId) + terminal.waitingNotices;
+    if (waiting === 0) return;
+    const report = (reason: HoldReason) => {
+      terminal.markHoldReported(reason);
+      recordMessagesHeld(this.journal, this.storage.getAgentSync(agentId), waiting, reason);
+    };
+    const { promptHold, operatorHold } = terminal;
+    if (promptHold && !promptHold.released && !promptHold.reported) report(promptHold.reason);
+    if (
+      operatorHold?.notClear &&
+      !operatorHold.reported &&
+      this.humanPromptState.getState(name).phase !== 'draft_active'
+    )
+      report('operator_input');
+  }
+
+  /**
+   * The session where a new message must line up behind the ones that wait for a clear prompt.
+   * Undefined when nothing waits in order.
+   */
+  private findLine(agentId: string): LaneTarget | undefined {
+    if (this.closing || !this.humanPromptState.hasAnyLine()) return undefined;
+    const name = this.sessions.getActiveSessionForAgent(agentId)?.tmuxSessionId;
+    const terminal = name && this.humanPromptState.findTerminalInput(name);
+    if (!terminal || !(terminal.promptHold || terminal.hasLine || terminal.hasLogDraft))
+      return undefined;
+    return this.laneTarget({ agentId });
+  }
+
+  private requestPromptCheck({ tmuxSessionName }: Pick<LaneTarget, 'tmuxSessionName'>): void {
+    this.humanPromptState.findTerminalInput(tmuxSessionName)?.requestPromptCheck();
+  }
+
+  /** A later message must not overtake what waits for this terminal, or a notice on its way. */
+  private mustKeepOrder(terminal: TerminalInputState | undefined): boolean {
+    return (
+      terminal !== undefined &&
+      (terminal.holdReason !== undefined || terminal.hasLine || terminal.hasLogDraft)
+    );
+  }
+
+  /** Tells the terminal what waits for it. Call it after each change of the messages of a lane. */
+  private reportWaitingQueueUnderAgentLock(lane: AgentDeferredLane): void {
+    const terminal = this.humanPromptState.findTerminalInput(lane.tmuxSessionName);
+    if (!terminal) return;
+    const isWaiting = this.deferredLanes.get(lane.agentId) === lane && lane.messages.length > 0;
+    // Messages that wait for an idle provider hold nothing else back.
+    const oldest = isWaiting
+      ? lane.messages.find((message) => !message.requiresProviderIdle)
+      : undefined;
+    if (!oldest) lane.keepsOrder = false;
+    const report = () =>
+      terminal.setWaitingQueue(
+        isWaiting
+          ? { since: oldest?.timestamp ?? Infinity, keepsOrder: lane.keepsOrder }
+          : undefined,
+      );
+    report();
+    if (!oldest || lane.keepsOrder || !this.mustKeepOrder(terminal)) return;
+    lane.keepsOrder = true;
+    report();
   }
 
   @OnCatalogEvent('session.stopped', { async: true })
@@ -1635,6 +2070,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     let deliveredCount = 0;
     let unconfirmed = false;
     let deferred = false;
+    let heldBy: HoldReason | undefined;
     let failure: FlushResult | undefined;
     while (current) {
       const claim: DeferredLaneClaim = current;
@@ -1652,6 +2088,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       deliveredCount += result.deliveredCount ?? 0;
       if (!result.success) failure ??= result;
       if (result.outcome === 'unconfirmed') unconfirmed = true;
+      heldBy ??= result.heldBy;
       if (result.outcome === 'deferred' || (!current && claim.remaining.length)) deferred = true;
     }
     if (notices.length) await this.dispatchPeerNotices(notices);
@@ -1661,7 +2098,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
         ? { ...failure, reason: PROJECT_SAFE_DELIVERY_ERROR }
         : failure;
     }
-    if (deferred) return { success: true, deliveredCount, outcome: 'deferred' };
+    if (deferred) return { success: true, deliveredCount, outcome: 'deferred', heldBy };
     return { success: true, deliveredCount, outcome: unconfirmed ? 'unconfirmed' : 'delivered' };
   }
 
@@ -1712,25 +2149,40 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       }
     }
 
-    if (
-      lane.messages.some((message) => message.requiresProviderIdle) &&
-      expectedSession.activityState !== 'idle'
-    ) {
-      if (lane.requiredGeneration !== null) {
-        this.ensureHumanQuietTimerUnderAgentLock(lane, true);
-      }
+    if (this.humanPromptState.getHoldDelay(lane.tmuxSessionName) > 0) {
+      this.resumeDeferredLaneUnderAgentLock(lane);
       return null;
     }
+    // The end of the older notice resumes the lane.
+    if (this.humanPromptState.findTerminalInput(lane.tmuxSessionName)?.isQueueNext() === false)
+      return null;
 
-    return this.startDeferredClaimUnderAgentLock(agentId, lane, {
+    const claim = this.startDeferredClaimUnderAgentLock(agentId, lane, {
       quietSnapshot: lane.requiredGeneration !== null ? quietSnapshot : null,
       forceSnapshot: null,
     });
+    if (!claim && !this.closing) {
+      if (lane.requiredGeneration !== null) this.ensureHumanQuietTimerUnderAgentLock(lane, true);
+      this.terminalIO.settleHoldWithoutDelivery({ name: lane.tmuxSessionName });
+    }
+    return claim;
+  }
+
+  /** What may go out now: a message for an idle provider waits only for itself. */
+  private dueMessages(
+    lane: AgentDeferredLane,
+    messages: readonly QueuedMessage[],
+    isForced: boolean,
+  ): readonly QueuedMessage[] {
+    if (isForced || this.sessions.getSession(lane.sessionId)?.activityState === 'idle')
+      return messages;
+    return messages.filter((message) => !message.requiresProviderIdle);
   }
 
   /**
-   * Returns null for a disabled agent: the lane and its timer stay as they are, and the stop
-   * that follows Disable fails the lane.
+   * The one place that decides what may go out now. Returns null when nothing may, or when an older
+   * message came back into the lane in front of the rest of `previous`. Also null for a disabled
+   * agent: the lane and its timer stay as they are, and the stop that follows Disable fails the lane.
    */
   private startDeferredClaimUnderAgentLock(
     agentId: string,
@@ -1739,12 +2191,15 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     previous?: DeferredLaneClaim,
   ): DeferredLaneClaim | null {
     if (this.closing || this.storage.isAgentDisabled(agentId)) return null;
+    const isForced = snapshots.forceSnapshot !== null;
+    const due = this.dueMessages(lane, lane.messages, isForced);
+    const selection = previous ? this.dueMessages(lane, previous.remaining, isForced) : due;
+    if (!selection.length || selection.some((message, i) => message !== due[i])) return null;
     this.clearDeferredLaneTimer(lane);
     let resolveCompletion!: (failureLane: AgentDeferredLane | null) => void;
     const completion = new Promise<AgentDeferredLane | null>((resolve) => {
       resolveCompletion = resolve;
     });
-    const selection = previous?.remaining ?? lane.messages;
     const messages = firstDeliveryGroup(selection);
     const claim: DeferredLaneClaim = {
       agentId,
@@ -1764,6 +2219,11 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       resolveCompletion,
     };
     lane.activeClaim = claim;
+    // A new message could otherwise reach the pane between two groups.
+    if (!lane.keepsOrder && claim.remaining.some((message) => !message.requiresProviderIdle)) {
+      lane.keepsOrder = true;
+      this.reportWaitingQueueUnderAgentLock(lane);
+    }
     return claim;
   }
 
@@ -1782,12 +2242,10 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       if (!lane.messages.length) {
         this.clearDeferredLaneTimer(lane);
         this.deferredLanes.delete(claim.agentId);
-      } else {
-        if (
-          state.phase === 'settling' &&
-          claim.remaining.length &&
-          claim.remaining.every((message, index) => lane.messages[index] === message)
-        ) {
+      }
+      this.reportWaitingQueueUnderAgentLock(lane);
+      if (lane.messages.length) {
+        if (state.phase === 'settling' && claim.remaining.length) {
           // A successful first-write guard can consume awaiting_stable_idle. Never
           // take a fresh generation or input epoch on behalf of the original release.
           const inactive = claim.prompt.phase === 'inactive';
@@ -1828,7 +2286,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
         void this.flushDeferredLane(lane.agentId, lane.sessionId).catch((error) =>
           logger.error({ agentId: lane.agentId, error }, 'Deferred follow-up delivery failed'),
         );
-      }, 0);
+      }, this.humanPromptState.getHoldDelay(lane.tmuxSessionName));
     } else {
       this.rebindLaneGeneration(lane, state.generation);
       if (state.phase === 'awaiting_stable_idle') {
@@ -1860,6 +2318,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
   ): DeferredLaneDetachment {
     if (this.deferredLanes.get(lane.agentId) === lane) {
       this.deferredLanes.delete(lane.agentId);
+      this.reportWaitingQueueUnderAgentLock(lane);
     }
     this.clearDeferredLaneTimer(lane);
 
@@ -1925,6 +2384,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       quietTimer: null,
       quietBaseline: null,
       activeClaim: null,
+      keepsOrder: false,
     };
   }
 
@@ -1935,11 +2395,9 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     reason: string,
     failureCode: DeliveryFailureCode,
   ): void {
-    for (const { logEntryId, failureDisclosure } of messages) {
-      const failure = classifyDeliveryFailure(failureDisclosure, reason, failureCode);
-      this.messageLog.update(logEntryId, { status: 'failed', batchId, ...failure });
-      const entry = this.messageLog.getById(logEntryId);
-      if (entry) this.activityStream.broadcastFailed(entry);
+    for (const message of messages) {
+      const failure = classifyDeliveryFailure(message.failureDisclosure, reason, failureCode);
+      this.failReceipt(message, { batchId, ...failure });
     }
     this.broadcastPoolsUpdate();
   }
@@ -1992,12 +2450,16 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     const snapshot = this.humanPromptState.getQuietSnapshot(lane.tmuxSessionName);
     if (!snapshot || snapshot.expectedGeneration !== lane.requiredGeneration) return;
     lane.quietBaseline = snapshot;
-    lane.quietTimer = setTimeout(() => {
-      lane.quietTimer = null;
-      void this.flushDeferredLane(lane.agentId, lane.sessionId, true).catch((error) =>
-        logger.error({ agentId: lane.agentId, error }, 'Human-quiet delivery failed'),
-      );
-    }, HUMAN_DRAFT_IDLE_GRACE_MS);
+    const holdDelay = this.humanPromptState.getHoldDelay(lane.tmuxSessionName);
+    lane.quietTimer = setTimeout(
+      () => {
+        lane.quietTimer = null;
+        void this.flushDeferredLane(lane.agentId, lane.sessionId, true).catch((error) =>
+          logger.error({ agentId: lane.agentId, error }, 'Human-quiet delivery failed'),
+        );
+      },
+      Math.max(HUMAN_DRAFT_IDLE_GRACE_MS, holdDelay),
+    );
   }
 
   private quietSnapshotsEqual(
@@ -2013,7 +2475,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
   private moveMessagesToDeferredLaneUnderAgentLock(
     agentId: string,
     separator: string,
-    target: ProtectedDeliveryTarget,
+    target: LaneTarget,
     messages: QueuedMessage[],
   ): void {
     let lane = this.deferredLanes.get(agentId);
@@ -2024,8 +2486,32 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     lane.separator = separator;
     lane.messages.push(...messages);
     lane.messages.sort(byAdmissionOrder);
+    this.reportWaitingQueueUnderAgentLock(lane);
+    if (lane.keepsOrder) {
+      this.movePoolToLaneUnderAgentLock(lane);
+      this.reportWaitingQueueUnderAgentLock(lane);
+    }
     this.resumeDeferredLaneUnderAgentLock(lane);
     this.broadcastPoolsUpdate();
+  }
+
+  private movePoolToLaneUnderAgentLock(lane: AgentDeferredLane): void {
+    const pool = this.pools.get(lane.agentId);
+    if (!pool) return;
+    const lifetime = this.terminals.get(lane.sessionId)?.disposedSignal;
+    const belongs = ({ protectedTarget }: QueuedMessage) =>
+      !protectedTarget || protectedTarget.lifetime === lifetime;
+    const moved = this.takePooledMessages(lane.agentId, belongs);
+    lane.messages.push(...moved);
+    lane.messages.sort(byAdmissionOrder);
+  }
+
+  /** The session that a message without its own target would reach now. */
+  private laneTarget(input: Pick<ResolvedEnqueueInput, 'agentId'>): LaneTarget | undefined {
+    const session = this.sessions.getActiveSessionForAgent(input.agentId);
+    if (!session?.tmuxSessionId) return undefined;
+    const { projectId } = this.storage.getAgentSync(input.agentId);
+    return { projectId, sessionId: session.id, tmuxSessionName: session.tmuxSessionId };
   }
 
   private detachReplacedLaneUnderAgentLock(
@@ -2283,7 +2769,9 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
           failureCode: result.confirmed ? undefined : 'paste_not_confirmed',
         });
         const entry = this.messageLog.getById(message.logEntryId);
-        if (entry) entries.push(entry);
+        if (!entry) continue;
+        entries.push(entry);
+        if (!result.confirmed) this.recordOutcome('unconfirmed', message, entry);
       }
 
       if (result.confirmed) {
@@ -2301,6 +2789,15 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       const cancellation = deferredClaimCancellationResult(claim, messages.length);
       if (cancellation) return cancellation;
       const error = this.preparationFailure(pending, cause);
+      if (error instanceof PromptHeldError) {
+        if (claim)
+          return { success: true, deliveredCount: 0, outcome: 'deferred', heldBy: error.reason };
+        const lane = bound ?? this.laneTarget({ agentId });
+        if (lane && !this.closing) {
+          this.moveMessagesToDeferredLaneUnderAgentLock(agentId, separator, lane, messages);
+          return { success: true, deliveredCount: 0, outcome: 'deferred' };
+        }
+      }
       if (error instanceof DeferredBeforeInput && bound) {
         if (claim) return { success: true, deliveredCount: 0, outcome: 'deferred' };
         const protectedMessages = messages.filter((message) => message.protectedTarget);
@@ -2326,7 +2823,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       }
       if (claim) claim.state = { phase: 'settling' };
       if (error instanceof DeliveryRefusedError) {
-        this.failAsDisabled(messages.map((message) => message.logEntryId));
+        this.failAsDisabled(messages);
         this.broadcastPoolsUpdate();
         return {
           success: false,
@@ -2409,10 +2906,24 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     if (!('assignment' in notice)) {
       const { recipientAgentId, messages, reason, failureDisclosure } = notice;
       try {
-        await this.failureNotifier.notifySendersOfFailure(messages, recipientAgentId, reason, {
-          failureDisclosure,
-          signal: this.noticeShutdown.signal,
-        });
+        const held = await this.failureNotifier.notifySendersOfFailure(
+          messages,
+          recipientAgentId,
+          reason,
+          { failureDisclosure, signal: this.noticeShutdown.signal },
+        );
+        for (const { senderAgentId, text } of held ?? []) {
+          const result = await this.enqueue(senderAgentId, text, {
+            source: FAILURE_NOTICE_SOURCE,
+            deliveryMode: 'immediate',
+            deferWhileHumanTyping: true,
+            failureDisclosure,
+          });
+          logger.info(
+            { senderAgentId, recipientAgentId, noticeStatus: result.status },
+            'Failure notice waits in the queue of the sender',
+          );
+        }
       } catch (error) {
         logger.warn(
           { agentId: recipientAgentId, error: this.disclosedLogError(failureDisclosure, error) },
@@ -2499,6 +3010,8 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       firstMutationGuard: () => this.beginDelivery(agentId, pending),
       failureNotice: pending?.notice,
       humanPrompt: !!human,
+      refuseOpenPrompt: !!human,
+      refuseVisibleInput: !!human,
       protectedDelivery: pending?.guard,
     };
     if (opts?.skipConfirmation) {
@@ -2508,6 +3021,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       });
       return {
         nonce: delivery.nonce,
+        unconfirmed: !delivery.confirmed,
         skipped: true,
         retryCount: 0,
         sessionId: session.id,
@@ -2525,9 +3039,29 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     };
   }
 
+  /** An immediate send has a receipt but only needs a queue slot if interrupted. */
+  private deferImmediateUnderAgentLock(
+    input: ResolvedEnqueueInput,
+    target: LaneTarget,
+  ): EnqueueResult {
+    const { agentId, protectedTarget } = input;
+    const config = this.getConfigForProject(input.projectId, input.failureDisclosure);
+    const full = this.getSharedQueuedCount(agentId) >= config.maxMessages;
+    // The draft event waits on this lock. Preserve all previously admitted messages.
+    const held = protectedTarget ? this.takeProtectedMessages(agentId, protectedTarget) : [];
+    if (!full) held.push(this.createPooledMessage(input));
+    if (held.length)
+      this.moveMessagesToDeferredLaneUnderAgentLock(agentId, config.separator, target, held);
+    if (full) return this.capacityFailure(input, true);
+    return {
+      status: 'queued',
+      logEntryId: input.logEntryId,
+      poolSize: this.getSharedQueuedCount(agentId),
+    };
+  }
+
   private async deliverImmediateUnderAgentLock(
     input: ResolvedEnqueueInput,
-    logEntry: MessageLogEntry,
     notices?: PeerNotice[],
   ): Promise<EnqueueResult> {
     const pending =
@@ -2549,7 +3083,7 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
           outsideText: input.outsideText,
         },
       );
-      const result = this.recordImmediateDelivered(logEntry.id, delivery);
+      const result = this.recordImmediateDelivered(input, delivery);
 
       if (
         expectedSubmit &&
@@ -2567,29 +3101,18 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
       return result;
     } catch (cause) {
       const error = this.preparationFailure(pending, cause);
-      if (error instanceof DeferredBeforeInput && pending && !this.closing) {
-        // An immediate send has a receipt but only needs a queue slot if interrupted.
-        const config = this.getConfigForProject(input.projectId, input.failureDisclosure);
-        const full = this.getSharedQueuedCount(input.agentId) >= config.maxMessages;
-        // The draft event waits on this lock. Preserve all previously admitted messages.
-        const held = this.takeProtectedMessages(input.agentId, pending.target);
-        if (!full) held.push(this.createPooledMessage(input));
-        if (held.length) {
-          this.moveMessagesToDeferredLaneUnderAgentLock(
-            input.agentId,
-            config.separator,
-            pending.target,
-            held,
-          );
-        }
-        if (full) return this.capacityFailure(input.failureDisclosure, logEntry);
-        return {
-          status: 'queued',
-          logEntryId: logEntry.id,
-          poolSize: this.getSharedQueuedCount(input.agentId),
-        };
-      }
-      const failed = this.recordImmediateFailed(input, error);
+      if (error instanceof PromptHeldError && input.command)
+        return this.recordImmediateFailed(input, 'HUMAN_TYPING' satisfies CommandGuardError);
+      if (
+        (error instanceof DeferredBeforeInput || error instanceof PromptHeldError) &&
+        pending &&
+        !this.closing
+      )
+        return this.deferImmediateUnderAgentLock(input, pending.target);
+      const failed = this.recordImmediateFailed(
+        input,
+        error instanceof PromptNotClearError ? PROMPT_REFUSALS[error.reason] : error,
+      );
       const notice = assignmentFailureNotice(input, input.agentId, error);
       if (notice) notices?.push(notice);
       return failed;
@@ -2622,12 +3145,18 @@ export class SessionsMessagePoolService implements OnModuleDestroy {
     this.activityStream.broadcastPoolsUpdated(pools);
   }
 
-  private refuseDisabledAgent(agentId: string, admissionFence?: number): EnqueueResult | null {
+  private refuseDisabledAgent(input: ResolvedEnqueueInput): EnqueueResult | null {
+    return this.isRefusedAsDisabled(input)
+      ? this.refuse(input, AGENT_DISABLED_DELIVERY_ERROR, 'agent_disabled')
+      : null;
+  }
+
+  private isRefusedAsDisabled({ agentId, admissionFence }: ResolvedEnqueueInput): boolean {
     const staleFence =
       admissionFence !== undefined && admissionFence !== this.getAdmissionFence(agentId);
-    if (!staleFence && !this.storage.isAgentDisabled(agentId)) return null;
+    if (!staleFence && !this.storage.isAgentDisabled(agentId)) return false;
     logger.debug({ agentId, staleFence }, 'Refused message for a disabled agent');
-    return { status: 'failed', error: AGENT_DISABLED_DELIVERY_ERROR };
+    return true;
   }
 
   private async resolveProjectInfo(

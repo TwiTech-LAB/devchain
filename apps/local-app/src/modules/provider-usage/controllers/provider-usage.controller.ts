@@ -27,7 +27,8 @@ export class ProviderUsageController {
   @Get()
   @ApiContract({
     id: 'provider-usage.get',
-    summary: 'Get usage snapshots for the accounts used by a project.',
+    summary:
+      'Get usage snapshots, quota and usage limits for the provider accounts used by a project.',
     effect: ({ query }) => (query?.maxAgeSec === undefined ? 'read' : 'write'),
     routing: 'project',
     description:

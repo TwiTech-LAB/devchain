@@ -169,6 +169,7 @@ export class ClickUpExternalTaskProvider implements ExternalTaskProvider {
       this.findComment(credentials, context, remoteTaskId, commentId, pageProof),
     deleteComment: (credentials, context, remoteTaskId, commentId) =>
       this.deleteComment(credentials, context, remoteTaskId, commentId),
+    canHoldComment: (document) => richDocumentToClickUpCommentDelta(document).ok,
     updateOwnedComment: (credentials, context, remoteTaskId, commentId, document, metadata) =>
       this.updateOwnedComment(credentials, context, remoteTaskId, commentId, document, metadata),
   };

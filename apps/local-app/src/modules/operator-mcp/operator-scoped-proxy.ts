@@ -1,4 +1,9 @@
-import { OPERATOR_CALL_TOOL_NAMES, OperatorScopedContextSchema } from '@devchain/shared';
+import {
+  OPERATOR_CALL_TOOL_NAMES,
+  OPERATOR_CONTROL_SCOPE,
+  OperatorScopedContextSchema,
+} from '@devchain/shared';
+import { SettingsService } from '../settings/services/settings.service';
 import { Injectable } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 import type { FastifyInstance } from 'fastify';
@@ -37,6 +42,7 @@ export const scopedProxyRequest = z
     path: id,
     tool: z.enum(OPERATOR_CALL_TOOL_NAMES),
     args: operationReadArgs,
+    waitPermit: z.literal(true).optional(),
   })
   .strict();
 
@@ -62,6 +68,7 @@ export class OperatorScopedProxy {
   constructor(
     private readonly adapter: HttpAdapterHost,
     private readonly reader: OperatorWorkspaceReader,
+    private readonly settings: SettingsService,
   ) {}
 
   async forward(
@@ -71,6 +78,7 @@ export class OperatorScopedProxy {
     tool: OperationTool,
     args: OperationCallArgs,
     markDispatched?: (sent: boolean) => void,
+    waitPermit = false,
   ) {
     const authority = currentOperatorAuthority(caller);
     const owner = this.reader.remoteOwner(authority, remoteId);
@@ -78,10 +86,34 @@ export class OperatorScopedProxy {
     if (routingId !== undefined && !owner.projects.some((row) => row.projectId === routingId))
       denyWorkspace();
     const id = randomUUID();
-    const verify = () => {
-      const current = this.reader.remoteOwner(currentOperatorAuthority(caller), remoteId);
+    const { routineAnswers, ...context } = authority.context;
+    const projectId = args.params?.projectId;
+    // The proxy awaits the VM key. Only build the outgoing body after that wait.
+    const verify = (supportsRoutineAnswers: boolean) => {
+      const live = currentOperatorAuthority(caller);
+      const current = this.reader.remoteOwner(live, remoteId);
       if (!isDeepStrictEqual(owner, current)) denyWorkspace();
+      const allow =
+        supportsRoutineAnswers &&
+        routineAnswers &&
+        live.context.routineAnswers &&
+        context.permission === OPERATOR_CONTROL_SCOPE &&
+        ['questions.list', 'questions.get', 'questions.apply-action'].includes(operation.id) &&
+        projectId &&
+        owner.projects.some((row) => row.projectId === projectId) &&
+        this.settings.isOperatorRoutineAnswersEnabled(projectId);
       markDispatched?.(true);
+      return {
+        v: 1,
+        id,
+        context: allow ? { ...context, routineAnswers: true } : context,
+        owner,
+        method: operation.method,
+        path: operation.path,
+        tool,
+        args,
+        ...(waitPermit && { waitPermit }),
+      };
     };
     const fastify = this.adapter.httpAdapter.getInstance<FastifyInstance>();
     const response = await trustedOperatorRoute.run(
@@ -90,16 +122,7 @@ export class OperatorScopedProxy {
         await fastify.inject({
           method: 'POST',
           url: REMOTE_PROXY_PATH_PREFIX + encodeURIComponent(remoteId) + SCOPED_OPERATOR_PATH,
-          payload: {
-            v: 1,
-            id,
-            context: authority.context,
-            owner,
-            method: operation.method,
-            path: operation.path,
-            tool,
-            args,
-          },
+          payload: {},
         }),
     );
     if (response.statusCode >= 400 && response.statusCode < 500) markDispatched?.(false);

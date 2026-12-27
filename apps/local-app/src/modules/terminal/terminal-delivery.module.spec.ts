@@ -17,7 +17,7 @@ import { HumanPromptInputService } from './services/human-prompt-input.service';
 
 describe('Terminal delivery wrappers', () => {
   let moduleRef: TestingModule;
-  let terminalIO: jest.Mocked<Pick<TerminalIOService, 'deliverImmediate' | 'sessionExists'>>;
+  let terminalIO: jest.Mocked<Pick<TerminalIOService, 'deliverImmediate' | 'checkSession'>>;
   let guestDelivery: GuestDeliveryService;
   let deliveryFacade: TerminalDeliveryFacade;
 
@@ -28,7 +28,7 @@ describe('Terminal delivery wrappers', () => {
         nonce: 'nonce-1',
         retryCount: 0,
       }),
-      sessionExists: jest.fn().mockResolvedValue(true),
+      checkSession: jest.fn().mockResolvedValue('alive'),
     };
 
     moduleRef = await Test.createTestingModule({

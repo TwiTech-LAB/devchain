@@ -275,6 +275,7 @@ describe('RemoteVmSection Activity', () => {
         {
           ...makeOperation(),
           state: 'failed',
+          cancellable: false,
           steps: [
             step('bind_remote', 'Make the VM the project owner', 'done'),
             step('thaw_host', 'Unlock the project on the VM', 'failed', {

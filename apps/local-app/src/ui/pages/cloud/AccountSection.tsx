@@ -35,6 +35,7 @@ export function AccountSection() {
           disconnect={disconnect}
           backend={target.backend}
           remoteName={target.remoteName}
+          vms={target.remotes}
         />
       ) : (
         <SignedOutAccountSection status={status} target={target} />
@@ -127,11 +128,13 @@ function ConnectedAccountSection({
   disconnect,
   backend,
   remoteName,
+  vms,
 }: {
   status: CloudConnectionStatus;
   disconnect: () => void;
   backend: string;
   remoteName: string | null;
+  vms: CloudTarget['remotes'];
 }) {
   const [showDisconnect, setShowDisconnect] = useState(false);
 
@@ -203,7 +206,7 @@ function ConnectedAccountSection({
           />
         </div>
 
-        <PairedDevicesCard backend={backend} />
+        <PairedDevicesCard backend={backend} vms={vms} />
 
         <ConfirmDialog
           open={showDisconnect}

@@ -1,19 +1,19 @@
 /** @jest-environment jsdom */
 
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { PairedDevicesCard } from './PairedDevicesCard';
+import { PairedDevicesCard, type PairedDevicesVm } from './PairedDevicesCard';
 
 const originalFetch = global.fetch;
 
 /**
  * Route a fake fetch by URL substring. Patterns are tried in insertion order, so the
  * more specific `/safety-number` MUST be listed before `/api/e2ee/devices` (the
- * safety-number URL also contains `/api/e2ee/devices`).
+ * safety-number URL also contains `/api/e2ee/devices`). No phone is un-paired by default.
  */
 function mockFetch(handlers: Array<[string, unknown]>) {
   return jest.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
-    for (const [pattern, body] of handlers) {
+    for (const [pattern, body] of [...handlers, ...NO_UNPAIRED].sort(unpairedFirst)) {
       if (url.includes(pattern)) {
         return { ok: true, status: 200, json: async () => body } as Response;
       }
@@ -28,6 +28,11 @@ function mockFetch(handlers: Array<[string, unknown]>) {
     return { ok: false, status: 404, json: async () => ({}) } as Response;
   });
 }
+
+const UNPAIRED_URL = '/api/e2ee/devices/unpaired';
+const NO_UNPAIRED: Array<[string, unknown]> = [[UNPAIRED_URL, []]];
+const unpairedFirst = ([a]: [string, unknown], [b]: [string, unknown]) =>
+  Number(b === UNPAIRED_URL) - Number(a === UNPAIRED_URL);
 
 const device = (over: Record<string, unknown> = {}) => ({
   kid: 'k1',
@@ -115,6 +120,26 @@ describe('PairedDevicesCard', () => {
     else expect(enrollmentLabel).not.toBeInTheDocument();
   });
 
+  it('shows older entries of the same app in a closed group with all their buttons', async () => {
+    global.fetch = mockFetch([
+      [
+        '/api/e2ee/devices',
+        [device(), device({ kid: 'k0', label: 'Old Pixel', olderEntry: true })],
+      ],
+    ]) as unknown as typeof fetch;
+
+    render(<PairedDevicesCard />);
+
+    const group = (await screen.findByText('Older entries of the same app (1)')).closest(
+      'details',
+    )!;
+    expect(group).not.toHaveAttribute('open');
+    expect(within(group).getByTestId('paired-device-k0')).toBeInTheDocument();
+    expect(within(group).queryByTestId('paired-device-k1')).not.toBeInTheDocument();
+    expect(within(group).getByText('Un-pair')).toBeInTheDocument();
+    expect(within(group).getByText('Show safety number')).toBeInTheDocument();
+  });
+
   it('uses alias, reported label, and fallback precedence across the row and un-pair dialog', async () => {
     global.fetch = mockFetch([
       [
@@ -144,7 +169,7 @@ describe('PairedDevicesCard', () => {
     ).toBeVisible();
 
     fireEvent.click(within(aliased).getByRole('button', { name: 'Un-pair Personal phone' }));
-    expect(screen.getByText(/Remove "Personal phone" from your paired devices/)).toBeVisible();
+    expect(screen.getByText(/"Personal phone" loses its access to this computer/)).toBeVisible();
     expect(screen.getAllByText('Reported name: Pixel')).toHaveLength(2);
   });
 
@@ -335,44 +360,220 @@ describe('PairedDevicesCard', () => {
     );
   });
 
-  it('un-pairs a device after confirmation and reloads the list', async () => {
-    let list: unknown[] = [device()];
-    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (init?.method === 'DELETE') {
-        list = [];
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ kid: 'k1', removed: true }),
-        } as Response;
-      }
-      if (url.includes('/api/e2ee/devices')) {
-        return { ok: true, status: 200, json: async () => list } as Response;
-      }
-      if (url.endsWith('/api/workspaces')) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => [{ id: 'w1', name: 'Default', isDefault: true }],
-        } as Response;
-      }
-      return { ok: false, status: 404, json: async () => ({}) } as Response;
-    }) as unknown as typeof fetch;
+  describe('un-pair', () => {
+    const answer = (body: unknown, status = 200) =>
+      ({ ok: status < 400, status, json: async () => body }) as Response;
 
-    render(<PairedDevicesCard />);
+    const vm = (id: string, over: Partial<PairedDevicesVm> = {}): PairedDevicesVm => ({
+      id,
+      name: `VM ${id}`,
+      online: true,
+      apiKeyRejected: false,
+      version: '1.0.0',
+      versionMatches: true,
+      ...over,
+    });
+    /** The VMs that confirm an un-pair at once. */
+    const confirmed = new Set<string>();
 
-    // Row action opens the destructive confirm dialog.
-    fireEvent.click(await screen.findByRole('button', { name: /un-pair pixel/i }));
-    // The dialog's confirm button (exact "Un-pair", not the row's "Un-pair Pixel").
-    fireEvent.click(await screen.findByRole('button', { name: 'Un-pair' }));
+    /** A backend that keeps its lists. `failing` URLs answer 500. */
+    function backend(devices: Array<Record<string, unknown>>, failing: string[] = []) {
+      let paired = devices;
+      const unpaired: unknown[] = [];
+      const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (failing.some((path) => url.endsWith(path))) return answer({}, 500);
+        if (init?.method === 'POST' && url.endsWith('/unpair')) {
+          const { remoteIds } = JSON.parse(String(init.body)) as { remoteIds?: string[] };
+          const gone = paired.find((row) => url.includes(`/${String(row['kid'])}/`))!;
+          paired = paired.filter((row) => row !== gone);
+          unpaired.push({
+            kid: gone['kid'],
+            name: gone['label'],
+            at: '2026-07-01T12:00:00Z',
+            ...(remoteIds && {
+              vms: remoteIds.map((remoteId) => ({ remoteId, confirmed: confirmed.has(remoteId) })),
+            }),
+          });
+          return answer({ kid: gone['kid'], removed: true });
+        }
+        if (url.endsWith(UNPAIRED_URL)) return answer([...unpaired]);
+        if (url.endsWith('/api/e2ee/devices')) return answer(paired);
+        if (url.endsWith('/api/workspaces')) {
+          return answer([{ id: 'w1', name: 'Default', isDefault: true }]);
+        }
+        return answer({}, 404);
+      });
+      global.fetch = fetchMock as unknown as typeof fetch;
+      return fetchMock;
+    }
+    async function openDialog(name = 'Pixel') {
+      fireEvent.click(await screen.findByRole('button', { name: `Un-pair ${name}` }));
+      return screen.findByRole('dialog');
+    }
 
-    // DELETE fired and the list reloaded empty.
-    expect(await screen.findByText(/no devices paired yet/i)).toBeInTheDocument();
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining('/api/e2ee/devices/k1'),
-      expect.objectContaining({ method: 'DELETE' }),
-    );
+    it('sends the un-pair and moves the phone to the closed group', async () => {
+      const fetchMock = backend([device()]);
+      render(<PairedDevicesCard />);
+      const dialog = await openDialog();
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Un-pair' }));
+
+      const group = (await screen.findByText('Un-paired phones (1)')).closest('details')!;
+      expect(screen.getByText(/no devices paired yet/i)).toBeInTheDocument();
+      expect(group).not.toHaveAttribute('open');
+      expect(group).toHaveTextContent('Pixel');
+      expect(group).toHaveTextContent(new Date('2026-07-01T12:00:00Z').toLocaleDateString());
+      expect(group).toHaveTextContent(
+        'Scan the QR code of this computer with the phone to pair it again.',
+      );
+      expect(within(group).queryByRole('button')).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/e2ee/devices/k1/unpair',
+        expect.objectContaining({ method: 'POST', body: '{}' }),
+      );
+    });
+
+    it.each([
+      [{}, 'Trusted on first use', false],
+      [{ trust: 'verified', verifiedVia: 'qr', olderEntry: true }, 'Verified', true],
+    ] as const)('shows which phone it is: %j', async (over, level, older) => {
+      backend([device(over)]);
+      render(<PairedDevicesCard />);
+      const dialog = await openDialog();
+
+      const date = new Date('2026-06-20T00:00:00Z').toLocaleDateString();
+      expect(dialog).toHaveTextContent(`Paired ${date} · ${level}`);
+      expect(dialog).toHaveTextContent(
+        '"Pixel" loses its access to this computer. It cannot connect again by itself. To use it again, scan the QR code of this computer with the phone.',
+      );
+      expect(/This can still be a phone that you use/.test(dialog.textContent!)).toBe(older);
+      expect(dialog).not.toHaveTextContent(/automatically/);
+    });
+
+    const sentBody = (fetchMock: jest.Mock) =>
+      JSON.parse(
+        String(fetchMock.mock.calls.find(([url]) => String(url).endsWith('/unpair'))![1].body),
+      ) as unknown;
+    const VMS = [
+      vm('a'),
+      vm('b', { online: false }),
+      vm('c', { versionMatches: false, version: '0.9.0' }),
+      vm('d', { apiKeyRejected: true }),
+    ];
+
+    it('names each VM and what happens there, and un-pairs exactly these', async () => {
+      const fetchMock = backend([device()]);
+      const { rerender } = render(<PairedDevicesCard vms={VMS} />);
+      const dialog = await openDialog();
+
+      expect(within(dialog).getByRole('checkbox')).toBeChecked();
+      expect(
+        within(dialog).getByRole('list', { name: 'This phone loses its access to these VMs:' }),
+      ).toBeInTheDocument();
+      expect(
+        within(dialog)
+          .getAllByRole('listitem')
+          .map((item) => item.textContent),
+      ).toEqual([
+        'VM a: now',
+        'VM b: as soon as it is online',
+        'VM c: now, or after an update if DevChain on this VM is too old',
+        'VM d: as soon as it accepts the API key of this computer',
+      ]);
+
+      rerender(<PairedDevicesCard vms={[...VMS, vm('added-later')]} />);
+      expect(dialog).not.toHaveTextContent('added-later');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Un-pair here and on 4 VMs' }));
+      await screen.findByText('Un-paired phones (1)');
+      expect(sentBody(fetchMock)).toEqual({ remoteIds: ['a', 'b', 'c', 'd'] });
+    });
+
+    it('still names each VM without the choice, and sends none', async () => {
+      const fetchMock = backend([device()]);
+      render(<PairedDevicesCard vms={VMS} />);
+      const dialog = await openDialog();
+      fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Also un-pair it on my VMs' }));
+
+      const list = within(dialog).getByRole('list', {
+        name: 'This phone stays paired with these VMs:',
+      });
+      expect(
+        within(list)
+          .getAllByRole('listitem')
+          .map((item) => item.textContent),
+      ).toEqual(['VM a (online)', 'VM b (offline)', 'VM c (online)', 'VM d (online)']);
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Un-pair only here' }));
+      await screen.findByText('Un-paired phones (1)');
+      expect(sentBody(fetchMock)).toEqual({});
+    });
+
+    it('says that the VMs are not included while their list is not loaded', async () => {
+      const fetchMock = backend([device()]);
+      const { rerender } = render(<PairedDevicesCard vms={null} />);
+      const dialog = await openDialog();
+      rerender(<PairedDevicesCard vms={VMS} />);
+      expect(dialog).toHaveTextContent(
+        'DevChain could not read the list of your VMs. If you have VMs, this phone stays paired with them.',
+      );
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Un-pair' }));
+      await screen.findByText('Un-paired phones (1)');
+      expect(sentBody(fetchMock)).toEqual({});
+    });
+
+    it('shows which VM did not confirm yet, until it does', async () => {
+      const fetchMock = backend([device()]);
+      confirmed.add('a');
+      render(<PairedDevicesCard vms={VMS.slice(0, 3)} />);
+      const dialog = await openDialog();
+      jest.useFakeTimers();
+      try {
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Un-pair here and on 3 VMs' }));
+        await act(async () => void (await jest.advanceTimersByTimeAsync(0)));
+        const group = screen.getByText('Un-paired phones (1)').closest('details')!;
+        const waiting = 'DevChain repeats this until the VM confirms.';
+        expect(group).not.toHaveTextContent('Waiting for VM a');
+        expect(group).toHaveTextContent(`Waiting for VM b. ${waiting}`);
+        expect(group).toHaveTextContent(`Waiting for VM c. ${waiting} Update DevChain on VM c.`);
+        expect(group).not.toHaveTextContent('Update DevChain on VM b');
+
+        const answers = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (input, init) =>
+          String(input).endsWith(UNPAIRED_URL)
+            ? answer([{ kid: 'k1', at: '2026-07-01T12:00:00Z' }])
+            : answers(input, init),
+        );
+        await act(async () => void (await jest.advanceTimersByTimeAsync(5_000)));
+        expect(group).not.toHaveTextContent('Waiting');
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('names the VM on the page of a VM', async () => {
+      backend([device()]);
+      render(<PairedDevicesCard backend={'11111111-1111-4111-8111-111111111111'} vms={VMS} />);
+      const dialog = await openDialog();
+      expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: 'Un-pair' })).toBeInTheDocument();
+      expect(dialog).toHaveTextContent('scan the QR code of this VM with the phone');
+      expect(dialog).not.toHaveTextContent('this computer');
+    });
+
+    it('shows that the un-pair failed and keeps the phone in the list', async () => {
+      backend([device()], ['/unpair']);
+      render(<PairedDevicesCard />);
+      fireEvent.click(within(await openDialog()).getByRole('button', { name: 'Un-pair' }));
+
+      expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t un-pair this device.');
+      expect(screen.getByTestId('paired-device-k1')).toBeInTheDocument();
+    });
+
+    it('shows the paired devices also if the second list fails', async () => {
+      backend([device()], [UNPAIRED_URL]);
+      render(<PairedDevicesCard />);
+      expect(await screen.findByTestId('paired-device-k1')).toBeInTheDocument();
+      expect(screen.queryByText(/Un-paired phones/)).not.toBeInTheDocument();
+    });
   });
 
   it('shows an empty state when no devices are paired', async () => {

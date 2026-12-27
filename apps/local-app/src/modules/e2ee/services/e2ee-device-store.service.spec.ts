@@ -4,11 +4,14 @@ import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { E2eeDeviceStoreService, type E2eePeerDevice } from './e2ee-device-store.service';
+import { E2eeVmLinksStore } from './e2ee-vm-links.store';
+import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import {
   readRevokedDeviceKids,
   REVOKED_DEVICE_KIDS_KEY,
   MAX_REVOKED_DEVICE_KIDS,
 } from '../../storage/local/helpers/device-revocation-history';
+import { UNPAIRED_DEVICES_KEY } from '../../storage/local/helpers/unpaired-devices';
 import { PAIRED_DEVICE_WORKSPACE_ACCESS_REVOKED_EVENT } from '../events/paired-device-workspace-access.events';
 
 // Test layer: module-unit with REAL :memory: SQLite. The directory is JSON-serialized
@@ -40,6 +43,8 @@ describe('E2eeDeviceStoreService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         E2eeDeviceStoreService,
+        E2eeVmLinksStore,
+        { provide: STORAGE_SERVICE, useValue: { listRemoteOperatorLinkRegistrations: () => [] } },
         { provide: DB_CONNECTION, useValue: db },
         { provide: EventEmitter2, useValue: eventEmitter },
       ],
@@ -89,7 +94,7 @@ describe('E2eeDeviceStoreService', () => {
     );
 
     it.each(['add', 'reconcile'] as const)(
-      'protects signed records from unsigned %s supersession',
+      'keeps a signed record beside an unsigned %s of the same install',
       (writer) => {
         const installId = '11111111-1111-4111-8111-111111111111';
         const existing = service.add({ ...sample(), installId, enrollment: 'signed' });
@@ -104,24 +109,6 @@ describe('E2eeDeviceStoreService', () => {
         expect(service.get(incoming.kid)?.enrollment).toBe('unsigned');
       },
     );
-
-    it('does not use retained signed status to authorize unsigned supersession', () => {
-      const targetInstallId = '11111111-1111-4111-8111-111111111111';
-      const victim = service.add({ ...sample(), installId: targetInstallId, enrollment: 'signed' });
-      const incoming = {
-        ...sample('b'.repeat(32)),
-        publicKeyB64: Buffer.alloc(32, 2).toString('base64'),
-      };
-      service.add({ ...incoming, enrollment: 'signed' });
-
-      service.reconcile(incoming, undefined, {
-        installId: targetInstallId,
-        enrollment: 'unsigned',
-      });
-
-      expect(service.get(victim.kid)).toEqual(victim);
-      expect(service.get(incoming.kid)?.enrollment).toBe('signed');
-    });
   });
 
   it('adds a peer device and retrieves it by kid', () => {
@@ -211,35 +198,34 @@ describe('E2eeDeviceStoreService', () => {
     expect(readRevokedDeviceKids(sqlite)).toEqual([...old.slice(1), 'new']);
   });
 
-  it('deletes grants on revoke and never transfers them through installId supersession', () => {
+  it('deletes grants only on revoke and never moves them to a record of the same install', () => {
     const oldKid = 'h'.repeat(32);
     const newKid = 'i'.repeat(32);
     const installId = '11111111-1111-4111-8111-111111111111';
-    sqlite.prepare('INSERT INTO project_workspaces (id) VALUES (?)').run('w1');
+    const insertGrant = sqlite.prepare(
+      'INSERT INTO paired_device_workspace_grants (device_kid, workspace_id) VALUES (?, ?)',
+    );
+    const grantedKids = () =>
+      sqlite.prepare('SELECT device_kid FROM paired_device_workspace_grants').pluck().all();
     service.add({ ...sample(oldKid), installId });
-    sqlite
-      .prepare(
-        'INSERT INTO paired_device_workspace_grants (device_kid, workspace_id) VALUES (?, ?)',
-      )
-      .run(oldKid, 'w1');
+    insertGrant.run(oldKid, 'w1');
 
     service.add({ ...sample(newKid), installId });
 
-    expect(service.get(oldKid)).toBeNull();
-    expect(
-      sqlite.prepare('SELECT * FROM paired_device_workspace_grants ORDER BY device_kid').all(),
-    ).toEqual([]);
+    expect(service.get(oldKid)).not.toBeNull();
+    expect(grantedKids()).toEqual([oldKid]);
+    expect(eventEmitter.emit).not.toHaveBeenCalledWith(
+      PAIRED_DEVICE_WORKSPACE_ACCESS_REVOKED_EVENT,
+      expect.anything(),
+    );
+
+    insertGrant.run(newKid, 'w1');
+    expect(service.revoke(newKid)).toBe(true);
+    expect(grantedKids()).toEqual([oldKid]);
     expect(eventEmitter.emit).toHaveBeenCalledWith(PAIRED_DEVICE_WORKSPACE_ACCESS_REVOKED_EVENT, {
-      deviceKid: oldKid,
+      deviceKid: newKid,
       reason: 'device-revoked',
     });
-    sqlite
-      .prepare(
-        'INSERT INTO paired_device_workspace_grants (device_kid, workspace_id) VALUES (?, ?)',
-      )
-      .run(newKid, 'w1');
-    expect(service.revoke(newKid)).toBe(true);
-    expect(sqlite.prepare('SELECT * FROM paired_device_workspace_grants').all()).toEqual([]);
   });
 
   it('does not share a namespace with the keypair record', () => {
@@ -283,7 +269,7 @@ describe('E2eeDeviceStoreService', () => {
       expect(service.setLocalAlias('missing', 'Alias')).toBeNull();
     });
 
-    it('keeps the alias while same-kid add/reconcile refresh the reported label', () => {
+    it('keeps the alias and the saved name on a delivery; a scan sets the name', () => {
       const kid = 'k'.repeat(32);
       service.add({ kid, publicKeyB64: pub(1), label: 'Old label' });
       service.setLocalAlias(kid, 'Desk phone');
@@ -292,7 +278,17 @@ describe('E2eeDeviceStoreService', () => {
       expect(readded).toMatchObject({ label: 'Fresh label', localAlias: 'Desk phone' });
 
       const reconciled = service.reconcile({ kid, publicKeyB64: pub(1), label: 'Newest label' });
-      expect(reconciled).toMatchObject({ label: 'Newest label', localAlias: 'Desk phone' });
+      expect(reconciled).toMatchObject({ label: 'Fresh label', localAlias: 'Desk phone' });
+    });
+
+    it('takes the delivered name when no name is saved', () => {
+      const kid = 'k'.repeat(32);
+      service.reconcile({ kid, publicKeyB64: pub(1) });
+
+      service.reconcile({ kid, publicKeyB64: pub(1), label: 'First name' });
+      service.reconcile({ kid, publicKeyB64: pub(1), label: 'Other name' });
+
+      expect(service.get(kid)?.label).toBe('First name');
     });
 
     it('keeps the alias when trust is verified', () => {
@@ -307,7 +303,7 @@ describe('E2eeDeviceStoreService', () => {
       });
     });
 
-    it('removes alias residue on revoke and install-id supersession', () => {
+    it('removes the alias only with its record', () => {
       const revokedKid = 'm'.repeat(32);
       service.add({ kid: revokedKid, publicKeyB64: pub(3) });
       service.setLocalAlias(revokedKid, 'Revoked alias');
@@ -316,15 +312,10 @@ describe('E2eeDeviceStoreService', () => {
       expect(service.get(revokedKid)?.localAlias).toBeUndefined();
 
       const oldKid = 'n'.repeat(32);
-      const newKid = 'o'.repeat(32);
       service.add({ kid: oldKid, publicKeyB64: pub(4), installId: INSTALL });
       service.setLocalAlias(oldKid, 'Old alias');
-      service.add(
-        { kid: newKid, publicKeyB64: pub(5), installId: INSTALL },
-        { evictVerified: true },
-      );
-      expect(service.get(oldKid)).toBeNull();
-      expect(service.get(newKid)?.localAlias).toBeUndefined();
+      service.add({ kid: 'o'.repeat(32), publicKeyB64: pub(5), installId: INSTALL });
+      expect(service.get(oldKid)?.localAlias).toBe('Old alias');
     });
   });
 
@@ -371,7 +362,7 @@ describe('E2eeDeviceStoreService', () => {
     it('keeps the routing kid while same-kid add/reconcile refresh trust state', () => {
       const kid = 's'.repeat(32);
       service.add({ kid, publicKeyB64: pub(9) });
-      service.setNotificationRoutingKid(kid, ROUTING_KID);
+      service.setNotificationRoutingKid(kid, ROUTING_KID, true);
 
       const readded = service.add({ kid, publicKeyB64: pub(9) });
       expect(readded.notificationRoutingKid).toBe(ROUTING_KID);
@@ -380,15 +371,20 @@ describe('E2eeDeviceStoreService', () => {
       expect(reconciled.notificationRoutingKid).toBe(ROUTING_KID);
 
       expect(service.markVerified(kid)?.notificationRoutingKid).toBe(ROUTING_KID);
+      const restored = new E2eeDeviceStoreService(drizzle(sqlite));
+      expect(restored.get(kid)?.native).toBe(true);
+      restored.setNotificationRoutingKid(kid, ROUTING_KID);
+      expect(service.get(kid)?.native).toBeUndefined();
     });
 
     it('drops the routing kid with the row on revoke', () => {
       const kid = 't'.repeat(32);
       service.add({ kid, publicKeyB64: pub(10) });
-      service.setNotificationRoutingKid(kid, ROUTING_KID);
+      service.setNotificationRoutingKid(kid, ROUTING_KID, true);
 
       service.revoke(kid);
       service.add({ kid, publicKeyB64: pub(10) });
+      expect(service.get(kid)?.native).toBeUndefined();
       expect(service.get(kid)?.notificationRoutingKid).toBeUndefined();
     });
   });
@@ -530,199 +526,124 @@ describe('E2eeDeviceStoreService', () => {
     });
   });
 
-  describe('supersede-by-install-id (M2 paired-device-dedup, Task:3)', () => {
+  describe('the same key in another base64 text', () => {
+    const kid = 'z'.repeat(32);
+    const text = Buffer.alloc(32, 9).toString('base64');
+    // The last character before "=" carries two unused bits.
+    const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const otherText = `${text.slice(0, 42)}${ALPHABET[ALPHABET.indexOf(text[42]) ^ 1]}=`;
+
+    const saveVerified = (publicKeyB64: string): E2eePeerDevice => {
+      service.add({
+        kid,
+        publicKeyB64,
+        label: 'Own name',
+        trust: 'verified',
+        verifiedVia: 'qr',
+        addedAt: '2026-01-01T00:00:00.000Z',
+      });
+      service.setHelperApproval(kid, true);
+      return service.get(kid)!;
+    };
+
+    it('is a different text of equal bytes', () => {
+      expect(otherText).not.toBe(text);
+      expect(Buffer.from(otherText, 'base64')).toEqual(Buffer.from(text, 'base64'));
+    });
+
+    it('keeps level, name, age and helper right on a delivery and writes the delivered text', () => {
+      const saved = saveVerified(otherText);
+
+      service.reconcile({ kid, publicKeyB64: text, label: 'Relay name' });
+
+      expect(service.get(kid)).toEqual({ ...saved, publicKeyB64: text });
+    });
+
+    it('writes only the text when a scan from another machine keeps the old record', () => {
+      const saved = saveVerified(otherText);
+
+      service.add({ kid, publicKeyB64: text, label: 'Remote name' }, { preserveVerified: true });
+
+      expect(service.get(kid)).toEqual({ ...saved, publicKeyB64: text });
+    });
+
+    it('keeps the helper right over a scan on this machine', () => {
+      saveVerified(otherText);
+
+      service.add({ kid, publicKeyB64: text, trust: 'verified', verifiedVia: 'qr' });
+
+      expect(service.get(kid)?.canApproveHelpers).toBe(true);
+    });
+
+    it('compares the texts, without an error, when the saved one cannot be decoded', () => {
+      saveVerified('not base64');
+
+      expect(service.reconcile({ kid, publicKeyB64: text }).trust).toBe('unverified');
+    });
+  });
+
+  describe('records that share an installId', () => {
     // Canonical UUIDs (lowercase, hyphenated, v4/variant 8|9) — the shape the mobile mints.
     // Chosen with hex LETTERS so `.toUpperCase()` yields a genuinely non-canonical value.
     const INSTALL_A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const INSTALL_B = 'bbbbbbbb-bbbb-4bbb-9bbb-bbbbbbbbbbbb';
     const pub = (fill: number) => Buffer.from(new Uint8Array(32).fill(fill)).toString('base64');
+    const verified = { trust: 'verified', verifiedVia: 'qr' } as const;
 
-    // Replicates the push/viewport recipient-selection rule (most-recently-added usable
-    // device) so we can prove selection lands on the live re-login key WITHOUT wiring the
-    // crypto services: `list().filter(usable).sort(addedAt desc)[0]`.
-    const selectPeerKid = (): string | undefined => {
-      const usable = service.list().filter((d) => d.trust !== 'revoked');
-      if (usable.length === 0) return undefined;
-      return [...usable].sort((a, b) => (a.addedAt < b.addedAt ? 1 : -1))[0].kid;
-    };
+    it.each(['scan', 'delivery'] as const)(
+      'keeps every saved record when a new key arrives by %s',
+      (path) => {
+        const records = [
+          service.add({
+            kid: 'v'.repeat(32),
+            publicKeyB64: pub(1),
+            ...verified,
+            installId: INSTALL_A,
+          }),
+          service.add({ kid: 'u'.repeat(32), publicKeyB64: pub(2), installId: INSTALL_A }),
+          service.add({
+            kid: 's'.repeat(32),
+            publicKeyB64: pub(3),
+            installId: INSTALL_A,
+            enrollment: 'signed',
+          }),
+        ];
+        const next = { kid: 'n'.repeat(32), publicKeyB64: pub(4) };
 
-    it('QR complete (evictVerified:true) evicts ALL same-install rows — verified AND unverified', () => {
+        if (path === 'scan') service.add({ ...next, ...verified, installId: INSTALL_A });
+        else service.reconcile(next, undefined, { installId: INSTALL_A, enrollment: 'signed' });
+
+        expect(service.list()).toHaveLength(4);
+        for (const record of records) expect(service.get(record.kid)).toEqual(record);
+      },
+    );
+
+    it('stores no installId that is not a canonical UUID', () => {
       service.add({
-        kid: 'oldv'.repeat(8),
-        publicKeyB64: pub(1),
-        trust: 'verified',
-        verifiedVia: 'qr',
-        installId: INSTALL_A,
-      });
-      service.add({ kid: 'oldu'.repeat(8), publicKeyB64: pub(2), installId: INSTALL_A });
-      expect(service.list()).toHaveLength(2); // both prior rows present
-
-      const fresh = service.add(
-        {
-          kid: 'newk'.repeat(8),
-          publicKeyB64: pub(3),
-          trust: 'verified',
-          verifiedVia: 'qr',
-          installId: INSTALL_A,
-        },
-        { evictVerified: true },
-      );
-
-      expect(service.list()).toHaveLength(1);
-      expect(service.list()[0].kid).toBe(fresh.kid);
-    });
-
-    it('QR complete evicts an older signed record for the same install without an enrollment status', () => {
-      const oldKid = 'a'.repeat(32);
-      service.add({
-        kid: oldKid,
-        publicKeyB64: pub(1),
-        trust: 'verified',
-        verifiedVia: 'qr',
-        installId: INSTALL_A,
-        enrollment: 'signed',
-      });
-
-      const fresh = service.add(
-        {
-          kid: 'b'.repeat(32),
-          publicKeyB64: pub(2),
-          trust: 'verified',
-          verifiedVia: 'qr',
-          installId: INSTALL_A,
-        },
-        { evictVerified: true },
-      );
-
-      expect(service.get(oldKid)).toBeNull();
-      expect(new E2eeDeviceStoreService(drizzle(sqlite)).list()).toEqual([fresh]);
-    });
-
-    it('TOFU adopt (evictVerified:false) evicts ONLY non-verified and PRESERVES verified (force-unpair defense)', () => {
-      // A verified row (e.g. an earlier QR pairing) and a stale unverified row for the SAME phone.
-      service.add({
-        kid: 'vrfy'.repeat(8),
-        publicKeyB64: pub(1),
-        trust: 'verified',
-        verifiedVia: 'qr',
-        installId: INSTALL_A,
-      });
-      service.add({ kid: 'unvf'.repeat(8), publicKeyB64: pub(2), installId: INSTALL_A });
-
-      // Plaintext-bootstrap re-login for the same install: a NEW unverified key.
-      service.reconcile({ kid: 'newk'.repeat(8), publicKeyB64: pub(3) }, undefined, {
-        installId: INSTALL_A,
-        evictVerified: false,
-      });
-
-      const kids = service
-        .list()
-        .map((d) => d.kid)
-        .sort();
-      // stale unverified evicted; verified survives (must NOT be force-unpaired); new adopted.
-      expect(kids).toEqual(['newk'.repeat(8), 'vrfy'.repeat(8)].sort());
-      expect(service.get('vrfy'.repeat(8))?.trust).toBe('verified');
-    });
-
-    it('absent installId appends (today’s behavior — no eviction)', () => {
-      service.add({ kid: 'a1'.repeat(16), publicKeyB64: pub(1), trust: 'verified' });
-      service.add({ kid: 'a2'.repeat(16), publicKeyB64: pub(2) }, { evictVerified: true });
-      expect(service.list()).toHaveLength(2);
-      expect(service.list().every((d) => d.installId === undefined)).toBe(true);
-    });
-
-    it('invalid (non-canonical) installId is ignored for BOTH store and evict', () => {
-      // Uppercase + a plainly-bad value are both non-canonical → never stored, never evict.
-      service.add({
-        kid: 'b1'.repeat(16),
+        kid: 'b'.repeat(32),
         publicKeyB64: pub(1),
         installId: INSTALL_A.toUpperCase(),
       });
-      service.add(
-        { kid: 'b2'.repeat(16), publicKeyB64: pub(2), installId: 'not-a-uuid' },
-        { evictVerified: true },
-      );
-      expect(service.list()).toHaveLength(2); // nothing evicted
-      expect(service.get('b1'.repeat(16))?.installId).toBeUndefined(); // nothing stored
-      expect(service.get('b2'.repeat(16))?.installId).toBeUndefined();
-    });
-
-    it('backfill: a same-key adopt persists installId onto a pre-installId record; next rotation dedupes', () => {
-      const kidX = 'x'.repeat(32);
-      // Pre-M2 row: reconciled without an installId.
-      service.reconcile({ kid: kidX, publicKeyB64: pub(4) });
-      expect(service.get(kidX)?.installId).toBeUndefined();
-
-      // Same-key re-adopt now carrying an installId — reconcile returns the prior UNCHANGED,
-      // but the installId must still be backfilled onto it.
-      service.reconcile({ kid: kidX, publicKeyB64: pub(4) }, undefined, { installId: INSTALL_A });
-      expect(service.get(kidX)?.installId).toBe(INSTALL_A);
-      expect(new E2eeDeviceStoreService(drizzle(sqlite)).get(kidX)?.installId).toBe(INSTALL_A); // persisted
-
-      // Next rotation (new kid, same install) dedupes the backfilled row.
-      service.reconcile({ kid: 'y'.repeat(32), publicKeyB64: pub(5) }, undefined, {
-        installId: INSTALL_A,
+      service.reconcile({ kid: 'c'.repeat(32), publicKeyB64: pub(2) }, undefined, {
+        installId: 'not-a-uuid',
       });
-      expect(service.list()).toHaveLength(1);
-      expect(service.list()[0].kid).toBe('y'.repeat(32));
+
+      expect(service.list().map((d) => d.installId)).toEqual([undefined, undefined]);
     });
 
-    it('supersede is scoped to the matching install only (a different phone is untouched)', () => {
-      service.add({
-        kid: 'phb'.repeat(8) + 'bbbbbbbb',
-        publicKeyB64: pub(1),
-        installId: INSTALL_B,
-      });
-      service.add({ kid: 'olda'.repeat(8), publicKeyB64: pub(2), installId: INSTALL_A });
-      service.add(
-        { kid: 'newa'.repeat(8), publicKeyB64: pub(3), installId: INSTALL_A },
-        { evictVerified: true },
-      );
-      const kids = service
-        .list()
-        .map((d) => d.kid)
-        .sort();
-      expect(kids).toEqual(['newa'.repeat(8), 'phb'.repeat(8) + 'bbbbbbbb'].sort()); // install B survives
-    });
+    it('lets a delivery set the installId only on a record without one that is not verified', () => {
+      const [open, grouped, trusted] = ['a', 'b', 'c'].map((c) => c.repeat(32));
+      service.add({ kid: open, publicKeyB64: pub(1) });
+      service.add({ kid: grouped, publicKeyB64: pub(2), installId: INSTALL_A });
+      service.add({ kid: trusted, publicKeyB64: pub(3), ...verified });
 
-    it('SINGLE load/save: add-with-supersede persists in exactly ONE write (no add-then-evict window)', () => {
-      service.add({ kid: 'stl'.repeat(8) + 'sssssss', publicKeyB64: pub(1), installId: INSTALL_A });
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const saveSpy = jest.spyOn(service as any, 'save');
-      service.add(
-        { kid: 'liv'.repeat(8) + 'lllllll', publicKeyB64: pub(2), installId: INSTALL_A },
-        { evictVerified: true },
+      [open, grouped, trusted].forEach((kid, i) =>
+        service.reconcile({ kid, publicKeyB64: pub(i + 1) }, undefined, { installId: INSTALL_B }),
       );
-      expect(saveSpy).toHaveBeenCalledTimes(1); // one save == no intermediate persisted state
-      // and the single persisted state already excludes the superseded row
-      expect(new E2eeDeviceStoreService(drizzle(sqlite)).list().map((d) => d.kid)).toEqual([
-        'liv'.repeat(8) + 'lllllll',
-      ]);
-      saveSpy.mockRestore();
-    });
 
-    it('recipient-selection proof: after a QR re-pair, selection lands on the live key with no stale same-install row', () => {
-      service.add({
-        kid: 'stale'.repeat(6) + 'ss',
-        publicKeyB64: pub(1),
-        trust: 'verified',
-        verifiedVia: 'qr',
-        addedAt: '2026-01-01T00:00:00.000Z',
-        installId: INSTALL_A,
-      });
-      const live = service.add(
-        {
-          kid: 'live'.repeat(8),
-          publicKeyB64: pub(2),
-          trust: 'verified',
-          verifiedVia: 'qr',
-          addedAt: '2026-06-01T00:00:00.000Z',
-          installId: INSTALL_A,
-        },
-        { evictVerified: true },
-      );
-      expect(selectPeerKid()).toBe(live.kid); // most-recently-added usable == the live re-login key
-      expect(service.list().filter((d) => d.installId === INSTALL_A)).toHaveLength(1); // no stale same-install row
+      expect(service.get(open)?.installId).toBe(INSTALL_B);
+      expect(service.get(grouped)?.installId).toBe(INSTALL_A);
+      expect(service.get(trusted)?.installId).toBeUndefined();
     });
   });
 
@@ -763,7 +684,6 @@ describe('E2eeDeviceStoreService', () => {
 
       const reconnected = service.reconcile({ kid, publicKeyB64: pub(1) }, undefined, {
         installId: INSTALL,
-        evictVerified: false,
       });
 
       expect(reconnected).toMatchObject({
@@ -777,7 +697,7 @@ describe('E2eeDeviceStoreService', () => {
       expect(service.list()).toHaveLength(1);
     });
 
-    it('same-kid add (QR seam, evictVerified) stays verified and preserves alias and multi-workspace grants', () => {
+    it('same-kid add (QR seam) stays verified and preserves alias and multi-workspace grants', () => {
       const kid = 'qrsm'.repeat(8);
       service.add({
         kid,
@@ -790,17 +710,14 @@ describe('E2eeDeviceStoreService', () => {
       service.setLocalAlias(kid, 'Desk phone');
       seedMultiWorkspaceGrants(kid);
 
-      const rePaired = service.add(
-        {
-          kid,
-          publicKeyB64: pub(2),
-          trust: 'verified',
-          verifiedVia: 'qr',
-          verifiedAt: '2026-08-01T00:00:00.000Z',
-          installId: INSTALL,
-        },
-        { evictVerified: true },
-      );
+      const rePaired = service.add({
+        kid,
+        publicKeyB64: pub(2),
+        trust: 'verified',
+        verifiedVia: 'qr',
+        verifiedAt: '2026-08-01T00:00:00.000Z',
+        installId: INSTALL,
+      });
 
       expect(rePaired).toMatchObject({
         kid,
@@ -837,6 +754,219 @@ describe('E2eeDeviceStoreService', () => {
       expect(reAdopted.localAlias).toBeUndefined();
       expect(grantsFor(kid)).toEqual([]);
       expect(service.list()).toHaveLength(1);
+    });
+  });
+
+  describe('un-pair by the user', () => {
+    const KID = '1'.repeat(32);
+    const OTHER = '2'.repeat(32);
+    const BEFORE = '2026-01-01T00:00:00.000Z';
+    const UNPAIRED_AT = '2026-02-01T00:00:00.000Z';
+    const AFTER = '2026-03-01T00:00:00.000Z';
+    const key = (kid: string) => ({
+      kid,
+      publicKeyB64: Buffer.alloc(32, Number(kid[0])).toString('base64'),
+    });
+    const phone = (kid: string) => ({ ...key(kid), label: 'Pixel 8' });
+    const refusal = expect.objectContaining({
+      code: 'WORKSPACE_DEVICE_PAIRING_REQUIRED',
+      details: { reason: 'device-unpaired' },
+    });
+
+    const row = (name: string): string | undefined =>
+      (
+        sqlite.prepare('SELECT value FROM settings WHERE key = ?').get(name) as
+          | { value: string }
+          | undefined
+      )?.value;
+    function writeRow(name: string, value: string) {
+      sqlite
+        .prepare(
+          `INSERT INTO settings (id, key, value, created_at, updated_at) VALUES (?, ?, ?, '', '')
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(name, name, value);
+    }
+    /** An older version ran on this database and saved this record. It does not know the list. */
+    function savedByOlderVersion(record: Record<string, unknown> | undefined) {
+      const directory = JSON.parse(row('cloud.e2ee.devices')!);
+      directory.devices[KID] = record && { ...key(KID), trust: 'unverified', ...record };
+      writeRow('cloud.e2ee.devices', JSON.stringify(directory));
+    }
+    /** The present version starts on the same database. */
+    function restart(): E2eeDeviceStoreService {
+      const restarted = new E2eeDeviceStoreService(drizzle(sqlite));
+      restarted.onModuleInit();
+      return restarted;
+    }
+    const listed = () => Object.keys(JSON.parse(row(UNPAIRED_DEVICES_KEY)!).devices);
+    const grant = (kid: string) =>
+      sqlite.prepare('INSERT INTO paired_device_workspace_grants VALUES (?, ?)').run(kid, 'ws');
+    const granted = () =>
+      sqlite.prepare('SELECT device_kid FROM paired_device_workspace_grants').pluck().all();
+
+    beforeEach(() => {
+      service.add({ ...phone(KID), addedAt: BEFORE });
+      service.add({ ...phone(OTHER), addedAt: BEFORE, trust: 'verified', verifiedVia: 'qr' });
+    });
+
+    it('removes record, alias and grants, refuses the key and changes no other phone', () => {
+      service.setLocalAlias(KID, 'My phone');
+      grant(KID);
+      grant(OTHER);
+      const other = service.get(OTHER);
+      eventEmitter.emit.mockClear();
+
+      expect(service.unpairByUser(KID, UNPAIRED_AT)).toBe(true);
+
+      expect(eventEmitter.emit).toHaveBeenCalledWith(PAIRED_DEVICE_WORKSPACE_ACCESS_REVOKED_EVENT, {
+        deviceKid: KID,
+        reason: 'device-revoked',
+      });
+      expect(JSON.parse(row(UNPAIRED_DEVICES_KEY)!)).toEqual({
+        v: 1,
+        devices: { [KID]: { by: { page: UNPAIRED_AT }, name: 'My phone' } },
+      });
+      for (const store of [service, restart()]) {
+        expect(() => store.reconcile(key(KID))).toThrow(refusal);
+        expect(store.list()).toEqual([other]);
+        expect(store.isUnpaired(KID)).toBe(true);
+        expect(store.listUnpaired()).toEqual([{ kid: KID, name: 'My phone', at: UNPAIRED_AT }]);
+        expect(store.reconcile(key(OTHER))).toEqual(other);
+      }
+      expect(granted()).toEqual([OTHER]);
+      expect(readRevokedDeviceKids(sqlite)).toContain(KID);
+    });
+
+    it('writes the entry also if the record is already gone', () => {
+      service.revoke(KID);
+
+      expect(service.unpairByUser(KID)).toBe(false);
+
+      expect(service.listUnpaired()).toEqual([{ kid: KID, at: expect.any(String) }]);
+      expect(() => service.reconcile(key(KID))).toThrow(refusal);
+    });
+
+    it('keeps the time of each source, and the latest one counts', () => {
+      writeRow(
+        UNPAIRED_DEVICES_KEY,
+        JSON.stringify({ v: 1, devices: { [KID]: { by: { 'home-1': AFTER }, name: 'Pixel' } } }),
+      );
+      service.unpairByUser(KID, UNPAIRED_AT);
+
+      expect(JSON.parse(row(UNPAIRED_DEVICES_KEY)!).devices[KID].by).toEqual({
+        'home-1': AFTER,
+        page: UNPAIRED_AT,
+      });
+      expect(service.listUnpaired()).toEqual([{ kid: KID, name: 'Pixel', at: AFTER }]);
+    });
+
+    it.each([
+      ['on this machine', { trust: 'verified', verifiedVia: 'qr' }, false],
+      ['from another machine', { trust: 'unverified' }, true],
+    ] as const)('ends with a scan %s, without the old grants', (_name, level, preserveVerified) => {
+      service.unpairByUser(KID, UNPAIRED_AT);
+      grant(KID);
+
+      service.add({ ...phone(KID), adoptedVia: 'qr', ...level }, { preserveVerified });
+
+      expect(service.get(KID)).toMatchObject(level);
+      expect(service.listUnpaired()).toEqual([]);
+      expect(listed()).toEqual([]);
+      expect(granted()).toEqual([]);
+      expect(service.reconcile(key(KID))).toMatchObject(level);
+    });
+
+    describe('after a rollback', () => {
+      beforeEach(() => void service.unpairByUser(KID, UNPAIRED_AT));
+
+      it('still refuses a phone that the older version took by a plain delivery', () => {
+        savedByOlderVersion({ adoptedVia: 'email-tofu', addedAt: AFTER });
+        const updated = restart();
+
+        expect(updated.get(KID)).toBeNull();
+        expect(updated.isUnpaired(KID)).toBe(true);
+        expect(updated.markVerified(KID)).toBeNull();
+        expect(() => updated.reconcile(key(KID))).toThrow(refusal);
+      });
+
+      const again = [
+        [
+          'a scan there',
+          { trust: 'verified', verifiedVia: 'qr', verifiedAt: AFTER, addedAt: AFTER },
+        ],
+        ['a scan from another machine', { adoptedVia: 'qr', addedAt: AFTER }],
+        [
+          'a number comparison',
+          {
+            trust: 'verified',
+            adoptedVia: 'email-tofu',
+            verifiedVia: 'safety-number',
+            verifiedAt: AFTER,
+            addedAt: AFTER,
+          },
+        ],
+      ] as const;
+
+      it.each(again)('accepts the phone after %s, and forgets the un-pair', (_name, record) => {
+        savedByOlderVersion(record);
+        grant(KID);
+        const updated = restart();
+
+        expect(updated.get(KID)).toMatchObject(record);
+        expect(updated.isUnpaired(KID)).toBe(false);
+        expect(listed()).toEqual([]);
+        // A later normal scan keeps the grants that the user set in the older version.
+        updated.add({ ...phone(KID), adoptedVia: 'qr' });
+        expect(granted()).toEqual([KID]);
+        // The entry is gone, so a repeated old sign-out cannot make it active again.
+        updated.revoke(KID);
+        expect(updated.reconcile(key(KID))).toMatchObject({ kid: KID });
+      });
+
+      it.each([
+        ['add', (store: E2eeDeviceStoreService) => store.add(phone('3'.repeat(32)))],
+        ['reconcile', (store: E2eeDeviceStoreService) => store.reconcile(key('3'.repeat(32)))],
+        ['revoke', (store: E2eeDeviceStoreService) => store.revoke(KID)],
+        ['markVerified', (store: E2eeDeviceStoreService) => store.markVerified(OTHER)],
+        ['unpairByUser', (store: E2eeDeviceStoreService) => store.unpairByUser('3'.repeat(32))],
+      ])('forgets a finished un-pair also at the first %s', (_name, write) => {
+        savedByOlderVersion(again[0][1]);
+        const updated = new E2eeDeviceStoreService(drizzle(sqlite));
+
+        write(updated);
+
+        expect(listed()).not.toContain(KID);
+      });
+    });
+
+    it.each([
+      ['no JSON', 'broken'],
+      ['null', 'null'],
+      ['another version', JSON.stringify({ v: 2, devices: { [KID]: { by: { page: AFTER } } } })],
+      ['no map', JSON.stringify({ v: 1, devices: [] })],
+      [
+        'bad entries',
+        JSON.stringify({
+          v: 1,
+          devices: {
+            [KID]: { by: {} },
+            [OTHER]: { by: { page: 'no time' } },
+            x: { by: { page: AFTER } },
+          },
+        }),
+      ],
+    ])('refuses nobody because of a damaged list: %s', (_name, value) => {
+      const devices = row('cloud.e2ee.devices');
+      writeRow(UNPAIRED_DEVICES_KEY, value);
+      const restarted = restart();
+
+      expect(row('cloud.e2ee.devices')).toBe(devices);
+      expect(restarted.list()).toHaveLength(2);
+      for (const kid of [KID, OTHER]) expect(() => restarted.reconcile(key(kid))).not.toThrow();
+      restarted.unpairByUser(KID);
+      expect(() => restarted.reconcile(key(KID))).toThrow(refusal);
+      expect(() => restarted.reconcile(key(OTHER))).not.toThrow();
     });
   });
 });

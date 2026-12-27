@@ -3,6 +3,7 @@ import { createLogger } from '../../../common/logging/logger';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
 import { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
 import { SessionsService } from './sessions.service';
+import { PromptHeldError } from '../../terminal/services/terminal-io/delivery';
 import {
   FAILURE_NOTICE_SOURCE,
   type FailureDisclosurePolicy,
@@ -14,6 +15,12 @@ import {
 } from './delivery-failure-disclosure';
 
 const logger = createLogger('DeliveryFailureNotifier');
+
+/** A notice that may not go out now. The caller gives it to the queue of the sender. */
+export interface HeldFailureNotice {
+  readonly senderAgentId: string;
+  readonly text: string;
+}
 
 @Injectable()
 export class DeliveryFailureNotifierService {
@@ -28,8 +35,9 @@ export class DeliveryFailureNotifierService {
     recipientAgentId: string,
     reason: string,
     options: { failureDisclosure?: FailureDisclosurePolicy; signal?: AbortSignal } = {},
-  ): Promise<void> {
+  ): Promise<readonly HeldFailureNotice[]> {
     const { signal } = options;
+    const held: HeldFailureNotice[] = [];
     // The pool may have filtered out the only project-safe entry.
     const failureDisclosure =
       options.failureDisclosure === 'project-safe'
@@ -45,7 +53,7 @@ export class DeliveryFailureNotifierService {
 
     if (senderAgentIds.size === 0) {
       logger.debug({ recipientAgentId }, 'No senders to notify of failure');
-      return;
+      return held;
     }
 
     logger.info(
@@ -54,10 +62,11 @@ export class DeliveryFailureNotifierService {
     );
 
     for (const senderAgentId of senderAgentIds) {
-      if (signal?.aborted) return;
+      if (signal?.aborted) return held;
+      const text = `[Delivery Failed] Message to agent ${recipientAgentId} could not be delivered: ${disclosedReason}`;
       try {
         const activeSessions = await this.sessions.listActiveSessions();
-        if (signal?.aborted) return;
+        if (signal?.aborted) return held;
         const session = activeSessions.find((s) => s.agentId === senderAgentId);
 
         if (!session || !session.tmuxSessionId) {
@@ -68,26 +77,37 @@ export class DeliveryFailureNotifierService {
           continue;
         }
 
-        const failureMessage = `[Delivery Failed] Message to agent ${recipientAgentId} could not be delivered: ${disclosedReason}`;
         const { followNote } =
           await this.providerAdapterFactory.getRuntimePromptBehaviorForAgent(senderAgentId);
 
-        if (signal?.aborted) return;
-        await this.terminalIO.deliverImmediate({ name: session.tmuxSessionId }, failureMessage, {
-          failureNotice: true,
-          protectedDelivery: signal && {
-            signal,
-            allowRecovery: false,
-            isCurrent: () => !signal.aborted,
+        if (signal?.aborted) return held;
+        const { confirmed } = await this.terminalIO.deliverImmediate(
+          { name: session.tmuxSessionId },
+          text,
+          {
+            failureNotice: true,
+            refuseDuringHold: true,
+            protectedDelivery: signal && {
+              signal,
+              allowRecovery: false,
+              isCurrent: () => !signal.aborted,
+            },
+            submitKeys: ['Enter'],
+            confirm: false,
+            followNote: followNote === true,
           },
-          submitKeys: ['Enter'],
-          confirm: false,
-          followNote: followNote === true,
-        });
+        );
 
-        logger.debug({ senderAgentId, recipientAgentId }, 'Failure notification sent to sender');
+        logger.debug(
+          { senderAgentId, recipientAgentId, confirmed },
+          'Failure notification sent to sender',
+        );
       } catch (error) {
-        if (signal?.aborted) return;
+        if (signal?.aborted) return held;
+        if (error instanceof PromptHeldError) {
+          held.push({ senderAgentId, text });
+          continue;
+        }
         const errorMsg = error instanceof Error ? error.message : String(error);
         const disclosedError = discloseFailureReason(failureDisclosure, errorMsg);
         logger.warn(
@@ -96,5 +116,6 @@ export class DeliveryFailureNotifierService {
         );
       }
     }
+    return held;
   }
 }

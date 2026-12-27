@@ -19,7 +19,12 @@ import { useProviderAuth } from '@/ui/hooks/useProviderAuth';
 import type { ProviderAuthEntryItem } from './lib/remote-vm-contracts';
 import { getErrorMessage } from '@/ui/lib/toast-helpers';
 import { AddLoginDialog, type AddLoginProvider } from './AddLoginDialog';
-import { LOGIN_PROVIDERS, LOGIN_SECTION_ORDER, PROVIDER_NAMES } from './login-choices';
+import {
+  LOGIN_PROVIDERS,
+  LOGIN_SECTION_ORDER,
+  PROVIDER_NAMES,
+  savedFromText,
+} from './login-choices';
 
 const SECTION_ORDER = LOGIN_SECTION_ORDER;
 type SectionProvider = (typeof SECTION_ORDER)[number];
@@ -40,6 +45,66 @@ function assignableTo(
   if (entry.kind === 'family') return entry.checkedOutRemoteId ? [] : targets;
   return targets.filter((remote) => !usesEntry(remote, entry.id));
 }
+
+/**
+ * How Release goes. `change` and `activity` remove the login from the VM first. A missing fact
+ * means `plain`, which never removes anything from a VM.
+ */
+type ReleasePath = { kind: 'plain' } | { kind: 'change' | 'activity'; remote: RemoteListItemDto };
+
+function releasePathOf(
+  entry: ProviderAuthEntryItem,
+  entries: readonly ProviderAuthEntryItem[],
+  changeable: readonly RemoteListItemDto[],
+  stoppedLoginChanges: ReadonlySet<string>,
+): ReleasePath {
+  const remote = changeable.find((candidate) => candidate.id === entry.checkedOutRemoteId);
+  if (!remote || remote.homePathMatches === false) return { kind: 'plain' };
+  // None in Change logins is for a whole provider, so this login must be its only one there.
+  const recorded = remote.logins?.[entry.provider]?.entryIds;
+  const held = entries.filter(
+    (other) =>
+      other.kind === 'family' &&
+      other.provider === entry.provider &&
+      other.checkedOutRemoteId === remote.id,
+  );
+  if (recorded?.length !== 1 || recorded[0] !== entry.id || held.length !== 1) {
+    return { kind: 'plain' };
+  }
+  return { kind: stoppedLoginChanges.has(remote.id) ? 'activity' : 'change', remote };
+}
+
+function ReleaseText({ entry, path }: { entry: ProviderAuthEntryItem; path: ReleasePath }) {
+  if (path.kind === 'plain') {
+    return (
+      <>
+        The VM&apos;s copy will stop being written back to this login. If the VM is online, DevChain
+        pulls its newest login before releasing it. If the VM has a copy, it can still use this
+        login. Do not assign the login to another VM while this VM uses it.
+      </>
+    );
+  }
+  const provider = (PROVIDER_NAMES as Record<string, string>)[entry.provider] ?? entry.provider;
+  return (
+    <>
+      <span className="block">
+        {path.kind === 'change'
+          ? `DevChain put this login on ${path.remote.name}, and the VM can still use it. Change logins with None for ${provider} removes it from the VM and frees it here.`
+          : 'A login change of this VM stopped. Finish it there with Retry.'}
+      </span>
+      <span className="mt-2 block">
+        Release here only: This frees the login here and removes nothing from the VM. If the VM
+        still has it, do not assign it to another VM: two VMs with one login sign each other out.
+      </span>
+    </>
+  );
+}
+
+const RELEASE_BUTTONS = {
+  plain: 'Release',
+  change: 'Open Change logins',
+  activity: 'Open Activity',
+} as const;
 
 function formatTime(value: string | null): string | null {
   if (!value) return null;
@@ -85,6 +150,7 @@ function EntryRow({
   let place: string;
   if (login) place = holder ? `On ${nameOf(holder)}` : 'Free';
   else place = usedBy.length > 0 ? `Used by ${usedBy.join(', ')}` : 'Not used';
+  const source = savedFromText(entry);
   const checked = formatTime(entry.lastVerifiedAt);
   const saved = login ? formatTime(entry.lastWritebackAt) : null;
 
@@ -158,7 +224,10 @@ function EntryRow({
             </form>
           )}
           <Badge variant="secondary">{login ? 'Login' : 'Token'}</Badge>
-          <span className="text-muted-foreground">{place}</span>
+          <span className="text-muted-foreground">
+            {place}
+            {source && ` · ${source}`}
+          </span>
         </div>
         <p className="text-xs text-muted-foreground">
           {checked ? `Checked ${checked}` : 'Not checked yet'}
@@ -228,17 +297,27 @@ export function LoginsTab({
   remotes,
   assignTargets = [],
   onAssign,
+  stoppedLoginChanges = new Set(),
+  onRemoveFromVm,
 }: {
   remotes: readonly RemoteListItemDto[];
   /** The VMs that accept a login change now; Assign offers only these. */
   assignTargets?: readonly RemoteListItemDto[];
   /** Opens Change logins for the VM with this entry chosen in its provider's row. */
   onAssign?: (remote: RemoteListItemDto, entry: ProviderAuthEntryItem) => void;
+  /** VMs with a stopped login change that only Retry can finish. */
+  stoppedLoginChanges?: ReadonlySet<string>;
+  /** Opens where the VM's copy of this login is removed: Change logins, or the stopped change. */
+  onRemoveFromVm?: (remote: RemoteListItemDto, entry: ProviderAuthEntryItem) => void;
 }) {
   const { entries, entriesLoading, remove, rename, release } = useProviderAuth();
   const [adding, setAdding] = useState<{ provider?: AddLoginProvider } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProviderAuthEntryItem | null>(null);
-  const [releaseTarget, setReleaseTarget] = useState<ProviderAuthEntryItem | null>(null);
+  // The path is fixed when the dialog opens, so a button cannot change under a click.
+  const [releaseTarget, setReleaseTarget] = useState<{
+    entry: ProviderAuthEntryItem;
+    path: ReleasePath;
+  } | null>(null);
 
   const known = new Set<string>(SECTION_ORDER);
   const sections: Array<{
@@ -309,7 +388,14 @@ export function LoginsTab({
                         await rename.mutateAsync({ id: entry.id, label });
                       }}
                       onAssign={(remote) => onAssign?.(remote, entry)}
-                      onRelease={() => setReleaseTarget(entry)}
+                      onRelease={() =>
+                        setReleaseTarget({
+                          entry,
+                          path: onRemoveFromVm
+                            ? releasePathOf(entry, entries, assignTargets, stoppedLoginChanges)
+                            : { kind: 'plain' },
+                        })
+                      }
                       onDelete={() => setDeleteTarget(entry)}
                     />
                   ))}
@@ -342,11 +428,27 @@ export function LoginsTab({
           if (!open) setReleaseTarget(null);
         }}
         onConfirm={() => {
-          if (releaseTarget) release.mutate(releaseTarget.id);
+          if (!releaseTarget) return;
+          const { entry, path } = releaseTarget;
+          if (path.kind === 'plain') release.mutate(entry.id);
+          else onRemoveFromVm?.(path.remote, entry);
         }}
-        title={`Release ${releaseTarget?.label ?? 'this login'}?`}
-        description="The VM's copy will stop being written back to this login. If the VM is online, DevChain pulls its newest login before releasing it."
-        confirmText="Release"
+        title={`Release ${releaseTarget?.entry.label ?? 'this login'}?`}
+        description={
+          releaseTarget && <ReleaseText entry={releaseTarget.entry} path={releaseTarget.path} />
+        }
+        confirmText={RELEASE_BUTTONS[releaseTarget?.path.kind ?? 'plain']}
+        secondaryAction={
+          releaseTarget && releaseTarget.path.kind !== 'plain'
+            ? {
+                text: 'Release here only',
+                onClick: () => {
+                  release.mutate(releaseTarget.entry.id);
+                  setReleaseTarget(null);
+                },
+              }
+            : undefined
+        }
         cancelText="Cancel"
         loading={release.isPending}
         confirmDisabled={releaseTarget === null}

@@ -263,6 +263,28 @@ describe('AddVmDialog', () => {
       expect(onCreate.mock.calls[0][0].providerAuth).toEqual({});
     });
 
+    it('does not preselect a saved copy that its VM can still use', async () => {
+      const login = {
+        kind: 'family' as const,
+        payloadKind: 'files' as const,
+        checkedOutRemoteId: null,
+        createdAt: '',
+        updatedAt: '',
+        lastVerifiedAt: null,
+        lastWritebackAt: null,
+      };
+      const savedFrom = { remoteId: 'r-lab', name: 'vm-lab' };
+      entries = [
+        { ...login, id: 'c1', provider: 'codex', label: 'Copy', savedFrom },
+        { ...login, id: 'c2', provider: 'agy', label: 'Agy copy', savedFrom },
+        { ...login, id: 'f2', provider: 'agy', label: 'Agy login' },
+      ];
+      const onCreate = renderDialog();
+      await toReview();
+      await create();
+      expect(onCreate.mock.calls[0][0].providerAuth).toEqual({ agy: 'reuse:f2' });
+    });
+
     it('lists the chosen logins on Review', async () => {
       const onCreate = renderDialog();
       await userEvent.type(screen.getByLabelText('Name'), 'worker');

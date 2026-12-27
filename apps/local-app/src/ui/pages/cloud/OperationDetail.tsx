@@ -11,6 +11,10 @@ import type {
 } from './lib/remote-vm-contracts';
 import type { TrackLoss } from '@/modules/remotes/operations/track-handoff';
 import type { DetachDetails } from '@/modules/remotes/operations/detach.operation';
+import type { KeptLoginCopy } from '@/modules/provider-auth/provider-auth.dto';
+import type { FinalLoginPullDetails } from '@/modules/remotes/operations/final-login-pull';
+import type { UpdateLoginsDetails } from '@/modules/remotes/operations/update-logins.operation';
+import type { UnsavedLogin } from '@/modules/provider-auth/provider-auth.dto';
 import type { ForceSyncOperationDetails } from '@/modules/remotes/operations/force-sync.operation';
 import { forceSyncCopyBlocksCancel } from '@/modules/remotes/operations/force-sync-cancellation';
 import type { ShareFolderOperationDetails } from '@/modules/remotes/operations/share-folder.operation';
@@ -28,7 +32,6 @@ import {
   shareOperationText,
   projectRecovery,
   stepProgress,
-  type RecoveryAction,
 } from './remote-status';
 import { type StatusTone } from '@/ui/lib/status-tone';
 import { StatusChip } from './StatusChip';
@@ -40,7 +43,8 @@ import {
   readFolderProgress,
 } from './file-sync-display';
 import { HostInstallRetryForm } from './SshCredentialForms';
-import { providerName } from './login-choices';
+import { loginName, noLoginOnVmText, providerName } from './login-choices';
+import { isSharedVmGuardedKind } from '@/modules/remotes/dtos/shared-vm.dto';
 import { VmPorts } from './VmPorts';
 
 type Step = RemoteOperationDto['steps'][number];
@@ -56,7 +60,7 @@ export interface ActivityNames {
 /** What the page does for the buttons of an operation's detail. */
 export interface ActivityActions {
   retry: (operation: RemoteOperationDto, ssh?: SshCredentials) => void;
-  cancel: (operation: RemoteOperationDto) => void;
+  cancel: (operation: RemoteOperationDto, ssh?: SshCredentials) => void;
   reauth: (operation: RemoteOperationDto, providers: string[]) => void;
   openLogin: (generation: ProviderAuthGenerationView) => void;
   disconnectInstead: (operation: RemoteOperationDto) => void;
@@ -311,6 +315,103 @@ function HomeFileCopyNote({
   );
 }
 
+interface FamilyPull {
+  pulled?: boolean;
+  ambiguous?: string[];
+  notStored?: string[];
+  /** Older operations saved only the names. */
+  unsavedLogins?: Array<UnsavedLogin | string>;
+  keptLogins?: Array<{ name: string; reason: 'other-login' | 'no-login' }>;
+  families?: Array<{ provider: string; lastWritebackAt: string | null }>;
+}
+
+/** What the last login save before the delete did; no line when it did not run. */
+function familyPullLines(
+  pull: FamilyPull | undefined,
+  subject: string,
+  vmDeleted: boolean,
+): string[] {
+  if (pull?.pulled === undefined) return [];
+  const notSaved = notSavedLines(pull, vmDeleted);
+  if (pull.pulled)
+    return notSaved.length > 0
+      ? notSaved
+      : ['The logins that DevChain manages were saved from the VM first.'];
+  const lost = [...(pull.ambiguous ?? []), ...(pull.notStored ?? [])].map(providerName);
+  return [
+    lost.length > 0
+      ? `The newest ${lost.join(' and ')} login of the VM was not saved; ${subject} used the last saved copies.`
+      : `The VM could not return its logins, so the newest ones were not saved; ${subject} used the last saved copies.`,
+    ...notSaved,
+  ];
+}
+
+/** A Reset can fail after its delete: a login that was only on the old VM is gone then too. */
+function deletedVm({ state, steps }: RemoteOperationDto): boolean {
+  return state === 'done' || steps.some((step) => step.id === 'destroy' && step.state === 'done');
+}
+
+function notSavedLines(pull: FamilyPull | undefined, vmDeleted: boolean): string[] {
+  const logins = (pull?.unsavedLogins ?? []).map((login) =>
+    loginName(typeof login === 'string' ? login : login.name),
+  );
+  const missing = pull?.keptLogins?.filter(({ reason }) => reason === 'no-login') ?? [];
+  const onlyOnVm = `Not saved, only on the VM: ${logins.join(', ')}.`;
+  return [
+    ...(logins.length === 0 ? [] : [vmDeleted ? lostLoginsText(logins) : onlyOnVm]),
+    ...new Set(missing.map(({ name }) => noLoginOnVmText(name))),
+  ];
+}
+
+function lostLoginsText(names: string[]): string {
+  return `Not saved, and now lost: ${names.join(', ')}.`;
+}
+
+/** What became of the logins that the user saved from the VM, once the operation is over. */
+function savedLoginLines({ state, details }: RemoteOperationDto): string[] {
+  if (state !== 'done' && state !== 'cancelled') return [];
+  const { savedLogins = [], removedLogins = [] } = details as Partial<FinalLoginPullDetails>;
+  const kept = (why: KeptLoginCopy['reason']) => {
+    const logins = savedLogins.filter(({ reason }) => reason === why);
+    return { count: logins.length, names: logins.map(({ name }) => loginName(name)).join(', ') };
+  };
+  const inUse = kept(undefined);
+  const unproven = kept('unproven');
+  const deleteFailed = kept('delete-failed');
+  const saved = (names: string) => `Saved from the VM as a new login: ${names}.`;
+  return [
+    ...(inUse.count > 0
+      ? [
+          `${saved(inUse.names)} ${
+            state === 'done'
+              ? 'To use it, assign it on the Logins tab.'
+              : 'It stays on the Logins tab. If this VM still uses it, do not assign it to another VM.'
+          }`,
+        ]
+      : []),
+    ...(unproven.count > 0
+      ? [
+          `${saved(unproven.names)} ${
+            unproven.count === 1
+              ? 'The saved copy stays on the Logins tab, because DevChain cannot prove that the VM still has this login. Do not assign it to another VM while this VM uses it. Delete it if you do not need it.'
+              : 'The saved copies stay on the Logins tab, because DevChain cannot prove that the VM still has these logins. Do not assign them to another VM while this VM uses them. Delete them if you do not need them.'
+          }`,
+        ]
+      : []),
+    ...(removedLogins.length === 1
+      ? ['The saved copy was removed. The VM still has this login.']
+      : []),
+    ...(removedLogins.length > 1
+      ? ['The saved copies were removed. The VM still has these logins.']
+      : []),
+    ...(deleteFailed.count > 0
+      ? [
+          `DevChain could not remove the saved copy: ${deleteFailed.names}. Delete it on the Logins tab. The VM still has this login.`,
+        ]
+      : []),
+  ];
+}
+
 function FamilyPullLines({
   operation,
   subject,
@@ -318,23 +419,43 @@ function FamilyPullLines({
   operation: RemoteOperationDto;
   subject: string;
 }) {
-  const familyPull = operation.details.familyPull as
-    | { pulled?: boolean; families?: Array<{ provider: string; lastWritebackAt: string | null }> }
-    | undefined;
+  const familyPull = operation.details.familyPull as FamilyPull | undefined;
+  // Two logins of one provider can give the same line.
+  const lines = new Set([
+    ...familyPullLines(familyPull, subject, deletedVm(operation)),
+    ...(familyPull?.families ?? []).map(
+      ({ provider, lastWritebackAt }) =>
+        `${providerName(provider)} login last saved ${lastWritebackAt ?? 'at an unknown time'}.`,
+    ),
+  ]);
   return (
     <>
-      {familyPull?.pulled === false ? (
-        <p>The VM could not return its logins; {subject} used the last saved copies.</p>
-      ) : (
-        <p>The logins were saved from the VM first.</p>
-      )}
-      {familyPull?.families?.map((family) => (
-        <p key={`${family.provider}:${family.lastWritebackAt ?? 'never'}`}>
-          {providerName(family.provider)} login last saved{' '}
-          {family.lastWritebackAt ?? 'at an unknown time'}.
-        </p>
+      {[...lines].map((line) => (
+        <p key={line}>{line}</p>
       ))}
     </>
+  );
+}
+
+function PhonesNote({ details }: { details: RemoteOperationDto['details'] }) {
+  if (details.phonesKept === 'unreadable') {
+    return (
+      <Note label="Phones not saved" title="Phones not saved">
+        <p>
+          DevChain could not read the phones of the old VM. Phones that you un-paired on its page
+          can connect to the new VM again. Check Paired devices of this VM.
+        </p>
+      </Note>
+    );
+  }
+  if (details.phonesKept !== 'saved' || details.phonesNotReadAgain !== true) return null;
+  return (
+    <Note label="Phones not read again" title="Phones not read again">
+      <p>
+        The VM did not answer before it was deleted. If you un-paired a phone on its page after the
+        reset started, this phone can connect to the new VM again. Check Paired devices of this VM.
+      </p>
+    </Note>
   );
 }
 
@@ -372,6 +493,15 @@ function OperationNotes({
   names: ActivityNames;
 }) {
   const { details, state, kind } = operation;
+  const lostLogins = (details as Partial<UpdateLoginsDetails>).lostLogins ?? [];
+  // The save of Change logins is about its start; only the steps that end a login name a loss.
+  const notSaved =
+    kind === 'update_logins'
+      ? lostLogins.length > 0
+        ? [lostLoginsText(lostLogins.map(loginName))]
+        : []
+      : notSavedLines(details.familyPull as FamilyPull | undefined, deletedVm(operation));
+  const savedLogins = savedLoginLines(operation);
   const loss = !Array.isArray(details.forcedLoss)
     ? (details.forcedLoss as
         | (TrackLoss & {
@@ -468,6 +598,11 @@ function OperationNotes({
           }
           enabled={details.claimed === true && state !== 'cancelled'}
         />
+      )}
+      {typeof details.signInWarning === 'string' && (
+        <Note label="Sign-ins made on the VM" title="Sign-ins made on the VM">
+          <p className="text-muted-foreground">{details.signInWarning}</p>
+        </Note>
       )}
       {kind === 'force_sync' && (forceSource === 'home' || forceSource === 'vm') && (
         <Note label="Force sync files" title="Force sync files">
@@ -583,6 +718,11 @@ function OperationNotes({
               {warning}
             </p>
           ))}
+        </Note>
+      )}
+      {typeof details.versionNote === 'string' && (
+        <Note label="DevChain version" title="The VM runs another DevChain version">
+          <p className="text-muted-foreground">{details.versionNote}</p>
         </Note>
       )}
       {dockerUserWarning && (
@@ -718,6 +858,33 @@ function OperationNotes({
           <p className="text-muted-foreground">{dockerStopSkipped}</p>
         </Note>
       )}
+      {state === 'done' &&
+        (kind === 'update_logins' || (isSharedVmGuardedKind(kind) && details.force !== true)) &&
+        notSaved.length > 0 && (
+          <Note label="Logins not saved" title="Logins not saved">
+            {notSaved.map((line) => (
+              <p key={line}>{line}</p>
+            ))}
+          </Note>
+        )}
+      {savedLogins.length > 0 && (
+        <Note label="Saved logins" title="Saved logins">
+          {savedLogins.map((line) => (
+            <p key={line}>{line}</p>
+          ))}
+        </Note>
+      )}
+      {isSharedVmGuardedKind(kind) &&
+        details.loginsNotReadAgain === true &&
+        deletedVm(operation) && (
+          <Note label="Logins not read again" title="Logins not read again">
+            <p>
+              The VM did not answer before it was deleted, so DevChain could not read its logins
+              again. A login that was made there after the last read is lost.
+            </p>
+          </Note>
+        )}
+      {kind === 'reset_vm' && deletedVm(operation) && <PhonesNote details={details} />}
       {kind === 'reset_vm' && details.force === true && (
         <Note label="Forced reset loss note" title="Forced reset">
           <FamilyPullLines operation={operation} subject="the reset" />
@@ -751,58 +918,6 @@ function OperationNotes({
   );
 }
 
-/** Kinds a running operation may still be cancelled in. */
-function runningCancelAllowed(operation: RemoteOperationDto): boolean {
-  // A started force copy is refused earlier, in cancelAllowed.
-  if (
-    ['install_host', 'create_vm', 'update_logins', 'force_sync', 'disconnect_all'].includes(
-      operation.kind,
-    )
-  )
-    return true;
-  // Mirrors the server rule in AttachOperation.assertCancellable: once the VM
-  // owns the project, the project must be disconnected, not cancelled.
-  if (operation.kind === 'attach')
-    return !operation.steps.some((step) => step.id === 'bind_remote' && step.state !== 'pending');
-  if (operation.kind === 'share_folder') return !shareCopied(operation);
-  return (
-    operation.kind === 'destroy_vm' &&
-    !operation.steps.some(
-      (step) => step.id === 'destroy' && (step.state === 'running' || step.state === 'done'),
-    )
-  );
-}
-
-/** Mirrors the server's `stepStarted` for the DTO, whose `startedAt` may be absent. */
-function stepStarted(operation: RemoteOperationDto, stepId: string): boolean {
-  return operation.steps.some(
-    (step) =>
-      step.id === stepId &&
-      (step.startedAt != null || (step.state !== 'pending' && step.state !== 'skipped')),
-  );
-}
-
-/**
- * Mirrors ShareFolderOperation.assertCancellable: a running share stops accepting Cancel at the
- * end of the copy (applied in runningCancelAllowed); a failed share always accepts it.
- */
-function shareCopied(operation: RemoteOperationDto): boolean {
-  return (
-    operation.steps.some((step) => step.id === 'copy' && step.state === 'done') ||
-    stepStarted(operation, 'sync')
-  );
-}
-
-/** A failed operation offers Cancel unless its recovery leaves Cancel out. */
-function cancelAllowed(operation: RemoteOperationDto, recovery: RecoveryAction[] | null): boolean {
-  // No server code runs a Git switch any more; its row is history.
-  if (operation.kind === 'git_owner') return false;
-  if (operation.kind === 'force_sync' && forceSyncCopyBlocksCancel(operation)) return false;
-  if (operation.state === 'failed') return recovery ? recovery.includes('cancel') : true;
-  if (operation.state === 'running') return runningCancelAllowed(operation);
-  return false;
-}
-
 const PROGRESS_FILL: Partial<Record<RemoteOperationDto['state'], string>> = {
   failed: 'bg-destructive',
   done: 'bg-status-ok',
@@ -833,14 +948,18 @@ export function OperationDetail({
   const { current, total } = stepProgress(operation);
   const doneSteps = operation.steps.filter((step) => step.state === 'done').length;
   const failedStep = operation.steps.find((step) => step.state === 'failed');
+  const cancelError = details.cancelError as { code?: string | null } | undefined;
+  const failedInstall = operation.kind === 'install_host' && state === 'failed';
+  // The last Cancel needs SSH access, so the form can also end the installation.
+  const sshCancel = failedInstall && isHostInstallRetryFormCode(cancelError?.code);
   const sshRetry =
-    operation.kind === 'install_host' &&
-    state === 'failed' &&
-    operation.steps.some((step) => isHostInstallRetryFormCode(step.error?.code));
+    sshCancel ||
+    (failedInstall && operation.steps.some((step) => isHostInstallRetryFormCode(step.error?.code)));
   const recovery = projectRecovery(operation);
   const canRetry =
     !ownedByParent && state === 'failed' && !sshRetry && operation.kind !== 'git_owner';
-  const canCancel = !ownedByParent && cancelAllowed(operation, recovery);
+  const canCancel = operation.cancellable === true;
+  const formCancels = sshCancel && canCancel;
   const reauth =
     state === 'failed' && Array.isArray(details.reauth) ? (details.reauth as string[]) : [];
   const generations =
@@ -939,6 +1058,7 @@ export function OperationDetail({
         <HostInstallRetryForm
           pending={pending}
           onRetry={(ssh) => actions.retry(operation, ssh)}
+          onCancel={formCancels ? (ssh) => actions.cancel(operation, ssh) : undefined}
           initialKeyName={typeof details.sshKeyName === 'string' ? details.sshKeyName : undefined}
         />
       )}
@@ -1002,7 +1122,7 @@ export function OperationDetail({
             Force disconnect
           </Button>
         )}
-        {canCancel && (
+        {canCancel && !formCancels && (
           <Button size="sm" variant="outline" {...press('cancel', () => actions.cancel(operation))}>
             Cancel
           </Button>

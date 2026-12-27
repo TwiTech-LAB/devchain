@@ -15,6 +15,7 @@ import { ValidationError } from '../../../common/errors/error-types';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 import { mockReplaceStorage } from '../testing/mock-replace-storage';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 jest.mock('../../../common/logging/logger', () => ({
   createLogger: () => ({ info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() }),
@@ -87,6 +88,7 @@ describe('ProjectsService.setupPreview', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        ProjectChangeJournal,
         { provide: WorktreesService, useValue: {} },
         { provide: SessionRemovalService, useValue: {} },
         { provide: STORAGE_SERVICE, useValue: storage },
@@ -225,6 +227,7 @@ describe('ProjectsService — selectedProviderNames validation', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        ProjectChangeJournal,
         { provide: WorktreesService, useValue: {} },
         { provide: SessionRemovalService, useValue: {} },
         { provide: STORAGE_SERVICE, useValue: mockReplaceStorage(storage) },

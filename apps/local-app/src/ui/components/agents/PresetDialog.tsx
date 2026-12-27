@@ -32,7 +32,11 @@ import {
 import { useToast } from '@/ui/hooks/use-toast';
 import { Loader2, Save, AlertCircle, Pencil } from 'lucide-react';
 import type { Preset, PresetAgentConfig } from '@/ui/lib/preset-types';
-import { providerModelQueryKeys } from '@/ui/lib/provider-model-query-keys';
+import {
+  MODEL_LIST_FAILED_MESSAGE,
+  providerModelQueries,
+  type ProviderModelOption,
+} from '@/ui/lib/provider-models';
 import { shortModelName } from '@/ui/lib/model-utils';
 import type { FetchFn } from '@/ui/lib/api-transport';
 import { useAmbientBackend, useFetchFactory } from '@/ui/hooks/useFetchFactory';
@@ -64,48 +68,12 @@ interface PresetDialogProps {
 type CreatePresetResponse = Preset;
 type UpdatePresetResponse = Preset;
 
-interface ProviderModelOption {
-  id: string;
-  name: string;
-}
-
 const DEFAULT_MODEL_OVERRIDE = '__default_model_override__';
 const DEFAULT_EFFORT_OVERRIDE = '__default_effort_override__';
 
 /** The label of a "no override" item: it names the value of the selected option, when it has one. */
 function defaultLabel(optionValue: string | null | undefined): string {
   return optionValue ? `Default (${optionValue})` : 'Default';
-}
-
-function parseProviderModels(payload: unknown, providerId: string): ProviderModelOption[] {
-  if (!Array.isArray(payload)) {
-    return [];
-  }
-
-  return payload
-    .map((rawModel, index) => {
-      if (
-        !rawModel ||
-        typeof rawModel !== 'object' ||
-        Array.isArray(rawModel) ||
-        typeof (rawModel as { name?: unknown }).name !== 'string'
-      ) {
-        return null;
-      }
-
-      const model = rawModel as { id?: unknown; name: string };
-      const name = model.name.trim();
-      if (!name) {
-        return null;
-      }
-
-      const id =
-        typeof model.id === 'string' && model.id.trim().length > 0
-          ? model.id
-          : `${providerId}:${name}:${index}`;
-      return { id, name };
-    })
-    .filter((model): model is ProviderModelOption => Boolean(model));
 }
 
 async function createPreset(
@@ -233,31 +201,24 @@ export function PresetDialog({
     return Array.from(providerIds).sort();
   }, [agentsWithProfiles, configsMap, selectedAgentConfigs]);
 
-  const providerModelQueries = useQueries({
+  const providerModelQueryResults = useQueries({
     queries: selectedProviderIds.map((providerId) => ({
-      queryKey: providerModelQueryKeys.main(providerId, backend),
-      queryFn: async () => {
-        const res = await fetchFn(`/api/providers/${providerId}/models`);
-        if (!res.ok) {
-          return [] as ProviderModelOption[];
-        }
-
-        const payload = (await res.json().catch(() => [])) as unknown;
-        return parseProviderModels(payload, providerId);
-      },
+      ...providerModelQueries.list(fetchFn, providerId, backend),
       staleTime: 5 * 60 * 1000,
+      retry: false,
       enabled: open,
     })),
   });
+  const modelListFailed = providerModelQueryResults.some((query) => query.isError);
 
   const providerModelsByProviderId = useMemo(() => {
     const map = new Map<string, ProviderModelOption[]>();
     selectedProviderIds.forEach((providerId, index) => {
-      const query = providerModelQueries[index];
-      map.set(providerId, Array.isArray(query?.data) ? query.data : []);
+      const query = providerModelQueryResults[index];
+      map.set(providerId, query?.data ?? []);
     });
     return map;
-  }, [providerModelQueries, selectedProviderIds]);
+  }, [providerModelQueryResults, selectedProviderIds]);
 
   const providerEffortResults = useQueries({
     queries: selectedProviderIds.map((providerId) => ({
@@ -707,6 +668,11 @@ export function PresetDialog({
             <p className="text-xs text-muted-foreground">
               Check agents to include them, then select a provider configuration for each
             </p>
+            {modelListFailed && (
+              <p className="text-xs text-destructive" role="status">
+                {MODEL_LIST_FAILED_MESSAGE}
+              </p>
+            )}
           </div>
           <PresetTeamConfigsSection editor={teamEditor} disabled={isSaving} />
         </div>

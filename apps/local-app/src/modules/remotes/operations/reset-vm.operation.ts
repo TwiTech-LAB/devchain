@@ -13,8 +13,24 @@ import { VmProvidersService } from '../../vm-providers/vm-providers.service';
 import { AttachOperation } from './attach.operation';
 import { CreateVmOperation, type CreateVmDetails } from './create-vm.operation';
 import { DetachOperation, type DetachDetails } from './detach.operation';
+import {
+  assertLoginsSaved,
+  assertUnreadVmStopped,
+  loginCopies,
+  removeSavedLogins,
+  vmAnswered,
+  type FinalLoginPullDetails,
+} from './final-login-pull';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
-import { confirmedVmGone, confirmedVmIdle, destroyGuardedVm } from './guarded-vm-destroy';
+import {
+  confirmedVmGone,
+  confirmedVmIdle,
+  destroyGuardedVm,
+  olderAttemptDetails,
+  settleEarlierRequest,
+  type VmDestroyRecordDetails,
+} from './guarded-vm-destroy';
+import { RemotePhoneListService } from '../services/remote-phone-list.service';
 import { MIN_VM_MEMORY_MIB } from './vm-operations.dto';
 import {
   RemoteSharedVmService,
@@ -22,6 +38,7 @@ import {
   type SharedVmOperationDetails,
 } from '../services/remote-shared-vm.service';
 import {
+  stepRunning,
   stepStarted,
   type RemoteOperationDefinition,
   type RemoteOperationStepDefinition,
@@ -30,17 +47,26 @@ import {
   withStepPrefix,
 } from './remote-operation.types';
 
-export interface ResetVmDetails extends CreateVmDetails, SharedVmOperationDetails {
+const NO_ANSWER =
+  'The remote did not answer the final provider login pull; choose forced reset to use the last stored logins.';
+
+export interface ResetVmDetails
+  extends CreateVmDetails,
+    SharedVmOperationDetails,
+    FinalLoginPullDetails,
+    VmDestroyRecordDetails {
   oldIdentity: string;
   projectIds: string[];
-  force: boolean;
   laneWarnings?: Array<{ projectId: string; warning: string }>;
   lanesFrozen?: string[];
-  familyPull?: PullFamiliesResult;
   oldVmid?: number;
   oldDestroyAttempted?: boolean;
   detachDetails?: Record<string, DetachDetails>;
   attachDetails?: Record<string, Record<string, unknown>>;
+  /** Whether Home saved the phones and un-pairs of the old VM. An older operation has no value. */
+  phonesKept?: 'saved' | 'unreadable';
+  /** They were saved, but the last read before the delete failed. */
+  phonesNotReadAgain?: true;
   forcedLoss?: Array<{
     projectId: string;
     detach: DetachDetails['forcedLoss'];
@@ -63,6 +89,7 @@ export class ResetVmOperation implements RemoteOperationDefinition {
     private readonly inventory: DockerImportInventoryStore,
     private readonly worktrees: RemoteWorktreeGuard,
     private readonly sharedVm: RemoteSharedVmService,
+    private readonly phoneList: RemotePhoneListService,
     @Optional() private readonly sharedFolders?: SharedFoldersLifecycle,
   ) {}
 
@@ -72,7 +99,7 @@ export class ResetVmOperation implements RemoteOperationDefinition {
       { id: 'preflight', label: 'Check the VM', run: (c) => this.preflight(c) },
       {
         id: 'pull_families',
-        label: 'Save the logins from the VM',
+        label: 'Save the logins that DevChain manages',
         run: (c) => this.pullFamilies(c),
       },
       ...details.projectIds.flatMap((projectId) =>
@@ -87,7 +114,13 @@ export class ResetVmOperation implements RemoteOperationDefinition {
         run: (c) => this.recordLoss(c),
       },
       notifyForcedStep(() => this.sharedVm),
-      { id: 'destroy', label: 'Destroy the old VM', run: (c) => this.destroy(c) },
+      {
+        id: 'destroy',
+        label: 'Destroy the old VM',
+        detailsBeforeStart: (operation) =>
+          olderAttemptDetails(operation) as Record<string, unknown>,
+        run: (c) => this.destroy(c),
+      },
       ...prefixSteps(this.create.steps, 'create_'),
       ...details.projectIds.flatMap((projectId) =>
         this.attach.steps.map((step) => this.projectStep('attach', projectId, step, false)),
@@ -100,7 +133,7 @@ export class ResetVmOperation implements RemoteOperationDefinition {
           // Nested Disconnects may already be done when destruction is retried.
           if (step.id === 'destroy' && (run.details as unknown as ResetVmDetails).force)
             await this.protectLanes(run);
-          await step.run(run);
+          return await step.run(run);
         } catch (error) {
           await this.thawLanes({ ...run.operation, details: run.details }, run.progress);
           throw error;
@@ -115,7 +148,8 @@ export class ResetVmOperation implements RemoteOperationDefinition {
         (step) =>
           step.id.startsWith('detach:') && step.state !== 'pending' && step.state !== 'skipped',
       ) ||
-      stepStarted(operation, 'destroy')
+      (operation.details as unknown as ResetVmDetails).oldDestroyAttempted === true ||
+      stepRunning(operation, 'destroy')
     ) {
       throw new ConflictError(
         'Reset has begun moving projects or destroying the VM; retry it instead.',
@@ -146,8 +180,10 @@ export class ResetVmOperation implements RemoteOperationDefinition {
     return from ? `create_${from}` : null;
   }
   reconcileRetry(operation: RemoteOperation): Pick<RemoteOperation, 'steps' | 'details'> | null {
-    const reset = operation.details as unknown as ResetVmDetails;
-    if (!reset.force) return null;
+    const older = olderAttemptDetails(operation);
+    const reset = { ...operation.details, ...older } as unknown as ResetVmDetails;
+    if (!reset.force)
+      return older ? { steps: operation.steps, details: { ...operation.details, ...older } } : null;
     const definitions = new Map(this.stepsFor(operation.details).map((step) => [step.id, step]));
     const detachDetails = { ...reset.detachDetails };
     for (const [projectId, nested] of Object.entries(detachDetails)) {
@@ -161,7 +197,11 @@ export class ResetVmOperation implements RemoteOperationDefinition {
       }
     }
     return {
-      details: { ...operation.details, ...(reset.detachDetails && { detachDetails }) },
+      details: {
+        ...operation.details,
+        ...older,
+        ...(reset.detachDetails && { detachDetails }),
+      },
       steps: operation.steps.map((step) =>
         (step.state === 'pending' || step.state === 'failed') &&
         definitions.get(step.id)?.skip?.(operation.details)
@@ -170,12 +210,16 @@ export class ResetVmOperation implements RemoteOperationDefinition {
       ),
     };
   }
-  async rollback(operation: RemoteOperation): Promise<void> {
+  async rollback(operation: RemoteOperation): Promise<Record<string, unknown> | void> {
+    // The delete can start after the Cancel was accepted, and the Cancel then waits for the step.
+    this.assertCancellable(operation);
+    if (stepStarted(operation, 'destroy')) await this.sharedVm.clearFence(operation);
     try {
       await this.create.rollbackNewVm(createOperation(operation));
     } finally {
       await this.thawLanes(operation);
     }
+    return removeSavedLogins(this.writeback, operation);
   }
 
   private async preflight(run: RemoteOperationStepRun): Promise<void> {
@@ -236,13 +280,33 @@ export class ResetVmOperation implements RemoteOperationDefinition {
     }
   }
 
-  private async pullFamilies({ operation, details }: RemoteOperationStepRun): Promise<void> {
+  private async pullFamilies(run: RemoteOperationStepRun, canCancel = true): Promise<void> {
+    const { operation, details } = run;
     const reset = details as unknown as ResetVmDetails;
-    reset.familyPull = await this.writeback.pullFamiliesNow(operation.remoteId);
-    if (!reset.familyPull.pulled && !reset.force) {
-      throw new RemoteOperationStepRefusedError(
-        'REMOTE_OFFLINE',
-        'The remote did not answer the final provider login pull; choose forced reset to use the last stored logins.',
+    const attempted = reset.oldDestroyAttempted === true;
+    const phones = await this.phoneList.keepBeforeReset(operation.remoteId);
+    delete reset.phonesNotReadAgain;
+    if (phones === 'unreadable' && reset.phonesKept === 'saved') reset.phonesNotReadAgain = true;
+    else reset.phonesKept = phones;
+    const pull = await this.writeback.pullFamiliesNow(
+      operation.remoteId,
+      operation.id,
+      loginCopies(run),
+    );
+    if (attempted && !vmAnswered(pull)) {
+      await assertUnreadVmStopped(reset, NO_ANSWER, async () =>
+        (await this.providers.forConnection(reset.connectionId)).getPowerState(reset.oldIdentity),
+      );
+      return;
+    }
+    reset.familyPull = pull;
+    delete reset.loginsNotReadAgain;
+    if (!reset.force) {
+      assertLoginsSaved(
+        reset.familyPull,
+        reset.confirmedUnsavedLogins,
+        canCancel && !attempted,
+        NO_ANSWER,
       );
     }
   }
@@ -255,24 +319,39 @@ export class ResetVmOperation implements RemoteOperationDefinition {
     });
   }
 
-  private async destroy({ operation, details }: RemoteOperationStepRun): Promise<void> {
+  private async destroy(run: RemoteOperationStepRun): Promise<void> {
+    const { operation, details } = run;
     const reset = details as unknown as ResetVmDetails;
+    const attempt = {
+      storage: this.storage,
+      providers: this.providers,
+      operation,
+      details,
+      connectionId: reset.connectionId,
+      attemptKey: 'oldDestroyAttempted',
+      currentVmid: async () =>
+        reset.oldVmid ??
+        (await this.providers.forConnection(reset.connectionId)).assertOwnedVmIdentity(
+          reset.oldIdentity,
+        ),
+    };
     await this.sharedVm.fencedDestroy({
       operation,
       details: reset,
       previouslyAttempted: reset.oldDestroyAttempted,
-      confirmedGone: () => confirmedVmGone(this.providers, reset.connectionId, reset.oldIdentity),
+      attempted: () => reset.oldDestroyAttempted === true,
+      confirmedGone: () =>
+        confirmedVmGone(this.providers, reset.connectionId, reset.oldIdentity, reset.oldVmid),
       confirmedIdle: () => confirmedVmIdle(this.providers, reset.connectionId, reset.oldVmid),
-      destroy: () =>
+      settleEarlier: () => settleEarlierRequest(attempt),
+      destroy: (vmGone) =>
         destroyGuardedVm({
-          storage: this.storage,
-          providers: this.providers,
-          operation,
-          details,
-          connectionId: reset.connectionId,
+          ...attempt,
           vmIdentity: reset.oldIdentity,
           vmidKey: 'oldVmid',
-          attemptKey: 'oldDestroyAttempted',
+          vmGone,
+          // The VM can get a new login until here. A Disconnect of a project ended the Cancel.
+          beforeRequest: () => this.pullFamilies(run, reset.projectIds.length === 0),
         }),
     });
     // The protected process no longer exists; never thaw a replacement VM at the same address.
@@ -282,6 +361,7 @@ export class ResetVmOperation implements RemoteOperationDefinition {
     await this.storage.updateRemoteBaseUrl(operation.remoteId, null);
     await this.storage.updateRemoteVmIdentity(operation.remoteId, null);
     await this.storage.updateRemoteTlsCertificate(operation.remoteId, null);
+    this.phoneList.forgetVersion(operation.remoteId);
   }
 
   private projectStep(
@@ -307,7 +387,7 @@ export class ResetVmOperation implements RemoteOperationDefinition {
           projectId,
           details: nested,
         };
-        await step.run({
+        return step.run({
           operation: synthetic,
           details: nested,
           progress: (patch, options) => {

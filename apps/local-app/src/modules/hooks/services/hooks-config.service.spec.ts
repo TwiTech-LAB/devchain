@@ -19,8 +19,8 @@ describe('HooksConfigService', () => {
   let tempDir: string;
 
   beforeEach(async () => {
-    service = new HooksConfigService();
     tempDir = await mkdtemp(join(tmpdir(), 'hooks-config-test-'));
+    service = new HooksConfigService(join(tempDir, 'data', 'claude-hooks'));
   });
 
   afterEach(async () => {
@@ -232,12 +232,14 @@ describe('HooksConfigService', () => {
       const settings = JSON.parse(
         await readFile(join(tempDir, '.claude', 'settings.local.json'), 'utf-8'),
       );
-      // Should still have exactly one DevChain hook group per event, not two
+      // One group per event and matcher.
       expect(settings.hooks.SessionStart).toHaveLength(1);
       expect(settings.hooks.UserPromptSubmit).toHaveLength(1);
       expect(settings.hooks.Stop).toHaveLength(1);
       expect(settings.hooks.PreToolUse).toHaveLength(1);
       expect(settings.hooks.PostToolUse).toHaveLength(1);
+      expect(settings.hooks.PermissionRequest).toHaveLength(2);
+      expect(settings.hooks.SubagentStop).toHaveLength(1);
     });
 
     it('keeps user turn hooks and updates its own turn hook in place', async () => {
@@ -254,6 +256,9 @@ describe('HooksConfigService', () => {
               { hooks: [{ type: 'command', command: relayCmd, timeout: 10 }] },
             ],
             UserPromptSubmit: [{ hooks: [{ type: 'command', command: '/user/lint-prompt.sh' }] }],
+            PermissionRequest: [
+              { matcher: 'Bash', hooks: [{ type: 'command', command: '/user/allow.sh' }] },
+            ],
           },
         }),
       );
@@ -272,6 +277,20 @@ describe('HooksConfigService', () => {
         { hooks: [{ type: 'command', command: '/user/lint-prompt.sh' }] },
         { hooks: [{ type: 'command', command: relayCmd, timeout: 2 }] },
       ]);
+      expect(settings.hooks.PermissionRequest).toEqual([
+        { matcher: 'Bash', hooks: [{ type: 'command', command: '/user/allow.sh' }] },
+        { hooks: [{ type: 'command', command: relayCmd, timeout: 2 }] },
+        {
+          matcher: 'AskUserQuestion',
+          hooks: [
+            {
+              type: 'command',
+              command: `"${join(tempDir, 'data', 'claude-hooks', 'devchain-question-answer.sh')}"`,
+              timeout: 86400,
+            },
+          ],
+        },
+      ]);
     });
 
     it('fresh-install settings.local.json is byte-stable and Copilot-schema-free (Claude golden)', async () => {
@@ -286,7 +305,7 @@ describe('HooksConfigService', () => {
 
       const relayCmd = `"${join(tempDir, '.claude', 'hooks', 'devchain-relay.sh')}"`;
       const expectDevchainEntry = (group: string, matcher?: string, timeout = 10) => {
-        expect(settings.hooks[group]).toHaveLength(1);
+        expect(settings.hooks[group]).toHaveLength(group === 'PermissionRequest' ? 2 : 1);
         const groupEntry = settings.hooks[group][0];
         if (matcher !== undefined) {
           expect(groupEntry.matcher).toBe(matcher);
@@ -306,12 +325,16 @@ describe('HooksConfigService', () => {
       expectDevchainEntry('Stop', undefined, 2);
       expectDevchainEntry('PreToolUse', 'AskUserQuestion');
       expectDevchainEntry('PostToolUse', 'AskUserQuestion');
+      expectDevchainEntry('PermissionRequest', undefined, 2);
+      expectDevchainEntry('SubagentStop', undefined, 2);
       // Exactly the Claude event groups — no Copilot-only keys.
       expect(Object.keys(settings.hooks).sort()).toEqual([
+        'PermissionRequest',
         'PostToolUse',
         'PreToolUse',
         'SessionStart',
         'Stop',
+        'SubagentStop',
         'UserPromptSubmit',
       ]);
     });
@@ -340,25 +363,6 @@ describe('HooksConfigService', () => {
       const refreshed = await readFile(scriptPath, 'utf-8');
       expect(refreshed).toContain('DEVCHAIN_HOOK_PROVIDER');
       expect(refreshed).toContain('hook_event_name');
-    });
-
-    it('should generate a relay script that forwards tool fields', async () => {
-      await service.ensureHooksConfig(tempDir);
-      const script = await readFile(
-        join(tempDir, '.claude', 'hooks', 'devchain-relay.sh'),
-        'utf-8',
-      );
-
-      // tool_name / tool_use_id forwarded
-      expect(script).toContain('.tool_name');
-      expect(script).toContain('.tool_use_id');
-      // tool_input forwarded as an OBJECT (--argjson, not --arg → never stringified)
-      expect(script).toContain('--argjson toolInput');
-      expect(script).toContain('.tool_input');
-      // tool_response forwarded + size-capped
-      expect(script).toContain('--argjson toolResponse');
-      expect(script).toContain('.tool_response');
-      expect(script).toContain('truncated: true');
     });
   });
 
@@ -389,7 +393,7 @@ describe('HooksConfigService', () => {
         fakeNsDate = false,
         sessionStartSource,
       }: { curlDelaySec?: number; fakeNsDate?: boolean; sessionStartSource?: 'fork' } = {},
-    ): Promise<{ payload: Record<string, unknown>; elapsedMs: number } | null> {
+    ): Promise<{ payload: Record<string, unknown>; elapsedMs: number; output: string } | null> {
       if (!toolsAvailable) return null;
 
       const scriptPath = join(tempDir, '.claude', 'hooks', 'devchain-relay.sh');
@@ -403,6 +407,7 @@ while [ $# -gt 0 ]; do
   if [ "$1" = "-d" ]; then shift; out="$1"; fi
   shift
 done
+if [[ "$out" = "@-" ]]; then out="$(cat)"; fi
 printf '%s' "$out" > "${captureFile}.tmp" && mv "${captureFile}.tmp" "${captureFile}"
 sleep ${curlDelaySec}
 exit 0
@@ -424,7 +429,8 @@ esac
       }
 
       const startedAt = Date.now();
-      execFileSync('bash', [scriptPath], {
+      const output = execFileSync('bash', [scriptPath], {
+        encoding: 'utf8',
         input: JSON.stringify(hookJson),
         env: {
           ...process.env,
@@ -444,7 +450,7 @@ esac
       for (let attempt = 0; attempt < 200; attempt++) {
         try {
           const raw = await readFile(captureFile, 'utf8');
-          return { payload: JSON.parse(raw) as Record<string, unknown>, elapsedMs };
+          return { payload: JSON.parse(raw) as Record<string, unknown>, elapsedMs, output };
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
           await new Promise((resolve) => setTimeout(resolve, 10));
@@ -519,6 +525,22 @@ esac
       expect(HookEventSchema.safeParse(payload).success).toBe(true);
     });
 
+    it('sends only the answers from a large AskUserQuestion result', async () => {
+      await service.ensureHooksConfig(tempDir);
+      const answers = { Question: 'ü'.repeat(24000) };
+      const payload = await runRelay({
+        hook_event_name: 'PostToolUse',
+        session_id: 'claude-session-1',
+        tool_name: 'AskUserQuestion',
+        tool_use_id: 'ask',
+        tool_input: {},
+        tool_response: { answers, questions: ['PRIVATE'], other: 'PRIVATE' },
+      });
+      if (!payload) return;
+      expect(payload.toolResponse).toEqual({ answers });
+      expect(HookEventSchema.safeParse(payload).success).toBe(true);
+    });
+
     it('omits tool fields and stamps the hook time for a SessionStart hook', async () => {
       await service.ensureHooksConfig(tempDir);
 
@@ -550,6 +572,10 @@ esac
             session_id: 'claude-session-1',
             transcript_path: '/tmp/transcript.jsonl',
             prompt: 'Refactor the parser',
+            background_tasks: [
+              { id: 'worker', type: 'shell', command: 'SECRET', description: 'SECRET' },
+            ],
+            session_crons: [{ id: 'SECRET' }],
           },
           { curlDelaySec: 2 },
         );
@@ -563,10 +589,79 @@ esac
           sessionId: '33333333-3333-3333-3333-333333333333',
         });
         expect(result.payload).not.toHaveProperty('prompt');
+        expect(result.payload.backgroundTasks).toEqual(
+          hookEventName === 'Stop' ? [{ id: 'worker', type: 'shell' }] : undefined,
+        );
+        expect(JSON.stringify(result.payload)).not.toContain('SECRET');
         expect(Math.abs((result.payload.firedAtMs as number) - Date.now())).toBeLessThan(60_000);
         expect(HookEventSchema.safeParse(result.payload).success).toBe(true);
       },
     );
+
+    it.each([
+      ['a sub-agent', { agent_id: 'sub-1', agent_type: 'Explore' }],
+      ['the main agent', {}],
+    ])(
+      'reports a permission request of %s without the tool call and without a decision',
+      async (_name, agent) => {
+        await service.ensureHooksConfig(tempDir);
+        const result = await runRelayTimed(
+          {
+            hook_event_name: 'PermissionRequest',
+            session_id: 'claude-session-1',
+            transcript_path: '/home/SECRET/transcript.jsonl',
+            permission_mode: 'default',
+            ...agent,
+            tool_name: 'Write',
+            tool_use_id: 'SECRET-id',
+            // Longer than one argument of a program can be.
+            tool_input: { command: 'curl -H SECRET', content: 'SECRET'.repeat(50_000) },
+            tool_response: 'SECRET',
+            permission_suggestions: [{ rule: 'SECRET' }],
+          },
+          { curlDelaySec: 2 },
+        );
+        if (result === null) return;
+
+        expect(result.elapsedMs).toBeLessThan(1000);
+        expect(result.output).toBe('');
+        expect(result.payload).toEqual({
+          hookEventName: 'PermissionRequest',
+          claudeSessionId: 'claude-session-1',
+          tmuxSessionName: 'devchain-test',
+          projectId: '11111111-1111-1111-1111-111111111111',
+          agentId: '22222222-2222-2222-2222-222222222222',
+          sessionId: '33333333-3333-3333-3333-333333333333',
+          toolName: 'Write',
+          firedAtMs: expect.any(Number),
+          ...('agent_id' in agent && { subagentId: 'sub-1', subagentType: 'Explore' }),
+        });
+        expect(HookEventSchema.safeParse(result.payload).success).toBe(true);
+      },
+    );
+
+    it('reports the stop of a sub-agent without its last message', async () => {
+      await service.ensureHooksConfig(tempDir);
+      const result = await runRelayTimed({
+        hook_event_name: 'SubagentStop',
+        session_id: 'claude-session-1',
+        agent_id: 'sub-1',
+        agent_type: 'Explore',
+        agent_transcript_path: '/home/SECRET',
+        last_assistant_message: 'SECRET',
+      });
+      if (result === null) return;
+
+      expect(result.output).toBe('');
+      expect(result.payload).toMatchObject({
+        hookEventName: 'SubagentStop',
+        subagentId: 'sub-1',
+        subagentType: 'Explore',
+        firedAtMs: expect.any(Number),
+      });
+      expect(JSON.stringify(result.payload)).not.toContain('SECRET');
+      expect(HookEventSchema.safeParse(result.payload).success).toBe(true);
+    });
 
     it.each(['UserPromptSubmit', 'Stop'])(
       'posts a %s with a valid hook time even when date emits untruncated nanoseconds for %3N',

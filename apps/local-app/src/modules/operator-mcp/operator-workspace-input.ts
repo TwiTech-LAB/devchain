@@ -98,12 +98,20 @@ export function resolveOperatorInput(
       // External edit sessions are scoped to a provider connection, not an agent.
       if (operation.domain === 'integrations' && (field === 'sessionId' || field === 'commentId'))
         continue;
+      // A phase history can be read after its root epic was deleted; the service scopes it.
+      if (operation.domain === 'analytics' && field === 'epicId') continue;
       each(record[field], (id) => entity(kind, id));
     }
     each(record.parentId, (id) =>
       entity(operation.domain === 'reviews' ? 'reviewComment' : 'epic', id),
     );
-    if (record.track !== undefined && record.track !== 'main' && record.track !== 'all')
+    // A reader of a removed track still gets its last changes. The service scopes them.
+    if (
+      operation.id !== 'projects.get-changes' &&
+      record.track !== undefined &&
+      record.track !== 'main' &&
+      record.track !== 'all'
+    )
       entity('track', record.track);
   };
 

@@ -46,7 +46,12 @@ export interface FolderPairSideAdapter {
   ): Promise<FolderSyncStatus>;
   configuration(folderId: string): Promise<SyncFolderConfiguration>;
   localChanges(folderId: string): Promise<ReceiveOnlyChanges>;
-  scan(folderId: string, fence?: GitFence, signal?: AbortSignal): Promise<void>;
+  scan(
+    folderId: string,
+    fence?: GitFence,
+    signal?: AbortSignal,
+    waitForSlowScan?: boolean,
+  ): Promise<void>;
   override(folderId: string, fence?: GitFence): Promise<void>;
   update(folderId: string, patch: SyncFolderPatch, fence?: GitFence): Promise<void>;
   remove(folderId: string, fence?: GitFence): Promise<void>;
@@ -55,6 +60,16 @@ export interface FolderPairSideAdapter {
 
 interface StatusOptions extends SyncStatusOptions {
   peer?: true | string;
+}
+
+interface ScanOptions {
+  signal?: AbortSignal;
+  fence?: GitFence;
+  /**
+   * Waits for a VM scan until the time limit of its route, not only 300 s. Only a step of an
+   * operation sets it: a forced Disconnect and a stop of the app wait for a running upkeep scan.
+   */
+  waitForSlowScan?: boolean;
 }
 
 interface UpdateOptions {
@@ -100,12 +115,13 @@ export class FolderPair {
   scan(
     side: FolderSide,
     folderId: string,
-    { signal, fence }: { signal?: AbortSignal; fence?: GitFence } = {},
+    { signal, fence, waitForSlowScan }: ScanOptions = {},
   ): Promise<void> {
     return this.sides[side].scan(
       folderId,
       this.mutationFence(side, folderId, fence),
       side === 'home' ? signal : undefined,
+      waitForSlowScan,
     );
   }
 
@@ -236,7 +252,8 @@ function vmSide(host: RemoteHostClient, remoteId: string, read: VmRead): FolderP
       read(() => host.syncStatus(remoteId, folderId, peerDeviceId, options)),
     configuration: (folderId) => read(() => host.syncFolderConfiguration(remoteId, folderId)),
     localChanges: (folderId) => read(() => host.syncLocalChanges(remoteId, folderId)),
-    scan: (folderId, fence) => host.syncScan(remoteId, folderId, fence),
+    scan: (folderId, fence, _signal, waitForSlowScan) =>
+      host.syncScan(remoteId, folderId, fence, waitForSlowScan),
     override: (folderId, fence) => host.syncOverride(remoteId, folderId, fence),
     update: (folderId, patch, fence) => host.syncFolderType(remoteId, folderId, patch, fence),
     remove: (folderId, fence) => host.syncRemoveFolder(remoteId, folderId, fence),

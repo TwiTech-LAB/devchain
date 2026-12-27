@@ -7,6 +7,11 @@ import type {
 } from '@/modules/external-integrations/models/external-edit-session.models';
 import { useExternalRichDescriptionEdit } from './useExternalRichDescriptionEdit';
 import * as richApi from '@/ui/lib/external-rich-edit';
+import { richDraftFromEditor } from '@/ui/lib/rich/tiptap-json';
+import {
+  richDocumentFingerprint,
+  type ExternalRichDocumentV1,
+} from '@/modules/external-integrations/models/external-rich-document';
 
 // Hook-level orchestration with the API boundary mocked: session lifecycle,
 // outcome mapping, draft preservation, and cache invalidation are cheapest
@@ -44,6 +49,30 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+function draftOf(text: string) {
+  return richDraftFromEditor({
+    type: 'doc',
+    content: [{ type: 'paragraph', content: text === '' ? [] : [{ type: 'text', text }] }],
+  });
+}
+
+function documentOf(text: string): ExternalRichDocumentV1 {
+  return {
+    version: 1,
+    blocks: [{ type: 'paragraph', content: [{ type: 'text', text, marks: [] }] }],
+  };
+}
+
+const DOCUMENT = documentOf('remote');
+
+const READ = {
+  document: DOCUMENT,
+  supported: true,
+  readOnlyReason: null,
+  canEdit: true,
+  canDeleteOwnedComments: true,
+};
+
 function sessionView(overrides: Partial<ExternalEditSessionView> = {}): ExternalEditSessionView {
   return {
     sessionId: 'session-1',
@@ -53,7 +82,7 @@ function sessionView(overrides: Partial<ExternalEditSessionView> = {}): External
     remoteCommentId: null,
     state: 'editable',
     revision: 0,
-    baselineFingerprint: 'fp',
+    baselineFingerprint: richDocumentFingerprint(DOCUMENT),
     createdAt: '2026-08-22T00:00:00.000Z',
     lastActivityAt: '2026-08-22T00:00:00.000Z',
     idleExpiresAt: '2026-08-22T00:15:00.000Z',
@@ -68,11 +97,6 @@ function wrapper({ children }: { children: ReactNode }) {
   });
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
-
-const DOCUMENT = {
-  version: 1,
-  blocks: [{ type: 'paragraph', content: [{ type: 'text', text: 'draft', marks: [] }] }],
-};
 
 function renderEdit() {
   return renderHook(
@@ -95,14 +119,7 @@ function renderEdit() {
 describe('useExternalRichDescriptionEdit', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    readRichDescription.mockResolvedValue({
-      document: DOCUMENT,
-      fingerprint: 'fp',
-      supported: true,
-      readOnlyReason: null,
-      canEdit: true,
-      canDeleteOwnedComments: true,
-    });
+    readRichDescription.mockResolvedValue(READ);
     createDescriptionSession.mockResolvedValue(sessionView());
     saveSession.mockResolvedValue({
       outcome: 'saved',
@@ -124,7 +141,7 @@ describe('useExternalRichDescriptionEdit', () => {
     const { result } = renderEdit();
     act(() => result.current.startEdit());
     await waitFor(() => expect(result.current.state.phase).toBe('editing'));
-    expect(result.current.state.revision).toBe(0);
+    expect(result.current.state.session?.revision).toBe(0);
   });
 
   it('ignores a deferred open error after the presentation scope changes', async () => {
@@ -145,7 +162,7 @@ describe('useExternalRichDescriptionEdit', () => {
     await act(async () => opening.reject(new Error('Project A failed')));
     await waitFor(() => expect(hook.result.current.openPending).toBe(false));
     expect(hook.result.current.state).toEqual(
-      expect.objectContaining({ phase: 'idle', session: null, error: null }),
+      expect.objectContaining({ phase: 'idle', session: null, message: null }),
     );
   });
 
@@ -154,17 +171,17 @@ describe('useExternalRichDescriptionEdit', () => {
     act(() => result.current.startEdit());
     await waitFor(() => expect(result.current.state.phase).toBe('editing'));
 
-    act(() => result.current.saveDraft(DOCUMENT));
+    act(() => result.current.saveDraft(draftOf('draft')));
     act(() => result.current.submitSave());
     await waitFor(() => expect(result.current.state.phase).toBe('saved'));
     expect(saveSession).toHaveBeenCalledWith(
       expect.anything(),
       PROJECT_ID,
       'session-1',
-      expect.anything(),
+      documentOf('draft'),
       0,
     );
-    expect(result.current.state.revision).toBe(1);
+    expect(result.current.state.session?.revision).toBe(1);
     expect(result.current.draft).toBeNull();
   });
 
@@ -196,7 +213,7 @@ describe('useExternalRichDescriptionEdit', () => {
 
     act(() => hook.result.current.startEdit());
     await waitFor(() => expect(hook.result.current.state.phase).toBe('editing'));
-    act(() => hook.result.current.saveDraft(DOCUMENT));
+    act(() => hook.result.current.saveDraft(draftOf('draft')));
     act(() => hook.result.current.submitSave());
     await waitFor(() => expect(hook.result.current.state.phase).toBe('saving'));
     invalidateSpy.mockClear();
@@ -218,7 +235,7 @@ describe('useExternalRichDescriptionEdit', () => {
     await waitFor(() => expect(hook.result.current.savePending).toBe(false));
 
     expect(hook.result.current.state).toEqual(
-      expect.objectContaining({ phase: 'idle', session: null, error: null }),
+      expect.objectContaining({ phase: 'idle', session: null, message: null }),
     );
     expect(hook.result.current.draft).toBeNull();
     expect(invalidateSpy).not.toHaveBeenCalled();
@@ -232,15 +249,84 @@ describe('useExternalRichDescriptionEdit', () => {
     const { result } = renderEdit();
     act(() => result.current.startEdit());
     await waitFor(() => expect(result.current.state.phase).toBe('editing'));
-    act(() => result.current.saveDraft(DOCUMENT));
+    act(() => result.current.saveDraft(draftOf('draft')));
     act(() => result.current.submitSave());
     await waitFor(() => expect(result.current.state.phase).toBe('unknown'));
 
-    // A different payload cannot dispatch through retrySamePayload's guard;
-    // the same payload retries through the same mutation.
+    // A retry repeats the submitted document, not what was typed since.
+    act(() => result.current.saveDraft(draftOf('typed later')));
     act(() => result.current.retrySamePayload());
     await waitFor(() => expect(saveSession).toHaveBeenCalledTimes(2));
-    expect(saveSession.mock.calls[1]![2]).toEqual(saveSession.mock.calls[0]![2]);
+    expect(saveSession.mock.calls[1]![3]).toEqual(documentOf('draft'));
+    await waitFor(() => expect(result.current.state.phase).toBe('unknown'));
+  });
+
+  it('text typed while a save runs stays in the editor after the save lands', async () => {
+    const saved = deferred<ExternalSessionWriteOutcome>();
+    saveSession.mockReturnValueOnce(saved.promise);
+    const { result } = renderEdit();
+    act(() => result.current.startEdit());
+    await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+    act(() => result.current.saveDraft(draftOf('draft')));
+    act(() => result.current.submitSave());
+    await waitFor(() => expect(result.current.state.phase).toBe('saving'));
+    const newer = draftOf('draft and more');
+    act(() => result.current.saveDraft(newer));
+
+    await act(async () =>
+      saved.resolve({
+        outcome: 'saved',
+        revision: 1,
+        session: sessionView({
+          revision: 1,
+          baselineFingerprint: richDocumentFingerprint(documentOf('draft')),
+        }),
+      }),
+    );
+    await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+    expect(result.current.draft).toBe(newer);
+    expect(result.current.state.message).toMatch(/not saved yet/i);
+
+    act(() => result.current.submitSave());
+    await waitFor(() => expect(saveSession).toHaveBeenCalledTimes(2));
+    expect(saveSession.mock.calls[1]!.slice(3)).toEqual([documentOf('draft and more'), 1]);
+    await waitFor(() => expect(result.current.state.phase).toBe('saved'));
+  });
+
+  it('an empty draft is refused with a message, stays, and sends nothing', async () => {
+    const { result } = renderEdit();
+    act(() => result.current.startEdit());
+    await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+    const empty = draftOf('');
+    act(() => result.current.saveDraft(empty));
+    act(() => result.current.submitSave());
+
+    expect(result.current.state).toMatchObject({
+      phase: 'editing',
+      message: expect.stringMatching(/empty/i),
+    });
+    expect(result.current.draft).toBe(empty);
+    expect(saveSession).not.toHaveBeenCalled();
+  });
+
+  it('a failed session refresh keeps the editor open with the draft', async () => {
+    saveSession.mockResolvedValue({
+      outcome: 'pre_dispatch_rejected',
+      reason: 'session_expired',
+      session: null,
+    } satisfies ExternalSessionWriteOutcome);
+    const { result } = renderEdit();
+    act(() => result.current.startEdit());
+    await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+    act(() => result.current.saveDraft(draftOf('draft')));
+    act(() => result.current.submitSave());
+    await waitFor(() => expect(result.current.state.phase).toBe('expired'));
+
+    createDescriptionSession.mockRejectedValueOnce(new Error('Provider unavailable'));
+    act(() => result.current.refreshSession());
+    await waitFor(() => expect(result.current.state.message).toBe('Provider unavailable'));
+    expect(result.current.state.phase).toBe('expired');
+    expect(result.current.draft).not.toBeNull();
   });
 
   it('divergence blocks save and reload re-baselines the editor', async () => {
@@ -252,13 +338,13 @@ describe('useExternalRichDescriptionEdit', () => {
     const { result } = renderEdit();
     act(() => result.current.startEdit());
     await waitFor(() => expect(result.current.state.phase).toBe('editing'));
-    act(() => result.current.saveDraft(DOCUMENT));
+    act(() => result.current.saveDraft(draftOf('draft')));
     act(() => result.current.submitSave());
     await waitFor(() => expect(result.current.state.phase).toBe('diverged'));
 
     act(() => result.current.reload.mutate());
     await waitFor(() => expect(result.current.state.phase).toBe('editing'));
-    expect(result.current.state.revision).toBe(1);
+    expect(result.current.state.session?.revision).toBe(1);
   });
 
   it('session expiry preserves the browser draft and refresh opens a new session', async () => {
@@ -274,7 +360,7 @@ describe('useExternalRichDescriptionEdit', () => {
     const { result } = renderEdit();
     act(() => result.current.startEdit());
     await waitFor(() => expect(result.current.state.phase).toBe('editing'));
-    act(() => result.current.saveDraft(DOCUMENT));
+    act(() => result.current.saveDraft(draftOf('draft')));
     act(() => result.current.submitSave());
     await waitFor(() => expect(result.current.state.phase).toBe('expired'));
 
@@ -284,7 +370,7 @@ describe('useExternalRichDescriptionEdit', () => {
     createDescriptionSession.mockClear();
     act(() => result.current.refreshSession());
     await waitFor(() => expect(result.current.state.session?.sessionId).toBe('session-2'));
-    expect(result.current.state.revision).toBe(3);
+    expect(result.current.state.session?.revision).toBe(3);
     // The draft is still there for the user to re-save.
     expect(result.current.draft).not.toBeNull();
   });
@@ -293,7 +379,7 @@ describe('useExternalRichDescriptionEdit', () => {
     const { result } = renderEdit();
     act(() => result.current.startEdit());
     await waitFor(() => expect(result.current.state.phase).toBe('editing'));
-    act(() => result.current.saveDraft(DOCUMENT));
+    act(() => result.current.saveDraft(draftOf('draft')));
     act(() => result.current.cancelEdit());
     expect(result.current.state.phase).toBe('idle');
     expect(result.current.draft).toBeNull();
@@ -312,13 +398,157 @@ describe('useExternalRichDescriptionEdit', () => {
     const { result } = renderEdit();
     act(() => result.current.startEdit());
     await waitFor(() => expect(result.current.state.phase).toBe('editing'));
-    act(() => result.current.saveDraft(DOCUMENT));
+    act(() => result.current.saveDraft(draftOf('draft')));
     act(() => result.current.submitSave());
     await waitFor(() => expect(result.current.state.phase).toBe('unknown'));
 
     act(() => result.current.verify.mutate());
     await waitFor(() => expect(result.current.state.phase).toBe('saved'));
-    expect(result.current.state.revision).toBe(1);
+    expect(result.current.state.session?.revision).toBe(1);
     expect(result.current.draft).toBeNull();
+  });
+
+  describe('when the remote content changed', () => {
+    const changed = documentOf('changed remotely');
+    const sessionOf = (document: ExternalRichDocumentV1, sessionId = 'session-1') =>
+      sessionView({ sessionId, baselineFingerprint: richDocumentFingerprint(document) });
+    const readOf = (document: ExternalRichDocumentV1) => ({ ...READ, document });
+
+    async function loaded() {
+      const { result } = renderEdit();
+      await waitFor(() => expect(result.current.description?.document).toEqual(DOCUMENT));
+      return result;
+    }
+
+    it('starts from a fresh read when the loaded description is not the baseline', async () => {
+      const result = await loaded();
+      createDescriptionSession.mockResolvedValue(sessionOf(changed));
+      readRichDescription.mockResolvedValue(readOf(changed));
+      act(() => result.current.startEdit());
+      await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+      expect(result.current.state.baseline).toEqual(changed);
+    });
+
+    it.each<[string, () => Promise<unknown>, string | null]>([
+      [
+        'the fresh read differs again',
+        async () => readOf(documentOf('newer')),
+        richDocumentFingerprint(changed),
+      ],
+      [
+        'the fresh read fails',
+        () => Promise.reject(new Error('No answer')),
+        richDocumentFingerprint(changed),
+      ],
+      ['the session has no fingerprint', async () => READ, null],
+    ])('does not open the editor when %s', async (_name, read, baselineFingerprint) => {
+      const result = await loaded();
+      createDescriptionSession.mockResolvedValue(sessionView({ baselineFingerprint }));
+      readRichDescription.mockImplementation(read);
+      act(() => result.current.startEdit());
+      await waitFor(() => expect(result.current.state.message).toMatch(/\S/));
+      expect(result.current.state).toMatchObject({ phase: 'idle', baseline: null });
+    });
+
+    it('keeps the checked content when a later refetch brings newer content', async () => {
+      const result = await loaded();
+      act(() => result.current.startEdit());
+      await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+      reloadSession.mockResolvedValue({ status: 'reloaded', session: sessionOf(DOCUMENT) });
+      readRichDescription.mockResolvedValue(readOf(changed));
+      act(() => result.current.reload.mutate());
+      await waitFor(() => expect(result.current.description?.document).toEqual(changed));
+      // The reload is refused too: its fresh read is not the new baseline.
+      await waitFor(() => expect(result.current.state.message).toMatch(/changing/i));
+      expect(result.current.state.baseline).toEqual(DOCUMENT);
+    });
+
+    async function expiredWithDraft() {
+      saveSession.mockResolvedValue({
+        outcome: 'pre_dispatch_rejected',
+        reason: 'session_expired',
+        session: null,
+      } satisfies ExternalSessionWriteOutcome);
+      const result = await loaded();
+      act(() => result.current.startEdit());
+      await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+      act(() => result.current.saveDraft(draftOf('draft')));
+      act(() => result.current.submitSave());
+      await waitFor(() => expect(result.current.state.phase).toBe('expired'));
+      saveSession.mockClear();
+      return result;
+    }
+
+    it('treats a renewed session as diverged: the draft stays and Save sends nothing', async () => {
+      const result = await expiredWithDraft();
+      const { draft } = result.current;
+      createDescriptionSession.mockResolvedValue(sessionOf(changed, 'session-2'));
+      readRichDescription.mockResolvedValue(readOf(changed));
+      act(() => result.current.refreshSession());
+      await waitFor(() => expect(result.current.state.phase).toBe('diverged'));
+      expect(result.current.state.message).toMatch(/changed at the provider/i);
+      expect(result.current.draft).toBe(draft);
+      await waitFor(() => expect(result.current.description?.document).toEqual(changed));
+
+      act(() => result.current.submitSave());
+      expect(saveSession).not.toHaveBeenCalled();
+    });
+
+    it('continues a renewed session when the remote content is the unconfirmed save', async () => {
+      const result = await loaded();
+      act(() => result.current.startEdit());
+      await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+      act(() => result.current.saveDraft(draftOf('draft')));
+      saveSession.mockResolvedValue({
+        outcome: 'outcome_unknown',
+        session: sessionView({ state: 'outcome_unknown' }),
+      } satisfies ExternalSessionWriteOutcome);
+      act(() => result.current.submitSave());
+      await waitFor(() => expect(result.current.state.phase).toBe('unknown'));
+      verifySession.mockResolvedValue({
+        session: null,
+        remoteState: null,
+        reason: 'session_expired',
+      });
+      act(() => result.current.verify.mutate());
+      await waitFor(() => expect(result.current.state.phase).toBe('expired'));
+
+      createDescriptionSession.mockResolvedValue(sessionOf(documentOf('draft'), 'session-2'));
+      act(() => result.current.refreshSession());
+      await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+      expect(result.current.state.baseline).toEqual(documentOf('draft'));
+    });
+
+    it('refuses Save when the session holds another baseline than the edit', async () => {
+      const result = await loaded();
+      act(() => result.current.startEdit());
+      await waitFor(() => expect(result.current.state.phase).toBe('editing'));
+      act(() => result.current.saveDraft(draftOf('draft')));
+      saveSession.mockResolvedValue({
+        outcome: 'pre_dispatch_rejected',
+        reason: 'operation_busy',
+        session: sessionOf(changed),
+      } satisfies ExternalSessionWriteOutcome);
+      act(() => result.current.submitSave());
+      await waitFor(() => expect(result.current.state.message).toMatch(/in progress/i));
+
+      act(() => result.current.submitSave());
+      await waitFor(() => expect(result.current.state.phase).toBe('diverged'));
+      expect(saveSession).toHaveBeenCalledTimes(1);
+      expect(result.current.draft).toEqual(draftOf('draft'));
+    });
+  });
+
+  it('stays closed when the user cancels before the session opens', async () => {
+    const opening = deferred<ExternalEditSessionView>();
+    createDescriptionSession.mockReturnValueOnce(opening.promise);
+    const { result } = renderEdit();
+    await waitFor(() => expect(result.current.description?.supported).toBe(true));
+    act(() => result.current.startEdit());
+    await waitFor(() => expect(result.current.state.phase).toBe('opening'));
+    act(() => result.current.cancelEdit());
+    await act(async () => opening.resolve(sessionView()));
+    await waitFor(() => expect(result.current.openPending).toBe(false));
+    expect(result.current.state.phase).toBe('idle');
   });
 });

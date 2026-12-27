@@ -1,7 +1,12 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { AgentDisabledError } from '../../common/errors/error-types';
 import { SessionLaunchError } from '../session-terminal-runtime/dtos/active-session-info.dto';
-import { STORAGE_SERVICE, type AgentStorage } from '../storage/interfaces/storage.interface';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
+import {
+  STORAGE_SERVICE,
+  type AgentStorage,
+  type TransactionalStorage,
+} from '../storage/interfaces/storage.interface';
 import { MessageEnqueueService } from '../sessions/services/message-enqueue.service';
 import { SessionLauncherFacade } from '../sessions/services/session-launcher-facade.service';
 import { ActiveSessionLookup } from '../sessions/services/active-session-lookup.service';
@@ -25,8 +30,14 @@ import { EventsService } from '../events/services/events.service';
 import { aggregateDeliveryStatus } from './delivery-outcome';
 import {
   AGENT_DISABLED_DELIVERY_ERROR,
+  reviewDelivery,
   assignmentForRecipient,
+  type MessageOrigin,
 } from '../sessions/services/message-pool.types';
+import {
+  recordMessageFailure,
+  type MessageFailureCode,
+} from '../sessions/services/message-failure-change';
 
 /** A launch that started after the first check can still find the agent disabled. */
 function isAgentDisabledFailure(error: unknown): boolean {
@@ -34,6 +45,14 @@ function isAgentDisabledFailure(error: unknown): boolean {
     error instanceof AgentDisabledError ||
     (error instanceof SessionLaunchError && error.details.cause instanceof AgentDisabledError)
   );
+}
+
+function originOf(message: DeliveryMessage): MessageOrigin {
+  const { senderAgentId, senderType, sourceProjectId, projectId } = message;
+  return {
+    projectId: sourceProjectId ?? projectId,
+    sender: senderAgentId ?? (senderType === 'user' ? 'operator' : 'system'),
+  };
 }
 
 @Injectable()
@@ -48,7 +67,10 @@ export class AgentMessageDeliveryService {
     private readonly guestDelivery: GuestDeliveryService,
     private readonly activeSessionLookup: ActiveSessionLookup,
     private readonly eventsService: EventsService,
-    @Inject(STORAGE_SERVICE) private readonly storage: Pick<AgentStorage, 'isAgentDisabled'>,
+    @Inject(STORAGE_SERVICE)
+    private readonly storage: Pick<AgentStorage, 'isAgentDisabled'> &
+      Pick<TransactionalStorage, 'getAgentSync'>,
+    @Optional() private readonly journal: ProjectChangeJournal = new ProjectChangeJournal(),
   ) {}
 
   formatMessage(message: DeliveryMessage): string {
@@ -129,12 +151,13 @@ export class AgentMessageDeliveryService {
     message: DeliveryMessage,
     policy: DeliveryPolicy,
   ): Promise<RecipientResult> {
+    let failure: MessageFailureCode = 'delivery_failed';
     try {
       // Read before any session is resolved: the pool refuses the message if Disable advances
       // the fence meanwhile, so it never reaches a session started after Enable.
       const admissionFence = this.messageEnqueue.getAdmissionFence(agentId);
       if (this.storage.isAgentDisabled(agentId)) {
-        return { agentId, status: 'failed', error: AGENT_DISABLED_DELIVERY_ERROR };
+        return this.refuse(agentId, message, AGENT_DISABLED_DELIVERY_ERROR, 'agent_disabled');
       }
       if (policy.requireActiveSession) {
         // Deliver-only: validate an active session exists but never launch one.
@@ -142,10 +165,12 @@ export class AgentMessageDeliveryService {
         // otherwise auto-launch behind the caller's back.
         const active = await this.activeSessionLookup.getActiveSession(agentId, message.projectId);
         if (!active) {
-          return { agentId, status: 'failed', error: 'SESSION_NOT_RUNNING' };
+          return this.refuse(agentId, message, 'SESSION_NOT_RUNNING', 'no_active_session');
         }
       } else {
+        failure = 'launch_failed';
         await this.sessionLauncher.ensureActiveSession(agentId, message.projectId);
+        failure = 'delivery_failed';
       }
       const formattedText = this.formatter.format(message);
       const [poolResult] = await this.messageEnqueue.enqueue([
@@ -154,9 +179,9 @@ export class AgentMessageDeliveryService {
           text: formattedText,
           source: message.source,
           submitKeys: policy.submitKeys ? [...policy.submitKeys] : ['Enter'],
-          preKeys: policy.preKeys ? [...policy.preKeys] : undefined,
-          preDelayMs: policy.preDelayMs,
           senderAgentId: message.senderAgentId,
+          ...reviewDelivery(message),
+          origin: originOf(message),
           assignment:
             message.kind === 'pooled'
               ? assignmentForRecipient(message.assignment, message.projectId, agentId)
@@ -177,8 +202,14 @@ export class AgentMessageDeliveryService {
         },
       ]);
       if (!poolResult) {
-        return this.deliveryFailure(agentId, message, 'Message enqueue returned no result');
+        return this.deliveryFailure(
+          agentId,
+          message,
+          'Message enqueue returned no result',
+          failure,
+        );
       }
+      // The pool has recorded this outcome when it is a failure.
       return {
         agentId,
         status: poolResult.status,
@@ -188,10 +219,10 @@ export class AgentMessageDeliveryService {
       };
     } catch (error) {
       if (isAgentDisabledFailure(error)) {
-        return { agentId, status: 'failed', error: AGENT_DISABLED_DELIVERY_ERROR };
+        return this.refuse(agentId, message, AGENT_DISABLED_DELIVERY_ERROR, 'agent_disabled');
       }
       const msg = error instanceof Error ? error.message : String(error);
-      return this.deliveryFailure(agentId, message, msg);
+      return this.deliveryFailure(agentId, message, msg, failure);
     }
   }
 
@@ -199,14 +230,30 @@ export class AgentMessageDeliveryService {
     agentId: string,
     message: DeliveryMessage,
     error: string,
+    failure: MessageFailureCode,
   ): RecipientResult {
-    if (message.kind !== 'mcp.project') {
-      return { agentId, status: 'failed', error };
-    }
+    if (message.kind !== 'mcp.project') return this.refuse(agentId, message, error, failure);
 
     const code = 'DELIVERY_FAILED';
     this.logger.error({ code, agentId, projectId: message.projectId });
-    return { agentId, status: 'failed', error: code };
+    return this.refuse(agentId, message, code, 'project_delivery_failed');
+  }
+
+  /** Every failure of a message that the pool did not take ends here. */
+  private refuse(
+    agentId: string,
+    message: DeliveryMessage,
+    error: string,
+    failure: MessageFailureCode,
+  ): RecipientResult {
+    recordMessageFailure(this.journal, this.storage, {
+      outcome: 'failed',
+      failure,
+      origin: originOf(message),
+      recipient: { agentId, projectId: message.projectId },
+      reviewRequestId: message.requestId,
+    });
+    return { agentId, status: 'failed', error };
   }
 
   async deliverToGuest(

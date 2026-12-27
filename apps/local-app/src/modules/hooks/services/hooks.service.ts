@@ -5,19 +5,29 @@ import { EventsService } from '../../events/services/events.service';
 import type {
   HookEventData,
   HookEventResponse,
+  PermissionRequestHookEvent,
   PostToolUseHookEvent,
   PreToolUseHookEvent,
   SessionStartHookEvent,
   StatusLineHookEvent,
   StopHookEvent,
+  SubagentStopHookEvent,
   UserPromptSubmitHookEvent,
 } from '../dtos/hook-event.dto';
-import { ASK_USER_QUESTION_TOOL, normalizeAskUserQuestions } from '../dtos/ask-user-question.dto';
+import { QuestionAnswerService } from './question-answer.service';
+import {
+  ASK_USER_QUESTION_TOOL,
+  normalizeAskUserQuestions,
+  type QuestionAnswerHook,
+} from '../dtos/ask-user-question.dto';
 import { PendingAskUserQuestionService } from './pending-ask-user-question.service';
 import { createLogger } from '../../../common/logging/logger';
 import { RuntimeContextCaptureService } from '../../runtime-context-capture/runtime-context-capture.service';
 import {
+  SESSION_HOOK_SIGNAL,
+  SESSION_LOG_SIGNAL,
   SESSION_TURN_HOOK_SIGNAL,
+  type SessionHookSignal,
   type SessionTurnHookSignal,
 } from '../../events/signals/session-turn-signals';
 
@@ -37,6 +47,7 @@ export class HooksService {
     private readonly pendingAskQuestions: PendingAskUserQuestionService,
     private readonly runtimeContextCapture: RuntimeContextCaptureService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly answers: QuestionAnswerService,
   ) {}
 
   /**
@@ -49,7 +60,10 @@ export class HooksService {
    */
   async handleHookEvent(data: HookEventData): Promise<HookEventResponse> {
     const { hookEventName } = data;
-    logger.info({ hookEventName, sessionId: data.sessionId }, 'Processing hook event');
+    // Most requests for a permission end without a person. They leave no trace in a normal log.
+    const level =
+      hookEventName === 'PermissionRequest' || hookEventName === 'DevinPrompt' ? 'debug' : 'info';
+    logger[level]({ hookEventName, sessionId: data.sessionId }, 'Processing hook event');
 
     const firedAtMs = 'firedAtMs' in data ? data.firedAtMs : undefined;
     if (this.firedBeforeFence(data.sessionId, firedAtMs)) {
@@ -60,7 +74,22 @@ export class HooksService {
       return { ok: true, handled: false, data: {} };
     }
 
+    if (hookEventName === 'DevinPrompt') {
+      const handled = this.pendingAskQuestions.recordDevinPrompt(data);
+      if (handled) {
+        const signal = { sessionId: data.sessionId };
+        this.eventEmitter.emit(SESSION_HOOK_SIGNAL, signal);
+        this.eventEmitter.emit(SESSION_LOG_SIGNAL, signal);
+      }
+      return { ok: true, handled, data: {} };
+    }
+
     this.warnOversizedFields(data);
+    // The status line is a report of values and no sign of a change in the session.
+    if (data.sessionId && hookEventName !== 'StatusLine') {
+      const signal: SessionHookSignal = { sessionId: data.sessionId };
+      this.eventEmitter.emit(SESSION_HOOK_SIGNAL, signal);
+    }
 
     switch (hookEventName) {
       case 'SessionStart':
@@ -73,6 +102,10 @@ export class HooksService {
         return this.handlePreToolUse(data);
       case 'PostToolUse':
         return this.handlePostToolUse(data);
+      case 'PermissionRequest':
+        return this.handlePermissionRequest(data);
+      case 'SubagentStop':
+        return this.handleSubagentStop(data);
       case 'StatusLine':
         return this.handleStatusLine(data);
       default:
@@ -84,6 +117,7 @@ export class HooksService {
   /** Marks the session's runtime as replaced: hooks that it fired before now are dropped. */
   fenceRuntime(sessionId: string): void {
     this.runtimeFences.set(sessionId, Date.now());
+    this.pendingAskQuestions.clearBySession(sessionId);
   }
 
   /**
@@ -137,10 +171,15 @@ export class HooksService {
       sessionId: data.sessionId,
       providerName: data.providerName ?? 'claude',
       kind,
+      ...(data.hookEventName === 'Stop' &&
+        (data.providerName ?? 'claude') === 'claude' &&
+        data.backgroundTasks && { backgroundTasks: data.backgroundTasks }),
       firedAtMs: data.firedAtMs ?? Date.now(),
     };
     // Nest isolates listener errors; the activity listener logs its own.
     this.eventEmitter.emit(SESSION_TURN_HOOK_SIGNAL, signal);
+    if (signal.providerName === 'devin')
+      this.eventEmitter.emit(SESSION_LOG_SIGNAL, { sessionId: signal.sessionId });
     return { ok: true, handled: true, data: {} };
   }
 
@@ -177,6 +216,8 @@ export class HooksService {
       claudeSessionId: data.claudeSessionId,
       toolUseId: data.toolUseId,
       questions,
+      hadAnnotations: Object.hasOwn(data.toolInput, 'annotations'),
+      firedAtMs: data.firedAtMs,
     });
     if (!entry) return { ok: true, handled: false, data: {} };
 
@@ -201,10 +242,11 @@ export class HooksService {
     return { ok: true, handled: true, data: {} };
   }
 
-  /**
-   * PostToolUse(AskUserQuestion): the terminal "answered in the TUI" path.
-   * Clears the pending entry and publishes the resolved event.
-   */
+  waitForAnswer(input: QuestionAnswerHook, signal: AbortSignal) {
+    if ('firedAtMs' in input && this.firedBeforeFence(input.sessionId, input.firedAtMs)) return {};
+    return this.answers.wait(input, signal);
+  }
+
   private async handlePostToolUse(data: PostToolUseHookEvent): Promise<HookEventResponse> {
     if (data.toolName !== ASK_USER_QUESTION_TOOL) {
       return { ok: true, handled: false, data: {} };
@@ -213,22 +255,38 @@ export class HooksService {
       return { ok: true, handled: false, data: {} };
     }
 
-    const cleared = this.pendingAskQuestions.clearByToolUseId(data.sessionId, data.toolUseId);
-
-    try {
-      await this.events.publish('claude.hooks.ask_user_question.resolved', {
-        projectId: data.projectId,
-        sessionId: data.sessionId,
-        toolUseId: data.toolUseId,
-      });
-    } catch (error) {
-      logger.error(
-        { error, hookEventName: 'PostToolUse' },
-        'Failed to publish ask_user_question.resolved — responding ok anyway',
-      );
-    }
+    this.answers.receive(data);
+    const cleared = this.pendingAskQuestions.clearByToolUseId(
+      data.sessionId,
+      data.toolUseId,
+      'answered',
+    );
 
     return { ok: true, handled: true, data: { cleared } };
+  }
+
+  /**
+   * It only reports. The response has no data, and the relay prints nothing, so DevChain can
+   * neither approve nor deny.
+   */
+  private handlePermissionRequest(data: PermissionRequestHookEvent): HookEventResponse {
+    const { sessionId, toolName, subagentId, subagentType, firedAtMs } = data;
+    const isHelper = subagentId !== undefined && subagentType === undefined;
+    // The question has its own hook.
+    if (!sessionId || isHelper || toolName === ASK_USER_QUESTION_TOOL)
+      return { ok: true, handled: false, data: {} };
+    // A main agent that runs as a named agent has a type and no ID.
+    const subagent = subagentId && subagentType ? { id: subagentId, type: subagentType } : null;
+    const request = { sessionId, subagent, tool: toolName, firedAtMs };
+    const candidate = this.pendingAskQuestions.requestPermission(request);
+    return { ok: true, handled: candidate !== undefined, data: {} };
+  }
+
+  private handleSubagentStop(data: SubagentStopHookEvent): HookEventResponse {
+    const { sessionId, subagentId, firedAtMs } = data;
+    if (!sessionId) return { ok: true, handled: false, data: {} };
+    this.pendingAskQuestions.endSubagentPermission(sessionId, subagentId, firedAtMs);
+    return { ok: true, handled: true, data: {} };
   }
 
   private async handleSessionStart(data: SessionStartHookEvent): Promise<HookEventResponse> {
@@ -286,6 +344,12 @@ export class HooksService {
       );
     }
 
+    if (
+      data.providerName === 'devin' &&
+      data.sessionId &&
+      !this.firedBeforeFence(data.sessionId, data.firedAtMs)
+    )
+      this.eventEmitter.emit(SESSION_LOG_SIGNAL, { sessionId: data.sessionId });
     return { ok: true, handled: true, data: {} };
   }
 

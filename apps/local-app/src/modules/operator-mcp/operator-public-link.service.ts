@@ -9,7 +9,9 @@ import {
   type OperatorVmDirectory,
 } from '@devchain/shared';
 import { Inject, Injectable } from '@nestjs/common';
-import { createHash } from 'node:crypto';
+import { AsyncResource } from 'node:async_hooks';
+import { createHash, randomUUID } from 'node:crypto';
+import { createLogger } from '../../common/logging/logger';
 import type {
   OperatorMcpSettings,
   OperatorPermissionHead,
@@ -19,8 +21,11 @@ import {
   approvedHelperIdentities,
   type OperatorKeyIdentity,
 } from '../settings/operator-helper-settings';
+import { codeReadingToWire } from '../settings/operator-public-settings';
 import { SettingsService } from '../settings/services/settings.service';
 import { STORAGE_SERVICE, type RemoteStorage } from '../storage/interfaces/storage.interface';
+
+const logger = createLogger('OperatorPublicLinkService');
 
 export const OPERATOR_LINK_RECONCILE_EVENT = 'operator-mcp.public-link.reconcile';
 export const OPERATOR_LINK_ACCEPTED_EVENT = 'operator-mcp.public-link.accepted';
@@ -32,6 +37,7 @@ export function operatorPublicLinkHash(linkId: string): string {
 export function operatorPublicSettingsVersion(
   settings: OperatorMcpSettings,
   members: readonly OperatorLinkMember[],
+  salt?: string,
 ): string {
   return createHash('sha256')
     .update(
@@ -42,8 +48,10 @@ export function operatorPublicSettingsVersion(
         tokenSha256: settings.tokenSha256,
         publicAllowlist: [...settings.publicAllowlist].sort(),
         confirmDestructive: settings.confirmDestructive,
+        ...codeReadingToWire(settings.codeReadingEnabled),
         members,
         approvedHelpers: approvedHelperIdentities(settings.approvedHelpers),
+        ...(salt && { salt }),
       }),
     )
     .digest('hex');
@@ -51,6 +59,10 @@ export function operatorPublicSettingsVersion(
 
 @Injectable()
 export class OperatorPublicLinkService {
+  private salt?: string;
+  /** Without the transaction or the authority of a caller. */
+  private readonly own = new AsyncResource(OperatorPublicLinkService.name);
+
   constructor(
     private readonly settings: SettingsService,
     @Inject(STORAGE_SERVICE)
@@ -61,6 +73,20 @@ export class OperatorPublicLinkService {
       | 'getOperatorPermissionDirectory'
     >,
   ) {}
+
+  /**
+   * From now on, no settings have a version that they had before. This counts at once, and nobody
+   * waits for the save, because a caller can hold a transaction.
+   */
+  renewVersions(): void {
+    const salt = randomUUID();
+    this.salt = salt;
+    this.own
+      .runInAsyncScope(() => this.settings.saveOperatorVersionSalt(salt))
+      .catch((error: unknown) => {
+        logger.warn({ error }, 'Could not save the new version of the public settings');
+      });
+  }
 
   read(settings = this.settings.getOperatorMcpSettings()) {
     const remotes = this.storage.listRemoteOperatorLinkRegistrations();
@@ -77,8 +103,13 @@ export class OperatorPublicLinkService {
       tokenSha256: tokenAccessEnabled ? tokenSha256 : null,
       allowlist: [...settings.publicAllowlist].sort(),
       confirmDestructive: settings.confirmDestructive,
+      ...codeReadingToWire(settings.codeReadingEnabled),
       approvedHelpers: approvedHelperIdentities(settings.approvedHelpers),
-      version: operatorPublicSettingsVersion(settings, members),
+      version: operatorPublicSettingsVersion(
+        settings,
+        members,
+        this.salt ?? this.settings.getOperatorVersionSalt(),
+      ),
       remotes,
       members,
     };
@@ -145,23 +176,28 @@ export class OperatorPublicLinkService {
     return this.settings.saveOperatorPermissionHead(identity, head);
   }
 
-  progressPolicy(homeInstanceId: string, link = this.read()) {
+  /** The projects of each VM that is signed in. */
+  assignments({ members } = this.read()) {
     const projects = new Map<string, string[]>();
     for (const { remoteId, projectId } of this.storage.listOperatorProgressBindings()) {
       const owned = projects.get(remoteId) ?? [];
       owned.push(projectId);
       projects.set(remoteId, owned);
     }
+    return members.map(({ remoteId, instanceId }) => ({
+      remoteId,
+      instanceId,
+      projectIds: projects.get(remoteId) ?? [],
+    }));
+  }
+
+  progressPolicy(homeInstanceId: string, link = this.read()) {
     return createOperatorProgressPolicy({
       v: 2,
       homeInstanceId,
       baseVersion: link.version,
       allowlist: link.allowlist,
-      assignments: link.members.map(({ remoteId, instanceId }) => ({
-        remoteId,
-        instanceId,
-        projectIds: projects.get(remoteId) ?? [],
-      })),
+      assignments: this.assignments(link),
     });
   }
 

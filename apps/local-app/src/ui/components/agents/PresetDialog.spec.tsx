@@ -888,6 +888,39 @@ describe('PresetDialog', () => {
       });
     });
 
+    it('keeps a stored model override on save when the model list read fails', async () => {
+      setupEffortMocks();
+      const answer = mockFetch.getMockImplementation()!;
+      mockFetch.mockImplementation((url: string, init?: RequestInit) =>
+        url.endsWith('/models')
+          ? Promise.resolve({ ok: false, status: 500, json: async () => ({}) })
+          : answer(url, init),
+      );
+      renderWithQueryClient(
+        <PresetDialog
+          {...defaultProps}
+          presetToEdit={{
+            name: 'existing-model-preset',
+            description: null,
+            agentConfigs: [
+              { agentName: 'Coder', providerConfigName: 'claude-config', modelOverride: 'opus' },
+            ],
+          }}
+          agents={effortAgents}
+        />,
+      );
+
+      await screen.findByText(/could not load the model list/i);
+      await userEvent.click(screen.getByRole('button', { name: 'Update Preset' }));
+
+      await waitFor(() => {
+        const update = mockFetch.mock.calls.find(([, init]) => init?.method === 'PATCH');
+        expect(JSON.parse(update![1].body).updates.agentConfigs).toEqual([
+          expect.objectContaining({ agentName: 'Coder', modelOverride: 'opus' }),
+        ]);
+      });
+    });
+
     it('does not render the effort selector when supportsEffort is false', async () => {
       // No efforts mock → supportsEffort defaults false
       mockProfileConfigs(

@@ -295,7 +295,12 @@ describe('VaultStoreMigrationService', () => {
     ).rejects.toBeInstanceOf(VaultUnavailableError);
     expect(verify).not.toHaveBeenCalled();
     await expect(
-      thief.storage.updateProviderAuthPayload(seeded.entryId, PAYLOAD),
+      thief.storage.refreshProviderAuthLogin(seeded.entryId, {
+        remoteId: 'any-vm',
+        login: 'codex',
+        seen: 'a',
+        content: 'b',
+      }),
     ).rejects.toBeInstanceOf(VaultUnavailableError);
     await expect(
       thief.storage.createProviderAuthEntry({

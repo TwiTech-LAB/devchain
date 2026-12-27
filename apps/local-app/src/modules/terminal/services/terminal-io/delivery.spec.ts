@@ -417,6 +417,32 @@ describe('TerminalIOService delivery', () => {
       expect(submitCalls).toHaveLength(0);
     });
 
+    const codes = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => String.fromCharCode(from + i)).join('');
+    it.each([
+      ['an end-of-paste sequence', 'a\x1b[201~\r! b', 'a[201~\r! b'],
+      ['8-bit CSI', 'a\u009b201~b', 'a201~b'],
+      ['NUL and DEL', 'a\0b\x7fc', 'abc'],
+      ['every C0 character', `<${codes(0, 0x1f)}>`, '<\t\r\r>'],
+      ['every C1 character and its neighbours', codes(0x7e, 0xa0), '~\u00a0'],
+      ['no tab, line end, emoji or Cyrillic', '\ta\nb\r\nc\rd 👩‍💻 Їжак', '\ta\rb\rc\rd 👩‍💻 Їжак'],
+    ])('removes %s from a bracketed paste and still confirms it', async (_name, text, pasted) => {
+      const { fake, svc } = makeService();
+      const run = jest.spyOn(fake, 'run');
+      fake.enqueueResponse({ type: 'success', stdout: '' }); // baseline
+      fake.enqueueResponse({ type: 'success' }); // load-buffer
+      fake.enqueueResponse({ type: 'success' }); // paste-buffer
+      fake.enqueueResponse({ type: 'success' }); // delete-buffer
+      fake.enqueueResponse({ type: 'success', stdout: `[MsgId:${NONCE}]` });
+
+      const result = await advanceDelivery(svc.deliver(target, text, { agentId: 'a1' }));
+
+      expect(run.mock.calls.find(([call]) => call.argv[1] === 'load-buffer')?.[0].input).toBe(
+        `\x1b[200~${pasted}\r[MsgId:${NONCE}]\x1b[201~`,
+      );
+      expect(result).toMatchObject({ confirmed: true, method: 'nonce', nonce: NONCE });
+    });
+
     it('3-tier confirmation: paste_indicator fallback', async () => {
       const { fake, svc } = makeService();
       // baseline — no paste indicator
@@ -887,6 +913,7 @@ describe('TerminalIOService delivery', () => {
       ['the text is a shell command', '!git status', { followNote: true }],
       ['the command follows spaces', '   /compact', { followNote: true }],
       ['the command follows a newline', '\n\t!git status', { followNote: true }],
+      ['the command follows a removed character', '\0/compact', { followNote: true }],
     ])('does not type the note when %s', async (_label, text, options) => {
       const { fake, svc } = makeService();
       const runSpy = jest.spyOn(fake, 'run');
@@ -908,7 +935,7 @@ describe('TerminalIOService delivery', () => {
       const immediatePaste = runSpy.mock.calls
         .filter(([call]) => call.argv[1] === 'load-buffer')
         .at(-1)?.[0].input;
-      const rawText = text.replace(/\n/g, '\r');
+      const rawText = text.replace(/\n/g, '\r').replace('\0', '');
       expect(immediatePaste).toBe(
         options.bracketed === false ? rawText : `\x1b[200~${rawText}\x1b[201~`,
       );

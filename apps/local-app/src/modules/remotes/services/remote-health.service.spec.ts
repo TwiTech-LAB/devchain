@@ -1,6 +1,7 @@
 import { sharedVmGuardStub } from '../../../common/test/shared-vm.stub';
 import { RemoteApiKeyService } from '../auth/remote-api-key.service';
 import { homedir } from 'node:os';
+import { RemoteApiKeyUnreadableError } from '../../../common/errors/error-types';
 import { RemoteHealthService } from './remote-health.service';
 import type { RemoteStorage } from '../../storage/interfaces/storage.interface';
 import type { RealtimeBroadcaster } from '../../realtime/ports/realtime-broadcaster.port';
@@ -72,6 +73,7 @@ describe('RemoteHealthService', () => {
   let providerSettings: { pushIfChanged: jest.Mock };
   let vaultPush: { pushIfChanged: jest.Mock; useHealth: jest.Mock };
   let integrationPush: { pushIfChanged: jest.Mock; useHealth: jest.Mock; noteReport: jest.Mock };
+  let phoneList: { exchange: jest.Mock; useHealth: jest.Mock };
   let operatorPublicSettings: {
     pushIfChanged: jest.Mock;
     useHealth: jest.Mock;
@@ -109,6 +111,7 @@ describe('RemoteHealthService', () => {
       useHealth: jest.fn(),
       noteReport: jest.fn(),
     };
+    phoneList = { exchange: jest.fn(), useHealth: jest.fn() };
     operatorPublicSettings = {
       pushIfChanged: jest.fn().mockResolvedValue(undefined),
       useHealth: jest.fn(),
@@ -142,6 +145,7 @@ describe('RemoteHealthService', () => {
       vaultPush as never,
       integrationPush as never,
       operatorPublicSettings as never,
+      phoneList as never,
     );
   });
 
@@ -402,6 +406,8 @@ describe('RemoteHealthService', () => {
       ['old', integrations],
       ['remote-1', integrations],
     ]);
+    // An un-pair by the user must reach a VM of another version too.
+    expect(phoneList.exchange.mock.calls.sort()).toEqual([['old'], ['remote-1']]);
     expect(integrationPush.noteReport.mock.calls.sort()).toEqual([
       ['old', { kind: 'status', status: integrations }],
       ['remote-1', { kind: 'status', status: integrations }],
@@ -468,6 +474,7 @@ describe('RemoteHealthService', () => {
     expect(service.getState('unknown')).toEqual({
       online: false,
       apiKeyRejected: false,
+      apiKeyUnreadable: false,
       version: null,
       versionMatches: false,
       homePath: null,
@@ -564,6 +571,23 @@ describe('RemoteHealthService', () => {
       'state',
       expect.objectContaining({ homePath: homePath ?? null, homePathMatches: matches }),
     );
+  });
+
+  it('forgets routine answer support after a rollback with the same version string', async () => {
+    let runtime: object = { version: '1.2.3', operatorRoutineAnswers: { v: 1 } };
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(jsonResponse(url.endsWith('/api/runtime') ? runtime : HOST_STATS)),
+    );
+    service.onModuleInit();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(service.getState('remote-1')).toMatchObject({
+      versionMatches: true,
+      operatorRoutineAnswers: true,
+    });
+    runtime = { version: '1.2.3' };
+    const legacy = await service.refresh('remote-1');
+    expect(legacy.versionMatches).toBe(true);
+    expect(legacy.operatorRoutineAnswers).toBeUndefined();
   });
 
   it('carries the real account ids the runtime reports, null when absent', async () => {
@@ -834,6 +858,38 @@ describe('RemoteHealthService', () => {
     expect(broadcaster.broadcastEvent).toHaveBeenCalledTimes(1);
   });
 
+  it('shows a stored key that does not open at the first poll, without a request, until it opens', async () => {
+    const read = jest.spyOn(apiKeys, 'get').mockRejectedValue(new RemoteApiKeyUnreadableError());
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(
+        jsonResponse(url.endsWith('/api/runtime') ? { version: '1.2.3' } : HOST_STATS),
+      ),
+    );
+    service.onModuleInit();
+    await tick();
+    expect(service.getState('remote-1')).toMatchObject({
+      online: false,
+      apiKeyRejected: false,
+      apiKeyUnreadable: true,
+      error: 'DevChain cannot open the stored API key of this VM. Enter it again.',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    read.mockResolvedValue('second');
+    expect(await service.refresh('remote-1')).toMatchObject({
+      online: true,
+      apiKeyUnreadable: false,
+      error: null,
+    });
+
+    fetchMock.mockRejectedValue(new Error('down'));
+    expect(await service.refresh('remote-1')).toMatchObject({
+      online: false,
+      apiKeyUnreadable: false,
+      error: 'down',
+    });
+  });
+
   it('does not emit on a no-op poll where nothing changed', async () => {
     fetchMock.mockImplementation((url: string) =>
       Promise.resolve(
@@ -884,6 +940,7 @@ describe('RemoteHealthService', () => {
     expect(service.getState('remote-1')).toEqual({
       online: false,
       apiKeyRejected: false,
+      apiKeyUnreadable: false,
       version: null,
       versionMatches: false,
       homePath: null,

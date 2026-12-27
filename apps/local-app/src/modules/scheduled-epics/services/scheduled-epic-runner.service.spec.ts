@@ -8,6 +8,7 @@ import type {
 } from '../../storage/models/domain.models';
 import type { EpicsService } from '../../epics/services/epics.service';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 function makeSchedule(overrides: Partial<ScheduledEpic> = {}): ScheduledEpic {
   return {
@@ -67,6 +68,9 @@ function makeEpic(): Epic {
     version: 1,
     data: null,
     skillsRequired: null,
+    kind: null,
+    remediatesEpicId: null,
+    remediatesTaskId: null,
     tags: [],
     createdAt: '2026-06-01T09:00:00.000Z',
     updatedAt: '2026-06-01T09:00:00.000Z',
@@ -131,15 +135,18 @@ describe('ScheduledEpicRunnerService', () => {
   let internals: RunnerInternals;
   let storage: ReturnType<typeof createMockStorage>;
   let epicsService: ReturnType<typeof createMockEpicsService>;
+  let journal: ProjectChangeJournal;
 
   beforeEach(() => {
     storage = createMockStorage();
     epicsService = createMockEpicsService();
+    journal = new ProjectChangeJournal();
     runner = new ScheduledEpicRunnerService(
       storage as unknown as StorageService,
       epicsService as unknown as EpicsService,
       undefined as never,
       createProjectWriteGateStub() as never,
+      journal,
     );
     internals = runner as unknown as RunnerInternals;
     storage.updateScheduledEpicRun.mockImplementation(async (_id, data) =>
@@ -156,6 +163,18 @@ describe('ScheduledEpicRunnerService', () => {
 
   afterEach(() => {
     runner.onModuleDestroy();
+  });
+
+  const journalled = () => {
+    const { generation } = journal.readAfter('proj-1', null, 0);
+    return journal.readAfter('proj-1', generation, 0).entries;
+  };
+  const failedRun = (failure: string) => ({
+    kind: 'automation',
+    code: 'scheduled_run_failed',
+    ref: 'sched-1',
+    trackId: null,
+    details: { failure },
   });
 
   describe('executeRun — shared claim path', () => {
@@ -178,6 +197,7 @@ describe('ScheduledEpicRunnerService', () => {
         'run-1',
         expect.objectContaining({ status: 'completed', createdEpicId: 'epic-1' }),
       );
+      expect(journalled()).toEqual([]);
     });
 
     it('records failure when execution throws', async () => {
@@ -196,6 +216,9 @@ describe('ScheduledEpicRunnerService', () => {
         'sched-1',
         expect.objectContaining({ lastRunStatus: 'failed', lastError: 'DB down' }),
       );
+      // The publication fails here (no events service), and the message is not a code.
+      expect(journalled()).toMatchObject([failedRun('EPIC_CREATE_FAILED')]);
+      expect(JSON.stringify(journalled())).not.toContain('DB down');
     });
 
     it('marks run failed when schedule not found', async () => {
@@ -400,6 +423,7 @@ describe('ScheduledEpicRunnerService', () => {
 
       await internals.recoverStaleRuns('proj-1', new Date().toISOString());
 
+      expect(journalled()).toMatchObject([failedRun('STALE_RUNNING_RECOVERED')]);
       expect(storage.updateScheduledEpicRun).toHaveBeenCalledWith(
         staleRun.id,
         expect.objectContaining({

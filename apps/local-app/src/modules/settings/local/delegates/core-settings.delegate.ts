@@ -35,6 +35,8 @@ import {
 
 const logger = createLogger('CoreSettingsDelegate');
 
+export const PROVIDER_USAGE_SETTINGS_CHANGED_EVENT = 'settings.provider-usage.changed';
+
 type ProviderUsageSettingsDto = NonNullable<SettingsDto['providerUsage']>;
 const PROVIDER_USAGE_FIELDS = Object.keys(
   ProviderUsageSettingsSchema.shape,
@@ -464,6 +466,10 @@ export class CoreSettingsDelegate {
     });
 
     logger.info('Settings updated');
+
+    if (settings.providerUsage !== undefined) {
+      this.eventEmitter.emit(PROVIDER_USAGE_SETTINGS_CHANGED_EVENT);
+    }
 
     if (settings.terminal?.scrollbackLines !== undefined) {
       const payload = {

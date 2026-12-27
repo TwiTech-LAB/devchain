@@ -3,11 +3,13 @@ import {
   STORAGE_SERVICE,
   type ListResult,
   type AgentStorage,
+  type EpicStorage,
   type ProjectStorage,
   type ReviewStorage,
   type TrackStorage,
 } from '../../storage/interfaces/storage.interface';
 import type {
+  Agent,
   Review,
   ReviewComment,
   ReviewCommentTarget,
@@ -23,7 +25,11 @@ import {
   NotFoundError,
   ForbiddenError,
 } from '../../../common/errors/error-types';
+import type { ProjectChangeInput } from '../../project-changes/project-change-entry';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+
+type ReviewChange = Extract<ProjectChangeInput, { kind: 'review' }>;
 
 export interface CreateReviewInput {
   projectId: string;
@@ -86,11 +92,61 @@ export class ReviewsService {
 
   constructor(
     @Inject(STORAGE_SERVICE)
-    private readonly storage: AgentStorage & ProjectStorage & ReviewStorage & TrackStorage,
+    private readonly storage: AgentStorage &
+      EpicStorage &
+      ProjectStorage &
+      ReviewStorage &
+      TrackStorage,
     private readonly eventsService: EventsService,
     private readonly gitService: GitService,
     private readonly gate: ProjectWriteGate,
+    private readonly journal: ProjectChangeJournal,
   ) {}
+
+  /**
+   * Prepares the journal entries of one review write. Call it before the write and the result
+   * right after it, so that no other change of the review comes between the write and its entry.
+   */
+  private async changeRecorder({
+    projectId,
+    epicId,
+  }: Pick<Review, 'projectId' | 'epicId'>): Promise<
+    (
+      review: Pick<Review, 'id' | 'trackId'>,
+      code: ReviewChange['code'],
+      data?: Pick<ReviewChange, 'changes' | 'counters' | 'related'>,
+    ) => void
+  > {
+    const ownEpicId = await this.ownEpicId(projectId, epicId);
+    return ({ id, trackId }, code, data) => {
+      this.journal.append(projectId, {
+        ...data,
+        kind: 'review',
+        code,
+        ref: id,
+        trackId: trackId ?? null,
+        related: { ...data?.related, ...(ownEpicId && { epicId: ownEpicId }) },
+      });
+    };
+  }
+
+  /** A review can name an epic of another project, whose ID a reader of this project may not see. */
+  private async ownEpicId(projectId: string, epicId: string | null): Promise<string | null> {
+    if (!epicId) return null;
+    try {
+      return (await this.storage.getEpic(epicId)).projectId === projectId ? epicId : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private static commentStatusCode(
+    before: ReviewCommentStatus,
+    after: ReviewCommentStatus,
+  ): 'comment_resolved' | 'comment_reopened' | null {
+    if ((before === 'open') === (after === 'open')) return null;
+    return after === 'open' ? 'comment_reopened' : 'comment_resolved';
+  }
 
   /**
    * Create a new review, optionally resolving refs to SHAs via GitService.
@@ -145,6 +201,10 @@ export class ReviewsService {
       }
     }
 
+    const record = await this.changeRecorder({
+      projectId: input.projectId,
+      epicId: input.epicId ?? null,
+    });
     const review = await this.storage.createReview({
       projectId: input.projectId,
       trackId,
@@ -160,6 +220,7 @@ export class ReviewsService {
       createdBy: input.createdBy ?? 'user',
       createdByAgentId: input.createdByAgentId ?? null,
     });
+    record(review, 'created', { changes: { status: { before: null, after: review.status } } });
 
     // Publish review.created event (best-effort)
     try {
@@ -252,6 +313,7 @@ export class ReviewsService {
     expectedVersion: number,
   ): Promise<Review> {
     const before = await this.storage.getReview(reviewId);
+    const record = await this.changeRecorder(before);
 
     const updated = await this.storage.updateReview(
       reviewId,
@@ -263,6 +325,9 @@ export class ReviewsService {
       },
       expectedVersion,
     );
+    record(updated, 'status_changed', {
+      changes: { status: { before: before.status, after: updated.status } },
+    });
 
     // Publish review.updated event (best-effort)
     try {
@@ -328,7 +393,11 @@ export class ReviewsService {
     const closed = await this.updateReview(reviewId, { status: 'closed' }, expectedVersion);
 
     try {
+      const record = await this.changeRecorder(closed);
       const deletedCount = await this.storage.deleteNonResolvedComments(reviewId);
+      if (deletedCount > 0) {
+        record(closed, 'comments_removed', { counters: { removed: deletedCount } });
+      }
       this.logger.log({ reviewId, deletedCount }, 'Deleted non-resolved comments on review close');
     } catch (error) {
       this.logger.warn(
@@ -345,8 +414,9 @@ export class ReviewsService {
    */
   async deleteReview(reviewId: string): Promise<void> {
     // The delete is a no-op for an unknown id; this read answers 404.
-    await this.storage.getReview(reviewId);
-    await this.storage.deleteReview(reviewId);
+    const review = await this.storage.getReview(reviewId);
+    const record = await this.changeRecorder(review);
+    if (await this.storage.deleteReview(reviewId)) record(review, 'deleted');
   }
 
   /**
@@ -361,6 +431,7 @@ export class ReviewsService {
    */
   async createComment(reviewId: string, input: CreateCommentInput): Promise<ReviewComment> {
     const review = await this.storage.getReview(reviewId);
+    await this.assertNoForeignAuthor(review.projectId, input.authorAgentId);
 
     // For replies, inherit file context from parent to maintain file association
     let filePath = input.filePath ?? null;
@@ -405,6 +476,7 @@ export class ReviewsService {
       }
     }
 
+    const record = await this.changeRecorder(review);
     const comment = await this.storage.createReviewComment(
       {
         reviewId,
@@ -421,6 +493,7 @@ export class ReviewsService {
       },
       resolvedTargetAgentIds,
     );
+    record(review, 'comment_added', { related: { commentId: comment.id } });
 
     // Publish review.comment.created event (best-effort)
     try {
@@ -475,6 +548,24 @@ export class ReviewsService {
     }
 
     return comment;
+  }
+
+  /** An author without an agent row passes: the write itself decides about it. */
+  private async assertNoForeignAuthor(
+    projectId: string,
+    authorAgentId: string | null | undefined,
+  ): Promise<void> {
+    if (!authorAgentId) return;
+    let author: Agent;
+    try {
+      author = await this.storage.getAgent(authorAgentId);
+    } catch (error) {
+      if (error instanceof NotFoundError) return;
+      throw error;
+    }
+    if (author.projectId !== projectId) {
+      throw new ValidationError('The comment author must belong to the project of the review.');
+    }
   }
 
   /**
@@ -564,7 +655,10 @@ export class ReviewsService {
 
     const review = await this.storage.getReview(reviewId);
 
+    const record = await this.changeRecorder(review);
     const updated = await this.storage.updateReviewComment(commentId, input, expectedVersion);
+    const code = ReviewsService.commentStatusCode(before.status, updated.status);
+    if (code) record(review, code, { related: { commentId } });
 
     // Publish review.comment.updated event if content changed (best-effort)
     if (input.content !== undefined && input.content !== before.content) {
@@ -617,7 +711,10 @@ export class ReviewsService {
     const comment = await this.verifyCommentOwnership(commentId, reviewId);
     const review = await this.storage.getReview(comment.reviewId);
 
+    const record = await this.changeRecorder(review);
     const updated = await this.storage.updateReviewComment(commentId, { status }, expectedVersion);
+    const code = ReviewsService.commentStatusCode(comment.status, updated.status);
+    if (code) record(review, code, { related: { commentId } });
 
     // Publish review.comment.resolved event (best-effort)
     try {

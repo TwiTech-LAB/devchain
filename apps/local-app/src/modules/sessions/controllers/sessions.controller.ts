@@ -20,6 +20,7 @@ import { ConversationCopyService } from '../services/conversation-copy/conversat
 import { SessionTreeService } from '../services/session-tree.service';
 import { SessionRuntime } from '../services/session-runtime';
 import {
+  PROMPT_OPEN_REASON,
   SessionsMessagePoolService,
   type ForceDeferredResult,
   type MessageLogEntry,
@@ -40,6 +41,7 @@ import {
   type SessionTreeNodeDto,
   type SessionTreeResponseDto,
 } from '../dtos/sessions.dto';
+import { AppError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 
@@ -79,6 +81,16 @@ const PoolsQuerySchema = z.object({
 
 const ReleaseHumanHoldSchema = z.object({
   projectId: z.string().uuid('projectId must be a valid UUID'),
+  /** The page showed the warning about a menu that DevChain sees. */
+  menuWarningShown: z.boolean().optional(),
+  draftWarningShown: z.boolean().optional(),
+  logPromptIds: z.array(z.string().uuid()).optional(),
+  permissionWarningShown: z.boolean().optional(),
+  permissionMarks: z
+    .array(
+      z.object({ requestId: z.string().uuid(), requests: z.number().int().positive() }).strict(),
+    )
+    .optional(),
 });
 
 const ForceDeferredSchema = z.object({
@@ -139,6 +151,10 @@ interface MessageDetailResponse {
 /** Response type for pools endpoint */
 interface PoolsResponse {
   pools: PoolDetails[];
+}
+
+function promptOpen(): AppError {
+  return new AppError(PROMPT_OPEN_REASON, 'PROMPT_OPEN', 409);
 }
 
 @ApiTags('Sessions')
@@ -231,7 +247,7 @@ export class SessionsController {
       throw new ConflictException('STATUS_RUNNING');
     }
 
-    return this.sessionsService.hardDeleteRecord(id);
+    return await this.sessionsService.hardDeleteRecord(id);
   }
 
   /**
@@ -494,6 +510,13 @@ export class SessionsController {
     const result = await this.messagePoolService.releaseHumanHeldMessages(
       parsedAgentId.data,
       parsedBody.data.projectId,
+      {
+        menuWarningShown: parsedBody.data.menuWarningShown,
+        draftWarningShown: parsedBody.data.draftWarningShown,
+        logPromptIds: parsedBody.data.logPromptIds,
+        permissionWarningShown: parsedBody.data.permissionWarningShown,
+        permissionMarks: parsedBody.data.permissionMarks,
+      },
     );
     if (result.status === 'not_found') {
       throw new NotFoundException('No human-held messages exist for this agent and project');
@@ -501,6 +524,7 @@ export class SessionsController {
     if (result.status === 'not_ready') {
       throw new ConflictException('Human input must remain idle for 30 seconds before release');
     }
+    if (result.status === 'prompt_open') throw promptOpen();
     return { released: true };
   }
 
@@ -533,6 +557,7 @@ export class SessionsController {
       throw new NotFoundException('No eligible deferred messages found for this agent and session');
     }
     if (result.status === 'conflict') {
+      if (result.promptOpen) throw promptOpen();
       throw new ConflictException(result.reason);
     }
     return result;

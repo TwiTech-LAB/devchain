@@ -55,6 +55,19 @@ describe('HookEventSchema (discriminated union)', () => {
     });
   });
 
+  describe('PermissionRequest', () => {
+    const { toolInput, toolUseId: _toolUseId, ...common } = preToolUse;
+    const permissionRequest = { ...common, hookEventName: 'PermissionRequest', toolName: 'Bash' };
+
+    it.each([{ toolInput }, { toolResponse: 'text' }, { command: 'rm' }])(
+      'refuses a detail of the tool call: %j',
+      (detail) => {
+        expect(HookEventSchema.safeParse(permissionRequest).success).toBe(true);
+        expect(HookEventSchema.safeParse({ ...permissionRequest, ...detail }).success).toBe(false);
+      },
+    );
+  });
+
   describe('turn hooks (UserPromptSubmit, Stop)', () => {
     const userPromptSubmit = {
       hookEventName: 'UserPromptSubmit',

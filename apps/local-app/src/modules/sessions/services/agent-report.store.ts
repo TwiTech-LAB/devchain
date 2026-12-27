@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { ValidationError } from '../../../common/errors/error-types';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { SessionRowStore, type AgentReportOwner } from '../../storage/sessions/session-row.store';
 import {
   type FinalAnswer,
@@ -98,7 +99,10 @@ export class AgentReportStore {
   private readonly histories = new Map<string, ProjectHistory>();
   private bytes = 0;
 
-  constructor(private readonly rows: SessionRowStore) {}
+  constructor(
+    private readonly rows: SessionRowStore,
+    private readonly journal: ProjectChangeJournal,
+  ) {}
 
   owner(sessionId: string): AgentReportOwner | null {
     return this.rows.getAgentReportOwner(sessionId);
@@ -137,6 +141,13 @@ export class AgentReportStore {
       this.bytes -= oldest.bytes;
       this.history(oldest.report.projectId).evictedThrough = oldest.sequence;
     }
+    this.journal.append(projectId, {
+      kind: 'report',
+      code: 'captured',
+      ref: report.reportId,
+      trackId,
+      related: { agentId, sessionId, turnId },
+    });
     return report.reportId;
   }
 

@@ -3,14 +3,15 @@ import type { Content } from '@tiptap/react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Link from '@tiptap/extension-link';
+import { richDraftFromEditor, type RichDraft } from '@/ui/lib/rich/tiptap-json';
 
 /**
  * Lazy-loaded rich editor for ExternalRichDocumentV1. The editor chunk is
  * only imported when a user explicitly starts an Edit; this component must
  * stay out of any statically imported graph. Starter-kit nodes outside the
  * closed canonical set (ordered lists, code blocks, strike, horizontal
- * rules) are disabled so the editor cannot produce unsupported content, and
- * links stay http(s)-only by backend validation.
+ * rules) are disabled. The schema still allows some content that the set
+ * cannot hold; the draft conversion refuses that content.
  */
 export function ExternalRichEditor({
   initialDocument,
@@ -18,7 +19,7 @@ export function ExternalRichEditor({
   ariaLabel,
 }: {
   initialDocument: Content;
-  onChange: (document: unknown) => void;
+  onChange: (draft: RichDraft) => void;
   ariaLabel: string;
 }) {
   // The editor is constructed exactly once per Edit; document swaps go
@@ -55,9 +56,19 @@ export function ExternalRichEditor({
           'aria-multiline': 'true',
           class: 'prose prose-sm max-w-none min-h-[8rem] focus:outline-none',
         },
+        handleDOMEvents: {
+          // The browser reports a moved caret later, with `selectionchange`. On a busy page a key
+          // can come first, and ProseMirror would apply it at the old caret. So report it now.
+          keydown: (view, event) => {
+            if (!event.isComposing) {
+              view.dom.ownerDocument.dispatchEvent(new Event('selectionchange'));
+            }
+            return false;
+          },
+        },
       },
       onUpdate: ({ editor }) => {
-        onChangeRef.current(editor.getJSON());
+        onChangeRef.current(richDraftFromEditor(editor.getJSON()));
       },
     },
     [],

@@ -60,7 +60,7 @@ describe('app socket pool', () => {
           transports: ['websocket'],
           reconnection: true,
           reconnectionDelay: 1000,
-          reconnectionAttempts: 10,
+          reconnectionAttempts: Infinity,
         }),
       );
     });

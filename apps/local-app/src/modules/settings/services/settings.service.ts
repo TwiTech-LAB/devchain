@@ -17,6 +17,10 @@ import type {
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
+import {
+  OperatorRoutineAnswersDelegate,
+  type RoutineAnswersChange,
+} from '../local/delegates/operator-routine-answers.delegate';
 import { PresetSettingsDelegate } from '../local/delegates/preset-settings.delegate';
 import { CoreSettingsDelegate } from '../local/delegates/core-settings.delegate';
 import { MessagePoolSettingsDelegate } from '../local/delegates/message-pool-settings.delegate';
@@ -89,6 +93,7 @@ export class SettingsService {
   private readonly skillsDelegate: SkillsSettingsDelegate;
   private readonly providerCliDelegate: ProviderCliSettingsDelegate;
   private readonly githubStarDelegate: GithubStarSettingsDelegate;
+  private readonly routineAnswers: OperatorRoutineAnswersDelegate;
   private readonly operatorMcpDelegate: OperatorMcpSettingsDelegate;
   private readonly operatorPublicDelegate: OperatorPublicSettingsDelegate;
   private readonly operatorVmBindings: OperatorVmBindingsDelegate;
@@ -105,6 +110,7 @@ export class SettingsService {
     this.skillsDelegate = new SkillsSettingsDelegate({ sqlite });
     this.providerCliDelegate = new ProviderCliSettingsDelegate({ sqlite });
     this.githubStarDelegate = new GithubStarSettingsDelegate({ sqlite });
+    this.routineAnswers = new OperatorRoutineAnswersDelegate(sqlite);
     this.operatorMcpDelegate = new OperatorMcpSettingsDelegate(sqlite, eventEmitter);
     this.operatorPublicDelegate = new OperatorPublicSettingsDelegate(sqlite, eventEmitter);
     this.operatorVmBindings = new OperatorVmBindingsDelegate(sqlite);
@@ -170,6 +176,18 @@ export class SettingsService {
     return this.coreDelegate.getEpicAssignedTemplate();
   }
 
+  isOperatorRoutineAnswersEnabled(projectId: string): boolean {
+    return this.routineAnswers.enabled(projectId);
+  }
+
+  getOperatorRoutineAnswers() {
+    return this.routineAnswers.list();
+  }
+
+  updateOperatorRoutineAnswers(change: RoutineAnswersChange, assertHome: () => void) {
+    return this.routineAnswers.update(change, assertHome);
+  }
+
   getOperatorMcpSettings(): OperatorMcpSettings {
     return this.operatorMcpDelegate.read();
   }
@@ -186,6 +204,14 @@ export class SettingsService {
 
   saveOperatorPermissionHead(identity: OperatorPermissionIdentity, head: OperatorPermissionHead) {
     return this.operatorMcpDelegate.savePermissionHead(identity, head);
+  }
+
+  getOperatorVersionSalt(): string | undefined {
+    return this.operatorMcpDelegate.readVersionSalt();
+  }
+
+  saveOperatorVersionSalt(salt: string): Promise<void> {
+    return this.operatorMcpDelegate.saveVersionSalt(salt);
   }
 
   getOperatorReplayCutoff(): number {

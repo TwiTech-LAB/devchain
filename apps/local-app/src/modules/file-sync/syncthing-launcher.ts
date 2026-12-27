@@ -40,6 +40,8 @@ export abstract class SyncthingLauncher {
   abstract findChildPid(pid: number): Promise<number | null>;
   abstract hasOwnershipCapabilities(pid: number): Promise<boolean>;
   abstract isAlive(pid: number): boolean;
+  /** SIGTERM, which lets Syncthing close its database; a process that is gone is not an error. */
+  abstract terminate(pid: number): void;
   /** SIGKILL; a process that is already gone is not an error. */
   abstract kill(pid: number): void;
 }
@@ -229,11 +231,19 @@ export class NodeSyncthingLauncher extends SyncthingLauncher {
     }
   }
 
+  terminate(pid: number): void {
+    sendSignal(pid, 'SIGTERM');
+  }
+
   kill(pid: number): void {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // Already gone.
-    }
+    sendSignal(pid, 'SIGKILL');
+  }
+}
+
+function sendSignal(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Already gone.
   }
 }

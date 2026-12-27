@@ -45,7 +45,15 @@ describe('SessionsMessagePoolService', () => {
   >;
   let mockCoordinator: jest.Mocked<Pick<SessionCoordinatorService, 'withAgentLock'>>;
   let mockTerminalIO: jest.Mocked<
-    Pick<TerminalIOService, 'deliver' | 'deliverImmediate' | 'deliverGuarded' | 'sendControl'>
+    Pick<
+      TerminalIOService,
+      | 'deliver'
+      | 'deliverImmediate'
+      | 'deliverGuarded'
+      | 'sendControl'
+      | 'releaseHolds'
+      | 'settleHoldWithoutDelivery'
+    >
   >;
   let mockSettings: jest.Mocked<
     Pick<SettingsService, 'getMessagePoolConfig' | 'getMessagePoolConfigForProject'>
@@ -102,6 +110,8 @@ describe('SessionsMessagePoolService', () => {
     };
 
     mockTerminalIO = {
+      releaseHolds: jest.fn().mockResolvedValue(true),
+      settleHoldWithoutDelivery: jest.fn(),
       deliver: jest.fn().mockResolvedValue({ confirmed: true, nonce: 'abc1234', retryCount: 0 }),
       deliverImmediate: jest
         .fn()

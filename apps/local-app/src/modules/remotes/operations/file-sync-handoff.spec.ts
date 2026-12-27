@@ -1314,8 +1314,8 @@ describe('split git handoffs', () => {
     jest.spyOn(home, 'status');
     vm.scan.mockClear();
     await handoff.final(run, 'p1');
-    expect(scan).toHaveBeenCalledWith('code:p1', undefined);
-    expect(vm.scan).toHaveBeenCalledWith('code:p1', undefined, undefined);
+    expect(scan).toHaveBeenCalledWith('code:p1', expect.any(AbortSignal));
+    expect(vm.scan).toHaveBeenCalledWith('code:p1', undefined, undefined, true);
     expect(revert).not.toHaveBeenCalledWith('code:p1');
     expect(revert).toHaveBeenCalledWith('git:p1');
     expect(wait).toHaveBeenCalledWith(
@@ -1640,6 +1640,194 @@ describe('split git handoffs', () => {
       handoff.interrupt('op-1');
       await expect(second).rejects.toThrow('The Connect was cancelled.');
       rescan.release(1);
+    });
+
+    /** A connected project with a Git folder, ready for the final sync of a Disconnect. */
+    async function connected() {
+      const context = setup(true);
+      await context.handoff.initial(context.run, 'p1');
+      await context.handoff.flipToHost(context.run, 'p1');
+      return context;
+    }
+    type Connected = Awaited<ReturnType<typeof connected>>;
+    const CANCELLED = 'The Disconnect was cancelled.';
+    const mergeConnect = ({ handoff, run }: Connected) => {
+      run.details.fileSyncMode = 'merge';
+      return handoff.initial(run, 'p1');
+    };
+    const shareCopy = ({ handoff, run }: Connected) => {
+      const path = '/home/u/notes';
+      return handoff.copyShare(run, { shareId: shareId(path), path, ignores: [] });
+    };
+
+    // The two-instance spec shows that the option reaches the request to the VM.
+    it.each<[string, string[], (context: Connected) => Promise<void>]>([
+      ['a merge Connect', ['code:p1', 'code:p1'], mergeConnect],
+      ['a Disconnect', ['code:p1', 'git:p1'], ({ handoff, run }) => handoff.final(run, 'p1')],
+      ['a share copy', [shareFolderId('/home/u/notes')], shareCopy],
+      [
+        'a Force sync from the VM',
+        ['code:p1', 'code:p1'],
+        ({ handoff, run }) => handoff.forceCopy(run, 'p1', 'vm', ['code']),
+      ],
+    ])('%s waits for each slow VM scan', async (_, folderIds, start) => {
+      const context = await connected();
+      const { scan } = context.vm;
+      scan.mockClear();
+
+      await start(context);
+
+      expect(scan.mock.calls.map(([folderId, , ...options]) => [folderId, ...options])).toEqual(
+        folderIds.map((folderId) => [folderId, undefined, true]),
+      );
+    });
+
+    // Each state holds until the cancel, so a missing signal fails the test with a timeout.
+    it.each<[string, (context: Connected) => () => boolean]>([
+      [
+        'VM Git to settle',
+        ({ host, vmRecord }) => {
+          const busy = { ...vmRecord(), vmHolds: { hold: 1 } } as unknown as GitCoordinatorRecord;
+          host.gitCoordinatorClose.mockResolvedValue(busy);
+          host.gitCoordinatorStatus.mockResolvedValue(busy);
+          return () => host.gitCoordinatorClose.mock.calls.length > 0;
+        },
+      ],
+      [
+        'the VM to connect',
+        ({ home }) => {
+          const isConnected = jest.spyOn(home, 'isConnected').mockResolvedValue(false);
+          return () => isConnected.mock.calls.length > 0;
+        },
+      ],
+      [
+        'a VM code folder scan that never answers',
+        ({ vm }) => {
+          const scan = vm.scan.getMockImplementation()!;
+          let scanning = false;
+          vm.scan.mockImplementation((id, ...rest) => {
+            if (id !== 'code:p1') return scan(id, ...rest);
+            scanning = true;
+            return new Promise(() => undefined);
+          });
+          return () => scanning;
+        },
+      ],
+      [
+        'the files of both folders',
+        ({ home }) => {
+          for (const id of ['code:p1', 'git:p1'])
+            home.need.set(id, { needItems: 1, needBytes: 64 });
+          const wait = jest.spyOn(home, 'waitForComplete');
+          return () => wait.mock.calls.length === 2;
+        },
+      ],
+    ])(
+      'ends final while it waits for %s, and the rollback resumes both folders',
+      async (_, hold) => {
+        const context = await connected();
+        const { home, peer, vm, handoff, run, vmRecord, host } = context;
+        const removed = [
+          vm.remove,
+          jest.spyOn(home, 'removeFolder'),
+          vm.revert,
+          jest.spyOn(home, 'revertLocalChanges'),
+        ];
+        const waiting = hold(context);
+        const final = handoff.final(run, 'p1');
+        final.catch(() => undefined);
+        await until(waiting);
+        expect(waiting()).toBe(true);
+
+        handoff.interrupt('op-1', CANCELLED);
+        await expect(final).rejects.toThrow(CANCELLED);
+
+        host.gitCoordinatorStatus.mockResolvedValue(vmRecord());
+        await handoff.flipBackToHost('r1', 'p1', false);
+        for (const side of [home, peer]) {
+          expect(side.folders.get('code:p1')).toMatchObject({ type: 'sendreceive', paused: false });
+        }
+        expect(peer.folders.get('git:p1')).toMatchObject({ type: 'sendonly', paused: false });
+        expect(home.folders.get('git:p1')).toMatchObject({ type: 'receiveonly', paused: false });
+        for (const change of removed) expect(change).not.toHaveBeenCalled();
+      },
+    );
+
+    // The two-instance spec covers the final sync of a Disconnect.
+    it.each<[string, number, (context: Connected) => Promise<void>]>([
+      ['the first VM scan of a merge Connect', 1, mergeConnect],
+      ['the last scans of a merge Connect', 2, mergeConnect],
+      ['the scans of a share copy', 1, shareCopy],
+    ])('does not start %s after a cancel during VM unpause %i', async (_, nth, start) => {
+      const context = await connected();
+      const { vm, handoff } = context;
+      const update = vm.update.getMockImplementation()!;
+      let unpauses = 0;
+      let answer: (() => void) | undefined;
+      vm.update.mockImplementation(async (id, patch, fence) => {
+        if (patch.paused === false && ++unpauses === nth)
+          await new Promise<void>((resolve) => (answer = resolve));
+        return update(id, patch, fence);
+      });
+      vm.scan.mockClear();
+      const step = start(context);
+      step.catch(() => undefined);
+      await until(() => answer !== undefined);
+      const scans = vm.scan.mock.calls.length;
+
+      handoff.interrupt('op-1', CANCELLED);
+      answer!();
+
+      await expect(step).rejects.toThrow(CANCELLED);
+      expect(vm.scan).toHaveBeenCalledTimes(scans);
+    });
+
+    it('keeps a cancelled merge Connect waiting for a VM scan that has not answered', async () => {
+      const { vm, handoff, run } = await connected();
+      const scan = vm.scan.getMockImplementation()!;
+      let answer!: () => void;
+      vm.scan.mockClear();
+      // The merge scans the VM once before the wait; the second scan belongs to the wait.
+      vm.scan
+        .mockImplementationOnce(scan)
+        .mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+      let ended = false;
+      run.details.fileSyncMode = 'merge';
+      const initial = handoff.initial(run, 'p1');
+      initial.catch(() => undefined).finally(() => (ended = true));
+      await until(() => vm.scan.mock.calls.length === 2);
+      expect(vm.scan).toHaveBeenCalledTimes(2);
+
+      handoff.interrupt('op-1');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(ended).toBe(false);
+
+      answer();
+      await expect(initial).rejects.toThrow('The Connect was cancelled.');
+    });
+
+    it('lets a started folder change of final finish before the cancel ends it', async () => {
+      const { peer, host, handoff, run } = await connected();
+      host.syncFolders.mockClear();
+      let answer!: () => void;
+      host.syncFolders.mockImplementationOnce(async (_r, request) => {
+        await new Promise<void>((resolve) => (answer = resolve));
+        return peer.ensureFolder(request);
+      });
+      let ended = false;
+      const final = handoff.final(run, 'p1');
+      final.catch(() => undefined).finally(() => (ended = true));
+      await until(() => host.syncFolders.mock.calls.length === 1);
+
+      handoff.interrupt('op-1', CANCELLED);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ended).toBe(false);
+
+      answer();
+      await expect(final).rejects.toThrow(CANCELLED);
+      // The second folder is not touched, and the rollback knows that a folder is paused.
+      expect(host.syncFolders).toHaveBeenCalledTimes(1);
+      expect(run.details.fileSyncPaused).toBe(true);
     });
   });
 });

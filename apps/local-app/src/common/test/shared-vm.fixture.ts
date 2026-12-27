@@ -1,7 +1,7 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -29,7 +29,7 @@ interface FakeSystem {
 const bootstrap = join(__dirname, '../../../../host-bootstrap');
 const loadBootstrap = createRequire(__filename);
 const { fakeSystem, snapshot } = loadBootstrap(join(bootstrap, 'test/helpers')) as {
-  fakeSystem: (options: { rootParent: string }) => FakeSystem;
+  fakeSystem: () => FakeSystem;
   snapshot: (file: string) => unknown;
 };
 const { createInstanceSystem } = loadBootstrap(join(bootstrap, 'lib/system')) as {
@@ -39,9 +39,12 @@ const { performClaim, readClaim } = loadBootstrap(join(bootstrap, 'lib/claim')) 
   performClaim: (claim: unknown, sys: VmSystem, log: () => void) => Promise<ClaimRecord>;
   readClaim: (sys: VmSystem) => ClaimRecord | null;
 };
-const { validateClaim } = loadBootstrap(join(bootstrap, 'lib/validate')) as {
+const { validateClaim, HOME_ROOTS } = loadBootstrap(join(bootstrap, 'lib/validate')) as {
   validateClaim: (body: unknown, options: { join: unknown }) => unknown;
+  HOME_ROOTS: string[];
 };
+// The VM accepts a claim only for a home folder under these roots; the fake VM lives in tmpdir().
+HOME_ROOTS.push(tmpdir());
 const { reserveJoin, beginJoinClaim, readRegistry, requireReservation } = loadBootstrap(
   join(bootstrap, 'lib/instances'),
 ) as {
@@ -60,7 +63,7 @@ const { requireHelperInstance } = loadBootstrap(join(bootstrap, 'lib/helper-inst
 
 /** Real registry/claim/update code and HTTPS; package/system commands stay at the OS boundary. */
 export class SharedVmFixture {
-  private readonly fake = fakeSystem({ rootParent: homedir() });
+  private readonly fake = fakeSystem();
   readonly root = this.fake.root;
   private readonly sys = this.fake.sys;
   private readonly servers = new Map<string, FakeBootstrapServer>();

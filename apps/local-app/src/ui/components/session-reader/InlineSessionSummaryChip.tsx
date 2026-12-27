@@ -12,6 +12,12 @@ import {
   formatCost,
   formatContextPercent,
 } from '@/ui/utils/session-reader-formatters';
+import {
+  NativeChildrenText,
+  nativeChildrenLabels,
+  partialSentences,
+  subAgentHint,
+} from './NativeChildrenHint';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -87,6 +93,8 @@ function MetricsPopoverContent({ metrics }: { metrics: UnifiedMetrics }) {
   const contextWindow = metrics.contextWindowTokens || 200_000;
   const totalContext = metrics.totalContextTokens;
   const modelCount = metrics.modelsUsed?.length ?? (metrics.primaryModel ? 1 : 0);
+  const hint = subAgentHint(metrics.nativeChildren);
+  const gaps = partialSentences(metrics.nativeChildren);
 
   return (
     <div className="space-y-2 text-xs">
@@ -103,6 +111,7 @@ function MetricsPopoverContent({ metrics }: { metrics: UnifiedMetrics }) {
           className="font-medium text-popover-foreground"
         />
         <MetricRow label="Cost" value={formatCost(metrics.costUsd)} />
+        {hint && <MetricRow label="Sub-agents" value={hint} />}
         <MetricRow
           label="Visible Context"
           value={`${formatTokens(metrics.visibleContextTokens)} (${formatContextPercent(metrics.visibleContextTokens, totalContext)} of total)`}
@@ -120,6 +129,13 @@ function MetricsPopoverContent({ metrics }: { metrics: UnifiedMetrics }) {
           <MetricRow label="Compactions" value={String(metrics.compactionCount)} />
         )}
       </div>
+      {gaps.length > 0 && (
+        <ul className="space-y-0.5 text-muted-foreground" data-testid="native-children-gaps">
+          {gaps.map((sentence) => (
+            <li key={sentence}>{sentence}</li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -187,6 +203,9 @@ export function InlineSessionSummaryChip({
           </span>,
         ]
       : []),
+    ...(metrics.nativeChildren
+      ? [<NativeChildrenText key="children" nativeChildren={metrics.nativeChildren} />]
+      : []),
     ...(visibleItems.context
       ? [
           <span key="context" className="inline-flex items-center gap-1 align-middle">
@@ -227,11 +246,15 @@ export function InlineSessionSummaryChip({
         ],
   );
 
+  const childrenAria = nativeChildrenLabels(metrics.nativeChildren)
+    .map((part) => `${part}, `)
+    .join('');
   const ariaLabel =
     `Session metrics: model ${metrics.primaryModel}` +
     `${modelCount > 1 ? ` plus ${modelCount - 1} more` : ''}, ` +
     `total ${formatTokens(metrics.totalTokens)} tokens, ` +
     `cost ${formatCost(metrics.costUsd)}, ` +
+    childrenAria +
     `context window ${formattedWindowPct} used, ` +
     `compactions ${metrics.compactionCount}` +
     (metrics.isOngoing ? ', ongoing' : '');

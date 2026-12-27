@@ -202,7 +202,7 @@ export function createLaunchPipelineHarness() {
     waitForOutput: jest.fn().mockResolvedValue(undefined),
     deliver: jest.fn().mockResolvedValue(undefined),
     deliverImmediate: jest.fn().mockResolvedValue(undefined),
-    sessionExists: jest.fn().mockResolvedValue(false),
+    checkSession: jest.fn().mockResolvedValue('gone'),
     startHealthCheck: jest.fn(),
   };
 
@@ -434,7 +434,7 @@ export function createRestorePipelineHarness<
     destroyExpectedSession: jest.fn().mockResolvedValue({ outcome: 'destroyed' }),
     setAlternateScreen: jest.fn().mockResolvedValue(undefined),
     typeCommand: jest.fn().mockResolvedValue(undefined),
-    sessionExists: jest.fn().mockResolvedValue(false),
+    checkSession: jest.fn().mockResolvedValue('gone'),
     startHealthCheck: jest.fn(),
   };
 

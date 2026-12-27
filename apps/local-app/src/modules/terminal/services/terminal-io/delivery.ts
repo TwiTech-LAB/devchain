@@ -12,8 +12,10 @@ import type {
 import { basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { HoldReason } from '../human-prompt-state.service';
 import { providerTraits } from '../../../providers/adapters/provider-traits';
 import type { ProviderTraits } from '../../../providers/provider-traits.types';
+import { findInputRow, showsInputBox } from './prompt-box';
 import { captureHistory, captureStrict, GUEST_IDENTITY, parseGuestPane } from './capture';
 import { readForegroundState, type ForegroundFailure, type ForegroundState } from './foreground';
 import { generateDeliveryNonce } from '../../../../common/delivery-nonce';
@@ -126,9 +128,11 @@ async function loadBuffer(
     signal,
   });
   if (!result.success) {
-    throw new Error(`Failed to load tmux buffer "${bufferName}": ${result.stderr}`);
+    throw new BufferLoadError(`Failed to load tmux buffer "${bufferName}": ${result.stderr}`);
   }
 }
+
+class BufferLoadError extends Error {}
 
 class GuestPane implements PinnedPane {
   inputPossible = false;
@@ -246,9 +250,16 @@ async function sendKeys(
   }
 }
 
-// Provider (`/compact`) and shell (`!git status`) commands would absorb the note.
+// An ESC[201~ in the text would end the bracketed paste, and the CLI would read the rest as
+// typed keys. Tab, LF and CR stay.
+function withoutPasteControls(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '');
+}
+
+// Provider (`/compact`) and shell (`!git status`) commands would absorb the note. The check
+// reads the text as the CLI receives it: a removed character can hide a leading command.
 export function startsWithCommand(text: string): boolean {
-  return /^\s*[/!]/.test(text);
+  return /^\s*[/!]/.test(withoutPasteControls(text));
 }
 
 export function isSubmission(keys: readonly string[]): boolean {
@@ -296,7 +307,8 @@ async function sendSubmitKeysWithRetry(
   try {
     await sendKeys(executor, target, keys);
   } catch (error) {
-    if (guard?.humanPrompt || guard?.guest || guard?.nonReplayable) throw error;
+    if (guard?.humanPrompt || guard?.guest || guard?.nonReplayable || guard?.passesMenu)
+      throw error;
     await new Promise((r) => setTimeout(r, 150));
     await guard?.check('submit_retry');
     guard?.authorize('submit_retry');
@@ -305,25 +317,21 @@ async function sendSubmitKeysWithRetry(
   guard?.recordSubmission(keys);
 }
 
-// The input box is the last line that starts with the marker, through the end of the capture.
-// Transcript lines can start with the marker too, but they always sit above the input box.
+// The input box goes from its marker through the end of the capture.
 function isMessageInInputBox(output: string, marker: string, nonce: string | undefined): boolean {
   const lines = output.split('\n');
-  let inputStart = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (lines[i].trim().startsWith(marker)) {
-      inputStart = i;
-      break;
-    }
-  }
+  const inputStart = findInputRow(lines, marker);
   if (inputStart === -1) return false;
   const inputBox = lines.slice(inputStart).join('\n');
   return (nonce != null && inputBox.includes(`[MsgId:${nonce}]`)) || /\[Pasted/i.test(inputBox);
 }
 
 // Presses the submit keys once more when the message is still in the input box 2 s after
-// the first submit. Never throws: the delivery has already happened, and a failed
-// delivery is resent, which would duplicate the message. Logs never include pane text.
+// the first submit. A prompt of the provider can hide the box with the message in it, so a
+// screen without the box proves nothing. The first Enter can already have chosen an entry of such
+// a prompt: the check after it only keeps later writes back. Throws only when a prompt stops the
+// delivery: the delivery has already happened, and a failed delivery is resent, which would
+// duplicate the message. Logs never include pane text.
 async function resubmitIfStillInInputBox(
   executor: ProcessExecutor,
   target: SessionTarget,
@@ -338,14 +346,21 @@ async function resubmitIfStillInInputBox(
     const result = await captureStrict(executor, target, CONFIRM_TAIL_LINES).catch(() => undefined);
     if (!result?.ok) return;
     polls += 1;
-    if (!isMessageInInputBox(result.output, options.marker, options.nonce)) return;
+    if (!isMessageInInputBox(result.output, options.marker, options.nonce)) {
+      if (guard?.checksLaterWrites && !showsInputBox(options.marker, result.output.split('\n')))
+        await guard.check('resubmit').catch((error: unknown) => {
+          if (error instanceof DeliveryStoppedError) throw error;
+        });
+      return;
+    }
     if (Date.now() - startedAt + SUBMIT_CHECK_INTERVAL_MS > SUBMIT_CHECK_TIMEOUT_MS) break;
   }
 
   try {
     await guard?.check('resubmit');
     if (submitGuard && !submitGuard()) return;
-  } catch {
+  } catch (error) {
+    if (error instanceof DeliveryStoppedError) throw error;
     return;
   }
 
@@ -359,6 +374,7 @@ async function resubmitIfStillInInputBox(
   try {
     await sendSubmitKeysWithRetry(executor, target, options.submitKeys, guard, true);
   } catch (error) {
+    if (error instanceof DeliveryStoppedError) throw error;
     logger.warn(
       { ...logContext, error: error instanceof Error ? error.message : String(error) },
       'Extra submit failed',
@@ -397,10 +413,12 @@ async function pasteAndSubmit(
         pendingBuffer = await prepareBuffer(executor, target, text, options.bracketed);
       }
       await guard?.check('pre_keys');
-      guard?.authorize('pre_keys');
-      await sendKeys(executor, target, options.preKeys);
-      if (options.preDelayMs && options.preDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, options.preDelayMs));
+      if (!guard?.passesMenu) {
+        guard?.authorize('pre_keys');
+        await sendKeys(executor, target, options.preKeys);
+        if (options.preDelayMs && options.preDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, options.preDelayMs));
+        }
       }
     }
 
@@ -445,11 +463,12 @@ async function pasteAndSubmit(
       await new Promise((r) => setTimeout(r, options.postPasteDelayMs));
     }
 
-    if (shouldTypeFollowNote(text, options)) {
+    if (!guard?.passesMenu && shouldTypeFollowNote(text, options)) {
       await typeFollowNote(executor, target, options.postPasteDelayMs, guard);
     }
     await sendSubmitKeysWithRetry(executor, target, options.submitKeys, guard);
-    if (!guard?.humanPrompt && options.inputPromptMarker && options.submitKeys.length > 0) {
+    const mayResubmit = !guard?.humanPrompt && !guard?.passesMenu;
+    if (mayResubmit && options.inputPromptMarker && options.submitKeys.length > 0) {
       await resubmitIfStillInInputBox(
         executor,
         target,
@@ -469,7 +488,7 @@ async function pasteAndSubmit(
 }
 
 function bufferContent(target: SessionTarget, text: string, bracketed: boolean) {
-  const prepared = text.replace(/\r?\n/g, '\r');
+  const prepared = (bracketed ? withoutPasteControls(text) : text).replace(/\r?\n/g, '\r');
   const payload = bracketed ? `\x1b[200~${prepared}\x1b[201~` : prepared;
   const safeSession = target.name.replace(/[^a-zA-Z0-9_.-]/g, '');
   const name = `devchain-${safeSession}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
@@ -759,6 +778,56 @@ export class ForegroundUnavailableError extends Error {
   }
 }
 
+/**
+ * A guarded key was sent, and the prompt was not read as clear since. Or the provider waits for a
+ * person. No text was written, only perhaps the first keys of a start, so the caller can wait with
+ * `HumanPromptStateService.waitForTurn` and try again.
+ */
+export class PromptHeldError extends Error {
+  constructor(readonly reason: HoldReason = 'operator_input') {
+    super('The prompt of the agent may contain text or a menu. Nothing was sent.');
+    this.name = 'PromptHeldError';
+  }
+}
+
+/**
+ * The provider started to wait for a person after the first write of this delivery. `deliver` and
+ * `deliverImmediate` turn it into an unconfirmed result: a refusal would let the caller send again.
+ */
+class DeliveryStoppedError extends Error {
+  constructor() {
+    super('The delivery stopped, because the agent waits for an answer.');
+    this.name = 'DeliveryStoppedError';
+  }
+}
+
+/** The prompt of the agent is not free for this input. Nothing was written, and nothing waits. */
+export class PromptNotClearError extends Error {
+  constructor(readonly reason: HoldReason = 'operator_input') {
+    super('The prompt of the agent is not clear. Nothing was sent.');
+    this.name = 'PromptNotClearError';
+  }
+}
+
+/** Failures before the first write that say nothing against a later attempt. */
+export function canWaitForClearPrompt(error: unknown): boolean {
+  if (error instanceof ForegroundUnavailableError) return error.failure.reason !== 'cancelled';
+  return (
+    error instanceof ShellForegroundError ||
+    error instanceof InterruptedPasteError ||
+    error instanceof BufferLoadError ||
+    error instanceof PromptHeldError
+  );
+}
+
+/** Like an unknown state of the provider: it says nothing about the prompt that holds. */
+export function isUnreadableTerminal(error: unknown): boolean {
+  return (
+    (error instanceof ForegroundUnavailableError && error.failure.reason !== 'cancelled') ||
+    error instanceof BufferLoadError
+  );
+}
+
 export function isForegroundRefusal(
   error: unknown,
 ): error is ShellForegroundError | ForegroundUnavailableError {
@@ -806,6 +875,24 @@ function waitForRecovery(signal: AbortSignal): Promise<void> {
   });
 }
 
+export interface PromptHoldCheck {
+  /**
+   * Rejects when the message must not be written now. `foregroundGroup` is absent for a delivery
+   * without a foreground check.
+   */
+  verify(stage: ForegroundStage, foregroundGroup?: number): Promise<void>;
+  /** Runs before each write after the first one. False ends or postpones the delivery. */
+  canGoOn?(foregroundGroup?: number): Promise<boolean>;
+  /** The pane has unsent input that refuses the delivery. An open prompt comes first: it can wait. */
+  verifyBeforeRefusal?(foregroundGroup: number): Promise<void>;
+  /**
+   * A person released this delivery over a menu. It has one attempt: a menu shows no pasted text,
+   * and each further key can choose or cancel an entry of it.
+   */
+  readonly passesMenu?: boolean;
+  end(): void;
+}
+
 /** One instance spans FIFO entry, paste attempts and any later submit checks. */
 export class DeliveryGuard {
   private observed?: PinnedPane & { pid: number };
@@ -815,6 +902,8 @@ export class DeliveryGuard {
   pastePossible = false;
   submitted = false;
   submitKeysSucceeded = false;
+  /** A prompt opened after the first write, so the rest was not written. */
+  stopped = false;
 
   recordSubmission(keys: readonly string[]): void {
     if (keys.length) this.submitKeysSucceeded = true;
@@ -829,10 +918,19 @@ export class DeliveryGuard {
     private readonly lifetime?: AbortSignal,
     private readonly assertPaneAvailable?: (paneId?: string) => void,
     private readonly verifyGuest?: () => Promise<void>,
+    private readonly promptHold?: PromptHoldCheck,
   ) {}
 
   get guest(): boolean {
     return this.verifyGuest !== undefined;
+  }
+
+  get checksLaterWrites(): boolean {
+    return this.promptHold?.canGoOn !== undefined;
+  }
+
+  get passesMenu(): boolean {
+    return this.promptHold?.passesMenu === true;
   }
 
   get nonReplayable(): boolean {
@@ -885,9 +983,19 @@ export class DeliveryGuard {
       this.assertCurrent(stage);
       if (stage === 'entry') this.assertPaneAvailable?.(this.paneId);
       else if (this.verifyGuest) await this.verifyGuest();
+      await this.checkPrompt(stage);
       return;
     }
     const protection = this.options.protectedDelivery;
+    let paneRefusal: { readonly error: unknown } | undefined;
+    const assertPaneAvailable = (paneId: string) => {
+      try {
+        this.assertPaneAvailable?.(paneId);
+      } catch (error) {
+        if (!this.promptHold?.verifyBeforeRefusal) throw error;
+        paneRefusal = { error };
+      }
+    };
     const read = () =>
       readForegroundState(
         this.executor,
@@ -900,13 +1008,18 @@ export class DeliveryGuard {
               this.observed ??= { name: this.target.name, paneId, pid };
               if (this.observed.pid !== pid || this.observed.paneId !== paneId) return false;
               if (protection && !protection.isCurrent(this.writePossible)) return false;
-              if (stage === 'entry') this.assertPaneAvailable?.(paneId);
+              if (stage === 'entry') assertPaneAvailable(paneId);
               return true;
             },
       );
     this.attempt = 1;
     this.assertCurrent(stage);
     let state = await read();
+    if (paneRefusal) {
+      if (state.kind === 'program')
+        await this.promptHold?.verifyBeforeRefusal?.(state.foregroundGroup);
+      throw paneRefusal.error;
+    }
     if (
       protection &&
       protection.allowRecovery !== false &&
@@ -928,7 +1041,19 @@ export class DeliveryGuard {
     }
     if (state.kind !== 'unavailable' || state.reason !== 'cancelled') this.assertCurrent(stage);
     verifyForeground(this.target, state, stage, this.attempt, this.writePossible);
+    if (state.kind === 'program') await this.checkPrompt(stage, state.foregroundGroup);
     if (this.options.authorizeNonReplayableWrite) await this.options.authorizeNonReplayableWrite();
+  }
+
+  private async checkPrompt(stage: ForegroundStage, foregroundGroup?: number): Promise<void> {
+    if (!this.writePossible) return this.promptHold?.verify(stage, foregroundGroup);
+    if ((await this.promptHold?.canGoOn?.(foregroundGroup)) !== false) return;
+    // Only the first keys of a start were sent and no text, so the whole delivery can start again.
+    if (!this.pastePossible && !this.nonReplayable && !this.humanPrompt)
+      throw new PromptHeldError('provider_prompt');
+    this.stopped = true;
+    logger.warn({ stage }, 'Delivery stopped, because the agent waits for an answer');
+    throw new DeliveryStoppedError();
   }
 
   /** Call in the same synchronous turn as dispatch, even if the command may fail. */
@@ -939,6 +1064,7 @@ export class DeliveryGuard {
         throw new DeliveryRefusedError(this.target.name);
       }
       this.writePossible = true;
+      this.promptHold?.end();
       this.onStart?.();
     }
     if (stage === 'paste') this.pastePossible = true;
@@ -989,62 +1115,68 @@ export async function deliver(
   const confirm = options.confirm ?? true;
 
   let lastNonce = '';
+  let attempt = 0;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    lastNonce = generateDeliveryNonce();
-    const textWithNonce = `${text}\n[MsgId:${lastNonce}]`;
+  try {
+    for (; attempt < maxAttempts; attempt++) {
+      lastNonce = generateDeliveryNonce();
+      const textWithNonce = `${text}\n[MsgId:${lastNonce}]`;
 
-    await gap.ensureGap(options.agentId);
+      await gap.ensureGap(options.agentId);
 
-    try {
-      const result = await pasteAndSubmit(
-        executor,
-        target,
-        textWithNonce,
-        {
-          bracketed,
-          submitKeys,
-          preKeys: attempt === 0 ? options.preKeys : undefined,
-          preDelayMs: options.preDelayMs,
-          postPasteDelayMs,
-          confirm,
-          nonce: lastNonce,
-          confirmTimeoutMs,
-          baselineAfterPreKeys,
-          followNote: options.followNote,
-          inputPromptMarker: options.inputPromptMarker,
-        },
-        guard,
-        submitGuard,
-      );
-
-      const confirmed = !options.failureNotice || !confirm || result.method !== undefined;
-      return { confirmed, nonce: lastNonce, retryCount: attempt, method: result.method };
-    } catch (error) {
-      if (options.authorizeNonReplayableWrite || !(error instanceof PasteNotConfirmedError))
-        throw error;
-      if (attempt < maxAttempts - 1) {
-        await guard.check('escape');
-        guard.authorize('escape');
-        try {
-          await sendKeys(executor, target, ['Escape']);
-        } catch {}
-        await new Promise((r) => setTimeout(r, 200));
-        continue;
-      }
-
-      if (submitKeys.length > 0) {
-        await guard.check('fallback_submit');
-        guard.authorize('fallback_submit');
-      }
       try {
-        await sendKeys(executor, target, submitKeys);
-        guard.recordSubmission(submitKeys);
-      } catch (submitError) {
-        if (options.failureNotice) throw submitError;
+        const result = await pasteAndSubmit(
+          executor,
+          target,
+          textWithNonce,
+          {
+            bracketed,
+            submitKeys,
+            preKeys: attempt === 0 ? options.preKeys : undefined,
+            preDelayMs: options.preDelayMs,
+            postPasteDelayMs,
+            confirm,
+            nonce: lastNonce,
+            confirmTimeoutMs,
+            baselineAfterPreKeys,
+            followNote: options.followNote,
+            inputPromptMarker: options.inputPromptMarker,
+          },
+          guard,
+          submitGuard,
+        );
+
+        const confirmed = !options.failureNotice || !confirm || result.method !== undefined;
+        return { confirmed, nonce: lastNonce, retryCount: attempt, method: result.method };
+      } catch (error) {
+        if (options.authorizeNonReplayableWrite || !(error instanceof PasteNotConfirmedError))
+          throw error;
+        if (attempt < maxAttempts - 1 && !guard.passesMenu) {
+          await guard.check('escape');
+          guard.authorize('escape');
+          try {
+            await sendKeys(executor, target, ['Escape']);
+          } catch {}
+          await new Promise((r) => setTimeout(r, 200));
+          continue;
+        }
+
+        if (submitKeys.length > 0) {
+          await guard.check('fallback_submit');
+          guard.authorize('fallback_submit');
+        }
+        try {
+          await sendKeys(executor, target, submitKeys);
+          guard.recordSubmission(submitKeys);
+        } catch (submitError) {
+          if (options.failureNotice) throw submitError;
+        }
+        return { confirmed: false, nonce: lastNonce, retryCount: attempt };
       }
-      return { confirmed: false, nonce: lastNonce, retryCount: attempt };
     }
+  } catch (error) {
+    if (!(error instanceof DeliveryStoppedError)) throw error;
+    return { confirmed: false, nonce: lastNonce, retryCount: attempt };
   }
 
   return { confirmed: false, nonce: lastNonce, retryCount: maxAttempts - 1 };
@@ -1084,28 +1216,33 @@ export async function deliverImmediate(
   const nonce = generateDeliveryNonce();
   const textWithNonce = confirm ? `${text}\n[MsgId:${nonce}]` : text;
 
-  const result = await pasteAndSubmit(
-    executor,
-    target,
-    textWithNonce,
-    {
-      bracketed,
-      submitKeys,
-      preKeys: options.preKeys,
-      preDelayMs: options.preDelayMs,
-      postPasteDelayMs,
-      confirm,
-      nonce: confirm ? nonce : undefined,
-      confirmTimeoutMs,
-      followNote: options.followNote,
-      inputPromptMarker: options.inputPromptMarker,
-      baselineAfterPreKeys: true,
-    },
-    guard,
-    submitGuard,
-  );
+  try {
+    const result = await pasteAndSubmit(
+      executor,
+      target,
+      textWithNonce,
+      {
+        bracketed,
+        submitKeys,
+        preKeys: options.preKeys,
+        preDelayMs: options.preDelayMs,
+        postPasteDelayMs,
+        confirm,
+        nonce: confirm ? nonce : undefined,
+        confirmTimeoutMs,
+        followNote: options.followNote,
+        inputPromptMarker: options.inputPromptMarker,
+        baselineAfterPreKeys: true,
+      },
+      guard,
+      submitGuard,
+    );
 
-  return { confirmed: true, nonce, retryCount: 0, method: result.method };
+    return { confirmed: true, nonce, retryCount: 0, method: result.method };
+  } catch (error) {
+    if (!(error instanceof DeliveryStoppedError)) throw error;
+    return { confirmed: false, nonce, retryCount: 0 };
+  }
 }
 
 export async function sendControl(

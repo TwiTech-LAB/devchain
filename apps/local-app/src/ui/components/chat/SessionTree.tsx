@@ -34,7 +34,7 @@ export function sessionProviderMismatch(
   );
 }
 
-/** Why Restore is refused for a provider change: the launch provider and the viewing agent's. */
+/** Why a provider change blocks Restore or Fork: the launch provider and the viewing agent's. */
 export function providerMismatchReason(
   node: SessionTreeNode,
   currentProviderName: string,
@@ -124,7 +124,7 @@ export function otherOwnerHint(agentId: string, owner: SessionTreeNode): string 
 
 /**
  * The server's fork source rule. Unlike Restore, a source with no launch provider is a mismatch.
- * A running source is not offered at all, so status is not checked here.
+ * Status is not checked here: the live Fork offers a running source and has its own activity check.
  */
 export function forkSourceBlocked(node: SessionTreeNode, currentProviderName?: string | null) {
   return (
@@ -133,6 +133,24 @@ export function forkSourceBlocked(node: SessionTreeNode, currentProviderName?: s
     !node.providerSessionId ||
     !node.transcriptAvailable
   );
+}
+
+/** The reason comes from the server, so a newer server can send one that this version does not know. */
+export function savePointsUnavailableReason(
+  reason: Extract<SavePointAvailability, { available: false }>['reason'],
+): string {
+  switch (reason) {
+    case 'PROVIDER_UNSUPPORTED':
+      return 'Save points are not available for this provider yet.';
+    case 'TEAM_MEMBER':
+      return 'Save points are not available for team members.';
+    case 'TRACK_CHECKOUT_MISSING':
+      return 'The track checkout is missing.';
+    case 'TRACK_NOT_ACTIVE':
+      return 'The track is not active.';
+    default:
+      return 'Save points are not available.';
+  }
 }
 
 /** Save point controls are hidden for a team member and shown, enabled or not, for all others. */

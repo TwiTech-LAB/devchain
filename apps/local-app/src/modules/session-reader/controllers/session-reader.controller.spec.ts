@@ -27,24 +27,27 @@ const mockMetricsService = {
   registerStatsProvider: jest.fn(),
 } as never;
 
-const dtoEntries = new Map<string, CachedTranscriptDto>();
+const dtoEntries = new Map<string, CachedTranscriptDto & { generation: number }>();
 let dtoHits = 0;
 let dtoMisses = 0;
 const mockSessionCacheService = {
-  getDto: jest.fn((sessionId: string, maxToolResultLength: number, fingerprint: string) => {
-    const entry = dtoEntries.get(sessionId);
-    if (
-      entry?.maxToolResultLength === maxToolResultLength &&
-      entry.enrichmentFingerprint === fingerprint
-    ) {
-      dtoHits += 1;
-      return entry;
-    }
-    dtoMisses += 1;
-    return undefined;
-  }),
-  setDto: jest.fn((sessionId: string, entry: CachedTranscriptDto) => {
-    dtoEntries.set(sessionId, entry);
+  getDto: jest.fn(
+    (sessionId: string, generation: number, maxToolResultLength: number, fingerprint: string) => {
+      const entry = dtoEntries.get(sessionId);
+      if (
+        entry?.generation === generation &&
+        entry.maxToolResultLength === maxToolResultLength &&
+        entry.enrichmentFingerprint === fingerprint
+      ) {
+        dtoHits += 1;
+        return entry;
+      }
+      dtoMisses += 1;
+      return undefined;
+    },
+  ),
+  setDto: jest.fn((sessionId: string, generation: number, entry: CachedTranscriptDto) => {
+    dtoEntries.set(sessionId, { ...entry, generation });
   }),
   getDtoCacheStats: jest.fn(() => {
     const bytesEstimated = Array.from(dtoEntries.values()).reduce(
@@ -133,6 +136,7 @@ function makeAiChunk(id: string, messages: UnifiedMessage[]): UnifiedChunk {
 }
 
 const DEFAULT_TIMING: TranscriptTimingData = {
+  generation: 1,
   resolveMs: 1,
   parseOrCacheHitMs: 10,
   buildChunksMs: 2,

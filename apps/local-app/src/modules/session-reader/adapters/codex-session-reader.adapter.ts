@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
 import type {
@@ -22,6 +23,8 @@ import { isSyncthingMarker } from '../../../common/constants/syncthing-markers';
 
 const CODEX_ROOT = '.codex/sessions/';
 const PROVIDER_SESSION_ID_HEAD_BYTES = 8 * 1024;
+/** Longest first line (`session_meta`) read to classify a rollout whose head has no newline. */
+const CANDIDATE_HEADER_MAX_BYTES = 1024 * 1024;
 const THREAD_ID = '[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12}';
 const threadIdPattern = new RegExp(`^${THREAD_ID}$`, 'i');
 const rolloutPattern = new RegExp(`rollout-\\d{4}-\\d{2}-\\d{2}T[\\d-]+-(${THREAD_ID})$`, 'i');
@@ -30,6 +33,7 @@ type CodexSessionMeta = {
   id?: unknown;
   timestamp?: unknown;
   cwd?: unknown;
+  source?: unknown;
   history_base?: { thread_id?: unknown } | null;
 };
 
@@ -94,7 +98,8 @@ function parseCodexSessionMeta(content: string): TranscriptCandidateMetadata {
 
   const meta = parseCodexMetaLine(content.slice(0, firstNewline));
   if (!meta) return {};
-  const { id, timestamp, cwd } = meta;
+  const { id, timestamp, cwd, source } = meta;
+  if (source && typeof source === 'object' && 'subagent' in source) return { isSubagent: true };
 
   return {
     providerSessionId: typeof id === 'string' && id.trim().length > 0 ? id : undefined,
@@ -190,6 +195,7 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
       nextByteOffset: result.bytesRead,
       messageCount: result.messages.length,
       entries: result.messages,
+      continuationState: result.endTokenSnapshot,
       activityTitle: result.endTokenSnapshot.activity?.title ?? null,
       metrics: result.metrics,
       warnings: result.warnings,
@@ -282,7 +288,7 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
     const id =
       result.sessionId ?? codexRolloutSessionId(filePath) ?? path.basename(filePath, '.jsonl');
 
-    return {
+    const session: UnifiedSession = {
       id,
       providerName: this.providerName,
       filePath,
@@ -292,6 +298,14 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
       isOngoing: result.metrics.isOngoing,
       warnings: result.warnings,
     };
+    this.fullContinuations.set(session, result.endTokenSnapshot);
+    return session;
+  }
+
+  private readonly fullContinuations = new WeakMap<UnifiedSession, TokenSnapshot>();
+
+  continuationFromSession(session: UnifiedSession): TokenSnapshot | undefined {
+    return this.fullContinuations.get(session);
   }
 
   async getSummary(sourceRef: import('./session-reader-adapter.interface').SessionSourceRef) {
@@ -325,7 +339,36 @@ export class CodexSessionReaderAdapter implements SessionReaderAdapter {
    */
   extractCandidateMetadata(content: string): TranscriptCandidateMetadata | undefined {
     const meta = parseCodexSessionMeta(content);
-    return meta.providerSessionId || meta.timestamp || meta.workspacePath ? meta : undefined;
+    return meta.isSubagent || meta.providerSessionId || meta.timestamp || meta.workspacePath
+      ? meta
+      : undefined;
+  }
+
+  /**
+   * Streams the first line of a rollout up to {@link CANDIDATE_HEADER_MAX_BYTES} and classifies
+   * it like {@link extractCandidateMetadata}. Undefined when the line is unflushed, longer than
+   * the bound, or unreadable.
+   */
+  async extractCandidateMetadataFromFile(
+    filePath: string,
+  ): Promise<TranscriptCandidateMetadata | undefined> {
+    const stream = createReadStream(filePath, { end: CANDIDATE_HEADER_MAX_BYTES - 1 });
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream as AsyncIterable<Buffer>) {
+        const newline = chunk.indexOf(0x0a);
+        if (newline >= 0) {
+          chunks.push(chunk.subarray(0, newline + 1));
+          return this.extractCandidateMetadata(Buffer.concat(chunks).toString('utf8'));
+        }
+        chunks.push(chunk);
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      stream.destroy();
+    }
   }
 
   /**

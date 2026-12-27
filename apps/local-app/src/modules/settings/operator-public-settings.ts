@@ -14,9 +14,23 @@ export const OperatorPublicSettingsSchema = z
     name: z.string(),
     version: OperatorPublicSettingsDigestSchema,
     approvedHelpers: z.array(OperatorKeyIdentitySchema.strict()).optional(),
+    codeReadingEnabled: z.literal(false).optional(),
   })
   .strict();
 export type OperatorPublicSettings = z.infer<typeof OperatorPublicSettingsSchema>;
+
+/**
+ * The wire form of the code reading switch. The field is sent only when the switch is
+ * off, so a version or a snapshot from before this field stays the same.
+ */
+export function codeReadingToWire(enabled: boolean): { codeReadingEnabled?: false } {
+  return enabled ? {} : { codeReadingEnabled: false };
+}
+
+/** Reads the switch from its wire form: an absent field means on. */
+export function codeReadingFromWire(settings: { codeReadingEnabled?: false }): boolean {
+  return settings.codeReadingEnabled !== false;
+}
 
 export function findApprovedOperatorHelper(
   settings: OperatorPublicSettings | undefined,

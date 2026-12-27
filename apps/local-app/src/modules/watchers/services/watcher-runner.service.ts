@@ -12,6 +12,7 @@ import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-
 import { EventsService } from '../../events/services/events.service';
 import type { SessionDto } from '../../sessions/dtos/sessions.dto';
 import { WatcherTriggerState } from './watcher-trigger-state';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 /**
  * Cache TTL for viewport captures (2 seconds).
@@ -53,6 +54,7 @@ export class WatcherRunnerService implements OnModuleInit, OnModuleDestroy {
     private readonly sessionsService: SessionsService,
     private readonly terminalIO: TerminalIOService,
     private readonly eventsService: EventsService,
+    private readonly journal: ProjectChangeJournal,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -374,6 +376,15 @@ export class WatcherRunnerService implements OnModuleInit, OnModuleDestroy {
       triggerCount,
       triggeredAt: new Date().toISOString(),
     };
+
+    // IDs only: the matched text stays in the event.
+    this.journal.append(watcher.projectId, {
+      kind: 'automation',
+      code: 'watcher_matched',
+      ref: watcher.id,
+      trackId: agent?.trackId ?? null,
+      related: { ...(agent && { agentId: agent.id }), sessionId: session.id },
+    });
 
     await this.eventsService.publish('terminal.watcher.triggered', payload);
 

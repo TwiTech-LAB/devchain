@@ -82,6 +82,22 @@ async function openHeaderMenu(root: HTMLElement) {
   });
 }
 
+const CHILDREN = {
+  count: 2,
+  state: 'complete' as const,
+  limitations: [],
+  models: [
+    {
+      model: 'claude-haiku-4-5',
+      input: 400,
+      output: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      costUsd: 0.01,
+    },
+  ],
+};
+
 describe('InlineSessionSummaryChip', () => {
   const storageKey = 'devchain:chipVisibleItems';
   const defaultProps = {
@@ -540,5 +556,85 @@ describe('InlineSessionSummaryChip', () => {
       consoleErrorSpy.mockRestore();
       (globalThis as unknown as { window?: Window }).window = originalWindow;
     }
+  });
+
+  describe('native sub-agents', () => {
+    it('shows the hint inline and in the aria label, with parent-only model and context', () => {
+      render(
+        <InlineSessionSummaryChip
+          {...defaultProps}
+          metrics={makeMetrics({ totalTokens: 2900, nativeChildren: CHILDREN })}
+        />,
+      );
+      const chip = screen.getByRole('button');
+      expect(chip).toHaveTextContent('2.9k');
+      expect(chip).toHaveTextContent('incl. 2 sub-agents');
+      expect(chip).toHaveTextContent('claude-sonnet-4-6');
+      expect(chip).toHaveAttribute('aria-label', expect.stringContaining('incl. 2 sub-agents, '));
+      expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50');
+    });
+
+    it('labels a partial ledger and lists the gaps in the tooltip', async () => {
+      render(
+        <InlineSessionSummaryChip
+          {...defaultProps}
+          metrics={makeMetrics({
+            nativeChildren: { ...CHILDREN, state: 'partial', limitations: ['children_partial'] },
+          })}
+        />,
+      );
+      const chip = screen.getByRole('button');
+      expect(screen.getByTestId('native-children-partial')).toHaveTextContent('partial');
+      expect(chip).toHaveAttribute(
+        'aria-label',
+        expect.stringContaining('incl. 2 sub-agents, partial, '),
+      );
+      jest.useFakeTimers();
+      try {
+        fireEvent.pointerMove(chip);
+        act(() => {
+          jest.advanceTimersByTime(350);
+        });
+        await waitFor(() =>
+          expect(
+            screen.getAllByText(
+              'Some sub-agent usage is incomplete: a sub-agent has missing usage records, or nesting is too deep.',
+            ).length,
+          ).toBeGreaterThan(0),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+      expect(screen.getAllByText('Sub-agents').length).toBeGreaterThan(0);
+    });
+
+    it('renders as before without children', () => {
+      render(<InlineSessionSummaryChip {...defaultProps} />);
+      const chip = screen.getByRole('button');
+      expect(screen.queryByTestId('native-children-hint')).not.toBeInTheDocument();
+      expect(chip.textContent).toBe('claude-sonnet-4-6·2.4k·$0.04·50%');
+      expect(chip.getAttribute('aria-label')).toBe(
+        'Session metrics: model claude-sonnet-4-6, total 2.4k tokens, cost $0.04, context window 50% used, compactions 0',
+      );
+    });
+
+    it('passes the hint through the inline terminal header', () => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <InlineTerminalHeader
+            agentName="Coder"
+            hasTranscript
+            onTabChange={jest.fn()}
+            sessionChip={{
+              metrics: makeMetrics({ nativeChildren: CHILDREN }),
+              activeTab: 'terminal',
+              onSwitchToSession: jest.fn(),
+            }}
+          />
+        </QueryClientProvider>,
+      );
+      expect(screen.getByRole('button', { name: /incl\. 2 sub-agents/ })).toBeInTheDocument();
+    });
   });
 });

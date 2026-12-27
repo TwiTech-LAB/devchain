@@ -1,4 +1,4 @@
-# Prompt: Create Project Development Standards Documentation (v2)
+# Prompt: Create Project Development Standards Documentation (v2.1)
 
 You are an AI engineer creating a compact, project-specific development standards guide for future developers and AI agents. Work from the repository root and produce or update `docs/development-standards.md`.
 
@@ -71,7 +71,8 @@ You are an AI engineer creating a compact, project-specific development standard
 - Use project commands from manifests, task files, or CI whenever available.
 - If no command is present, write `Unknown`; do not pretend a command exists.
 - If a common ecosystem fallback is obvious, label it as `Recommended default`, not as a project rule.
-- The validation table must have three test rows. "Targeted tests" holds the project's command for one file or one test; run it while you work. "Affected tests" holds the command that runs only the tests affected by current changes (for example Jest `--changedSince=HEAD`), or `Unknown`; run it once before review. "Full test suite" holds `devchain queue full-tests -- <the project's full test command>`; run it before review only when "Affected tests" is `Unknown` or the change touches project-level files (test config, test setup, dependencies, build config). The queue runs one full suite at a time, because agents on one machine share its memory.
+- Include the three test rows below. Use the project's commands for a single file or test, tests affected by current changes, and the full suite.
+- For Epic Manager assignments, Workers run only targeted tests and report the results. The manager owns both broader checks. A passing affected run that explicitly covered the full suite on the same changes counts for both.
 
 Use this table format:
 
@@ -79,8 +80,8 @@ Use this table format:
 | --- | --- | --- | --- |
 | Build | `Unknown` | `Unknown` | Before review when build tooling is identified |
 | Targeted tests | `Unknown` | `Unknown` | While working |
-| Affected tests | `Unknown` | `Unknown` | Once before review |
-| Full test suite | `devchain queue full-tests -- <full test command>` | `Unknown` | Before review only for project-level changes or when Affected tests is `Unknown` |
+| Affected tests | `Unknown` | `Unknown` | Once on the combined changes before code review, if available |
+| Full test suite | `devchain queue full-tests -- <full test command>` | `Unknown` | Once before code review for Epic Manager assignments. For standalone work, run for project-level changes (dependencies, test config/setup or build config) or when Affected tests is `Unknown` |
 
 Helpful fallback examples, only when labeled `Recommended default`:
 

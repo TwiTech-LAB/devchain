@@ -394,6 +394,46 @@ describe('LocalStorageService - Hierarchical Epic List Integration', () => {
       expect(children.find((epic) => epic.id === childA1Id)?.createdBy).toBe('Creator Agent');
       expect(children.find((epic) => epic.id === childA2Id)?.createdBy).toBeNull();
     });
+
+    // SQLite layer: listSubEpicsForParents maps a hand-written column list.
+    it('reads kind and remediation IDs back through getEpic, the project list and sub-epic batching', async () => {
+      const fields = {
+        kind: 'remediation',
+        remediatesEpicId: 'source-root-id',
+        remediatesTaskId: 'source-task-id',
+      } as const;
+      const root = await service.createEpic({
+        projectId,
+        title: 'Kind root',
+        statusId: normalStatusId,
+        tags: [],
+        description: null,
+        data: null,
+        ...fields,
+      });
+      const child = await service.createEpic({
+        projectId,
+        title: 'Kind child',
+        statusId: normalStatusId,
+        parentId: root.id,
+        tags: [],
+        description: null,
+        data: null,
+      });
+
+      expect(await service.getEpic(root.id)).toMatchObject(fields);
+      const listed = await service.listProjectEpics(projectId, { type: 'all', limit: 1000 });
+      expect(listed.items.find((epic) => epic.id === root.id)).toMatchObject(fields);
+      const batched = await service.listSubEpicsForParents(projectId, [root.id], { type: 'all' });
+      expect(batched.get(root.id)).toMatchObject([
+        { id: child.id, kind: null, remediatesEpicId: null, remediatesTaskId: null },
+      ]);
+      expect(await service.getEpic(parentAId)).toMatchObject({
+        kind: null,
+        remediatesEpicId: null,
+        remediatesTaskId: null,
+      });
+    });
   });
 });
 

@@ -5,7 +5,7 @@ import { useHomeSocket } from './useHomeSocket';
 import { REMOTES_LIST_QUERY_KEY, REMOTE_BINDINGS_QUERY_KEY } from '@/ui/lib/backend-provider';
 import { useProjectNewestOperations } from './useProjectNewestOperations';
 import { useRemoteOperations } from './useRemoteOperations';
-import { remoteOperationsKeys } from '@/ui/pages/cloud/lib/remote-vm-query-keys';
+import { providerAuthKeys, remoteOperationsKeys } from '@/ui/pages/cloud/lib/remote-vm-query-keys';
 
 type RemoteOperationAction = Parameters<
   ReturnType<typeof useRemoteOperations>['action']['mutate']
@@ -205,6 +205,12 @@ it('applies a progress envelope to the cached row without a request unless the s
       queryKey: remoteOperationsKeys.newestOfProject('p1'),
     });
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: remoteOperationsKeys.all });
+
+    // The Logins tab shows a login that the operation stored or deleted.
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: providerAuthKeys.all });
+    const saved = { ...SYNC_PROGRESS, state: 'failed', details: { savedLogins: [] } };
+    act(() => handlers.message?.({ topic: 'remote-operations', type: 'progress', payload: saved }));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: providerAuthKeys.all });
   } finally {
     unmount();
     home.clear();
@@ -492,6 +498,33 @@ it.each([
         .map((mutation) => mutation.state.variables),
     });
     for (const secret of secrets) expect(retained).not.toContain(secret);
+  } finally {
+    unmount();
+    home.clear();
+    global.fetch = originalFetch;
+  }
+});
+
+it('reloads the operations when a Cancel is refused', async () => {
+  const home = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  jest.mocked(useHomeQueryClient).mockReturnValue(home);
+  const originalFetch = global.fetch;
+  global.fetch = jest.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === 'POST'
+      ? { ok: false, status: 409, json: async () => ({ message: 'Too late to cancel.' }) }
+      : { ok: true, json: async () => ({ items: [] }) },
+  ) as unknown as typeof fetch;
+  const { result, unmount } = renderHook(() => useRemoteOperations(), {
+    wrapper: ({ children }) => <QueryClientProvider client={home}>{children}</QueryClientProvider>,
+  });
+  try {
+    await waitFor(() => expect(home.getQueryData(remoteOperationsKeys.all)).toEqual([]));
+    const invalidate = jest.spyOn(home, 'invalidateQueries');
+
+    act(() => result.current.action.mutate({ action: 'cancel', operationId: 'op-1' }));
+
+    await waitFor(() => expect(result.current.action.isError).toBe(true));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: remoteOperationsKeys.all });
   } finally {
     unmount();
     home.clear();

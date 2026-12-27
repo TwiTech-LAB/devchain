@@ -87,7 +87,7 @@ describe('useMessagePools', () => {
     await waitFor(() => expect(result.current.pools).toBeDefined());
 
     await act(async () => {
-      await result.current.releaseHumanHeldMessages('agent-1');
+      await result.current.releaseHumanHeldMessages({ agentId: 'agent-1' });
     });
 
     expect(fetchMock).toHaveBeenCalledWith('/api/sessions/pools/agent-1/release-human-hold', {
@@ -108,9 +108,28 @@ describe('useMessagePools', () => {
     const { result } = renderHook(() => useMessagePools('project-1'), { wrapper: Wrapper });
     await waitFor(() => expect(result.current.pools).toBeDefined());
 
-    await expect(result.current.releaseHumanHeldMessages('agent-1')).rejects.toThrow(
+    await expect(result.current.releaseHumanHeldMessages({ agentId: 'agent-1' })).rejects.toThrow(
       'More recent terminal input postponed queued-message release.',
     );
+  });
+
+  it('gives the reason of the server when the agent waits for an answer', async () => {
+    const message = 'Answer the prompt in the terminal first';
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => ({
+      ok: !/release-human-hold|force-deferred/.test(String(input)),
+      status: 409,
+      json: async () => ({ pools: [makePool()], code: 'PROMPT_OPEN', message }),
+    }));
+    const { Wrapper } = createWrapper();
+    const { result } = renderHook(() => useMessagePools('project-1'), { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.pools).toBeDefined());
+    const force = { agentId: 'agent-1', sessionId: 'session-1', messageIds: ['msg-1'] };
+
+    await expect(result.current.releaseHumanHeldMessages({ agentId: 'agent-1' })).rejects.toThrow(
+      message,
+    );
+    const forced = await result.current.forceDeferredDelivery(force).catch((error) => error);
+    expect(forced).toMatchObject({ name: 'Error', message });
   });
 
   it('invalidates the project pools query on a messages/pools update envelope', async () => {

@@ -1,5 +1,5 @@
-import { SessionRowStore } from '../storage/sessions/session-row.store';
-import { Inject, Injectable } from '@nestjs/common';
+import { SessionRowStore, type TerminalLossReason } from '../storage/sessions/session-row.store';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { createLogger } from '../../common/logging/logger';
 import { ProviderAdapterFactory } from '../providers/adapters/provider-adapter.factory';
@@ -10,6 +10,7 @@ import type { ProviderSessionArtifacts } from '../runtime-context-capture/provid
 import { RuntimeDirectoryService } from '../runtime-directory/runtime-directory.service';
 import { DB_CONNECTION } from '../storage/db/db.provider';
 import { getRawSqliteClient } from '../storage/db/sqlite-raw';
+import { LaunchedProviderCliStore } from '../runtime-context-capture/launched-provider-cli.store';
 import type {
   SessionTerminalRuntimeDescriptor,
   SessionTerminalStartupEntry,
@@ -42,6 +43,7 @@ export class SessionTerminalRuntimeService {
     codexPluginProfiles: CodexPluginProfileMaterializerService,
     runtimeDirectory: RuntimeDirectoryService,
     private readonly sessionRows: SessionRowStore,
+    @Optional() private readonly launchedCli?: LaunchedProviderCliStore,
   ) {
     this.sqlite = getRawSqliteClient(db);
     this.artifactOwners = [
@@ -78,7 +80,6 @@ export class SessionTerminalRuntimeService {
       return Object.freeze({
         sessionId,
         tmuxSessionName,
-        normalizeLf: !behavior?.rawLineEndings,
         usesAlternateScreen: behavior?.usesAlternateScreen ?? false,
       });
     } catch {
@@ -91,7 +92,7 @@ export class SessionTerminalRuntimeService {
     return row?.status === 'running' ? row.provider_name_at_launch : null;
   }
 
-  listStartupSessions(): readonly SessionTerminalStartupEntry[] {
+  listStartupSessions(projectId?: string): readonly SessionTerminalStartupEntry[] {
     const rows = this.sqlite
       .prepare(
         `SELECT id, tmux_session_id
@@ -100,9 +101,13 @@ export class SessionTerminalRuntimeService {
            AND tmux_session_id IS NOT NULL
            AND tmux_session_id <> ''
            AND provider_name_at_launch IS NOT NULL
-           AND provider_name_at_launch <> ''`,
+           AND provider_name_at_launch <> ''
+           ${projectId === undefined ? '' : 'AND agent_id IN (SELECT id FROM agents WHERE project_id = ?)'}`,
       )
-      .all() as Array<{ id: string; tmux_session_id: string }>;
+      .all(...(projectId === undefined ? [] : [projectId])) as Array<{
+      id: string;
+      tmux_session_id: string;
+    }>;
 
     return rows.map((row) =>
       Object.freeze({
@@ -112,16 +117,26 @@ export class SessionTerminalRuntimeService {
     );
   }
 
-  retireConfirmedLoss(sessionId: string, reason: string): void {
+  canRetire(sessionId: string): boolean {
+    return this.sessionRows.canRetire(sessionId);
+  }
+
+  retireConfirmedLoss(sessionId: string, reason: string, end?: TerminalLossReason): void {
+    // Early write check: the artifact cleanup below touches the filesystem.
+    if (!this.canRetire(sessionId)) {
+      logger.info({ sessionId, reason }, 'Kept a lost terminal of a project not writable here');
+      return;
+    }
     logger.warn({ sessionId, reason }, 'Marking session as failed due to confirmed tmux loss');
     void this.releaseProviderArtifacts(sessionId);
 
     const now = new Date().toISOString();
-    this.sessionRows.retireConfirmedLoss(sessionId, now);
+    this.sessionRows.retireConfirmedLoss(sessionId, now, end);
   }
 
   releaseProviderArtifacts(sessionId: string): Promise<void> {
     this.runtimeContextCapture.clear(sessionId);
+    this.launchedCli?.delete(sessionId);
     for (const owner of this.artifactOwners) {
       void this.attemptCleanup(sessionId, owner, () =>
         owner.artifacts.cleanupSessionSync?.(sessionId),
@@ -171,7 +186,6 @@ export class SessionTerminalRuntimeService {
     return Object.freeze({
       sessionId,
       tmuxSessionName,
-      normalizeLf: true,
       usesAlternateScreen: false,
     });
   }

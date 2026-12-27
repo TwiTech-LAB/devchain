@@ -51,6 +51,7 @@ describe('SessionTerminalRuntimeService', () => {
     sqlite.exec(`
       CREATE TABLE sessions (
         id TEXT PRIMARY KEY,
+        agent_id TEXT,
         tmux_session_id TEXT,
         provider_name_at_launch TEXT,
         status TEXT NOT NULL,
@@ -59,6 +60,7 @@ describe('SessionTerminalRuntimeService', () => {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE agents (id TEXT PRIMARY KEY, project_id TEXT, track_id TEXT);
     `);
 
     providerAdapterFactory = { getAdapter: jest.fn() };
@@ -115,7 +117,7 @@ describe('SessionTerminalRuntimeService', () => {
     it('returns an immutable descriptor with provider policy for an eligible running row', () => {
       insertSession({ id: 'running', tmuxSessionName: 'tmux-running', providerName: 'opencode' });
       providerAdapterFactory.getAdapter.mockReturnValue({
-        terminalOutputBehavior: { rawLineEndings: true, usesAlternateScreen: true },
+        terminalOutputBehavior: { usesAlternateScreen: true },
       });
 
       const descriptor = service.getDescriptor('running');
@@ -123,7 +125,6 @@ describe('SessionTerminalRuntimeService', () => {
       expect(descriptor).toEqual({
         sessionId: 'running',
         tmuxSessionName: 'tmux-running',
-        normalizeLf: false,
         usesAlternateScreen: true,
       });
       expect(Object.isFrozen(descriptor)).toBe(true);
@@ -149,7 +150,6 @@ describe('SessionTerminalRuntimeService', () => {
       expect(service.getDescriptor('target')).toEqual({
         sessionId: 'target',
         tmuxSessionName: input?.tmuxSessionName ?? null,
-        normalizeLf: true,
         usesAlternateScreen: false,
       });
       expect(providerAdapterFactory.getAdapter).not.toHaveBeenCalled();
@@ -164,7 +164,6 @@ describe('SessionTerminalRuntimeService', () => {
       expect(service.getDescriptor('unknown')).toEqual({
         sessionId: 'unknown',
         tmuxSessionName: 'tmux-stored',
-        normalizeLf: true,
         usesAlternateScreen: false,
       });
     });
@@ -175,7 +174,6 @@ describe('SessionTerminalRuntimeService', () => {
       expect(service.getDescriptor('unavailable')).toEqual({
         sessionId: 'unavailable',
         tmuxSessionName: null,
-        normalizeLf: true,
         usesAlternateScreen: false,
       });
       expect(mockLogger.warn).toHaveBeenCalledWith(

@@ -1,3 +1,5 @@
+import { QuestionAnswerService } from '../../hooks/services/question-answer.service';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { randomUUID } from 'node:crypto';
 import type { LiveQuestion } from '@devchain/shared';
 import { QuestionsService } from '../../questions/questions.service';
@@ -222,8 +224,10 @@ describe('protected message ownership interleavings', () => {
         HumanPromptStateService,
         HumanPromptInputService,
         PendingAskUserQuestionService,
+        QuestionAnswerService,
         QuestionsService,
         QuestionDeliveryService,
+        ProjectChangeJournal,
         {
           provide: ProjectWriteGate,
           useValue: {
@@ -251,7 +255,7 @@ describe('protected message ownership interleavings', () => {
         SessionCoordinatorService,
         MessageLogService,
         { provide: ProcessExecutor, useValue: pane },
-        { provide: EventsService, useValue: { publish: jest.fn() } },
+        { provide: EventsService, useValue: { publish: jest.fn(), publishHint: jest.fn() } },
         {
           provide: SessionsService,
           useValue: {
@@ -370,14 +374,13 @@ describe('protected message ownership interleavings', () => {
           },
         ],
       })!;
-      questions.onNative(entry);
       const { runId, requestId } = questions.nativeBinding(entry)!;
       const target = { ...caller, toolUseId, runId, requestId };
       return {
         entry,
         store,
         read: () => questions.markRead(target, { agentId: caller.agentId }),
-        answer: (action: 'skip' | 'submit' = 'submit', authorize = accepted) =>
+        answer: (action: 'skip' | 'submit' = 'submit', authorize: () => Promise<void> = accepted) =>
           questions.replyToAskQuestion(
             { ...target, reply: action === 'skip' ? { action } : { action, selection: [[0]] } },
             caller.agentId,
@@ -385,6 +388,27 @@ describe('protected message ownership interleavings', () => {
           ),
       };
     }
+
+    it('sends nothing if the hook disconnects during the phone access check', async () => {
+      const { entry, answer } = picker();
+      const stop = new AbortController();
+      const hook = moduleRef.get(QuestionAnswerService).wait(
+        {
+          sessionId: entry.sessionId,
+          claudeSessionId: entry.claudeSessionId,
+          toolName: 'AskUserQuestion',
+          toolInput: { questions: entry.questions },
+          firedAtMs: Date.now(),
+        },
+        stop.signal,
+      );
+      const result = await answer('submit', async () => stop.abort());
+      expect(await hook).toEqual({});
+      expect(result).toEqual({ status: 'failed' });
+      expect(questions.nativeBinding(entry)).toBeUndefined();
+      await expect(answer()).rejects.toThrow('changed');
+      expect(pane.effects).toEqual([]);
+    });
 
     it.each(['submit', 'skip'] as const)(
       'claims one native %s and never queues a retry',
@@ -461,7 +485,7 @@ describe('protected message ownership interleavings', () => {
         readAt: null,
       });
       await expect(old.answer('skip')).rejects.toThrow('changed');
-      replacement.store.clearByToolUseId(caller.sessionId, 'size');
+      replacement.store.clearByToolUseId(caller.sessionId, 'size', 'answered');
       expect(
         (await questions.list(caller.projectId, 'User')).items.map((item) => item.source),
       ).toEqual(['agent']);
@@ -938,8 +962,11 @@ describe('protected message ownership interleavings', () => {
       expect(pane.effects).toEqual([]);
       session.activityState = 'idle';
       await release();
+      await jest.advanceTimersByTimeAsync(5000);
       expect(pane.effects.filter((e) => e.includes('paste:'))).toEqual([
-        expect.stringContaining('first\r---\rsecond\r---\rthird'),
+        expect.stringContaining('first'),
+        expect.stringContaining('second'),
+        expect.stringContaining('third'),
       ]);
       expect(messagePool.getMessageLog().map((entry) => entry.status)).toEqual([
         'delivered',

@@ -1,7 +1,8 @@
-import type {
-  EpicOperationContext,
-  UpdateEpicOperationInput,
-  UpdateEpicOutcome,
+import {
+  REMEDIATION_SOURCE_ERROR_CODES,
+  type EpicOperationContext,
+  type UpdateEpicOperationInput,
+  type UpdateEpicOutcome,
 } from '../../../epics/services/epics.service';
 import type {
   Status,
@@ -31,8 +32,6 @@ import {
   UpdateEpicResponse,
   DeleteEpicResponse,
   SessionContext,
-  AgentSessionContext,
-  GuestSessionContext,
   EpicParentSummary,
   type ListEpicsParams,
   type ListAssignedEpicsTasksParams,
@@ -51,6 +50,7 @@ import {
   type EpicRelationCandidatesPageResponse,
   type EpicRelationMutationResponse,
   type DeleteEpicRelationResponse,
+  type RemediatesSummary,
 } from '../../dtos/mcp.dto';
 import {
   mapEpicSummary,
@@ -61,6 +61,7 @@ import {
 } from '../mappers/dto-mappers';
 import { ServiceUnavailableError } from '../../../../common/errors/service-unavailable.error';
 import type { EpicToolContext } from './epic-context';
+import { listReviewRequests } from './review-requests';
 import {
   mapExternalTaskError,
   readExternalTaskForSession,
@@ -69,7 +70,13 @@ import {
   summarizeExternalTaskChange,
 } from './external-task-resolution';
 import type { ExternalTaskLinkInput } from '../../../storage/models/domain.models';
-import { resolveEpicId } from '../utils/resolve-epic-id';
+import { findStatusInProject } from '../utils/find-status';
+import {
+  callerSessionId,
+  epicNotFound,
+  epicOperationContext,
+  loadEpicInSession,
+} from '../utils/session-epics';
 import {
   resolveSessionContext,
   getActorFromContext,
@@ -85,6 +92,7 @@ import {
 } from '../../../epics/services/epic-relation-target-resolver';
 
 const logger = createLogger('McpService');
+const EPIC_DOMAIN_ERROR_CODES = new Set<string>(Object.values(REMEDIATION_SOURCE_ERROR_CODES));
 const EPIC_DETAIL_RELATION_LIMIT = 50;
 
 function mapRelation(row: EpicRelationListItem): EpicRelationSummary {
@@ -200,40 +208,6 @@ function mapRelationError(error: unknown): McpResponse {
   throw error;
 }
 
-function epicNotFound(epicId: string): McpResponse {
-  return {
-    success: false,
-    error: { code: 'EPIC_NOT_FOUND', message: `Epic ${epicId} was not found.` },
-  };
-}
-
-/** Loads the epic at `epicAddress` when it is in the project and in the caller's track. */
-async function loadEpicInSession(
-  ctx: EpicToolContext,
-  projectId: string,
-  epicAddress: string,
-  sessionContext: SessionContext,
-): Promise<{ epic: Epic } | McpResponse> {
-  const resolved = await resolveEpicId(
-    ctx.storage,
-    projectId,
-    epicAddress,
-    getSessionTrackScope(sessionContext),
-  );
-  if (!resolved.success) return resolved;
-  const epicId = (resolved.data as { epicId: string }).epicId;
-  try {
-    const epic = await ctx.storage.getEpic(epicId);
-    if (epic.projectId !== projectId || !inSessionTrack(epic, sessionContext)) {
-      throw new NotFoundError('Epic');
-    }
-    return { epic };
-  } catch (error) {
-    if (error instanceof NotFoundError) return epicNotFound(epicId);
-    throw error;
-  }
-}
-
 async function resolveEpicInSession(
   ctx: EpicToolContext,
   projectId: string,
@@ -244,15 +218,50 @@ async function resolveEpicInSession(
   return 'epic' in found ? { success: true, data: { epicId: found.epic.id } } : found;
 }
 
-/** The actor and the track of the caller, for an epic operation. */
-function epicOperationContext(sessionCtx: SessionContext): EpicOperationContext {
-  const actor =
-    sessionCtx.type === 'agent'
-      ? { type: 'agent' as const, id: (sessionCtx as AgentSessionContext).agent!.id }
-      : sessionCtx.type === 'guest'
-        ? { type: 'guest' as const, id: (sessionCtx as GuestSessionContext).guest!.id }
-        : null;
-  return { actor, trackId: getSessionTrackId(sessionCtx) };
+/**
+ * `remediates` for each remediation root among `epics`. A live source root or a live
+ * source task outside the caller's project and track withholds both IDs. A recorded
+ * ID that no longer exists hides nothing.
+ */
+async function remediatesByEpicId(
+  ctx: EpicToolContext,
+  projectId: string,
+  epics: readonly Epic[],
+  sessionContext: SessionContext,
+): Promise<Map<string, RemediatesSummary>> {
+  const remediations = epics.filter(
+    (epic): epic is Epic & { remediatesEpicId: string } =>
+      !epic.parentId && epic.kind === 'remediation' && !!epic.remediatesEpicId,
+  );
+  const result = new Map<string, RemediatesSummary>();
+  if (remediations.length === 0) return result;
+  const sourceIds = new Set<string>();
+  for (const epic of remediations) {
+    sourceIds.add(epic.remediatesEpicId);
+    if (epic.remediatesTaskId) sourceIds.add(epic.remediatesTaskId);
+  }
+  const [states, scopes] = await Promise.all([
+    ctx.storage.getRemediationStates(remediations.map((epic) => epic.id)),
+    ctx.storage.getEpicScopes([...sourceIds]),
+  ]);
+  const hidden = (id: string | null) => {
+    const scope = id ? scopes.get(id) : undefined;
+    return (
+      scope !== undefined &&
+      (scope.projectId !== projectId || !inSessionTrack(scope, sessionContext))
+    );
+  };
+  for (const epic of remediations) {
+    const state = states.get(epic.id);
+    if (!state) continue;
+    result.set(
+      epic.id,
+      hidden(epic.remediatesEpicId) || hidden(epic.remediatesTaskId)
+        ? { state: 'outside_scope' }
+        : { epicId: epic.remediatesEpicId, taskId: epic.remediatesTaskId, state },
+    );
+  }
+  return result;
 }
 
 export async function handleListEpics(ctx: EpicToolContext, params: unknown): Promise<McpResponse> {
@@ -315,8 +324,11 @@ export async function handleListEpics(ctx: EpicToolContext, params: unknown): Pr
     limitPerParent: 50,
   });
 
+  const remediates = await remediatesByEpicId(ctx, project.id, result.items, sessionContext);
   const epicsWithStatus = result.items.map((epic) => {
     const summary = mapEpicListItem(epic, agentNameById, validated.includeDescription === true);
+    const epicRemediates = remediates.get(epic.id);
+    if (epicRemediates) summary.remediates = epicRemediates;
     const status = statusById.get(epic.statusId);
     if (status) {
       summary.status = status.label;
@@ -384,11 +396,14 @@ export async function handleListAssignedEpicsTasks(
     const agentNameById = await resolveAgentNames(ctx.storage, agentIds);
 
     const lanes = await ctx.storage.listWorktrees(project.id);
+    const remediates = await remediatesByEpicId(ctx, project.id, result.items, sessionContext);
     const epicsWithStatus = result.items.map((epic) => {
       const summary: ListAssignedEpicsTasksResponse['epics'][number] = mapEpicSummary(
         epic,
         agentNameById,
       );
+      const epicRemediates = remediates.get(epic.id);
+      if (epicRemediates) summary.remediates = epicRemediates;
       const lane = lanes.find((row) => row.epicId === epic.id);
       if (lane) summary.worktreePath = lane.path;
       const status = statusById.get(epic.statusId);
@@ -445,24 +460,9 @@ export async function handleCreateEpic(
 
   let statusId: string | undefined;
   if (validated.statusName) {
-    const status = await ctx.storage.findStatusByName(project.id, validated.statusName);
-    if (!status) {
-      const statusesResult = await ctx.storage.listStatuses(project.id, {
-        limit: 1000,
-        offset: 0,
-      });
-      return {
-        success: false,
-        error: {
-          code: 'STATUS_NOT_FOUND',
-          message: `Status "${validated.statusName}" was not found for project.`,
-          data: {
-            availableStatuses: statusesResult.items.map((s) => ({ id: s.id, name: s.label })),
-          },
-        },
-      };
-    }
-    statusId = status.id;
+    const found = await findStatusInProject(ctx.storage, project.id, validated.statusName);
+    if (!('status' in found)) return found;
+    statusId = found.status.id;
   }
 
   const sessionCtx = sessionCtxResult.data as SessionContext;
@@ -491,9 +491,11 @@ export async function handleCreateEpic(
         ? { type: 'guest' as const, id: sessionCtx.guest.id }
         : null;
 
+    const sessionId = callerSessionId(sessionCtx);
     const context: EpicOperationContext = {
       actor,
       creatorAgentName: agentContext?.name,
+      ...(sessionId && { sessionId }),
     };
 
     // Refuses a disabled name here; EpicsService keeps the complete read for REST callers.
@@ -526,6 +528,7 @@ export async function handleCreateEpic(
         relation: validated.relation,
         relations: validated.relations,
         externalTaskLink,
+        kind: validated.kind,
       },
       context,
     );
@@ -597,10 +600,14 @@ export async function handleCreateEpic(
       if (error.details?.code === 'AMBIGUOUS_RELATED_EPIC') {
         return mapRelationError(error);
       }
+      const domainCode = error.details?.code;
       return {
         success: false,
         error: {
-          code: 'VALIDATION_ERROR',
+          code:
+            typeof domainCode === 'string' && EPIC_DOMAIN_ERROR_CODES.has(domainCode)
+              ? domainCode
+              : 'VALIDATION_ERROR',
           message: error.message,
           data: error.details,
         },
@@ -690,6 +697,10 @@ export async function handleGetEpicById(
   }
 
   const epicSummary = mapEpicSummary(epic, agentNameById);
+  const epicRemediates = (await remediatesByEpicId(ctx, project.id, [epic], sessionContext)).get(
+    epic.id,
+  );
+  if (epicRemediates) epicSummary.remediates = epicRemediates;
   const epicStatus = statusById.get(epic.statusId);
   if (epicStatus) {
     epicSummary.status = epicStatus.label;
@@ -741,6 +752,16 @@ export async function handleGetEpicById(
   const externalLinks = await ctx.storage.listExternalTaskLinksForEpic(epic.id);
   if (externalLinks.length > 0) {
     response.externalLinks = externalLinks.map(summarizeExternalLink);
+  }
+
+  if (ctx.gateEvents) {
+    const reviewRequests = await listReviewRequests(
+      ctx.gateEvents,
+      ctx.storage,
+      epic,
+      sessionContext,
+    );
+    if (reviewRequests) response.reviewRequests = reviewRequests;
   }
 
   return { success: true, data: response };
@@ -1032,25 +1053,14 @@ export async function handleUpdateEpic(
     updateData.skillsRequired = validated.skillsRequired;
   }
 
+  if (validated.kind !== undefined) {
+    updateData.kind = validated.kind;
+  }
+
   if (validated.statusName) {
-    const status = await ctx.storage.findStatusByName(project.id, validated.statusName);
-    if (!status) {
-      const statusesResult = await ctx.storage.listStatuses(project.id, {
-        limit: 1000,
-        offset: 0,
-      });
-      return {
-        success: false,
-        error: {
-          code: 'STATUS_NOT_FOUND',
-          message: `Status "${validated.statusName}" was not found for project.`,
-          data: {
-            availableStatuses: statusesResult.items.map((s) => ({ id: s.id, name: s.label })),
-          },
-        },
-      };
-    }
-    updateData.statusId = status.id;
+    const target = await findStatusInProject(ctx.storage, project.id, validated.statusName);
+    if (!('status' in target)) return target;
+    updateData.statusId = target.status.id;
   }
 
   if (validated.assignment) {

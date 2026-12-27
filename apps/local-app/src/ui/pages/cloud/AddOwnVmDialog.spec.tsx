@@ -1,5 +1,5 @@
 // Layer: component. Request assertions prove both own-VM setup paths carry the key.
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MIN_HOST_IMAGE_VERSION } from '@/modules/remotes/host-image';
@@ -571,7 +571,13 @@ describe('AddOwnVmDialog', () => {
   });
 
   describe('install block', () => {
-    afterEach(() => {
+    // React can wait for its next step on the simulated clock. If the clock goes first, that step
+    // is lost, and React renders nothing more in this file.
+    afterEach(async () => {
+      cleanup();
+      await act(async () => {
+        jest.runOnlyPendingTimers();
+      });
       jest.useRealTimers();
     });
 
@@ -659,7 +665,9 @@ describe('AddOwnVmDialog', () => {
       });
       expect(probe).toHaveBeenCalledTimes(2);
     });
+  });
 
+  describe('install block text', () => {
     it('copies the install block', async () => {
       const clipboardWrite = jest.fn().mockResolvedValue(undefined);
       const user = userEvent.setup();
@@ -874,6 +882,26 @@ describe('AddOwnVmDialog', () => {
       // The VM always gets this PC's identity; the request carries no user or home.
       expect(onClaim.mock.calls[0][0]).not.toHaveProperty('userName');
       expect(onClaim.mock.calls[0][0]).not.toHaveProperty('homePath');
+    });
+
+    it('does not preselect a saved copy that its VM can still use', async () => {
+      const savedFrom = { remoteId: 'r-lab', name: 'vm-lab' };
+      entries = [
+        entry({ id: 'c1', provider: 'codex', kind: 'family', label: 'Copy', savedFrom }),
+        entry({ id: 'c2', provider: 'agy', kind: 'family', label: 'Agy copy', savedFrom }),
+        entry({ id: 'f2', provider: 'agy', kind: 'family', label: 'Agy login' }),
+      ];
+      const { onClaim } = renderDialog();
+      const user = userEvent.setup();
+      await toLogins(user);
+      await waitFor(() =>
+        expect(screen.getByRole('combobox', { name: 'agy login choice' })).toHaveTextContent(
+          'Agy login',
+        ),
+      );
+      await next(user);
+      await user.click(screen.getByRole('button', { name: 'Set up VM' }));
+      expect(onClaim.mock.calls[0][0].providerAuth).toEqual({ agy: 'reuse:f2' });
     });
 
     it('sends new logins and leaves out None', async () => {

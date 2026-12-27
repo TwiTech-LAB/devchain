@@ -4,7 +4,11 @@ import { Link, useLocation } from 'react-router-dom';
 import { AlertTriangle, Server } from 'lucide-react';
 import { Button } from '@/ui/components/ui/button';
 import { HOME_BACKEND } from '@/ui/lib/api-transport';
-import { useOptionalBackend, type ActiveRemote } from '@/ui/lib/backend-context';
+import {
+  useOptionalBackend,
+  type ActiveRemote,
+  type BackendContextValue,
+} from '@/ui/lib/backend-context';
 import { isHomeRoute } from '@/ui/lib/home-routes';
 
 const HomeQueryClientContext = createContext<QueryClient | undefined>(undefined);
@@ -79,6 +83,12 @@ interface UnusableRemote {
 }
 
 export function unusableRemote(remote: ActiveRemote): UnusableRemote | null {
+  if (remote.apiKeyUnreadable) {
+    return {
+      reason: `DevChain cannot open the stored API key of remote "${remote.name}". Use Enter API key in Remote VMs to open this project.`,
+      needsUpdate: false,
+    };
+  }
   if (!remote.online) {
     return {
       reason: `Remote "${remote.name}" is offline. Pages for this project load when it is reachable again.`,
@@ -98,6 +108,12 @@ export function unusableRemote(remote: ActiveRemote): UnusableRemote | null {
     };
   }
   return null;
+}
+
+/** True outside a backend provider, or when the project routing is known and its remote can serve it. */
+export function remoteUsable(backend: BackendContextValue | undefined): boolean {
+  if (!backend) return true;
+  return backend.ready && !(backend.activeRemote && unusableRemote(backend.activeRemote));
 }
 
 /**

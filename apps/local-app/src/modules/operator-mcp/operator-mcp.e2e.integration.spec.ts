@@ -10,6 +10,8 @@ import type { ScopedOperatorCaller } from './operator-mcp.service';
 import type { OperatorWorkspaceAuthority } from './operator-workspace-policy';
 import { generateHostApiKey } from '../remotes/host-api-key';
 import { seedRemoteProject } from '../../common/test/remote-project.fixture';
+import { QuestionDeliveryService } from '../questions/question-delivery.service';
+import { RemoteApiKeyService } from '../remotes/auth/remote-api-key.service';
 import { QuestionsService } from '../questions/questions.service';
 import { Controller, Get, Req, ServiceUnavailableException } from '@nestjs/common';
 import {
@@ -21,6 +23,7 @@ import { ProxmoxClient } from '@devchain/proxmox-client';
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import type { TestingModuleBuilder } from '@nestjs/testing';
 import type { FastifyRequest } from 'fastify';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -37,6 +40,7 @@ import {
   type TwoInstances,
 } from '../../common/test/two-instance.fixture';
 import { TunnelProgressReadService } from '../cloud-tunnel/services/tunnel-progress-read.service';
+import { CommittedEventStore } from '../events/services/committed-event.store';
 import { EventsService } from '../events/services/events.service';
 import { EventLogService } from '../events/services/event-log.service';
 import {
@@ -47,6 +51,11 @@ import { PendingAskUserQuestionService } from '../hooks/services/pending-ask-use
 import { formatToolResultText } from '../mcp/services/utils/tool-result-text';
 import { ProviderAdapterFactory } from '../providers/adapters/provider-adapter.factory';
 import { PROVIDER_USAGE_CHECKERS } from '../provider-usage/provider-usage.types';
+import type {
+  ProjectChangesPage,
+  ProjectChangesReset,
+  ProjectChangesResult,
+} from '../project-changes/project-changes-read.service';
 import { ProjectsService } from '../projects/services/projects.service';
 import type {
   ProjectProgress,
@@ -66,11 +75,17 @@ import { RemoteOperationRunner } from '../remotes/operations/remote-operation.ru
 import { HostSharedVmStore } from '../remotes/host/host-shared-vm.store';
 import { RemoteHealthService } from '../remotes/services/remote-health.service';
 import { TranscriptWatcherService } from '../session-reader/services/transcript-watcher.service';
+import { readSettingValue, writeRawSettingValue } from '../settings/local/project-settings-slices';
 import { SettingsService } from '../settings/services/settings.service';
 import type { StorageService } from '../storage/interfaces/storage.interface';
 import { SessionRowStore } from '../storage/sessions/session-row.store';
+import { ChildProcessExecutor } from '../terminal/services/process-executor/child-process-executor';
+import { ProcessExecutor } from '../terminal/services/process-executor/process-executor.port';
+import * as hostApiKey from '../remotes/host-api-key';
+import { OperatorMcpAccessService } from './operator-mcp-access.service';
 import { PtyService } from '../terminal/services/pty.service';
 import { TerminalIOService } from '../terminal/services/terminal-io/terminal-io.service';
+import { SessionsService } from '../sessions/services/sessions.service';
 import { TerminalSessionRegistry } from '../terminal/services/terminal-session/terminal-session-registry';
 import { OperationCatalog } from './operation-catalog';
 import { OperatorHttpDispatcher } from './operator-http-dispatcher';
@@ -200,7 +215,7 @@ async function callOnFallbackVm(
 ): Promise<ToolResult> {
   const result = await app.get(OperatorMcpService).callTool(`devchain_operations_${tool}`, args, {
     kind: 'token',
-    fallback: { ...fallback, confirmDestructive: false },
+    fallback: { ...fallback, confirmDestructive: false, codeReadingEnabled: true },
   });
   const content = result.content?.[0];
   if (content?.type !== 'text') throw new Error('Expected an operator text result');
@@ -323,6 +338,7 @@ function configureSessionStandIn(builder: TestingModuleBuilder): TestingModuleBu
       .overrideProvider(PtyService)
       .useValue({
         setOutputHandler: jest.fn(),
+        setExitHandler: jest.fn(),
         startStreaming: jest.fn().mockResolvedValue(undefined),
         stopStreaming: jest.fn(),
         isStreaming: jest.fn().mockReturnValue(false),
@@ -425,6 +441,7 @@ async function exerciseAgentSession(
 
 // Real HTTP, storage and route composition matter here because each component
 // can succeed on its own while dispatch reaches the wrong route or instance.
+import { VM_SIGN_INS_LOST_TEXT } from '../remotes/dtos/shared-vm.dto';
 describe('Operator MCP over HTTP', () => {
   let operatorFetch: ReturnType<typeof stubOperatorFetch>;
 
@@ -593,6 +610,13 @@ describe('Operator MCP over HTTP', () => {
         'Summarize the home fixture work.',
       );
 
+      // A question counts only in a session with a terminal, as in the question list.
+      api.app
+        .get(TerminalSessionRegistry)
+        .create(
+          sessionId,
+          api.app.get(SessionsService).getActiveSessionForAgent(agent.id)!.tmuxSessionId!,
+        );
       api.app.get(PendingAskUserQuestionService).set({
         projectId: project.id,
         agentId: agent.id,
@@ -628,8 +652,14 @@ describe('Operator MCP over HTTP', () => {
         agents: [
           expect.objectContaining({ id: agent.id, sessionId, online: true, waitingQuestion: true }),
         ],
-        waitingOnUser: { questions: 1, oldestQuestionAgeMs: expect.any(Number), vaultRequests: 0 },
+        waitingOnUser: {
+          questions: 1,
+          oldestQuestionAgeMs: expect.any(Number),
+          vaultRequests: 0,
+          items: [expect.objectContaining({ agentId: agent.id, sessionId, answerBy: 'user' })],
+        },
       });
+      api.app.get(TerminalSessionRegistry).dispose(sessionId);
       expect(progress).not.toHaveProperty('howItWorks');
       expect(progress.recentEpics.total).toBe(51);
       expect(progress.recentEpics.items).toHaveLength(20);
@@ -846,7 +876,6 @@ describe('Operator MCP over HTTP', () => {
           ({ method, path }) =>
             (path.startsWith('/api/vault/') && method !== 'GET') ||
             /^\/api\/e2ee\/devices\/[^/]+\/verify$/.test(path) ||
-            path === '/api/e2ee/devices/adopt' ||
             path === '/api/e2ee/pairing/complete' ||
             (method === 'PUT' && /^\/api\/e2ee\/devices\/[^/]+\/workspaces$/.test(path)),
         ),
@@ -1487,6 +1516,13 @@ describe('Operator MCP over HTTP', () => {
       }
     });
 
+    it('describes Reset and Destroy with the sign-ins that are lost', async () => {
+      for (const id of ['remotes.reset', 'remotes.destroy-vm']) {
+        const described = await call(origin, 'describe', { ids: [id] });
+        expect(JSON.stringify(readResult(described))).toContain(VM_SIGN_INS_LOST_TEXT);
+      }
+    });
+
     it('requires the destructive tool for VM operations that can remove or overwrite data', async () => {
       // The MCP boundary must reject the wrong tool before dispatching to any VM handler.
       const id = randomUUID();
@@ -1542,6 +1578,39 @@ describe('Operator MCP over HTTP', () => {
           }),
           { code: 'SECRET_INPUT_REFUSED', details: { path: `ssh.${field}` } },
         );
+      }
+    });
+
+    it('refuses to save a login of a VM as a new one, which needs a person', async () => {
+      const remote = await api.storage.createRemote({
+        name: 'Operator save fixture',
+        kind: 'address',
+        baseUrl: 'https://remote-save.example.test',
+      });
+      try {
+        const login = { name: 'codex', id: 'a'.repeat(32) };
+        const operation = await api.storage.createRemoteOperation({
+          kind: 'reset_vm',
+          remoteId: remote.id,
+          projectId: null,
+          steps: [],
+          details: { familyPull: { unsavedLogins: [{ ...login, savable: true }] } },
+        });
+        await api.storage.updateRemoteOperation(operation.id, { state: 'failed' });
+        const before = await api.storage.getRemoteOperation(operation.id);
+        const entries = await api.storage.listProviderAuthEntries();
+        readError(
+          await call(origin, 'destroy', {
+            operation: 'remotes.retry-operation',
+            params: { operationId: operation.id },
+            body: { vm: { saveAsNewLogins: [login] } },
+          }),
+          { code: 'SECRET_INPUT_REFUSED', details: { path: 'vm.saveAsNewLogins' } },
+        );
+        expect(await api.storage.getRemoteOperation(operation.id)).toEqual(before);
+        expect(await api.storage.listProviderAuthEntries()).toEqual(entries);
+      } finally {
+        await api.storage.deleteRemote(remote.id);
       }
     });
 
@@ -3089,6 +3158,466 @@ function scopedCall(app: NestFastifyApplication, caller: ScopedOperatorCaller, m
     ).result;
 }
 
+// These invariants cross the real HTTP controller, SQLite write queue and project teardown.
+describe('Home routine answers', () => {
+  const url = '/api/operator-mcp/routine-answers';
+  const key = 'operatorMcp.routineAnswersOff';
+  let api: ApiTestApp;
+  const add = async (name: string) =>
+    (await seedProject(api.storage, api.rootDir, name)).project.id;
+  const put = (payload: object) => api.app.inject({ method: 'PUT', url, payload });
+  const raw = () => readSettingValue(api.sqlite, key);
+  const enabled = (id: string) => api.app.get(SettingsService).isOperatorRoutineAnswersEnabled(id);
+
+  beforeEach(async () => {
+    api = await createApiTestApp(configureSessionStandIn);
+  });
+  afterEach(async () => api.close());
+
+  it('defaults to on without writing and keeps two simultaneous changes across deletion of a third project', async () => {
+    const a = await add('A');
+    const b = await add('B');
+    const c = await add('C');
+    expect((await api.app.inject(url)).json()).toMatchObject({
+      unreadable: false,
+      projects: expect.arrayContaining([
+        { id: a, enabled: true, name: 'A', workspace: expect.any(String), remote: null },
+      ]),
+    });
+    expect(enabled(a)).toBe(true);
+    expect(raw()).toBeUndefined();
+    expect((await put({ projectId: randomUUID(), enabled: false })).statusCode).toBe(404);
+    expect((await put({ projectId: c, enabled: false })).statusCode).toBe(200);
+    const access = api.app.get(OperatorMcpAccessService);
+    const gate = reserveTransactionAdmission(api.sqlite);
+    await gate.previous;
+    const pending = Promise.all([
+      access.updateRoutineAnswers({ projectId: a, enabled: false }),
+      api.storage.deleteProject(c),
+      access.updateRoutineAnswers({ projectId: b, enabled: false }),
+    ]);
+    gate.release();
+    await pending;
+    expect(new Set(JSON.parse(raw()!))).toEqual(new Set([a, b]));
+    expect([enabled(a), enabled(b)]).toEqual([false, false]);
+    expect((await put({ projectId: a, enabled: true })).statusCode).toBe(200);
+    expect([enabled(a), enabled(b)]).toEqual([true, false]);
+    expect((await put({ repair: true })).statusCode).toBe(409);
+    expect(enabled(a)).toBe(true);
+  });
+
+  it.each(['{', '{}', '[false]'])(
+    'leaves unreadable data untouched until repair and disables every remaining project (%s)',
+    async (value) => {
+      const a = await add('A');
+      const b = await add('B');
+      writeRawSettingValue(api.sqlite, key, value);
+      expect(enabled(a)).toBe(false);
+      expect((await api.app.inject(url)).json()).toMatchObject({
+        unreadable: true,
+        projects: expect.arrayContaining([expect.objectContaining({ id: b, enabled: false })]),
+      });
+      expect((await put({ projectId: b, enabled: true })).statusCode).toBe(409);
+      await api.storage.deleteProject(a);
+      expect(raw()).toBe(value);
+      const c = await add('C');
+      expect((await put({ repair: true })).json()).toMatchObject({ unreadable: false });
+      expect(JSON.parse(raw()!)).toEqual([b, c]);
+      expect([enabled(b), enabled(c)]).toEqual([false, false]);
+    },
+  );
+
+  // A real failed settings write must roll back the project deletion too.
+  it('rolls back project deletion if the opt-out cleanup fails', async () => {
+    const id = await add('Rollback');
+    expect((await put({ projectId: id, enabled: false })).statusCode).toBe(200);
+    api.sqlite.exec(`CREATE TEMP TRIGGER fail_cleanup BEFORE UPDATE ON settings
+      WHEN OLD.key = 'operatorMcp.routineAnswersOff'
+      BEGIN SELECT RAISE(ABORT, 'opt-out cleanup failed'); END`);
+    await expect(api.storage.deleteProject(id)).rejects.toThrow('opt-out cleanup failed');
+    expect((await api.storage.getProject(id)).id).toBe(id);
+    expect(enabled(id)).toBe(false);
+  });
+
+  // Exercise the same Full caller and export codec used by approved apps.
+  it('isolates opt-outs from ordinary saves, exports and Full catalog operations', async () => {
+    const id = await add('Protected');
+    const invoke = scopedCall(api.app, scopedCaller());
+    const readSettings = async () =>
+      readResult(await invoke('read', { operation: 'settings.get' }));
+    const before = await readSettings();
+    expect((await put({ projectId: id, enabled: false })).statusCode).toBe(200);
+    const saved = raw();
+    expect(
+      api.app
+        .get(OperationCatalog)
+        .list()
+        .some((op) => op.path.startsWith('/api/operator-mcp')),
+    ).toBe(false);
+    expect(
+      (
+        await api.app.inject({
+          method: 'PUT',
+          url: '/api/operator-mcp/config',
+          payload: { localEnabled: false },
+        })
+      ).statusCode,
+    ).toBe(200);
+    for (const input of [
+      { operation: 'settings.update' },
+      { operation: 'projects.update', params: { id } },
+    ]) {
+      await invoke('write', { ...input, body: { [key]: [], routineAnswers: true } });
+      expect(raw()).toBe(saved);
+    }
+    expect(await readSettings()).toEqual(before);
+    const exported = readResult(
+      await invoke('read', { operation: 'projects.export', params: { id } }),
+    );
+    expect(JSON.stringify(exported)).not.toContain('routineAnswers');
+    expect(enabled(id)).toBe(false);
+  });
+});
+
+// The route, the access rules and the journal wiring only prove themselves together.
+describe('project changes', () => {
+  type Invoke = (tool: Tool, args: object) => Promise<ToolResult>;
+
+  const changesArgs = (projectId: string, query: Record<string, string> = {}) => ({
+    operation: 'projects.get-changes',
+    params: { id: projectId },
+    query,
+  });
+  const readChanges = async <T extends ProjectChangesResult>(
+    invoke: Invoke,
+    projectId: string,
+    query: Record<string, string> = {},
+  ) => readResult<T>(await invoke('read', changesArgs(projectId, query)));
+  const bootstrap = (invoke: Invoke, projectId: string, query: Record<string, string> = {}) =>
+    readChanges<ProjectChangesReset>(invoke, projectId, query);
+
+  const openReviewsArgs = (projectId: string) => ({
+    operation: 'analytics.list-open-reviews',
+    query: { projectId },
+  });
+  const requestReview = ({ storage }: Pick<ApiTestApp, 'storage'>, projectId: string, id: string) =>
+    storage.runInSyncTransaction(() =>
+      storage.appendGateRequestInTransaction({
+        projectId,
+        agentId: 'reviewed-agent',
+        epics: [{ epicId: id, phaseRootId: id }],
+        attemptId: 'one',
+        recipientIds: ['reviewer'],
+      }),
+    );
+
+  async function expectRecoverable(invoke: Invoke, { recover }: ProjectChangesReset) {
+    expect(recover.length).toBeGreaterThan(0);
+    for (const args of recover) {
+      const { isError } = await invoke('read', args);
+      expect({ operation: args.operation, isError }).toEqual({
+        operation: args.operation,
+        isError: undefined,
+      });
+    }
+  }
+
+  describe('at home', () => {
+    let api: ApiTestApp;
+    let a: ReturnType<typeof seedRemoteProject>;
+    let b: ReturnType<typeof seedRemoteProject>;
+    let local: Invoke;
+    let selected: Invoke;
+
+    beforeAll(async () => {
+      api = await createApiTestApp(configureSessionStandIn);
+      a = seedRemoteProject(api.sqlite);
+      api.sqlite
+        .prepare("UPDATE project_workspaces SET name='Alpha' WHERE id=?")
+        .run(a.workspaceId);
+      b = seedRemoteProject(api.sqlite);
+      await api.app.listen(0, '127.0.0.1');
+      const origin = await api.app.getUrl();
+      local = (tool, args) => call(origin, tool, args);
+      selected = scopedCall(api.app, scopedCaller([a.workspaceId]));
+    });
+    afterAll(async () => api.close());
+
+    const createEpic = async (projectId: string) =>
+      readResult<{ id: string }>(
+        await local('write', {
+          operation: 'epics.create',
+          body: { projectId, statusId: a.statusIds[0], title: 'Changed epic' },
+        }),
+      );
+    /** Skips the service, because an assignment through it also launches the agent. */
+    const assign = async (epicId: string, agentId: string) =>
+      api.storage.updateEpic(epicId, { agentId }, (await api.storage.getEpic(epicId)).version);
+
+    it('starts with a cursor, gives the changes after it and then nothing new', async () => {
+      const found = readResult(await local('find', { query: 'projects.get-changes' }));
+      expect(JSON.stringify(found)).toContain('"projects.get-changes"');
+
+      const first = await bootstrap(local, a.projectId);
+      expect(first).toMatchObject({
+        outcome: 'reset',
+        reason: 'bootstrap',
+        cursor: expect.any(String),
+        coverage: { version: 7 },
+      });
+      await expectRecoverable(local, first);
+
+      const epic = await createEpic(a.projectId);
+      const { version } = await assign(epic.id, a.leadAgentId);
+      readResult(
+        await local('write', {
+          operation: 'epics.update',
+          target: { projectId: a.projectId },
+          params: { id: epic.id },
+          body: { agentId: null, version },
+        }),
+      );
+      const page = await readChanges<ProjectChangesPage>(local, a.projectId, {
+        after: first.cursor,
+        limit: '30',
+      });
+      expect(page).toMatchObject({
+        outcome: 'changes',
+        hasMore: false,
+        groups: [{ kind: 'epic', ref: epic.id, title: 'Changed epic', track: 'main' }],
+        labels: { [a.statusIds[0]]: expect.any(String), [a.leadAgentId]: expect.any(String) },
+      });
+      expect(await readChanges(local, a.projectId, { after: page.cursor })).toEqual({
+        outcome: 'unchanged',
+      });
+    });
+
+    it('answers REST uncached and refuses a cursor or a limit that is not valid', async () => {
+      const url = `/api/projects/${a.projectId}/changes`;
+      const response = await api.app.inject(url);
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['cache-control']).toBe('no-store');
+      for (const query of [
+        'after=nonsense',
+        'after=',
+        'range=nonsense',
+        'limit=31',
+        'track=x',
+        'waitMs=soon',
+      ]) {
+        expect((await api.app.inject(`${url}?${query}`)).statusCode).toBe(400);
+      }
+    });
+
+    it('returns the changes of deleted epics, agents and tracks to a selected workspace', async () => {
+      const track = await api.storage.createTrack(createTrackInput(a.projectId, 'short-lived'));
+      const agent = await api.storage.createAgent({
+        projectId: a.projectId,
+        profileId: a.profileId,
+        providerConfigId: a.configId,
+        name: 'Short-lived agent',
+      });
+      const start = await bootstrap(selected, a.projectId);
+      const trackStart = await bootstrap(selected, a.projectId, { track: track.id });
+      await expectRecoverable(selected, trackStart);
+
+      const epic = await createEpic(a.projectId);
+      await assign(epic.id, agent.id);
+      await api.storage.deleteAgent(agent.id, { presets: 'keep' });
+      const remove = {
+        operation: 'epics.delete',
+        target: { projectId: a.projectId },
+        params: { id: epic.id },
+      };
+      expect((await local('destroy', remove)).isError).toBeUndefined();
+      await api.storage.updateTrack(track.id, { status: 'removing' });
+      // The transaction of a track removal. The service around it also needs a Git checkout.
+      const { projectId } = a;
+      const removal = { projectId, trackId: track.id };
+      await api.storage.runInSyncTransaction(() => {
+        api.storage.deleteTrackStackInTransaction(track.id);
+        api.app
+          .get(CommittedEventStore)
+          .appendInCurrentTransaction(
+            api.app.get(EventsService).prepareCommitted('track.removed', removal),
+          );
+      });
+
+      const page = await readChanges<ProjectChangesPage>(selected, a.projectId, {
+        after: start.cursor,
+      });
+      expect(page.groups).toMatchObject([
+        {
+          ref: epic.id,
+          steps: [
+            { code: 'created' },
+            { code: 'updated', assignee: { from: null, to: agent.id } },
+            { code: 'updated', assignee: { from: agent.id, to: null } },
+            { code: 'deleted' },
+          ],
+        },
+        { kind: 'agent', ref: agent.id, steps: [{ code: 'deleted' }] },
+        { kind: 'track', ref: track.id, steps: [{ code: 'board_and_roster_invalidated' }] },
+        { kind: 'track', ref: track.id, steps: [{ code: 'removed' }] },
+      ]);
+      const removed = await readChanges<ProjectChangesPage>(selected, a.projectId, {
+        track: track.id,
+        after: trackStart.cursor,
+      });
+      expect(removed.groups).toMatchObject([{ ref: track.id, steps: [{ code: 'removed' }] }]);
+      await expectRecoverable(
+        selected,
+        await bootstrap(selected, a.projectId, { track: track.id }),
+      );
+    });
+
+    it('keeps the projects of other workspaces out', async () => {
+      const foreign = await api.storage.createTrack(createTrackInput(b.projectId, 'foreign'));
+      const start = await bootstrap(selected, a.projectId, { track: foreign.id });
+      const own = await createEpic(a.projectId);
+      await api.storage.createEpic({
+        projectId: b.projectId,
+        statusId: b.statusIds[0],
+        title: 'Foreign epic',
+        description: null,
+        tags: [],
+        data: {},
+        trackId: foreign.id,
+      });
+
+      const page = await readChanges<ProjectChangesPage>(selected, a.projectId, {
+        track: foreign.id,
+        after: start.cursor,
+      });
+      expect(page).toEqual({
+        outcome: 'changes',
+        cursor: expect.any(String),
+        groups: [],
+        hasMore: false,
+      });
+      const all = await bootstrap(selected, a.projectId);
+      for (const foreignId of [b.projectId, foreign.id])
+        expect(JSON.stringify([start, page, all])).not.toContain(foreignId);
+      expect(own.id).toEqual(expect.any(String));
+      readError(await selected('read', changesArgs(b.projectId)), {
+        code: 'OPERATOR_ACCESS_DENIED',
+      });
+    });
+
+    it('lists the open reviews of a project only to its own workspace', async () => {
+      const own = await createEpic(a.projectId);
+      const { id } = await requestReview(api, a.projectId, own.id);
+      await requestReview(api, b.projectId, b.rootEpicId);
+
+      expect(readResult(await selected('read', openReviewsArgs(a.projectId)))).toMatchObject({
+        items: [{ requestId: id, epicIds: [own.id] }],
+        total: 1,
+      });
+      readError(await selected('read', openReviewsArgs(b.projectId)), {
+        code: 'OPERATOR_ACCESS_DENIED',
+      });
+    });
+
+    it('never answers unchanged for a deleted project', async () => {
+      const project = await api.storage.createProject({
+        rootPath: `/tmp/deleted-project-${randomUUID()}`,
+        name: 'Deleted project',
+        description: null,
+        isTemplate: false,
+        workspaceId: a.workspaceId,
+      });
+      const { cursor } = await bootstrap(selected, project.id);
+      expect(await readChanges(local, project.id, { after: cursor })).toEqual({
+        outcome: 'unchanged',
+      });
+
+      await api.storage.deleteProject(project.id);
+
+      const args = changesArgs(project.id, { after: cursor });
+      readError(await local('read', args), { status: 404 });
+      readError(await selected('read', args), { code: 'OPERATOR_ACCESS_DENIED' });
+    });
+  });
+
+  it('is answered by the VM that owns the project and never by the copy at home', async () => {
+    const pair = await startTwoInstances({
+      claimedHost: { key: generateHostApiKey() },
+      syncIntervalMs: 600_000,
+      healthIntervalMs: 600_000,
+    });
+    try {
+      const { home, host } = pair;
+      const { projectId, statusIds } = seedRemoteProject(host.sqlite);
+      const vm = await pair.registerRemote('changes-vm');
+      await pair.bindProject(projectId, vm.id);
+      const health = home.app.get(RemoteHealthService);
+      expect(await health.refresh(vm.id)).toMatchObject({ online: true, versionMatches: true });
+      const { workspaceId } = await home.storage.getProject(projectId);
+      const callers: Record<string, Invoke> = {
+        local: (tool, args) => call(home.url, tool, args),
+        scoped: scopedCall(home.app, scopedCaller([workspaceId]), true),
+        fallback: (_tool, args) =>
+          callOnFallbackVm(host.app, 'read', args as OperationCallArgs, {
+            remoteId: vm.id,
+            peers: [{ remoteId: vm.id, name: vm.name }],
+          }),
+      };
+      const starts = new Map<string, string>();
+      for (const [name, invoke] of Object.entries(callers)) {
+        const start = await bootstrap(invoke, projectId);
+        starts.set(name, start.cursor);
+        await expectRecoverable(invoke, start);
+      }
+
+      const epic = await host.storage.createEpic({
+        projectId,
+        statusId: statusIds[0],
+        title: 'Written on the VM',
+        description: null,
+        tags: [],
+        data: {},
+      });
+      const edited = await host.app.inject({
+        method: 'PUT',
+        url: `/api/epics/${epic.id}`,
+        payload: { statusId: statusIds[1], version: epic.version },
+      });
+      expect(edited.statusCode).toBe(200);
+      const review = await requestReview(host, projectId, epic.id);
+      for (const [name, invoke] of Object.entries(callers)) {
+        expect(readResult(await invoke('read', openReviewsArgs(projectId)))).toMatchObject({
+          items: [{ requestId: review.id, epicIds: [epic.id] }],
+        });
+        const page = await readChanges<ProjectChangesPage>(invoke, projectId, {
+          after: starts.get(name)!,
+        });
+        expect(page.groups).toMatchObject([
+          { ref: epic.id, title: 'Written on the VM', steps: [{ code: 'updated' }] },
+          { kind: 'review_request', ref: review.id, steps: [{ code: 'requested' }] },
+        ]);
+      }
+      const direct = await home.app.inject(`/api/projects/${projectId}/changes`);
+      expect(direct.statusCode).toBe(423);
+      expect(direct.json()).toMatchObject({ code: 'PROJECT_REMOTE' });
+
+      await host.app.get(HostSharedVmStore).abandon(projectId);
+      const args = changesArgs(projectId, { after: starts.get('fallback')! });
+      readError(await callers.fallback('read', args), { status: 404, code: 'PROJECT_NOT_ON_VM' });
+      expect((await host.app.inject(`/api/projects/${projectId}/changes`)).statusCode).toBe(404);
+
+      await host.close();
+      expect(await health.refresh(vm.id)).toMatchObject({ online: false });
+      const after = { after: starts.get('local')! };
+      readError(await callers.local('read', changesArgs(projectId, after)), { status: 503 });
+      readError(await callers.scoped('read', changesArgs(projectId, after)), {
+        code: expect.any(String),
+      });
+    } finally {
+      await pair.close();
+    }
+  }, 30_000);
+});
+
 describe('scoped collections', () => {
   let api: ApiTestApp;
   let a: ReturnType<typeof seedRemoteProject>;
@@ -3126,7 +3655,12 @@ describe('scoped collections', () => {
         peerId: randomUUID(),
         projects: [{ projectId, workspaceId }],
       };
-      actor.fallback = { remoteId, peers: [{ remoteId, name: 'VM' }], confirmDestructive: true };
+      actor.fallback = {
+        remoteId,
+        peers: [{ remoteId, name: 'VM' }],
+        confirmDestructive: true,
+        codeReadingEnabled: true,
+      };
     }
     const invoke = scopedCall(api.app, actor);
     return (tool: Tool, args: object) =>
@@ -3404,7 +3938,12 @@ describe('retained event history', () => {
         peerId: randomUUID(),
         projects: [a, b].map(({ projectId, workspaceId }) => ({ projectId, workspaceId })),
       };
-      actor.fallback = { remoteId, peers: [{ remoteId, name: 'VM' }], confirmDestructive: true };
+      actor.fallback = {
+        remoteId,
+        peers: [{ remoteId, name: 'VM' }],
+        confirmDestructive: true,
+        codeReadingEnabled: true,
+      };
     }
     const call = (args: object) =>
       scopedRpc<ToolResult>(api.app, actor, false, 'tools/call', {
@@ -3739,7 +4278,12 @@ describe('real event polling', () => {
         peerId: randomUUID(),
         projects: [a, b].map(({ projectId, workspaceId }) => ({ projectId, workspaceId })),
       };
-      actor.fallback = { remoteId, peers: [{ remoteId, name: 'VM' }], confirmDestructive: true };
+      actor.fallback = {
+        remoteId,
+        peers: [{ remoteId, name: 'VM' }],
+        confirmDestructive: true,
+        codeReadingEnabled: true,
+      };
     }
     const poll = async (query: object) =>
       scopedRpc<ToolResult>(api.app, actor, false, 'tools/call', {
@@ -3857,7 +4401,12 @@ describe('scoped Operator dispatch', () => {
       peerId: randomUUID(),
       projects: [a, b].map(({ projectId, workspaceId }) => ({ projectId, workspaceId })),
     };
-    actor.fallback = { remoteId, peers: [{ remoteId, name: 'VM' }], confirmDestructive: true };
+    actor.fallback = {
+      remoteId,
+      peers: [{ remoteId, name: 'VM' }],
+      confirmDestructive: true,
+      codeReadingEnabled: true,
+    };
     return { actor, remoteId };
   }
 
@@ -4079,6 +4628,31 @@ describe('scoped Operator dispatch', () => {
     }
   });
 
+  it('retains the next page of the same app when routine answers turn off', async () => {
+    api.sqlite
+      .prepare('UPDATE epics SET description=? WHERE id=?')
+      .run('Long detail '.repeat(11000), a.spareEpicId);
+    const actor = scopedCaller([a.workspaceId]);
+    actor.authority.context.routineAnswers = true;
+    const operation = 'epics.get';
+    const result = await scopedCall(api.app, actor)('read', {
+      operation,
+      params: { id: a.spareEpicId },
+      target: { projectId: a.projectId },
+    });
+    const { resultId, nextOffset } = JSON.parse(
+      result.content[0].text.split(RESULT_PART_TRAILER)[1],
+    );
+    const narrowed = scopedCaller([a.workspaceId]);
+    const page = await scopedCall(api.app, narrowed)('read', {
+      operation,
+      resultId,
+      resultOffset: nextOffset,
+    });
+    expect(page.isError).toBeFalsy();
+    expect(page.content[0].text).toContain('Long detail');
+  });
+
   it('checks grant and membership on each continuation without replaying the read', async () => {
     const { app, sqlite } = api;
     sqlite
@@ -4236,6 +4810,105 @@ describe('scoped Operator dispatch', () => {
     expect(JSON.stringify(events)).not.toContain(b.projectId);
   });
 
+  it('uses the live switch and VM capability only on the authenticated Home route', async () => {
+    const pair = await startTwoInstances({
+      claimedHost: { key: generateHostApiKey() },
+      syncIntervalMs: 600000,
+      healthIntervalMs: 600000,
+    });
+    const { home, host } = pair;
+    const sessionId = randomUUID();
+    try {
+      const { projectId, memberAgentId: agentId } = seedRemoteProject(host.sqlite);
+      const vm = await pair.registerRemote('questions');
+      await pair.bindProject(projectId, vm.id);
+      const health = home.app.get(RemoteHealthService);
+      const state = await health.refresh(vm.id);
+      expect(state).toMatchObject({
+        online: true,
+        versionMatches: true,
+        operatorRoutineAnswers: true,
+      });
+      const { workspaceId } = await home.storage.getProject(projectId);
+      const actor = scopedCaller([workspaceId]);
+      actor.authority.context.routineAnswers = true;
+      const invoke = scopedCall(home.app, actor);
+      const startedAt = new Date().toISOString();
+      host.sqlite
+        .prepare(
+          "INSERT INTO sessions(id,agent_id,tmux_session_id,status,started_at,created_at,updated_at) VALUES (?,?,'picker','running',?,?,?)",
+        )
+        .run(sessionId, agentId, startedAt, startedAt, startedAt);
+      host.app.get(TerminalSessionRegistry).create(sessionId, 'picker');
+      const service = host.app.get(QuestionsService);
+      const q = await service.ask(
+        { projectId, sessionId, agentId, startedAt, trackId: null },
+        { requestKey: randomUUID(), text: 'Which?' },
+      );
+      const params = { projectId, requestId: q.requestId };
+      const read = { operation: 'questions.get', params };
+      const write = {
+        operation: 'questions.apply-action',
+        params,
+        body: {
+          sessionId,
+          runId: q.runId,
+          revision: q.revision,
+          actionKey: randomUUID(),
+          action: 'answer',
+          text: 'red',
+        },
+      };
+      const actions = async () =>
+        readResult<{ actions: string[] }>(await invoke('read', read)).actions;
+      expect(await actions()).toEqual(['answer']);
+      const direct = scopedCaller([workspaceId]);
+      direct.authority.context.routineAnswers = true;
+      direct.authority.owner = {
+        kind: 'vm',
+        remoteId: vm.id,
+        peerId: vm.tlsFingerprint!,
+        projects: [{ projectId, workspaceId }],
+      };
+      expect((await scopedCall(host.app, direct)('write', write)).isError).toBe(true);
+
+      // Older VMs can have exactly the same version. Their strict request parser rejects unknown fields.
+      const legacy = jest
+        .spyOn(health, 'getState')
+        .mockReturnValue({ ...state, operatorRoutineAnswers: undefined });
+      expect(await actions()).toEqual([]);
+      expect((await invoke('write', write)).isError).toBe(true);
+      expect(
+        readResult(await invoke('read', { operation: 'questions.list', params: { projectId } })),
+      ).toMatchObject({ items: [{ actions: [] }] });
+      legacy.mockRestore();
+
+      const settings = home.app.get(SettingsService);
+      const keys = home.app.get(RemoteApiKeyService);
+      const get = keys.get.bind(keys);
+      jest.spyOn(keys, 'get').mockImplementationOnce(async (id) => {
+        const key = await get(id);
+        await settings.updateOperatorRoutineAnswers({ projectId, enabled: false }, () => {});
+        return key;
+      });
+      expect((await invoke('write', write)).isError).toBe(true);
+      expect(settings.isOperatorRoutineAnswersEnabled(projectId)).toBe(false);
+      expect(await actions()).toEqual([]);
+      await settings.updateOperatorRoutineAnswers({ projectId, enabled: true }, () => {});
+      const send = jest
+        .spyOn(host.app.get(QuestionDeliveryService), 'send')
+        .mockResolvedValue('sent');
+      expect(readResult(await invoke('write', write))).toMatchObject({
+        state: 'answered',
+        result: { responder: 'Operator' },
+      });
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      host.app.get(TerminalSessionRegistry).dispose(sessionId);
+      await pair.close();
+    }
+  }, 30000);
+
   it('checks the actual VM row over the authenticated proxy and refuses unrelated VM rows', async () => {
     const pair = await startTwoInstances({
       claimedHost: { key: generateHostApiKey() },
@@ -4360,4 +5033,113 @@ describe('scoped Operator dispatch', () => {
       await pair.close();
     }
   }, 30000);
+});
+
+describe('code reading for a Read only connection', () => {
+  let api: ApiTestApp;
+  let rootPath: string;
+  let project: { id: string; workspaceId: string };
+  let read: (operation: string, body: object) => Promise<ToolResult>;
+
+  beforeAll(async () => {
+    api = await createApiTestApp((builder) =>
+      configureSessionStandIn(builder)
+        .overrideProvider(ProcessExecutor)
+        .useValue(new ChildProcessExecutor()),
+    );
+    rootPath = await mkdtemp(join(api.rootDir, 'code-'));
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=R', '-c', 'user.email=r@example.test', ...args], {
+        cwd: rootPath,
+        stdio: 'ignore',
+      });
+    git('init', '-q', '-b', 'main');
+    await mkdir(join(rootPath, 'src'));
+    await writeFile(join(rootPath, 'src', 'main.ts'), 'export {};\n');
+    git('add', '.');
+    git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'base');
+    await mkdir(join(rootPath, '.aws'));
+    await writeFile(join(rootPath, '.aws', 'config'), '[default]\n');
+    project = await api.storage.createProject({
+      rootPath,
+      name: 'Operator code fixture',
+      description: null,
+      isTemplate: false,
+    });
+    const invoke = scopedCall(api.app, scopedCaller([project.workspaceId], true));
+    read = (operation, body) =>
+      invoke('read', {
+        operation,
+        body: { projectId: project.id, ...body },
+        target: { projectId: project.id },
+      });
+  });
+  afterAll(async () => api.close());
+
+  async function withCodeReadingOff(run: () => Promise<void>) {
+    const access = api.app.get(OperatorMcpAccessService);
+    await access.updateConfig({ codeReadingEnabled: false });
+    try {
+      await run();
+    } finally {
+      await access.updateConfig({ codeReadingEnabled: true });
+    }
+  }
+
+  it('refuses a code call with the generic access error while code reading is off on home', async () => {
+    await withCodeReadingOff(async () => {
+      const refused = await read('code.get-tree', {});
+      expect(refused.isError).toBe(true);
+      expect(JSON.parse(refused.content[0].text)).toMatchObject({
+        code: 'OPERATOR_ACCESS_DENIED',
+      });
+    });
+    expect(readResult(await read('code.get-tree', {}))).toMatchObject({ outcome: 'ok' });
+  }, 30_000);
+
+  it('serves a call that home admitted on the VM, whatever the VM holds itself', async () => {
+    await withCodeReadingOff(async () => {
+      const claimed = jest.spyOn(hostApiKey, 'isClaimedHost').mockReturnValue(true);
+      try {
+        const actor = scopedCaller([project.workspaceId], true);
+        actor.authority.owner = {
+          kind: 'vm',
+          remoteId: randomUUID(),
+          peerId: randomUUID(),
+          projects: [{ projectId: project.id, workspaceId: project.workspaceId }],
+        };
+        const proxied = await scopedCall(api.app, actor)('read', {
+          operation: 'code.get-tree',
+          body: { projectId: project.id },
+          target: { projectId: project.id },
+        });
+        expect(readResult(proxied)).toMatchObject({ outcome: 'ok' });
+      } finally {
+        claimed.mockRestore();
+      }
+    });
+  }, 30_000);
+
+  it('returns the unavailable outcome as a result, not as an access error', async () => {
+    expect(readResult(await read('code.get-tree', {}))).toMatchObject({
+      outcome: 'ok',
+      tree: expect.stringContaining('src/ (1 file)'),
+    });
+    expect(readResult(await read('code.get-tree', { path: '.aws' }))).toEqual({
+      outcome: 'unavailable',
+      path: '.aws',
+    });
+  }, 30_000);
+
+  it('returns the changed outcome as a result, not as an access error', async () => {
+    const path = 'src/main.ts';
+    const { version } = readResult<{ version: string }>(await read('code.read-file', { path }));
+    await writeFile(join(rootPath, path), 'export const changed = true;\n');
+    expect(readResult(await read('code.read-file', { path, expectedVersion: version }))).toEqual({
+      outcome: 'changed',
+      path,
+      version: expect.not.stringMatching(version),
+      totalLines: 1,
+    });
+  }, 30_000);
 });

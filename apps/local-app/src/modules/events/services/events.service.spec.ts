@@ -99,6 +99,7 @@ describe('EventsService', () => {
     expect(transientEventNames).toEqual([
       'agent.updated',
       'claude.hooks.ask_user_question.pending',
+      'claude.hooks.ask_user_question.resolved',
       'epic.relations.invalidated',
       'epic.time.scope.invalidated',
       'provider-usage.updated',

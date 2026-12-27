@@ -24,7 +24,11 @@ import {
 } from '@/ui/components/ui/select';
 import { Label } from '@/ui/components/ui/label';
 import { Button } from '@/ui/components/ui/button';
-import { providerModelQueryKeys } from '@/ui/lib/provider-model-query-keys';
+import {
+  MODEL_LIST_FAILED_MESSAGE,
+  providerModelQueries,
+  type ProviderModelOption,
+} from '@/ui/lib/provider-models';
 import { shortModelName } from '@/ui/lib/model-utils';
 import type { AgentOrGuest } from '@/ui/hooks/useChatQueries';
 import { useAmbientBackend, useFetchFactory } from '@/ui/hooks/useFetchFactory';
@@ -33,13 +37,8 @@ import { useAmbientBackend, useFetchFactory } from '@/ui/hooks/useFetchFactory';
 // Types
 // ============================================
 
-interface CatalogOption {
-  id: string;
-  name: string;
-}
-
 interface EffortsCatalogState {
-  efforts: CatalogOption[];
+  efforts: ProviderModelOption[];
   supportsEffort: boolean;
   requiresModelForEffort: boolean;
   isLoading: boolean;
@@ -71,40 +70,6 @@ function modelRequiredForEffortReason(effort: string): string {
   return `Select a model: this provider needs one to apply the effort "${effort}".`;
 }
 
-// Provider-model query keys are shared across UI surfaces, so normalize both
-// fetched responses and values supplied by another cache producer.
-function parseCatalogOptions(payload: unknown, providerId: string): CatalogOption[] {
-  if (!Array.isArray(payload)) {
-    return [];
-  }
-  return payload
-    .map((raw, index) => {
-      if (typeof raw === 'string') {
-        const name = raw.trim();
-        return name ? { id: `${providerId}:${name}:${index}`, name } : null;
-      }
-      if (
-        !raw ||
-        typeof raw !== 'object' ||
-        Array.isArray(raw) ||
-        typeof (raw as { name?: unknown }).name !== 'string'
-      ) {
-        return null;
-      }
-      const item = raw as { id?: unknown; name: string };
-      const name = item.name.trim();
-      if (!name) {
-        return null;
-      }
-      const id =
-        typeof item.id === 'string' && item.id.trim().length > 0
-          ? item.id
-          : `${providerId}:${name}:${index}`;
-      return { id, name };
-    })
-    .filter((item): item is CatalogOption => Boolean(item));
-}
-
 // ============================================
 // Controller hook (business logic per development-standards)
 // ============================================
@@ -117,8 +82,9 @@ interface OverridesController {
   selectedConfig: ProfileProviderConfig | undefined;
   modelValue: string;
   effortValue: string;
-  models: CatalogOption[];
+  models: ProviderModelOption[];
   modelsLoading: boolean;
+  modelsError: boolean;
   efforts: EffortsCatalogState;
   effortDisabledReason: string | null;
   effortHidden: boolean;
@@ -161,23 +127,17 @@ function useOverridesController(
   const selectedConfig = configs.find((config) => config.id === selectedConfigId);
   const providerId = selectedConfig?.providerId ?? null;
 
-  const { data: modelsData, isLoading: modelsLoading } = useQuery({
-    queryKey: providerModelQueryKeys.main(providerId ?? 'none', backend),
-    queryFn: async () => {
-      const res = await fetchFn(`/api/providers/${providerId}/models`);
-      if (!res.ok) {
-        return [] as CatalogOption[];
-      }
-      const payload = (await res.json().catch(() => [])) as unknown;
-      return parseCatalogOptions(payload, providerId!);
-    },
+  const {
+    data: modelsData,
+    isLoading: modelsLoading,
+    isError: modelsError,
+  } = useQuery({
+    ...providerModelQueries.list(fetchFn, providerId, backend),
     enabled: open && Boolean(providerId),
     staleTime: 5 * 60 * 1000,
+    retry: false,
   });
-  const models = useMemo(
-    () => parseCatalogOptions(modelsData, providerId ?? 'none'),
-    [modelsData, providerId],
-  );
+  const models = modelsData ?? [];
 
   const {
     data: effortsData,
@@ -271,6 +231,7 @@ function useOverridesController(
     effortValue,
     models,
     modelsLoading,
+    modelsError,
     efforts,
     effortDisabledReason,
     effortHidden,
@@ -320,6 +281,7 @@ export function AgentOverridesDialog({
     effortValue,
     models,
     modelsLoading,
+    modelsError,
     efforts,
     effortDisabledReason,
     effortHidden,
@@ -331,6 +293,17 @@ export function AgentOverridesDialog({
     setEffortValue,
     buildSavePayload,
   } = controller;
+
+  // With no list, the stored override needs its own item, or the field is blank. It belongs to
+  // the stored config only.
+  const storedModel = agent.modelOverride;
+  const unlistedStoredModel =
+    modelsError &&
+    selectedConfigId === agent.providerConfigId &&
+    storedModel &&
+    !models.some((model) => model.name === storedModel)
+      ? storedModel
+      : null;
 
   const handleSave = useCallback(async () => {
     setSaveError(null);
@@ -407,6 +380,11 @@ export function AgentOverridesDialog({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={DEFAULT_VALUE}>{defaultLabel(selectedConfig?.model)}</SelectItem>
+                {unlistedStoredModel && (
+                  <SelectItem value={unlistedStoredModel} title={unlistedStoredModel}>
+                    <span className="truncate">{shortModelName(unlistedStoredModel)}</span>
+                  </SelectItem>
+                )}
                 {models.map((model) => (
                   <SelectItem key={model.id} value={model.name} title={model.name}>
                     <span className="truncate">{shortModelName(model.name)}</span>
@@ -414,6 +392,11 @@ export function AgentOverridesDialog({
                 ))}
               </SelectContent>
             </Select>
+            {modelsError && (
+              <p className="text-xs text-destructive" role="status">
+                {MODEL_LIST_FAILED_MESSAGE}
+              </p>
+            )}
           </div>
 
           {/* Effort */}

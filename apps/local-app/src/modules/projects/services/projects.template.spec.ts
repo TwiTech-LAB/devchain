@@ -28,6 +28,7 @@ const mockEnvConfig = envConfig as jest.Mocked<typeof envConfig>;
 import { createMockProject } from '../../../../test/factories';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 describe('ProjectsService', () => {
   let service: ProjectsService;
@@ -191,6 +192,7 @@ describe('ProjectsService', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        ProjectChangeJournal,
         { provide: WorktreesService, useValue: {} },
         { provide: SessionRemovalService, useValue: {} },
         {

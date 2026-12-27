@@ -368,7 +368,7 @@ describe('useCreateProjectWizard', () => {
     const model = 'local-codex-model';
     const effort = 'local-codex-effort';
     const catalogs: Record<string, unknown> = {
-      '/api/providers/codex/models': [model],
+      '/api/providers/codex/models': [{ id: 'm1', name: model }],
       '/api/providers/codex/efforts': {
         efforts: [{ name: effort }],
         supportsEffort: true,

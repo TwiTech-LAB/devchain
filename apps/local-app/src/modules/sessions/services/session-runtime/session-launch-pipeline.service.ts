@@ -29,9 +29,11 @@ import { ProviderAdapterFactory } from '../../../providers/adapters/provider-ada
 import { isAutoCompactCapable } from '../../../providers/adapters/capabilities';
 import type { PreparedForkLaunch } from './prepared-fork-launch';
 import { TerminalIOService } from '../../../terminal/services/terminal-io/terminal-io.service';
+import { TerminalCheckFailedError } from '../../../terminal/services/terminal-io/terminal-check-failed.error';
 import {
   InterruptedPasteError,
   isForegroundRefusal,
+  PromptHeldError,
 } from '../../../terminal/services/terminal-io/delivery';
 
 import { EventsService } from '../../../events/services/events.service';
@@ -115,6 +117,7 @@ export class SessionLaunchPipeline {
     const silent = launchOptions?.silent === true;
     const cleanup = new CleanupStack();
     let sessionId: string | undefined;
+    let unclaimed: Agent | undefined;
 
     try {
       admit();
@@ -128,6 +131,8 @@ export class SessionLaunchPipeline {
       }
 
       const launchAgent = await getLaunchAgentInProject(this.storage, agentId, projectId);
+      // A disabled agent is refused. Any later failure before the claim is a failed launch.
+      if (!launchAgent.disabled) unclaimed = launchAgent;
       const target = await resolveSessionLaunchTarget(this.storage, launchAgent, {
         readEpic: epicId ? () => this.storage.getEpic(epicId) : undefined,
       });
@@ -196,6 +201,8 @@ export class SessionLaunchPipeline {
       });
 
       await this.sessionRows.insertSession({
+        configuredModel: plan.configuredModel,
+        configuredEffort: plan.configuredEffort,
         sessionId,
         epicId: epicId ?? null,
         agentId,
@@ -204,6 +211,7 @@ export class SessionLaunchPipeline {
         now,
         admit,
       });
+      unclaimed = undefined;
       cleanup.push('markLaunchFailed', async () => {
         this.sessionRows.markLaunchFailed(sessionId!, new Date().toISOString());
       });
@@ -223,6 +231,7 @@ export class SessionLaunchPipeline {
       });
       await this.publishStarted(sessionId, project.id, epicId ?? null, agentId, tmuxSessionName);
       await this.publishPresence(sessionId, agentId);
+      this.sessionRows.recordStarted(sessionId, 'started');
       return this.buildSessionDetail(
         sessionId,
         epicId ?? null,
@@ -235,6 +244,7 @@ export class SessionLaunchPipeline {
         null,
       );
     } catch (error) {
+      if (unclaimed) this.sessionRows.recordUnclaimedLaunchFailure(unclaimed);
       await cleanup.rollback({ sessionId });
       throw error;
     }
@@ -258,6 +268,7 @@ export class SessionLaunchPipeline {
         providerName: provider.name.toLowerCase(),
       });
       await this.publishPresence(sessionId, agent.id);
+      this.sessionRows.recordStarted(sessionId, 'started');
       return this.buildSessionDetail(
         sessionId,
         null,
@@ -320,11 +331,13 @@ export class SessionLaunchPipeline {
     if (rows.length === 0) return null;
 
     const row = rows[0];
-    const tmuxAlive = row.tmux_session_id
-      ? await this.terminalIO.sessionExists({ name: row.tmux_session_id as string })
-      : false;
+    const presence = row.tmux_session_id
+      ? await this.terminalIO.checkSession({ name: row.tmux_session_id as string })
+      : 'gone';
+    // The agent can still run out of sight. A second CLI would work in the same folder.
+    if (presence === 'unknown') throw new TerminalCheckFailedError();
 
-    if (tmuxAlive) {
+    if (presence === 'alive') {
       const agent = await this.storage.getAgent(agentId);
       const project = await this.storage.getProject(agent.projectId);
       const rootPath = await resolveAgentWorkingFolder(this.storage, project, agent.trackId);
@@ -419,7 +432,7 @@ export class SessionLaunchPipeline {
     if (context.seedMode) {
       if (context.seedMode === 'stdin' && context.seededPrompt) {
         const seededPrompt = context.seededPrompt;
-        await this.keepSessionOnForegroundRefusal(sessionId, () =>
+        await this.keepSessionOnForegroundRefusal(sessionId, tmuxSessionName, () =>
           this.terminalIO.deliverImmediate({ name: tmuxSessionName }, seededPrompt, {
             bracketed: false,
             confirm: false,
@@ -528,7 +541,7 @@ export class SessionLaunchPipeline {
     const behavior = this.providerAdapterFactory.getAdapter(
       params.provider.name,
     ).runtimePromptBehavior;
-    await this.keepSessionOnForegroundRefusal(params.sessionId, () =>
+    await this.keepSessionOnForegroundRefusal(params.sessionId, params.tmuxSessionName, () =>
       this.terminalIO.deliver({ name: params.tmuxSessionName }, rendered, {
         agentId: params.agentId,
         preKeys: params.launchHandshake?.preKeys,
@@ -545,11 +558,24 @@ export class SessionLaunchPipeline {
    */
   private async keepSessionOnForegroundRefusal(
     sessionId: string,
+    tmuxSessionName: string,
     deliverPrompt: () => Promise<unknown>,
   ): Promise<void> {
     try {
       await deliverPrompt();
     } catch (error) {
+      if (error instanceof PromptHeldError) {
+        // The prompt can stay open for any time. The launch must not wait for it.
+        void this.terminalIO
+          .deliverAfterHold({ name: tmuxSessionName }, deliverPrompt)
+          .catch((error: unknown) =>
+            logger.warn(
+              { sessionId, error: error instanceof Error ? error.message : String(error) },
+              'Initial prompt was not sent after it waited for a clear prompt',
+            ),
+          );
+        return;
+      }
       if (!isForegroundRefusal(error) && !(error instanceof InterruptedPasteError)) throw error;
       logger.warn(
         {

@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AppModule } from '../../app.module';
+import { CLAUDE_HOOKS_ROOT } from '../../modules/hooks/services/hooks-config.service';
 import { PROVIDER_CLI_INSTALL_ROOT } from '../../modules/providers/services/provider-cli-install-state.service';
 import { DB_CONNECTION } from '../../modules/storage/db/db.provider';
 import { SettingsService } from '../../modules/settings/services/settings.service';
@@ -73,7 +74,9 @@ export async function createApiTestApp(
         .overrideProvider(DB_CONNECTION)
         .useValue(db)
         .overrideProvider(PROVIDER_CLI_INSTALL_ROOT)
-        .useValue(join(rootDir, 'provider-clis')),
+        .useValue(join(rootDir, 'provider-clis'))
+        .overrideProvider(CLAUDE_HOOKS_ROOT)
+        .useValue(join(rootDir, 'claude-hooks')),
     );
     const moduleRef = await configure(builder).compile();
     app = moduleRef.createNestApplication<NestFastifyApplication>(

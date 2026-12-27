@@ -91,6 +91,24 @@ export const TerminalPromptPasteInputSchema = z
 
 export type TerminalPromptPasteInput = z.infer<typeof TerminalPromptPasteInputSchema>;
 
+/** The text form: a paste that also presses Enter. A separate kind, so no prompt paste can submit. */
+export const TerminalFormTextInputSchema = TerminalPromptPasteInputSchema.extend({
+  kind: z.literal('form-text'),
+}).strict();
+
+export type TerminalFormTextInput = z.infer<typeof TerminalFormTextInputSchema>;
+
+/** How long after its result the server still answers a repeated request ID without a new delivery. */
+export const PROMPT_PASTE_RETRY_WINDOW_MS = 60000;
+
+/** Input that is answered with `TerminalPromptPasteAck` and delivered once for each request ID. */
+export const TerminalAcknowledgedInputSchema = z.discriminatedUnion('kind', [
+  TerminalPromptPasteInputSchema,
+  TerminalFormTextInputSchema,
+]);
+
+export type TerminalAcknowledgedInput = z.infer<typeof TerminalAcknowledgedInputSchema>;
+
 export const TerminalPromptPasteFailureCodeSchema = z.enum([
   'INVALID_REQUEST',
   'UNKNOWN_SESSION',
@@ -100,6 +118,8 @@ export const TerminalPromptPasteFailureCodeSchema = z.enum([
   'DELIVERY_ERROR',
   'REQUEST_CONFLICT',
   'BUSY',
+  /** The agent waits for an answer, and text of the form is not one. Nothing was written. */
+  'PROMPT_NOT_CLEAR',
 ]);
 
 export type TerminalPromptPasteFailureCode = z.infer<typeof TerminalPromptPasteFailureCodeSchema>;
@@ -194,6 +214,8 @@ export const FormSendAckSchema = z
   .object({
     sendId: z.string(),
     status: z.enum(['submitted', 'retryable', 'rejected', 'inspect']),
+    /** The agent waits for an answer. An older page reads the answer as "not confirmed". */
+    code: z.literal('PROMPT_NOT_CLEAR').optional(),
     confirmedSegments: z.number().int().nonnegative(),
     acknowledgedImages: z.number().int().nonnegative(),
   })

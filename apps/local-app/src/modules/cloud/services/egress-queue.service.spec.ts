@@ -374,6 +374,44 @@ describe('EgressQueueService', () => {
     });
   });
 
+  // The push gate frees the next prompt only if this entry certainly left no event.
+  it.each<[Array<number | 'lost'>, 'over' | 'account' | 'overflow' | null, number]>([
+    [[], 'over', 1],
+    [[], 'account', 1],
+    [[], 'overflow', 1],
+    [[403], null, 1],
+    [[401], null, 1],
+    [[429], 'over', 1],
+    [[200], null, 0],
+    [[503], 'over', 0],
+    [['lost'], 'over', 0],
+    [[503, 403], null, 0],
+    [['lost'], 'overflow', 0],
+  ])('after the replies %j and the exit %s reports %i unsent entries', async (replies, exit, n) => {
+    refreshGate.attemptRefresh.mockResolvedValue('permanent_failure');
+    const onUnsent = jest.fn();
+    let isOpen = true;
+    queue.enqueue(makePayload(), () => isOpen, onUnsent);
+    const step = async () => {
+      if (internals.queue[0]) internals.queue[0].nextAttemptAt = 0;
+      await internals.drainOnce();
+    };
+    for (const reply of replies) {
+      jest.mocked(global.fetch).mockImplementationOnce(async () => {
+        if (reply === 'lost') throw new TypeError('fetch failed');
+        return new Response('{}', { status: reply });
+      });
+      await step();
+    }
+    if (exit === 'overflow') for (let i = 0; i < 1000; i++) queue.enqueue(makePayload(`e${i}`));
+    if (exit === 'over') isOpen = false;
+    if (exit === 'account')
+      cloudSession.getStatus.mockReturnValue({ connected: true, userId: 'user-2' } as never);
+    if (exit && exit !== 'overflow') await step();
+    expect(internals.queue.some(({ payload }) => payload.sourceEventId === 'evt-1')).toBe(false);
+    expect(onUnsent).toHaveBeenCalledTimes(n);
+  });
+
   it('should drain queue on permanent refresh failure', async () => {
     jest
       .spyOn(global, 'fetch')

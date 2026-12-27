@@ -249,6 +249,7 @@ describe('CodexAdapter', () => {
   });
 
   describe('buildLaunchArgs', () => {
+    const NO_MENU = ['-c', 'notice.hide_rate_limit_model_nudge=true'];
     const LAUNCH_OVERRIDES = [
       '-c',
       'check_for_update_on_startup=false',
@@ -266,6 +267,7 @@ describe('CodexAdapter', () => {
         });
         expect(result.argv).toEqual([
           ...(mode === 'restore' ? ['resume'] : []),
+          ...NO_MENU,
           '-m',
           'o3',
           '-c',
@@ -275,6 +277,21 @@ describe('CodexAdapter', () => {
         ]);
       },
     );
+
+    const OWN_MENU = ['-c', 'notice.hide_rate_limit_model_nudge=false'];
+    it.each([
+      ['no profile options', [], undefined, []],
+      ['an own value of the key', OWN_MENU, undefined, OWN_MENU],
+      ['a separator', ['-m', 'o3', '--', 'text'], undefined, ['-m', 'o3', '--', 'text']],
+      ['a track checkout', ['--cd', '/old', '-m', 'o3'], '/track', ['--cd', '/track', '-m', 'o3']],
+    ])('puts the menu option before %s', (_case, profileOptionArgs, trackCheckoutPath, options) => {
+      const { argv } = adapter.buildLaunchArgs({
+        mode: 'new',
+        profileOptionArgs,
+        trackCheckoutPath,
+      });
+      expect(argv).toEqual([...NO_MENU, ...options, ...LAUNCH_OVERRIDES]);
+    });
   });
 
   describe('EffortCapability', () => {
@@ -329,6 +346,8 @@ describe('CodexAdapter', () => {
       const { argv } = adapter.buildLaunchArgs({ mode: 'new', profileOptionArgs: withEffort });
       expect(argv).toEqual([
         '-c',
+        'notice.hide_rate_limit_model_nudge=true',
+        '-c',
         'model_reasoning_effort=high',
         '-m',
         'o3',
@@ -348,6 +367,8 @@ describe('CodexAdapter', () => {
       });
       expect(argv).toEqual([
         'resume',
+        '-c',
+        'notice.hide_rate_limit_model_nudge=true',
         '-c',
         'model_reasoning_effort=high',
         '-m',
@@ -414,6 +435,8 @@ describe('CodexAdapter', () => {
       ).resolves.toEqual({
         argv: [
           'resume',
+          '-c',
+          'notice.hide_rate_limit_model_nudge=true',
           '--profile',
           'work',
           '--sandbox=read-only',
@@ -479,6 +502,8 @@ describe('CodexAdapter', () => {
         );
         expect(copy.argv).toEqual([
           'resume',
+          '-c',
+          'notice.hide_rate_limit_model_nudge=true',
           '--cd',
           destinationPath,
           '--model',

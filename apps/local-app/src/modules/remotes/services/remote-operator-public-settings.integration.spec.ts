@@ -77,6 +77,7 @@ describe('RemoteOperatorPublicSettingsService', () => {
       tokenCreatedAt: null,
       publicAllowlist: ['192.0.2.0/24'],
       confirmDestructive: true,
+      codeReadingEnabled: true,
       publicLastConnection: null,
       approvedHelpers: [],
       revokedHelpers: [],
@@ -363,6 +364,25 @@ describe('RemoteOperatorPublicSettingsService', () => {
       expect.objectContaining({
         settings: expect.objectContaining({ tokenAccessEnabled: true, confirmDestructive: false }),
         progress: expect.objectContaining({ projectIds: [], revision: progress.policy.revision }),
+      }),
+    );
+  });
+
+  it('pushes code reading only while it is off, under its own version', async () => {
+    const enabled = link.read();
+    await persisted.updateOperatorMcpSettings((current) => ({
+      ...current,
+      codeReadingEnabled: false,
+    }));
+    const { version } = link.read();
+    expect(version).not.toBe(enabled.version);
+    accepted = version;
+    service.pushNow();
+    await service.pushIfChanged(VM_ID);
+    expect(host.putOperatorPublicSettings).toHaveBeenLastCalledWith(
+      VM_ID,
+      expect.objectContaining({
+        settings: expect.objectContaining({ version, codeReadingEnabled: false }),
       }),
     );
   });

@@ -2,11 +2,8 @@ import { Inject, Injectable } from '@nestjs/common';
 import { AppError } from '../../../common/errors/error-types';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import type { RecipientResult } from '../../agent-message-delivery/dtos/delivery.types';
-import {
-  ASK_QUESTION_DISMISS_DELAY_MS,
-  PendingAskUserQuestionService,
-} from '../../hooks/services/pending-ask-user-question.service';
 import { ActiveSessionLookup } from '../../sessions/services/active-session-lookup.service';
+import { isPromptRefusal, type PromptRefusal } from '../../sessions/services/message-pool.types';
 import { SessionsMessageLogReadFacade } from '../../sessions/services/sessions-message-log-read.facade';
 import { STORAGE_SERVICE, type AgentStorage } from '../../storage/interfaces/storage.interface';
 import { agentProjectMismatch } from '../../storage/models/agent-errors';
@@ -25,10 +22,23 @@ interface UserMessageSender {
 }
 
 export interface SendUserMessageResult {
-  status: 'queued' | 'delivered';
+  /** `unconfirmed`: the text can be in the terminal, and it is not sent again. */
+  status: 'queued' | 'delivered' | 'unconfirmed';
   messageId?: string;
   clientMessageId?: string;
 }
+
+const PROMPT_REFUSAL_MESSAGES: Readonly<Record<PromptRefusal, string>> = {
+  PROMPT_NOT_CLEAR:
+    'A key of the operator left text or a menu in the prompt of this agent. ' +
+    'Nothing was sent. Clear the prompt, then send the message again.',
+  PROMPT_OPEN:
+    'The agent waits for an answer of the user, and a message is not an answer. ' +
+    'Nothing was sent. Only the user can answer. Then send the message again.',
+  PROMPT_HAS_UNSENT_TEXT:
+    'Text of an earlier message is still in the input box of this agent. ' +
+    'Nothing was sent. Only the user can send or clear this text. Then send the message again.',
+};
 
 @Injectable()
 export class UserAgentMessagingService {
@@ -36,7 +46,6 @@ export class UserAgentMessagingService {
     @Inject(STORAGE_SERVICE) private readonly storage: Pick<AgentStorage, 'getAgent'>,
     private readonly activeSessions: ActiveSessionLookup,
     private readonly delivery: AgentMessageDeliveryService,
-    private readonly pendingQuestions: PendingAskUserQuestionService,
     private readonly messageLogRead: SessionsMessageLogReadFacade,
   ) {}
 
@@ -62,10 +71,6 @@ export class UserAgentMessagingService {
     }
 
     const sender = resolveSender();
-    const { sessionId } = active;
-    const pendingToolUseIds = this.pendingQuestions
-      .getBySession(sessionId)
-      .map(({ toolUseId }) => toolUseId);
     const { results } = await this.delivery.deliver(
       [agentId],
       {
@@ -77,31 +82,9 @@ export class UserAgentMessagingService {
         clientMessageId,
         ...sender,
       },
-      {
-        immediate: true,
-        requireActiveSession: true,
-        // Enter selects an option while the picker is open. Give Escape time to restore the prompt.
-        ...(pendingToolUseIds.length > 0
-          ? { preKeys: ['Escape'], preDelayMs: ASK_QUESTION_DISMISS_DELAY_MS }
-          : {}),
-      },
+      { immediate: true, requireActiveSession: true },
     );
-
-    const result = results[0];
-    const receipt = this.toReceipt(result, message);
-
-    // Delivery can settle after the provider opens its next question.
-    if (!result.duplicate) {
-      try {
-        for (const toolUseId of pendingToolUseIds) {
-          this.pendingQuestions.clearByToolUseId(sessionId, toolUseId);
-        }
-      } catch {
-        // The terminal write already happened. A cleanup error must not prompt a resend.
-      }
-    }
-
-    return receipt;
+    return this.toReceipt(results[0], message);
   }
 
   private toReceipt(
@@ -112,11 +95,19 @@ export class UserAgentMessagingService {
       if (result?.error === 'SESSION_NOT_RUNNING') {
         throw this.sessionNotRunning(agentId, projectId);
       }
+      const error = result?.error;
+      if (isPromptRefusal(error)) {
+        throw new AppError(PROMPT_REFUSAL_MESSAGES[error], 'PROMPT_NOT_CLEAR', 409, {
+          agentId,
+          projectId,
+        });
+      }
       throw new AppError(result?.error ?? 'Message delivery failed', 'SEND_FAILED', 502);
     }
 
     return {
-      status: result.status === 'delivered' ? 'delivered' : 'queued',
+      status:
+        result.status === 'delivered' || result.status === 'unconfirmed' ? result.status : 'queued',
       ...(result.messageId ? { messageId: result.messageId } : {}),
       ...(clientMessageId ? { clientMessageId } : {}),
     };

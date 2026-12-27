@@ -2,25 +2,29 @@ import type { SessionsController } from '@/modules/sessions/controllers/sessions
 import type { EpicsController } from '@/modules/epics/controllers/epics.controller';
 import type { EpicCommentsController } from '@/modules/epics/controllers/epic-comments.controller';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { statusQueries } from '@/ui/lib/statuses';
-import type { Epic as BoardEpic } from '@/ui/types';
 import { agentQueries } from '@/ui/lib/agents';
+import { EpicKindSelect } from '@/ui/components/board/EpicKindSelect';
+import { CreateRemediation } from '@/ui/components/board/CreateRemediation';
 import { useToast } from '../hooks/use-toast';
 import { getErrorMessage } from '@/ui/lib/toast-helpers';
-import { fetchJsonOrThrow, SessionApiError } from '@/ui/lib/http-json';
+import { SessionApiError } from '@/ui/lib/http-json';
 import { useSelectedProject } from '@/ui/hooks/useProjectSelection';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { useIntegrationAvailability } from '@/ui/hooks/useIntegrationAvailability';
 import { useEpicExternalSources } from '@/ui/hooks/useEpicExternalSources';
 import { epicExternalSourceQueryKeys } from '@/ui/lib/external-my-work';
 import type { ExternalTaskSourceSummary } from '@/modules/external-integrations/models/external-provider.models';
+import { useEpicDetailSync } from '@/ui/hooks/useEpicDetailSync';
 import {
-  epicDetailQueryKey,
-  subEpicsQueryKey,
-  useEpicDetailSync,
-} from '@/ui/hooks/useEpicDetailSync';
+  epicQueries,
+  epicQueryKeys,
+  refreshSubEpics,
+  updateEpic,
+  type EpicDetail as Epic,
+} from '@/ui/lib/epics';
 import { externalBoardProviderLabel } from '@/ui/lib/external-board';
 import { resolveSkillSlugs } from '@/ui/lib/skills';
 import { useBoardReturn } from '@/ui/hooks/board/useBoardReturn';
@@ -85,10 +89,6 @@ import {
 // SessionFreeze: flip to true to re-enable the Launch Session UI on epic detail.
 const EPIC_LAUNCH_ENABLED = false;
 
-interface Epic extends BoardEpic {
-  skillsRequired: string[] | null;
-}
-
 interface EpicComment {
   id: string;
   epicId: string;
@@ -122,18 +122,6 @@ interface PreflightResult {
 type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 type DeleteEpicDialogState = { type: 'sub-epic'; subEpicId: string } | { type: 'epic' };
-
-async function fetchEpic(id: string, fetchFn: FetchFn): Promise<Epic> {
-  const res = await fetchFn(`/api/epics/${id}`);
-  if (!res.ok) throw new Error('Failed to fetch epic');
-  return res.json() as Promise<Epic>;
-}
-
-async function fetchSubEpics(parentId: string, fetchFn: FetchFn): Promise<{ items: Epic[] }> {
-  const res = await fetchFn(`/api/epics?parentId=${parentId}`);
-  if (!res.ok) throw new Error('Failed to fetch sub-epics');
-  return res.json() as Promise<{ items: Epic[] }>;
-}
 
 async function fetchEpicComments(
   epicId: string,
@@ -274,19 +262,6 @@ async function terminateSession(sessionId: string, fetchFn: FetchFn) {
   });
   if (!res.ok) throw new Error('Failed to terminate session');
   return res.json() as Promise<Awaited<ReturnType<SessionsController['terminateSession']>>>;
-}
-
-async function updateEpicRequest(id: string, data: Partial<Epic>, fetchFn: FetchFn) {
-  return fetchJsonOrThrow<Awaited<ReturnType<EpicsController['updateEpic']>>>(
-    `/api/epics/${id}`,
-    {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    },
-    'Failed to update epic',
-    fetchFn,
-  );
 }
 
 function isVersionConflict(error: unknown): boolean {
@@ -501,6 +476,46 @@ function EpicRouteWindow({
   );
 }
 
+const remediationStateSuffix = {
+  linked: '',
+  detached: ' · link removed',
+  retargeted: ' · link changed',
+  source_deleted: ' · deleted',
+} satisfies Record<NonNullable<Epic['remediates']>['state'], string>;
+
+function RemediationLabel({
+  source,
+  projectId,
+}: {
+  source: NonNullable<Epic['remediates']>;
+  projectId: string;
+}) {
+  const apiFetch = useFetchFactory();
+  const deleted = source.state === 'source_deleted';
+  const original = useQuery({
+    ...epicQueries.detail(apiFetch, source.epicId),
+    enabled: !deleted,
+  });
+  useEpicDetailSync(projectId, deleted ? undefined : source.epicId);
+  const shortId = source.epicId.slice(0, 8);
+  return (
+    <p className="text-sm text-muted-foreground">
+      Remediates{' '}
+      {deleted ? (
+        shortId
+      ) : (
+        <Link
+          className="font-medium text-primary underline-offset-4 hover:underline"
+          to={`/epics/${source.epicId}`}
+        >
+          {original.data?.title ?? shortId}
+        </Link>
+      )}
+      {remediationStateSuffix[source.state]}
+    </p>
+  );
+}
+
 export function EpicDetailPage() {
   const { id: routeId } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -532,8 +547,7 @@ export function EpicDetailPage() {
   const descriptionTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const { data: epic, isLoading: epicLoading } = useQuery({
-    queryKey: ['epic', id],
-    queryFn: () => fetchEpic(id!, apiFetch),
+    ...epicQueries.detail(apiFetch, id),
     enabled: !!id,
   });
   useEpicDetailSync(epic?.projectId, id);
@@ -544,8 +558,7 @@ export function EpicDetailPage() {
 
   // Fetch parent epic for breadcrumb navigation (only when epic has a parent)
   const { data: parentEpic, isLoading: parentEpicLoading } = useQuery({
-    queryKey: ['epic', epic?.parentId],
-    queryFn: () => fetchEpic(epic!.parentId!, apiFetch),
+    ...epicQueries.detail(apiFetch, epic?.parentId),
     enabled: !!epic?.parentId,
   });
 
@@ -583,8 +596,7 @@ export function EpicDetailPage() {
 
   // SubEpics data for SubEpicsBoard
   const { data: subEpicsData, isLoading: subEpicsLoading } = useQuery({
-    queryKey: subEpicsQueryKey(epic?.id),
-    queryFn: () => fetchSubEpics(epic!.id, apiFetch),
+    ...epicQueries.children(apiFetch, epic?.id),
     enabled: !!epic?.id,
   });
   const subEpicsRaw = useMemo(() => subEpicsData?.items || [], [subEpicsData]);
@@ -723,7 +735,7 @@ export function EpicDetailPage() {
       agentId: string;
       projectId: string;
     }) => launchSession(epicId, agentId, projectId, apiFetch),
-    onSuccess: (data) => {
+    onSuccess: (data, { projectId }) => {
       toast({
         title: 'Session launched',
         description: 'Session started successfully.',
@@ -739,7 +751,7 @@ export function EpicDetailPage() {
         createdAt: data.createdAt,
         updatedAt: data.updatedAt,
       };
-      openTerminalWindow(launchedSession);
+      openTerminalWindow(launchedSession, projectId);
       refetchSessions();
       setShowPreflight(false);
     },
@@ -771,9 +783,9 @@ export function EpicDetailPage() {
   });
 
   const updateEpicMutation = useMutation({
-    mutationFn: (data: Partial<Epic>) => updateEpicRequest(id!, data, apiFetch),
+    mutationFn: (data: Partial<Epic>) => updateEpic(id!, data, apiFetch),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['epic', id] });
+      queryClient.invalidateQueries({ queryKey: epicQueryKeys.detail(id) });
       queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
       toast({
         title: 'Epic updated',
@@ -788,7 +800,7 @@ export function EpicDetailPage() {
       });
       // The refetch keeps the draft and marks a same-field conflict.
       if (isVersionConflict(error)) {
-        queryClient.invalidateQueries({ queryKey: epicDetailQueryKey(id!) });
+        queryClient.invalidateQueries({ queryKey: epicQueryKeys.detail(id!) });
       }
     },
   });
@@ -834,7 +846,7 @@ export function EpicDetailPage() {
         apiFetch,
       ),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: subEpicsQueryKey(epic?.id) });
+      queryClient.invalidateQueries({ queryKey: epicQueryKeys.children(epic?.id) });
       queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
       toast({
         title: 'Sub-epic created',
@@ -853,7 +865,7 @@ export function EpicDetailPage() {
   const deleteSubEpicMutation = useMutation({
     mutationFn: (subEpicId: string) => deleteEpic(subEpicId, apiFetch),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: subEpicsQueryKey(epic?.id) });
+      queryClient.invalidateQueries({ queryKey: epicQueryKeys.children(epic?.id) });
       queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
       toast({
         title: 'Sub-epic deleted',
@@ -873,10 +885,10 @@ export function EpicDetailPage() {
     mutationFn: ({ subEpicId, agentId }: { subEpicId: string; agentId: string | null }) => {
       const subEpic = subEpicsRaw.find((s) => s.id === subEpicId);
       if (!subEpic) throw new Error('Sub-epic not found');
-      return updateEpicRequest(subEpicId, { agentId, version: subEpic.version }, apiFetch);
+      return updateEpic(subEpicId, { agentId, version: subEpic.version }, apiFetch);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: subEpicsQueryKey(epic?.id) });
+      queryClient.invalidateQueries({ queryKey: epicQueryKeys.children(epic?.id) });
       queryClient.invalidateQueries({ queryKey: boardCacheKeys.all });
     },
     onError: (error: Error) => {
@@ -885,6 +897,8 @@ export function EpicDetailPage() {
         description: error.message,
         variant: 'destructive',
       });
+      // The list holds a stale version. The user decides whether to assign again.
+      if (epic && isVersionConflict(error)) refreshSubEpics(queryClient, epic.id);
     },
   });
 
@@ -926,7 +940,7 @@ export function EpicDetailPage() {
     // This epic's own views refresh at once; the link-change scope hint the
     // server publishes after commit refreshes every other link view.
     onSettled: (_result, _error, { epicId }) => {
-      void queryClient.invalidateQueries({ queryKey: epicDetailQueryKey(epicId) });
+      void queryClient.invalidateQueries({ queryKey: epicQueryKeys.detail(epicId) });
       void queryClient.invalidateQueries({ queryKey: epicExternalSourceQueryKeys.detail(epicId) });
     },
   });
@@ -1290,6 +1304,20 @@ export function EpicDetailPage() {
             </Badge>
           ) : null}
 
+          {!epic.parentId &&
+            (epic.kind === 'remediation' ? (
+              <Badge variant="secondary">Remediation</Badge>
+            ) : (
+              <EpicKindSelect
+                value={epic.kind}
+                disabled={updateEpicMutation.isPending}
+                onChange={(kind) => {
+                  if (kind && kind !== epic.kind)
+                    updateEpicMutation.mutate({ kind, version: epic.version });
+                }}
+              />
+            ))}
+
           {/* Agent Assignment - inline dropdown */}
           {agents.length > 0 && (
             <Select value={epic.agentId ?? 'none'} onValueChange={handleAgentChange}>
@@ -1321,7 +1349,16 @@ export function EpicDetailPage() {
               {tag}
             </Badge>
           ))}
+          <CreateRemediation
+            key={epic.id}
+            epic={epic}
+            projectName={selectedProject?.name}
+            className="ml-auto"
+          />
         </div>
+        {epic.remediates && (
+          <RemediationLabel source={epic.remediates} projectId={epic.projectId} />
+        )}
       </div>
 
       {EPIC_LAUNCH_ENABLED && showPreflight && preflightResult && !preflightResult.success && (
@@ -1512,7 +1549,7 @@ export function EpicDetailPage() {
                             <Button
                               variant="outline"
                               size="sm"
-                              onClick={() => openTerminalWindow(session)}
+                              onClick={() => openTerminalWindow(session, selectedProject?.id)}
                             >
                               <Monitor className="h-4 w-4 mr-2" />
                               Open

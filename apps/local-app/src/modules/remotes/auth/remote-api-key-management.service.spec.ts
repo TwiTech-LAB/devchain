@@ -16,7 +16,7 @@ const key = `dck_${'a'.repeat(43)}`;
 // Unit transport fakes let us prove write order and refusal paths without making a VM.
 describe('Remote API key changes', () => {
   let service: RemoteApiKeyManagementService;
-  let keys: { save: jest.Mock; headers: jest.Mock };
+  let keys: { save: jest.Mock; get: jest.Mock; getPending: jest.Mock; savePending: jest.Mock };
   let health: { getState: jest.Mock; refresh: jest.Mock; rejectApiKey: jest.Mock };
   let fetchMock: jest.MockedFunction<typeof remoteFetch>;
   let remote: { id: string; name: string; baseUrl: string; tlsCertificate: string | null };
@@ -24,7 +24,9 @@ describe('Remote API key changes', () => {
     remote = { id: 'vm', name: 'vm', baseUrl: 'https://vm', tlsCertificate: fixtureTls.cert };
     keys = {
       save: jest.fn().mockResolvedValue(undefined),
-      headers: jest.fn().mockResolvedValue({ authorization: `Bearer ${key}` }),
+      get: jest.fn().mockResolvedValue(key),
+      getPending: jest.fn().mockResolvedValue(null),
+      savePending: jest.fn().mockResolvedValue(undefined),
     };
     health = {
       getState: jest.fn().mockReturnValue({ online: true, apiKeyRejected: false }),
@@ -155,7 +157,9 @@ describe('Remote API key changes', () => {
   it('publishes rejected state and a safe recovery error if home save fails after VM applied the hash', async () => {
     fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
     keys.save.mockRejectedValue(new Error(`secret ${key}`));
-    await expect(service.reset('vm')).rejects.toThrow('Run devchain host api-key reset');
+    await expect(service.reset('vm')).rejects.toThrow(
+      'The VM has the new key, but DevChain could not store it. DevChain tries again at the next health checks.',
+    );
     expect(health.rejectApiKey).toHaveBeenCalledWith('vm');
     expect(health.refresh).not.toHaveBeenCalled();
   });

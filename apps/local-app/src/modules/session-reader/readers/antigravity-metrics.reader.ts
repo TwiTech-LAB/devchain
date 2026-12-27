@@ -28,6 +28,9 @@
  * token=0/cost=0.
  */
 
+import { addUsage, failedUsage } from '../usage/jsonl-usage';
+import { EXTRACT_LIMITATIONS } from '../usage/usage-extract.types';
+import type { ModelUsage, UsageExtract } from '../usage/usage-extract.types';
 import Database from 'better-sqlite3';
 import { createLogger } from '../../../common/logging/logger';
 import {
@@ -52,6 +55,14 @@ const USAGE_OUTPUT_TOTAL = 3; // 1.4.3 candidates + thoughts
 const MODEL_ID_FIELD = 19; // 1.19
 const DISPLAY_NAME_FIELD = 21; // 1.21
 
+/** The tokens of all generations with the same own names. agy reports no cache counts. */
+export interface AgyNamedUsage {
+  modelId?: string;
+  displayName?: string;
+  inputTokens: number;
+  outputTokens: number;
+}
+
 /** Decoded per-session token totals (cache fields are 0 in Phase 1 — see above). */
 export interface AgyTokenMetrics {
   inputTokens: number;
@@ -64,6 +75,7 @@ export interface AgyTokenMetrics {
   lastContextTokens: number;
   modelId?: string;
   displayName?: string;
+  usageByName: AgyNamedUsage[];
   /** Fail-loud signals; non-empty means metrics are absent or suspect. */
   warnings: string[];
 }
@@ -75,6 +87,7 @@ interface GenRow {
 
 export interface AntigravityMetricsReaderOptions {
   busyTimeoutMs?: number;
+  /** Retries after the first attempt. Set to zero for a single attempt. */
   openRetries?: number;
 }
 
@@ -94,7 +107,19 @@ export class AntigravityMetricsReader {
    * silently reporting a free session.
    */
   decode(dbPath: string, providerSessionId: string): AgyTokenMetrics {
+    return this.read(dbPath, providerSessionId).metrics;
+  }
+
+  readUsage(dbPath: string, providerSessionId: string): UsageExtract {
+    return this.read(dbPath, providerSessionId).usage;
+  }
+
+  private read(
+    dbPath: string,
+    providerSessionId: string,
+  ): { metrics: AgyTokenMetrics; usage: UsageExtract } {
     const result = emptyMetrics();
+    let usage = failedUsage();
     try {
       this.withDb(dbPath, (db) => {
         if (!this.hasTable(db, 'gen_metadata') || !this.hasTable(db, 'trajectory_meta')) {
@@ -109,9 +134,9 @@ export class AntigravityMetricsReader {
         const cascade = db.prepare('SELECT cascade_id FROM trajectory_meta LIMIT 1').get() as
           | { cascade_id?: string }
           | undefined;
-        if (cascade?.cascade_id && cascade.cascade_id !== providerSessionId) {
+        if (cascade?.cascade_id !== providerSessionId) {
           result.warnings.push(
-            `agy metrics: .db conversation id mismatch (cascade_id=${cascade.cascade_id} ≠ providerSessionId=${providerSessionId}) — token usage NOT trusted`,
+            `agy metrics: .db conversation id mismatch (cascade_id=${cascade?.cascade_id} ≠ providerSessionId=${providerSessionId}) — token usage NOT trusted`,
           );
           return;
         }
@@ -126,59 +151,17 @@ export class AntigravityMetricsReader {
           return;
         }
 
-        let decodedRows = 0;
-        for (const row of rows) {
-          try {
-            const usage = this.decodeRowUsage(row.data, result);
-            if (!usage) continue;
-            result.inputTokens += usage.input;
-            result.outputTokens += usage.output;
-            result.lastContextTokens = usage.input + usage.output;
-            if (usage.modelId) result.modelId = usage.modelId;
-            if (usage.displayName) result.displayName = usage.displayName;
-            decodedRows++;
-          } catch (error) {
-            if (error instanceof ProtobufDecodeError) {
-              result.warnings.push(
-                `agy metrics: undecodable protobuf at gen_metadata[${row.idx}] (possible version drift): ${error.message}`,
-              );
-              continue;
-            }
-            throw error;
-          }
-        }
-        result.generationCount = decodedRows;
-        if (decodedRows === 0 && result.warnings.length === 0) {
-          result.warnings.push(
-            'agy metrics: no Usage submessage found in any generation — token usage unavailable',
-          );
-        }
+        const decoded = decodeGenerations(rows);
+        Object.assign(result, decoded.metrics);
+        usage = decoded.usage;
       });
     } catch (error) {
       result.warnings.push(
         `agy metrics: cannot read .db (${String((error as Error)?.message ?? error)})`,
       );
-      logger.debug({ dbPath, error }, 'agy metrics decode failed');
+      logger.debug('agy metrics decode failed');
     }
-    return result;
-  }
-
-  /** Decode the Usage submessage of one `gen_metadata.data` blob. */
-  private decodeRowUsage(
-    data: Buffer,
-    _result: AgyTokenMetrics,
-  ): { input: number; output: number; modelId?: string; displayName?: string } | null {
-    const top = decodeMessage(data);
-    const wrapper = getMessage(top, WRAPPER_FIELD);
-    if (!wrapper) return null;
-    const usage = getMessage(wrapper, USAGE_FIELD);
-    if (!usage) return null;
-    return {
-      input: getVarint(usage, USAGE_INPUT) ?? 0,
-      output: getVarint(usage, USAGE_OUTPUT_TOTAL) ?? 0,
-      modelId: getString(wrapper, MODEL_ID_FIELD),
-      displayName: getString(wrapper, DISPLAY_NAME_FIELD),
-    };
+    return { metrics: result, usage };
   }
 
   // -------------------------------------------------------------------------
@@ -190,8 +173,11 @@ export class AntigravityMetricsReader {
     for (let attempt = 0; attempt <= this.openRetries; attempt++) {
       let db: Database.Database | undefined;
       try {
-        db = new Database(dbPath, { readonly: true, fileMustExist: true });
-        db.pragma(`busy_timeout = ${this.busyTimeoutMs}`);
+        db = new Database(dbPath, {
+          readonly: true,
+          fileMustExist: true,
+          timeout: this.busyTimeoutMs,
+        });
         return fn(db);
       } catch (error) {
         lastError = error;
@@ -230,6 +216,82 @@ function emptyMetrics(): AgyTokenMetrics {
     cacheCreationTokens: 0,
     generationCount: 0,
     lastContextTokens: 0,
+    usageByName: [],
     warnings: [],
+  };
+}
+
+/** Decode the Usage submessage of one `gen_metadata.data` blob. */
+function decodeRowUsage(
+  data: Buffer,
+): { input: number; output: number; modelId?: string; displayName?: string } | null {
+  const top = decodeMessage(data);
+  const wrapper = getMessage(top, WRAPPER_FIELD);
+  if (!wrapper) return null;
+  const usage = getMessage(wrapper, USAGE_FIELD);
+  if (!usage) return null;
+  return {
+    input: getVarint(usage, USAGE_INPUT) ?? 0,
+    output: getVarint(usage, USAGE_OUTPUT_TOTAL) ?? 0,
+    modelId: getString(wrapper, MODEL_ID_FIELD),
+    displayName: getString(wrapper, DISPLAY_NAME_FIELD),
+  };
+}
+
+function decodeGenerations(rows: readonly GenRow[]): {
+  usage: UsageExtract;
+  metrics: AgyTokenMetrics;
+} {
+  const metrics = emptyMetrics();
+  const models = new Map<string, ModelUsage>();
+  const byName = new Map<string, AgyNamedUsage>();
+  const seen = new Set<number>();
+  for (const row of rows) {
+    if (seen.has(row.idx)) continue;
+    seen.add(row.idx);
+    try {
+      const data = Buffer.isBuffer(row.data) ? decodeRowUsage(row.data) : null;
+      if (!data) {
+        metrics.warnings.push('agy metrics: no Usage submessage in generation');
+        continue;
+      }
+      addUsage(
+        models,
+        data.modelId ?? '',
+        'request',
+        { input: data.input, output: data.output, cacheRead: null, cacheWrite: null },
+        null,
+        true,
+      );
+      const { modelId, displayName } = data;
+      const names = JSON.stringify([modelId, displayName]);
+      const named = byName.get(names) ?? { modelId, displayName, inputTokens: 0, outputTokens: 0 };
+      named.inputTokens += data.input;
+      named.outputTokens += data.output;
+      byName.set(names, named);
+      metrics.inputTokens += data.input;
+      metrics.outputTokens += data.output;
+      metrics.lastContextTokens = data.input + data.output;
+      if (data.modelId) metrics.modelId = data.modelId;
+      if (data.displayName) metrics.displayName = data.displayName;
+      metrics.generationCount++;
+    } catch (error) {
+      if (!(error instanceof ProtobufDecodeError)) throw error;
+      metrics.warnings.push(
+        `agy metrics: undecodable protobuf at gen_metadata[${row.idx}] (possible version drift)`,
+      );
+    }
+  }
+  metrics.usageByName = [...byName.values()];
+  const limitations: string[] = [EXTRACT_LIMITATIONS.cacheNotReported];
+  if (metrics.warnings.length) limitations.push(EXTRACT_LIMITATIONS.agyRowUndecodable);
+  return {
+    metrics,
+    usage: {
+      ok: metrics.generationCount > 0,
+      models: [...models.values()],
+      limitations,
+      continuity: null,
+    },
   };
 }

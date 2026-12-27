@@ -1,24 +1,15 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /**
- * Cross-component paired-device-dedup convergence matrix (Phase 1, Task:5).
+ * Cross-component matrix for the records that one phone or one app can leave behind.
  *
  * Layer: **backend integration** (real `:memory:` SQLite `E2eeDeviceStoreService` + real
- * `E2eePairingService.completeQrPairing` + real `E2eeTrustService.adoptPeerKeyTofu`). This is
- * the CHEAPEST layer that proves the cross-component permutations NO single per-task unit
- * test covers: the convergence behavior emerges only across the real store + BOTH adopt
- * seams (QR-complete `evictVerified:true` vs email-TOFU `evictVerified:false`) + the
- * dormant explicit sealed-revoke path, all through real persistence.
+ * `E2eePairingService.completeQrPairing` + real `E2eeTrustService.adoptPeerKeyTofu`). No
+ * message from outside removes a saved phone, renames it or lowers its level; only the user
+ * does. This holds across both adopt seams (QR complete and the plain delivery).
  *
- * Why not a cheaper layer: the module-unit `e2ee-device-store.service.spec.ts` already pins
- * the supersede rule in isolation (single store method calls) — it cannot prove that the QR
- * vs email SEAMS drive the trust guard correctly end-to-end, nor exceptional same-install
- * identity-rotation convergence across supersede and optional explicit revoke. Why not dearer: a full
- * `TunnelHandlerService` / live-bridge wiring would not prove any additional dedup property
- * — the dispatch seams are pinned by `rpc-e2ee.integration.spec.ts` + the per-task units.
- *
- * What is NOT re-tested here (per-task unit coverage): the supersede guard in isolation,
- * plaintext-revoke rejection, senderKid threading, mobile installId survival, sealed-only
- * enforcement. This file is the CROSS-COMPONENT matrix only.
+ * Why not a cheaper layer: the module-unit specs call one method at a time, so they cannot
+ * show what the two seams, the page list, the live-event lane and the receiver list make of
+ * the same records together.
  *
  * The same-kid continuity section below proves the PC-side policy the mobile logout
  * change relies on: an ordinary logout that PRESERVES the mobile X25519 keypair must keep
@@ -30,6 +21,7 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import {
   CryptoEnvelopeService,
+  isE2eeEnvelope,
   generateX25519KeyPair,
   deriveSharedKey,
   bytesToBase64,
@@ -52,6 +44,9 @@ import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fa
 import { E2eePairingController } from '../../e2ee/controllers/e2ee-pairing.controller';
 import { E2eeTrustController } from '../../e2ee/controllers/e2ee-trust.controller';
 import * as hostApiKey from '../../remotes/host-api-key';
+import { NotificationRecipientResolverService } from '../../cloud/services/notification-recipient-resolver.service';
+import { TunnelPushCryptoService } from './tunnel-push-crypto.service';
+import { TunnelRpcCryptoService } from './tunnel-rpc-crypto.service';
 
 const INSTANCE_ID = 'inst-dedup';
 
@@ -85,21 +80,15 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
   let pairing: E2eePairingService;
   let access: PairedDeviceWorkspaceAccessService;
 
-  // Unused today but kept to mirror the sibling integration harness (sealing lane ready if a
-  // future matrix case needs to prove an encrypted RPC post-convergence).
   const reqCtx = (method: string): E2eeContext => ({
     lane: 'rpc',
     direction: 'mobile-to-pc',
     instanceId: INSTANCE_ID,
     routeKey: method,
   });
-  void reqCtx;
 
   /** A real "phone" keypair + envelope sealing under the pairwise shared key with the PC. */
-  async function mobileEnvelopeFor(seed: number): Promise<{
-    kid: string;
-    publicKeyB64: string;
-  }> {
+  async function mobileEnvelopeFor(seed: number) {
     const pc = await keypair.getOrCreate();
     const mob = generateX25519KeyPair(makeRng(seed));
     const sharedKey = deriveSharedKey(mob.privateKey, pc.publicKey);
@@ -107,11 +96,25 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
       resolveSealKey: () => ({ kid: mob.kid, key: sharedKey }),
       getKeyById: (kid) => (kid === pc.kid || kid === mob.kid ? sharedKey : undefined),
     };
-    // Construct to exercise the real ECDH/HKDF leg (proves the derived key is usable); the
-    // envelope itself is not sealed in these convergence cases.
-    void new CryptoEnvelopeService(provider, makeRng(0x3333));
-    return { kid: mob.kid, publicKeyB64: bytesToBase64(mob.publicKey) };
+    const envelope = new CryptoEnvelopeService(provider, makeRng(0x3333));
+    return { kid: mob.kid, publicKeyB64: bytesToBase64(mob.publicKey), envelope };
   }
+
+  /** Another base64 text of the same 32 bytes: the last character carries two unused bits. */
+  function otherText(publicKeyB64: string): string {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const last = alphabet[alphabet.indexOf(publicKeyB64[42]) ^ 1];
+    return `${publicKeyB64.slice(0, 42)}${last}=`;
+  }
+
+  /** Records are ordered by `addedAt`, which has millisecond steps. */
+  const nextMillisecond = () => new Promise((resolve) => setTimeout(resolve, 2));
+
+  const mainEntries = () =>
+    trust
+      .listDevices()
+      .filter((d) => !d.olderEntry)
+      .map((d) => d.kid);
 
   async function qrCompletionInput(
     channelId: string,
@@ -172,6 +175,7 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
       controllers: [E2eeTrustController],
       providers: [
         { provide: E2eeTrustService, useValue: trust },
+        { provide: E2eePairingService, useValue: pairing },
         { provide: PairedDeviceWorkspaceAccessService, useValue: access },
       ],
     }).compile();
@@ -259,6 +263,20 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
     afterEach(async () => {
       await app.close();
       jest.restoreAllMocks();
+    });
+
+    it('has no route that adds a phone without a scan', async () => {
+      const phone = await mobileEnvelopeFor(99);
+      const response = await app.inject({
+        method: 'POST',
+        url: `${devicesUrl}/adopt`,
+        headers: { host, origin },
+        remoteAddress: loopback,
+        payload: { kid: phone.kid, publicKeyB64: phone.publicKeyB64 },
+      });
+
+      expect(response.statusCode).toBe(404);
+      expect(deviceStore.list()).toEqual([]);
     });
 
     it.each([
@@ -378,7 +396,7 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
   });
 
   // ── 2. Mixed fleet: verified-with-installId + a TOFU-without-installId entry ─────────
-  describe('mixed fleet — supersede does not interact with a no-installId entry', () => {
+  describe('mixed fleet — a new install record does not interact with a no-installId entry', () => {
     it('a TOFU adopt WITH installId leaves a separate no-installId entry untouched', async () => {
       // Phone A: QR-verified, carries installId.
       const phoneA = await mobileEnvelopeFor(0xa1a1);
@@ -389,7 +407,7 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
       trust.adoptPeerKeyTofu({ kid: phoneStale.kid, publicKeyB64: phoneStale.publicKeyB64 });
       expect(deviceStore.list()).toHaveLength(2);
 
-      // Re-login via email-TOFU with installId — the supersede sweep runs.
+      // Re-login via email-TOFU with installId.
       const phoneNew = await mobileEnvelopeFor(0xa3a3);
       trust.adoptPeerKeyTofu(
         { kid: phoneNew.kid, publicKeyB64: phoneNew.publicKeyB64 },
@@ -400,7 +418,7 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
       // The no-installId stale entry is NOT matched (installId !== undefined) → untouched.
       expect(devices.find((d) => d.kid === phoneStale.kid)).toBeDefined();
       expect(devices.find((d) => d.kid === phoneStale.kid)?.installId).toBeUndefined();
-      // The verified same-install entry is preserved (TOFU guard: evictVerified === false).
+      // The verified same-install entry is preserved.
       expect(devices.find((d) => d.kid === phoneA.kid)?.trust).toBe('verified');
       // The new entry is stored.
       expect(devices.find((d) => d.kid === phoneNew.kid)?.installId).toBe(INSTALL_ID);
@@ -443,45 +461,49 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
       });
     });
 
-    it('a prior same-install verified row is superseded when complete re-pairs (QR evictVerified:true)', async () => {
-      // First QR pair (verified, installId).
+    it('a prior same-install verified row stays as an older entry when complete re-pairs', async () => {
       const phone1 = await mobileEnvelopeFor(0xb3b3);
       await qrComplete('chan-ord-c1', phone1.kid, phone1.publicKeyB64, INSTALL_ID);
+      await nextMillisecond();
 
       // A re-pair arrives via the adopt lane first (new kid, same installId, unverified).
       const phone2 = await mobileEnvelopeFor(0xb4b4);
       trust.adoptPeerKeyTofu({ kid: phone2.kid, publicKeyB64: phone2.publicKeyB64 }, INSTALL_ID);
-      // TOFU adopt did NOT evict the verified phone1 (guard).
-      expect(deviceStore.list().filter((d) => d.installId === INSTALL_ID)).toHaveLength(2);
+      // A delivery never puts a verified phone into the older entries.
+      expect(mainEntries()).toEqual([phone2.kid, phone1.kid]);
 
-      // The QR complete for phone2 lands → evicts the prior verified same-install row.
       await qrComplete('chan-ord-c2', phone2.kid, phone2.publicKeyB64, INSTALL_ID);
-      const sameInstall = deviceStore.list().filter((d) => d.installId === INSTALL_ID);
-      expect(sameInstall).toHaveLength(1);
-      expect(sameInstall[0].kid).toBe(phone2.kid);
-      expect(sameInstall[0].trust).toBe('verified');
+
+      expect(deviceStore.get(phone1.kid)).toMatchObject({ trust: 'verified' });
+      expect(mainEntries()).toEqual([phone2.kid]);
+      expect(trust.listDevices()).toHaveLength(2);
     });
   });
 
   // ── 4. Exceptional identity-rotation convergence ────────────────────────────────────
-  describe('same-install identity rotation (installId supersede + explicit revoke)', () => {
-    it('QR → QR: installId survives an identity reset → converges to EXACTLY ONE entry', async () => {
-      // Initial QR pair (verified, installId).
+  describe('same-install identity rotation (older entry + explicit revoke)', () => {
+    it('QR → QR: an identity reset keeps both records, their grants and ONE main entry', async () => {
       const phone1 = await mobileEnvelopeFor(0xc1c1);
       await qrComplete('chan-qr-1', phone1.kid, phone1.publicKeyB64, INSTALL_ID);
       trust.setLocalAlias(phone1.kid, 'Old local alias');
-      expect(deviceStore.list()).toHaveLength(1);
+      await access.updateAccess(phone1.kid, [DEFAULT_PROJECT_WORKSPACE_ID, SECOND_WORKSPACE_ID]);
+      await nextMillisecond();
 
-      // A low-level same-install identity reset mints a fresh kid while installId survives.
       const phone2 = await mobileEnvelopeFor(0xc2c2);
       await qrComplete('chan-qr-2', phone2.kid, phone2.publicKeyB64, INSTALL_ID);
 
-      const devices = deviceStore.list();
-      expect(devices).toHaveLength(1); // the dead phone1 row was superseded (QR evictVerified)
-      expect(devices[0].kid).toBe(phone2.kid);
-      expect(devices[0].installId).toBe(INSTALL_ID);
-      expect(devices[0].trust).toBe('verified');
-      expect(devices[0].localAlias).toBeUndefined();
+      expect(deviceStore.get(phone1.kid)).toMatchObject({
+        trust: 'verified',
+        localAlias: 'Old local alias',
+      });
+      expect(access.getAccess(phone1.kid).workspaceIds).toHaveLength(2);
+      expect(deviceStore.get(phone2.kid)).toMatchObject({
+        trust: 'verified',
+        installId: INSTALL_ID,
+      });
+      expect(deviceStore.get(phone2.kid)?.localAlias).toBeUndefined();
+      expect(access.getAccess(phone2.kid).explicit).toBe(false);
+      expect(mainEntries()).toEqual([phone2.kid]);
     });
 
     it('QR → email, explicit revoke removed the prior kid → converges to ONE', async () => {
@@ -497,7 +519,7 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
       trust.adoptPeerKeyTofu({ kid: phone2.kid, publicKeyB64: phone2.publicKeyB64 }, INSTALL_ID);
 
       const devices = deviceStore.list();
-      expect(devices).toHaveLength(1); // prior was already revoked; nothing left to supersede
+      expect(devices).toHaveLength(1); // the prior record was already revoked
       expect(devices[0].kid).toBe(phone2.kid);
       expect(devices[0].installId).toBe(INSTALL_ID);
     });
@@ -512,13 +534,12 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
       const phone2 = await mobileEnvelopeFor(0xe2e2);
       trust.adoptPeerKeyTofu({ kid: phone2.kid, publicKeyB64: phone2.publicKeyB64 }, INSTALL_ID);
 
-      // The documented verified RESIDUE: the TOFU guard forbids evicting the verified phone1,
-      // so both the stale verified row AND the fresh unverified row coexist.
+      // The stale verified row AND the fresh unverified row are both main entries.
       const devices = deviceStore.list();
       expect(devices).toHaveLength(2);
       const old = devices.find((d) => d.kid === phone1.kid);
       const fresh = devices.find((d) => d.kid === phone2.kid);
-      expect(old?.trust).toBe('verified'); // preserved by the TOFU guard
+      expect(old?.trust).toBe('verified'); // a delivery changes no level
       expect(old?.installId).toBe(INSTALL_ID);
       expect(fresh?.trust).toBe('unverified'); // the new email-TOFU entry
       expect(fresh?.installId).toBe(INSTALL_ID);
@@ -630,6 +651,140 @@ describe('Paired-device-dedup convergence matrix (Phase 1 Task:5) — real store
         kid: other.kid,
         explicit: false,
         workspaceIds: [DEFAULT_PROJECT_WORKSPACE_ID],
+      });
+    });
+  });
+
+  // ── 6. What a repeated or changed message from the relay can do ──────────────────────
+  describe('messages from outside neither remove, rename nor lower a saved phone', () => {
+    const sealedCall = async (phone: Awaited<ReturnType<typeof mobileEnvelopeFor>>) => {
+      const dispatch = jest.fn(async (plain) => ({
+        jsonrpc: '2.0' as const,
+        id: plain.id,
+        result: {},
+      }));
+      const method = 'board.listStatuses';
+      await new TunnelRpcCryptoService(keypair, deviceStore, false).handle(
+        {
+          jsonrpc: '2.0',
+          id: 'call',
+          method,
+          params: await phone.envelope.seal({}, reqCtx(method)),
+        },
+        INSTANCE_ID,
+        dispatch,
+      );
+      return dispatch.mock.calls.length === 1;
+    };
+
+    it('the same key in another text changes nothing in a verified record', async () => {
+      const phone = await mobileEnvelopeFor(0x6001);
+      await qrComplete('chan-text', phone.kid, phone.publicKeyB64, INSTALL_ID);
+      deviceStore.setHelperApproval(phone.kid, true);
+      const saved = deviceStore.get(phone.kid);
+
+      trust.adoptPeerKeyTofu(
+        { kid: phone.kid, publicKeyB64: otherText(phone.publicKeyB64), label: 'Relay name' },
+        INSTALL_ID_B,
+      );
+
+      expect(deviceStore.get(phone.kid)).toEqual({ ...saved, label: 'Relay name' });
+    });
+
+    it.each(['delivery', 'scan'] as const)(
+      'a new key with the installId of a saved phone by %s leaves the phone, its grants and access',
+      async (path) => {
+        const phoneA = await mobileEnvelopeFor(0x6002);
+        trust.adoptPeerKeyTofu(phoneA, INSTALL_ID);
+        await access.updateAccess(phoneA.kid, [DEFAULT_PROJECT_WORKSPACE_ID, SECOND_WORKSPACE_ID]);
+        deviceStore.setNotificationRoutingKid(phoneA.kid, 'r'.repeat(43));
+        const saved = deviceStore.get(phoneA.kid);
+        await nextMillisecond();
+        const keyB = await mobileEnvelopeFor(0x6003);
+
+        if (path === 'delivery') trust.adoptPeerKeyTofu(keyB, INSTALL_ID);
+        else await qrComplete('chan-b', keyB.kid, keyB.publicKeyB64, INSTALL_ID);
+
+        expect(deviceStore.get(phoneA.kid)).toEqual(saved);
+        expect(access.getAccess(phoneA.kid).workspaceIds).toHaveLength(2);
+        await expect(sealedCall(phoneA)).resolves.toBe(true);
+        expect(mainEntries()).toEqual([keyB.kid]);
+
+        // Live events open only with the newest key.
+        const channel = await new TunnelPushCryptoService(keypair, deviceStore).resolvePushChannel(
+          INSTANCE_ID,
+        );
+        const event = await channel.seal!('cloud', 'event', { text: 'hi' });
+        expect(isE2eeEnvelope(event)).toBe(true);
+        const open = (phone: typeof keyB) =>
+          phone.envelope.open(event, {
+            lane: 'push',
+            direction: 'pc-to-mobile',
+            instanceId: INSTANCE_ID,
+            routeKey: 'cloud|event',
+          });
+        await expect(open(keyB)).resolves.toEqual({ text: 'hi' });
+        await expect(open(phoneA)).rejects.toThrow();
+
+        // One app with two records gets one notification.
+        deviceStore.setNotificationRoutingKid(keyB.kid, 'r'.repeat(43));
+        const resolver = new NotificationRecipientResolverService(
+          {
+            getProject: async () => ({ workspaceId: DEFAULT_PROJECT_WORKSPACE_ID }),
+          } as any,
+          deviceStore,
+          access,
+        );
+        await expect(resolver.resolveProjectRecipientRoutingKids('p')).resolves.toEqual([
+          'r'.repeat(43),
+        ]);
+      },
+    );
+
+    it('a delivery of one verified phone with the installId of another hides neither', async () => {
+      const older = await mobileEnvelopeFor(0x6004);
+      await qrComplete('chan-older', older.kid, older.publicKeyB64, INSTALL_ID);
+      await nextMillisecond();
+      const newer = await mobileEnvelopeFor(0x6005);
+      await qrComplete('chan-newer', newer.kid, newer.publicKeyB64, INSTALL_ID_B);
+
+      trust.adoptPeerKeyTofu(newer, INSTALL_ID);
+
+      expect(mainEntries()).toEqual([newer.kid, older.kid]);
+      expect(deviceStore.get(older.kid)?.installId).toBe(INSTALL_ID);
+      expect(deviceStore.get(newer.kid)?.installId).toBe(INSTALL_ID_B);
+    });
+
+    it('a delivered name does not replace a saved one; a scan on this machine does', async () => {
+      const phone = await mobileEnvelopeFor(0x6006);
+      trust.adoptPeerKeyTofu({ ...phone, label: 'First name' });
+      trust.adoptPeerKeyTofu({ ...phone, label: 'Relay name' });
+      expect(deviceStore.get(phone.kid)?.label).toBe('First name');
+
+      await pairing.completeQrPairing(
+        {
+          ...(await qrCompletionInput('chan-name', phone.kid, phone.publicKeyB64)),
+          label: 'Scanned name',
+        },
+        true,
+      );
+
+      expect(deviceStore.get(phone.kid)?.label).toBe('Scanned name');
+    });
+
+    it.each([
+      ['this machine', true, 'verified'],
+      ['another machine', false, 'unverified'],
+    ])('a scan from %s is marked as a scan', async (_label, onThisMachine, expectedTrust) => {
+      const phone = await mobileEnvelopeFor(0x6007);
+      await pairing.completeQrPairing(
+        await qrCompletionInput('chan-mark', phone.kid, phone.publicKeyB64),
+        onThisMachine,
+      );
+
+      expect(deviceStore.get(phone.kid)).toMatchObject({
+        adoptedVia: 'qr',
+        trust: expectedTrust,
       });
     });
   });

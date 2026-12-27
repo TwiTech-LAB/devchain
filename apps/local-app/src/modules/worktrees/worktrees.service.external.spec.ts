@@ -47,6 +47,7 @@ import { LocalStorageService } from '../storage/local/local-storage.service';
 import { ProjectWriteGate } from '../storage/write-gate/project-write-gate';
 import { resolveAgentWorkingFolder } from '../storage/models/agent-working-folder';
 import { TeamsStore } from '../teams/storage/teams.store';
+import { HooksConfigService } from '../hooks/services/hooks-config.service';
 import { ChildProcessExecutor } from '../terminal/services/process-executor/child-process-executor';
 import { ProcessExecutor } from '../terminal/services/process-executor/process-executor.port';
 import { GitCoordinatorService } from '../remotes/git-coordinator/git-coordinator.service';
@@ -3248,6 +3249,26 @@ describe('WorktreesService real Git lanes', () => {
     ).resolves.toMatchObject({ newSha: head });
     expect(await readFile(join(root, path), 'utf8')).toBe('same bytes\n');
     expect(await readlink(join(root, link))).toBe('file.txt');
+  });
+
+  // A connected project shares .git/info/exclude, so a launch may not depend on a new rule there.
+  it('leaves a track clean and mergeable after a Claude launch, without a write to Git', async () => {
+    const checkout = await trackCheckout();
+    const head = await commitFile(checkout.path, 'track.txt', 'track work');
+    const rules = () => readFile(join(root, '.git/info/exclude'), 'utf8');
+    const before = await rules();
+
+    await new HooksConfigService(join(directory, 'claude-hooks')).ensureHooksConfig(checkout.path);
+
+    const { hooks } = JSON.parse(
+      await readFile(join(checkout.path, '.claude/settings.local.json'), 'utf8'),
+    );
+    expect(JSON.stringify(hooks.PermissionRequest)).toContain('devchain-question-answer.sh');
+    expect(git(checkout.path, 'status', '--porcelain', '--untracked-files=all')).toBe('');
+    expect(await rules()).toBe(before);
+    await expect(
+      service.mergeTrackCheckout(projectId, checkout.trackId!, head),
+    ).resolves.toMatchObject({ newSha: head });
   });
 
   it.each([

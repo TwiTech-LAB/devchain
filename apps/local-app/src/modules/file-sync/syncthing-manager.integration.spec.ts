@@ -57,7 +57,11 @@ describe('SyncthingManager', () => {
     return sqlite;
   }
 
-  async function createHarness(sqlite: Database.Database, home: string): Promise<Harness> {
+  async function createHarness(
+    sqlite: Database.Database,
+    home: string,
+    timings = TIMINGS,
+  ): Promise<Harness> {
     const moduleRef = await Test.createTestingModule({ imports: [FileSyncModule] })
       .overrideProvider(DB_CONNECTION)
       .useValue(drizzle(sqlite))
@@ -66,7 +70,7 @@ describe('SyncthingManager', () => {
       .overrideProvider(SyncthingLauncher)
       .useValue(launcher)
       .overrideProvider(SYNCTHING_MANAGER_TIMINGS)
-      .useValue(TIMINGS)
+      .useValue(timings)
       .compile();
     const harness = { moduleRef, manager: moduleRef.get(SyncthingManager) };
     harnesses.push(harness);
@@ -292,6 +296,57 @@ describe('SyncthingManager', () => {
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(TIMINGS.shutdownTimeoutMs);
     expect(launcher.kills).toEqual(expect.arrayContaining([run.pid, run.childPid]));
     expect(run.parentAlive || run.childAlive).toBe(false);
+  });
+
+  // The production timings: the point is how long an app shutdown waits.
+  describe('when stopped while Syncthing is still starting', () => {
+    async function stopDuringStart() {
+      const { manager } = await createHarness(
+        openDb(),
+        join(root, 'st-home'),
+        DEFAULT_SYNCTHING_MANAGER_TIMINGS,
+      );
+      void manager.ensureRunning();
+      await waitFor(() => launcher.runs.length === 1);
+      const run = launcher.last;
+      const startedAt = Date.now();
+      await manager.stop();
+      expect(run.parentAlive || run.childAlive).toBe(false);
+      expect(launcher.runs).toHaveLength(1);
+      return { run, tookMs: Date.now() - startedAt };
+    }
+
+    it('repeats the shutdown request until the API opens, and sends no signal', async () => {
+      launcher.apiOpensAfterMs = 400;
+      const { run, tookMs } = await stopDuringStart();
+
+      expect(run.requests.map((r) => `${r.method} ${r.path}`)).toEqual([
+        'POST /rest/system/shutdown',
+      ]);
+      expect(launcher.terminations).toEqual([]);
+      expect(launcher.kills).toEqual([]);
+      expect(tookMs).toBeLessThan(2_500);
+    });
+
+    it('terminates both processes when the API never opens', async () => {
+      launcher.apiOpensAfterMs = null;
+      const { run, tookMs } = await stopDuringStart();
+
+      expect(launcher.terminations).toContain(run.pid);
+      expect(launcher.kills).toEqual([]);
+      expect(tookMs).toBeLessThan(2_500);
+    });
+
+    it('kills both processes when they also ignore SIGTERM', async () => {
+      launcher.apiOpensAfterMs = null;
+      launcher.onTerminate = 'ignore';
+      const { run, tookMs } = await stopDuringStart();
+
+      const pids = [run.pid, run.childPid];
+      expect(launcher.terminations).toEqual(pids);
+      expect(launcher.kills).toEqual(pids);
+      expect(tookMs).toBeLessThan(4_500);
+    });
   });
 
   it('shuts down an instance a crashed earlier run left on the stored port', async () => {

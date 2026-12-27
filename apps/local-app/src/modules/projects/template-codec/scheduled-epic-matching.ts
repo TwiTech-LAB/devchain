@@ -29,11 +29,16 @@ export function scheduleNameKey(name: string): string {
   return name.trim().toLowerCase();
 }
 
-/** Resolves a schedule's parent epic title to an id. The fingerprint and the write use it. */
+/**
+ * Resolves a schedule's parent epic title to a Main epic id; a schedule cannot have a track parent.
+ * The fingerprint and the write use it.
+ */
 export function scheduleParentIdResolver(
-  epics: ReadonlyArray<{ id: string; title: string }>,
+  epics: ReadonlyArray<{ id: string; title: string; trackId: string | null }>,
 ): (title: string | null | undefined) => string | null {
-  const ids = new Map(epics.map(({ id, title }) => [scheduleNameKey(title), id]));
+  const ids = new Map(
+    epics.flatMap(({ id, title, trackId }) => (trackId ? [] : [[scheduleNameKey(title), id]])),
+  );
   return (title) => (title ? (ids.get(scheduleNameKey(title)) ?? null) : null);
 }
 

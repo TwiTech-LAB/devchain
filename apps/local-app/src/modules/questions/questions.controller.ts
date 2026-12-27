@@ -14,11 +14,11 @@ import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { QuestionActionSchema, QuestionReadSchema, type LiveQuestion } from '@devchain/shared';
 import type { FastifyRequest } from 'fastify';
 import { ApiContract, ApiExcluded } from '../../common/http/api-contract';
-import { isOperatorRequest } from '../../common/http/operator-request';
-import { QuestionsService, type QuestionActor } from './questions.service';
+import { isOperatorRequest, operatorRequestCaller } from '../../common/http/operator-request';
+import { QuestionsService } from './questions.service';
 
-function actor(request: FastifyRequest): QuestionActor {
-  return isOperatorRequest(request) ? 'Operator' : 'User';
+function actor(request: FastifyRequest) {
+  return operatorRequestCaller(request) ?? ('Web' as const);
 }
 
 @ApiTags('Questions')
@@ -42,7 +42,7 @@ export class QuestionsController {
   list(
     @Param('projectId', ParseUUIDPipe) projectId: string,
     @Req() request: FastifyRequest,
-  ): Promise<{ items: LiveQuestion[] }> {
+  ): Promise<{ items: LiveQuestion[]; operatorAnswers?: LiveQuestion[] }> {
     return this.questions.list(projectId, actor(request));
   }
 
@@ -50,7 +50,7 @@ export class QuestionsController {
   @Header('Cache-Control', 'no-store')
   @ApiContract({
     id: 'questions.get',
-    summary: 'Check a question, its decision and delivery status before retrying.',
+    summary: 'Check the current actions, decision and delivery status. Never replay an answer.',
     effect: 'read',
     routing: 'project',
   })
@@ -94,9 +94,9 @@ export class QuestionsController {
   @Header('Cache-Control', 'no-store')
   @ApiContract({
     id: 'questions.apply-action',
-    summary: 'Answer one question explicitly delegated by the user.',
+    summary: 'Answer one routine question permitted for this connection.',
     description:
-      'Operators can use only answer when listed in actions. Copy sessionId, runId and revision from the question. Use a unique actionKey and either choiceId or text. Check questions.get after an interrupted request. Never replay an answer automatically.',
+      'Read questions.get immediately before acting. Use only answer when listed in actions and the question is routine. If in doubt, tell the user. Copy sessionId, runId and revision from the question. Use a unique actionKey. Supply choiceId or text for one question. For Claude and OpenCode parts, supply one object per part in order with choiceIds from its options or text. Never answer permission prompts or critical, irreversible, personal, security, purchase or credential decisions. After OUTCOME_UNKNOWN, a lost reply or an uncertain result, check questions.get and tell the user. Never replay an answer.',
     effect: 'write',
     routing: 'project',
     body: QuestionActionSchema,

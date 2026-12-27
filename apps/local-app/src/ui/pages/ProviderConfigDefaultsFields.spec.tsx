@@ -18,7 +18,10 @@ describe('ProviderConfigDefaultsFields', () => {
   const originalFetch = global.fetch;
   let fetchMock: jest.Mock;
 
-  const modelsJson = [{ name: 'opus' }, { name: 'sonnet' }];
+  const modelsJson = [
+    { id: 'm1', name: 'opus' },
+    { id: 'm2', name: 'sonnet' },
+  ];
   const effortsJson = {
     efforts: [{ name: 'high' }, { name: 'low' }],
     supportsEffort: true,
@@ -206,8 +209,18 @@ describe('ProviderConfigDefaultsFields', () => {
     );
 
     await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith('/api/providers/prov-2/models', undefined);
+      expect(fetchMock).toHaveBeenCalledWith('/api/providers/prov-2/models', {});
       expect(fetchMock).toHaveBeenCalledWith('/api/providers/prov-2/efforts', {});
     });
+  });
+
+  it('shows the stored model when the model list read fails', async () => {
+    fetchMock.mockImplementation(async () => ({ ok: false, status: 500, json: async () => ({}) }));
+    const onModelChange = jest.fn();
+    renderField({ model: 'stored-model', onModelChange });
+
+    await screen.findByText('Could not load the model list.');
+    expect(screen.getByLabelText('Structured model default')).toHaveDisplayValue('stored-model');
+    expect(onModelChange).not.toHaveBeenCalled();
   });
 });

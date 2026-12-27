@@ -244,6 +244,34 @@ describe('credential-free Operator transport', () => {
     }
   });
 
+  // Only the wire schemas decide what can cross a strict receiver boundary.
+  it('carries routine answers only to Home with Full and keeps ownership unchanged', () => {
+    const enabled = { ...request, context: { ...context, routineAnswers: true } };
+    const read = OperatorScopedRequestSchema.parse(wire(enabled));
+    expect(read.context.routineAnswers).toBe(true);
+    const owner = operatorScopedOwner(read);
+    expect(owner).toStrictEqual(operatorScopedOwner(OperatorScopedRequestSchema.parse(request)));
+    expect(matchesOperatorScopedAnswer(read, OperatorScopedAnswerSchema.parse(answer), 99)).toBe(
+      true,
+    );
+    expect(OperatorScopedAnswerSchema.safeParse({ ...answer, routineAnswers: true }).success).toBe(
+      false,
+    );
+    expect(
+      OperatorContinuationOwnerSchema.safeParse({
+        ...owner,
+        operationId: 'projects.list',
+        routineAnswers: true,
+      }).success,
+    ).toBe(false);
+    for (const invalid of [
+      { ...enabled, fallback },
+      { ...enabled, context: { ...enabled.context, permission: 'operator.read' } },
+      { ...enabled, context: { ...context, routineAnswers: false } },
+    ])
+      expect(OperatorScopedRequestSchema.safeParse(wire(invalid)).success).toBe(false);
+  });
+
   it('rejects credentials, unsafe metadata, invalid IPs and requests outside the scoped contract', () => {
     for (const patch of [
       { tokenChecked: true },

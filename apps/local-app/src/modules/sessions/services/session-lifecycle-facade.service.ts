@@ -174,7 +174,7 @@ export class SessionLifecycleFacade {
         sessionId,
       });
     }
-    return this.sessionsService.hardDeleteRecord(sessionId);
+    return await this.sessionsService.hardDeleteRecord(sessionId);
   }
 
   /**

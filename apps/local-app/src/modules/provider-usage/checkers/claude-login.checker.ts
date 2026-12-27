@@ -8,7 +8,7 @@ import type {
   ProviderUsageChecker,
   ProviderUsageCheckResult,
 } from '../provider-usage.types';
-import { claudeConfigDir } from '../services/provider-usage-accounts';
+import { claudeConfigDir, withoutParentClaudeEnv } from '../services/provider-usage-accounts';
 import { parseClaudeUsageStream } from './claude-usage-parser';
 import { ensureUsageCheckCwd } from './private-cwd';
 
@@ -51,7 +51,7 @@ export class ClaudeLoginChecker implements ProviderUsageChecker {
         'stream-json',
         '--verbose',
       ],
-      withoutParentSessionEnv(env),
+      withoutParentClaudeEnv(env),
     );
     const result = await this.executor.run({
       argv: command.argv,
@@ -83,13 +83,6 @@ export class ClaudeLoginChecker implements ProviderUsageChecker {
     if (!result.success) throw new Error(`claude /usage failed (exit ${result.exitCode})`);
     throw new Error('usage format not recognized');
   }
-}
-
-/** A parent Claude session leaks `CLAUDECODE` and `CLAUDE_CODE_*`; they change what the child loads. */
-function withoutParentSessionEnv(env: Readonly<Record<string, string>>): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(env).filter(([key]) => key !== 'CLAUDECODE' && !key.startsWith('CLAUDE_CODE_')),
-  );
 }
 
 /**

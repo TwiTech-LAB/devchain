@@ -20,6 +20,7 @@ import {
   ValidationError,
 } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
+import { removeRoutineAnswersSetting } from '../../../settings/local/delegates/operator-routine-answers.delegate';
 import { removeProjectSlices } from '../../../settings/local/project-settings-slices';
 import {
   dropProviderEnvKeysOfProject,
@@ -42,10 +43,27 @@ import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage
 const logger = createLogger('ProjectStorageDelegate');
 type ProjectRow = typeof projects.$inferSelect;
 
+/** The correlated form keeps every table on its primary key. */
+const FOREIGN_IDS_SQL = `
+  SELECT given.value AS id FROM json_each(@ids) AS given
+  WHERE ${['agents', 'epics', 'statuses', 'teams', 'tracks', 'reviews', 'guests']
+    .map((table) => {
+      return `EXISTS (SELECT 1 FROM ${table} WHERE id = given.value AND project_id <> @projectId)`;
+    })
+    .join(' OR ')}
+    OR EXISTS (
+      SELECT 1 FROM sessions
+      LEFT JOIN agents ON agents.id = sessions.agent_id
+      LEFT JOIN epics ON epics.id = sessions.epic_id
+      WHERE sessions.id = given.value
+        AND COALESCE(agents.project_id, epics.project_id) <> @projectId
+    )`;
+
 export class ProjectStorageDelegate extends BaseStorageDelegate implements ProjectStorage {
   constructor(
     context: StorageDelegateContext,
     private readonly notifyDirectory: () => undefined,
+    private readonly recordRelationsEndingWith: (epicIds: readonly string[]) => void,
   ) {
     super(context);
   }
@@ -380,6 +398,13 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
 
   async isProjectAbandoned(projectId: string): Promise<boolean> {
     return readAbandonedProjects(this.rawClient).includes(projectId);
+  }
+
+  async listForeignIds(projectId: string, ids: readonly string[]): Promise<string[]> {
+    const rows = this.rawClient
+      .prepare(FOREIGN_IDS_SQL)
+      .all({ projectId, ids: JSON.stringify(ids) }) as Array<{ id: string }>;
+    return rows.map(({ id }) => id);
   }
 
   async getProjectsByIdPrefix(prefix: string): Promise<Project[]> {
@@ -729,6 +754,7 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
 
       // 7. Delete epics (must be before statuses)
       if (epicIds.length > 0) {
+        this.recordRelationsEndingWith(epicIds);
         this.db.delete(epics).where(inArray(epics.id, epicIds)).run();
       }
 
@@ -792,7 +818,12 @@ export class ProjectStorageDelegate extends BaseStorageDelegate implements Proje
       // 15. Delete the project and its settings slices
       this.db.delete(projects).where(eq(projects.id, id)).run();
       removeProjectSlices(this.rawClient, id);
+      removeRoutineAnswersSetting(this.rawClient, id);
       this.txRunner.afterCommit(this.notifyDirectory);
+      this.txRunner.afterCommit(() => {
+        this.journal.forget(id);
+        return undefined;
+      });
     });
 
     logger.info({ projectId: id }, 'Deleted project and all related records');

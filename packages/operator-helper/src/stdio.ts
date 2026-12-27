@@ -5,6 +5,7 @@ import {
   errorAnswer,
   errorText,
   forwardNotification,
+  immediateRead,
   parseMessage,
   sealedHeaders,
 } from './dispatch.js';
@@ -51,7 +52,9 @@ export async function serve(profile: HelperProfile): Promise<void> {
 
       let dispatched;
       try {
-        dispatched = await dispatch(client, profile, { ...message, id }, headers, signal);
+        // One request at a time: a held read would block the client's next command.
+        const request = { ...(immediateRead(message) ?? message), id };
+        dispatched = await dispatch(client, profile, request, headers, signal);
       } catch (error) {
         if (signal.aborted) break;
         writeMessage(errorAnswer(id, -32000, errorText(error)));

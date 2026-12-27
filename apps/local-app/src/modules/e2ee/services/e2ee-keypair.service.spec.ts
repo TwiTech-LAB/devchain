@@ -118,7 +118,7 @@ describe('E2eeKeypairService', () => {
     expect(JSON.stringify(exported)).not.toContain(Buffer.from(kp.privateKey).toString('base64'));
   });
 
-  it('regenerates if the at-rest record is corrupted (decrypt fails closed, no crash)', async () => {
+  it('regenerates if the at-rest record is corrupted and keeps the old record', async () => {
     await service.getOrCreate();
     // Corrupt the stored blob so AES-GCM auth fails.
     sqlite
@@ -133,5 +133,10 @@ describe('E2eeKeypairService', () => {
     const blob = readStoredBlob();
     expect(blob).toBeDefined();
     expect(blob).not.toBe('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
+    expect(
+      sqlite
+        .prepare("SELECT value FROM settings WHERE key LIKE 'cloud.e2ee.keypair.unreadable.%'")
+        .all(),
+    ).toEqual([{ value: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }]);
   });
 });

@@ -604,6 +604,7 @@ const mobileChatAgentSchema = z
     activityState: z.enum(['idle', 'busy']).nullable().optional(),
     latestMessageCount: z.number().int().nonnegative().optional(),
     pendingQuestion: z.boolean().optional(),
+    waitingPrompts: z.number().int().nonnegative().optional(),
     disabled: z.boolean().optional(),
     isProjectOwner: z.boolean().optional(),
     /** Omit both track fields for Main. Never send null. */
@@ -813,6 +814,7 @@ const askUserQuestionSchema = z
   })
   .passthrough();
 
+const nativeOptIn = z.literal(true).optional();
 const liveQuestionAction = z.enum(['delegate', 'revoke', 'escalate', 'retryNotice']);
 const liveQuestionKey = z.string().min(1).max(128).regex(/^\S+$/);
 const liveQuestionTarget = {
@@ -835,6 +837,29 @@ const liveQuestionSchema = z
     runId: uuidSchema,
     revision: liveQuestionTarget.revision,
     source: z.enum(['agent', 'native']),
+    kind: z.enum(['question', 'permission']).optional(),
+    provider: z.string().optional(),
+    subagent: z.object({ id: z.string(), type: z.string() }).passthrough().nullable().optional(),
+    tool: z.string().optional(),
+    requests: z.number().int().positive().optional(),
+    uncertain: z.boolean().optional(),
+    answerBy: z.enum(['operator', 'user', 'terminal']).optional(),
+    parts: z
+      .array(
+        z
+          .object({
+            header: z.string().optional(),
+            text: z.string(),
+            multiSelect: z.boolean(),
+            options: z.array(
+              z
+                .object({ id: z.string(), label: z.string(), description: z.string() })
+                .passthrough(),
+            ),
+          })
+          .passthrough(),
+      )
+      .optional(),
     toolUseId: z.string().nullable(),
     state: z.enum(['open', 'answered', 'resolved', 'withdrawn']),
     text: z.string(),
@@ -846,7 +871,8 @@ const liveQuestionSchema = z
     escalation: liveQuestionDelivery,
     result: z
       .object({
-        responder: z.enum(['User', 'Operator']),
+        responder: z.enum(['User', 'Operator', 'Unknown']),
+        answers: z.record(z.string(), z.string()).optional(),
         choiceId: liveQuestionKey.nullable(),
         text: z.string(),
         actionKey: liveQuestionKey,
@@ -1133,7 +1159,7 @@ const boardCatalog = {
 
 const chatReadCatalog = {
   'chat.listAgents': {
-    paramsSchema: rosterParams,
+    paramsSchema: rosterParams.extend({ native: nativeOptIn }),
     resultSchema: z.array(mobileChatAgentSchema),
     paramsMode: passthrough,
     cryptoMode: conditionalSeal,
@@ -1393,14 +1419,21 @@ const chatActionCatalog = {
     cryptoMode: sealedOnly,
   },
   'chat.listLiveQuestions': {
-    paramsSchema: z.object({ projectId: uuidSchema, sessionId: uuidSchema }).strict(),
+    paramsSchema: z
+      .object({ projectId: uuidSchema, sessionId: uuidSchema, native: nativeOptIn })
+      .strict(),
     resultSchema: z.array(liveQuestionSchema),
     paramsMode: strict,
     cryptoMode: sealedOnly,
   },
   'chat.getLiveQuestion': {
     paramsSchema: z
-      .object({ projectId: uuidSchema, sessionId: uuidSchema, requestId: uuidSchema })
+      .object({
+        projectId: uuidSchema,
+        sessionId: uuidSchema,
+        requestId: uuidSchema,
+        native: nativeOptIn,
+      })
       .strict(),
     resultSchema: liveQuestionSchema,
     paramsMode: strict,
@@ -1437,6 +1470,21 @@ const chatActionCatalog = {
               ...liveQuestionTarget,
               action: z.literal('answer'),
               text: z.string().max(8000).regex(/\S/),
+            })
+            .strict(),
+          z
+            .object({
+              ...liveQuestionTarget,
+              action: z.literal('answer'),
+              parts: z
+                .array(
+                  z.union([
+                    z.object({ choiceIds: z.array(liveQuestionKey).min(1).max(100) }).strict(),
+                    z.object({ text: z.string().max(8000).regex(/\S/) }).strict(),
+                  ]),
+                )
+                .min(1)
+                .max(20),
             })
             .strict(),
           z.object({ ...liveQuestionTarget, action: liveQuestionAction }).strict(),
@@ -1569,17 +1617,48 @@ const e2eeCatalog = {
   'e2ee.bindNotificationRoutingIdentity': {
     // RFC 7638 JWK thumbprint of the mobile notification routing key: 32-byte
     // SHA-256 digest, base64url-unpadded (43 chars).
-    paramsSchema: z.object({ routingKid: z.string().regex(/^[A-Za-z0-9_-]{43}$/) }).passthrough(),
+    paramsSchema: z
+      .object({ routingKid: z.string().regex(/^[A-Za-z0-9_-]{43}$/), native: nativeOptIn })
+      .passthrough(),
     resultSchema: z
       .object({
         kid: z.string().min(1),
         routingKid: z.string().min(1),
         bound: z.boolean(),
+        native: nativeOptIn,
       })
       .passthrough(),
     paramsMode: passthrough,
     cryptoMode: sealedOnly,
     compatibility: [facts.bindIdentityFromVerifiedSenderKid],
+  },
+  /**
+   * The home computer names the present encryption keys of its VMs. The answer is information
+   * only: it gives no access and verifies no VM, and a VM that is missing means nothing.
+   */
+  'e2ee.listVmKeys': {
+    // The encryption context of an answer has no request number, so only the repeated nonce
+    // shows that the answer belongs to this call.
+    paramsSchema: z.object({ nonce: z.string().min(16).max(64) }).passthrough(),
+    resultSchema: z
+      .object({
+        v: z.literal(1),
+        nonce: z.string(),
+        vms: z.array(
+          z
+            .object({
+              kid: z.string().min(1),
+              publicKeyB64: z.string().min(1),
+              instanceId: z.string().nullable(),
+              name: z.string(),
+            })
+            .passthrough(),
+        ),
+        removedKids: z.array(z.string().min(1)),
+      })
+      .passthrough(),
+    paramsMode: passthrough,
+    cryptoMode: sealedOnly,
   },
 } as const satisfies Record<string, MobileRpcCatalogEntry>;
 
@@ -1825,6 +1904,7 @@ export const MOBILE_RPC_METHODS = [
   'e2ee.adoptDeviceKey',
   'e2ee.revokeDeviceKey',
   'e2ee.bindNotificationRoutingIdentity',
+  'e2ee.listVmKeys',
   'vault.listRequests',
   'vault.listRequestCandidates',
   'vault.fulfillRequest',

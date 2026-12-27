@@ -12,6 +12,7 @@ import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { createLogger } from '../../../common/logging/logger';
 import { getAppVersion } from '../../../common/app-version';
+import { hasWaitPermit } from '../../../common/http/operator-request';
 import { NotFoundError } from '../../../common/errors/error-types';
 import { STORAGE_SERVICE, type RemoteStorage } from '../../storage/interfaces/storage.interface';
 import { HOST_API_KEY_REJECTED } from '../host-api-key';
@@ -31,6 +32,11 @@ export const REMOTE_PROXY_PATH_PREFIX = '/r/';
  * instance checks the route against it. The proxy sends such a call once.
  */
 export const OPERATOR_ROUTE_HEADER = 'x-devchain-operator-route';
+/**
+ * Carries a wait permit to the VM. The proxy removes it from every incoming request and sets it
+ * only for a request that the dispatcher marked. The VM accepts it only with its host API key.
+ */
+export const OPERATOR_WAIT_HEADER = 'x-devchain-operator-wait';
 const PROXY_PREFIX = '/r/:remoteId';
 /** The route templates that the proxy plugin registers for `PROXY_PREFIX`. */
 export const REMOTE_PROXY_ROUTE_TEMPLATES: ReadonlySet<string> = new Set([
@@ -43,6 +49,12 @@ const REQUEST_API_KEY = Symbol('remoteApiKey');
 const REQUEST_OPERATOR = Symbol('scopedOperator');
 // Only reached if the preHandler did not resolve an upstream; nothing listens there.
 const UNRESOLVED_UPSTREAM = 'http://127.0.0.1:65535';
+
+const TRUSTED_HEADERS: ReadonlySet<string> = new Set([
+  'authorization',
+  SCOPED_OPERATOR_HEADER,
+  OPERATOR_WAIT_HEADER,
+]);
 
 type UpgradeListener = (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 
@@ -162,16 +174,14 @@ export class RemoteProxyService implements OnModuleInit {
     headers: Record<string, T>,
   ): Record<string, T | string> {
     const clean = Object.fromEntries(
-      Object.entries(headers).filter(
-        ([name]) =>
-          name.toLowerCase() !== 'authorization' && name.toLowerCase() !== SCOPED_OPERATOR_HEADER,
-      ),
+      Object.entries(headers).filter(([name]) => !TRUSTED_HEADERS.has(name.toLowerCase())),
     );
     const peer = request.raw[REQUEST_OPERATOR];
     return {
       ...clean,
       ...remoteAuthorization(request.raw[REQUEST_API_KEY]),
       ...(peer && { [SCOPED_OPERATOR_HEADER]: peer }),
+      ...(hasWaitPermit(request) && { [OPERATOR_WAIT_HEADER]: '1' }),
     };
   }
 
@@ -213,7 +223,9 @@ export class RemoteProxyService implements OnModuleInit {
     if (!health.online) {
       return reply.code(503).send({
         statusCode: 503,
-        message: `Remote "${remote.name}" is offline`,
+        message: health.apiKeyUnreadable
+          ? `DevChain cannot open the stored API key of "${remote.name}". Use Enter API key in Remote VMs.`
+          : `Remote "${remote.name}" is offline`,
         remoteId,
         remoteName: remote.name,
       });
@@ -258,7 +270,14 @@ export class RemoteProxyService implements OnModuleInit {
       ) {
         return reply.code(403).send({ code: 'OPERATOR_ACCESS_DENIED' });
       }
-      route.verify();
+      // Only a trusted internal injection can replace the JSON body.
+      const current = this.remoteHealth.getState(remote.id);
+      request.body = route.verify(
+        current.online &&
+          current.versionMatches &&
+          !current.apiKeyRejected &&
+          current.operatorRoutineAnswers === true,
+      );
       request.raw[REQUEST_OPERATOR] = route.peerId;
     }
   }

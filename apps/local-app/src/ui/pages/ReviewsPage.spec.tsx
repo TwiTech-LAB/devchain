@@ -671,10 +671,18 @@ describe('ReviewsPage', () => {
       expect(await screen.findByText('src/index.ts')).toBeInTheDocument();
       expect(screen.queryByRole('combobox', { name: 'Track' })).toBeNull();
       expect(lists).toBe(2);
-      expect(reads).toHaveLength(6);
+      // A reconnect refreshes the review on screen before the track list shows that the track is gone.
+      const beforeSwitch = event === 'connect' ? ['/api/reviews/active'] : [];
       expect(
         reads
           .slice(3)
+          .filter(({ searchParams }) => searchParams.has('trackId'))
+          .map(({ pathname }) => pathname),
+      ).toEqual(beforeSwitch);
+      expect(reads).toHaveLength(6 + beforeSwitch.length);
+      expect(
+        reads
+          .slice(3 + beforeSwitch.length)
           .every(({ searchParams }) => !searchParams.has('trackId') && !searchParams.has('ref')),
       ).toBe(true);
     },
@@ -976,6 +984,60 @@ describe('ReviewsPage', () => {
       }
     },
   );
+
+  describe('changes made elsewhere', () => {
+    async function renderWithReview() {
+      const server = {
+        review: { ...baseReview } as Review | null,
+        comments: [] as { id: string; content: string }[],
+      };
+      global.fetch = buildFetchMock({
+        request: ({ pathname }) => {
+          if (pathname === '/api/reviews/active') return json({ review: server.review });
+          if (pathname === '/api/reviews/review-1/comments')
+            return json({ items: [...server.comments], total: server.comments.length });
+        },
+      });
+      const { Wrapper } = createWrapper();
+      render(<ReviewsPage />, { wrapper: Wrapper });
+      await screen.findByText('Active Review');
+      return server;
+    }
+
+    it('shows a comment that arrived while the socket was down', async () => {
+      const server = await renderWithReview();
+      server.comments = [{ id: 'c9', content: 'Missed comment' }];
+      emitTrackChange('connect');
+      expect(await screen.findByText('Reply to Missed comment (c9)')).toBeInTheDocument();
+    });
+
+    it('keeps the selected mode when the same review is refreshed', async () => {
+      const server = await renderWithReview();
+      fireEvent.click(screen.getByRole('radio', { name: /commit/i }));
+      server.review = { ...baseReview, version: 2, title: 'Renamed review', commentCount: 1 };
+      const activeReads = () =>
+        jest.mocked(global.fetch).mock.calls.filter(([url]) => String(url).includes('/active'))
+          .length;
+      const before = activeReads();
+      emitTrackChange('connect');
+      await waitFor(() => expect(activeReads()).toBeGreaterThan(before));
+      await act(async () => undefined);
+      expect(screen.getByRole('radio', { name: /commit/i })).toBeChecked();
+    });
+
+    it('drops a review that was closed in another view', async () => {
+      const server = await renderWithReview();
+      server.review = null;
+      act(() => {
+        mockSocket.emit('message', {
+          topic: 'project/project-1/reviews',
+          type: 'review.updated',
+          payload: { reviewId: 'review-1', version: 2 },
+        });
+      });
+      await waitFor(() => expect(screen.queryByText('Active Review')).toBeNull());
+    });
+  });
 
   describe('closing a track review', () => {
     const activeKey = reviewQueryKeys.active('project-1', 't1');

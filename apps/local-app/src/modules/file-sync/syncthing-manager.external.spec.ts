@@ -2,7 +2,7 @@ import { createTestDatabase } from '../../common/test/test-database.helper';
 import { Test, type TestingModule } from '@nestjs/testing';
 import Database from 'better-sqlite3';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
@@ -28,6 +28,12 @@ function findBinary(): string | null {
   } catch {
     return null;
   }
+}
+
+/** The processes that run on this home folder. */
+function processesOf(home: string): string[] {
+  const list = execFileSync('ps', ['-ww', '-eo', 'args='], { encoding: 'utf8' });
+  return list.split('\n').filter((args) => args.includes(`--home=${home}`));
 }
 
 const binary = findBinary();
@@ -174,6 +180,34 @@ describeWithBinary(
       expect(launcher.isAlive(restarted.childPid)).toBe(false);
       expect(launcher.isAlive(restarted.proc.pid)).toBe(false);
     });
+
+    // A stop that arrives during the launch sends its request to an API that is not open yet, and
+    // Syncthing can swallow a SIGTERM at that time. Only the real binary has that behaviour.
+    it.each([0, 10, 20])(
+      'shuts down cleanly when stopped during the launch, %i ms after the spawn',
+      async (delayMs) => {
+        const home = join(root, 'st-home');
+        const { manager, launcher } = await createManager(openDb(), home);
+        const spawn = launcher.spawn.bind(launcher);
+        const launched = new Promise<{ pid: number; stopped: Promise<number> }>((resolve) => {
+          jest.spyOn(launcher, 'spawn').mockImplementation(async (...args) => {
+            const proc = await spawn(...args);
+            const startedAt = Date.now();
+            const stopped = manager.stop().then(() => Date.now() - startedAt);
+            resolve({ pid: proc.pid, stopped });
+            await new Promise((done) => setTimeout(done, delayMs));
+            return proc;
+          });
+        });
+        void manager.ensureRunning();
+        const { pid, stopped } = await launched;
+
+        expect(await stopped).toBeLessThan(4_000);
+        expect(launcher.isAlive(pid)).toBe(false);
+        expect(processesOf(home)).toEqual([]);
+        expect(readFileSync(join(home, 'syncthing.log'), 'utf8')).toMatch(/INF Exiting/);
+      },
+    );
 
     it('runs two instances side by side on two homes', async () => {
       const a = await createManager(openDb(), join(root, 'home-instance'));

@@ -133,6 +133,8 @@ describe('provider plugin policy preparation workflow integration', () => {
     expect(prepared.config.argv).toEqual(
       mode === 'new'
         ? [
+            '-c',
+            'notice.hide_rate_limit_model_nudge=true',
             '--profile',
             profileName,
             '--model',
@@ -145,6 +147,8 @@ describe('provider plugin policy preparation workflow integration', () => {
           ]
         : [
             'resume',
+            '-c',
+            'notice.hide_rate_limit_model_nudge=true',
             '--profile',
             profileName,
             '--model',
@@ -177,6 +181,8 @@ describe('provider plugin policy preparation workflow integration', () => {
       const expectedArgv =
         mode === 'new'
           ? [
+              '-c',
+              'notice.hide_rate_limit_model_nudge=true',
               '--model',
               'gpt-5',
               '-c',
@@ -186,6 +192,8 @@ describe('provider plugin policy preparation workflow integration', () => {
             ]
           : [
               'resume',
+              '-c',
+              'notice.hide_rate_limit_model_nudge=true',
               '--model',
               'gpt-5',
               '-c',

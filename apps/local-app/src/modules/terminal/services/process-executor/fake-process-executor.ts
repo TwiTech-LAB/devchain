@@ -4,6 +4,7 @@ import {
   ExecutorResult,
   DaemonSpawnOptions,
   DaemonSpawnResult,
+  failedStart,
 } from './process-executor.port';
 
 export interface RecordedCall {
@@ -25,7 +26,15 @@ export type CannedResponse =
   | { type: 'success'; stdout?: string; stderr?: string }
   | { type: 'failure'; exitCode?: number; stdout?: string; stderr?: string }
   | { type: 'timeout' }
+  | { type: 'failed-start' }
   | { type: 'output-bytes'; stdout: string; stderr?: string };
+
+/** Results of a tmux command that prove neither that a session lives nor that it is gone. */
+export const UNCLEAR_TMUX_REPLIES: [string, CannedResponse][] = [
+  ['a failed start', { type: 'failed-start' }],
+  ['a timeout', { type: 'timeout' }],
+  ['an unknown error text', { type: 'failure', stderr: 'server exited unexpectedly' }],
+];
 
 export class FakeProcessExecutor extends ProcessExecutor {
   readonly calls: RecordedCall[] = [];
@@ -103,6 +112,8 @@ export class FakeProcessExecutor extends ProcessExecutor {
           truncated: stdout.truncated || stderr.truncated,
         };
       }
+      case 'failed-start':
+        return failedStart();
       case 'timeout':
         return {
           success: false,

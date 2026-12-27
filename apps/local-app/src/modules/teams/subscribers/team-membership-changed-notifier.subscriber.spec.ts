@@ -49,7 +49,10 @@ describe('TeamMembershipChangedNotifierSubscriber', () => {
       recordHandledOk: jest.fn().mockResolvedValue({ id: 'ok' }),
       recordHandledFail: jest.fn().mockResolvedValue({ id: 'fail' }),
     };
-    deliverMock = jest.fn().mockResolvedValue({ status: 'queued', results: [] });
+    deliverMock = jest.fn().mockResolvedValue({
+      status: 'queued',
+      results: [{ agentId: 'recipient', status: 'queued' }],
+    });
     messageDelivery = { deliver: deliverMock } as unknown as AgentMessageDeliveryService;
     getRecipientContextMock = jest
       .fn()
@@ -133,6 +136,24 @@ describe('TeamMembershipChangedNotifierSubscriber', () => {
           detail: { poolStatus: 'queued' },
         }),
       );
+    });
+
+    it('records a notice that did not arrive as failed', async () => {
+      deliverMock.mockResolvedValue({
+        status: 'failed',
+        results: [{ agentId: 'agent-lead', status: 'failed', error: 'SESSION_NOT_RUNNING' }],
+      });
+
+      await subscriber.handleMemberAdded(addedPayload);
+
+      expect(eventLogService.recordHandledFail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          handler: 'TeamMembershipChangedNotifier',
+          detail: expect.objectContaining({ poolStatus: 'failed' }),
+        }),
+      );
+      expect(eventLogService.recordHandledOk).not.toHaveBeenCalled();
+      expect(deliverMock).toHaveBeenCalledTimes(1);
     });
 
     it('records failure when delivery throws', async () => {

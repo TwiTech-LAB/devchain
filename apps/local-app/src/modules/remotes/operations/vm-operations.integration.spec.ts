@@ -4,6 +4,8 @@ import { DockerImportInventoryStore } from './docker-import-inventory.store';
 import type Database from 'better-sqlite3';
 import { ZodError } from 'zod';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:https';
+import type { AddressInfo } from 'node:net';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
@@ -25,6 +27,18 @@ import { RemoteOperationsService } from './remote-operations.service';
 import { ResetVmOperation } from './reset-vm.operation';
 import { DetachOperation, type DetachDetails } from './detach.operation';
 import { DestroyVmOperation } from './destroy-vm.operation';
+import { RemoteHostClient } from './remote-host.client';
+import { RemoteWorktreeGuard } from './remote-worktree-guard';
+import { RemoteApiKeyService } from '../auth/remote-api-key.service';
+import { RemoteSharedVmService } from '../services/remote-shared-vm.service';
+import { RemoteSharedVmStore } from '../services/remote-shared-vm.store';
+import { RemotePhoneListService } from '../services/remote-phone-list.service';
+import type { RemoteHealthState } from '../ports/remote-health.port';
+import { bytesToBase64, deriveKid } from '@devchain/shared';
+import { E2eeDeviceStoreService } from '../../e2ee/services/e2ee-device-store.service';
+import { E2eeVmLinksStore } from '../../e2ee/services/e2ee-vm-links.store';
+import { HomePhoneListSchema } from '../../e2ee/services/home-phone-list';
+import * as hostApiKey from '../host-api-key';
 import { VmOperationsService } from './vm-operations.service';
 import { VmOperationsController } from './vm-operations.controller';
 import { RemotesService } from '../services/remotes.service';
@@ -69,6 +83,11 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
   let detach: RemoteOperationDefinition;
   let vmOperations: VmOperationsService;
   let sharedVm: ReturnType<typeof sharedVmGuardStub>;
+  let sharedVmStore: RemoteSharedVmStore;
+  let worktrees: Pick<
+    RemoteWorktreeGuard,
+    'assertRemoteHandoff' | 'freezeRemoteEmpty' | 'thawRemoteAdmission'
+  >;
   let remotes: RemotesService;
   let sharedFolders: SharedFoldersStore;
   let homeFolders: FakeFileSyncService;
@@ -94,6 +113,11 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
   let failNextImageHead: boolean;
   let loseCloneResponse: boolean;
   let appliedSshKeys: string[][];
+  let homeDevices: E2eeDeviceStoreService;
+  let links: E2eeVmLinksStore;
+  let phoneList: RemotePhoneListService;
+  /** No VM answers about its phones unless a test starts one. */
+  let phoneHost: Pick<RemoteHostClient, 'getPhones' | 'putPhones'>;
   let claims: Array<{ remoteId: string; providerAuth: Record<string, unknown> }>;
 
   const family = {
@@ -127,6 +151,7 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
       }),
     );
     sharedVm = sharedVmGuardStub();
+    sharedVmStore = new RemoteSharedVmStore(db);
     const connection = await storage.createVmProviderConnection({
       kind: 'proxmox',
       name: 'Lab',
@@ -442,6 +467,7 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
       },
       assertCancellable: () => undefined,
       rollback: async () => undefined,
+      interrupt: async () => undefined,
     };
     const attach: RemoteOperationDefinition = {
       kind: 'attach',
@@ -467,6 +493,7 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
       ],
       assertCancellable: () => undefined,
       rollback: async () => undefined,
+      interrupt: async () => undefined,
       forget: () => undefined,
     };
     const create = new CreateVmOperation(
@@ -486,6 +513,24 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
       sharedFolders,
       homeFolders as unknown as FileSyncService,
     );
+    worktrees = {
+      assertRemoteHandoff: jest.fn().mockResolvedValue(null),
+      freezeRemoteEmpty: async (_remoteId, _projectId, record) => {
+        await record();
+        return null;
+      },
+      thawRemoteAdmission: jest.fn().mockResolvedValue(true),
+    };
+    links = new E2eeVmLinksStore(db, storage);
+    homeDevices = new E2eeDeviceStoreService(db, undefined, links);
+    const noAnswer = async () => {
+      throw new Error('The VM does not answer');
+    };
+    phoneHost = { getPhones: noAnswer, putPhones: noAnswer };
+    phoneList = new RemotePhoneListService(links, homeDevices, phoneHost as RemoteHostClient);
+    phoneList.useHealth(
+      () => ({ online: true, version: '1.0.0', apiKeyRejected: false }) as RemoteHealthState,
+    );
     const reset = new ResetVmOperation(
       storage,
       providers,
@@ -494,19 +539,9 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
       create,
       attach as never,
       inventory,
-      {
-        assertRemoteHandoff: jest.fn().mockResolvedValue(null),
-        freezeRemoteEmpty: async (
-          _remoteId: string,
-          _projectId: string,
-          record: () => Promise<void>,
-        ) => {
-          await record();
-          return null;
-        },
-        thawRemoteAdmission: jest.fn().mockResolvedValue(true),
-      } as never,
+      worktrees as never,
       sharedVm,
+      phoneList,
       shareLifecycle,
     );
     const destroy = new DestroyVmOperation(
@@ -670,7 +705,7 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
   it.each(['dev_box'])(
     'rejects invalid Proxmox create name %s before making a provider call',
     async (name) => {
-      const controller = new VmOperationsController(vmOperations, sharedVmGuardStub());
+      const controller = new VmOperationsController(vmOperations, sharedVmGuardStub(), phoneList);
       await expect(
         controller.create(connectionId, { name, cores: 2, memory: 4096, disk: 30 }),
       ).rejects.toBeInstanceOf(ZodError);
@@ -1128,7 +1163,8 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
         families: [family],
       },
     ]);
-    expect(calls.filter((call) => call === 'pull-families')).toHaveLength(2);
+    // The failed save, its forced Retry, and the save right before the delete.
+    expect(calls.filter((call) => call === 'pull-families')).toHaveLength(3);
     expect(calls.filter((call) => call.startsWith('destroy:'))).toEqual(['destroy:vm-101']);
     expect(await storage.getRemoteProjectBinding(project.id)).toMatchObject({
       state: 'remote',
@@ -1599,6 +1635,10 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
     expect(failed.state).toBe('failed');
     expect(failed.details).toMatchObject({ vmid: 101, destroyAttempted: true });
     expect(fakeVms.has(101)).toBe(false);
+    expect(runner.view(failed).cancellable).toBe(false);
+    await expect(runner.cancel(failed.id)).rejects.toMatchObject({
+      details: { code: 'REMOTE_OPERATION_NOT_CANCELLABLE' },
+    });
     const retried = await runner.retry(failed.id);
     await runner.whenIdle(retried.id);
     await expect(storage.getRemote(created.remoteId)).rejects.toBeInstanceOf(NotFoundError);
@@ -1674,5 +1714,597 @@ describe('VM operation composition with fake Proxmox and bootstrap', () => {
       pullGate.release();
       await runner.whenIdle(started.id);
     }
+  });
+
+  it.each([
+    ['destroy', 'VM deletion has started; retry the operation instead.'],
+    ['reset', 'Reset has begun moving projects or destroying the VM; retry it instead.'],
+  ] as const)(
+    'does not record a %s as cancelled when the delete started before the Cancel stopped it',
+    async (action, refusal) => {
+      const created = await settle(await vmOperations.create(connectionId, input()));
+      destroyGate = gate();
+      const entered = new Promise<void>((resolve) => {
+        destroyEntered = resolve;
+      });
+      const started =
+        action === 'destroy'
+          ? await vmOperations.destroy(created.remoteId, { force: false })
+          : await vmOperations.reset(created.remoteId, { force: false, providerAuth: {} });
+      await entered;
+      // The Cancel read the operation just before the step started.
+      jest.spyOn(storage, 'getRemoteOperation').mockResolvedValueOnce(started);
+      const cancel = expect(runner.cancel(started.id)).rejects.toMatchObject({
+        message: `Cancelling the operation failed. ${refusal}`,
+        statusCode: 409,
+        details: { code: 'REMOTE_OPERATION_CANCEL_FAILED', error: { message: refusal } },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      destroyGate.release();
+      await cancel;
+      const failed = await storage.getRemoteOperation(started.id);
+      expect(failed.state).toBe('failed');
+      expect(runner.view(failed).cancellable).toBe(false);
+      await expect(runner.cancel(started.id)).rejects.toMatchObject({
+        message: refusal,
+        details: { code: 'REMOTE_OPERATION_NOT_CANCELLABLE' },
+      });
+
+      await runner.retry(started.id);
+      await runner.whenIdle(started.id);
+      expect(calls.filter((call) => call === 'destroy:vm-101')).toHaveLength(1);
+      if (action === 'destroy')
+        await expect(storage.getRemote(created.remoteId)).rejects.toBeInstanceOf(NotFoundError);
+      else expect((await storage.getRemote(created.remoteId)).vmIdentity).toBe('vm-102');
+    },
+  );
+
+  // A real HTTPS answer runs through the real host client, worktree guard, shared VM service and
+  // Disconnect, so a status that one of them reads differently shows here.
+  // Two HTTPS servers with the real store of a VM behind them: the old VM and the new one.
+  describe('the phones of a VM', () => {
+    type Phone = { kid: string; publicKeyB64: string; label: string };
+    let onVm: boolean;
+    let now: number;
+    let oldVm: Awaited<ReturnType<typeof startVm>>;
+    let newVm: Awaited<ReturnType<typeof startVm>>;
+    let remoteId: string;
+
+    beforeEach(async () => {
+      onVm = false;
+      jest.spyOn(hostApiKey, 'isClaimedHost').mockImplementation(() => onVm);
+      now = Date.now();
+      // Only the clock: each action has its own time, and the network keeps its timers.
+      jest.useFakeTimers({
+        now,
+        doNotFake: [
+          'hrtime',
+          'nextTick',
+          'performance',
+          'queueMicrotask',
+          'setImmediate',
+          'clearImmediate',
+          'setInterval',
+          'clearInterval',
+          'setTimeout',
+          'clearTimeout',
+        ],
+      });
+      oldVm = await startVm(fixtureTls);
+      newVm = await startVm(otherTls);
+      ({ remoteId } = await settle(await vmOperations.create(connectionId, input())));
+      await useVm(oldVm);
+      const client = new RemoteHostClient(storage, new RemoteApiKeyService(storage));
+      phoneHost.getPhones = client.getPhones.bind(client);
+      phoneHost.putPhones = client.putPhones.bind(client);
+    });
+    afterEach(async () => {
+      jest.useRealTimers();
+      await oldVm.stop();
+      await newVm.stop();
+    });
+
+    const phone = (n: number): Phone => {
+      const bytes = new Uint8Array(32);
+      new DataView(bytes.buffer).setUint32(0, n + 1);
+      return { kid: deriveKid(bytes), publicKeyB64: bytesToBase64(bytes), label: `Phone ${n}` };
+    };
+    const useVm = async (vm: { url: string; cert: string }) => {
+      await storage.updateRemoteBaseUrl(remoteId, vm.url);
+      await storage.updateRemoteTlsCertificate(remoteId, vm.cert);
+    };
+
+    async function startVm(tls: { key: string; cert: string }) {
+      const database = createTestDatabase();
+      const store = new E2eeDeviceStoreService(database.db);
+      const as = <T>(call: () => T): T => {
+        jest.setSystemTime((now += 1_000));
+        onVm = true;
+        try {
+          return call();
+        } finally {
+          onVm = false;
+        }
+      };
+      let answers = true;
+      let lists = 0;
+      const server = createServer(tls, (request, response) => {
+        const chunks: Buffer[] = [];
+        request.on('data', (chunk: Buffer) => chunks.push(chunk));
+        request.on('end', () => {
+          const reply = (status: number, body: unknown) => {
+            response.writeHead(status, { 'content-type': 'application/json' });
+            response.end(JSON.stringify(body));
+          };
+          const url = new URL(request.url!, 'https://vm');
+          if (!answers || url.pathname !== '/api/host/phones') return reply(404, {});
+          if (request.method === 'GET') {
+            const homeId = url.searchParams.get('homeId')!;
+            return reply(200, { v: 1, ...as(() => store.phonesForHome(homeId)), instanceId: null });
+          }
+          const list = HomePhoneListSchema.parse(JSON.parse(Buffer.concat(chunks).toString()));
+          as(() => store.applyHomeList(list));
+          lists++;
+          return reply(200, { revision: list.revision });
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as AddressInfo;
+      return {
+        store,
+        url: `https://127.0.0.1:${port}`,
+        cert: tls.cert,
+        lists: () => lists,
+        setAnswers: (value: boolean) => void (answers = value),
+        unpair: (p: Phone) => as(() => store.unpairByUser(p.kid)),
+        scan: (p: Phone, verified = true) =>
+          as(() =>
+            store.add({
+              ...p,
+              adoptedVia: 'qr',
+              ...(verified && {
+                trust: 'verified',
+                verifiedVia: 'qr',
+                verifiedAt: new Date().toISOString(),
+              }),
+            }),
+          ),
+        /** The plain key delivery of a phone. */
+        connects: (p: Phone) => {
+          try {
+            as(() => store.reconcile(p));
+            return true;
+          } catch (error) {
+            expect(error).toMatchObject({ code: 'WORKSPACE_DEVICE_PAIRING_REQUIRED' });
+            return false;
+          }
+        },
+        directory: () =>
+          (
+            database.sqlite
+              .prepare("SELECT value FROM settings WHERE key = 'cloud.e2ee.devices'")
+              .get() as { value: string }
+          ).value,
+        writeDirectory: (value: string) =>
+          database.sqlite
+            .prepare("UPDATE settings SET value = ? WHERE key = 'cloud.e2ee.devices'")
+            .run(value),
+        stop: async () => {
+          server.closeAllConnections();
+          await new Promise((resolve) => server.close(resolve));
+          database.sqlite.close();
+        },
+      };
+    }
+
+    const reset = async (force = false) =>
+      settle(await vmOperations.reset(remoteId, { force, providerAuth: {} }));
+    /** The first health poll of the new VM. */
+    const firstExchange = async () => {
+      await useVm(newVm);
+      await phoneList.exchange(remoteId);
+      expect(newVm.lists()).toBe(1);
+    };
+    const dialog = () =>
+      new VmOperationsController(vmOperations, sharedVm, phoneList).phonesBeforeReset(remoteId);
+
+    it('keeps an un-pair of the page of the VM, and the phones that only it knew', async () => {
+      const [unpaired, scanned, atHome] = [phone(1), phone(2), phone(3)];
+      for (const p of [unpaired, scanned, atHome]) oldVm.scan(p);
+      homeDevices.reconcile(atHome);
+      oldVm.unpair(unpaired);
+      expect(await dialog()).toEqual({
+        readable: true,
+        phones: [{ kid: scanned.kid, name: scanned.label }],
+        notSaved: 0,
+      });
+      expect(links.carried(remoteId)).toBeUndefined();
+
+      // The health poll of the old VM also runs between the last save and the delete.
+      destroyGate = gate();
+      const deleting = new Promise<void>((resolve) => (destroyEntered = resolve));
+      const started = await vmOperations.reset(remoteId, { force: false, providerAuth: {} });
+      await deleting;
+      await phoneList.exchange(remoteId);
+      destroyGate.release();
+      const done = await settle(started);
+      expect(done).toMatchObject({ state: 'done', details: { phonesKept: 'saved' } });
+
+      expect(newVm.connects(unpaired)).toBe(true);
+      await firstExchange();
+      expect(newVm.connects(unpaired)).toBe(false);
+      expect(newVm.connects(scanned)).toBe(true);
+      expect(newVm.store.get(scanned.kid)?.trust).toBe('unverified');
+
+      newVm.scan(unpaired);
+      await phoneList.exchange(remoteId);
+      await phoneList.exchange(remoteId);
+      expect(newVm.connects(unpaired)).toBe(true);
+    });
+
+    it('resets a VM that cannot say its phones, and says so before', async () => {
+      oldVm.scan(phone(1));
+      // It drops out between the dialog and the reset.
+      expect((await dialog()).readable).toBe(true);
+      oldVm.setAnswers(false);
+      expect(await dialog()).toEqual({ readable: false, phones: [], notSaved: 0 });
+      const done = await reset();
+      expect(done).toMatchObject({ state: 'done', details: { phonesKept: 'unreadable' } });
+      await firstExchange();
+      expect(newVm.connects(phone(1))).toBe(true);
+    });
+
+    it('changes no phone of the VM if the user cancels, and forgets the save after a new scan', async () => {
+      const [unpaired, other] = [phone(1), phone(2)];
+      oldVm.scan(unpaired);
+      oldVm.scan(other);
+      oldVm.unpair(unpaired);
+      const before = oldVm.directory();
+      hostOffline = true;
+      const failed = await reset();
+      expect(failed).toMatchObject({ state: 'failed', details: { phonesKept: 'saved' } });
+      expect(links.carried(remoteId)?.unpaired).toHaveLength(1);
+      expect((await runner.cancel(failed.id)).state).toBe('cancelled');
+      await phoneList.exchange(remoteId);
+      expect(oldVm.directory()).toBe(before);
+      expect(oldVm.connects(unpaired)).toBe(false);
+
+      oldVm.scan(unpaired);
+      await phoneList.exchange(remoteId);
+      oldVm.setAnswers(false);
+      expect((await reset(true)).state).toBe('done');
+      await firstExchange();
+      expect(newVm.connects(unpaired)).toBe(true);
+    });
+
+    it('continues a saved reset of an older version, and keeps a save when a later read fails', async () => {
+      oldVm.scan(phone(1));
+      oldVm.unpair(phone(1));
+      hostOffline = true;
+      const failed = await reset();
+      const { phonesKept: _new, ...olderDetails } = failed.details;
+      await storage.updateRemoteOperation(failed.id, { details: olderDetails });
+      const again = async () => (await settle(await runner.retry(failed.id))).details;
+      expect(await again()).toMatchObject({ phonesKept: 'saved' });
+      oldVm.setAnswers(false);
+      expect(await again()).toMatchObject({ phonesKept: 'saved', phonesNotReadAgain: true });
+      oldVm.setAnswers(true);
+      expect(await again()).not.toHaveProperty('phonesNotReadAgain');
+
+      hostOffline = false;
+      destroyGate = gate();
+      const deleting = new Promise<void>((resolve) => (destroyEntered = resolve));
+      loseDestroyResponse = true;
+      const retried = await runner.retry(failed.id);
+      await deleting;
+      destroyGate.release();
+      expect(await settle(retried)).toMatchObject({
+        state: 'failed',
+        details: { phonesKept: 'saved' },
+      });
+      oldVm.setAnswers(false);
+      const done = await settle(await runner.retry(failed.id));
+      expect(done).toMatchObject({
+        state: 'done',
+        details: { phonesKept: 'saved', phonesNotReadAgain: true },
+      });
+      await firstExchange();
+      expect(newVm.connects(phone(1))).toBe(false);
+    });
+
+    it('takes no access and no un-pair with the limit of the saved phones', async () => {
+      const range = (from: number, count: number) =>
+        Array.from({ length: count }, (_, i) => phone(from + i));
+      const proven = range(0, 210);
+      const neverVerified = range(1_000, 250);
+      const unpaired = range(2_000, 210);
+      // The invented phones come first, so they are the oldest.
+      for (const p of neverVerified) oldVm.connects(p);
+      proven.forEach((p, i) => oldVm.scan(p, i % 2 === 0));
+      const directory = JSON.parse(oldVm.directory()) as {
+        devices: Record<string, { adoptedVia?: string }>;
+      };
+      delete directory.devices[proven[1].kid].adoptedVia;
+      oldVm.writeDirectory(JSON.stringify(directory));
+      for (const p of unpaired) {
+        oldVm.scan(p);
+        oldVm.unpair(p);
+      }
+
+      const shown = await dialog();
+      expect(shown.notSaved).toBe(50);
+      expect(shown.phones).toHaveLength(410);
+
+      expect((await reset()).state).toBe('done');
+      const kept = links.carried(remoteId)!.phones;
+      const kids = (phones: Array<{ kid: string }>) => phones.map(({ kid }) => kid).sort();
+      expect(kids(kept.filter((p) => p.proven))).toEqual(kids(proven));
+      expect(kids(kept.filter((p) => !p.proven))).toEqual(kids(neverVerified.slice(0, 200)));
+
+      await firstExchange();
+      const connecting = [proven[0], proven[1], proven[209], neverVerified[0], neverVerified[249]];
+      expect(connecting.map(newVm.connects)).toEqual(connecting.map(() => true));
+      expect(unpaired.filter(newVm.connects)).toEqual([]);
+      expect(kids(newVm.store.listUnpaired())).toEqual(kids(unpaired));
+    }, 60_000);
+  });
+
+  describe('against a VM that answers', () => {
+    type Answer = { status: number; body: unknown };
+    type Health = { online: boolean; apiKeyRejected: boolean };
+    const forced = { force: true, forceOccupied: true };
+    const good: Health = { online: true, apiKeyRejected: false };
+    const rejected: Health = { online: true, apiKeyRejected: true };
+    const refusal = (status: number, code?: string): Answer => ({
+      status,
+      body: { statusCode: status, message: 'refused', ...(code && { code }) },
+    });
+    const keyRejected = refusal(401, 'HOST_API_KEY_REJECTED');
+    const LANES_WARNING = 'Lanes on the VM are unknown and may be lost.';
+
+    let answer: (path: string, body: string) => Answer;
+    let requests: Array<{ path: string; body: string }>;
+    let cached: Health;
+    let fresh: Health;
+    let remoteId: string;
+    let server: ReturnType<typeof createServer>;
+
+    beforeEach(async () => {
+      answer = () => keyRejected;
+      cached = rejected;
+      fresh = rejected;
+      requests = [];
+      server = createServer({ key: fixtureTls.key, cert: fixtureTls.cert }, (request, response) => {
+        const chunks: Buffer[] = [];
+        request.on('data', (chunk: Buffer) => chunks.push(chunk));
+        request.on('end', () => {
+          const received = { path: request.url!, body: Buffer.concat(chunks).toString() };
+          requests.push(received);
+          const { status, body } = answer(received.path, received.body);
+          response.writeHead(status, { 'content-type': 'application/json' });
+          response.end(JSON.stringify(body));
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+      ({ remoteId } = await settle(await vmOperations.create(connectionId, input())));
+      const { port } = server.address() as AddressInfo;
+      await storage.updateRemoteBaseUrl(remoteId, `https://127.0.0.1:${port}`);
+      await storage.updateRemoteTlsCertificate(remoteId, fixtureTls.cert);
+
+      const client = new RemoteHostClient(storage, new RemoteApiKeyService(storage));
+      const shared = new RemoteSharedVmService(storage, client, sharedVmStore);
+      Object.assign(sharedVm, {
+        assertAllowed: shared.assertAllowed.bind(shared),
+        notify: shared.notify.bind(shared),
+        fencedDestroy: shared.fencedDestroy.bind(shared),
+        clearFence: shared.clearFence.bind(shared),
+      });
+      const health = {
+        getState: () => ({ ...cached, versionMatches: true }),
+        refresh: async () => ({ ...(cached = fresh), versionMatches: true }),
+      };
+      const guard = new RemoteWorktreeGuard(
+        storage,
+        client,
+        health as never,
+        { projectFolders: async () => [] } as never,
+        {} as never,
+      );
+      Object.assign(worktrees, {
+        assertRemoteHandoff: guard.assertRemoteHandoff.bind(guard),
+        freezeRemoteEmpty: guard.freezeRemoteEmpty.bind(guard),
+        thawRemoteAdmission: guard.thawRemoteAdmission.bind(guard),
+      });
+      const real = new DetachOperation(
+        health as never,
+        {
+          get: (id: string) => storage.getRemoteProjectBinding(id),
+          update: (id: string, patch: Parameters<typeof storage.updateRemoteProjectBinding>[1]) =>
+            storage.updateRemoteProjectBinding(id, patch),
+          delete: (id: string) => storage.deleteRemoteProjectBinding(id),
+        } as never,
+        {} as never,
+        client,
+        { thaw: async () => undefined } as never,
+        { stop: async () => undefined, start: () => undefined } as never,
+        { forcedLoss: async () => 'unknown', flipToHome: async () => undefined } as never,
+        {} as never,
+        {} as never,
+        { partialGroups: async () => [], finish: async () => undefined } as never,
+        { clear: () => undefined } as never,
+        guard,
+        { record: async () => undefined } as never,
+        { buildHome: async () => undefined, recover: async () => [] } as never,
+      );
+      Object.assign(detach, {
+        stepsFor: real.stepsFor.bind(real),
+        assertCancellable: real.assertCancellable.bind(real),
+        rollback: real.rollback.bind(real),
+      });
+      hostOffline = true;
+    });
+
+    afterEach(async () => {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    async function connectedProject(): Promise<string> {
+      const { id } = await storage.createProject({
+        name: 'connected',
+        description: null,
+        rootPath: join(directory, 'connected'),
+        isTemplate: false,
+      });
+      await storage.createRemoteProjectBinding({ projectId: id, remoteId });
+      await storage.updateRemoteProjectBinding(id, { state: 'remote' });
+      return id;
+    }
+
+    /** The fence requests after the first `from` requests, as `<mode>:<operationId>`. */
+    const fences = (from = 0) =>
+      requests
+        .slice(from)
+        .filter(({ path }) => path.endsWith('/shared-vm/fence'))
+        .map(({ body }) => JSON.parse(body) as { mode: string; operationId: string })
+        .map(({ mode, operationId }) => `${mode}:${operationId}`);
+
+    it.each([
+      ['is known', rejected, rejected, undefined],
+      ['shows only in the fresh health', good, rejected, true],
+      ['is followed by a power-off', good, { online: false, apiKeyRejected: true }, true],
+    ])(
+      'finishes a forced Disconnect when the rejected key %s',
+      async (_name, before, after, lanesFrozen) => {
+        const projectId = await connectedProject();
+        cached = before;
+        fresh = after;
+        const done = await settle(await operations.detach(remoteId, projectId, true));
+
+        expect(done.steps.filter(({ error }) => error)).toEqual([]);
+        expect(done.state).toBe('done');
+        expect(done.details.laneWarning).toBe(LANES_WARNING);
+        expect(done.details.lanesFrozen).toBe(lanesFrozen);
+        expect(await storage.getRemoteProjectBinding(projectId)).toBeNull();
+      },
+    );
+
+    it('cancels a forced Disconnect that stopped on the rejected key with a saved lane freeze', async () => {
+      const projectId = await connectedProject();
+      const { id } = await storage.createRemoteOperation({
+        kind: 'detach',
+        remoteId,
+        projectId,
+        details: { force: true, lanesFrozen: true },
+        steps: [
+          {
+            id: 'preflight',
+            label: 'Check the VM and the project',
+            state: 'failed',
+            startedAt: '2026-01-01T00:00:00.000Z',
+            endedAt: '2026-01-01T00:00:01.000Z',
+            error: { message: 'refused', code: 'LANES_UNKNOWN' },
+          },
+        ],
+      });
+      await storage.updateRemoteOperation(id, { state: 'failed' });
+
+      expect(await runner.cancel(id)).toMatchObject({
+        state: 'cancelled',
+        details: {
+          lanesFrozen: true,
+          laneThawWarning: 'Lane admission on the VM may stay closed. Connect clears it.',
+        },
+      });
+      expect(await storage.getRemoteProjectBinding(projectId)).toMatchObject({ state: 'remote' });
+    });
+
+    it('finishes a forced Reset with a connected project when the key is rejected', async () => {
+      const projectId = await connectedProject();
+      const done = await settle(
+        await vmOperations.reset(remoteId, { ...forced, providerAuth: {} }),
+      );
+
+      expect(done.steps.filter(({ error }) => error)).toEqual([]);
+      expect(done.state).toBe('done');
+      expect(done.details.laneWarnings).toEqual([{ projectId, warning: LANES_WARNING }]);
+      expect(calls.filter((call) => call.startsWith('destroy:'))).toEqual(['destroy:vm-101']);
+      expect((await storage.getRemote(remoteId)).vmIdentity).toBe('vm-102');
+      expect(await storage.getRemoteProjectBinding(projectId)).toMatchObject({ state: 'remote' });
+    });
+
+    it.each([
+      ['401 HOST_API_KEY_REJECTED', keyRejected],
+      ['404', refusal(404)],
+    ])('finishes a forced Destroy when the VM answers %s', async (_name, reply) => {
+      answer = () => reply;
+      const started = await vmOperations.destroy(remoteId, forced);
+      await runner.whenIdle(started.id);
+
+      expect(calls.filter((call) => call.startsWith('destroy:'))).toEqual(['destroy:vm-101']);
+      await expect(storage.getRemote(remoteId)).rejects.toBeInstanceOf(NotFoundError);
+    });
+
+    it.each([
+      ['400', refusal(400)],
+      ['401 without the code', refusal(401)],
+      ['403', refusal(403, 'VM_OWNER_REQUIRED')],
+      ['409', refusal(409, 'VM_FENCE_INVALID')],
+    ])('refuses a forced Destroy when the VM answers %s', async (_name, reply) => {
+      answer = () => reply;
+      const failed = await settle(await vmOperations.destroy(remoteId, forced));
+
+      expect(failed.steps.find(({ id }) => id === 'destroy')).toMatchObject({
+        state: 'failed',
+        error: { code: 'REMOTE_HOST_REQUEST_FAILED' },
+      });
+      expect(failed.details.destroyAttempted).toBeUndefined();
+      expect(fakeVms.has(101)).toBe(true);
+    });
+
+    it('refuses Disconnect, Reset and Destroy without Force when the key is rejected', async () => {
+      const unknownUsers = { code: 'VM_SHARED_PROJECTS_CONNECTED' };
+      await expect(vmOperations.destroy(remoteId, { force: false })).rejects.toMatchObject(
+        unknownUsers,
+      );
+      const projectId = await connectedProject();
+      await expect(
+        vmOperations.reset(remoteId, { force: false, providerAuth: {} }),
+      ).rejects.toMatchObject(unknownUsers);
+      const failed = await settle(await operations.detach(remoteId, projectId, false));
+
+      expect(failed.steps[0]).toMatchObject({
+        state: 'failed',
+        error: { code: 'HOST_API_KEY_REJECTED' },
+      });
+      expect(await storage.getRemoteProjectBinding(projectId)).toMatchObject({ state: 'remote' });
+      expect(fakeVms.has(101)).toBe(true);
+    });
+
+    describe.each(['destroy', 'reset'] as const)('a failed %s', (action) => {
+      it.each([200, 500])(
+        'can be cancelled before a delete was attempted, with fence clear answer %s',
+        async (clearStatus) => {
+          answer = (path, body) =>
+            path.endsWith('/shared-vm/fence') && JSON.parse(body).mode === 'clear'
+              ? { status: clearStatus, body: { fence: null } }
+              : refusal(409, 'VM_FENCE_INVALID');
+          const failed = await settle(
+            action === 'destroy'
+              ? await vmOperations.destroy(remoteId, forced)
+              : await vmOperations.reset(remoteId, { ...forced, providerAuth: {} }),
+          );
+          expect(failed.steps.find(({ state }) => state === 'failed')?.id).toBe('destroy');
+          expect(runner.view(failed).cancellable).toBe(true);
+
+          const sent = requests.length;
+          expect((await runner.cancel(failed.id)).state).toBe('cancelled');
+          expect(fences(sent)).toEqual([`clear:${failed.id}`]);
+          expect(fakeVms.has(101)).toBe(true);
+          expect((await settle(await operations.updateHost(remoteId))).state).toBe('done');
+        },
+      );
+    });
   });
 });

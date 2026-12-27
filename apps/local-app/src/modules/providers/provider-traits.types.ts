@@ -13,4 +13,12 @@ export interface ProviderTraits {
   /** Providers that merge adjacent pastes need their current editor to render a filename chip first. */
   readonly imagePasteChip?: { readonly prompt: string; readonly prefixes: readonly string[] };
   readonly fileUrlForEscapedImagePath?: boolean;
+  /**
+   * What tells whether a session waits for a person. Absent: nothing.
+   * - `claude-agents`: Claude Code itself.
+   * - `codex`: the terminal screen and the bound rollout together.
+   * - `devin`: menus on the terminal and permission hooks.
+   * - `session-log`: open calls in the provider's transcript.
+   */
+  readonly promptSource?: 'claude-agents' | 'codex' | 'devin' | 'session-log';
 }

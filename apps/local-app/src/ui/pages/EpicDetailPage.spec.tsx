@@ -2,7 +2,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'jest-axe';
-import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from 'react-router-dom';
+import {
+  useNavigate,
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigationType,
+} from 'react-router-dom';
 import { EpicDetailPage } from './EpicDetailPage';
 
 // Layer: page unit. Transport, routing context, toasts, and terminal-window
@@ -15,6 +22,7 @@ const fetchMock = jest.fn();
 
 jest.mock('@/ui/hooks/useFetchFactory', () => ({
   useFetchFactory: () => fetchMock,
+  useAmbientBackend: () => 'home',
 }));
 
 jest.mock('@/ui/hooks/useProjectSelection', () => ({
@@ -102,7 +110,7 @@ const timeLogsPayload = {
   items: [{ activityDate: '2026-08-22', agentId: 'agent-1', agentName: 'Alpha', minutes: 75 }],
   taskItems: [],
 };
-let pageEpic: typeof epicPayload;
+let pageEpic: typeof epicPayload & Partial<import('@/ui/types').Epic>;
 let pageTime = timeLogsPayload;
 
 const epicPayload = {
@@ -151,6 +159,10 @@ function mockPageFetches() {
       }
       return jsonResponse(pageEpic);
     }
+    if (url === '/api/epics/original-1234')
+      return jsonResponse({ ...epicPayload, id: 'original-1234', title: 'Original delivery' });
+    if (url.startsWith('/api/epics?projectId='))
+      return jsonResponse({ items: [pageEpic], total: 1 });
     if (url.startsWith('/api/statuses')) {
       return jsonResponse({ items: [] });
     }
@@ -211,10 +223,14 @@ function LinkedRouteProbe() {
   );
 }
 
-function renderAt(path: string, state?: unknown, boardFirst = false) {
-  const queryClient = new QueryClient({
+function renderAt(
+  path: string,
+  state?: unknown,
+  boardFirst = false,
+  queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+  }),
+) {
   // Object entries keep pathname and search separate, so split before building one.
   const [pathname, search = ''] = path.split('?');
   const entry =
@@ -257,6 +273,172 @@ beforeEach(() => {
 describe('EpicDetailPage route window', () => {
   afterEach(() => {
     window.history.replaceState(null, '');
+  });
+
+  it.each([
+    ['linked', ''],
+    ['detached', ' · link removed'],
+    ['retargeted', ' · link changed'],
+    ['source_deleted', ' · deleted'],
+  ] as const)(
+    'shows the recorded source independently of current relations for %s',
+    async (state, suffix) => {
+      pageEpic = {
+        ...epicPayload,
+        kind: 'remediation',
+        remediates: { epicId: 'original-1234', taskId: null, state },
+      };
+      renderAt('/epics/epic-1');
+      expect(await screen.findByText('Remediation')).toBeVisible();
+      expect(screen.queryByRole('combobox', { name: 'Type' })).toBeNull();
+      if (state === 'source_deleted') {
+        expect(screen.getByText('Remediates original · deleted')).toBeVisible();
+      } else {
+        const link = await screen.findByRole('link', { name: 'Original delivery' });
+        expect(link).toHaveAttribute('href', '/epics/original-1234');
+        expect(link.parentElement?.textContent).toBe('Remediates Original delivery' + suffix);
+      }
+    },
+  );
+
+  it('opens the shared create dialog with the current delivery preselected', async () => {
+    pageEpic = { ...epicPayload, kind: 'general' };
+    const user = userEvent.setup();
+    renderAt('/epics/epic-1');
+    const action = await screen.findByRole('button', { name: 'Create remediation' });
+    action.focus();
+    await user.keyboard('{Enter}');
+    const form = within(await screen.findByRole('dialog', { name: 'Create Epic' }));
+    expect(form.getByRole('combobox', { name: 'Type' })).toHaveTextContent('Remediation');
+    expect(form.getByRole('combobox', { name: 'Original phase (required)' })).toHaveTextContent(
+      pageEpic.title,
+    );
+    await user.type(form.getByLabelText('Title *'), 'Follow up');
+    await user.click(form.getByRole('button', { name: 'Create' }));
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/epics',
+        expect.objectContaining({
+          method: 'POST',
+          body: expect.stringContaining('"relatedEpicId":"epic-1"'),
+        }),
+      ),
+    );
+  });
+
+  // A refresh replaces the detail query while the form's source list can still contain the old row.
+  it.each([false, true])(
+    'preserves the remediation draft through a source change (refused save=%s)',
+    async (refused) => {
+      pageEpic = { ...epicPayload, kind: 'phase' };
+      const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      const user = userEvent.setup();
+      renderAt('/epics/epic-1', undefined, false, client);
+      await user.click(await screen.findByRole('button', { name: 'Create remediation' }));
+      const form = within(await screen.findByRole('dialog', { name: 'Create Epic' }));
+      const submit = form.getByRole('button', { name: 'Create' });
+      const picker = form.getByRole('combobox', { name: 'Original phase (required)' });
+      fireEvent.change(form.getByLabelText('Title *'), { target: { value: 'Follow up' } });
+      fireEvent.change(form.getByLabelText('Description'), {
+        target: { value: 'Keep these notes' },
+      });
+      fireEvent.change(form.getByLabelText('Tags'), { target: { value: 'urgent' } });
+      if (refused) {
+        fetchMock.mockResolvedValueOnce({
+          ok: false,
+          json: async () => ({ message: 'Source unavailable' }),
+        });
+        await user.click(submit);
+        expect(await form.findByRole('alert')).toHaveTextContent('Source unavailable');
+      }
+      const refresh = async (kind: 'phase' | 'backlog') => {
+        pageEpic = { ...pageEpic, kind, version: pageEpic.version + 1 };
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: ['epic', pageEpic.id] });
+        });
+      };
+      await refresh('backlog');
+      expect(screen.getByRole('dialog', { name: 'Create Epic' })).toBeVisible();
+      await waitFor(() => expect(picker).toHaveTextContent('Choose a phase or general epic'));
+      expect(form.getByLabelText('Title *')).toHaveValue('Follow up');
+      expect(form.getByLabelText('Description')).toHaveValue('Keep these notes');
+      expect(form.getByLabelText('Tags')).toHaveValue('urgent');
+      expect(submit).toBeDisabled();
+      if (refused) {
+        expect(form.getByRole('alert')).toHaveTextContent('Source unavailable');
+        await user.click(form.getByRole('button', { name: 'Cancel' }));
+        expect(screen.queryByRole('button', { name: 'Create remediation' })).toBeNull();
+        return;
+      }
+      await refresh('phase');
+      expect(submit).toBeDisabled();
+      await user.click(picker);
+      await user.click(await screen.findByRole('option', { name: pageEpic.title }));
+      await user.click(submit);
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Create Epic' })).toBeNull());
+      const posts = fetchMock.mock.calls.filter(
+        ([url, init]) => url === '/api/epics' && init.method === 'POST',
+      );
+      expect(posts).toHaveLength(1);
+      expect(JSON.parse(posts[0][1].body)).toMatchObject({
+        title: 'Follow up',
+        description: 'Keep these notes',
+        tags: ['urgent'],
+        relation: { relatedEpicId: pageEpic.id, relation: 'related' },
+      });
+    },
+  );
+
+  it('starts clean when navigating from an open draft to another epic', async () => {
+    pageEpic = { ...epicPayload, kind: 'phase' };
+    let navigate!: ReturnType<typeof useNavigate>;
+    function Page() {
+      navigate = useNavigate();
+      return <EpicDetailPage />;
+    }
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={['/epics/epic-1']}>
+          <Routes>
+            <Route path="/epics/:id" element={<Page />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const open = async () =>
+      fireEvent.click(await screen.findByRole('button', { name: 'Create remediation' }));
+    await open();
+    fireEvent.change(screen.getByLabelText('Title *'), { target: { value: 'First draft' } });
+    pageEpic = { ...pageEpic, id: 'epic-2', title: 'Second epic' };
+    await act(async () => {
+      await navigate('/epics/epic-2');
+    });
+    await open();
+    expect(screen.getByLabelText('Title *')).toHaveValue('');
+    await waitFor(() =>
+      expect(screen.getByRole('combobox', { name: 'Original phase (required)' })).toHaveTextContent(
+        pageEpic.title,
+      ),
+    );
+  });
+
+  it('classifies a root by keyboard with a versioned update', async () => {
+    renderAt('/epics/epic-1');
+    const type = await screen.findByRole('combobox', { name: 'Type' });
+    type.focus();
+    const user = userEvent.setup();
+    await user.keyboard('{Enter}');
+    await screen.findByRole('option', { name: 'Phase' });
+    await user.keyboard('{Home}{Enter}');
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        '/api/epics/epic-1',
+        expect.objectContaining({
+          method: 'PUT',
+          body: JSON.stringify({ kind: 'phase', version: 1 }),
+        }),
+      ),
+    );
   });
 
   it('renders the missing-ID state in the same named route window', () => {

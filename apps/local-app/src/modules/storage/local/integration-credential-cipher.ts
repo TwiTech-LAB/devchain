@@ -1,21 +1,18 @@
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir, hostname, userInfo } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { StorageError } from '../../../common/errors/error-types';
 import type { IntegrationCredentials } from '../models/domain.models';
+import { currentMachineName, MachineNameKeys, MachineNames } from './machine-names';
 
 const APP_SALT = Buffer.from('devchain-integration-credential-store-v1-salt', 'utf8');
 /** AAD context of integration connection credentials; `encrypt` and `decrypt` use it. */
 export const INTEGRATION_CREDENTIALS_CONTEXT = 'devchain-integration-credentials-v1';
 const CIPHER_CONTEXT = Buffer.from(INTEGRATION_CREDENTIALS_CONTEXT, 'utf8');
 const SECRET_LENGTH = 32;
-const KEY_LENGTH = 32;
 const IV_LENGTH = 12;
 const AUTH_TAG_LENGTH = 16;
-const SCRYPT_COST = 16384;
-const SCRYPT_BLOCK_SIZE = 8;
-const SCRYPT_PARALLELIZATION = 1;
 
 export const DEFAULT_INTEGRATION_SECRET_FILE = join(
   homedir(),
@@ -27,18 +24,30 @@ export const DEFAULT_INTEGRATION_SECRET_FILE = join(
 export interface IntegrationCredentialCipherOptions {
   secretDirectory?: string;
   machineIdentity?: string;
+  /** The file with the earlier names of this computer. */
+  namesFile?: string;
 }
 
+/**
+ * The key comes from `~/.devchain/integrations/secret.key` and the name `hostname:username`. A
+ * value is always sealed under the current name; it also opens under an earlier one.
+ */
 export class IntegrationCredentialCipher {
   private readonly secretDirectory: string;
   private readonly secretFile: string;
   private readonly machineIdentity: string;
-  private encryptionKey: Buffer | null = null;
+  private readonly names: MachineNames;
+  private readonly keys: MachineNameKeys;
+  private secret: Buffer | null = null;
 
   constructor(options: IntegrationCredentialCipherOptions = {}) {
     this.secretDirectory = options.secretDirectory ?? join(homedir(), '.devchain', 'integrations');
     this.secretFile = join(this.secretDirectory, 'secret.key');
-    this.machineIdentity = options.machineIdentity ?? `${hostname()}:${userInfo().username}`;
+    this.machineIdentity = options.machineIdentity ?? currentMachineName();
+    this.names = new MachineNames(options.namesFile);
+    this.keys = new MachineNameKeys(APP_SALT, this.names);
+    // Values of an older version: keep their name before the computer gets another one.
+    if (existsSync(this.secretFile)) this.names.remember(this.machineIdentity);
   }
 
   encrypt(credentials: IntegrationCredentials): string {
@@ -70,7 +79,8 @@ export class IntegrationCredentialCipher {
    */
   encryptValue(value: string, context: string | Buffer = CIPHER_CONTEXT): string {
     try {
-      const key = this.getEncryptionKey();
+      const key = this.keys.derive(this.getSecret(), this.machineIdentity);
+      this.names.remember(this.machineIdentity);
       const aad = Buffer.isBuffer(context) ? context : Buffer.from(context, 'utf8');
       const iv = randomBytes(IV_LENGTH);
       const cipher = createCipheriv('aes-256-gcm', key, iv, {
@@ -98,38 +108,21 @@ export class IntegrationCredentialCipher {
       }
 
       const aad = Buffer.isBuffer(context) ? context : Buffer.from(context, 'utf8');
-      const decipher = createDecipheriv(
-        'aes-256-gcm',
-        this.getEncryptionKey(),
-        data.subarray(0, IV_LENGTH),
-        { authTagLength: AUTH_TAG_LENGTH },
+      const value = this.keys.open(
+        () => this.getSecret(),
+        this.machineIdentity,
+        (key) => unseal(data, key, aad),
       );
-      decipher.setAAD(aad);
-      decipher.setAuthTag(data.subarray(IV_LENGTH, IV_LENGTH + AUTH_TAG_LENGTH));
-      return Buffer.concat([
-        decipher.update(data.subarray(IV_LENGTH + AUTH_TAG_LENGTH)),
-        decipher.final(),
-      ]).toString('utf8');
+      if (value === null) throw new Error('No known key opens the value');
+      return value;
     } catch {
       throw new StorageError('Unable to decrypt the stored value.');
     }
   }
 
-  private getEncryptionKey(): Buffer {
-    if (this.encryptionKey) {
-      return this.encryptionKey;
-    }
-
-    const password = Buffer.concat([
-      this.getOrCreateSecret(),
-      Buffer.from(this.machineIdentity, 'utf8'),
-    ]);
-    this.encryptionKey = scryptSync(password, APP_SALT, KEY_LENGTH, {
-      N: SCRYPT_COST,
-      r: SCRYPT_BLOCK_SIZE,
-      p: SCRYPT_PARALLELIZATION,
-    });
-    return this.encryptionKey;
+  private getSecret(): Buffer {
+    this.secret ??= this.getOrCreateSecret();
+    return this.secret;
   }
 
   private getOrCreateSecret(): Buffer {
@@ -159,6 +152,22 @@ export class IntegrationCredentialCipher {
       throw new StorageError('The integration credential key has an invalid length.');
     }
     return secret;
+  }
+}
+
+function unseal(data: Buffer, key: Buffer, aad: Buffer): string | null {
+  const tagEnd = IV_LENGTH + AUTH_TAG_LENGTH;
+  const decipher = createDecipheriv('aes-256-gcm', key, data.subarray(0, IV_LENGTH), {
+    authTagLength: AUTH_TAG_LENGTH,
+  });
+  decipher.setAAD(aad);
+  decipher.setAuthTag(data.subarray(IV_LENGTH, tagEnd));
+  try {
+    return Buffer.concat([decipher.update(data.subarray(tagEnd)), decipher.final()]).toString(
+      'utf8',
+    );
+  } catch {
+    return null;
   }
 }
 

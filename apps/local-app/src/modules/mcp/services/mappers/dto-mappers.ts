@@ -53,6 +53,10 @@ export function mapEpicSummary(epic: Epic, agentNameById?: Map<string, string>):
   // Always include skillsRequired (empty array if none)
   summary.skillsRequired = epic.skillsRequired ?? [];
 
+  if (!epic.parentId && epic.kind) {
+    summary.kind = epic.kind;
+  }
+
   return summary;
 }
 

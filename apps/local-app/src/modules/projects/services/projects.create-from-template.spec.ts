@@ -28,6 +28,7 @@ import { LocalStorageService } from '../../storage/local/local-storage.service';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 import { SettingsService } from '../../settings/services/settings.service';
 import { TeamsStore } from '../../teams/storage/teams.store';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { ValidationError, NotFoundError } from '../../../common/errors/error-types';
 
 import { createFromTemplateWithHelper } from '../helpers/template-loader';
@@ -52,6 +53,7 @@ interface Harness {
   storage: StorageService;
   settings: SettingsService;
   teamsStore: TeamsStore;
+  journal: ProjectChangeJournal;
 }
 
 function createHarness(): Harness {
@@ -61,10 +63,21 @@ function createHarness(): Harness {
   sqlite.pragma('foreign_keys = OFF');
   sqlite.pragma('foreign_keys = ON');
 
-  const storage = new LocalStorageService(db) as unknown as StorageService;
+  const journal = new ProjectChangeJournal();
+  const none = undefined;
+  const storage = new LocalStorageService(
+    db,
+    none,
+    none,
+    none,
+    none,
+    none,
+    none,
+    journal,
+  ) as unknown as StorageService;
   const settings = new SettingsService(db, new EventEmitter2());
-  const teamsStore = new TeamsStore(db);
-  return { sqlite, storage, settings, teamsStore };
+  const teamsStore = new TeamsStore(db, none, journal);
+  return { sqlite, storage, settings, teamsStore, journal };
 }
 
 /** Thin, real, storage-backed adapter matching the teamsService deps shape. */
@@ -1082,6 +1095,14 @@ describe('ProjectsService.createFromTemplate (real storage)', () => {
           description: 'Main dev team',
         }),
       );
+      const projectId = (result.project as AnyRec).id as string;
+      const { generation } = h.journal.readAfter(projectId, null, 0);
+      const { entries } = h.journal.readAfter(projectId, generation, 0);
+      expect(entries.map(({ kind, code }) => `${kind} ${code}`)).toEqual([
+        'agent created',
+        'agent created',
+        'team created',
+      ]);
     });
 
     it('skips a team when its lead agent is missing (non-fatal)', async () => {

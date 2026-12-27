@@ -26,6 +26,8 @@ interface ConfirmDialogProps {
   loading?: boolean;
   /** Blocks only the confirm action (for example while context loads); Cancel stays available. */
   confirmDisabled?: boolean;
+  /** Another way to go on, between Cancel and the confirm button. It does not close the dialog. */
+  secondaryAction?: { text: string; onClick: () => void };
   /** Controls between the description and the buttons, such as an option checkbox. */
   children?: ReactNode;
 }
@@ -45,6 +47,7 @@ export function ConfirmDialog({
   variant = 'default',
   loading = false,
   confirmDisabled = false,
+  secondaryAction,
   children,
 }: ConfirmDialogProps) {
   const handleConfirm = () => {
@@ -73,10 +76,15 @@ export function ConfirmDialog({
           <DialogDescription className="text-left">{description}</DialogDescription>
         </DialogHeader>
         {children}
-        <DialogFooter>
+        <DialogFooter className={secondaryAction && 'gap-2 sm:flex-wrap sm:space-x-0'}>
           {cancelText !== null && (
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={loading}>
               {cancelText}
+            </Button>
+          )}
+          {secondaryAction && (
+            <Button variant="outline" onClick={secondaryAction.onClick} disabled={loading}>
+              {secondaryAction.text}
             </Button>
           )}
           <Button

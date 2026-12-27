@@ -25,6 +25,7 @@ import {
   type OpencodeLoginDto,
   type PerProviderIdImportResult,
   type ProviderAuthEntryDto,
+  type ProviderAuthListItem,
 } from './provider-auth.dto';
 import { ProviderAuthVaultService } from './provider-auth-vault.service';
 import {
@@ -55,7 +56,7 @@ export class ProviderAuthController {
     effect: 'read',
     routing: 'home',
   })
-  async list(): Promise<{ items: ProviderAuthEntryDto[] }> {
+  async list(): Promise<{ items: ProviderAuthListItem[] }> {
     logger.info('GET /api/provider-auth');
     return { items: await this.vault.list() };
   }

@@ -6,6 +6,9 @@ import {
 } from '../../sessions/services/agent-report-text';
 import {
   inspectOpencodeDb,
+  hasOpencodeV2Parts,
+  opencodeV2ContentSql,
+  V2_MESSAGE_PARTS,
   parseOpencodeJson,
   withOpencodeDb,
   type OpencodeLayout,
@@ -26,6 +29,7 @@ export interface OpenCodeCursor extends Position {
 }
 interface MessageRow extends Position {
   type: string | null;
+  parts: string | null;
   data: string | null;
 }
 interface Page {
@@ -122,10 +126,19 @@ export function readOpenCodeFinals(
         return page;
       }
       page.cursor = previous;
+      // Bound the bytes before aggregating, including when a single tool output is huge.
+      const partsSql = opencodeV2ContentSql(
+        layout === 'v2' && hasOpencodeV2Parts(db),
+        `SELECT CASE WHEN count(*) <= ${MAX_PARTS} AND sum(size) <= ${MAX_BYTES}
+          THEN (SELECT json_group_array(p.data ORDER BY p.ordinal) ${V2_MESSAGE_PARTS})
+          ELSE '[]' END
+         FROM (SELECT length(CAST(p.data AS BLOB)) AS size ${V2_MESSAGE_PARTS} LIMIT ${MAX_PARTS + 1})`,
+        'NULL',
+      );
       const rows = db.prepare<[string, number, string], MessageRow>(`
-      SELECT id,time_created AS created,${layout === 'v2' ? 'type' : 'NULL'} AS type,
+      SELECT id,time_created AS created,${partsSql} AS parts,${layout === 'v2' ? 'type' : 'NULL'} AS type,
         CASE WHEN length(CAST(data AS BLOB)) <= ${MAX_BYTES} THEN data END AS data
-      FROM ${table} WHERE session_id=? AND (time_created,id) ${previous?.streaming ? '>=' : '>'} (?,?)
+      FROM ${table} m WHERE session_id=? AND (time_created,id) ${previous?.streaming ? '>=' : '>'} (?,?)
       ORDER BY time_created,id LIMIT ${PAGE_ROWS + 1}`);
       const budget = { bytes: 0 };
       let partQuery: ReturnType<typeof preparePartQuery> | undefined;
@@ -186,6 +199,12 @@ export function readOpenCodeFinals(
         if (layout === 'v1') {
           partQuery ??= preparePartQuery(db);
           parts = readParts(partQuery.iterate(row.id, sessionId), budget);
+        } else if (row.parts !== null) {
+          const values = JSON.parse(row.parts) as string[];
+          parts = readParts(
+            values.map((data) => ({ data })),
+            budget,
+          );
         }
         const text = Array.isArray(parts) ? visibleText(parts) : null;
         if (text) {

@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import type {
   ProjectReplicaStorage,
+  ReplicaReconciliation,
   ProjectReplicaSource,
   ReadProjectReplicaSourceOptions,
 } from '../../interfaces/storage.interface';
@@ -21,10 +23,41 @@ const PROJECT_COLUMNS =
 
 export class ProjectReplicaReadStorageDelegate
   extends BaseStorageDelegate
-  implements Pick<ProjectReplicaStorage, 'readProjectReplicaSource'>
+  implements Pick<ProjectReplicaStorage, 'readProjectReplicaSource' | 'readReplicaReconciliation'>
 {
   constructor(context: StorageDelegateContext) {
     super(context);
+  }
+
+  async readReplicaReconciliation(
+    projectId: string,
+    includeEventCounts: boolean,
+  ): Promise<ReplicaReconciliation> {
+    return this.txRunner.runImmediateQueuedOrJoin(() => ({
+      workEventCount: includeEventCounts ? this.eventCount('work_events', [projectId]) : undefined,
+      gateEventCount: includeEventCounts ? this.eventCount('gate_events', [projectId]) : undefined,
+      ...this.usageDigest([projectId]),
+    }));
+  }
+
+  private eventCount(table: 'work_events' | 'gate_events', projectIds: string[]): number {
+    return this.selectIn<{ total: number }>(
+      `SELECT count(*) AS total FROM ${table} WHERE project_id IN`,
+      projectIds,
+    ).reduce((sum, row) => sum + row.total, 0);
+  }
+
+  private usageDigest(projectIds: string[]) {
+    const pairs = this.selectIn<{ id: string; revision: number }>(
+      'SELECT id, revision FROM usage_runs WHERE project_id IN',
+      projectIds,
+    )
+      .map((row) => row.id + ':' + row.revision)
+      .sort();
+    return {
+      usageRunCount: pairs.length,
+      usageRunDigest: createHash('sha256').update(pairs.join('\n')).digest('hex'),
+    };
   }
 
   async readProjectReplicaSource(
@@ -97,7 +130,22 @@ export class ProjectReplicaReadStorageDelegate
     source.agents = byProject('agents');
     this.readEpicTier(source, projectIds, options.changedSince);
     source.epic_relations = this.readRelations(projectIds);
+    const since = options.changedSince;
+    source.usage_runs = this.selectIn(
+      'SELECT * FROM usage_runs WHERE project_id IN',
+      projectIds,
+      since === undefined ? 'ORDER BY id' : 'AND updated_at > ? ORDER BY id',
+      since === undefined ? [] : [since],
+    );
+    source.usage_run_models = this.selectIn(
+      'SELECT * FROM usage_run_models WHERE run_id IN',
+      source.usage_runs.map((run) => run.id),
+      'ORDER BY run_id, observed_model, model_evidence',
+    );
+    if (!options.includeConfiguration) Object.assign(source, this.usageDigest(projectIds));
     if (options.includeIdSets) {
+      source.workEventCount = this.eventCount('work_events', projectIds);
+      source.gateEventCount = this.eventCount('gate_events', projectIds);
       source.idSets = {
         epics: this.selectIn<{ id: string }>(
           'SELECT id FROM epics WHERE project_id IN',
@@ -251,13 +299,26 @@ export class ProjectReplicaReadStorageDelegate
   /**
    * Epics with their tags and comments, plus settled segments. With `changedSince`,
    * only epics whose row or any comment changed after it (comment writes do not
-   * touch `epics.updated_at`), and only segments updated after it.
+   * touch `epics.updated_at`), segments updated after it and work events
+   * recorded after it. An event's occurrence may predate the write transaction.
    */
   private readEpicTier(
     source: ProjectReplicaSource,
     projectIds: string[],
     changedSince: string | undefined,
   ): void {
+    source.work_events = this.selectIn(
+      'SELECT * FROM work_events WHERE project_id IN',
+      projectIds,
+      changedSince === undefined ? 'ORDER BY id' : 'AND recorded_at > ? ORDER BY id',
+      changedSince === undefined ? [] : [changedSince],
+    );
+    source.gate_events = this.selectIn(
+      'SELECT * FROM gate_events WHERE project_id IN',
+      projectIds,
+      changedSince === undefined ? 'ORDER BY id' : 'AND recorded_at > ? ORDER BY id',
+      changedSince === undefined ? [] : [changedSince],
+    );
     const settled = 'closed_at IS NOT NULL AND team_batch_id IS NULL';
     if (changedSince === undefined) {
       source.epics = this.selectIn(
@@ -470,11 +531,11 @@ export class ProjectReplicaReadStorageDelegate
     for (let start = 0; start < ids.length; start += ID_CHUNK_SIZE) {
       const chunk = ids.slice(start, start + ID_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(', ');
-      rows.push(
-        ...(this.rawClient
-          .prepare(`${prefix} (${placeholders}) ${suffix}`)
-          .all(...chunk, ...suffixParams) as T[]),
-      );
+      const result = this.rawClient
+        .prepare(`${prefix} (${placeholders}) ${suffix}`)
+        .all(...chunk, ...suffixParams) as T[];
+      // No argument spread: a history table can hold more rows than the call stack allows.
+      for (const row of result) rows.push(row);
     }
     return rows;
   }
@@ -495,6 +556,10 @@ function emptySource(readAt: string): ProjectReplicaSource {
     tracks: [],
     agents: [],
     epics: [],
+    work_events: [],
+    gate_events: [],
+    usage_runs: [],
+    usage_run_models: [],
     epic_tags: [],
     epic_comments: [],
     epic_relations: [],

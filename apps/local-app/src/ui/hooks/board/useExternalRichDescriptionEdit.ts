@@ -3,10 +3,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   ExternalEditSessionView,
   ExternalSessionReloadStatus,
-  ExternalSessionWriteRejectionReason,
-  ExternalSessionWriteOutcome,
 } from '@/modules/external-integrations/models/external-edit-session.models';
-import { canonicalizeRichDocument } from '@/modules/external-integrations/models/external-rich-document';
+import type { ExternalRichDocumentV1 } from '@/modules/external-integrations/models/external-rich-document';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import type { ExternalBoardProvider } from '@/ui/lib/external-board';
 import { externalMyWorkQueryKeys } from '@/ui/lib/external-my-work';
@@ -17,6 +15,7 @@ import {
   saveSession,
   touchSession,
   verifySession,
+  type ExternalRichDescriptionRead,
 } from '@/ui/lib/external-rich-edit';
 import type { IntegrationConnectionEpoch } from '@/ui/lib/integration-connections';
 import {
@@ -24,36 +23,51 @@ import {
   validIntegrationProjectId,
   type IntegrationPresentationScope,
 } from '@/ui/lib/integration-project-scope';
-
-export type RichEditPhase =
-  | 'idle'
-  | 'opening'
-  | 'editing'
-  | 'saving'
-  | 'saved'
-  | 'diverged'
-  | 'blocked'
-  | 'unknown'
-  | 'expired';
+import { findBaseline, readBaseline } from '@/ui/lib/rich/rich-edit-baseline';
+import {
+  divergedResolution,
+  draftRefusalMessage,
+  hasNewerDraft,
+  NEWER_DRAFT_MESSAGE,
+  resolveRichEditResult,
+  type RichEditPhase,
+  type RichEditResolution,
+} from '@/ui/lib/rich/rich-edit-outcome';
+import type { RichDraft } from '@/ui/lib/rich/tiptap-json';
 
 export interface RichEditState {
   phase: RichEditPhase;
-  /** Session view of the active edit (null while idle/opening/expired). */
+  /** The latest session view; kept after expiry so that the editor stays mounted. */
   session: ExternalEditSessionView | null;
-  /** The last Save outcome detail for the UI affordances. */
-  lastOutcome: ExternalSessionWriteOutcome | null;
-  /** Remote verify result after an unknown outcome. */
-  verifyRemoteState: string | null;
-  /** The baseline revision the editor must present. */
-  revision: number;
-  error: string | null;
+  /** The remote content that the edit started from. The editor starts from it, not from the query. */
+  baseline: ExternalRichDocumentV1 | null;
+  /** The document of an unconfirmed save: the only one that a retry may send. */
+  submitted: ExternalRichDocumentV1 | null;
+  /** Changes when the editor must start from `baseline` again. */
+  editorInstance: number;
+  message: string | null;
 }
+
+const IDLE_STATE: RichEditState = {
+  phase: 'idle',
+  session: null,
+  baseline: null,
+  submitted: null,
+  editorInstance: 0,
+  message: null,
+};
 
 interface RichEditSaveVariables {
   scope: IntegrationPresentationScope;
   sessionId: string;
-  document: unknown;
+  document: ExternalRichDocumentV1;
   revision: number;
+}
+
+interface RichEditOpenVariables {
+  scope: IntegrationPresentationScope;
+  /** Set for a renewal that keeps the draft: the contents that the draft may have started from. */
+  draftOrigins: Array<ExternalRichDocumentV1 | null> | null;
 }
 
 interface RichEditSessionVariables {
@@ -61,38 +75,31 @@ interface RichEditSessionVariables {
   sessionId: string;
 }
 
-function rejectedSavePhase(reason: ExternalSessionWriteRejectionReason): RichEditPhase {
-  switch (reason) {
-    case 'diverged':
-    case 'revision_conflict':
-      return 'diverged';
-    case 'session_not_found':
-    case 'session_expired':
-      return 'expired';
-    default:
-      return 'blocked';
-  }
+function reloadFailure(
+  status: ExternalSessionReloadStatus,
+): Pick<RichEditState, 'phase' | 'message'> {
+  return status === 'gone'
+    ? {
+        phase: 'gone',
+        message: 'The remote task is no longer available. Copy your draft to keep it.',
+      }
+    : {
+        phase: 'diverged',
+        message:
+          'The remote content is no longer supported for editing. Copy your draft to keep it.',
+      };
 }
 
-function rejectedSaveMessage(reason: ExternalSessionWriteRejectionReason): string {
-  switch (reason) {
-    case 'operation_busy':
-      return 'Another operation is in progress. Try again shortly.';
-    case 'unsupported_content':
-      return 'The content is outside the supported set.';
-    default:
-      return 'The save was rejected.';
-  }
-}
-
-function reloadFailurePhase(status: ExternalSessionReloadStatus): RichEditPhase {
-  return status === 'gone' ? 'expired' : 'blocked';
-}
-
-function reloadFailureMessage(status: ExternalSessionReloadStatus): string {
-  return status === 'unsupported'
-    ? 'The remote content is no longer supported for editing.'
-    : 'The remote task is no longer available.';
+function richDescriptionKey(
+  provider: ExternalBoardProvider,
+  connectionEpoch: IntegrationConnectionEpoch | null,
+  taskId: string | null,
+) {
+  return [
+    ...externalMyWorkQueryKeys.epoch(provider, connectionEpoch),
+    'rich-description',
+    taskId,
+  ] as const;
 }
 
 /**
@@ -126,26 +133,19 @@ export function useExternalRichDescriptionEdit(
   );
 
   const descriptionQuery = useQuery({
-    queryKey: [
-      ...externalMyWorkQueryKeys.epoch(provider, connectionEpoch),
-      'rich-description',
-      taskId,
-    ],
+    queryKey: richDescriptionKey(provider, connectionEpoch, taskId),
     queryFn: ({ signal }) =>
       readRichDescription(apiFetch, scopedProjectId!, provider, taskId!, signal),
     enabled: admitted && connectionEpoch !== null && taskId !== null,
   });
 
-  const [state, setState] = useState<RichEditState>({
-    phase: 'idle',
-    session: null,
-    lastOutcome: null,
-    verifyRemoteState: null,
-    revision: 0,
-    error: null,
-  });
+  const [state, setState] = useState<RichEditState>(IDLE_STATE);
   /** The current browser draft; survives session expiry and refreshes. */
-  const [draft, setDraft] = useState<{ document: unknown } | null>(null);
+  const [draft, setDraft] = useState<RichDraft | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const phaseRef = useRef(state.phase);
+  phaseRef.current = state.phase;
   const touchTimer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const clearTouch = useCallback(() => {
@@ -157,14 +157,7 @@ export function useExternalRichDescriptionEdit(
 
   // Reset the editing state whenever the task or connection changes.
   useEffect(() => {
-    setState({
-      phase: 'idle',
-      session: null,
-      lastOutcome: null,
-      verifyRemoteState: null,
-      revision: 0,
-      error: null,
-    });
+    setState(IDLE_STATE);
     setDraft(null);
     clearTouch();
   }, [provider, connectionEpoch, scopedProjectId, taskId, clearTouch]);
@@ -173,7 +166,8 @@ export function useExternalRichDescriptionEdit(
 
   // A dirty editor keeps its session alive without provider content calls.
   useEffect(() => {
-    const dirty = state.phase === 'editing' || state.phase === 'unknown';
+    const dirty =
+      state.phase === 'editing' || state.phase === 'unknown' || state.phase === 'unverified';
     if (!admitted || !dirty || state.session === null) {
       clearTouch();
       return;
@@ -191,31 +185,6 @@ export function useExternalRichDescriptionEdit(
     return clearTouch;
   }, [admitted, state.phase, state.session, apiFetch, clearTouch, scopedProjectId]);
 
-  const openSession = useMutation({
-    mutationFn: (scope: IntegrationPresentationScope) => {
-      return createDescriptionSession(apiFetch, scope.projectId, scope.provider, scope.taskId);
-    },
-    onSuccess: (session, scope) => {
-      if (!isCurrentScope(scope)) return;
-      setState({
-        phase: 'editing',
-        session,
-        lastOutcome: null,
-        verifyRemoteState: null,
-        revision: session.revision,
-        error: null,
-      });
-    },
-    onError: (error: Error, scope) => {
-      if (!isCurrentScope(scope)) return;
-      setState((previous) => ({
-        ...previous,
-        phase: previous.session === null ? 'idle' : previous.phase,
-        error: error.message,
-      }));
-    },
-  });
-
   const invalidateDetailCaches = useCallback(
     (scope: IntegrationPresentationScope) => {
       if (!isCurrentScope(scope)) return;
@@ -227,80 +196,111 @@ export function useExternalRichDescriptionEdit(
         ),
       });
       void queryClient.invalidateQueries({
-        queryKey: [
-          ...externalMyWorkQueryKeys.epoch(scope.provider, scope.connectionEpoch),
-          'rich-description',
-          scope.taskId,
-        ],
+        queryKey: richDescriptionKey(scope.provider, scope.connectionEpoch, scope.taskId),
       });
     },
     [isCurrentScope, queryClient],
   );
 
-  const save = useMutation({
-    mutationFn: ({ scope, sessionId, document, revision }: RichEditSaveVariables) => {
-      const canonical = canonicalizeRichDocument(document);
-      if (canonical === null) {
-        throw new Error('The edited content is outside the supported set.');
+  const applyResolution = useCallback(
+    (
+      scope: IntegrationPresentationScope,
+      resolution: RichEditResolution,
+      session: ExternalEditSessionView | null,
+      submitted: ExternalRichDocumentV1 | null,
+    ) => {
+      const saved = resolution.phase === 'saved';
+      const keepEditing = saved && hasNewerDraft(draftRef.current, submitted);
+      if (saved && !keepEditing) {
+        setDraft(null);
       }
-      return saveSession(apiFetch, scope.projectId, sessionId, canonical, revision);
+      setState((previous) => ({
+        ...previous,
+        phase: keepEditing ? 'editing' : resolution.phase,
+        message: keepEditing ? NEWER_DRAFT_MESSAGE : resolution.message,
+        session: session ?? previous.session,
+        baseline: saved ? submitted : previous.baseline,
+        submitted: saved ? null : submitted,
+      }));
+      if (resolution.cache !== 'none') {
+        invalidateDetailCaches(scope);
+      }
     },
+    [invalidateDetailCaches],
+  );
+
+  const readCurrentDescription = async (scope: IntegrationPresentationScope) => {
+    const queryKey = richDescriptionKey(scope.provider, scope.connectionEpoch, scope.taskId);
+    await queryClient.refetchQueries({ queryKey, exact: true }, { throwOnError: true });
+    return queryClient.getQueryData<ExternalRichDescriptionRead>(queryKey)?.document ?? null;
+  };
+
+  const openSession = useMutation({
+    mutationFn: async ({ scope, draftOrigins }: RichEditOpenVariables) => {
+      const session = await createDescriptionSession(
+        apiFetch,
+        scope.projectId,
+        scope.provider,
+        scope.taskId,
+      );
+      const baseline =
+        draftOrigins !== null
+          ? findBaseline(session, draftOrigins)
+          : await readBaseline(session, descriptionQuery.data?.document ?? null, () =>
+              readCurrentDescription(scope),
+            );
+      return { session, baseline };
+    },
+    onSuccess: ({ session, baseline }, { scope }) => {
+      if (!isCurrentScope(scope)) return;
+      if (phaseRef.current !== 'opening') return;
+      if (baseline === null) {
+        applyResolution(scope, divergedResolution('description'), session, null);
+        return;
+      }
+      setState((previous) => ({
+        phase: 'editing',
+        session,
+        baseline,
+        submitted: null,
+        editorInstance: previous.editorInstance + 1,
+        message: null,
+      }));
+    },
+    onError: (error: Error, { scope }) => {
+      if (!isCurrentScope(scope) || phaseRef.current !== 'opening') return;
+      // A failed refresh must not close the editor that still holds a draft.
+      setState((previous) => ({
+        ...previous,
+        phase: draftRef.current === null ? 'idle' : 'expired',
+        message: error.message,
+      }));
+    },
+  });
+
+  const save = useMutation({
+    mutationFn: ({ scope, sessionId, document, revision }: RichEditSaveVariables) =>
+      saveSession(apiFetch, scope.projectId, sessionId, document, revision),
     onMutate: (variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      setState((previous) => ({ ...previous, phase: 'saving', error: null }));
+      setState((previous) => ({ ...previous, phase: 'saving', message: null }));
     },
     onSuccess: (outcome, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      if (outcome.outcome === 'saved') {
-        setState((previous) => ({
-          ...previous,
-          phase: 'saved',
-          session: outcome.session,
-          lastOutcome: outcome,
-          revision: outcome.revision,
-          verifyRemoteState: null,
-          error: null,
-        }));
-        setDraft(null);
-        invalidateDetailCaches(variables.scope);
-        return;
-      }
-      if (outcome.outcome === 'saved_unverified') {
-        setState((previous) => ({
-          ...previous,
-          phase: 'blocked',
-          session: outcome.session,
-          lastOutcome: outcome,
-          error: null,
-        }));
-        return;
-      }
-      if (outcome.outcome === 'outcome_unknown') {
-        setState((previous) => ({
-          ...previous,
-          phase: 'unknown',
-          session: outcome.session,
-          lastOutcome: outcome,
-          error: null,
-        }));
-        return;
-      }
-      // pre_dispatch_rejected
-      const reason = outcome.reason;
-      setState((previous) => ({
-        ...previous,
-        phase: rejectedSavePhase(reason),
-        session: outcome.session,
-        lastOutcome: outcome,
-        error: rejectedSaveMessage(reason),
-      }));
+      applyResolution(
+        variables.scope,
+        resolveRichEditResult('description', outcome),
+        outcome.session,
+        outcome.outcome === 'pre_dispatch_rejected' ? state.submitted : variables.document,
+      );
     },
     onError: (error: Error, variables) => {
       if (!isCurrentScope(variables.scope)) return;
       setState((previous) => ({
         ...previous,
-        phase: previous.session !== null ? 'blocked' : 'idle',
-        error: error.message,
+        phase: 'editing',
+        submitted: variables.document,
+        message: error.message,
       }));
     },
   });
@@ -311,72 +311,54 @@ export function useExternalRichDescriptionEdit(
     },
     onSuccess: (result, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      if (result.remoteState === 'new_payload') {
-        setState((previous) => ({
-          ...previous,
-          phase: 'saved',
-          session: result.session,
-          revision: result.session?.revision ?? previous.revision,
-          verifyRemoteState: result.remoteState,
-          error: null,
-        }));
-        setDraft(null);
-        invalidateDetailCaches(variables.scope);
-        return;
-      }
-      if (result.remoteState === 'gone') {
-        setState((previous) => ({
-          ...previous,
-          phase: 'expired',
-          session: result.session,
-          verifyRemoteState: result.remoteState,
-          error: 'The remote task is no longer available.',
-        }));
-        return;
-      }
-      setState((previous) => ({
-        ...previous,
-        phase: result.remoteState === 'diverged' ? 'diverged' : 'unknown',
-        session: result.session,
-        verifyRemoteState: result.remoteState,
-      }));
+      applyResolution(
+        variables.scope,
+        resolveRichEditResult('description', result),
+        result.session,
+        state.submitted,
+      );
     },
     onError: (error: Error, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      setState((previous) => ({ ...previous, error: error.message }));
+      setState((previous) => ({ ...previous, message: error.message }));
     },
   });
 
   const reload = useMutation({
-    mutationFn: ({ scope, sessionId }: RichEditSessionVariables) => {
-      return reloadSession(apiFetch, scope.projectId, sessionId);
+    mutationFn: async ({ scope, sessionId }: RichEditSessionVariables) => {
+      const result = await reloadSession(apiFetch, scope.projectId, sessionId);
+      if (result.status !== 'reloaded' || result.session === null) {
+        return { ...result, baseline: null };
+      }
+      const baseline = await readBaseline(result.session, null, () =>
+        readCurrentDescription(scope),
+      );
+      return { ...result, baseline };
     },
-    onSuccess: (result, variables) => {
+    onSuccess: ({ status, session, baseline }, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      if (result.status === 'reloaded' && result.session) {
-        setState((previous) => ({
-          ...previous,
-          phase: 'editing',
-          session: result.session,
-          lastOutcome: null,
-          verifyRemoteState: null,
-          revision: result.session!.revision,
-          error: null,
-        }));
+      if (session !== null && baseline !== null) {
         setDraft(null);
+        setState((previous) => ({
+          phase: 'editing',
+          session,
+          baseline,
+          submitted: null,
+          editorInstance: previous.editorInstance + 1,
+          message: null,
+        }));
         invalidateDetailCaches(variables.scope);
         return;
       }
       setState((previous) => ({
         ...previous,
-        phase: reloadFailurePhase(result.status),
-        session: result.session,
-        error: reloadFailureMessage(result.status),
+        ...reloadFailure(status),
+        session: session ?? previous.session,
       }));
     },
     onError: (error: Error, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      setState((previous) => ({ ...previous, error: error.message }));
+      setState((previous) => ({ ...previous, message: error.message }));
     },
   });
 
@@ -384,65 +366,73 @@ export function useExternalRichDescriptionEdit(
     const scope = presentationScopeRef.current;
     if (scope === null) return;
     setDraft(null);
-    setState((previous) => ({ ...previous, phase: 'opening', error: null }));
-    openSession.mutate(scope);
+    setState((previous) => ({ ...previous, phase: 'opening', message: null }));
+    openSession.mutate({ scope, draftOrigins: null });
   }, [openSession]);
 
   const cancelEdit = useCallback(() => {
     clearTouch();
     setDraft(null);
-    setState({
-      phase: 'idle',
-      session: null,
-      lastOutcome: null,
-      verifyRemoteState: null,
-      revision: 0,
-      error: null,
-    });
+    setState(IDLE_STATE);
   }, [clearTouch]);
 
-  const saveDraft = useCallback((document: unknown) => {
-    setDraft({ document });
+  const saveDraft = useCallback((next: RichDraft) => {
+    setDraft(next);
+    // A message about the previous content does not describe the new one.
+    setState((previous) =>
+      previous.phase === 'editing' && previous.message !== null
+        ? { ...previous, message: null }
+        : previous,
+    );
   }, []);
 
   const submitSave = useCallback(() => {
     const scope = presentationScopeRef.current;
-    if (scope === null || draft === null || state.session === null) {
+    if (scope === null || draft === null || state.session === null || state.phase !== 'editing') {
+      return;
+    }
+    const { conversion } = draft;
+    if (!conversion.ok) {
+      setState((previous) => ({ ...previous, message: draftRefusalMessage(conversion.refusal) }));
+      return;
+    }
+    if (findBaseline(state.session, [state.baseline, state.submitted]) === null) {
+      applyResolution(scope, divergedResolution('description'), null, state.submitted);
       return;
     }
     save.mutate({
       scope,
       sessionId: state.session.sessionId,
-      document: draft.document,
-      revision: state.revision,
+      document: conversion.document,
+      revision: state.session.revision,
     });
-  }, [draft, state.session, state.revision, save]);
+  }, [draft, state.session, state.phase, state.baseline, state.submitted, save, applyResolution]);
 
   const retrySamePayload = useCallback(() => {
     const scope = presentationScopeRef.current;
     if (
       scope === null ||
-      draft === null ||
+      state.submitted === null ||
       state.session === null ||
-      state.lastOutcome?.outcome !== 'outcome_unknown'
+      state.phase !== 'unknown'
     ) {
       return;
     }
     save.mutate({
       scope,
       sessionId: state.session.sessionId,
-      document: draft.document,
-      revision: state.revision,
+      document: state.submitted,
+      revision: state.session.revision,
     });
-  }, [draft, state.session, state.lastOutcome, state.revision, save]);
+  }, [state.submitted, state.session, state.phase, save]);
 
   const refreshSession = useCallback(() => {
     const scope = presentationScopeRef.current;
     if (scope === null) return;
     // Keeps the browser draft; opens a fresh session from a new baseline.
-    setState((previous) => ({ ...previous, phase: 'opening', error: null }));
-    openSession.mutate(scope);
-  }, [openSession]);
+    setState((previous) => ({ ...previous, phase: 'opening', message: null }));
+    openSession.mutate({ scope, draftOrigins: [state.baseline, state.submitted] });
+  }, [openSession, state.baseline, state.submitted]);
 
   const verifyCurrentSession = useCallback(() => {
     const scope = presentationScopeRef.current;
@@ -484,7 +474,7 @@ export function useExternalRichDescriptionEdit(
       openPending:
         openSession.isPending &&
         openSession.variables !== undefined &&
-        isCurrentScope(openSession.variables),
+        isCurrentScope(openSession.variables.scope),
     }),
     [
       descriptionQuery.data,

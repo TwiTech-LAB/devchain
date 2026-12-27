@@ -60,6 +60,11 @@ export interface HostSendOptions<R extends HostRoute> {
   body?: HostRouteBody<R> | Readable;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /**
+   * Waits for the answer until the time limit. Without it, a request that gets no response headers
+   * already ends after 300 s (undici's default).
+   */
+  fullTimeout?: boolean;
 }
 
 export async function send<R extends HostRoute>(
@@ -74,7 +79,8 @@ export async function send<R extends HostRoute>(
   const abort = (): void => controller.abort();
   options.signal?.addEventListener('abort', abort, { once: true });
   if (options.signal?.aborted) abort();
-  const timeout = setTimeout(abort, options.timeoutMs ?? route.timeoutMs);
+  const timeoutMs = options.timeoutMs ?? route.timeoutMs;
+  const timeout = setTimeout(abort, timeoutMs);
   timeout.unref?.();
   let response: Response | undefined;
   try {
@@ -87,6 +93,8 @@ export async function send<R extends HostRoute>(
         }),
       },
       signal: controller.signal,
+      // Above `timeoutMs`, so that limit ends the request first.
+      ...(options.fullTimeout && { headersTimeoutMs: timeoutMs + 60_000 }),
       ...(options.body !== undefined && {
         body:
           options.body instanceof Readable

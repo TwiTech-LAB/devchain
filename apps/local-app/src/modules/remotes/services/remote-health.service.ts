@@ -1,7 +1,8 @@
-import { RemoteApiKeyService } from '../auth/remote-api-key.service';
+import { RemoteApiKeyService, remoteAuthorization } from '../auth/remote-api-key.service';
 import { z } from 'zod';
 import {
   HostIntegrationsStatusSchema,
+  isOperatorRoutineAnswersCapability,
   HostVaultStatusSchema,
   ProviderCliRuntimeReportSchema,
 } from '@devchain/shared';
@@ -9,6 +10,7 @@ import { ProviderCliVersionsService } from '../../providers/services/provider-cl
 import { RemoteProviderCliSettingsService } from './remote-provider-cli-settings.service';
 import { RemoteProviderUsageSettingsService } from './remote-provider-usage-settings.service';
 import { RemoteOperatorPublicSettingsService } from './remote-operator-public-settings.service';
+import { RemotePhoneListService } from './remote-phone-list.service';
 import { RemoteProviderSettingsService } from './remote-provider-settings.service';
 import { RemoteVaultPushService } from './remote-vault-push.service';
 import {
@@ -21,6 +23,7 @@ import {
 } from './remote-skill-settings.service';
 import { DockerRuntimeSchema } from '../../core/controllers/docker-runtime';
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { RemoteApiKeyUnreadableError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
 import { getAppVersion } from '../../../common/app-version';
 import { getEnvConfig } from '../../../common/config/env.config';
@@ -71,6 +74,7 @@ class HostApiKeyRejectedError extends Error {}
 const OFFLINE_DEFAULT_STATE: RemoteHealthState = {
   online: false,
   apiKeyRejected: false,
+  apiKeyUnreadable: false,
   version: null,
   versionMatches: false,
   homePath: null,
@@ -83,6 +87,7 @@ const OFFLINE_DEFAULT_STATE: RemoteHealthState = {
 };
 
 interface RuntimeResponse {
+  operatorRoutineAnswers?: unknown;
   cliVersions?: unknown;
   providerClis?: unknown;
   docker?: unknown;
@@ -127,12 +132,14 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
     private readonly vaultPush: RemoteVaultPushService,
     private readonly integrationPush: RemoteIntegrationPushService,
     private readonly operatorPublicSettings: RemoteOperatorPublicSettingsService,
+    private readonly phoneList: RemotePhoneListService,
   ) {}
 
   onModuleInit(): void {
     this.vaultPush.useHealth((remoteId) => this.getState(remoteId));
     this.integrationPush.useHealth((remoteId) => this.getState(remoteId));
     this.operatorPublicSettings.useHealth((remoteId) => this.getState(remoteId));
+    this.phoneList.useHealth((remoteId) => this.getState(remoteId));
     this.unregisterCliCheck = this.cliVersions.registerRemoteCheck(async () => {
       const { items } = await this.storage.listRemotes({ limit: 500 });
       await Promise.all(
@@ -257,8 +264,9 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
     this.pollVersions.set(remoteId, pollVersion);
     try {
       const { certificate } = requireRemoteTls(remote);
-      const headers = await this.apiKeys.headers(remoteId);
-      const [runtime, stats] = await Promise.all([
+      const key = await this.apiKeys.get(remoteId);
+      const headers = remoteAuthorization(key);
+      const [runtime, answeredStats] = await Promise.all([
         this.fetchJson<RuntimeResponse>(`${baseUrl}/api/runtime`, headers, certificate),
         this.fetchJson<HostStats>(`${baseUrl}/api/host/stats`, headers, certificate).catch(
           (error: unknown) => {
@@ -267,6 +275,10 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
           },
         ),
       ]);
+      if (this.pollVersions.get(remoteId) !== pollVersion) return;
+      // Before the commit: a rejected state tells every listener that the VM is lost.
+      const stats =
+        answeredStats ?? (await this.statsWithNewKey(remoteId, key, baseUrl, certificate));
       if (this.pollVersions.get(remoteId) !== pollVersion) return;
       this.consecutiveFailures.set(remoteId, 0);
 
@@ -288,9 +300,13 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
       this.commit(remoteId, {
         online: true,
         apiKeyRejected,
+        apiKeyUnreadable: false,
         sharedVmRoster: this.sharedVm.lastRoster(remoteId) ?? undefined,
         version,
         versionMatches,
+        ...(isOperatorRoutineAnswersCapability(runtime.operatorRoutineAnswers) && {
+          operatorRoutineAnswers: true,
+        }),
         homePath,
         uid,
         gid,
@@ -342,11 +358,15 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
         remoteId,
         integrations.kind === 'status' ? integrations.status : undefined,
       );
+      // The same for an un-pair by the user.
+      void this.phoneList.exchange(remoteId);
     } catch (error) {
       if (this.pollVersions.get(remoteId) !== pollVersion) return;
       const failures = (this.consecutiveFailures.get(remoteId) ?? 0) + 1;
       this.consecutiveFailures.set(remoteId, failures);
-      if (failures < OFFLINE_AFTER_CONSECUTIVE_FAILURES) {
+      // Decided on this computer, so a second try cannot answer something else.
+      const apiKeyUnreadable = error instanceof RemoteApiKeyUnreadableError;
+      if (failures < OFFLINE_AFTER_CONSECUTIVE_FAILURES && !apiKeyUnreadable) {
         // Stay in the current state until the offline threshold is reached.
         return;
       }
@@ -367,9 +387,52 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
       this.commit(remoteId, {
         ...previous,
         online: false,
+        apiKeyRejected: apiKeyUnreadable ? false : previous.apiKeyRejected,
+        apiKeyUnreadable,
         error: error instanceof Error ? error.message : String(error),
         powerState,
       });
+    }
+  }
+
+  /**
+   * The stats of a VM that refused `refused`, read with the key of an unconfirmed reset, or with
+   * the current key when it changed during the poll. The VM's acceptance makes the pending key the
+   * current one. Null, and never an error, when the VM stays closed to this PC.
+   */
+  private async statsWithNewKey(
+    remoteId: string,
+    refused: string | null,
+    baseUrl: string,
+    certificate: string,
+  ): Promise<HostStats | null> {
+    try {
+      const statsWith = (key: string) =>
+        this.fetchJson<HostStats>(
+          `${baseUrl}/api/host/stats`,
+          remoteAuthorization(key),
+          certificate,
+        );
+      const current = await this.apiKeys.get(remoteId);
+      if (current !== null && current !== refused) return await statsWith(current);
+      const pending = await this.apiKeys.pendingToTry(remoteId);
+      if (pending === null) return null;
+      let stats: HostStats;
+      try {
+        stats = await statsWith(pending);
+      } catch (error) {
+        if (error instanceof HostApiKeyRejectedError) this.apiKeys.notePendingRefused(remoteId);
+        throw error;
+      }
+      // Enter API key can have replaced both keys during the request.
+      if ((await this.apiKeys.getPending(remoteId)) === pending) {
+        await this.apiKeys.save(remoteId, pending);
+        logger.info({ remoteId }, 'The VM accepted the API key of an unconfirmed reset');
+      }
+      return stats;
+    } catch (error) {
+      logger.debug({ remoteId, error: String(error) }, 'The VM did not accept a newer API key');
+      return null;
     }
   }
 
@@ -411,8 +474,10 @@ export class RemoteHealthService implements RemoteHealthPort, OnModuleInit, OnMo
       JSON.stringify(a.docker) === JSON.stringify(b.docker) &&
       a.online === b.online &&
       a.apiKeyRejected === b.apiKeyRejected &&
+      a.apiKeyUnreadable === b.apiKeyUnreadable &&
       a.version === b.version &&
       a.versionMatches === b.versionMatches &&
+      a.operatorRoutineAnswers === b.operatorRoutineAnswers &&
       a.homePath === b.homePath &&
       a.uid === b.uid &&
       a.gid === b.gid &&

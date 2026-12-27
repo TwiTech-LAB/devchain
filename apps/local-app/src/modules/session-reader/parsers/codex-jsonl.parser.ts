@@ -17,6 +17,18 @@ import { applyTurnSteps, normalizeLabel, toolActivityTitle } from '../adapters/u
 import type { TurnStep } from '../adapters/utils/turn-steps';
 import { lastCompleteLineEnd, noLines } from './bounded-line-read';
 
+import {
+  addUsage,
+  count,
+  failedUsage,
+  TOKEN_KINDS,
+  usageRecords,
+  usageTime,
+  type Counts,
+} from '../usage/jsonl-usage';
+import { EXTRACT_LIMITATIONS } from '../usage/usage-extract.types';
+import type { ModelUsage, UsageExtract } from '../usage/usage-extract.types';
+
 const logger = createLogger('CodexJsonlParser');
 
 /** Maximum allowed line length in bytes (10 MB) */
@@ -33,7 +45,7 @@ const CODEX_TURN_END_EVENTS: ReadonlySet<string> = new Set([
 // Raw Codex JSONL types (defensive — all fields optional)
 // ---------------------------------------------------------------------------
 
-interface RawRolloutLine {
+export interface RawRolloutLine {
   timestamp?: string;
   type?: string;
   payload?: Record<string, unknown>;
@@ -43,6 +55,7 @@ interface RawRolloutLine {
 interface RawTokenUsage {
   input_tokens?: number;
   cached_input_tokens?: number;
+  cache_write_input_tokens?: number;
   output_tokens?: number;
   reasoning_output_tokens?: number;
   total_tokens?: number;
@@ -132,10 +145,13 @@ function nextActivity(
  * The two are deep-equal only when the offset is a line boundary (guaranteed by the cache).
  */
 export interface TokenSnapshot {
+  sessionId?: string;
+  childThreadIds?: string[];
   activity?: CodexActivity;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheCreationTokens?: number;
   prevInputTokens: number;
   prevOutputTokens: number;
   prevCacheReadTokens: number;
@@ -145,12 +161,494 @@ export interface TokenSnapshot {
   modelsUsed: string[];
   lastTurnComplete: boolean;
   openTurns: number;
+  basis: CodexBasis;
+}
+
+export function collectChildThread(ids: Set<string>, entry: RawRolloutLine): void {
+  if (entry.type !== 'event_msg' || entry.payload?.type !== 'item_completed') return;
+  const id = (entry.payload.item as { agent_thread_id?: unknown } | undefined)?.agent_thread_id;
+  if (typeof id === 'string' && id.trim()) ids.add(id);
 }
 
 interface TokenTotals {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheCreationTokens?: number;
+}
+
+interface Counter {
+  totals: TokenTotals;
+  reported: Counts;
+  total: number | null;
+}
+
+export function readCounter(value: unknown, limitations?: Set<string>): Counter | undefined {
+  if (!value || typeof value !== 'object') return;
+  const raw = value as RawTokenUsage;
+  const input = count(raw.input_tokens);
+  const cacheRead = count(raw.cached_input_tokens);
+  const cacheWrite = count(raw.cache_write_input_tokens);
+  const output = count(raw.output_tokens);
+  const total = count(raw.total_tokens);
+  if (input === null && output === null && cacheRead === null && cacheWrite === null) return;
+  // Codex includes cache hits in input and reasoning in output.
+  const uncached = input === null ? null : input - (cacheRead ?? 0);
+  const totals = {
+    inputTokens: uncached ?? 0,
+    outputTokens: output ?? 0,
+    cacheReadTokens: cacheRead ?? 0,
+    cacheCreationTokens: cacheWrite ?? 0,
+  };
+  if (total !== null && sumTokenTotals(totals) !== total)
+    limitations?.add(EXTRACT_LIMITATIONS.codexTotalMismatch);
+  return { totals, reported: { input: uncached, output, cacheRead, cacheWrite }, total };
+}
+
+export const zeroTokens = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheCreationTokens: 0,
+};
+
+export function interval(
+  previous: TokenTotals,
+  current: TokenTotals,
+): { delta: TokenTotals; reset: boolean } {
+  const delta = {
+    inputTokens: current.inputTokens - previous.inputTokens,
+    outputTokens: current.outputTokens - previous.outputTokens,
+    cacheReadTokens: current.cacheReadTokens - previous.cacheReadTokens,
+    cacheCreationTokens: (current.cacheCreationTokens ?? 0) - (previous.cacheCreationTokens ?? 0),
+  };
+  // A reset starts a new cumulative series. Keep earlier intervals intact.
+  const reset = Object.values(delta).some((n) => n < 0);
+  return { delta: reset ? current : delta, reset };
+}
+
+/** A point of the cumulative counter: the running sum of all counted intervals. */
+export type CodexPosition = Record<'input' | 'output' | 'cacheRead' | 'cacheWrite', number>;
+
+interface CodexRecord {
+  id: string;
+  model: string;
+  reported: Counts;
+  totals: TokenTotals;
+  /** `total_tokens`, else the sum of the parts. */
+  total: number;
+  at: string | null;
+}
+
+/**
+ * One counted interval, with the records and responses written since the previous counted
+ * `token_count`. Records after the last one belong to no step until their counter arrives.
+ */
+export interface CodexStep {
+  /** The running sum after this interval. */
+  sum: CodexPosition;
+  /** The interval under its turn context, or under no model when it is ambiguous. */
+  row: ModelUsage;
+  records: CodexRecord[];
+  responses: string[];
+  incomplete: boolean;
+  reset: boolean;
+  /** `total_tokens` of this counter. */
+  total: number | null;
+}
+
+export interface CodexUsage extends UsageExtract {
+  sessionId?: string;
+  childThreadIds?: string[];
+  continuity: CodexStep[];
+}
+
+export const zeroPosition: CodexPosition = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+export function codexEndPosition(steps: CodexStep[]): CodexPosition {
+  return steps.at(-1)?.sum ?? zeroPosition;
+}
+
+/** The summed token totals of `records`, and the sum of their `total`. */
+function sumRecords(records: Iterable<CodexRecord>): { sum: CodexPosition; total: number } {
+  const sum = { ...zeroPosition };
+  let total = 0;
+  for (const record of records) {
+    sum.input += record.totals.inputTokens;
+    sum.output += record.totals.outputTokens;
+    sum.cacheRead += record.totals.cacheReadTokens;
+    sum.cacheWrite += record.totals.cacheCreationTokens ?? 0;
+    total += record.total;
+  }
+  return { sum, total };
+}
+
+/** The usage record of `entry`, or null when it is incomplete. */
+function readRecord(entry: RawRolloutLine, limitations?: Set<string>): CodexRecord | null {
+  const payload = entry.payload ?? {};
+  const counter = readCounter(payload.usage, limitations);
+  const { response_id: id, model } = payload;
+  if (
+    !counter ||
+    typeof id !== 'string' ||
+    !id ||
+    typeof model !== 'string' ||
+    !model ||
+    counter.reported.input === null ||
+    counter.reported.output === null
+  ) {
+    return null;
+  }
+  return {
+    id,
+    model,
+    reported: counter.reported,
+    totals: counter.totals,
+    total: counter.total ?? sumTokenTotals(counter.totals),
+    at: usageTime(entry.timestamp),
+  };
+}
+
+type RecordedResponse = Pick<CodexRecord, 'model' | 'totals' | 'total'>;
+
+/**
+ * The responses of a rollout in file order, null for one with no record yet. It only grows, and
+ * the parses of one lineage share it. So an append neither copies nor reads earlier responses.
+ */
+interface ResponseLog {
+  entries: { id: string; record: RecordedResponse | null }[];
+  latest: Map<string, RecordedResponse | null>;
+}
+
+/**
+ * What decides the model split of a rollout up to one point. Each parse carries it to the next
+ * one, so all but `responses` has a size that does not depend on the history.
+ */
+export interface CodexBasis {
+  /** The last counter, with its `total_tokens`. */
+  counter: Pick<Counter, 'totals' | 'total'> | null;
+  /** The selected model; empty until a turn context names one. */
+  model: string;
+  /** The counted intervals by selected model. */
+  intervals: Map<string, TokenTotals>;
+  /** The last record of each response, summed by its model. */
+  recorded: Map<string, TokenTotals>;
+  /** The sum of `total` of the same records. */
+  recordedTotal: number;
+  recordCount: number;
+  /** The number of responses that have no record yet. */
+  unrecorded: number;
+  responses: ResponseLog;
+  /** The entries of `responses` that belong to this point. A later parse can add more. */
+  responseCount: number;
+  /** After a counter reset or an incomplete record, the records can never reconcile again. */
+  ruledOut: boolean;
+}
+
+const noRecords = () => ({
+  recorded: new Map<string, TokenTotals>(),
+  recordedTotal: 0,
+  recordCount: 0,
+  unrecorded: 0,
+  responses: { entries: [], latest: new Map() },
+  responseCount: 0,
+});
+
+function emptyBasis(): CodexBasis {
+  return { counter: null, model: '', intervals: new Map(), ...noRecords(), ruledOut: false };
+}
+
+/** An independent state: a stored baseline can start more than one parse. */
+function continueBasis(basis: CodexBasis): CodexBasis {
+  return { ...basis, intervals: new Map(basis.intervals), recorded: new Map(basis.recorded) };
+}
+
+function ruleOutRecords(basis: CodexBasis): void {
+  Object.assign(basis, noRecords(), { ruledOut: true });
+}
+
+/** Adds a response, or replaces its record. A response without a record changes no known one. */
+function addResponse(basis: CodexBasis, id: string, record: RecordedResponse | null): void {
+  if (basis.responses.entries.length !== basis.responseCount) {
+    // Another parse continued from the same point, so this one needs its own log.
+    const entries = basis.responses.entries.slice(0, basis.responseCount);
+    basis.responses = { entries, latest: new Map(entries.map((e) => [e.id, e.record])) };
+  }
+  const { entries, latest } = basis.responses;
+  const previous = latest.get(id);
+  if (!record && previous !== undefined) return;
+  if (previous) {
+    addTokens(basis.recorded, previous.model, previous.totals, -1);
+    basis.recordedTotal -= previous.total;
+    basis.recordCount--;
+  } else if (previous === null) {
+    basis.unrecorded--;
+  }
+  if (record) {
+    addTokens(basis.recorded, record.model, record.totals);
+    basis.recordedTotal += record.total;
+    basis.recordCount++;
+  } else {
+    basis.unrecorded++;
+  }
+  entries.push({ id, record });
+  latest.set(id, record);
+  basis.responseCount = entries.length;
+}
+
+function addTokens(
+  rows: Map<string, TokenTotals>,
+  model: string,
+  add: TokenTotals,
+  sign: 1 | -1 = 1,
+): void {
+  const row = rows.get(model) ?? zeroTokens;
+  rows.set(model, {
+    inputTokens: row.inputTokens + sign * add.inputTokens,
+    outputTokens: row.outputTokens + sign * add.outputTokens,
+    cacheReadTokens: row.cacheReadTokens + sign * add.cacheReadTokens,
+    cacheCreationTokens: (row.cacheCreationTokens ?? 0) + sign * (add.cacheCreationTokens ?? 0),
+  });
+}
+
+function addToBasis(basis: CodexBasis, entry: RawRolloutLine): void {
+  const { type, payload } = entry;
+  if (!payload) return;
+  if (type === 'turn_context') {
+    if (typeof payload.model !== 'string' || !payload.model) return;
+    const unnamed = basis.intervals.get('');
+    if (unnamed) {
+      basis.intervals.delete('');
+      addTokens(basis.intervals, payload.model, unnamed);
+    }
+    basis.model = payload.model;
+  } else if (type === 'response_item') {
+    const id = payload.response_id;
+    if (!basis.ruledOut && typeof id === 'string') addResponse(basis, id, null);
+  } else if (type === 'token_usage_record') {
+    if (basis.ruledOut) return;
+    const record = readRecord(entry);
+    if (!record) return ruleOutRecords(basis);
+    const { id, model, totals, total } = record;
+    addResponse(basis, id, { model, totals, total });
+  } else if (type === 'event_msg' && payload.type === 'token_count') {
+    const info = payload.info as { total_token_usage?: unknown } | undefined;
+    const next = readCounter(info?.total_token_usage);
+    if (!next) return;
+    const { delta, reset } = interval(basis.counter?.totals ?? zeroTokens, next.totals);
+    if (reset) ruleOutRecords(basis);
+    addTokens(basis.intervals, basis.model, delta);
+    basis.counter = { totals: next.totals, total: next.total };
+  }
+}
+
+/** Whether the records cover the whole counter of the file up to this point. */
+function recordsReconcile(basis: CodexBasis): boolean {
+  const { counter, recorded, recordedTotal, recordCount, unrecorded, ruledOut } = basis;
+  if (!counter || ruledOut || !recordCount || unrecorded) return false;
+  const rows = [...recorded.values()];
+  const matches = (kind: keyof TokenTotals) =>
+    rows.reduce((sum, row) => sum + (row[kind] ?? 0), 0) === (counter.totals[kind] ?? 0);
+  return (
+    matches('inputTokens') &&
+    matches('outputTokens') &&
+    matches('cacheReadTokens') &&
+    matches('cacheCreationTokens') &&
+    (counter.total === null || counter.total === recordedTotal)
+  );
+}
+
+/** The tokens of each model: by the records when they reconcile, else by the intervals. */
+function tokensByModel(basis: CodexBasis): Map<string, TokenTotals> {
+  return recordsReconcile(basis) ? basis.recorded : basis.intervals;
+}
+
+/**
+ * The cost at `end` minus the cost at `start`, from the token growth of each model. It is
+ * negative when tokens move to a cheaper model.
+ */
+function costBetween(start: CodexBasis, end: CodexBasis, pricing: PricingServiceInterface): number {
+  const before = tokensByModel(start);
+  const after = tokensByModel(end);
+  let costUsd = 0;
+  for (const model of new Set([...after.keys(), ...before.keys()])) {
+    if (!model) continue;
+    const from = before.get(model) ?? zeroTokens;
+    const to = after.get(model) ?? zeroTokens;
+    const growth = (kind: keyof TokenTotals) =>
+      Math.max(0, to[kind] ?? 0) - Math.max(0, from[kind] ?? 0);
+    const kinds = [
+      growth('inputTokens'),
+      growth('outputTokens'),
+      growth('cacheReadTokens'),
+      growth('cacheCreationTokens'),
+    ];
+    for (const sign of [1, -1]) {
+      const [input, output, cacheRead, cacheWrite] = kinds.map((n) => Math.max(0, n * sign));
+      if (!(input || output || cacheRead || cacheWrite)) continue;
+      costUsd += sign * pricing.calculateMessageCost(model, input, output, cacheRead, cacheWrite);
+    }
+  }
+  return costUsd;
+}
+
+/** The interval rows of `steps`, folded by model. */
+function intervalRows(steps: CodexStep[]): ModelUsage[] {
+  const rows = new Map<string, ModelUsage>();
+  for (const { row } of steps)
+    addUsage(rows, row.model, 'turn_context', row, row.lastSeenAt, false);
+  return [...rows.values()];
+}
+
+/**
+ * The usage counted after `position`, or null when no point of the file has that running sum.
+ * The suffix starts at the first matching point and takes one basis: per-response records when
+ * they reconcile with its counter growth, else the interval rows.
+ */
+export function codexUsageAfter(
+  steps: CodexStep[],
+  position: CodexPosition | null,
+): { models: ModelUsage[]; unallocated: boolean } | null {
+  const at = position ?? zeroPosition;
+  const same = (sum: CodexPosition) => TOKEN_KINDS.every((key) => sum[key] === at[key]);
+  const zero = same(zeroPosition);
+  const boundary = zero ? -1 : steps.findIndex((step) => same(step.sum));
+  if (!zero && boundary < 0) return null;
+  const suffix = steps.slice(boundary + 1);
+  const records = new Map(suffix.flatMap((step) => step.records.map((r) => [r.id, r] as const)));
+  const end = codexEndPosition(steps);
+  const { sum, total } = sumRecords(records.values());
+  const first = boundary < 0 ? 0 : steps[boundary].total;
+  const last = suffix.at(-1)?.total ?? null;
+  if (
+    suffix.length &&
+    suffix.every((step) => !step.reset && !step.incomplete) &&
+    suffix.every((step) => step.responses.every((id) => records.has(id))) &&
+    TOKEN_KINDS.every((key) => sum[key] === end[key] - at[key]) &&
+    (last === null || first === null || last - first === total)
+  ) {
+    const requests = new Map<string, ModelUsage>();
+    for (const { model, reported, at: seen } of records.values())
+      addUsage(requests, model, 'request', reported, seen, true);
+    return { models: [...requests.values()], unallocated: false };
+  }
+  const models = intervalRows(suffix);
+  return { models, unallocated: models.some((row) => !row.model) };
+}
+
+export function extractCodexUsage(jsonl: string): CodexUsage {
+  let sessionId: string | undefined;
+  const childThreadIds = new Set<string>();
+  const limitations = new Set<string>();
+  const records = new Map<string, CodexRecord>();
+  const basis = emptyBasis();
+  const steps: CodexStep[] = [];
+  const running = { ...zeroPosition };
+  let pending: Pick<CodexStep, 'records' | 'responses' | 'incomplete'> = {
+    records: [],
+    responses: [],
+    incomplete: false,
+  };
+  let endpoint: Counter | undefined;
+  let context = '';
+  let contexts = 0;
+  let calls = false;
+  let recorded = false;
+  let unreadable = false;
+  const entries = usageRecords(jsonl) as RawRolloutLine[] | null;
+  if (!entries) return { ...failedUsage(), continuity: [] };
+  const fork = entries.some(
+    ({ type, payload }) =>
+      type === 'session_meta' && (payload?.history_base != null || payload?.forked_from_id != null),
+  );
+  for (const entry of entries) {
+    const payload = entry.payload;
+    if (!payload) continue;
+    addToBasis(basis, entry);
+    if (entry.type === 'session_meta' && typeof payload.id === 'string') sessionId ??= payload.id;
+    collectChildThread(childThreadIds, entry);
+    if (entry.type === 'turn_context') {
+      context = typeof payload.model === 'string' ? payload.model : '';
+      contexts++;
+    }
+    calls ||= entry.type === 'turn_context' || entry.type === 'response_item';
+    const id = payload.response_id;
+    if (entry.type === 'response_item' && typeof id === 'string') pending.responses.push(id);
+    if (entry.type === 'token_usage_record') {
+      recorded = true;
+      const record = readRecord(entry, limitations);
+      if (record) {
+        records.set(record.id, record);
+        pending.records.push(record);
+      } else {
+        pending.incomplete = true;
+      }
+    }
+    if (entry.type !== 'event_msg' || payload.type !== 'token_count') continue;
+    const info = payload.info as { total_token_usage?: unknown } | undefined;
+    const next = readCounter(info?.total_token_usage, limitations);
+    if (!next) {
+      unreadable ||= info?.total_token_usage != null;
+      continue;
+    }
+    const { delta, reset } = interval(endpoint?.totals ?? zeroTokens, next.totals);
+    const ambiguous = reset || (!endpoint && fork) || contexts > 1 || !context;
+    endpoint = next;
+    contexts = 0;
+    if (!reset && !Object.values(delta).some(Boolean)) continue;
+    if (ambiguous) limitations.add(EXTRACT_LIMITATIONS.codexIntervalUnallocated);
+    const { reported } = next;
+    const counts = {
+      input: reported.input === null ? null : delta.inputTokens,
+      output: reported.output === null ? null : delta.outputTokens,
+      cacheRead: reported.cacheRead === null ? null : delta.cacheReadTokens,
+      cacheWrite: reported.cacheWrite === null ? null : (delta.cacheCreationTokens ?? 0),
+    };
+    const model = ambiguous ? '' : context;
+    const at = usageTime(entry.timestamp);
+    const row = new Map<string, ModelUsage>();
+    addUsage(row, model, 'turn_context', counts, at, false);
+    running.input += delta.inputTokens;
+    running.output += delta.outputTokens;
+    running.cacheRead += delta.cacheReadTokens;
+    running.cacheWrite += delta.cacheCreationTokens ?? 0;
+    steps.push({ ...pending, sum: { ...running }, row: row.get(model)!, reset, total: next.total });
+    pending = { records: [], responses: [], incomplete: false };
+  }
+  const links = childThreadIds.size ? { sessionId, childThreadIds: [...childThreadIds] } : {};
+  if (!endpoint) {
+    // Usage written before its first counter, or a counter that cannot be read, is not verified.
+    if (recorded || unreadable) return { ...failedUsage(), continuity: [] };
+    return {
+      ok: true,
+      models: [],
+      limitations: calls || childThreadIds.size ? [EXTRACT_LIMITATIONS.ownUsagePending] : [],
+      ...links,
+      continuity: [],
+    };
+  }
+
+  // Mixed rollouts must use a single basis, including any prefix without records.
+  if (recordsReconcile(basis)) {
+    const requests = new Map<string, ModelUsage>();
+    for (const { model, reported, at } of records.values())
+      addUsage(requests, model, 'request', reported, at, true);
+    limitations.delete(EXTRACT_LIMITATIONS.codexIntervalUnallocated);
+    return {
+      ok: true,
+      models: [...requests.values()],
+      limitations: [...limitations],
+      ...links,
+      continuity: steps,
+    };
+  }
+  return {
+    ok: true,
+    models: intervalRows(steps),
+    limitations: [...limitations],
+    ...links,
+    continuity: steps,
+  };
 }
 
 interface ActiveTurnState {
@@ -266,21 +764,25 @@ export async function parseCodexJsonl(
           modelsUsed: [],
           lastTurnComplete: true,
           openTurns: 0,
+          basis: emptyBasis(),
         };
+  const basis = continueBasis(baselineSnapshot.basis);
 
   let activity = baselineSnapshot.activity;
 
   // Session metadata
-  let sessionId: string | undefined;
+  let sessionId = baselineSnapshot.sessionId;
+  const childThreadIds = new Set(baselineSnapshot.childThreadIds);
 
   // Model tracking
   let primaryModel = baselineSnapshot.primaryModel;
   const modelsSet = new Set<string>(baselineSnapshot.modelsUsed);
 
   // Token accumulators (from cumulative token_count events)
-  let totalInput = baselineSnapshot.inputTokens;
-  let totalOutput = baselineSnapshot.outputTokens;
-  let totalCacheRead = baselineSnapshot.cacheReadTokens;
+  let deltaInput = 0;
+  let deltaOutput = 0;
+  let deltaCacheRead = 0;
+  let totalCacheCreation = 0;
   let prevTokenSnapshot: TokenTotals = {
     inputTokens: baselineSnapshot.prevInputTokens,
     outputTokens: baselineSnapshot.prevOutputTokens,
@@ -290,10 +792,10 @@ export async function parseCodexJsonl(
     inputTokens: baselineSnapshot.inputTokens,
     outputTokens: baselineSnapshot.outputTokens,
     cacheReadTokens: baselineSnapshot.cacheReadTokens,
+    cacheCreationTokens: baselineSnapshot.cacheCreationTokens ?? 0,
   };
   let tokenCountEvents = baselineSnapshot.tokenCountEvents;
   let sliceTokenCountEvents = 0;
-  const totalCacheCreation = 0; // Codex doesn't report cache creation
   let contextWindowTokens = baselineSnapshot.contextWindowTokens;
 
   // Timestamp tracking
@@ -546,6 +1048,7 @@ export async function parseCodexJsonl(
       if (!entry.type) continue;
 
       activity = nextActivity(activity, entry);
+      addToBasis(basis, entry);
       const ts = entry.timestamp ? new Date(entry.timestamp) : new Date();
       trackTimestamp(ts);
       const payload = entry.payload ?? {};
@@ -555,7 +1058,7 @@ export async function parseCodexJsonl(
         // Session metadata (first line)
         // -----------------------------------------------------------------
         case 'session_meta': {
-          sessionId = payload.id as string | undefined;
+          if (typeof payload.id === 'string') sessionId ??= payload.id;
           break;
         }
 
@@ -726,6 +1229,7 @@ export async function parseCodexJsonl(
         // Event messages
         // -----------------------------------------------------------------
         case 'event_msg': {
+          collectChildThread(childThreadIds, entry);
           const eventType = payload.type as string | undefined;
           if (!eventType) break;
 
@@ -763,20 +1267,15 @@ export async function parseCodexJsonl(
             case 'token_count': {
               const info = payload.info as Record<string, unknown> | undefined;
               if (info) {
-                const total = info.total_token_usage as RawTokenUsage | undefined;
-                if (total) {
-                  // Codex input_tokens INCLUDES cached_input_tokens — subtract to avoid double-counting
-                  const rawInput = total.input_tokens ?? 0;
-                  const cached = total.cached_input_tokens ?? 0;
-                  totalInput = rawInput - cached;
-                  totalOutput = (total.output_tokens ?? 0) + (total.reasoning_output_tokens ?? 0);
-                  totalCacheRead = cached;
-                  prevTokenSnapshot = currentTokenSnapshot;
-                  currentTokenSnapshot = {
-                    inputTokens: totalInput,
-                    outputTokens: totalOutput,
-                    cacheReadTokens: totalCacheRead,
-                  };
+                const next = readCounter(info.total_token_usage);
+                if (next) {
+                  const { delta, reset } = interval(currentTokenSnapshot, next.totals);
+                  deltaInput += delta.inputTokens;
+                  deltaOutput += delta.outputTokens;
+                  deltaCacheRead += delta.cacheReadTokens;
+                  totalCacheCreation += delta.cacheCreationTokens ?? 0;
+                  prevTokenSnapshot = reset ? zeroTokens : currentTokenSnapshot;
+                  currentTokenSnapshot = next.totals;
                   tokenCountEvents++;
                   sliceTokenCountEvents++;
                 }
@@ -854,27 +1353,8 @@ export async function parseCodexJsonl(
     attachTurnUsage(turnStack.pop()!);
   }
 
-  // Codex token_count values are cumulative. For incremental parses, expose
-  // additive deltas while preserving latest-state fields separately.
-  const deltaInput =
-    byteOffset > 0 ? Math.max(0, totalInput - baselineSnapshot.inputTokens) : totalInput;
-  const deltaOutput =
-    byteOffset > 0 ? Math.max(0, totalOutput - baselineSnapshot.outputTokens) : totalOutput;
-  const deltaCacheRead =
-    byteOffset > 0
-      ? Math.max(0, totalCacheRead - baselineSnapshot.cacheReadTokens)
-      : totalCacheRead;
-
   // Cost calculation
-  if (pricing && primaryModel) {
-    costUsd = pricing.calculateMessageCost(
-      primaryModel,
-      deltaInput,
-      deltaOutput,
-      deltaCacheRead,
-      totalCacheCreation,
-    );
-  }
+  if (pricing) costUsd = costBetween(baselineSnapshot.basis, basis, pricing);
 
   // Duration
   const durationMs =
@@ -933,10 +1413,10 @@ export async function parseCodexJsonl(
   // End-of-parse cumulative state, deep-equal to readTokenSnapshotBeforeOffset(bytesRead) for a
   // line-boundary offset. Carried forward as the next append's baseline.
   const endTokenSnapshot: TokenSnapshot = {
+    sessionId,
+    childThreadIds: [...childThreadIds],
     activity,
-    inputTokens: totalInput,
-    outputTokens: totalOutput,
-    cacheReadTokens: totalCacheRead,
+    ...currentTokenSnapshot,
     prevInputTokens: prevTokenSnapshot.inputTokens,
     prevOutputTokens: prevTokenSnapshot.outputTokens,
     prevCacheReadTokens: prevTokenSnapshot.cacheReadTokens,
@@ -946,6 +1426,7 @@ export async function parseCodexJsonl(
     modelsUsed: Array.from(modelsSet),
     lastTurnComplete,
     openTurns,
+    basis,
   };
 
   const tail: TailDescriptor | undefined = lastMessage
@@ -972,7 +1453,7 @@ export async function parseCodexJsonl(
   };
 }
 
-async function readTokenSnapshotBeforeOffset(
+export async function readTokenSnapshotBeforeOffset(
   filePath: string,
   byteOffset: number,
 ): Promise<TokenSnapshot> {
@@ -980,6 +1461,7 @@ async function readTokenSnapshotBeforeOffset(
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
+    cacheCreationTokens: 0,
     prevInputTokens: 0,
     prevOutputTokens: 0,
     prevCacheReadTokens: 0,
@@ -989,9 +1471,11 @@ async function readTokenSnapshotBeforeOffset(
     modelsUsed: [],
     lastTurnComplete: true,
     openTurns: 0,
+    basis: emptyBasis(),
   };
   const modelsSet = new Set<string>();
 
+  const childThreadIds = new Set<string>();
   if (byteOffset <= 0) return snapshot;
 
   const stream = fs.createReadStream(filePath, {
@@ -1025,7 +1509,11 @@ async function readTokenSnapshotBeforeOffset(
         continue;
       }
 
+      if (entry.type === 'session_meta' && typeof entry.payload?.id === 'string')
+        snapshot.sessionId ??= entry.payload.id;
+      collectChildThread(childThreadIds, entry);
       snapshot.activity = nextActivity(snapshot.activity, entry);
+      addToBasis(snapshot.basis, entry);
       if (entry.type === 'turn_context') {
         const model = (entry.payload?.model as string | undefined) ?? '';
         if (model) {
@@ -1057,17 +1545,13 @@ async function readTokenSnapshotBeforeOffset(
       const info = payload.info as Record<string, unknown> | undefined;
       if (!info) continue;
 
-      const total = info.total_token_usage as RawTokenUsage | undefined;
-      if (total) {
-        snapshot.prevInputTokens = snapshot.inputTokens;
-        snapshot.prevOutputTokens = snapshot.outputTokens;
-        snapshot.prevCacheReadTokens = snapshot.cacheReadTokens;
-        // Codex input_tokens INCLUDES cached_input_tokens — subtract to avoid double-counting
-        const rawInput = total.input_tokens ?? 0;
-        const cached = total.cached_input_tokens ?? 0;
-        snapshot.inputTokens = rawInput - cached;
-        snapshot.outputTokens = (total.output_tokens ?? 0) + (total.reasoning_output_tokens ?? 0);
-        snapshot.cacheReadTokens = cached;
+      const next = readCounter(info.total_token_usage);
+      if (next) {
+        const previous = interval(snapshot, next.totals).reset ? zeroTokens : snapshot;
+        snapshot.prevInputTokens = previous.inputTokens;
+        snapshot.prevOutputTokens = previous.outputTokens;
+        snapshot.prevCacheReadTokens = previous.cacheReadTokens;
+        Object.assign(snapshot, next.totals);
         snapshot.tokenCountEvents++;
       }
 
@@ -1084,6 +1568,7 @@ async function readTokenSnapshotBeforeOffset(
     stream.destroy();
   }
 
+  snapshot.childThreadIds = [...childThreadIds];
   snapshot.modelsUsed = Array.from(modelsSet);
   return snapshot;
 }

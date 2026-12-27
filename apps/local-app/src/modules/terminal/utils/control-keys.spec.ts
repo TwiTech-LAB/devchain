@@ -1,4 +1,4 @@
-import { CONTROL_KEY_MAP, isControlKey, toTmuxKeys } from './control-keys';
+import { CONTROL_KEY_MAP, isControlKey, replacesDraft, toTmuxKeys } from './control-keys';
 
 describe('terminal control keys mapping', () => {
   it('contains expected basic mappings', () => {
@@ -32,4 +32,14 @@ describe('terminal control keys mapping', () => {
     expect(toTmuxKeys('\x03')).toEqual(['C-c']);
     expect(toTmuxKeys('a')).toEqual(['a']);
   });
+
+  it.each(['Up', 'S-Up', 'C-M-PageDown', 'F5', 'BTab', 'Enter', 'C-p', 'C-r', 'C-M-a', 'M-p'])(
+    '%s can replace the draft',
+    (key) => expect(replacesDraft([key])).toBe(true),
+  );
+
+  it.each(['Left', 'S-Left', 'C-Right', 'Home', 'C-S-End', 'BSpace', 'Space', 'C-a', 'M-b'])(
+    '%s keeps the draft',
+    (key) => expect(replacesDraft([key])).toBe(false),
+  );
 });

@@ -2,7 +2,7 @@ import { Inject, Injectable, Optional } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { isAbsolute, join, sep } from 'node:path';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import { HostResolver } from '@devchain/shared';
 import { getEnvConfig } from '../../../../common/config/env.config';
 import {
@@ -13,6 +13,8 @@ import {
 import { GIT_SHIM_BIN, GIT_SHIM_ON_VM } from '../../../../common/git-shim-paths';
 import { ValidationError } from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
+import { PROVIDER_CLI_INSTALL_ROOT } from '../../../providers/services/provider-cli-install-state.service';
+import { questionPluginPath, writeQuestionPlugin } from './opencode-question-plugin';
 import { beforePrompt } from '../../../providers/adapters/fork-destination';
 import {
   assertTrackMcpVersion,
@@ -62,6 +64,8 @@ import type {
   VerifiedSessionCliVersion,
 } from './provider-runtime-preparation.types';
 import { ProviderRuntimePlan } from './provider-runtime-preparation.types';
+import { buildEffectiveEnv } from '../../../provider-usage/services/provider-usage-accounts';
+import { LaunchedProviderCliStore } from '../../../runtime-context-capture/launched-provider-cli.store';
 import { sessionLaunchEnv } from '../../../providers/utils/launch-env-rules';
 
 const logger = createLogger('ProviderRuntimePreparation');
@@ -114,14 +118,23 @@ interface ProviderRuntimePlanState {
   readonly forkLaunchEnv?: Readonly<Record<string, string>>;
   readonly discardUnboundTranscript?: () => Promise<void>;
   readonly commitBoundTranscript?: () => Promise<void>;
+  readonly panePath?: string;
   /** Resolved once per launch, so the CLI launcher and the launch script share one root. */
   readonly runtimeRoot: string;
+  readonly questionPluginDir?: string;
 }
 
 class ProviderRuntimePlanValue extends ProviderRuntimePlan {
   constructor(readonly state: ProviderRuntimePlanState) {
     super();
     Object.freeze(this);
+  }
+
+  get configuredModel(): string | null {
+    return this.state.baseInput.modelOverride ?? null;
+  }
+  get configuredEffort(): string | null {
+    return this.state.baseInput.effortOverride ?? null;
   }
 
   get fork(): Readonly<ProviderSessionTranscript> | null {
@@ -170,6 +183,8 @@ export class ProviderRuntimePreparationService {
     private readonly cliVersionProbe: ProviderCliVersionProbe | null = null,
     @Optional() @Inject(DEVCHAIN_CLI_PATH) private readonly cliPath: string | null = null,
     @Optional() private readonly registration?: McpRegistrationPort,
+    @Optional() private readonly launchedCli?: LaunchedProviderCliStore,
+    @Optional() @Inject(PROVIDER_CLI_INSTALL_ROOT) private readonly cliRoot?: string,
   ) {
     this.artifactOwners = [claudeLaunchSettings, codexPluginProfiles];
   }
@@ -179,6 +194,7 @@ export class ProviderRuntimePreparationService {
     const runtimeRoot = (await this.runtimeDirectory.resolve()).path;
     return {
       runtimeRoot,
+      ...(this.cliRoot && { questionPluginDir: questionPluginPath(dirname(this.cliRoot)) }),
       ...(gitShimBin && { gitShimBin }),
       ...(this.cliPath && { cliBin: devchainCliBin(runtimeRoot) }),
     };
@@ -228,7 +244,7 @@ export class ProviderRuntimePreparationService {
     assertTrackMcpVersion(trackMcp, cliVersion);
 
     const environment = getEnvConfig();
-    const { runtimeRoot, gitShimBin, cliBin } =
+    const { runtimeRoot, gitShimBin, cliBin, questionPluginDir } =
       input.launchPaths ?? (await this.resolveLaunchPaths(input.projectId));
     const sessionIdentity = Object.freeze({
       apiUrl: HostResolver.buildInternalBaseUrl({ host: environment.HOST, port: environment.PORT }),
@@ -363,7 +379,9 @@ export class ProviderRuntimePreparationService {
         forkLaunchEnv,
         discardUnboundTranscript,
         commitBoundTranscript,
+        panePath: input.panePath,
         runtimeRoot,
+        questionPluginDir,
       } satisfies ProviderRuntimePlanState),
     );
   }
@@ -393,6 +411,7 @@ export class ProviderRuntimePreparationService {
         state.baseConfig.contextWindowOverride ?? null,
       );
       captureStarted = true;
+      this.recordLaunchedCli(state);
 
       for (const owner of this.ownersFor(state.providerName)) {
         const handle = await owner.prepare({
@@ -413,6 +432,25 @@ export class ProviderRuntimePreparationService {
       }
 
       let config = this.applyManagedOverlay(state, preparedArtifacts);
+      if (
+        state.questionPluginDir &&
+        state.baseInput.adapter.supportsQuestionPlugin?.(state.baseInput.cliVersion ?? '')
+      ) {
+        try {
+          const withPlugin = this.applyManagedOverlay(
+            state,
+            preparedArtifacts,
+            state.questionPluginDir,
+          );
+          await writeQuestionPlugin(state.questionPluginDir);
+          config = withPlugin;
+        } catch {
+          logger.warn(
+            { sessionId: state.sessionId },
+            'Starting provider without the question plugin: cannot merge configuration or publish plugin',
+          );
+        }
+      }
       if (
         state.mode === 'restore' &&
         preparedArtifacts.some(({ handle }) => handle.optionArgs.length > 0)
@@ -460,6 +498,7 @@ export class ProviderRuntimePreparationService {
         finalConfig.commandArgs,
         finalConfig.pathPrependDirs,
         state.baseInput.forkTrackId ? state.projectRootPath : undefined,
+        finalConfig.defaultOpencodeConfig,
       );
 
       return Object.freeze({
@@ -606,11 +645,16 @@ export class ProviderRuntimePreparationService {
   private applyManagedOverlay(
     state: ProviderRuntimePlanState,
     preparedArtifacts: readonly PreparedOwner[],
+    questionPluginDir?: string,
   ): LaunchConfig {
     const providerOptionArgs = preparedArtifacts.flatMap(({ handle }) => handle.optionArgs);
     const runtimeEnv: Record<string, string> = {};
     for (const { handle } of preparedArtifacts) Object.assign(runtimeEnv, handle.runtimeEnv);
-    if (providerOptionArgs.length === 0 && Object.keys(runtimeEnv).length === 0) {
+    if (
+      !questionPluginDir &&
+      providerOptionArgs.length === 0 &&
+      Object.keys(runtimeEnv).length === 0
+    ) {
       return state.baseConfig;
     }
 
@@ -620,8 +664,11 @@ export class ProviderRuntimePreparationService {
           ...state.baseInput,
           providerOptionArgs,
           runtimeEnv,
+          questionPluginDir,
           ...(state.fork &&
-            state.baseInput.forkTrackId && { providerSessionId: state.fork.providerSessionId }),
+            (state.baseInput.forkTrackId || questionPluginDir) && {
+              providerSessionId: state.fork.providerSessionId,
+            }),
         },
         state.fork ? { argv: state.baseConfig.argv, env: state.forkLaunchEnv } : undefined,
       ),
@@ -645,6 +692,7 @@ export class ProviderRuntimePreparationService {
       await attempt(() => owner.cleanupPrepared(handle, state.sessionId));
     }
     if (state.captureStarted) {
+      this.launchedCli?.delete(state.sessionId);
       await attempt(() => {
         if (state.mode === 'restore') {
           this.runtimeContextCapture.restoreSnapshot(state.sessionId, state.priorCapture);
@@ -655,6 +703,27 @@ export class ProviderRuntimePreparationService {
     }
 
     if (!suppressError && firstError !== undefined) throw firstError;
+  }
+
+  /** Keeps what a later command needs to see this session: its binary, environment and account. */
+  private recordLaunchedCli({
+    sessionId,
+    provider,
+    panePath,
+    baseInput,
+  }: ProviderRuntimePlanState) {
+    const { providerBinPath, providerEnv, configEnv } = baseInput;
+    this.launchedCli?.set(sessionId, {
+      // A bare name was looked up in the pane; `provider.binPath` is then the entry found there.
+      binPath: isAbsolute(providerBinPath)
+        ? providerBinPath
+        : (provider.binPath ?? providerBinPath),
+      env: buildEffectiveEnv(
+        process.env,
+        providerEnv,
+        panePath === undefined ? configEnv : { ...configEnv, PATH: panePath },
+      ),
+    });
   }
 
   private restoreProviderSessionId(state: ProviderRuntimePlanState): string {

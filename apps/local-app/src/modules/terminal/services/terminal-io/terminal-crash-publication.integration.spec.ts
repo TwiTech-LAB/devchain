@@ -80,7 +80,7 @@ describe('terminal crash publication', () => {
         updated_at TEXT NOT NULL,
         inherited_session_ids TEXT
       );
-      CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT);
+      CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT, project_id TEXT, track_id TEXT);
       INSERT INTO sessions
         (id, agent_id, tmux_session_id, status, started_at, updated_at)
       VALUES

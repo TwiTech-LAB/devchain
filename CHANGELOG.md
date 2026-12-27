@@ -2,6 +2,20 @@
 
 Release notes for each published `devchain-cli` version, newest first. The `changelog` field in `package.json` keeps the newest 10 versions for the CLI update notice.
 
+## 0.31.0 — 2026-12-27
+
+- https://devchain.cc/releases/0.31.0/
+- Analytics: project cost, tokens and rework on one page
+- Tracks: kept through template upgrades and imports
+- Dev Template: faster path for small work
+- Questions: prompts of all six providers in one card, on the web and your phone
+- Mobile app 1.17.0: the new prompt card
+- Terminal: safer message delivery to agents
+- Operator MCP: code reading, change tracking and routine answers
+- Breaking changes: connected Operator apps can read project code by default (Settings → Operator MCP → Advanced)
+- Security: safer cloud sign-in and phone pairing
+- Stability: fixes for sign-in, remote VMs, the terminal and forms
+
 ## 0.30.0 — 2026-12-17
 
 - https://devchain.cc/releases/0.30.0/

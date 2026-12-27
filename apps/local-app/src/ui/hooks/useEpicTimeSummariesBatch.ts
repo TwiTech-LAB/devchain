@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { boardBatchOptions, useBoardBadges, type BoardBatchOptions } from './board/useBoardBadges';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { epicTimeQueryKeys, resolveEpicTimeZone } from '@/ui/lib/epic-time';
+import { readEpicBatches } from '@/ui/lib/epics';
 
 export type EpicTimeTotalsMap = ReadonlyMap<string, number>;
 
@@ -33,16 +34,18 @@ export function useEpicTimeSummariesBatch(
   const query = useQuery({
     ...boardBatchOptions(epicTimeQueryKeys.batch(sortedIds, timeZone, scope), board),
     queryFn: async ({ signal }): Promise<EpicTimeTotalsMap> => {
-      const response = await apiFetch('/api/epics/time-summary/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ epicIds: sortedIds, timeZone }),
-        signal,
+      const items = await readEpicBatches(sortedIds, async (epicIds) => {
+        const response = await apiFetch('/api/epics/time-summary/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ epicIds, timeZone }),
+          signal,
+        });
+        if (!response.ok) throw new Error('Epic time summaries could not be loaded.');
+        return ((await response.json()) as BatchTimeSummaryPayload).items ?? [];
       });
-      if (!response.ok) throw new Error('Epic time summaries could not be loaded.');
-      const payload = (await response.json()) as BatchTimeSummaryPayload;
       const totals = new Map<string, number>();
-      for (const item of payload.items ?? []) {
+      for (const item of items) {
         if (typeof item?.epicId === 'string' && typeof item.totalMinutes === 'number') {
           totals.set(item.epicId, item.totalMinutes);
         }

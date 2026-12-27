@@ -1,4 +1,5 @@
-import { expect, test, type Locator, type Page } from '@playwright/test';
+import { expect, type Locator, type Page } from '@playwright/test';
+import { test } from '../helpers/offline-page';
 import { deferResponse, dispatchReconnect } from './fixtures/project-pages';
 import type { ActiveSession, TranscriptSummary } from '../../src/ui/lib/sessions';
 import type { AgentTimeBufferSnapshotWire } from '../../src/ui/lib/epic-time';
@@ -84,9 +85,11 @@ async function installRoutes(page: Page, inputMode: 'tty' | 'form' = 'form', hol
   const ready = new Set<string>();
   let sendSeed: (() => void) | undefined;
   const inputs: unknown[] = [];
+  // One entry for each input event that waits for an answer, in the order of `inputs`.
+  const acks: Array<(answer: object) => void> = [];
   await page.addInitScript((projectId) => {
     localStorage.setItem('devchain:selectedProjectId', projectId);
-    localStorage.setItem('devchain:sidebarCollapsed', 'false');
+    localStorage.setItem('devchain:sidebarExpanded', 'true');
   }, PROJECT_ID);
 
   const responses: Record<string, unknown> = {
@@ -162,12 +165,18 @@ async function installRoutes(page: Page, inputMode: 'tty' | 'form' = 'form', hol
         socket.send('40{"sid":"layout-socket"}');
         return;
       }
-      if (typeof packet !== 'string' || !packet.startsWith('42[')) return;
-      const [event, payload] = JSON.parse(packet.slice(2)) as [
+      // An event that waits for an answer has a number before its data.
+      const event42 = typeof packet === 'string' ? /^42\d*(?=\[)/.exec(packet) : null;
+      if (!event42) return;
+      const [event, payload] = JSON.parse(String(packet).slice(event42[0].length)) as [
         string,
         (Partial<Grid> & { sessionId?: string })?,
       ];
-      if (event === 'terminal:input') inputs.push(payload);
+      if (event === 'terminal:input') {
+        inputs.push(payload);
+        const ackId = /^42(\d+)/.exec(String(packet))?.[1];
+        if (ackId) acks.push((answer) => socket.send(`43${ackId}${JSON.stringify([answer])}`));
+      }
       if (!payload?.sessionId) return;
       const { cols, rows, sessionId } = payload;
       if (event === 'terminal:restore_viewport_modes') ready.add(sessionId);
@@ -205,6 +214,7 @@ async function installRoutes(page: Page, inputMode: 'tty' | 'form' = 'form', hol
   return {
     reports,
     inputs,
+    acks,
     ready,
     get sendSeed() {
       return sendSeed;
@@ -811,6 +821,376 @@ for (const [mode, surface] of [
   });
 }
 
+// A real terminal must receive the second Escape even when the list overtakes the POST.
+for (const [count, listFirst, terminal, delayed] of [
+  [1, false, false],
+  [2, false, false],
+  [1, true, false],
+  [2, true, false],
+  [1, false, true],
+  [1, false, false, true],
+] as const) {
+  test(`provider race: ${count} parts, ${listFirst ? 'list' : '409'} first, ${terminal ? 'terminal' : 'operator'} wins${delayed ? ' after uncertainty' : ''}`, async ({
+    page,
+  }) => {
+    const { inputs } = await installRoutes(page);
+    const chat = new ChatTerminalPage(page);
+    await chat.open();
+    const parts = Array.from({ length: count }, (_, i) => ({
+      header: 'Color ' + i,
+      text: 'Which color ' + i + '?',
+      multiSelect: false,
+      options: [
+        { id: '1', label: 'Red', description: '' },
+        { id: '2', label: 'Blue', description: '' },
+      ],
+    }));
+    const question = {
+      projectId: PROJECT_ID,
+      agentId: AGENT_ID,
+      sessionId: SESSION_ID,
+      runId: 'run',
+      requestId: 'race',
+      source: 'native',
+      provider: 'claude',
+      kind: 'question',
+      state: 'open',
+      revision: 1,
+      readAt: 1,
+      text: parts.map((p) => p.text).join('\n'),
+      actions: ['answer', 'keep', 'delegate'],
+      parts,
+      choices: [],
+      notice: 'none',
+    };
+    const text = count === 1 ? 'Red' : 'Color 0 → Red; Color 1 → Red';
+    const receipt = {
+      ...question,
+      state: 'answered',
+      revision: 2,
+      notice: 'sent',
+      actions: [],
+      result: {
+        responder: terminal ? 'User' : 'Operator',
+        actionKey: terminal ? 'terminal' : 'operator-key',
+        choiceId: null,
+        text,
+        answers: Object.fromEntries(parts.map((p) => [p.text, 'Red'])),
+      },
+      ...(!terminal && {
+        operatorAnswer: { reference: 'ABC01234', basis: 'project', at: 1700000000000 },
+      }),
+    };
+    const post = deferResponse();
+    const sent = deferResponse();
+    const sendingList = deferResponse();
+    let stage = delayed ? 'sending' : 'confirmed';
+    let writes = 0,
+      reads = 0;
+    await page.route('**/api/projects/*/questions**', async (route) => {
+      const request = route.request();
+      if (request.method() === 'POST') {
+        writes++;
+        sent.release();
+        if (listFirst) await post.pending;
+        return route.fulfill({ status: 409, json: { message: 'Question changed.' } });
+      }
+      if (request.url().endsWith('/race')) {
+        reads++;
+        return route.fulfill({ json: receipt });
+      }
+      if (writes && stage !== 'confirmed') {
+        sendingList.release();
+        return route.fulfill({
+          json: { items: [{ ...question, revision: 2, notice: stage, actions: [] }] },
+        });
+      }
+      return route.fulfill({
+        json: writes
+          ? { items: [], operatorAnswers: terminal ? [] : [receipt] }
+          : { items: [question] },
+      });
+    });
+    const card = page.getByLabel('Agent question', { exact: true });
+    const blue = card.getByRole('radio', { name: 'Blue' });
+    for (let i = 0; i < count; i++) await blue.nth(i).check();
+    await card.getByRole('button', { name: 'Send answer' }).click();
+    await sent.pending;
+    if (delayed) {
+      await sendingList.pending;
+      await expect(card.getByText('Sending…')).toBeVisible();
+      await expect(blue).toHaveCount(0);
+      stage = 'uncertain';
+      await expect(card.getByText(/may have arrived/)).toBeVisible({ timeout: 10000 });
+      await expect(card.getByText('Already answered')).toHaveCount(0);
+      stage = 'confirmed';
+    }
+    if (listFirst) {
+      try {
+        const refreshed = page.waitForResponse((r) => r.url().endsWith('/questions'));
+        await (await refreshed).finished();
+        await expect(card.getByText('Sending…')).toHaveCount(0);
+      } finally {
+        post.release();
+      }
+    }
+    await expect(card.getByText('Recorded answer: ' + text)).toBeVisible({ timeout: 10000 });
+    if (terminal) {
+      await expect(page.getByText(/Answered in the terminal/)).toHaveCount(1);
+      await expect(card.getByText('Answered in the terminal')).toBeVisible();
+    } else {
+      await expect(card.getByText('Already answered')).toBeVisible();
+      await expect(card.getByText('ABC01234')).toBeVisible();
+    }
+    await page.keyboard.press('Escape');
+    await expect(card).toHaveCount(0);
+    await expect(chat.terminal.getByPlaceholder('Type command...')).toBeFocused();
+    expect(inputs).toEqual([]);
+    await page.keyboard.press('Escape');
+    await expect.poll(() => inputs).toEqual([{ sessionId: SESSION_ID, data: '\x1b' }]);
+    if (!terminal) {
+      await page.getByRole('button', { name: 'Operator answer' }).click();
+      await expect(card.getByText(text, { exact: true })).toBeVisible();
+      await expect(card.getByText('Already answered')).toHaveCount(0);
+    }
+    expect(writes).toBe(1);
+    expect(reads).toBeLessThanOrEqual(delayed ? 0 : 1);
+  });
+}
+
+// A real navigation discards component state. Only the server list can restore the receipt.
+test('keeps operator receipts closed after an answer and reload, leaving Escape to the terminal', async ({
+  page,
+}) => {
+  test.slow();
+  const { inputs, ready } = await installRoutes(page);
+  await page.setViewportSize(NARROW);
+  const chat = new ChatTerminalPage(page);
+  await chat.open();
+  const question = {
+    projectId: PROJECT_ID,
+    agentId: AGENT_ID,
+    sessionId: SESSION_ID,
+    runId: 'run',
+    requestId: 'picker',
+    source: 'native',
+    provider: 'opencode',
+    kind: 'question',
+    state: 'open',
+    revision: 1,
+    readAt: 1,
+    text: 'Choose a label',
+    actions: ['answer', 'keep', 'delegate'],
+    kept: false,
+    parts: [{ text: 'Choose a label', multiSelect: false, options: [] }],
+    choices: [],
+    notice: 'none',
+  };
+  let answered = false;
+  await page.route('**/api/projects/*/questions**', (route) => {
+    if (route.request().method() === 'POST') {
+      const { action, revision } = route.request().postDataJSON();
+      expect(revision).toBe(question.revision);
+      question.revision++;
+      question.kept = action === 'keep';
+      question.actions = ['answer', 'delegate', question.kept ? 'unkeep' : 'keep'];
+      return route.fulfill({ json: question });
+    }
+    const receipt = {
+      ...question,
+      state: 'answered',
+      revision: 4,
+      notice: 'sent',
+      actions: [],
+      result: { responder: 'Operator', text: 'Blue' },
+      operatorAnswer: { reference: 'ABC01234', basis: 'project', at: 1700000000000 },
+    };
+    const older = Array.from({ length: 9 }, (_, i) => ({
+      ...receipt,
+      requestId: 'old-' + i,
+      result: { ...receipt.result, text: 'Older answer ' + (i + 1) },
+      operatorAnswer: { ...receipt.operatorAnswer, at: receipt.operatorAnswer.at - i - 1 },
+    }));
+    return route.fulfill({
+      json: answered ? { items: [], operatorAnswers: [receipt, ...older] } : { items: [question] },
+    });
+  });
+  const card = page.getByLabel('Agent question', { exact: true });
+  const words = card.getByRole('textbox', { name: /own words/ });
+  await words.fill('Draft');
+  await card.getByRole('button', { name: 'Keep this for me' }).press('Enter');
+  const release = card.getByRole('button', { name: 'Use project default' });
+  await expect(release).toBeVisible();
+  await expect(words).toHaveValue('Draft');
+  await release.press('Enter');
+  await expect(card.getByRole('button', { name: 'Keep this for me' })).toBeVisible();
+  await expect(words).toHaveValue('Draft');
+  const reopen = page.getByRole('button', { name: 'Operator answer' });
+  const input = chat.terminal.getByPlaceholder('Type command...');
+  const escape = { sessionId: SESSION_ID, data: '\x1b' };
+  async function checkClosed() {
+    await expect(reopen).toBeVisible();
+    await expect(card).toHaveCount(0);
+    await expect.poll(() => ready.has(SESSION_ID)).toBe(true);
+    await expect(input).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect.poll(() => inputs).toEqual([escape]);
+    inputs.length = 0;
+  }
+  await input.focus();
+  await expect(card).toBeVisible();
+  answered = true;
+  await checkClosed();
+  ready.clear();
+  await page.reload();
+  await page.getByRole('listitem', { name: `Open terminal for ${AGENT_NAME} (online)` }).click();
+  await expect(chat.screen).toBeVisible();
+  await input.focus();
+  await checkClosed();
+
+  await reopen.click();
+  await expect(card.getByText('ABC01234')).toBeVisible();
+  await expect(card.getByText('Access from the project')).toBeVisible();
+  await expect(card.getByText('Blue')).toBeVisible();
+  await card.getByRole('button', { name: 'Next question' }).click();
+  await expect(card.getByText('Older answer 1')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(card).toHaveCount(0);
+  await expect(input).toBeFocused();
+  expect(inputs).toEqual([]);
+  await page.keyboard.press('Escape');
+  await expect.poll(() => inputs).toEqual([escape]);
+  await reopen.click();
+  await expect(card.getByText('Blue')).toBeVisible();
+  await card.getByRole('button', { name: 'Dismiss question' }).click();
+  await expect(card).toHaveCount(0);
+  await reopen.click();
+  await input.click();
+  await expect(card).toHaveCount(0);
+  await expect(input).toBeFocused();
+});
+
+// A failed notification is actionable and must surface even when the list includes history.
+test('a failed user delivery opens ahead of an operator receipt', async ({ page }) => {
+  await installRoutes(page);
+  await new ChatTerminalPage(page).open();
+  const question = {
+    projectId: PROJECT_ID,
+    agentId: AGENT_ID,
+    sessionId: SESSION_ID,
+    runId: 'run',
+    requestId: 'current',
+    source: 'agent',
+    state: 'open',
+    revision: 1,
+    readAt: 1,
+    text: 'Choose a label',
+    actions: ['answer'],
+    choices: [{ id: 'one', label: 'Pick blue' }],
+    notice: 'none',
+    escalation: 'none',
+  };
+  const receipt = {
+    ...question,
+    requestId: 'previous',
+    state: 'answered',
+    notice: 'sent',
+    actions: [],
+    result: { responder: 'Operator', text: 'Previous answer' },
+    operatorAnswer: { basis: 'question', at: 1700000000000 },
+  };
+  let actionKey: string | undefined;
+  await page.route('**/api/projects/*/questions**', (route) => {
+    const request = route.request();
+    if (request.method() === 'POST') actionKey = request.postDataJSON().actionKey;
+    if (new URL(request.url()).pathname.endsWith('/questions')) {
+      return route.fulfill({
+        json: { items: actionKey ? [] : [question], operatorAnswers: [receipt] },
+      });
+    }
+    return route.fulfill({
+      json: {
+        ...question,
+        state: 'answered',
+        revision: 2,
+        notice: 'failed',
+        actions: ['retryNotice'],
+        result: { responder: 'User', choiceId: 'one', text: 'Pick blue', actionKey },
+      },
+    });
+  });
+  const card = page.getByLabel('Agent question', { exact: true });
+  await card.getByRole('button', { name: 'Pick blue' }).click();
+  await expect(card.getByRole('button', { name: 'Retry notification' })).toBeVisible();
+  await expect(card.getByText('Previous answer')).toHaveCount(0);
+  await card.getByRole('button', { name: 'Dismiss question' }).click();
+  await expect(card).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Operator answer' })).toBeVisible();
+});
+
+// A browser verifies sticky positioning and native keyboard input over xterm.
+test('a narrow Claude card keeps Send visible while all four parts scroll', async ({ page }) => {
+  const { inputs } = await installRoutes(page);
+  const parts = ['First', 'Second', 'Third', 'Fourth'].map((header) => ({
+    header,
+    text: header + ' question?',
+    multiSelect: false,
+    options: [{ id: 'a', label: 'Pick ' + header, description: 'Long explanation '.repeat(30) }],
+  }));
+  await page.setViewportSize(NARROW);
+  await new ChatTerminalPage(page).open();
+  await page.route('**/api/projects/*/questions*', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            projectId: PROJECT_ID,
+            agentId: AGENT_ID,
+            sessionId: SESSION_ID,
+            runId: 'run',
+            requestId: 'picker',
+            source: 'native',
+            provider: 'claude',
+            kind: 'question',
+            state: 'open',
+            revision: 1,
+            readAt: 1,
+            text: 'Questions',
+            actions: ['answer', 'delegate'],
+            parts,
+            choices: [],
+            notice: 'none',
+          },
+        ],
+      },
+    }),
+  );
+  const card = page.getByLabel('Agent question', { exact: true });
+  await card.evaluate((element) => {
+    element.style.width = '270px';
+  });
+  const send = card.getByRole('button', { name: 'Send answer' });
+  await expect(send).toBeDisabled();
+  await expect(send).toBeInViewport({ ratio: 1 });
+  for (const { header } of parts) {
+    const option = card.getByRole('radio', { name: new RegExp('Pick ' + header) });
+    await option.focus();
+    await expect(option).toBeInViewport({ ratio: 1 });
+    await option.press('Space');
+    await expect(option).toBeChecked();
+    await expect(send).toBeInViewport({ ratio: 1 });
+  }
+  const last = card.getByRole('textbox').last();
+  await last.focus();
+  await last.pressSequentially('Other');
+  await expect(last).toHaveValue('Other');
+  await card.getByRole('button', { name: 'Answer in terminal' }).scrollIntoViewIfNeeded();
+  await expect(send).toBeInViewport({ ratio: 1 });
+  await expect(send).toBeEnabled();
+  expect(await card.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  expect(inputs).toEqual([]);
+});
+
 test('the inline terminal and its controls fit when the Chat viewport narrows', async ({
   page,
 }) => {
@@ -885,4 +1265,129 @@ test('the inline terminal and its controls fit when the Chat viewport narrows', 
     type: 'Terminal geometry',
     description: `${wideGrid.cols}×${wideGrid.rows} wide, ${narrowGrid.cols}×${narrowGrid.rows} narrow, resize count ${resizeCount}`,
   });
+});
+
+interface SentInput {
+  kind?: string;
+  requestId: string;
+  data: string;
+}
+
+async function openForm(page: Page) {
+  const socket = await installRoutes(page);
+  await page.route(/\/api\/tracks\?/, (route) => route.fulfill({ json: { items: [], total: 0 } }));
+  await page.setViewportSize(WIDE);
+  await page.goto('/chat');
+  await expect.poll(() => socket.ready.has(SESSION_ID)).toBe(true);
+  const terminal = page.getByRole('region', { name: `Inline terminal for ${AGENT_NAME}` });
+  const box = terminal.locator('form textarea');
+  const button = terminal.locator('form button[type=submit]');
+  await box.click();
+  await expect(box).toBeFocused();
+  const sent = () => socket.inputs as SentInput[];
+  const messages = () => sent().filter((input) => input.kind === 'form-text');
+  const answer = (code: 'OK' | 'DELIVERY_ERROR') =>
+    socket.acks.at(-1)!({ ok: code === 'OK', code, requestId: messages().at(-1)!.requestId });
+  // The text must still be in the box while DevChain has not answered.
+  const submit = async (text: string) => {
+    await page.keyboard.type(text);
+    await page.keyboard.press('Enter');
+    await expect.poll(() => sent().length).toBeGreaterThan(0);
+    await expect(box).toHaveValue(text);
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]).toMatchObject({ kind: 'form-text', data: text });
+  };
+  return { terminal, box, button, sent, messages, answer, submit };
+}
+
+test('focus, caret and later typing survive a confirmed send', async ({ page }) => {
+  const { box, button, sent, answer, submit } = await openForm(page);
+  await submit('first message');
+  await expect(button).toHaveText('Sending…');
+  await expect(box).toBeFocused();
+  await page.keyboard.type(' and more');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('Enter');
+  // Nothing on the page shows that a key sends nothing, so give a second send time to arrive.
+  await page.waitForTimeout(150);
+  expect(sent()).toHaveLength(1);
+
+  answer('OK');
+  await expect(box).toHaveValue(' and more');
+  await expect(box).toBeFocused();
+  await page.keyboard.type('X');
+  await expect(box).toHaveValue(' and moXre');
+});
+
+test('after a failed send, only a new Enter on "Send again" sends the message', async ({
+  page,
+}) => {
+  const { terminal, box, button, sent, answer, submit } = await openForm(page);
+  await submit('deploy it');
+  answer('DELIVERY_ERROR');
+  await expect(terminal.getByRole('alert')).toContainText('Could not confirm this message');
+  await expect(page.getByText('Could not confirm', { exact: true })).toBeVisible();
+  // Neither the line nor the toast takes the focus.
+  await expect(box).toBeFocused();
+  await expect(box).toHaveValue('deploy it');
+  await expect(button).toHaveText('Send again');
+
+  await page.keyboard.down('Enter');
+  await expect(button).toBeFocused();
+  // More `down` calls of a held key are its auto-repeat.
+  for (let i = 0; i < 5; i++) await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await page.waitForTimeout(150);
+  expect(sent()).toHaveLength(1);
+  await expect(button).toBeFocused();
+
+  await page.keyboard.press('Enter');
+  await expect.poll(() => sent().length).toBe(2);
+  expect(sent()[1].requestId).not.toBe(sent()[0].requestId);
+  await expect(box).toBeFocused();
+  answer('OK');
+  await expect(box).toHaveValue('');
+  await expect(box).toBeFocused();
+  await expect(terminal.getByRole('alert')).toHaveCount(0);
+});
+
+test('"Inspect terminal" focuses the terminal and sends nothing', async ({ page }) => {
+  const { terminal, box, button, sent, messages, answer, submit } = await openForm(page);
+  await submit('look first');
+  answer('DELIVERY_ERROR');
+  await expect(button).toHaveText('Send again');
+
+  await page.keyboard.press('Shift+Tab');
+  await expect(terminal.getByRole('button', { name: 'Inspect terminal' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(terminal.locator('.xterm-helper-textarea')).toBeFocused();
+  await page.waitForTimeout(150);
+  expect(sent()).toHaveLength(1);
+  await expect(box).toHaveValue('look first');
+
+  await box.click();
+  await page.keyboard.press('End');
+  await page.keyboard.type('!');
+  await expect(button).toHaveText('Send');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => messages().length).toBe(2);
+  expect(messages()[1].data).toBe('look first!');
+});
+
+test('after a lost answer, the second Enter repeats the same request', async ({ page }) => {
+  // The form waits 19 s for the answer.
+  test.setTimeout(60_000);
+  const { box, button, sent, answer, submit } = await openForm(page);
+  await submit('only once');
+  await expect(button).toHaveText('Send again', { timeout: 30_000 });
+  await expect(box).toBeFocused();
+  await expect(box).toHaveValue('only once');
+
+  await page.keyboard.press('Enter');
+  await expect.poll(() => sent().length).toBe(2);
+  expect(sent()[1].requestId).toBe(sent()[0].requestId);
+  answer('OK');
+  await expect(box).toHaveValue('');
+  await expect(box).toBeFocused();
 });

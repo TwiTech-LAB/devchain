@@ -6,7 +6,7 @@ export const SCOPED_OPERATOR_HEADER = 'x-devchain-scoped-operator';
 interface TrustedOperatorRoute {
   remoteId: string;
   peerId: string;
-  verify(): void;
+  verify(supportsRoutineAnswers: boolean): object;
 }
 
 // Never derive the forwarding marker from a browser header or a request body.

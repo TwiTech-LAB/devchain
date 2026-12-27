@@ -6,6 +6,7 @@ import { AntigravityAdapter } from './antigravity.adapter';
 import { CopilotAdapter } from './copilot.adapter';
 import { DevinAdapter } from './devin.adapter';
 import { UnsupportedProviderError, NotFoundError } from '../../../common/errors/error-types';
+import { isKnownPromptBox } from '../../terminal/services/terminal-io/prompt-box';
 import type { StorageService } from '../../storage/interfaces/storage.interface';
 
 function makeMockStorage(overrides: Partial<Record<string, jest.Mock>> = {}) {
@@ -169,6 +170,15 @@ describe('ProviderAdapterFactory', () => {
       setupChain('codex');
       const result = await factory.getRuntimePromptBehaviorForAgent(AGENT_ID);
       expect(result).toEqual({ inputPromptMarker: '›' });
+    });
+
+    it('gives a marker of a known input box only to Claude Code, Codex and Devin', () => {
+      const known = factory
+        .getSupportedProviders()
+        .filter((name) =>
+          isKnownPromptBox(factory.getAdapter(name).runtimePromptBehavior?.inputPromptMarker),
+        );
+      expect(known.sort()).toEqual(['claude', 'codex', 'devin']);
     });
 
     it('returns no behavior when agent not found', async () => {

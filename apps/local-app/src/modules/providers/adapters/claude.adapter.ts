@@ -14,7 +14,6 @@ import type {
   McpServerEntry,
   LaunchInitialPromptBehavior,
   RuntimePromptBehavior,
-  TerminalOutputBehavior,
   BuildLaunchArgsInput,
 } from './provider-adapter.interface';
 import type {
@@ -138,11 +137,6 @@ export class ClaudeAdapter
     followNote: true,
     inputPromptMarker: '❯',
   };
-
-  // Claude's fullscreen renderer previously needed raw LF handling while
-  // CLAUDE_CODE_NO_FLICKER was forced. With that env removed, normalize LF like
-  // other providers so xterm receives CRLF replay semantics consistently.
-  readonly terminalOutputBehavior: TerminalOutputBehavior = { rawLineEndings: false };
 
   // Claude's fullscreen renderer takes a degraded code path when it detects $TMUX
   // (cell-diff updates without ESC[K cleanup, leaving stale cells that drift into

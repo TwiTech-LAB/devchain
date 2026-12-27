@@ -63,7 +63,7 @@ interface BoardKanbanColumnBase {
   readonly activeParentId: string | null;
   readonly draggedEpic: Epic | null;
   readonly statusOrder: Status[];
-  readonly subEpicCounts: Readonly<Record<string, number>>;
+  readonly subEpicCounts: Readonly<Record<string, number | null>>;
   readonly subEpicStatusCountsByEpicId: Readonly<Record<string, Readonly<Record<string, number>>>>;
   /** Root-Epic estimated-time totals; collapsed rows badge them too. */
   readonly timeTotals?: BoardEpicTimeTotalsMap;
@@ -115,12 +115,13 @@ export interface BoardListContentModel {
   readonly trackNames?: ReadonlyMap<string, string>;
   readonly pageSize: number;
   readonly currentPage: number;
-  readonly subEpicCounts: Readonly<Record<string, number>>;
+  readonly subEpicCounts: Readonly<Record<string, number | null>>;
   changePage(page: number): void;
   changePageSize(pageSize: number): void;
   editEpic(epic: Epic): void;
   deleteEpic(epic: Epic): void;
   deleteEpics(epics: Epic[]): void;
+  readonly confirmingDelete?: readonly Epic[];
   openEpicDetails(epic: Epic): void;
   openBulkEdit(target: Epic | Epic[]): void;
   toggleParentFilter(epic: Epic): void;
@@ -140,6 +141,10 @@ export type BoardContentModel =
   | BoardListContentModel;
 
 export interface BoardCreateDialogModel {
+  readonly projectId?: string;
+  readonly trackId?: string;
+  readonly trackName?: string;
+  readonly error?: string;
   readonly draftId: number | null;
   readonly activeProjectName: string | undefined;
   readonly parentId: string;

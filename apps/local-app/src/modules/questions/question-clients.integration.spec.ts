@@ -45,7 +45,7 @@ it('shares grants, decisions and run lifetime across the three question clients'
     registry.create(ownerSession, 'owner');
     registry.create(sessionId, 'requester');
     const io = jest.mocked(app.get(TerminalIOService));
-    io.sessionExists.mockResolvedValue(true);
+    io.checkSession.mockResolvedValue('alive');
     io.deliver.mockResolvedValue({ confirmed: true, nonce: 'fixture', retryCount: 0 });
     const senderKid = 'synthetic';
     app
@@ -172,7 +172,12 @@ it('shares grants, decisions and run lifetime across the three question clients'
       escalation: 'sent',
       readAt: expect.any(Number),
     });
-    expect((await web(q, escalate)).json()).toEqual(forwarded);
+    // The installed phone keeps its strict controls even when the page replays its action.
+    expect(forwarded.actions).toEqual(['answer', 'delegate']);
+    expect((await web(q, escalate)).json()).toEqual({
+      ...forwarded,
+      actions: [...forwarded.actions, 'keep'],
+    });
     expect(io.deliver.mock.calls.map(([pane]) => pane.name)).toEqual(['owner']);
 
     const respond = (question: LiveQuestion) => ({
@@ -219,7 +224,19 @@ it('shares grants, decisions and run lifetime across the three question clients'
       await mobile('chat.getLiveQuestion', { ...scope, requestId: grant.requestId }),
     ).toMatchObject({ result: { result: { responder: 'Operator', actionKey: body.actionKey } } });
     expect(await list()).toMatchObject({ result: [] });
+    const browserList = async () =>
+      (await app.inject('/api/projects/' + projectId + '/questions')).json();
+    expect(await browserList()).toMatchObject({
+      items: [],
+      operatorAnswers: [
+        {
+          requestId: grant.requestId,
+          operatorAnswer: { basis: 'question', at: expect.any(Number) },
+        },
+      ],
+    });
     registry.dispose(sessionId);
+    expect(await browserList()).toEqual({ items: [] });
     registry.create(sessionId, 'requester');
     expect((await apply(q, phone)).error).toMatchObject({ data: { code: 'not_found' } });
     const replacement = await ask('Constraints?');

@@ -1,10 +1,6 @@
 import { z } from 'zod';
 
-/**
- * Published when a PostToolUse(AskUserQuestion) hook fires — the terminal
- * "answered in the TUI" reconciliation case. The pending entry (if any) is
- * cleared from the store before this is emitted.
- */
+/** Refresh the phone list after a question ends or its waiting hook changes availability. */
 export const claudeHooksAskUserQuestionResolvedEvent = {
   name: 'claude.hooks.ask_user_question.resolved',
   schema: z.object({

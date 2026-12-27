@@ -1,0 +1,1 @@
+CREATE INDEX `work_events_project_actor_run_idx` ON `work_events` (`project_id`,`actor_run_id`);

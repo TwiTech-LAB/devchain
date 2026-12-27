@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { MoreVertical, Pencil, Trash2 } from 'lucide-react';
 import type { ExternalTaskComment } from '@/modules/external-integrations/models/external-provider.models';
 import { Button } from '@/ui/components/ui/button';
@@ -10,9 +10,11 @@ import {
   DialogTitle,
 } from '@/ui/components/ui/dialog';
 import { ExternalRichDocument } from '@/ui/components/board/rich/ExternalRichDocument';
-import type { Content } from '@tiptap/react';
-import { canonicalToTipTapJson, tipTapJsonToCanonical } from '@/ui/lib/rich/tiptap-json';
-import type { useOwnedCommentActions } from '@/ui/hooks/board/useOwnedCommentActions';
+import { canonicalToTipTapJson, editorPlainText } from '@/ui/lib/rich/tiptap-json';
+import type {
+  CommentEditStatus,
+  useOwnedCommentActions,
+} from '@/ui/hooks/board/useOwnedCommentActions';
 import { getAgentInitials } from '@/ui/lib/multiavatar';
 import { Avatar, AvatarFallback } from '@/ui/components/ui/avatar';
 import {
@@ -74,11 +76,12 @@ export function OwnedCommentActions({
   capabilities,
   isOwned,
 }: OwnedCommentActionProps) {
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const editingThis = actions.edit.target === comment.remoteId;
   const deletingThis = actions.delete.target === comment.remoteId;
 
   if (editingThis) {
-    return <CommentEditSurface comment={comment} actions={actions} />;
+    return <CommentEditSurface actions={actions} />;
   }
 
   const canEdit = capabilities.richEdit && isOwned && comment.rich?.supported === true;
@@ -105,7 +108,14 @@ export function OwnedCommentActions({
         <DropdownMenuContent align="end">
           {canEdit ? (
             <DropdownMenuItem
-              onSelect={() => actions.edit.start(comment)}
+              onSelect={() => {
+                // Only one comment is edited at a time: this start drops the other draft.
+                if (actions.edit.draft !== null) {
+                  setConfirmDiscard(true);
+                  return;
+                }
+                actions.edit.start(comment);
+              }}
               disabled={actions.edit.pending}
             >
               <Pencil className="mr-2 h-4 w-4" aria-hidden="true" />
@@ -125,53 +135,37 @@ export function OwnedCommentActions({
           ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
+      <DiscardDraftDialog
+        open={confirmDiscard}
+        onOpenChange={setConfirmDiscard}
+        onDiscard={() => actions.edit.start(comment)}
+      />
       {deletingThis ? <DeleteConfirmation comment={comment} actions={actions} /> : null}
     </>
   );
 }
 
-function CommentEditSurface({
-  comment,
-  actions,
-}: {
-  comment: ExternalTaskComment;
-  actions: OwnedActions;
-}) {
+function CommentEditSurface({ actions }: { actions: OwnedActions }) {
   const { state, draft } = actions.edit;
   const [confirmCancel, setConfirmCancel] = useState(false);
-  const draftTextRef = useRef('');
-
-  useEffect(() => {
-    if (draft !== null) {
-      const canonical = tipTapJsonToCanonical(draft.document);
-      if (canonical !== null) {
-        draftTextRef.current = plainTextOf(canonical);
-      }
-    }
-  }, [draft]);
-
   const dirty = draft !== null;
-  const seed: Content =
-    draft !== null
-      ? (draft.document as Content)
-      : (canonicalToTipTapJson(
-          comment.rich?.supported ? comment.rich.document : { version: 1, blocks: [] },
-        ) as Content);
+  const seed =
+    draft?.content ?? (state.baseline !== null ? canonicalToTipTapJson(state.baseline) : null);
 
   return (
     <div className="space-y-2 rounded-md border p-3" role="region" aria-label="Edit comment">
-      <Suspense
-        fallback={
-          <div className="min-h-[6rem] animate-pulse rounded-md bg-muted/30" aria-hidden="true" />
-        }
-      >
-        <ExternalRichEditor
-          key={state.session?.sessionId ?? 'comment-session'}
-          initialDocument={seed}
-          onChange={(document) => actions.edit.setDraft({ document })}
-          ariaLabel="Edit comment"
-        />
-      </Suspense>
+      {state.session !== null && seed !== null ? (
+        <Suspense fallback={<EditorPlaceholder />}>
+          <ExternalRichEditor
+            key={state.session.sessionId}
+            initialDocument={seed}
+            onChange={actions.edit.setDraft}
+            ariaLabel="Edit comment"
+          />
+        </Suspense>
+      ) : state.status === 'opening' ? (
+        <EditorPlaceholder />
+      ) : null}
 
       <div className="flex flex-wrap items-center gap-2">
         <Button
@@ -193,90 +187,115 @@ function CommentEditSurface({
           type="button"
           size="sm"
           onClick={actions.edit.submit}
-          disabled={
-            actions.edit.pending ||
-            !dirty ||
-            state.status === 'saving' ||
-            state.status === 'refresh_required'
-          }
+          disabled={actions.edit.pending || !dirty || state.status !== 'editing'}
         >
           {state.status === 'saving' ? 'Saving…' : 'Save'}
         </Button>
 
+        {state.status === 'unknown' || state.status === 'unverified' ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={actions.edit.verify}
+            disabled={actions.edit.pending}
+          >
+            Verify
+          </Button>
+        ) : null}
         {state.status === 'unknown' ? (
-          <>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={actions.edit.verify}
-              disabled={actions.edit.pending}
-            >
-              Verify
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={actions.edit.retrySamePayload}
-              disabled={actions.edit.pending}
-            >
-              Retry same content
-            </Button>
-          </>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={actions.edit.retrySamePayload}
+            disabled={actions.edit.pending}
+          >
+            Retry same content
+          </Button>
         ) : null}
 
         <p role="status" className="text-xs text-muted-foreground">
-          {editStatusMessage(state.status, state.error)}
+          {state.message ?? editStatusMessage(state.status)}
         </p>
       </div>
 
-      {state.status === 'unknown' || state.status === 'refresh_required' ? (
+      {draft !== null && DRAFT_AT_RISK.has(state.status) ? (
         <Button
           type="button"
           size="sm"
           variant="outline"
           onClick={() => {
-            void navigator.clipboard?.writeText(draftTextRef.current).catch(() => undefined);
+            void navigator.clipboard
+              ?.writeText(editorPlainText(draft.content))
+              .catch(() => undefined);
           }}
         >
           Copy my draft
         </Button>
       ) : null}
 
-      <Dialog open={confirmCancel} onOpenChange={setConfirmCancel}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>Discard your comment changes?</DialogTitle>
-            <DialogDescription>
-              The comment has unsaved edits. Nothing is sent to the provider unless you save.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" size="sm" onClick={() => setConfirmCancel(false)}>
-              Keep editing
-            </Button>
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => {
-                setConfirmCancel(false);
-                actions.edit.close();
-              }}
-            >
-              Discard changes
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <DiscardDraftDialog
+        open={confirmCancel}
+        onOpenChange={setConfirmCancel}
+        onDiscard={actions.edit.close}
+      />
     </div>
   );
 }
 
-function editStatusMessage(status: string, error: string | null): string {
-  if (error !== null) {
-    return error;
-  }
+function DiscardDraftDialog({
+  open,
+  onOpenChange,
+  onDiscard,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onDiscard: () => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Discard your comment changes?</DialogTitle>
+          <DialogDescription>
+            The comment has unsaved edits. Nothing is sent to the provider unless you save.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+            Keep editing
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            onClick={() => {
+              onOpenChange(false);
+              onDiscard();
+            }}
+          >
+            Discard changes
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** This session may never save the draft, so the user needs a way to keep it. */
+const DRAFT_AT_RISK: ReadonlySet<CommentEditStatus> = new Set([
+  'unknown',
+  'unverified',
+  'diverged',
+  'expired',
+  'gone',
+]);
+
+function EditorPlaceholder() {
+  return <div className="min-h-[6rem] animate-pulse rounded-md bg-muted/30" aria-hidden="true" />;
+}
+
+function editStatusMessage(status: CommentEditStatus): string {
   switch (status) {
     case 'opening':
       return 'Opening…';
@@ -284,10 +303,6 @@ function editStatusMessage(status: string, error: string | null): string {
       return 'Saving…';
     case 'saved':
       return 'Saved.';
-    case 'unknown':
-      return 'The save result could not be confirmed. Verify or retry the same content.';
-    case 'refresh_required':
-      return 'The comment list changed. Refresh the comments and try again.';
     default:
       return '';
   }
@@ -350,40 +365,6 @@ function DeleteConfirmation({
       </DialogContent>
     </Dialog>
   );
-}
-
-function plainTextOf(document: unknown): string {
-  const blocks = (document as { blocks: Array<Record<string, unknown>> }).blocks;
-  const inline = (runs: unknown): string =>
-    Array.isArray(runs)
-      ? runs
-          .map((run) =>
-            typeof run === 'object' && run !== null && 'text' in run
-              ? String((run as Record<string, unknown>).text ?? '')
-              : '',
-          )
-          .join('')
-      : '';
-  return blocks
-    .map((block) => {
-      switch (block.type) {
-        case 'paragraph':
-          return inline(block.content);
-        case 'heading':
-          return inline(block.content);
-        case 'bulletList':
-          return (Array.isArray(block.items) ? block.items : [])
-            .map((item) => `- ${inline(item)}`)
-            .join('\n');
-        case 'blockquote':
-          return (Array.isArray(block.paragraphs) ? block.paragraphs : [])
-            .map((paragraph) => `> ${inline(paragraph)}`)
-            .join('\n');
-        default:
-          return '';
-      }
-    })
-    .join('\n');
 }
 
 /**
@@ -472,7 +453,7 @@ export function OwnedCommentItem({
           </div>
         </div>
         <CommentBody comment={comment} />
-        {editingThis ? <CommentEditSurface comment={comment} actions={actions} /> : null}
+        {editingThis ? <CommentEditSurface actions={actions} /> : null}
       </div>
     </li>
   );

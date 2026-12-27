@@ -1,3 +1,4 @@
+import { SessionUsageCoordinator } from '../../session-usage/session-usage-coordinator';
 import { Injectable, Inject, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ExportSchema, type ExportData, type ManifestData } from '@devchain/shared';
@@ -95,6 +96,7 @@ import {
 } from '../events/project-workspace-changed.events';
 import { EventsService } from '../../events/services/events.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 const logger = createLogger('ProjectsService');
 
@@ -173,6 +175,7 @@ export class ProjectsService {
     private readonly gate: ProjectWriteGate,
     private readonly worktrees: WorktreesService,
     private readonly sessionRemoval: SessionRemovalService,
+    private readonly journal: ProjectChangeJournal,
     @Optional() private readonly eventEmitter?: EventEmitter2,
     @Optional()
     private readonly templatePipeline?: TemplatePipeline,
@@ -183,6 +186,7 @@ export class ProjectsService {
     @Inject(SNAPSHOT_PROMPT_WRITER)
     private readonly snapshotPromptWriter?: SnapshotPromptWriter,
     @Optional() private readonly eventsService?: EventsService,
+    @Optional() private readonly usage?: SessionUsageCoordinator,
   ) {}
 
   private get presetDeps() {
@@ -303,6 +307,7 @@ export class ProjectsService {
       }
     }
     return importProjectWithHelper(input, {
+      usage: this.usage,
       storage: this.storage,
       snapshotPromptWriter: this.snapshotPromptWriter,
       settings: this.settings,
@@ -315,15 +320,12 @@ export class ProjectsService {
         this.computeFamilyAlternatives(templateProfiles, templateAgents, selectedProviderNames),
       getImportErrorMessage,
       teamsService: this.teamsService,
+      journal: this.journal,
       scheduledEpicsRefresh: this.scheduledEpicRunnerRefresh,
       computeNextRunAt: getNextRunAt,
       eventsService: this.eventsService,
       provisionProject: (projectId) => this.provisioning.provisionProject(projectId),
     });
-  }
-
-  hasTracks(projectId: string): boolean {
-    return this.storage.listTracksSync(projectId).length > 0;
   }
 
   async updateProject(

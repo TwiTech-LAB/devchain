@@ -5,6 +5,7 @@ import { SettingsService } from '../../settings/services/settings.service';
 import { STORAGE_SERVICE, type StorageService } from '../../storage/interfaces/storage.interface';
 import type { Project, RemoteProjectBinding } from '../../storage/models/domain.models';
 import { ProjectRegistryImportService } from '../services/project-registry-import.service';
+import { ProjectChangesWaitService } from '../services/project-changes-wait.service';
 import { ProjectProgressService } from '../services/project-progress.service';
 import { ProjectTemplateUpgradeService } from '../services/project-template-upgrade.service';
 import { NotFoundException } from '@nestjs/common';
@@ -124,6 +125,7 @@ describe('ProjectsController', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         { provide: ProjectProgressService, useValue: {} },
+        { provide: ProjectChangesWaitService, useValue: {} },
         {
           provide: STORAGE_SERVICE,
           useValue: storage,

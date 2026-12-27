@@ -1,4 +1,5 @@
 import React from 'react';
+import { HOLD_REASON_LABELS } from '@/ui/hooks/chat/useMessagePools';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { AgentRow } from './AgentRow';
 import type { AgentOrGuest } from '@/ui/hooks/useChatQueries';
@@ -390,6 +391,22 @@ describe('AgentRow', () => {
       );
       expect(row).toBeInTheDocument();
       expect(screen.getByText('2 waiting')).toBeInTheDocument();
+    });
+
+    it.each([
+      ['operator_input', "Text or a menu may be open in the agent's prompt"],
+      ['provider_prompt', 'The agent waits for an answer in the terminal'],
+      ['unsent_text', 'Unsent text may still be in the input box'],
+      ['terminal_menu', 'A menu may be open in the terminal'],
+    ] as const)('names the open prompt instead of typing for the reason %s', (reason, label) => {
+      renderAgentRow({
+        humanHeldMessageCount: 1,
+        holdReasonLabel: HOLD_REASON_LABELS[reason],
+      });
+
+      expect(
+        screen.getByLabelText(`Open terminal for Alpha (online), 1 message waiting. ${label}`),
+      ).toBeInTheDocument();
     });
 
     it('opens the release confirmation action without selecting the agent row', () => {

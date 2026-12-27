@@ -18,7 +18,7 @@ jest.mock('../../../common/logging/logger', () => ({
 
 // Must import parser after mock is set up (jest.mock is hoisted but this makes intent clear)
 /* eslint-disable @typescript-eslint/no-require-imports */
-const { parseCodexJsonl } =
+const { parseCodexJsonl, extractCodexUsage, codexUsageAfter, readTokenSnapshotBeforeOffset } =
   require('./codex-jsonl.parser') as typeof import('./codex-jsonl.parser');
 /* eslint-enable @typescript-eslint/no-require-imports */
 
@@ -171,7 +171,7 @@ function shellCall(callId: string, command: string[], ts = '2026-02-24T10:00:06.
  * In real Codex format, input_tokens INCLUDES cached_input_tokens.
  * @param input - total input tokens (includes cached)
  * @param cached - cached input tokens (subset of input)
- * @param output - output tokens (excluding reasoning)
+ * @param output - output tokens (including reasoning)
  */
 function tokenCount(
   input: number,
@@ -252,6 +252,241 @@ function contextCompacted(ts = '2026-02-24T10:01:00.000Z'): object {
 // ---------------------------------------------------------------------------
 
 describe('CodexJsonlParser', () => {
+  // Only raw rollout lines retain both the request records and cumulative counters.
+  const jsonl = (lines: object[]) => lines.map((line) => JSON.stringify(line)).join('\n');
+  const usage = {
+    input_tokens: 1518700,
+    cached_input_tokens: 1431102,
+    output_tokens: 6543,
+    reasoning_output_tokens: 402,
+    total_tokens: 1525243,
+  };
+  const record = {
+    type: 'token_usage_record',
+    payload: { response_id: 'one', model: 'actual', usage },
+  };
+  const counter = {
+    type: 'event_msg',
+    payload: { type: 'token_count', info: { total_token_usage: usage } },
+  };
+
+  it('counts a late counter once and reconciles request records against the endpoint', async () => {
+    const before = [turnContext('selected'), record];
+    const file = tmpFile(before);
+    const first = await parseCodexJsonl(file);
+    expect(first.metrics.totalTokens).toBe(0);
+    fs.appendFileSync(file, jsonl([counter]) + '\n');
+    const second = await parseCodexJsonl(file, {
+      byteOffset: first.bytesRead,
+      baseline: first.endTokenSnapshot,
+    });
+    const full = await parseCodexJsonl(file);
+    const totals = { inputTokens: 87598, cacheReadTokens: 1431102, outputTokens: 6543 };
+    expect(full.metrics).toMatchObject({ ...totals, totalTokens: 1525243 });
+    expect(second.metrics.totalTokens).toBe(full.metrics.totalTokens);
+    expect(await readTokenSnapshotBeforeOffset(file, full.bytesRead)).toMatchObject(totals);
+    expect(extractCodexUsage(jsonl([...before, record, counter]))).toMatchObject({
+      ok: true,
+      limitations: [],
+      models: [
+        {
+          model: 'actual',
+          evidence: 'request',
+          input: 87598,
+          cacheRead: 1431102,
+          output: 6543,
+          requestCount: 1,
+        },
+      ],
+    });
+  });
+
+  it('uses only turn contexts for a mix of recorded and unrecorded responses', () => {
+    const before = [turnContext('selected'), record];
+    expect(
+      extractCodexUsage(
+        jsonl([...before, counter, turnContext('next'), tokenCount(1518710, 1431102, 6545)]),
+      ).models,
+    ).toMatchObject([
+      { model: 'selected', evidence: 'turn_context', input: 87598, output: 6543 },
+      { model: 'next', evidence: 'turn_context', input: 10, output: 2 },
+    ]);
+  });
+
+  it('keeps earlier intervals through a reset and resumes from the reset endpoint', async () => {
+    const lines = [
+      turnContext('A'),
+      tokenCount(100, 20, 10),
+      turnContext('B'),
+      tokenCount(8, 3, 2),
+      tokenCount(18, 6, 6),
+    ];
+    const file = tmpFile(lines);
+    const result = extractCodexUsage(jsonl(lines));
+    expect(result).toMatchObject({
+      limitations: ['codex_interval_unallocated'],
+      models: [
+        { model: 'A', input: 80, cacheRead: 20, output: 10 },
+        { model: '', evidence: 'none', input: 5, cacheRead: 3, output: 2 },
+        { model: 'B', input: 7, cacheRead: 3, output: 4 },
+      ],
+    });
+    expect(extractCodexUsage(jsonl(lines))).toEqual(result);
+    const full = await parseCodexJsonl(file);
+    expect(full.metrics.totalTokens).toBe(134);
+    const prefix = await parseCodexJsonl(file, {
+      endByteOffset: Buffer.byteLength(jsonl(lines.slice(0, 2)) + '\n'),
+    });
+    const tail = await parseCodexJsonl(file, {
+      byteOffset: prefix.bytesRead,
+      baseline: prefix.endTokenSnapshot,
+    });
+    expect(prefix.metrics.totalTokens + tail.metrics.totalTokens).toBe(full.metrics.totalTokens);
+  });
+
+  it('flags mismatched counters and ambiguous contexts without adjusting output', () => {
+    const bad = { ...usage, total_tokens: 1 };
+    const lines = [
+      turnContext('A'),
+      turnContext('B'),
+      { type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: bad } } },
+    ];
+    const result = extractCodexUsage(jsonl(lines));
+    expect(result.models).toMatchObject([{ model: '', evidence: 'none', output: 6543 }]);
+    expect(result.limitations).toEqual(
+      expect.arrayContaining(['codex_total_mismatch', 'codex_interval_unallocated']),
+    );
+  });
+
+  it('pins the first identity and accumulates unique child links across offset reads', async () => {
+    const link = (id: string) => ({
+      type: 'event_msg',
+      payload: { type: 'item_completed', item: { agent_thread_id: id } },
+    });
+    const file = tmpFile([sessionMeta('root'), link('one')]);
+    const first = await parseCodexJsonl(file);
+    fs.appendFileSync(file, jsonl([sessionMeta('ancestor'), link('one'), link('two')]) + '\n');
+    for (const opts of [
+      {},
+      { byteOffset: first.bytesRead },
+      { byteOffset: first.bytesRead, baseline: first.endTokenSnapshot },
+    ]) {
+      const result = await parseCodexJsonl(file, opts);
+      expect(result.sessionId).toBe('root');
+      expect(result.endTokenSnapshot.childThreadIds).toEqual(['one', 'two']);
+    }
+  });
+
+  it.each([{ history_base: 1 }, { forked_from_id: 'ancestor' }])(
+    'leaves a fork’s first unanchored counter unallocated for %j',
+    (payload) => {
+      expect(
+        extractCodexUsage(
+          jsonl([{ type: 'session_meta', payload }, sessionMeta(), turnContext(), counter]),
+        ).models[0].model,
+      ).toBe('');
+    },
+  );
+
+  // The summary keeps the readable endpoint; a usage read that skipped the torn counter would undercount.
+  it.each([
+    ['without a line end', ''],
+    ['with a line end', '\n'],
+  ])(
+    'summarizes a rollout whose last counter is torn %s and fails its usage read',
+    async (_name, end) => {
+      const last = JSON.stringify(tokenCount(100, 0, 10));
+      const complete = jsonl([turnContext('A'), tokenCount(40, 0, 4)]) + '\n';
+      const raw = complete + last.slice(0, last.length / 2) + end;
+      const file = path.join(makeTempDir('codex-parser-'), 'rollout-test.jsonl');
+      fs.writeFileSync(file, raw);
+      const result = await parseCodexJsonl(file);
+      expect(result.metrics).toMatchObject({ inputTokens: 40, outputTokens: 4 });
+      expect(extractCodexUsage(raw)).toMatchObject({ ok: false, models: [] });
+      expect(extractCodexUsage(complete)).toMatchObject({ ok: true, models: [{ input: 40 }] });
+    },
+  );
+
+  it('holds a response without a cumulative endpoint until its counter arrives', () => {
+    expect(extractCodexUsage(jsonl([record]))).toMatchObject({ ok: false, models: [] });
+  });
+
+  // The suffix rule is pure; raw rollout lines are the cheapest input that builds its steps.
+  describe('codexUsageAfter', () => {
+    const response = (id: string) => ({
+      type: 'response_item',
+      payload: { type: 'message', role: 'assistant', response_id: id, content: [] },
+    });
+    const request = (id: string, model: string, input: number, output: number) => ({
+      type: 'token_usage_record',
+      payload: { response_id: id, model, usage: { input_tokens: input, output_tokens: output } },
+    });
+    const position = (input: number, output: number) => ({
+      input,
+      output,
+      cacheRead: 0,
+      cacheWrite: 0,
+    });
+    const after = (lines: object[], at: ReturnType<typeof position> | null) =>
+      codexUsageAfter(extractCodexUsage(jsonl(lines)).continuity, at);
+    const reconciled = [
+      turnContext('S'),
+      response('a'),
+      request('a', 'A', 100, 10),
+      tokenCount(100, 0, 10),
+    ];
+
+    it('starts at the first matching point, so a later reset at that sum stays in the suffix', () => {
+      const lines = [
+        ...reconciled,
+        tokenCount(0, 0, 0),
+        response('b'),
+        request('b', 'B', 20, 2),
+        tokenCount(20, 0, 2),
+      ];
+      expect(after(lines, position(100, 10))).toMatchObject({
+        unallocated: true,
+        models: [
+          { model: '', evidence: 'none', input: 0, output: 0 },
+          { model: 'S', evidence: 'turn_context', input: 20, output: 2, requestCount: null },
+        ],
+      });
+    });
+
+    it('leaves records after the last counter pending', () => {
+      const lines = [...reconciled, response('b'), request('b', 'B', 20, 2)];
+      expect(extractCodexUsage(jsonl(lines)).models).toMatchObject([
+        { model: 'S', evidence: 'turn_context' },
+      ]);
+      expect(after(lines, null)).toEqual({
+        unallocated: false,
+        models: [expect.objectContaining({ model: 'A', evidence: 'request', requestCount: 1 })],
+      });
+      expect(after([...lines, tokenCount(120, 0, 12)], position(100, 10))).toEqual({
+        unallocated: false,
+        models: [expect.objectContaining({ model: 'B', input: 20, output: 2, requestCount: 1 })],
+      });
+    });
+
+    it('uses the interval rows when a record in the suffix is incomplete', () => {
+      const incomplete = {
+        type: 'token_usage_record',
+        payload: { model: 'A', usage: { input_tokens: 0, output_tokens: 0 } },
+      };
+      const lines = [turnContext('S'), response('a'), request('a', 'A', 100, 10), incomplete];
+      expect(after([...lines, tokenCount(100, 0, 10)], null)).toMatchObject({
+        unallocated: false,
+        models: [{ model: 'S', evidence: 'turn_context', input: 100, requestCount: null }],
+      });
+    });
+
+    it('finds no suffix when no point has the running sum of the position', () => {
+      const lines = [turnContext('S'), tokenCount(70, 0, 7), tokenCount(130, 0, 13)];
+      expect(after(lines, position(100, 10))).toBeNull();
+      expect(after(lines, position(130, 13))).toEqual({ models: [], unallocated: false });
+    });
+  });
+
   // The parser sees the original event types, before summaries and calls are folded.
   it.each([
     ['public heading', reasoning('**Checking    the build**'), 'Checking the build'],

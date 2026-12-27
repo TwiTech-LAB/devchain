@@ -2455,6 +2455,7 @@ describe('ChatPage Sessions modal', () => {
   let liveId: string;
   let history: SessionTreeNode[];
   let availability: SavePointAvailability;
+  let currentProvider: string;
   let activity: 'idle' | 'busy';
   let requests: Array<{ path: string; body: unknown }>;
   let cursors: Array<string | null>;
@@ -2463,6 +2464,7 @@ describe('ChatPage Sessions modal', () => {
   beforeEach(() => {
     liveId = firstLiveId;
     availability = { available: true };
+    currentProvider = 'claude';
     activity = 'idle';
     requests = [];
     cursors = [];
@@ -2498,8 +2500,23 @@ describe('ChatPage Sessions modal', () => {
       const makeResponse = (data: unknown) => ({ ok: true, json: async () => data }) as Response;
       if (path === '/api/agents')
         return makeResponse({
-          items: [{ id: agentId, name: 'Alpha', projectId, profileId: 'p1' }],
+          items: [
+            {
+              id: agentId,
+              name: 'Alpha',
+              projectId,
+              profileId: 'p1',
+              providerConfigId: `config-${currentProvider}`,
+              providerConfig: {
+                id: `config-${currentProvider}`,
+                name: currentProvider,
+                providerId: currentProvider,
+                providerName: currentProvider,
+              },
+            },
+          ],
         });
+      if (path.endsWith('/provider-configs')) return makeResponse([]);
       if (path === '/api/sessions/agents/presence')
         return makeResponse({
           [agentId]: {
@@ -2870,23 +2887,29 @@ describe('ChatPage Sessions modal', () => {
     },
   );
 
-  it('hides all save-point mutation controls for a team member', async () => {
-    availability = { available: false, reason: 'TEAM_MEMBER' };
-    renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
-    await screen.findByRole('button', { name: 'Switch session, current session Current session' });
-    expect(screen.queryByRole('button', { name: 'Save point' })).toBeNull();
-    expect(screen.queryByRole('button', { name: saveCount })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Fork' })).toBeNull();
+  it.each(['claude', 'codex'])(
+    'hides all save-point mutation controls for a team member on %s',
+    async (provider) => {
+      currentProvider = provider;
+      availability = { available: false, reason: 'TEAM_MEMBER' };
+      renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
+      await screen.findByRole('button', {
+        name: 'Switch session, current session Current session',
+      });
+      expect(screen.queryByRole('button', { name: 'Save point' })).toBeNull();
+      expect(screen.queryByRole('button', { name: saveCount })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Fork' })).toBeNull();
 
-    const sessions = await openSwitcher();
-    expect(await sessionRow(sessions, 'Current session')).toBeVisible();
-    expect(within(sessions).queryByRole('button', { name: saveCount })).toBeNull();
-    expect(
-      within(await sessionRow(sessions, 'Original session')).queryByRole('button', {
-        name: 'Fork',
-      }),
-    ).toBeNull();
-  });
+      const sessions = await openSwitcher();
+      expect(await sessionRow(sessions, 'Current session')).toBeVisible();
+      expect(within(sessions).queryByRole('button', { name: saveCount })).toBeNull();
+      expect(
+        within(await sessionRow(sessions, 'Original session')).queryByRole('button', {
+          name: 'Fork',
+        }),
+      ).toBeNull();
+    },
+  );
 
   // The page combines presence with the tree response, which can report a stale status.
   it.each(['running', 'stopped'] as const)(
@@ -3244,34 +3267,69 @@ describe('ChatPage Sessions modal', () => {
   });
 
   it.each([
-    { unsupported: true, reason: 'Save points are not available for this provider yet.' },
-    { unsupported: false, reason: 'Wait until the agent completes its turn.' },
+    {
+      unavailable: 'PROVIDER_UNSUPPORTED' as const,
+      reason: 'Save points are not available for this provider yet.',
+    },
+    {
+      unavailable: 'TRACK_CHECKOUT_MISSING' as const,
+      reason: 'The track checkout is missing.',
+    },
+    {
+      unavailable: 'TRACK_CHECKOUT_MISSING' as const,
+      switched: true,
+      reason: 'The track checkout is missing.',
+    },
+    { switched: true, pendingPath: '/restart', reason: 'Wait until the current action completes.' },
+    { switched: true, reason: 'Wait until the agent completes its turn.' },
+    { reason: 'Wait until the agent completes its turn.' },
+    { pendingPath: '/restart', reason: 'Wait until the current action completes.' },
+    {
+      action: 'Fork',
+      unavailable: 'TRACK_NOT_ACTIVE' as const,
+      reason: 'The track is not active.',
+    },
     { action: 'Fork', reason: 'Wait until the agent completes its turn.' },
     {
       action: 'Fork',
       noConversation: true,
       reason: 'Send a message first so there is a conversation to fork.',
     },
-    { action: 'Fork', savePending: true, reason: 'Wait until the current action completes.' },
+    {
+      action: 'Fork',
+      pendingPath: '/save-points',
+      reason: 'Wait until the current action completes.',
+    },
   ])(
     'provides the disabled reason of $action on keyboard focus and sends nothing ($reason)',
-    async ({ action = 'Save point', unsupported, noConversation, savePending, reason }) => {
-      if (savePending) {
+    async ({
+      action = 'Save point',
+      unavailable,
+      noConversation,
+      pendingPath,
+      switched,
+      reason,
+    }) => {
+      if (switched) currentProvider = 'codex';
+      if (pendingPath) {
         const respond = global.fetch;
         global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) =>
-          String(input).endsWith('/save-points')
+          String(input).endsWith(pendingPath)
             ? new Promise<Response>(() => undefined)
             : respond(input, init),
         );
       }
-      if (unsupported) availability = { available: false, reason: 'PROVIDER_UNSUPPORTED' };
+      if (unavailable) availability = { available: false, reason: unavailable };
       else if (noConversation) {
         history = history.map((node) =>
           node.id === firstLiveId ? { ...node, providerSessionId: null } : node,
         );
-      } else if (!savePending) activity = 'busy';
+      } else if (!pendingPath) activity = 'busy';
       renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
-      if (savePending) fireEvent.click(await screen.findByRole('button', { name: 'Save point' }));
+      if (pendingPath) {
+        const name = pendingPath === '/restart' ? 'Restart' : 'Save point';
+        fireEvent.click(await screen.findByRole('button', { name }));
+      }
       // The bar Fork waits for the live tree node; Save point does not.
       if (noConversation) await screen.findByRole('button', { name: saveCount });
 
@@ -3353,6 +3411,63 @@ describe('ChatPage Sessions modal', () => {
       await waitFor(() => expect(screen.getByRole('button', { name: 'Fork' })).toBeEnabled());
     },
   );
+
+  it('saves a point for the live session after the agent moved to a provider without save points', async () => {
+    currentProvider = 'codex';
+    availability = { available: false, reason: 'PROVIDER_UNSUPPORTED' };
+    renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
+    await screen.findByRole('button', { name: '1 save point' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save point' }));
+
+    await screen.findByRole('button', { name: '2 save points' });
+    expect(requests).toEqual([
+      { path: `/api/sessions/${firstLiveId}/save-points`, body: { projectId } },
+    ]);
+  });
+
+  it('shows the refusal of the server when it cannot save after a provider switch', async () => {
+    currentProvider = 'codex';
+    availability = { available: false, reason: 'PROVIDER_UNSUPPORTED' };
+    const respond = global.fetch;
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/save-points')
+        ? Promise.resolve({
+            ok: false,
+            status: 409,
+            json: async () => ({ message: 'The session provider cannot save here.' }),
+          } as Response)
+        : respond(input, init),
+    );
+    renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
+    await screen.findByRole('button', { name: saveCount });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save point' }));
+
+    await waitFor(() =>
+      expect(toastSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ description: 'The session provider cannot save here.' }),
+      ),
+    );
+  });
+
+  it('blocks the bar Fork while the agent uses another provider than its live session', async () => {
+    currentProvider = 'codex';
+    const { queryClient } = renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);
+    await screen.findByRole('button', { name: saveCount });
+    const button = screen.getByRole('button', { name: 'Fork' });
+    expect(button).toBeDisabled();
+    fireEvent.focus(button.parentElement!);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(
+      'Started with Claude. Alpha uses Codex.',
+    );
+
+    currentProvider = 'claude';
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Fork' })).toBeEnabled());
+  });
 
   it('confirms a Fork of the live session from the bar and keeps Escape from the terminal', async () => {
     renderWithClient(<ChatPage />, ['/chat?agent=agent-1']);

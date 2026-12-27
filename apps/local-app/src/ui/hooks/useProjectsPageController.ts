@@ -203,6 +203,7 @@ export function useProjectsPageController(
   const pairedDevicesQuery = useQuery({
     queryKey: ['paired-devices'],
     queryFn: () => api.listPairedDevices(),
+    select: (devices) => devices.filter((device) => !device.olderEntry),
     enabled: (createWorkspaceOpen && workspaces.length === 1) || projectMoveTarget !== null,
     staleTime: 0,
   });

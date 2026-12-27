@@ -1,8 +1,10 @@
+import { PROVIDER_USAGE_NEAR_LIMIT_PERCENT } from '@devchain/shared';
+
 export type PercentTone = 'normal' | 'warn' | 'danger';
 
-/** Warning from 75%, danger from 90%; the thresholds apply to the displayed (rounded) percent. */
+/** Warning from 75%, danger from the near-limit percent; the thresholds apply to the displayed (rounded) percent. */
 export function percentTone(percent: number): PercentTone {
-  if (percent >= 90) return 'danger';
+  if (percent >= PROVIDER_USAGE_NEAR_LIMIT_PERCENT) return 'danger';
   if (percent >= 75) return 'warn';
   return 'normal';
 }

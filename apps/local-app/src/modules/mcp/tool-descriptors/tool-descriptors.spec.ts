@@ -69,6 +69,49 @@ describe('tool-descriptors', () => {
   });
 
   describe('devchain_send_message', () => {
+    it('advertises the review fields with the limits that the params schema enforces', () => {
+      const { inputSchema, paramsSchema } = allMetadata.find(
+        (m) => m.name === 'devchain_send_message',
+      )!;
+      expect(inputSchema).toMatchObject({
+        properties: {
+          review: {
+            additionalProperties: false,
+            properties: {
+              request: {
+                additionalProperties: false,
+                required: ['epicIds'],
+                properties: { epicIds: { minItems: 1, maxItems: 20 } },
+              },
+              reply: {
+                additionalProperties: false,
+                required: ['to', 'decision'],
+                properties: {
+                  decision: { enum: ['approved', 'changes_requested'] },
+                  findings: { maxItems: 30, items: { pattern: '^[A-Z]\\d{1,3}$' } },
+                },
+              },
+            },
+          },
+        },
+      });
+      const accepts = (review: unknown) =>
+        paramsSchema!.safeParse({ sessionId: '12345678', message: 'm', review }).success;
+      const list = (count: number, item: (i: number) => string) =>
+        Array.from({ length: count }, (_, i) => item(i));
+      const request = (count: number) =>
+        accepts({ request: { epicIds: list(count, () => '11111111') } });
+      expect([request(0), request(20), request(21)]).toEqual([false, true, false]);
+      const reply = (count: number) =>
+        accepts({
+          reply: {
+            to: 'rv-1a2b3c4d',
+            decision: 'changes_requested',
+            findings: list(count, (i) => `D${i}`),
+          },
+        });
+      expect([reply(30), reply(31)]).toEqual([true, false]);
+    });
     it('includes recipientProjectId as a UUID-prefix project route', () => {
       const entry = allMetadata.find((m) => m.name === 'devchain_send_message');
       const schema = entry?.inputSchema as {
@@ -260,6 +303,13 @@ describe('tool-descriptors', () => {
         | { properties?: Record<string, unknown> }
         | undefined;
       expect(createRelationSchema?.properties?.timeRoute).toBeUndefined();
+    });
+  });
+
+  describe('devchain_get_epic_by_id descriptor contract', () => {
+    it('names the fields that recover one review request', () => {
+      const entry = allMetadata.find((m) => m.name === 'devchain_get_epic_by_id');
+      expect(entry?.description).toContain('reviewRequests.items ({ ref, epicIds, openFindings,');
     });
   });
 

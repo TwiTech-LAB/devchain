@@ -25,10 +25,10 @@ You describe the work. The agents plan it, build it in parallel, and hand it to 
 - **A board agents use.** Agents pick up epics and sub-epics and update their status themselves through MCP tools.
 - **Built-in code review.** A live pre-commit diff with inline comments, `@mentions`, and threads, wired into the agent workflow.
 - **Remote VMs.** Move a project to a Proxmox VM or any Ubuntu or Debian VM you own. The agents keep working when you close the laptop.
-- **Transcripts and costs.** A session reader for all six providers, with token usage, cost, and a live context bar for every agent.
+- **Transcripts and costs.** Read transcripts from every [supported provider](#supported-providers). Token usage, cost estimates and context depend on the data that each provider reports.
 - **ClickUp and Jira.** Import assigned tasks as epics, keep statuses and subtasks in sync, and log time without leaving the app.
 - **Skills and MCP.** Sync community skill packs (Anthropic, OpenAI, Vercel, and more) for your agents. DevChain configures its MCP tools before each session.
-- **Local-first.** Your data stays in a local SQLite database on your machines, and agents use your own provider accounts.
+- **Local-first.** Your machines store project data in SQLite, and agents use your own provider accounts.
 
 <p align="center">
   <img src=".github/assets/screenshot-chat-terminal.png" alt="DevChain chat with agent teams on the left and a Brainstormer session streaming in a real terminal on the right" width="100%">
@@ -91,15 +91,15 @@ graph LR
     App <-->|tmux / PTY| Sessions["Agent terminal sessions"]
     Sessions --- CLIs["Provider CLIs<br/>claude · codex · opencode · agy · copilot · devin"]
     CLIs <-->|MCP tools| App
-    Mobile["Mobile app<br/>(iOS / Android)"] <-->|E2EE relay<br/>sealed data only| App
+    Mobile["Mobile app<br/>(iOS / Android)"] <-->|Relay<br/>encrypted content| App
     App <-->|pinned TLS + Syncthing| VM["Remote VM<br/>(DevChain host)"]
 ```
 
-- The Local App serves the web UI and keeps all state in a local SQLite database.
+- The Local App serves the web UI. Each connected VM runs its own instance with its own project database.
 - Agents run as provider CLIs in tmux sessions. They coordinate through DevChain's MCP tools: epics, chat, reviews, skills, and team management.
-- A Remote VM runs its own DevChain. The Local App sends a connected project's requests to it over TLS that is pinned to the VM's certificate.
+- The Local App sends a connected project's requests to its VM over TLS and pins the VM's certificate.
 - Syncthing keeps the project files in sync over its own encrypted connection.
-- The optional mobile app connects through an end-to-end-encrypted relay. The relay forwards only sealed data, and it cannot read that data.
+- The optional mobile app uses a relay. By default, paired devices encrypt project content end to end. The relay can see routing information.
 
 ## Mobile app
 
@@ -119,7 +119,7 @@ Follow and steer your agent teams from your phone, on iPhone and Android.
 - Watch a live terminal.
 - Get a push notification when a session stops or needs you.
 
-Review and merge stay on the web. Everything between your PC and your phone is end-to-end encrypted.
+Review and merge stay on the web.
 
 ## Resources
 

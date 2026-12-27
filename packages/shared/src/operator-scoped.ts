@@ -85,6 +85,8 @@ export const OperatorScopedRequestSchema = z
   .strict()
   .refine((request) => {
     const { context, fallback, body, headers } = request;
+    if (context.routineAnswers && (fallback || context.permission !== OPERATOR_CONTROL_SCOPE))
+      return false;
     if (!fallback) return true;
     const { proof, peers, peerListOnly } = fallback;
     if (
@@ -158,7 +160,7 @@ export function matchesOperatorScopedRequest(
 }
 
 const owner = {
-  ...OperatorScopedContextSchema.omit({ policy: true }).shape,
+  ...OperatorScopedContextSchema.omit({ policy: true, routineAnswers: true }).shape,
   revision: z.number().int().safe().positive(),
   permissionRevision: permissionDigest,
   instanceId: peerId,
@@ -169,12 +171,15 @@ export const OperatorContinuationOwnerSchema = z
 export type OperatorContinuationOwner = z.infer<typeof OperatorContinuationOwnerSchema>;
 
 export function operatorScopedOwner(request: OperatorScopedRequest) {
-  const { policy, ...identity } = request.context;
+  const { accountId, homeInstanceId, connectionTag, permission, policy } = request.context;
   return {
-    ...identity,
+    accountId,
+    homeInstanceId,
+    connectionTag,
+    permission,
     revision: policy.revision,
     permissionRevision: request.permissionRevision,
-    instanceId: request.fallback?.proof.instanceId ?? identity.homeInstanceId,
+    instanceId: request.fallback?.proof.instanceId ?? homeInstanceId,
   };
 }
 

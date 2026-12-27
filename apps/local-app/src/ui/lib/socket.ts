@@ -60,7 +60,9 @@ export function getAppSocket(backendId: BackendId): Socket {
     transports: ['websocket'],
     reconnection: true,
     reconnectionDelay: 1000,
-    reconnectionAttempts: 10,
+    // An install or a VM update can keep a backend away for a minute or more. A socket that
+    // gives up stays dead until a page reload, and terminals stay blank without it.
+    reconnectionAttempts: Infinity,
   });
 
   const pingPongHandler = createPingPongHandler(socket);

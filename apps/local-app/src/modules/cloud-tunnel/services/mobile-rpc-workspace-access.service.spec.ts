@@ -1,3 +1,5 @@
+import { QuestionAnswerService } from '../../hooks/services/question-answer.service';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
 import { AppError, ForbiddenError, NotFoundError } from '../../../common/errors/error-types';
 import type { EventsService } from '../../events/services/events.service';
@@ -458,6 +460,8 @@ describe('TunnelHandlerService workspace pre-dispatch integration', () => {
       terminals,
       pending,
       { send } as never,
+      new ProjectChangeJournal(),
+      new QuestionAnswerService(pending),
     );
     const caller = { ...scope, agentId: agent.id, trackId: null, startedAt: session.startedAt };
     const lookup = {
@@ -587,7 +591,6 @@ describe('TunnelHandlerService workspace pre-dispatch integration', () => {
         },
       ],
     })!;
-    questions.onNative(entry);
     const binding = questions.nativeBinding(entry)!;
     const read = { ...scope, runId: binding.runId, requestId: binding.requestId };
     lookup.agentId = REQUEST_B;

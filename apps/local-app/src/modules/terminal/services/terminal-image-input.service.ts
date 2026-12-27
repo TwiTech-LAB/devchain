@@ -16,6 +16,7 @@ import {
 } from '../dtos/ws-envelope.dto';
 import { HumanPromptInputService } from './human-prompt-input.service';
 import { HumanPromptStateService } from './human-prompt-state.service';
+import { PromptNotClearError } from './terminal-io/delivery';
 import { TerminalIOService } from './terminal-io/terminal-io.service';
 import { TerminalSession } from './terminal-session/terminal-session';
 import { TerminalSessionRegistry } from './terminal-session/terminal-session-registry';
@@ -345,6 +346,8 @@ export class TerminalImageInputService {
                 throw new StaleDraft();
               try {
                 for (const segment of remainingSegments) {
+                  await pane.refuseOpenPrompt();
+                  assertCurrent();
                   const outcome =
                     segment.kind === 'text'
                       ? await pane.pasteText(segment.text, assertCurrent)
@@ -364,10 +367,17 @@ export class TerminalImageInputService {
                     return;
                   }
                 }
+                await pane.refuseOpenPrompt();
+                assertCurrent();
                 result.status =
                   (await pane.submit(assertCurrent)) === 'submitted' ? 'submitted' : 'inspect';
               } catch (error) {
                 if (!result.confirmedSegments || error instanceof StaleDraft) throw error;
+                // A rejection would end the draft, and its text is still in the input box.
+                if (error instanceof PromptNotClearError) {
+                  result.status = 'inspect';
+                  return;
+                }
                 // Only the very next operation in this exact pane may continue the confirmed prefix.
                 entry.snapshot = entry.paneId ? await pane.snapshot(entry.paneId) : null;
                 assertCurrent();
@@ -380,8 +390,13 @@ export class TerminalImageInputService {
       );
     } catch (error) {
       if (result.status !== 'submitted' && result.status !== 'inspect') {
+        const isPromptOpen = error instanceof PromptNotClearError;
+        if (isPromptOpen && !result.confirmedSegments) result.code = 'PROMPT_NOT_CLEAR';
         result.status =
-          error instanceof StaleDraft || entry.writer.aborted || !entry.isCurrentPane(entry.paneId)
+          isPromptOpen ||
+          error instanceof StaleDraft ||
+          entry.writer.aborted ||
+          !entry.isCurrentPane(entry.paneId)
             ? result.confirmedSegments
               ? 'inspect'
               : 'rejected'

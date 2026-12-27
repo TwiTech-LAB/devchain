@@ -1,0 +1,376 @@
+[
+  {
+    "program": "claude",
+    "screen": "empty",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ \u001b[7m \u001b[0m",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;246m⏸\u001b[39m \u001b[38;5;246mmanual\u001b[39m \u001b[38;5;246mmode\u001b[39m \u001b[38;5;246mon\u001b[39m \u001b[38;5;246m·\u001b[39m \u001b[38;5;246m?\u001b[39m \u001b[38;5;246mfor\u001b[39m \u001b[38;5;246mshortcuts\u001b[39m \u001b[38;5;246m·\u001b[39m \u001b[38;5;246m←\u001b[39m \u001b[38;5;246mfor\u001b[39m \u001b[38;5;246magents\u001b[39m         \u001b[38;5;246m◐\u001b[39m \u001b[38;5;246mmedium\u001b[39m \u001b[38;5;246m·\u001b[39m \u001b[38;5;246m/effort\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "digit",
+    "cursor": {
+      "x": 3,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ 7\u001b[7m \u001b[0m",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;246m⏸\u001b[39m \u001b[38;5;246mmanual\u001b[39m \u001b[38;5;246mmode\u001b[39m \u001b[38;5;246mon\u001b[39m                                          \u001b[38;5;246m◐\u001b[39m \u001b[38;5;246mmedium\u001b[39m \u001b[38;5;246m·\u001b[39m \u001b[38;5;246m/effort\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "text",
+    "cursor": {
+      "x": 17,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ synthetic words\u001b[7m \u001b[0m",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;246m⏸\u001b[39m \u001b[38;5;246mmanual\u001b[39m \u001b[38;5;246mmode\u001b[39m \u001b[38;5;246mon\u001b[39m                                          \u001b[38;5;246m◐\u001b[39m \u001b[38;5;246mmedium\u001b[39m \u001b[38;5;246m·\u001b[39m \u001b[38;5;246m/effort\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "text-cursor-at-start",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ \u001b[7ms\u001b[0mynthetic words",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;246m⏸\u001b[39m \u001b[38;5;246mmanual\u001b[39m \u001b[38;5;246mmode\u001b[39m \u001b[38;5;246mon\u001b[39m                                          \u001b[38;5;246m◐\u001b[39m \u001b[38;5;246mmedium\u001b[39m \u001b[38;5;246m·\u001b[39m \u001b[38;5;246m/effort\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "only-empty-lines",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ \u001b[7m \u001b[0m",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;246m⏸\u001b[39m \u001b[38;5;246mmanual\u001b[39m \u001b[38;5;246mmode\u001b[39m \u001b[38;5;246mon\u001b[39m                                       \u001b[38;5;246mctrl+g\u001b[39m \u001b[38;5;246mto\u001b[39m \u001b[38;5;246medit\u001b[39m \u001b[38;5;246min\u001b[39m \u001b[38;5;246mVim\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "text-in-line-2",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ \u001b[7m \u001b[0m",
+      "  second line",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;246m⏸\u001b[39m \u001b[38;5;246mmanual\u001b[39m \u001b[38;5;246mmode\u001b[39m \u001b[38;5;246mon\u001b[39m                                       \u001b[38;5;246mctrl+g\u001b[39m \u001b[38;5;246mto\u001b[39m \u001b[38;5;246medit\u001b[39m \u001b[38;5;246min\u001b[39m \u001b[38;5;246mVim\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "text-in-line-3",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ \u001b[7m \u001b[0m",
+      "",
+      "  third line",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;246m⏸\u001b[39m \u001b[38;5;246mmanual\u001b[39m \u001b[38;5;246mmode\u001b[39m \u001b[38;5;246mon\u001b[39m                                       \u001b[38;5;246mctrl+g\u001b[39m \u001b[38;5;246mto\u001b[39m \u001b[38;5;246medit\u001b[39m \u001b[38;5;246min\u001b[39m \u001b[38;5;246mVim\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "empty-again",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ \u001b[7m \u001b[0m",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;246m⏸ manual mode on · ? for shortcuts · ← for agents\u001b[39m         \u001b[38;5;246m◐ medium · /effort\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "slash-menu",
+    "cursor": {
+      "x": 3,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "",
+      "",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m❯ /\u001b[7m \u001b[0m",
+      "\u001b[38;5;244m────────────────────────────────────────────────────────────────────────────────",
+      "\u001b[39m  \u001b[38;5;153m/add-dir                      Add a new working directory\u001b[39m",
+      "  \u001b[38;5;246m/autocompact\u001b[39m                  \u001b[38;5;246mSet\u001b[39m \u001b[38;5;246mhow\u001b[39m \u001b[38;5;246mfull\u001b[39m \u001b[38;5;246mthe\u001b[39m \u001b[38;5;246mcontext\u001b[39m \u001b[38;5;246mgets\u001b[39m \u001b[38;5;246mbefore\u001b[39m",
+      "                                \u001b[38;5;246mauto-summarizing\u001b[39m",
+      "  \u001b[38;5;246m/background\u001b[39m                   \u001b[38;5;246mSend\u001b[39m \u001b[38;5;246mthis\u001b[39m \u001b[38;5;246msession\u001b[39m \u001b[38;5;246mto\u001b[39m \u001b[38;5;246mthe\u001b[39m \u001b[38;5;246mbackground\u001b[39m \u001b[38;5;246mand\u001b[39m \u001b[38;5;246mfree\u001b[39m",
+      "                                \u001b[38;5;246mthe\u001b[39m \u001b[38;5;246mterminal\u001b[39m",
+      "  \u001b[38;5;246m/branch\u001b[39m                       \u001b[38;5;246mCreate\u001b[39m \u001b[38;5;246ma\u001b[39m \u001b[38;5;246mbranch\u001b[39m \u001b[38;5;246mof\u001b[39m \u001b[38;5;246mthe\u001b[39m \u001b[38;5;246mcurrent\u001b[39m \u001b[38;5;246mconversation\u001b[39m \u001b[38;5;246mat\u001b[39m",
+      "                                \u001b[38;5;246mthis\u001b[39m \u001b[38;5;246mpoint\u001b[39m",
+      "  \u001b[38;5;246m/btw\u001b[39m                          \u001b[38;5;246mAsk\u001b[39m \u001b[38;5;246ma\u001b[39m \u001b[38;5;246mquick\u001b[39m \u001b[38;5;246mside\u001b[39m \u001b[38;5;246mquestion\u001b[39m \u001b[38;5;246mwithout\u001b[39m \u001b[38;5;246minterrupting\u001b[39m",
+      "                                \u001b[38;5;246mthe\u001b[39m \u001b[38;5;246mmain\u001b[39m \u001b[38;5;246mconversation\u001b[39m",
+      "  \u001b[38;5;246m/bug\u001b[39m                          \u001b[38;5;246mReport\u001b[39m \u001b[38;5;246ma\u001b[39m \u001b[38;5;246mbug\u001b[39m \u001b[38;5;246mor\u001b[39m \u001b[38;5;246mshare\u001b[39m \u001b[38;5;246myour\u001b[39m \u001b[38;5;246mconversation\u001b[39m",
+      "  \u001b[38;5;246m/cd\u001b[39m                           \u001b[38;5;246mMove\u001b[39m \u001b[38;5;246mthis\u001b[39m \u001b[38;5;246msession\u001b[39m \u001b[38;5;246mto\u001b[39m \u001b[38;5;246ma\u001b[39m \u001b[38;5;246mnew\u001b[39m \u001b[38;5;246mworking\u001b[39m \u001b[38;5;246mdirectory\u001b[39m"
+    ]
+  },
+  {
+    "program": "claude",
+    "screen": "model-menu",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": false
+    },
+    "rows": [
+      "  \u001b[38;5;246mSwitch between Claude models. Your pick becomes the default for new \u001b[39m",
+      "  \u001b[38;5;246msessions. For other/previous model names, specify with --model.\u001b[39m",
+      "",
+      "  \u001b[38;5;153m❯\u001b[39m \u001b[38;5;246m1. \u001b[38;5;114mDefault (recommended)\u001b[39m \u001b[38;5;114m✔\u001b[39m  \u001b[38;5;246mUse\u001b[39m \u001b[38;5;246mthe default model (currently \u001b[38;5;174mOpus 5.5\u001b[38;5;246m (1M \u001b[39m",
+      "                                \u001b[38;5;246mcontext)) · $4/$20 per Mtok\u001b[39m",
+      "    \u001b[38;5;246m2. \u001b[39mOpus (1M context)        \u001b[38;5;174mOpus 5.5\u001b[38;5;246m with 1M context · Best for everyday, \u001b[39m",
+      "                                \u001b[38;5;246mcomplex tasks · $4/$20 per Mtok\u001b[39m",
+      "    \u001b[38;5;246m3. \u001b[39mFable                    \u001b[38;5;246mFable 5.1 · Most capable for your hardest and \u001b[39m",
+      "                                \u001b[38;5;246mlongest-running tasks · $10/$50 per Mtok\u001b[39m",
+      "  \u001b[38;5;246m↓\u001b[39m \u001b[38;5;246m4. \u001b[39mSonnet                   \u001b[38;5;246mSonnet 5 · Efficient for routine tasks · \u001b[39m",
+      "                                \u001b[38;5;246m$2/$10\u001b[39m \u001b[38;5;246mper\u001b[39m \u001b[38;5;246mMtok\u001b[39m",
+      "     \u001b[38;5;246m…\u001b[39m \u001b[38;5;246m+2\u001b[39m \u001b[38;5;246mmodels\u001b[39m",
+      "",
+      "  \u001b[38;5;174m◐\u001b[38;5;246m Medium\u001b[39m \u001b[38;5;246meffort\u001b[39m \u001b[38;5;246m(default)\u001b[38;5;239m ←/→\u001b[39m \u001b[38;5;239mto\u001b[39m \u001b[38;5;239madjust\u001b[39m",
+      "",
+      "  \u001b[38;5;246mEnter\u001b[39m \u001b[38;5;246mto\u001b[39m \u001b[38;5;246mset\u001b[39m \u001b[38;5;246mas\u001b[39m \u001b[38;5;246mdefault\u001b[39m \u001b[38;5;246m·\u001b[39m \u001b[38;5;246ms\u001b[39m \u001b[38;5;246mto\u001b[39m \u001b[38;5;246muse\u001b[39m \u001b[38;5;246mthis\u001b[39m \u001b[38;5;246msession\u001b[39m \u001b[38;5;246monly\u001b[39m \u001b[38;5;246m·\u001b[39m \u001b[38;5;246mEsc\u001b[39m \u001b[38;5;246mto\u001b[39m \u001b[38;5;246mcancel\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "empty",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "\u001b[2m• \u001b[0mNo previous message to edit.",
+      "",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m \u001b[2mAsk Codex to do anything\u001b[0m\u001b[48;5;236m",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m            \u001b[38;5;102m⚠ \u001b[38;5;179m1 warning\u001b[38;5;102m · \u001b[1m\u001b[38;5;252mf2\u001b[0m\u001b[38;5;102m to view\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "digit",
+    "cursor": {
+      "x": 3,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "\u001b[2m• \u001b[0mNo previous message to edit.",
+      "",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m 7",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m            \u001b[38;5;102m⚠ \u001b[38;5;179m1 warning\u001b[38;5;102m · \u001b[1m\u001b[38;5;252mf2\u001b[0m\u001b[38;5;102m to view\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "text",
+    "cursor": {
+      "x": 17,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "\u001b[2m• \u001b[0mNo previous message to edit.",
+      "",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m synthetic words",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m            \u001b[38;5;102m⚠ \u001b[38;5;179m1 warning\u001b[38;5;102m · \u001b[1m\u001b[38;5;252mf2\u001b[0m\u001b[38;5;102m to view\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "text-cursor-at-start",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "\u001b[2m• \u001b[0mNo previous message to edit.",
+      "",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m synthetic words",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m            \u001b[38;5;102m⚠ \u001b[38;5;179m1 warning\u001b[38;5;102m · \u001b[1m\u001b[38;5;252mf2\u001b[0m\u001b[38;5;102m to view\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "only-empty-lines",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "\u001b[2m• \u001b[0mNo previous message to edit.",
+      "",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m",
+      "",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m            \u001b[38;5;102m⚠ \u001b[38;5;179m1 warning\u001b[38;5;102m · \u001b[1m\u001b[38;5;252mf2\u001b[0m\u001b[38;5;102m to view\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "text-in-line-2",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "\u001b[2m• \u001b[0mNo previous message to edit.",
+      "",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m",
+      "  second line",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m            \u001b[38;5;102m⚠ \u001b[38;5;179m1 warning\u001b[38;5;102m · \u001b[1m\u001b[38;5;252mf2\u001b[0m\u001b[38;5;102m to view\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "text-in-line-3",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "\u001b[2m• \u001b[0mNo previous message to edit.",
+      "",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m",
+      "",
+      "  third line",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m            \u001b[38;5;102m⚠ \u001b[38;5;179m1 warning\u001b[38;5;102m · \u001b[1m\u001b[38;5;252mf2\u001b[0m\u001b[38;5;102m to view\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "empty-again",
+    "cursor": {
+      "x": 2,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "\u001b[2m• \u001b[0mNo previous message to edit.",
+      "",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m \u001b[2mAsk Codex to do anything\u001b[0m\u001b[48;5;236m",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m            \u001b[38;5;102m⚠ \u001b[38;5;179m1 warning\u001b[38;5;102m · \u001b[1m\u001b[38;5;252mf2\u001b[0m\u001b[38;5;102m to view\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "slash-menu",
+    "cursor": {
+      "x": 3,
+      "y": 3,
+      "visible": true
+    },
+    "rows": [
+      "  /experimental  \u001b[2mtoggle experimental features\u001b[0m",
+      "  /approve       \u001b[2mapprove one retry of a recent auto-review denial\u001b[0m",
+      "\u001b[48;5;236m",
+      "\u001b[1m›\u001b[0m\u001b[48;5;236m /",
+      "",
+      "\u001b[49m  \u001b[38;5;223mGPT-6-Astra default\u001b[38;5;102m · \u001b[38;5;151m/work\u001b[39m"
+    ]
+  },
+  {
+    "program": "codex",
+    "screen": "model-menu",
+    "cursor": {
+      "x": 80,
+      "y": 11,
+      "visible": false
+    },
+    "rows": [
+      "  \u001b[1mSelect Model and Effort\u001b[0m\u001b[48;5;236m",
+      "",
+      "",
+      "\u001b[1m\u001b[38;5;232m\u001b[48;5;75m› 1. GPT-6-Astra (current)  \u001b[0m\u001b[38;5;232m\u001b[48;5;75mFrontier intelligence for the most demanding work.\u001b[1m",
+      "\u001b[0m\u001b[48;5;236m  2. GPT-6-Sol              \u001b[2mWorkhorse model for coding and everyday work.\u001b[0m\u001b[48;5;236m",
+      "  3. GPT-6-Luna             \u001b[2mFast and affordable model for easier tasks.\u001b[0m\u001b[48;5;236m",
+      "  4. GPT-5.6-Sol            \u001b[2mOlder coding model for complex work.\u001b[0m\u001b[48;5;236m",
+      "  5. GPT-5.6-Terra          \u001b[2mOlder balanced model for straightforward work.\u001b[0m\u001b[48;5;236m",
+      "  6. GPT-5.6-Luna           \u001b[2mOlder fast and efficient model.\u001b[0m\u001b[48;5;236m",
+      "  7. GPT-5.5                \u001b[2mLegacy coding model.\u001b[0m\u001b[48;5;236m",
+      "",
+      "\u001b[49m  \u001b[1m\u001b[38;5;252menter\u001b[0;2m select · \u001b[0;1m\u001b[38;5;252mesc\u001b[0;2m back"
+    ]
+  }
+]

@@ -10,6 +10,7 @@ export interface ProviderLaunchPaths {
   readonly runtimeRoot: string;
   readonly gitShimBin?: string;
   readonly cliBin?: string;
+  readonly questionPluginDir?: string;
 }
 
 export interface VerifiedSessionCliVersion {
@@ -76,6 +77,8 @@ export type ProviderRuntimePlanInput =
 
 export abstract class ProviderRuntimePlan {
   declare private readonly providerRuntimePlanBrand: void;
+  abstract readonly configuredModel: string | null;
+  abstract readonly configuredEffort: string | null;
   abstract readonly fork: Readonly<ProviderSessionTranscript> | null;
   /** Removes a fork copy that no session row owns yet. Logs a failure and never rejects. */
   abstract readonly discardUnboundTranscript?: () => Promise<void>;

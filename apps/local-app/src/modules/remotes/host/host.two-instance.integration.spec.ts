@@ -191,6 +191,8 @@ describe('host API between two instances', () => {
       expect(tables.profile_provider_configs).toHaveLength(2);
       expect(tables.epic_relations.map((relation) => relation.id)).toEqual(['relation-internal']);
       expect(body.idSets).toBeUndefined();
+      expect(body.workEventCount).toBeUndefined();
+      expect(body.gateEventCount).toBeUndefined();
       expect(text).not.toContain('secret-a');
       expect(Date.parse(body.cursor)).toBeGreaterThanOrEqual(Date.parse(first.cursor));
     });
@@ -201,6 +203,10 @@ describe('host API between two instances', () => {
       const { body } = await changes(`since=${encodeURIComponent(since)}&full=true`);
 
       expect(body.replica.tables.epics).toEqual([]);
+      expect(body.workEventCount).toBe(1);
+      expect(body.gateEventCount).toBe(1);
+      expect(body.replica.tables.work_events).toEqual([]);
+      expect(body.replica.tables.gate_events).toEqual([]);
       expect(body.idSets).toEqual({
         epics: ['epic-1', 'epic-2'],
         epic_comments: expect.arrayContaining(['comment-1']),

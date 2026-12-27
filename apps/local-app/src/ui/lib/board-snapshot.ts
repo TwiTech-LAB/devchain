@@ -77,9 +77,8 @@ function patchPage(
       items = page.items.map((item) => (item.id === id ? replaceEqualDeep(item, row) : item));
     } else {
       if (write.kind !== 'create') return page;
-      // Project pages are newest first. The child endpoint is oldest first.
-      const limit = childPage ? (page.limit ?? 100) : Math.min(page.limit ?? 1000, 1000);
-      items = (childPage ? [...page.items, row] : [row, ...page.items]).slice(0, limit);
+      // The root list is newest first and holds all pages. The child endpoint is oldest first.
+      items = childPage ? [...page.items, row].slice(0, page.limit ?? 100) : [row, ...page.items];
       delta = 1;
     }
     excluded.delete(id);
@@ -108,8 +107,10 @@ export function publishBoardWrite(
 
   function publish(key: QueryKey, parent?: string) {
     const page = client.getQueryData<Snapshot>(key);
+    // The project list holds roots only.
     const belongs =
-      !!row && (parent ? row.parentId === parent : inArchiveScope(client, scope, row));
+      !!row &&
+      (parent ? row.parentId === parent : !row.parentId && inArchiveScope(client, scope, row));
     const current = page?.items.find((item) => item.id === id);
     if (parent && !current && !belongs && parent !== id) return false;
     if (row && current && current.version > row.version) return false;

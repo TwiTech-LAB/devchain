@@ -1,11 +1,19 @@
 import { HOW_IT_WORKS_TAG, ROUTED_BINDING_STATES } from '@devchain/shared';
 import { Inject, Injectable } from '@nestjs/common';
 import { getEnvConfig } from '../../../common/config/env.config';
-import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
 import { isClaimedHost } from '../../remotes/host-api-key';
 import { isTurnBusy } from '../../sessions/services/agent-presence-aggregator';
 import { AgentReportStore, type AgentReportPage } from '../../sessions/services/agent-report.store';
+import {
+  TerminalActivityService,
+  type BackgroundWork,
+} from '../../terminal/services/terminal-activity.service';
 import { SessionsService } from '../../sessions/services/sessions.service';
+import {
+  ProviderUsageService,
+  type ProjectProviderLimits,
+} from '../../provider-usage/services/provider-usage.service';
+import { QuestionsService, type WaitingPrompt } from '../../questions/questions.service';
 import type { AgentPresenceDto } from '../../sessions/dtos/sessions.dto';
 import type { RegistryTemplateMetadataDto } from '../../settings/dtos/settings.dto';
 import { SettingsService } from '../../settings/services/settings.service';
@@ -71,6 +79,7 @@ interface ProgressAgent extends Omit<ContextAgent, 'description'> {
   idleSince: string | null;
   lastActivityAt: string | null;
   waitingQuestion: boolean;
+  background?: BackgroundWork;
   currentTask: Omit<AgentCurrentEpic, 'agentId'> | null;
   recentSteps: string[];
 }
@@ -87,6 +96,11 @@ export interface ProjectProgressContext {
   tracks: Array<ProjectTrack<ContextAgent> & { teams: ContextTeam[] }>;
 }
 
+/** The oldest prompts that progress names. The counts cover all of them. */
+const MAX_WAITING_ITEMS = 10;
+
+type WaitingItem = Omit<WaitingPrompt, 'projectId' | 'createdAt'> & { ageMs: number };
+
 export interface ProjectProgress {
   agentReports: AgentReportPage;
   asOf: string;
@@ -95,7 +109,16 @@ export interface ProjectProgress {
   recentEpics: { items: RecentProjectEpic[]; total: number };
   agents: MainAgent<ProgressAgent>[];
   tracks: ProjectTrack<ProgressAgent>[];
-  waitingOnUser: { questions: number; oldestQuestionAgeMs: number | null; vaultRequests: number };
+  waitingOnUser: {
+    questions: number;
+    uncertain?: number;
+    oldestQuestionAgeMs: number | null;
+    vaultRequests: number;
+    /** Only while something waits. */
+    items?: WaitingItem[];
+  };
+  /** Only while an account of an enabled agent is near its usage limit or used up. */
+  providerLimits?: ProjectProviderLimits;
 }
 
 interface ProjectLiveCounts {
@@ -164,17 +187,11 @@ function groupRoster<T>(
   return { agents, tracks: [...groups.values()] };
 }
 
-function recordWaitingSession(sessions: Set<string>, state: AgentPresenceDto | undefined): boolean {
-  if (
-    !state?.online ||
-    !state.pendingQuestion ||
-    !state.sessionId ||
-    sessions.has(state.sessionId)
-  ) {
-    return false;
-  }
-  sessions.add(state.sessionId);
-  return true;
+function toWaitingItem(
+  { projectId: _projectId, createdAt, ...prompt }: WaitingPrompt,
+  now: number,
+): WaitingItem {
+  return { ...prompt, ageMs: Math.max(0, now - createdAt) };
 }
 
 @Injectable()
@@ -185,8 +202,10 @@ export class ProjectProgressService {
     private readonly reports: AgentReportStore,
     private readonly teams: TeamsService,
     private readonly settings: SettingsService,
-    private readonly pendingQuestions: PendingAskUserQuestionService,
+    private readonly questions: QuestionsService,
     private readonly vaultRequests: VaultRequestStore,
+    private readonly providerUsage: ProviderUsageService,
+    private readonly activity: TerminalActivityService,
   ) {}
 
   async getContext(projectId: string): Promise<ProjectProgressContext> {
@@ -237,22 +256,25 @@ export class ProjectProgressService {
     reportsAfter?: string,
   ): Promise<ProjectProgress> {
     const { id, name } = await this.storage.getProject(projectId);
-    const [statusRows, recentEpics, currentEpics, tracks, { roster, presence }] = await Promise.all(
-      [
+    const [statusRows, recentEpics, currentEpics, tracks, { roster, presence }, providerLimits] =
+      await Promise.all([
         this.storage.listProjectStatusProgress([id]),
         this.storage.listRecentProjectEpics(id, limit),
         this.storage.listAgentCurrentEpics(id),
         this.storage.listTracks(id),
         this.readPresence([id]),
-      ],
-    );
+        this.providerUsage.getProjectLimits(id),
+      ]);
     const tasksByAgent = new Map(currentEpics.map(({ agentId, ...task }) => [agentId, task]));
+    // Read after the last await, so no prompt opens or ends between this read and the answer.
+    const waiting = this.questions.waiting(new Set([id]));
+    const waitingAgents = new Set(waiting.map(({ agentId }) => agentId));
     const now = Date.now();
-    const waitingSessions = new Set<string>();
     const grouped = groupRoster(tracks, roster, ({ id, name, disabled }): ProgressAgent => {
       const state = presence.get(id);
-      recordWaitingSession(waitingSessions, state);
+      const background = state?.sessionId && this.activity.getBackground(state.sessionId);
       return {
+        ...(background && { background }),
         id,
         name,
         disabled,
@@ -264,12 +286,13 @@ export class ProjectProgressService {
         turnBusySince: state?.turnBusySince ?? null,
         idleSince: state?.idleSince ?? null,
         lastActivityAt: state?.lastActivityAt ?? null,
-        waitingQuestion: state?.pendingQuestion ?? false,
+        waitingQuestion: waitingAgents.has(id),
         currentTask: tasksByAgent.get(id) ?? null,
         recentSteps: state?.recentSteps ?? [],
       };
     });
 
+    const uncertain = waiting.filter((item) => item.uncertain).length;
     return {
       asOf: new Date(now).toISOString(),
       project: { id, name },
@@ -285,10 +308,15 @@ export class ProjectProgressService {
       agentReports: this.reports.page(id, reportsAfter),
       ...grouped,
       waitingOnUser: {
-        questions: waitingSessions.size,
-        oldestQuestionAgeMs: this.pendingQuestions.oldestPendingAgeMs(waitingSessions, now),
+        questions: waiting.length,
+        ...(uncertain && { uncertain }),
+        oldestQuestionAgeMs: waiting.length ? Math.max(0, now - waiting[0].createdAt) : null,
         vaultRequests: this.readVaultCounts().get(id) ?? 0,
+        ...(waiting.length > 0 && {
+          items: waiting.slice(0, MAX_WAITING_ITEMS).map((prompt) => toWaitingItem(prompt, now)),
+        }),
       },
+      ...(providerLimits && { providerLimits }),
     };
   }
 
@@ -355,7 +383,6 @@ export class ProjectProgressService {
     if (projectIds.length === 0) return counts;
 
     const { roster, presence } = await this.readPresence(projectIds);
-    const waitingSessions = new Set<string>();
     const vaultCounts = this.readVaultCounts();
     for (const id of projectIds) {
       counts.set(id, {
@@ -372,8 +399,9 @@ export class ProjectProgressService {
       if (!project || !state?.online) continue;
       project.agentsOnline++;
       if (isTurnBusy(state)) project.agentsBusy++;
-      if (recordWaitingSession(waitingSessions, state)) project.waitingQuestions++;
     }
+    for (const { projectId } of this.questions.waiting(new Set(projectIds)))
+      counts.get(projectId)!.waitingQuestions++;
     return counts;
   }
 

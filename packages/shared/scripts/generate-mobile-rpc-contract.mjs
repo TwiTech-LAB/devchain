@@ -90,11 +90,6 @@ function unwrapExpression(expression) {
   return current;
 }
 
-function propertyNameText(name) {
-  if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text;
-  return null;
-}
-
 function methodFromExpression(expression, checker) {
   const current = unwrapExpression(expression);
   if (ts.isStringLiteralLike(current) && METHOD_LITERAL_VALUE_PATTERN.test(current.text)) {
@@ -112,14 +107,6 @@ function resolvedSymbol(identifier, checker) {
   if (!symbol) return undefined;
   if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) return checker.getAliasedSymbol(symbol);
   return symbol;
-}
-
-function isGlobalIdentifier(identifier, checker) {
-  const symbol = resolvedSymbol(identifier, checker);
-  if (!symbol) return true;
-  return !(symbol.declarations ?? []).some(
-    (declaration) => !declaration.getSourceFile().isDeclarationFile,
-  );
 }
 
 function createMobileSourceProgram(sources) {
@@ -165,68 +152,23 @@ function createMobileSourceProgram(sources) {
   return { checker: program.getTypeChecker(), sourceFiles };
 }
 
-function findRelayRequestSymbol(sourceFiles, checker) {
+function findFunctionSymbol(name, sourceFiles, checker) {
   for (const sourceFile of sourceFiles) {
     for (const statement of sourceFile.statements) {
-      if (ts.isFunctionDeclaration(statement) && statement.name?.text === 'relayRequest') {
+      if (ts.isFunctionDeclaration(statement) && statement.name?.text === name) {
         return resolvedSymbol(statement.name, checker);
       }
     }
   }
-  throw new Error('Mobile relayRequest declaration could not be located');
-}
-
-function methodFromDirectRpcFetch(call, checker) {
-  const callee = unwrapExpression(call.expression);
-  if (
-    !ts.isIdentifier(callee) ||
-    callee.text !== 'fetch' ||
-    !isGlobalIdentifier(callee, checker) ||
-    call.arguments.length < 2
-  ) {
-    return undefined;
-  }
-
-  const options = unwrapExpression(call.arguments[1]);
-  if (!ts.isObjectLiteralExpression(options)) return undefined;
-  const bodyProperty = options.properties.find(
-    (property) => ts.isPropertyAssignment(property) && propertyNameText(property.name) === 'body',
-  );
-  if (!bodyProperty || !ts.isPropertyAssignment(bodyProperty)) return undefined;
-
-  const bodyCall = unwrapExpression(bodyProperty.initializer);
-  if (!ts.isCallExpression(bodyCall) || bodyCall.arguments.length === 0) return undefined;
-  const bodyCallee = unwrapExpression(bodyCall.expression);
-  if (
-    !ts.isPropertyAccessExpression(bodyCallee) ||
-    !ts.isIdentifier(bodyCallee.expression) ||
-    bodyCallee.expression.text !== 'JSON' ||
-    !isGlobalIdentifier(bodyCallee.expression, checker) ||
-    bodyCallee.name.text !== 'stringify'
-  ) {
-    return undefined;
-  }
-
-  const payload = unwrapExpression(bodyCall.arguments[0]);
-  if (!ts.isObjectLiteralExpression(payload)) return undefined;
-  const jsonRpcProperty = payload.properties.find(
-    (property) =>
-      ts.isPropertyAssignment(property) && propertyNameText(property.name) === 'jsonrpc',
-  );
-  if (!jsonRpcProperty || !ts.isPropertyAssignment(jsonRpcProperty)) return undefined;
-  const jsonRpcValue = unwrapExpression(jsonRpcProperty.initializer);
-  if (!ts.isStringLiteralLike(jsonRpcValue) || jsonRpcValue.text !== '2.0') return undefined;
-
-  const methodProperty = payload.properties.find(
-    (property) => ts.isPropertyAssignment(property) && propertyNameText(property.name) === 'method',
-  );
-  if (!methodProperty || !ts.isPropertyAssignment(methodProperty)) return undefined;
-  return methodFromExpression(methodProperty.initializer, checker);
+  throw new Error(`Mobile ${name} declaration could not be located`);
 }
 
 export function extractMobileRpcCallerMethods(sources) {
   const { checker, sourceFiles } = createMobileSourceProgram(sources);
-  const relayRequestSymbol = findRelayRequestSymbol(sourceFiles, checker);
+  // Both take the method as the third argument.
+  const senders = ['relayRequest', 'postRelayRpc'].map((name) =>
+    findFunctionSymbol(name, sourceFiles, checker),
+  );
   const methods = [];
 
   for (const sourceFile of sourceFiles) {
@@ -235,13 +177,10 @@ export function extractMobileRpcCallerMethods(sources) {
         const callee = unwrapExpression(node.expression);
         if (
           ts.isIdentifier(callee) &&
-          resolvedSymbol(callee, checker) === relayRequestSymbol &&
+          senders.includes(resolvedSymbol(callee, checker)) &&
           node.arguments[2]
         ) {
           const method = methodFromExpression(node.arguments[2], checker);
-          if (method) methods.push(method);
-        } else {
-          const method = methodFromDirectRpcFetch(node, checker);
           if (method) methods.push(method);
         }
       }

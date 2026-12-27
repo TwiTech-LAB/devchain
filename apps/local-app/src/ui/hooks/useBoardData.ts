@@ -10,6 +10,7 @@ import {
   fetchEpics,
   fetchSubEpics,
   fetchSubEpicCountsBatch,
+  type SubEpicCounts,
 } from '@/ui/pages/board/lib/board-api';
 import type { Agent, Epic, EpicsQueryData, Status } from '@/ui/types';
 import { useBoardRecoveryRead, type BoardRecovery } from './board/useBoardRecoveryRead';
@@ -19,9 +20,8 @@ import { useBoardBadges } from './board/useBoardBadges';
 import { shareBoardRows } from '@/ui/lib/board-snapshot';
 import { boardCacheKeys, type BoardListKey } from '@/ui/lib/board-cache';
 
-const EMPTY_COUNTS = new Map<string, Record<string, number>>();
-const countsByParent = (counts: Record<string, Record<string, number>>) =>
-  new Map(Object.entries(counts));
+const EMPTY_COUNTS = new Map<string, SubEpicCounts>();
+const countsByParent = (counts: Record<string, SubEpicCounts>) => new Map(Object.entries(counts));
 
 export interface UseBoardDataArgs {
   recovery?: BoardRecovery;
@@ -57,7 +57,8 @@ export interface UseBoardDataResult {
   activeParent: Epic | null;
   getEpicsByStatus: (statusId: string) => Epic[];
   subEpicStatusCountsByEpicId: Record<string, Record<string, number>>;
-  subEpicCountsMap: Record<string, number>;
+  /** Null: the counts could not be read. No entry: not read yet, or no such root. */
+  subEpicCountsMap: Record<string, number | null>;
 }
 
 export function useBoardData({
@@ -341,21 +342,26 @@ export function useBoardData({
     countQuery.data ?? EMPTY_COUNTS,
   );
   const subEpicStatusCountsByEpicId = useMemo(
-    () => Object.fromEntries(retainedCounts),
+    () => Object.fromEntries([...retainedCounts].map(([id, { counts }]) => [id, counts])),
     [retainedCounts],
   );
 
-  // Build a map of sub-epic counts (children of each epic) from the currently loaded epics
+  // A refetch without data starts as pending again, so the earlier errors of the query count too.
+  const countsFailed =
+    !countQuery.isSuccess && (countQuery.failureCount > 0 || countQuery.errorUpdateCount > 0);
+  // The sub-epics of each root in the archive scope of the list. The server applies the labels.
   const subEpicCountsMap = useMemo(() => {
-    const map: Record<string, number> = {};
-    const items = epicsData?.items ?? [];
-    items.forEach((epic) => {
-      if (epic.parentId) {
-        map[epic.parentId] = (map[epic.parentId] ?? 0) + 1;
-      }
-    });
+    const map: Record<string, number | null> = {};
+    for (const id of parentIds) {
+      const known = retainedCounts.get(id);
+      if (known) {
+        const total = Object.values(known.counts).reduce((sum, count) => sum + count, 0);
+        const archived = known.archivedCount;
+        map[id] = { active: total - archived, archived, all: total }[archivedFilter];
+      } else if (countsFailed) map[id] = null;
+    }
     return map;
-  }, [epicsData]);
+  }, [parentIds, retainedCounts, countsFailed, archivedFilter]);
 
   return {
     readMembership,

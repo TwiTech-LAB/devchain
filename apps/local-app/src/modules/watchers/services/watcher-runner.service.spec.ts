@@ -6,6 +6,7 @@ import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-
 import { EventsService } from '../../events/services/events.service';
 import type { Watcher } from '../../storage/models/domain.models';
 import type { SessionDto } from '../../sessions/dtos/sessions.dto';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 describe('WatcherRunnerService', () => {
   let service: WatcherRunnerService;
@@ -62,6 +63,8 @@ describe('WatcherRunnerService', () => {
     ...overrides,
   });
 
+  let journal: ProjectChangeJournal;
+
   beforeEach(async () => {
     mockStorage = {
       listEnabledWatchers: jest.fn().mockResolvedValue([]),
@@ -88,6 +91,7 @@ describe('WatcherRunnerService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WatcherRunnerService,
+        ProjectChangeJournal,
         {
           provide: STORAGE_SERVICE,
           useValue: mockStorage,
@@ -108,11 +112,38 @@ describe('WatcherRunnerService', () => {
     }).compile();
 
     service = module.get<WatcherRunnerService>(WatcherRunnerService);
+    journal = module.get(ProjectChangeJournal);
   });
 
   afterEach(async () => {
     await service.onModuleDestroy();
     jest.useRealTimers();
+  });
+
+  it('journals a match with IDs only, also when its publication fails', async () => {
+    const marker = 'SECRET-MARKER';
+    mockStorage.getAgent.mockResolvedValue({ id: 'agent-1', name: 'Coder', trackId: null });
+    mockEventsService.publish.mockRejectedValue(new Error('publish failed'));
+    const watcher = createMockWatcher({ condition: { type: 'contains', pattern: marker } });
+    const session = createMockSession({ id: 'session-1', agentId: 'agent-1' });
+
+    await expect(service.triggerEvent(watcher, session, marker, 'hash', 1)).rejects.toThrow(
+      'publish failed',
+    );
+
+    const { generation } = journal.readAfter(watcher.projectId, null, 0);
+    const { entries } = journal.readAfter(watcher.projectId, generation, 0);
+    expect(entries).toMatchObject([
+      {
+        kind: 'automation',
+        code: 'watcher_matched',
+        ref: watcher.id,
+        trackId: null,
+        related: { agentId: 'agent-1', sessionId: 'session-1' },
+      },
+    ]);
+    expect(entries).toHaveLength(1);
+    expect(JSON.stringify(entries)).not.toContain(marker);
   });
 
   describe('getMatchingSessions', () => {

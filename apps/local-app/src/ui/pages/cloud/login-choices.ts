@@ -28,6 +28,17 @@ export function providerName(provider: string): string {
   return PROVIDER_NAMES[provider as keyof typeof PROVIDER_NAMES] ?? provider;
 }
 
+/** A login name of the server: a provider, or `opencode:<provider id>`. */
+export function loginName(name: string): string {
+  const [provider, ...id] = name.split(':');
+  return id.length > 0 ? `${providerName(provider)} (${id.join(':')})` : providerName(provider);
+}
+
+/** The answer of a save when the VM has no login for a stored one. */
+export function noLoginOnVmText(name: string): string {
+  return `The VM has no ${loginName(name)} login. The stored login was kept.`;
+}
+
 /** Providers whose login can be created in an isolated sign-in terminal during setup. */
 const NEW_LOGIN_PROVIDERS = ['codex', 'agy', 'opencode', 'copilot'] as const;
 
@@ -61,6 +72,15 @@ export function heldElsewhere(entry: ProviderAuthEntryItem, context: LoginContex
   return context.remoteNames.get(holder) ?? 'another VM';
 }
 
+/** What an entry says while the VM that it was saved from can still use the login. */
+export function savedFromText({ savedFrom }: ProviderAuthEntryItem): string | null {
+  return savedFrom ? `may still be in use on ${savedFrom.name}` : null;
+}
+
+function savedElsewhere({ savedFrom }: ProviderAuthEntryItem, context: LoginContext): boolean {
+  return Boolean(savedFrom) && savedFrom?.remoteId !== context.targetRemoteId;
+}
+
 /** A provider's options after "Keep current": None, its logins, then a new login. */
 export function loginOptions(
   provider: string,
@@ -72,9 +92,10 @@ export function loginOptions(
     if (entry.provider !== provider) continue;
     const holder = heldElsewhere(entry, context);
     const kind = entry.kind === 'static' ? 'Token' : 'Login';
+    const place = holder ? `on ${holder}` : savedElsewhere(entry, context) && savedFromText(entry);
     options.push({
       value: `reuse:${entry.id}`,
-      label: holder ? `${entry.label} · ${kind} · on ${holder}` : `${entry.label} · ${kind}`,
+      label: `${entry.label} · ${kind}${place ? ` · ${place}` : ''}`,
       disabledReason: holder ? `In use on ${holder}` : null,
     });
   }
@@ -101,14 +122,20 @@ export function choiceLabel(
   );
 }
 
-/** The only usable login of the provider, or None when there is none or more than one. */
+/**
+ * The only usable login of the provider, or None when there is none or more than one. A login that
+ * another VM can still use counts as none: some providers end a login that two VMs use.
+ */
 export function defaultLoginChoice(
   provider: string,
   entries: readonly ProviderAuthEntryItem[],
   context: LoginContext,
 ): LoginChoice {
   const usable = entries.filter(
-    (entry) => entry.provider === provider && heldElsewhere(entry, context) === null,
+    (entry) =>
+      entry.provider === provider &&
+      heldElsewhere(entry, context) === null &&
+      !savedElsewhere(entry, context),
   );
   return usable.length === 1 ? `reuse:${usable[0].id}` : 'skip';
 }

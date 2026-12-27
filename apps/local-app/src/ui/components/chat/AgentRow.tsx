@@ -30,6 +30,7 @@ import {
 } from '@/ui/components/ui/tooltip';
 import { cn } from '@/ui/lib/utils';
 import { formatEpicTimeMinutes, MIN_VISIBLE_AGENT_TIME_BUFFER_MINUTES } from '@/ui/lib/epic-time';
+import { HOLD_REASON_LABELS } from '@/ui/hooks/chat/useMessagePools';
 import type { AgentOrGuest } from '@/ui/hooks/useChatQueries';
 import type { AgentContextMetrics } from '@/ui/hooks/useAgentSessionMetrics';
 import type { AgentEventBusAnchorDescriptor } from './agent-event-bus';
@@ -215,9 +216,15 @@ export function AgentRow({
     },
     [anchorRef],
   );
+  const heldCountText = `${humanHeldMessageCount} message${humanHeldMessageCount !== 1 ? 's' : ''} waiting`;
   const heldWaitingText =
     humanHeldMessageCount > 0
-      ? `${humanHeldMessageCount} message${humanHeldMessageCount !== 1 ? 's' : ''} waiting for you to finish typing`
+      ? holdReasonLabel === HOLD_REASON_LABELS.operator_input ||
+        holdReasonLabel === HOLD_REASON_LABELS.provider_prompt ||
+        holdReasonLabel === HOLD_REASON_LABELS.terminal_menu ||
+        holdReasonLabel === HOLD_REASON_LABELS.unsent_text
+        ? `${heldCountText}. ${holdReasonLabel}`
+        : `${heldCountText} for you to finish typing`
       : null;
   const showsUnloggedMarker =
     unloggedTimeMinutes !== undefined &&

@@ -1,4 +1,5 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import { useQueries } from '@tanstack/react-query';
 import { FolderOpen, Pencil, Trash2 } from 'lucide-react';
 import type { ExternalTaskSourceSummary } from '@/modules/external-integrations/models/external-provider.models';
 import {
@@ -14,6 +15,8 @@ import { Button } from '@/ui/components/ui/button';
 import { Skeleton } from '@/ui/components/ui/skeleton';
 import { cn } from '@/ui/lib/utils';
 import type { BoardMembership } from '@/ui/lib/board-membership';
+import { useAmbientBackend, useFetchFactory } from '@/ui/hooks/useFetchFactory';
+import { subEpicsQuery } from '@/ui/pages/board/lib/board-api';
 import { useBoardAccess } from './BoardVerification';
 import { EpicTableRow } from './EpicTableRow';
 import { PaginationControls } from '@/ui/components/shared/PaginationControls';
@@ -55,12 +58,14 @@ export interface BoardListViewProps {
   onBulkEdit?: (epics: Epic[]) => void;
   /** Handler for bulk delete - receives the selected row snapshots. */
   onBulkDelete?: (epics: Epic[]) => void;
+  /** Rows of an open delete confirmation. A bulk delete clears the selection before it. */
+  confirmingDelete?: readonly Epic[];
   /** Handler when status changes (inline editing) */
   onStatusChange?: (epic: Epic, statusId: string) => Promise<void> | void;
   /** Handler when agent changes (inline editing) */
   onAgentChange?: (epic: Epic, agentId: string | null) => Promise<void> | void;
   /** Map of epic ID to sub-epic count (for showing expand button only when has children) */
-  subEpicCounts?: Record<string, number>;
+  subEpicCounts?: Record<string, number | null>;
   /** Stored external sources by Epic ID; main rows only, never sub-epic rows. */
   externalSources?: ReadonlyMap<string, ExternalTaskSourceSummary>;
   /** Estimated-time totals in whole minutes by Epic ID (root epics only). */
@@ -101,6 +106,7 @@ export function BoardListView({
   onToggleParentFilter,
   onBulkEdit,
   onBulkDelete,
+  confirmingDelete = [],
   onStatusChange,
   onAgentChange,
   subEpicCounts,
@@ -109,12 +115,25 @@ export function BoardListView({
   timeTotals,
   className,
 }: BoardListViewProps) {
-  const { canAct, membership } = useBoardAccess();
+  const { canAct, membership, verification } = useBoardAccess();
+  const apiFetch = useFetchFactory();
+  const backend = useAmbientBackend();
   // Track which epics are expanded (by epic ID)
   const [expandedEpics, setExpandedEpics] = useState<Set<string>>(new Set());
   const [selection, setSelection] = useState<ReadonlyMap<string, Epic>>(() => new Map());
   const selectedEpics = reconcileSelection(selection, membership);
   if (selectedEpics !== selection) setSelection(selectedEpics);
+  // A collapsed or off-page row reads nothing, so a moved sub-epic would stay held.
+  const heldParents = new Map<string, string>();
+  for (const row of [...selectedEpics.values(), ...confirmingDelete]) {
+    if (row.parentId) heldParents.set(row.parentId, row.projectId);
+  }
+  useQueries({
+    queries: Array.from(heldParents, ([parentId, projectId]) => ({
+      ...subEpicsQuery(projectId, parentId, backend, apiFetch),
+      enabled: !verification,
+    })),
+  });
   // Ref for header checkbox to set indeterminate state
   const headerCheckboxRef = useRef<HTMLButtonElement>(null);
 
@@ -373,7 +392,7 @@ export function BoardListView({
                   onToggleParentFilter={onToggleParentFilter}
                   onStatusChange={onStatusChange}
                   onAgentChange={onAgentChange}
-                  subEpicCount={subEpicCounts?.[epic.id] ?? 0}
+                  subEpicCount={subEpicCounts?.[epic.id]}
                   externalSource={externalSources?.get(epic.id)}
                   timeTotalMinutes={timeTotals?.get(epic.id)}
                 />

@@ -31,11 +31,13 @@ describe('ProjectReplicaBuilder (integration)', () => {
   let builder: ProjectReplicaBuilder;
   let settings: SettingsService;
   let seed: ReturnType<typeof replicaSeeder>;
+  let storage: LocalStorageService;
 
   beforeEach(() => {
     const created = createReplicaDb();
     sqlite = created.sqlite;
-    builder = new ProjectReplicaBuilder(new LocalStorageService(created.db));
+    storage = new LocalStorageService(created.db);
+    builder = new ProjectReplicaBuilder(storage);
     settings = new SettingsService(created.db, new EventEmitter2());
     seedReplicaSource(sqlite);
     sqlite
@@ -190,11 +192,18 @@ describe('ProjectReplicaBuilder (integration)', () => {
     expect(ids(tables.scheduled_epics)).toEqual(['schedule-1']);
     expect(ids(tables.epics)).toEqual(['epic-1', 'epic-2']);
     expect(tables.epics.find((epic) => epic.id === 'epic-2')?.parent_id).toBe('epic-1');
+    expect(tables.epics.find((epic) => epic.id === 'epic-1')).toMatchObject({
+      kind: 'remediation',
+      remediates_epic_id: 'source-root',
+      remediates_task_id: 'source-task',
+    });
     expect(tables.epic_tags).toEqual([{ epic_id: 'epic-1', tag_name: 'Phase:1', created_at: T }]);
     expect(ids(tables.epic_comments)).toEqual(['comment-1']);
     expect(ids(tables.reviews)).toEqual(['review-1']);
     expect(ids(tables.review_comments)).toEqual(['review-comment-1']);
     expect(ids(tables.epic_time_segments)).toEqual(['segment-settled']);
+    expect(tables.gate_events).toMatchObject([{ id: 'gate-A', phase_root_id: 'deleted' }]);
+    expect(tables.work_events).toMatchObject([{ id: 'work-A' }]);
     expect(ids(tables.sessions)).toEqual(['session-1']);
     expect(tables.epic_time_session_watermarks).toEqual([
       { session_id: 'session-1', project_id: 'A', last_activity_at: T, ...stamps },
@@ -534,6 +543,10 @@ describe('ProjectReplicaBuilder (integration)', () => {
         'epic_relations',
         'epic_tags',
         'epic_time_segments',
+        'work_events',
+        'gate_events',
+        'usage_runs',
+        'usage_run_models',
         'epics',
         'profile_provider_configs',
         'project_settings',
@@ -554,6 +567,29 @@ describe('ProjectReplicaBuilder (integration)', () => {
     expect(ids(tables.agent_profiles)).toEqual(['profile-a', 'profile-global']);
   });
 
+  // SQLite layer: the failure is the size of one real query result.
+  it('reads a project history of 130,000 rows through the full and the live read', async () => {
+    const insert = sqlite.prepare(
+      `INSERT INTO work_events (id, project_id, source_event_id, recorded_at, occurred_at, fact, epic_id, root_epic_id)
+       VALUES (?, 'A', ?, ?, ?, 'epic_updated', 'epic-1', 'epic-1')`,
+    );
+    const later = '2026-09-22T12:00:00.000Z';
+    sqlite.transaction(() => {
+      for (let index = 0; index < 130_000; index += 1) {
+        insert.run(`bulk-${index}`, `bulk-event-${index}`, later, later);
+      }
+    })();
+    const read = (changedSince?: string) =>
+      storage.readProjectReplicaSource(['A'], {
+        includeConfiguration: false,
+        includeSessions: false,
+        changedSince,
+      });
+
+    expect((await read()).work_events).toHaveLength(130_001);
+    expect((await read('2026-09-22T11:00:00.000Z')).work_events).toHaveLength(130_000);
+  });
+
   it('limits a live build to epics whose row or a comment changed, keeping small tables whole', async () => {
     const later = '2026-09-22T12:00:00.000Z';
     seed.insert('epic_comments', {
@@ -568,6 +604,38 @@ describe('ProjectReplicaBuilder (integration)', () => {
       .prepare("UPDATE epic_time_segments SET updated_at = ? WHERE id = 'segment-settled'")
       .run(later);
 
+    for (const [id, project, updated] of [
+      ['old', 'A', T],
+      ['new', 'A', later],
+      ['foreign', 'B', later],
+    ]) {
+      seed.insert('usage_runs', {
+        id,
+        project_id: project,
+        session_id: id,
+        ordinal: 0,
+        kind: 'launch',
+        started_at: T,
+        updated_at: updated,
+      });
+      for (const model of ['a', 'b'])
+        seed.insert('usage_run_models', {
+          run_id: id,
+          observed_model: model,
+          model_evidence: 'request',
+          input: 1,
+        });
+    }
+    sqlite.prepare("UPDATE work_events SET recorded_at = ? WHERE id = 'work-A'").run(later);
+    replicaSeeder(sqlite).insert('gate_events', {
+      id: 'finding-A',
+      project_id: 'A',
+      recorded_at: later,
+      fact: 'finding',
+      request_id: 'request',
+      ref: 'C1',
+      tier: 'critical',
+    });
     const result = await builder.build({
       projectIds: ['A'],
       scope: 'live',
@@ -583,6 +651,20 @@ describe('ProjectReplicaBuilder (integration)', () => {
     expect(ids(tables.epic_time_segments)).toEqual(['segment-settled']);
     expect(ids(tables.statuses)).toEqual(['A-status']);
     expect(ids(tables.agents)).toEqual(['agent-1', 'agent-2']);
+    expect(result.usageRunCount).toBe(2);
+    expect(tables.usage_runs).toMatchObject([{ id: 'new' }]);
+    expect(tables.usage_run_models).toMatchObject([
+      { run_id: 'new', observed_model: 'a' },
+      { run_id: 'new', observed_model: 'b' },
+    ]);
+    expect(result.gateEventCount).toBe(2);
+    expect(tables.gate_events).toMatchObject([
+      { id: 'finding-A', fact: 'finding', ref: 'C1', tier: 'critical' },
+    ]);
+    expect(result.workEventCount).toBe(1);
+    expect(tables.work_events).toMatchObject([
+      { id: 'work-A', recorded_at: later, occurred_at: T },
+    ]);
     expect(result.idSets).toEqual({
       epics: ['epic-1', 'epic-2'],
       epic_comments: ['comment-1', 'comment-late'],

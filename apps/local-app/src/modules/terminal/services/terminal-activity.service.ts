@@ -1,4 +1,8 @@
-import { SessionRowStore } from '../../storage/sessions/session-row.store';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
+import {
+  SessionRowStore,
+  type SessionProjectScope,
+} from '../../storage/sessions/session-row.store';
 import { OnCatalogEvent } from '../../events/catalog/on-catalog-event';
 import {
   Injectable,
@@ -36,10 +40,24 @@ export const TURN_FALLBACK_IDLE_MS = 10 * 60 * 1000;
 /** Copilot repaints its screen right after `Stop`; that output does not start a new turn. */
 export const POST_STOP_OUTPUT_GRACE_MS = 2000;
 
+/** The project scopes kept for the activity edges. A session without one reads it again. */
+export const MAX_CACHED_SCOPES = 256;
+
 /** What keeps a busy session busy: recent output, or an open turn. */
 type BusyHold = 'output' | 'turn';
 
+export interface BackgroundWork {
+  subagents: number;
+  shells: number;
+  other: number;
+  oldestSince: string | null;
+  observedAt: string;
+}
+
 interface TurnRecord {
+  background?: BackgroundWork;
+  firstSeen?: Map<string, number>;
+  lastStopAtMs?: number;
   /** Latest proof that a turn opened / ended (epoch ms); orders late or stale evidence. */
   openedAtMs: number;
   closedAtMs: number;
@@ -49,6 +67,39 @@ interface TurnRecord {
   transcriptOpen: boolean | null;
   hold: BusyHold | null;
   outputIgnoredUntil: number;
+}
+
+/** Task IDs live only on this session. A new turn hides the counts but can span the same work. */
+function observeBackground(turn: TurnRecord, tasks: SessionTurnHookSignal['backgroundTasks']) {
+  const previous = turn.background;
+  if (!tasks) {
+    turn.background = undefined;
+    return false;
+  }
+  const now = Date.now();
+  const firstSeen = new Map<string, number>();
+  let oldest = now;
+  const counts = { subagents: 0, shells: 0, other: 0 };
+  for (const { id, type } of tasks) {
+    const since = Math.min(now, turn.firstSeen?.get(id) ?? now);
+    firstSeen.set(id, since);
+    oldest = Math.min(oldest, since);
+    if (type === 'subagent') counts.subagents++;
+    else if (type === 'shell') counts.shells++;
+    else counts.other++;
+  }
+  turn.firstSeen = firstSeen;
+  turn.background = {
+    ...counts,
+    oldestSince: tasks.length ? new Date(oldest).toISOString() : null,
+    observedAt: new Date(now).toISOString(),
+  };
+  return (
+    tasks.length > 0 &&
+    (previous?.subagents !== counts.subagents ||
+      previous.shells !== counts.shells ||
+      previous.other !== counts.other)
+  );
 }
 
 interface SessionRow {
@@ -67,6 +118,8 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
   private readonly turns = new Map<string, TurnRecord>();
   private readonly suppressUntil = new Map<string, number>();
   private readonly frameListeners = new Map<string, (frame: FrameEvent) => void>();
+  /** An agent never changes its project or track, so a scope is valid for the whole session. */
+  private readonly scopes = new Map<string, SessionProjectScope>();
   private idleAfterMs: number = DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
 
   constructor(
@@ -76,6 +129,7 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     private readonly registry: TerminalSessionRegistry,
     private readonly sessionRows: SessionRowStore,
     @Optional() private readonly pendingQuestions?: PendingAskUserQuestionService,
+    @Optional() private readonly journal: ProjectChangeJournal = new ProjectChangeJournal(),
   ) {
     this.sqlite = getRawSqliteClient(db);
     this.refreshIdleTimeout();
@@ -87,11 +141,6 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     return this.idleAfterMs;
   }
 
-  /**
-   * A stored `busy` survives a restart, but its timers do not. Give each one a deadline: the
-   * output timeout for output-driven providers, the turn fallback for turn-evidence providers
-   * (their transcript watcher reports the real turn state when it attaches).
-   */
   onApplicationBootstrap(): void {
     const rows = this.sqlite
       .prepare(
@@ -99,18 +148,25 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
           WHERE status = 'running' AND activity_state = 'busy'`,
       )
       .all() as Array<{ id: string; provider_name_at_launch: string | null }>;
-    for (const row of rows) {
-      const traits = providerTraits(row.provider_name_at_launch);
-      const turn = this.turnRecord(row.id);
-      if (turn.hold !== null) continue;
-      if (traits.transcriptTurns) {
-        turn.hold = 'turn';
-        this.armFallback(row.id);
-      } else {
-        turn.hold = 'output';
-        this.lastSignalAt.set(row.id, Date.now());
-        this.scheduleIdle(row.id);
-      }
+    for (const row of rows) this.holdStoredBusy(row.id, row.provider_name_at_launch);
+  }
+
+  /**
+   * A stored `busy` survives a restart and the end of its stream, but its timers do not. Give it
+   * a deadline: the output timeout for output-driven providers, the turn fallback for
+   * turn-evidence providers (their transcript watcher reports the real turn state when it
+   * attaches).
+   */
+  private holdStoredBusy(sessionId: string, providerName: string | null): void {
+    const turn = this.turnRecord(sessionId);
+    if (turn.hold !== null) return;
+    if (providerTraits(providerName).transcriptTurns) {
+      turn.hold = 'turn';
+      this.armFallback(sessionId);
+    } else {
+      turn.hold = 'output';
+      this.lastSignalAt.set(sessionId, Date.now());
+      this.scheduleIdle(sessionId);
     }
   }
 
@@ -197,6 +253,16 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
 
     session.stream.on('frame', listener);
     this.frameListeners.set(sessionId, listener);
+
+    // The caller has already registered its PTY, so a failed read here must not reach it.
+    try {
+      const row = this.readSession(sessionId);
+      if (row?.status === 'running' && row.activity_state === 'busy') {
+        this.holdStoredBusy(sessionId, row.provider_name_at_launch);
+      }
+    } catch (error) {
+      logger.warn({ sessionId, error }, 'Failed to give a stored busy state its deadline');
+    }
   }
 
   /** Extend the activity suppression window for a session (e.g. after PTY resize). */
@@ -204,11 +270,16 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     this.suppressUntil.set(sessionId, suppressUntil);
   }
 
+  getBackground(sessionId: string): BackgroundWork | undefined {
+    return this.turns.get(sessionId)?.background;
+  }
+
   /** Remove a session's frame listener, timers and turn record. */
   clearSession(sessionId: string): void {
     this.clearTimers(sessionId);
     this.lastSignalAt.delete(sessionId);
     this.turns.delete(sessionId);
+    this.scopes.delete(sessionId);
 
     const listener = this.frameListeners.get(sessionId);
     if (listener) {
@@ -296,11 +367,20 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
   private turnStopped(signal: SessionTurnHookSignal): void {
     const row = this.readSession(signal.sessionId);
     if (row?.status !== 'running') return;
+    // Also an end that is too old for the activity: the store has its own order.
+    this.pendingQuestions?.endMainTurn(signal.sessionId, 'hook', signal.firedAtMs);
     const turn = this.turnRecord(signal.sessionId);
     const policy = providerTraits(row.provider_name_at_launch).activity;
     if (policy === 'hook-and-transcript') {
       // A Stop from before the latest prompt ended the previous turn, not this one.
       if (!this.closeClaudeTurn(turn, signal.firedAtMs)) return;
+      if (turn.lastStopAtMs === undefined || signal.firedAtMs >= turn.lastStopAtMs) {
+        turn.lastStopAtMs = signal.firedAtMs;
+        const changed = observeBackground(turn, signal.backgroundTasks);
+        // The transcript can publish idle first. Only the journal needs the extra observation.
+        if (changed && row.activity_state !== 'busy')
+          this.recordActivity(signal.sessionId, 'idle', { backgroundOnly: true });
+      }
     } else if (policy === 'stop-hook') {
       turn.outputIgnoredUntil = Date.now() + POST_STOP_OUTPUT_GRACE_MS;
     }
@@ -314,6 +394,14 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     if (!traits.transcriptTurns) return;
     const turn = this.turnRecord(signal.sessionId);
     const busy = row.activity_state === 'busy';
+    if (signal.questionResult) {
+      const { toolUseId, rejected } = signal.questionResult;
+      this.pendingQuestions?.clearByToolUseId(
+        signal.sessionId,
+        toolUseId,
+        rejected ? 'not_open' : 'answered',
+      );
+    }
     const state = signal.turn;
 
     if (!state) {
@@ -321,6 +409,7 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
       return;
     }
     turn.transcriptOpen = state.open;
+    if (!state.open) this.pendingQuestions?.endMainTurn(signal.sessionId, 'transcript', state.atMs);
 
     if (traits.activity === 'transcript') {
       if (state.open) this.holdByTurn(signal.sessionId, busy, signal.grew);
@@ -346,6 +435,7 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
   private openClaudeTurn(turn: TurnRecord, atMs: number): boolean {
     turn.hasTurnEvidence = true;
     if (atMs <= turn.closedAtMs) return false;
+    turn.background = undefined;
     turn.openedAtMs = Math.max(turn.openedAtMs, atMs);
     return true;
   }
@@ -388,17 +478,48 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     if (busy && turn.hold === 'turn') this.armFallback(sessionId);
   }
 
-  private endTurn(sessionId: string, busy: boolean): void {
+  /** `fallback`: no turn evidence ended this turn, only the missing output. */
+  private endTurn(sessionId: string, busy: boolean, fallback = false): void {
     const turn = this.turnRecord(sessionId);
     const heldByTurn = turn.hold === 'turn';
     this.clearTimers(sessionId);
     this.lastSignalAt.delete(sessionId);
     turn.hold = null;
-    // The question belongs to the turn that asked it. If its PostToolUse never arrived, this
-    // keeps the entry from holding the next turn open.
-    this.pendingQuestions?.clearBySession(sessionId, 'turn-ended');
     // A turn's busy time runs to its end: stamp it, so agent time stops exactly there.
-    if (busy) this.transitionToIdle(sessionId, heldByTurn);
+    if (busy) this.transitionToIdle(sessionId, heldByTurn, fallback);
+  }
+
+  private recordActivity(
+    sessionId: string,
+    code: 'busy' | 'idle',
+    flags?: { fallback?: true; backgroundOnly?: true },
+  ): void {
+    const scope = this.scopeOf(sessionId);
+    // A session without an agent belongs to no project.
+    if (!scope?.agentId) return;
+    const work = code === 'idle' ? this.getBackground(sessionId) : undefined;
+    this.journal.append(scope.projectId, {
+      kind: 'activity',
+      code,
+      ref: scope.agentId,
+      trackId: scope.trackId,
+      related: { sessionId },
+      ...(work?.oldestSince && {
+        counters: { subagents: work.subagents, shells: work.shells, other: work.other },
+      }),
+      details: { ...flags, ...(work?.oldestSince && { oldestSince: work.oldestSince }) },
+    });
+  }
+
+  private scopeOf(sessionId: string): SessionProjectScope | null {
+    const cached = this.scopes.get(sessionId);
+    if (cached) return cached;
+    const scope = this.sessionRows.getSessionProjectScope(sessionId);
+    if (!scope) return null;
+    const [oldest] = this.scopes.keys();
+    if (this.scopes.size >= MAX_CACHED_SCOPES) this.scopes.delete(oldest);
+    this.scopes.set(sessionId, scope);
+    return scope;
   }
 
   private markBusy(sessionId: string, busy: boolean): void {
@@ -408,6 +529,7 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     }
     const now = new Date().toISOString();
     this.sessionRows.markBusy(sessionId, now);
+    this.recordActivity(sessionId, 'busy');
     this.eventEmitter.emit('session.activity.changed', {
       sessionId,
       state: 'busy',
@@ -445,7 +567,7 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
       }
       logger.info({ sessionId }, 'No turn end evidence — idle after the turn fallback');
       const row = this.readSession(sessionId);
-      this.endTurn(sessionId, row?.activity_state === 'busy');
+      this.endTurn(sessionId, row?.activity_state === 'busy', true);
     }, TURN_FALLBACK_IDLE_MS);
     timer.unref?.();
     this.fallbackTimers.set(sessionId, timer);
@@ -494,7 +616,7 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     this.clearTurnTimers(sessionId);
   }
 
-  private transitionToIdle(sessionId: string, stampActivity: boolean): void {
+  private transitionToIdle(sessionId: string, stampActivity: boolean, fallback = false): void {
     const row = this.readSession(sessionId);
     if (row?.status !== 'running') return;
 
@@ -504,6 +626,8 @@ export class TerminalActivityService implements OnApplicationBootstrap, OnModule
     } else {
       this.sessionRows.markIdle(sessionId, now);
     }
+    if (row.activity_state === 'busy')
+      this.recordActivity(sessionId, 'idle', fallback ? { fallback } : undefined);
     this.eventEmitter.emit('session.activity.changed', {
       sessionId,
       state: 'idle',

@@ -10,7 +10,7 @@ describe('StandaloneTerminalService', () => {
     createEmptySession: jest.Mock;
     setAlternateScreen: jest.Mock;
     destroyExpectedSession: jest.Mock;
-    sessionExists: jest.Mock;
+    checkSession: jest.Mock;
     listAllSessionNames: jest.Mock;
   };
   let registry: { create: jest.Mock; bind: jest.Mock; dispose: jest.Mock };
@@ -32,7 +32,7 @@ describe('StandaloneTerminalService', () => {
       createEmptySession: jest.fn().mockResolvedValue(undefined),
       setAlternateScreen: jest.fn().mockResolvedValue(undefined),
       destroyExpectedSession: jest.fn().mockResolvedValue({ outcome: 'destroyed' }),
-      sessionExists: jest.fn().mockResolvedValue(true),
+      checkSession: jest.fn().mockResolvedValue('alive'),
       listAllSessionNames: jest.fn().mockResolvedValue(new Set()),
     };
     registry = { create: jest.fn(), bind: jest.fn(), dispose: jest.fn() };

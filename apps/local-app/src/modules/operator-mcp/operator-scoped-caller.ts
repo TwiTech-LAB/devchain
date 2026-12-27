@@ -19,7 +19,17 @@ export interface ScopedOperatorCaller {
   kind: 'oauth';
   authority: OperatorWorkspaceAuthority;
   currentAuthority(): OperatorWorkspaceAuthority | null;
-  fallback?: OperatorFallbackTarget & { confirmDestructive: boolean; peerListOnly?: true };
+  fallback?: OperatorFallbackTarget & {
+    confirmDestructive: boolean;
+    codeReadingEnabled: boolean;
+    peerListOnly?: true;
+  };
+  /** An app has this in the owner of its authority. */
+  held?: never;
+  /** When the authority of the call ends, in epoch milliseconds. Unknown: the call may not wait. */
+  expiresAt?: number;
+  /** On a VM: home already decided that this proxied call may wait. */
+  waitPermit?: boolean;
   reportAccess?(access: OperatorProjectAccess): void;
   reportUnknownOutcome?(): void;
 }
@@ -47,7 +57,9 @@ export function operatorBriefing(caller: { kind: string } | ScopedOperatorCaller
   if (permission !== OPERATOR_READ_SCOPE)
     return { ...OPERATOR_BRIEFING, role: scope + '\n\n' + OPERATOR_BRIEFING.role };
   return {
+    rules: OPERATOR_BRIEFING.rules,
     role: scope + ' You have read-only access. Report progress and pending decisions to the user.',
+    changes: OPERATOR_BRIEFING.changes,
     workflow:
       'Use devchain_operations_read with projects.list-progress. Use projects.get-context and projects.get-progress with params.id for one authorized project.',
     questions:

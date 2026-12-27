@@ -189,10 +189,9 @@ export class CopilotAdapter
   readonly hooksProvideTranscriptPath = false;
   readonly managedHookEnvKeys = [SESSION_START_SOURCE_ENV] as const;
 
-  // Same DEVCHAIN_* env contract as Claude — the relay reads these to attribute the
-  // hook to a devchain session and no-ops when they're absent (blast-radius guard).
   buildHookEnv(context: HookEnvContext): Record<string, string> {
     return {
+      DEVCHAIN_HOOK_PROVIDER: this.providerName,
       DEVCHAIN_API_URL: context.apiUrl,
       DEVCHAIN_PROJECT_ID: context.projectId,
       DEVCHAIN_AGENT_ID: context.agentId,

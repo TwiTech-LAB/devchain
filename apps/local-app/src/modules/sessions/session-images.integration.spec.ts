@@ -60,7 +60,7 @@ describe('image staging on the session owner', () => {
     apps = await startTwoInstances({
       configureModule: (builder) =>
         builder.overrideProvider(TerminalIOService).useValue({
-          sessionExists: jest.fn(async ({ name }) => name === tmux),
+          checkSession: jest.fn(async ({ name }) => (name === tmux ? 'alive' : 'gone')),
           startHealthCheck: jest.fn(),
           listAllSessionNames: jest.fn(async () => new Set([tmux])),
           listSessions: jest.fn(async () => []),

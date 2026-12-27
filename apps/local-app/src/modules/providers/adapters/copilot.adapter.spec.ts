@@ -89,6 +89,7 @@ describe('CopilotAdapter', () => {
       });
 
       expect(env).toEqual({
+        DEVCHAIN_HOOK_PROVIDER: 'copilot',
         DEVCHAIN_API_URL: 'http://127.0.0.1:3000',
         DEVCHAIN_PROJECT_ID: 'proj-1',
         DEVCHAIN_AGENT_ID: 'agent-1',

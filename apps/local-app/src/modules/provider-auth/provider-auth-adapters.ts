@@ -89,6 +89,28 @@ export const PROVIDER_AUTH_ADAPTERS: Record<string, ProviderAuthAdapterSpec> = {
   opencode: { payloadKind: 'opencode-entry' },
 };
 
+/** A login file that DevChain can place on a VM, relative to the VM user's home. */
+export interface PlacedLoginFile {
+  provider: string;
+  path: string;
+  /** The CLI on the VM writes the file again, so its content can be newer than what was sent. */
+  rewritten: boolean;
+}
+
+/** The VM removes exactly these files on request: exact paths only, never a folder or pattern. */
+export function placedLoginFiles(): PlacedLoginFile[] {
+  const files: PlacedLoginFile[] = [];
+  for (const [provider, spec] of Object.entries(PROVIDER_AUTH_ADAPTERS)) {
+    if (spec.payloadKind === 'files') {
+      files.push({ provider, path: spec.filePath, rewritten: true });
+    } else if (spec.payloadKind === 'env' && spec.claimFile) {
+      files.push({ provider, path: spec.claimFile.path, rewritten: false });
+    }
+  }
+  files.push({ provider: 'opencode', path: OPENCODE_AUTH_FILE_PATH, rewritten: true });
+  return files;
+}
+
 /** Whether a stored payload fits its provider's spec; an OpenCode group fits the OpenCode spec. */
 export function specAcceptsPayload(
   spec: ProviderAuthAdapterSpec,

@@ -1,4 +1,4 @@
-Technical Lead — SOP (v1.8)
+Technical Lead — SOP (v1.11)
 
 Type: agent-instructions
 Priority: mandatory

@@ -1,3 +1,5 @@
+import { MAX_ANSWER_PARTS } from '@devchain/shared';
+import { z } from 'zod';
 import type { NormalizedAskUserQuestion } from '../../events/catalog/claude.hooks.ask_user_question.pending';
 
 /** Claude Code's AskUserQuestion tool name (the relay matcher value). */
@@ -63,3 +65,44 @@ export function normalizeAskUserQuestions(
 
   return normalized.length > 0 ? normalized : null;
 }
+
+const claudeHook = z
+  .object({
+    sessionId: z.string().uuid(),
+    claudeSessionId: z.string().min(1),
+    toolName: z.literal(ASK_USER_QUESTION_TOOL),
+    firedAtMs: z.number().int().nonnegative().safe(),
+    toolInput: z.object({
+      questions: z
+        .array(
+          z
+            .object({
+              options: z.array(z.unknown()).max(MAX_OPTIONS),
+            })
+            .passthrough(),
+        )
+        .max(MAX_QUESTIONS),
+    }),
+  })
+  .strict();
+
+const callId = z.string().regex(/\S/);
+const openCodeHook = z
+  .object({
+    provider: z.literal('opencode'),
+    sessionId: z.string().uuid(),
+    call: z.object({ session: callId, message: callId, id: callId }).strict(),
+    fields: z
+      .array(z.enum(['string', 'multiselect']))
+      .min(1)
+      .max(MAX_ANSWER_PARTS),
+  })
+  .strict();
+
+const openCodeReceipt = openCodeHook.omit({ fields: true }).extend({ accepted: z.boolean() });
+export const QuestionAnswerHookSchema = z.union([claudeHook, openCodeHook, openCodeReceipt]);
+export type OpenCodeHook = z.infer<typeof openCodeHook>;
+export type QuestionAnswerHook = z.infer<typeof QuestionAnswerHookSchema>;
+export type QuestionAnswers = Record<string, string>;
+export type ProviderAnswers = QuestionAnswers | string[][];
+export type QuestionAnswerResponse = { answers?: QuestionAnswers } | { parts: string[][] };

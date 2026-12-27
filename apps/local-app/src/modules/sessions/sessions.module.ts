@@ -1,3 +1,4 @@
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import { SessionRowsModule } from '../storage/sessions/session-rows.module';
 import { Module } from '@nestjs/common';
 import { SessionsService } from './services/sessions.service';
@@ -28,6 +29,7 @@ import { EventsCoreModule } from '../events/events-core.module';
 import { HooksModule } from '../hooks/hooks.module';
 import { ProviderAdaptersModule } from '../providers/adapters/provider-adapters.module';
 import { TeamsStore } from '../teams/storage/teams.store';
+import { ProviderCliStateModule } from '../providers/services/provider-cli-state.module';
 import { ProvidersModule } from '../providers/providers.module';
 import { RealtimeBroadcastModule } from '../realtime/realtime-broadcast.module';
 import { SessionsReadModule } from './sessions-read.module';
@@ -60,7 +62,9 @@ import { AgentReportStore } from './services/agent-report.store';
     SettingsModule,
     HooksModule,
     ProviderAdaptersModule,
+    ProjectChangesModule,
     ProvidersModule,
+    ProviderCliStateModule,
     RuntimeContextCaptureModule,
     RuntimeDirectoryModule,
     SessionTerminalRuntimeModule,

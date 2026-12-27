@@ -1,3 +1,4 @@
+import { QuestionAnswerService } from './question-answer.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { HooksService } from './hooks.service';
@@ -7,14 +8,13 @@ import { PendingAskUserQuestionService } from './pending-ask-user-question.servi
 import type { HookEventData } from '../dtos/hook-event.dto';
 import { RuntimeContextCaptureService } from '../../runtime-context-capture/runtime-context-capture.service';
 
-jest.mock('../../../common/logging/logger', () => ({
-  createLogger: () => ({
-    info: jest.fn(),
-    error: jest.fn(),
-    warn: jest.fn(),
-    debug: jest.fn(),
-  }),
-}));
+jest.mock('../../../common/logging/logger', () => {
+  const logger = { info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() };
+  return { createLogger: () => logger };
+});
+const mockLogger = jest
+  .requireMock<{ createLogger: () => Record<string, jest.Mock> }>('../../../common/logging/logger')
+  .createLogger();
 
 describe('HooksService', () => {
   let service: HooksService;
@@ -25,6 +25,7 @@ describe('HooksService', () => {
     clearByToolUseId: jest.Mock;
     getBySession: jest.Mock;
     clearBySession: jest.Mock;
+    requestPermission: jest.Mock;
   };
   let mockRuntimeContextCapture: { capture: jest.Mock };
   let mockEventEmitter: { emit: jest.Mock };
@@ -96,6 +97,7 @@ describe('HooksService', () => {
       clearByToolUseId: jest.fn().mockReturnValue(true),
       getBySession: jest.fn().mockReturnValue([]),
       clearBySession: jest.fn().mockReturnValue(0),
+      requestPermission: jest.fn(),
     };
     mockEventEmitter = { emit: jest.fn() };
     mockRuntimeContextCapture = {
@@ -113,6 +115,7 @@ describe('HooksService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         HooksService,
+        { provide: QuestionAnswerService, useValue: { receive: jest.fn() } },
         { provide: STORAGE_SERVICE, useValue: mockStorage },
         { provide: EventsService, useValue: mockEvents },
         { provide: PendingAskUserQuestionService, useValue: mockPending },
@@ -369,6 +372,62 @@ describe('HooksService', () => {
     });
   });
 
+  describe('the hooks of a permission prompt', () => {
+    const firedAtMs = 1_700_000_000_000;
+    const { source: _source, ...common } = basePayload as Extract<
+      HookEventData,
+      { hookEventName: 'SessionStart' }
+    >;
+    const request = {
+      ...common,
+      claudeSessionId: 'claude-session-1',
+      hookEventName: 'PermissionRequest' as const,
+      toolName: 'Bash',
+      firedAtMs,
+    };
+
+    it.each([
+      ['a sub-agent', { subagentId: 'sub', subagentType: 'Explore' }, true],
+      ['the main agent', {}, false],
+      ['a main agent with a type', { subagentType: 'reviewer' }, false],
+    ])(
+      'reports a request of %s, gives no decision and logs nothing',
+      async (_name, agent, isSub) => {
+        mockLogger.info.mockClear();
+        mockPending.requestPermission.mockReturnValue({ requestId: 'id', isOpen: false });
+        await expect(service.handleHookEvent({ ...request, ...agent })).resolves.toEqual({
+          ok: true,
+          handled: true,
+          data: {},
+        });
+        expect(mockPending.requestPermission).toHaveBeenCalledWith({
+          sessionId: SESSION_ID,
+          subagent: isSub ? { id: 'sub', type: 'Explore' } : null,
+          tool: 'Bash',
+          firedAtMs,
+        });
+        expect(mockLogger.info).not.toHaveBeenCalled();
+        expect(mockEvents.publish).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['the question, which has its own hook', { toolName: 'AskUserQuestion' }],
+      ['an internal helper of Claude', { subagentId: 'helper' }],
+      ['an unknown session', { sessionId: null }],
+    ])('ignores a request of %s', async (_name, fields) => {
+      const result = await service.handleHookEvent({ ...request, ...fields });
+      expect(result).toEqual({ ok: true, handled: false, data: {} });
+      expect(mockPending.requestPermission).not.toHaveBeenCalled();
+    });
+
+    it('drops a request of a runtime that a rollback replaced', async () => {
+      service.fenceRuntime(SESSION_ID);
+      await service.handleHookEvent(request);
+      expect(mockPending.requestPermission).not.toHaveBeenCalled();
+    });
+  });
+
   describe('handleHookEvent — PreToolUse(AskUserQuestion)', () => {
     it('stores normalized questions and publishes the pending event', async () => {
       const result = await service.handleHookEvent(prePayload);
@@ -398,7 +457,7 @@ describe('HooksService', () => {
       const pending = new PendingAskUserQuestionService();
       mockPending.set.mockImplementation(pending.set.bind(pending));
       await service.handleHookEvent(prePayload);
-      pending.clearBySession(SESSION_ID, 'turn-ended');
+      pending.clearByToolUseId(SESSION_ID, 'toolu_abc', 'answered');
       await service.handleHookEvent({ ...prePayload, toolUseId: 'next' });
       mockEvents.publish.mockClear();
       await expect(service.handleHookEvent(prePayload)).resolves.toMatchObject({ handled: false });
@@ -449,14 +508,14 @@ describe('HooksService', () => {
   });
 
   describe('handleHookEvent — PostToolUse(AskUserQuestion)', () => {
-    it('clears the pending entry and publishes the resolved event', async () => {
+    it('clears the pending entry', async () => {
       const result = await service.handleHookEvent(postPayload);
 
       expect(result).toEqual({ ok: true, handled: true, data: { cleared: true } });
-      expect(mockPending.clearByToolUseId).toHaveBeenCalledWith(SESSION_ID, 'toolu_abc');
-      expect(mockEvents.publish).toHaveBeenCalledWith(
-        'claude.hooks.ask_user_question.resolved',
-        expect.objectContaining({ sessionId: SESSION_ID, toolUseId: 'toolu_abc' }),
+      expect(mockPending.clearByToolUseId).toHaveBeenCalledWith(
+        SESSION_ID,
+        'toolu_abc',
+        'answered',
       );
     });
 

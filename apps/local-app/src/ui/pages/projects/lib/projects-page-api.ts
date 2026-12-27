@@ -75,4 +75,5 @@ export interface WorkspaceTransitionDevice {
   readonly kid: string;
   readonly label?: string;
   readonly localAlias?: string;
+  readonly olderEntry?: boolean;
 }

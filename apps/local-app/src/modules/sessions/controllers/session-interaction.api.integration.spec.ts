@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { createApiTestApp, type ApiTestApp } from '../../../common/test/api-test-app';
 import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
+import { MobileChatRpcService } from '../../cloud-tunnel/services/mobile-chat-rpc.service';
+import { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
 import { AgentReportStore } from '../services/agent-report.store';
 import { ActiveSessionLookup } from '../services/active-session-lookup.service';
 import { SessionsMessageLogReadFacade } from '../services/sessions-message-log-read.facade';
 import { CliForegroundExecutor } from '../../terminal/services/process-executor/fake-process-executor';
 import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
+import screens from '../../terminal/services/terminal-io/__fixtures__/prompt-screens.json';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
+import { HumanPromptStateService } from '../../terminal/services/human-prompt-state.service';
 import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 
 // HTTP injection exercises request validation, real ownership queries and delivery ordering.
@@ -288,50 +292,80 @@ describe('Session interaction API', () => {
     expect(terminalWrites().filter((argv) => argv[1] === 'paste-buffer')).toHaveLength(1);
   });
 
-  it('dismisses the open question before pasting and leaves a new question open on replay', async () => {
-    setQuestion();
-    const clientMessageId = randomUUID();
-    expect((await sendMessage(agentId, { clientMessageId })).statusCode).toBe(201);
-    expect(terminalWrites()).toEqual([
-      ['tmux', 'send-keys', '-t', `=${tmuxName}:`, 'Escape'],
-      ['tmux', 'paste-buffer', '-b', expect.any(String), '-t', `=${tmuxName}:`],
-      ['tmux', 'send-keys', '-t', `=${tmuxName}:`, 'Enter'],
-    ]);
-    expect((await readSession(sessionId, 'pending-questions')).json()).toEqual([]);
+  describe('when a key of the operator left a digit in the prompt', () => {
+    const code = 'PROMPT_NOT_CLEAR';
+    const text =
+      'A key of the operator left text or a menu in the prompt of this agent. Nothing was sent. ' +
+      'Clear the prompt, then send the message again.';
+    let screen: 'digit' | 'empty';
 
-    setQuestion(sessionId, 'next-question');
-    executor.reset();
-    expect((await sendMessage(agentId, { clientMessageId })).statusCode).toBe(201);
-    expect(executor.calls).toEqual([]);
-    expect((await readSession(sessionId, 'pending-questions')).json()).toMatchObject([
-      { toolUseId: 'next-question' },
-    ]);
+    beforeEach(() => {
+      screen = 'digit';
+      jest
+        .spyOn(api.app.get(ProviderAdapterFactory), 'getRuntimePromptBehaviorForAgent')
+        .mockResolvedValue({ inputPromptMarker: '❯' });
+      const terminal = api.app.get(TerminalSessionRegistry).get(sessionId)!;
+      api.app
+        .get(HumanPromptStateService)
+        .captureTerminalInput(tmuxName)
+        .recordGuardedKey({ lifetimeId: terminal.lifetimeId, key: '1', at: performance.now() });
+      const run = executor.run.bind(executor);
+      jest.spyOn(executor, 'run').mockImplementation(async (options) => {
+        const result = await run(options);
+        if (options.argv[1] !== 'display-message' || !options.argv.includes('capture-pane'))
+          return result;
+        const { rows, cursor } = screens.find(
+          (s) => s.program === 'claude' && s.screen === screen,
+        )!;
+        const header = `${cursor.x} ${cursor.y} 80 24 0 0000 0 [0] 1 $1 1 %42 1234 ${tmuxName}`;
+        return { ...result, stdout: `${header}\n${rows.join('\n')}\n` };
+      });
+    });
+
+    it('refuses a message of the operator and each repeat with 409', async () => {
+      const clientMessageId = randomUUID();
+      const atTheSameTime = () =>
+        Promise.all([1, 2].map(() => sendMessage(agentId, { clientMessageId })));
+      for (const shown of ['digit', 'empty'] as const) {
+        screen = shown;
+        for (const response of await atTheSameTime()) {
+          expect(response.statusCode).toBe(409);
+          expect(response.json()).toMatchObject({ code, message: text });
+        }
+      }
+      expect(terminalWrites()).toEqual([]);
+
+      const fresh = await sendMessage(agentId, { clientMessageId: randomUUID() });
+      expect(fresh.statusCode).toBe(201);
+      expect(terminalWrites().map((argv) => argv[1])).toEqual(['paste-buffer', 'send-keys']);
+    });
+
+    it('refuses a message of the phone and its repeat with the same code', async () => {
+      const phone = api.app.get(MobileChatRpcService, { strict: false });
+      const params = { agentId, projectId, text: 'Use red', clientMessageId: randomUUID() };
+      for (const shown of ['digit', 'empty'] as const) {
+        screen = shown;
+        await expect(phone.sendMessage(params)).rejects.toMatchObject({ code, message: text });
+      }
+      expect(terminalWrites()).toEqual([]);
+      const clientMessageIds = [params.clientMessageId];
+      await expect(
+        phone.getPendingMessages({ agentId, projectId, clientMessageIds }),
+      ).resolves.toMatchObject([{ status: 'failed', failureCode: 'tmux_error' }]);
+      await phone.sendMessage({ ...params, clientMessageId: randomUUID() });
+      expect(terminalWrites().map((argv) => argv[1])).toEqual(['paste-buffer', 'send-keys']);
+    });
   });
 
   it('does not Escape on ordinary chat after a missed close and a resolved replacement', async () => {
     setQuestion();
     setQuestion(sessionId, 'next-question');
-    api.app.get(PendingAskUserQuestionService).clearByToolUseId(sessionId, 'next-question');
+    api.app
+      .get(PendingAskUserQuestionService)
+      .clearByToolUseId(sessionId, 'next-question', 'answered');
     expect((await sendMessage(agentId)).statusCode).toBe(201);
     expect(terminalWrites().map((argv) => argv.at(-1))).not.toContain('Escape');
     expect((await readSession(sessionId, 'pending-questions')).json()).toEqual([]);
-  });
-
-  it('clears only the answered question when a new one opens during delivery', async () => {
-    setQuestion();
-    const run = executor.run.bind(executor);
-    jest.spyOn(executor, 'run').mockImplementation(async (options) => {
-      const result = await run(options);
-      if (options.argv[1] === 'send-keys' && options.argv.at(-1) === 'Enter') {
-        setQuestion(sessionId, 'next-question');
-      }
-      return result;
-    });
-
-    expect((await sendMessage(agentId)).statusCode).toBe(201);
-    const pending = await readSession(sessionId, 'pending-questions');
-    expect(pending.statusCode).toBe(200);
-    expect(pending.json()).toEqual([expect.objectContaining({ toolUseId: 'next-question' })]);
   });
 
   it('sends an allowed key through the terminal facade', async () => {
@@ -350,19 +384,165 @@ describe('Session interaction API', () => {
     expect(executor.calls).toEqual([]);
   });
 
-  it.each([undefined, 2000])(
-    'captures a plain-text screen with lines=%s',
-    async (requestedLines) => {
-      const lines = requestedLines ?? 0;
-      const text = 'Screen output\n';
-      executor.enqueueResponse({ type: 'success', stdout: text });
-      const response = await readSession(sessionId, 'screen', projectId, requestedLines);
+  const paneHeader = `0 2 80 24 0 0000 1 [0] 4321 $7 1700000000 %42 1234 ${tmuxName}\n`;
+  const menu = '1. Continue the work\n2. Stop the work now\n';
+
+  it('gives the visible text and its token from one reading', async () => {
+    executor.enqueueResponse({ type: 'success', stdout: paneHeader + menu });
+    const response = await readSession(sessionId, 'screen');
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      text: menu,
+      lines: 0,
+      capturedAt: expect.any(String),
+      screenToken: expect.any(String),
+    });
+    expect(executor.calls.map(({ argv }) => argv[1])).toEqual(['display-message']);
+  });
+
+  it('gives the scrollback with the token of the visible screen, read before it', async () => {
+    executor.enqueueResponse({ type: 'success', stdout: paneHeader + menu });
+    executor.enqueueResponse({ type: 'success', stdout: `Earlier line\n${menu}` });
+    const response = await readSession(sessionId, 'screen', projectId, 2000);
+
+    expect(response.json()).toMatchObject({
+      text: `Earlier line\n${menu}`,
+      lines: 2000,
+      screenToken: expect.any(String),
+    });
+    expect(executor.calls.map(({ argv }) => argv[1])).toEqual(['display-message', 'capture-pane']);
+  });
+
+  it('gives the screen without a token when the reading for the token fails', async () => {
+    executor.enqueueResponse({ type: 'success', stdout: 'not a header\n' });
+    executor.enqueueResponse({ type: 'success', stdout: menu });
+    const response = await readSession(sessionId, 'screen');
+
+    expect(response.json()).toEqual({ text: menu, lines: 0, capturedAt: expect.any(String) });
+  });
+
+  const post = (path: 'keys' | 'control-keys', payload: object, target = sessionId) =>
+    api.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${target}/${path}`,
+      payload: { projectId, ...payload },
+    });
+
+  /** Answers like one pane with a CLI in front and gives the guarded tmux commands. */
+  function tmuxPane() {
+    const run = executor.run.bind(executor);
+    const commands: string[] = [];
+    jest.spyOn(executor, 'run').mockImplementation(async (options) => {
+      const { argv } = options;
+      const result = await run(options);
+      if (argv.includes('capture-pane')) return { ...result, stdout: paneHeader + menu };
+      if (argv[1] !== 'if-shell') return result;
+      commands.push(argv[6]);
+      const nonce = /(\S+)-written$/.exec(argv[6])![1];
+      return { ...result, stdout: `${paneHeader}${menu}${nonce}-written\n` };
+    });
+    return commands;
+  }
+  const readToken = async (target = sessionId) =>
+    (await readSession(target, 'screen')).json<{ screenToken: string }>().screenToken;
+
+  it.each([
+    { key: 'Home' },
+    { key: 'F5' },
+    { key: 'c' },
+    { key: 'Up', modifiers: { shift: true } },
+    { key: 'C-c', modifiers: { ctrl: true } },
+    { key: 'Up', allowScreenChange: true },
+  ])('refuses %j without a screen token and sends nothing', async (payload) => {
+    const response = await post('keys', payload);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      outcome: 'refused',
+      reason: 'screen_token_required',
+      message: expect.stringContaining('sessions.get-screen'),
+    });
+    expect(executor.calls).toEqual([]);
+  });
+
+  it('takes false modifiers and allowScreenChange as not given', async () => {
+    const payload = { key: 'Up', modifiers: { shift: false }, allowScreenChange: false };
+    const response = await post('keys', payload);
+
+    expect(response.json()).toEqual({ ok: true });
+    expect(terminalWrites()).toEqual([['tmux', 'send-keys', '-t', `=${tmuxName}:`, 'Up']]);
+  });
+
+  it('rejects an unknown modifier name', async () => {
+    const response = await post('keys', { key: 'Up', modifiers: { control: true } });
+
+    expect(response.statusCode).toBe(400);
+    expect(executor.calls).toEqual([]);
+  });
+
+  it.each([{ shift: true }, { ctrl: false, shift: true }])(
+    'sends Up with %j and a token as Shift+Up',
+    async (modifiers) => {
+      const commands = tmuxPane();
+      const screenToken = await readToken();
+      const response = await post('keys', { key: 'Up', modifiers, screenToken });
 
       expect(response.statusCode).toBe(200);
-      expect(response.json()).toEqual({ text, lines, capturedAt: expect.any(String) });
-      expect(executor.calls.map(({ argv }) => argv)).toEqual([
-        ['tmux', 'capture-pane', '-p', '-S', `-${lines}`, '-t', `=${tmuxName}:`],
-      ]);
+      expect(response.json()).toMatchObject({
+        outcome: 'written',
+        screenToken: expect.any(String),
+      });
+      expect(commands).toEqual([expect.stringContaining('send-keys -t %42 S-Up ;')]);
+      expect(response.body).not.toMatch(/%42|1234|4321|interaction-agent/);
+    },
+  );
+
+  it('sends Ctrl+C only as a control key, and names that operation in the refusal', async () => {
+    const commands = tmuxPane();
+    const screenToken = await readToken();
+    const refused = await post('keys', { key: 'c', modifiers: { ctrl: true }, screenToken });
+
+    expect(refused.json()).toMatchObject({
+      outcome: 'refused',
+      reason: 'key_not_supported',
+      message: expect.stringContaining('sessions.send-control-key'),
+    });
+    expect(commands).toEqual([]);
+
+    const response = await post('control-keys', { key: 'ctrl+c', screenToken });
+    expect(response.json()).toMatchObject({ outcome: 'written' });
+    expect(commands).toEqual([expect.stringContaining('send-keys -t %42 C-c ;')]);
+  });
+
+  it('requires a token for a control key', async () => {
+    const response = await post('control-keys', { key: 'ctrl+d' });
+
+    expect(response.statusCode).toBe(400);
+    expect(executor.calls).toEqual([]);
+  });
+
+  it('refuses the token of another session with only the screen of the target', async () => {
+    const commands = tmuxPane();
+    const screenToken = await readToken();
+    const registry = api.app.get(TerminalSessionRegistry);
+    registry.dispose(sessionId);
+    registry.create(sessionId, tmuxName);
+    const response = await post('keys', { key: 'Up', screenToken });
+
+    expect(response.json()).toMatchObject({ outcome: 'refused', reason: 'terminal_changed' });
+    expect(commands).toEqual([]);
+  });
+
+  it.each(['keys', 'control-keys'] as const)(
+    '%s answers not_running for a session without a terminal',
+    async (path) => {
+      api.app.get(TerminalSessionRegistry).dispose(sessionId);
+      const response = await post(path, { key: 'ctrl+c', screenToken: 'token' });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ outcome: 'refused', reason: 'not_running' });
+      expect(executor.calls).toEqual([]);
     },
   );
 
@@ -387,8 +567,25 @@ describe('Session interaction API', () => {
     }
   });
 
+  const postToProject = (path: string, target: string, project: string, payload: object) =>
+    api.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${target}/${path}`,
+      payload: { projectId: project, ...payload },
+    });
+
   const actions = [
     { path: 'keys', request: (target: string, project: string) => sendKey(target, 'Up', project) },
+    {
+      path: 'guarded keys',
+      request: (target: string, project: string) =>
+        postToProject('keys', target, project, { key: 'Up', screenToken: 'token' }),
+    },
+    {
+      path: 'control-keys',
+      request: (target: string, project: string) =>
+        postToProject('control-keys', target, project, { key: 'ctrl+c', screenToken: 'token' }),
+    },
     {
       path: 'screen',
       request: (target: string, project: string) => readSession(target, 'screen', project),
@@ -410,6 +607,13 @@ describe('Session interaction API', () => {
       sessionId,
       projectId: foreignProjectId,
     });
+    expect(executor.calls).toEqual([]);
+  });
+
+  it.each(actions)('$path does not find an unknown session', async ({ request }) => {
+    const response = await request(randomUUID(), projectId);
+
+    expect(response.statusCode).toBe(404);
     expect(executor.calls).toEqual([]);
   });
 

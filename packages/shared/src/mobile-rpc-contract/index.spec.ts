@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { MAX_ANSWER_PARTS, MAX_PART_CHOICES } from '../live-questions.js';
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
   MOBILE_RPC_CATALOG,
@@ -328,6 +329,7 @@ const PARAM_FIXTURES = {
   'e2ee.bindNotificationRoutingIdentity': {
     routingKid: 'kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k',
   },
+  'e2ee.listVmKeys': { nonce: 'n'.repeat(16) },
   'vault.listRequests': { types: ['create', 'grant', 'use'] },
   'vault.listRequestCandidates': { requestId: '00000000-0000-4000-8000-000000000301' },
   'vault.fulfillRequest': {
@@ -619,6 +621,15 @@ const RESULT_FIXTURES = {
     routingKid: 'kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k',
     bound: true,
   },
+  'e2ee.listVmKeys': {
+    v: 1,
+    nonce: 'n'.repeat(16),
+    vms: [
+      { kid: 'vm-kid', publicKeyB64: 'vm-key', instanceId: 'instance-2', name: 'My VM' },
+      { kid: 'vm-kid-2', publicKeyB64: 'vm-key-2', instanceId: null, name: 'Signed out' },
+    ],
+    removedKids: ['old-kid'],
+  },
   'vault.listRequests': [
     {
       requestId: '00000000-0000-4000-8000-000000000301',
@@ -680,7 +691,7 @@ const RESULT_FIXTURES = {
 
 describe('mobile RPC catalog', () => {
   it('contains unique methods with the canonical domain counts', () => {
-    expect(MOBILE_RPC_METHODS).toHaveLength(69);
+    expect(MOBILE_RPC_METHODS).toHaveLength(70);
     expect(new Set(MOBILE_RPC_METHODS).size).toBe(MOBILE_RPC_METHODS.length);
     expect(Object.keys(MOBILE_RPC_CATALOG)).toEqual(MOBILE_RPC_METHODS);
 
@@ -688,9 +699,28 @@ describe('mobile RPC catalog', () => {
     expect(counts.board).toHaveLength(19);
     expect(counts.chat).toHaveLength(33);
     expect(counts.terminal).toHaveLength(3);
-    expect(counts.e2ee).toHaveLength(3);
+    expect(counts.e2ee).toHaveLength(4);
     expect(counts.vault).toHaveLength(5);
     expect(counts.operator).toEqual(operatorMethods);
+  });
+
+  // The standalone mobile catalog cannot import the page schema. Guard the shared limits here.
+  it('matches the page limits for multipart answers and excludes page-only controls', () => {
+    const method = 'chat.applyQuestionAction';
+    const params = PARAM_FIXTURES[method];
+    const { sessionId, runId, revision, actionKey } = params.input;
+    const valid = (action: string, extra: object = {}) =>
+      getMobileRpcParamsSchema(method).safeParse({
+        ...params,
+        input: { sessionId, runId, revision, actionKey, action, ...extra },
+      }).success;
+    const choiceIds = Array.from({ length: MAX_PART_CHOICES }, (_, i) => String(i + 1));
+    const parts = Array.from({ length: MAX_ANSWER_PARTS }, () => ({ choiceIds }));
+    expect(valid('answer', { parts })).toBe(true);
+    expect(valid('answer', { parts: [...parts, { text: 'extra' }] })).toBe(false);
+    expect(valid('answer', { parts: [{ choiceIds: [...choiceIds, 'extra'] }] })).toBe(false);
+    expect(valid('keep')).toBe(false);
+    expect(valid('unkeep')).toBe(false);
   });
 
   it('accepts unknown provider usage values and extra fields in chat.getProviderUsage results', () => {
@@ -749,7 +779,7 @@ describe('mobile RPC catalog', () => {
       expect(acceptsAdditiveField, method).toBe(!strictMethods.includes(method));
     }
 
-    expect(MOBILE_RPC_METHODS).toHaveLength(strictMethods.length + 44);
+    expect(MOBILE_RPC_METHODS).toHaveLength(strictMethods.length + 45);
   });
 
   it.each([
@@ -791,6 +821,7 @@ describe('mobile RPC catalog', () => {
       ...questionMethods,
       'e2ee.revokeDeviceKey',
       'e2ee.bindNotificationRoutingIdentity',
+      'e2ee.listVmKeys',
       'vault.listRequestCandidates',
       'vault.fulfillRequest',
       'vault.denyRequest',

@@ -3,6 +3,7 @@ import {
   sqliteTable,
   text,
   integer,
+  real,
   unique,
   uniqueIndex,
   index,
@@ -11,6 +12,7 @@ import {
   check,
   type AnySQLiteColumn,
 } from 'drizzle-orm/sqlite-core';
+import { GATE_DECISIONS, GATE_FINDING_TIERS, GATE_REQUEST_KINDS } from '../models/domain.models';
 
 export const DEFAULT_PROJECT_WORKSPACE_ID = '0defa017-0000-4000-8000-000000000001';
 
@@ -669,25 +671,31 @@ export const epics = sqliteTable(
     version: integer('version').notNull().default(1),
     data: text('data', { mode: 'json' }), // JSON object
     skillsRequired: text('skills_required'),
+    kind: text('kind', { enum: ['phase', 'remediation', 'backlog', 'general'] }),
+    // No foreign keys: the recorded source IDs outlive the source epics.
+    remediatesEpicId: text('remediates_epic_id'),
+    remediatesTaskId: text('remediates_task_id'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
   (table) => ({
+    kindCheck: check(
+      'epics_kind_check',
+      sql`${table.kind} IS NULL OR ${table.kind} IN ('phase', 'remediation', 'backlog', 'general')`,
+    ),
     projectIdIdx: index('epics_project_id_idx').on(table.projectId),
     parentIdIdx: index('epics_parent_id_idx').on(table.parentId),
     agentIdIdx: index('epics_agent_id_idx').on(table.agentId),
-    parentFk: foreignKey(() => ({
+    parentFk: foreignKey({
       columns: [table.parentId],
       foreignColumns: [table.id],
-      onDelete: 'set null',
       name: 'epics_parent_id_fk',
-    })),
-    agentFk: foreignKey(() => ({
+    }).onDelete('set null'),
+    agentFk: foreignKey({
       columns: [table.agentId],
       foreignColumns: [agents.id],
-      onDelete: 'set null',
       name: 'epics_agent_id_fk',
-    })),
+    }).onDelete('set null'),
   }),
 );
 
@@ -1480,6 +1488,119 @@ export const events = sqliteTable(
   }),
 );
 
+export const gateEvents = sqliteTable(
+  'gate_events',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    recordedAt: text('recorded_at').notNull(),
+    fact: text('fact', {
+      enum: ['request', 'request_epic', 'delivery', 'reply', 'triage', 'finding', 'finding_event'],
+    }).notNull(),
+    requestId: text('request_id'),
+    ref: text('ref'),
+    kind: text('kind', { enum: GATE_REQUEST_KINDS }),
+    trackId: text('track_id'),
+    epicId: text('epic_id'),
+    phaseRootId: text('phase_root_id'),
+    agentId: text('agent_id'),
+    agentName: text('agent_name'),
+    agentRole: text('agent_role'),
+    sessionId: text('session_id'),
+    runId: text('run_id'),
+    attemptId: text('attempt_id'),
+    outcome: text('outcome', { enum: ['pending', 'queued', 'delivered', 'failed'] }),
+    decision: text('decision', { enum: GATE_DECISIONS }),
+    tier: text('tier', { enum: GATE_FINDING_TIERS }),
+  },
+  (t) => ({
+    factCheck: check(
+      'gate_events_fact_check',
+      sql`${t.fact} IN ('request','request_epic','delivery','reply','triage','finding','finding_event')`,
+    ),
+    refIdx: uniqueIndex('gate_events_project_ref_idx')
+      .on(t.projectId, t.ref)
+      .where(sql`${t.fact} = 'request'`),
+    membershipIdx: uniqueIndex('gate_events_project_membership_idx')
+      .on(t.projectId, t.requestId, t.epicId)
+      .where(sql`${t.fact} = 'request_epic'`),
+    replyIdx: uniqueIndex('gate_events_project_reply_idx')
+      .on(t.projectId, t.requestId, t.agentId)
+      .where(sql`${t.fact} = 'reply'`),
+    findingIdx: uniqueIndex('gate_events_project_finding_idx')
+      .on(t.projectId, t.requestId, t.ref)
+      .where(sql`${t.fact} = 'finding'`),
+    recordedIdx: index('gate_events_project_recorded_idx').on(t.projectId, t.recordedAt),
+    phaseIdx: index('gate_events_project_phase_idx').on(t.projectId, t.phaseRootId),
+    epicIdx: index('gate_events_project_epic_idx').on(t.projectId, t.epicId),
+    requestIdx: index('gate_events_project_request_idx').on(t.projectId, t.requestId),
+  }),
+);
+
+// Append-only epic history. Only the project is a foreign key: rows outlive the
+// epics, agents, tracks and sessions they name, and go only with the project.
+export const workEvents = sqliteTable(
+  'work_events',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    sourceEventId: text('source_event_id').notNull().unique(),
+    recordedAt: text('recorded_at').notNull(),
+    occurredAt: text('occurred_at').notNull(),
+    fact: text('fact', { enum: ['epic_created', 'epic_updated', 'epic_deleted'] }).notNull(),
+    epicId: text('epic_id').notNull(),
+    parentEpicId: text('parent_epic_id'),
+    rootEpicId: text('root_epic_id').notNull(),
+    rootKind: text('root_kind'),
+    remediatesEpicId: text('remediates_epic_id'),
+    remediatesTaskId: text('remediates_task_id'),
+    trackId: text('track_id'),
+    actorType: text('actor_type', { enum: ['agent', 'guest'] }),
+    actorAgentId: text('actor_agent_id'),
+    actorSessionId: text('actor_session_id'),
+    actorRunId: text('actor_run_id'),
+    actorName: text('actor_name'),
+    actorRole: text('actor_role'),
+    actorProvider: text('actor_provider'),
+    actorModel: text('actor_model'),
+    fromStatusId: text('from_status_id'),
+    fromStatusLabel: text('from_status_label'),
+    toStatusId: text('to_status_id'),
+    toStatusLabel: text('to_status_label'),
+    fromAgentId: text('from_agent_id'),
+    fromAgentName: text('from_agent_name'),
+    fromAgentRole: text('from_agent_role'),
+    fromAgentProvider: text('from_agent_provider'),
+    fromAgentModel: text('from_agent_model'),
+    toAgentId: text('to_agent_id'),
+    toAgentName: text('to_agent_name'),
+    toAgentRole: text('to_agent_role'),
+    toAgentProvider: text('to_agent_provider'),
+    toAgentModel: text('to_agent_model'),
+    detailJson: text('detail_json'),
+  },
+  (table) => ({
+    projectRecordedIdx: index('work_events_project_recorded_idx').on(
+      table.projectId,
+      table.recordedAt,
+    ),
+    projectRootIdx: index('work_events_project_root_idx').on(table.projectId, table.rootEpicId),
+    projectActorRunIdx: index('work_events_project_actor_run_idx').on(
+      table.projectId,
+      table.actorRunId,
+    ),
+    projectEpicIdx: index('work_events_project_epic_idx').on(table.projectId, table.epicId),
+    projectRemediatesIdx: index('work_events_project_remediates_idx').on(
+      table.projectId,
+      table.remediatesEpicId,
+    ),
+  }),
+);
+
 export const epicTimeTeamBatchEventBarriers = sqliteTable(
   'epic_time_team_batch_event_barriers',
   {
@@ -2085,5 +2206,90 @@ export const automationSubscribers = sqliteTable(
     eventNameIdx: index('automation_subscribers_event_name_idx').on(table.eventName),
     // Index for enabled subscribers
     enabledIdx: index('automation_subscribers_enabled_idx').on(table.enabled),
+  }),
+);
+
+// Session and agent identities are snapshots that survive cleanup and reassignment.
+export const usageRuns = sqliteTable(
+  'usage_runs',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    sessionId: text('session_id').notNull(),
+    ordinal: integer('ordinal').notNull(),
+    kind: text('kind', {
+      enum: ['launch', 'restore', 'fork', 'rollback', 'rebind', 'adopted'],
+    }).notNull(),
+    parentSessionId: text('parent_session_id'),
+    agentId: text('agent_id'),
+    agentName: text('agent_name'),
+    agentRole: text('agent_role'),
+    trackId: text('track_id'),
+    providerName: text('provider_name'),
+    providerConfigName: text('provider_config_name'),
+    configuredModel: text('configured_model'),
+    configuredEffort: text('configured_effort'),
+    startedAt: text('started_at').notNull(),
+    endedAt: text('ended_at'),
+    endReason: text('end_reason'),
+    captureState: text('capture_state', {
+      enum: ['open', 'final_pending', 'complete', 'partial', 'unavailable'],
+    })
+      .notNull()
+      .default('open'),
+    limitations: text('limitations', { mode: 'json' }).$type<string[]>().notNull().default([]),
+    sourceKey: text('source_key'),
+    baseline: text('baseline_json', { mode: 'json' }),
+    carried: text('carried_json', { mode: 'json' }),
+    lastGood: text('last_good_json', { mode: 'json' }),
+    checkpoint: text('checkpoint_json', { mode: 'json' }),
+    revision: integer('revision').notNull().default(1),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => ({
+    sessionOrdinal: unique('usage_runs_session_ordinal').on(t.sessionId, t.ordinal),
+    kindCheck: check(
+      'usage_runs_kind',
+      sql`${t.kind} IN ('launch','restore','fork','rollback','rebind','adopted')`,
+    ),
+    stateCheck: check(
+      'usage_runs_state',
+      sql`${t.captureState} IN ('open','final_pending','complete','partial','unavailable')`,
+    ),
+    projectUpdated: index('usage_runs_project_updated_idx').on(t.projectId, t.updatedAt),
+    projectStarted: index('usage_runs_project_started_idx').on(t.projectId, t.startedAt),
+    projectSession: index('usage_runs_project_session_idx').on(t.projectId, t.sessionId),
+  }),
+);
+
+export const usageRunModels = sqliteTable(
+  'usage_run_models',
+  {
+    runId: text('run_id')
+      .notNull()
+      .references(() => usageRuns.id, { onDelete: 'cascade' }),
+    model: text('observed_model').notNull(),
+    evidence: text('model_evidence', {
+      enum: ['request', 'turn_context', 'run_summary', 'none'],
+    }).notNull(),
+    input: integer('input'),
+    output: integer('output'),
+    cacheRead: integer('cache_read'),
+    cacheWrite: integer('cache_write'),
+    requestCount: integer('request_count'),
+    firstSeenAt: text('first_seen_at'),
+    lastSeenAt: text('last_seen_at'),
+    recordedCostUsd: real('recorded_cost_usd'),
+    nativeAmount: real('native_amount'),
+    nativeUnit: text('native_unit'),
+  },
+  (t) => ({
+    pk: primaryKey({ columns: [t.runId, t.model, t.evidence] }),
+    evidenceCheck: check(
+      'usage_run_models_evidence',
+      sql`${t.evidence} IN ('request','turn_context','run_summary','none')`,
+    ),
   }),
 );

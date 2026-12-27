@@ -76,6 +76,13 @@ export class StorageError extends AppError {
   }
 }
 
+/** The stored value stays. A new key replaces it. */
+export class RemoteApiKeyUnreadableError extends StorageError {
+  constructor() {
+    super('DevChain cannot open the stored API key of this VM. Enter it again.');
+  }
+}
+
 /** The agent is disabled: it cannot run, receive messages or take a protected role. */
 export class AgentDisabledError extends AppError {
   constructor(agent: { id: string; name: string }) {

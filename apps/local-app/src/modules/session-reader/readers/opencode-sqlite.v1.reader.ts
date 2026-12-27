@@ -20,6 +20,14 @@
  * `part(message_id, id)`.
  */
 
+import {
+  extractOpencodeUsage,
+  readOpencodeSteps,
+  opencodeTotals,
+  opencodeV1RecordedCosts,
+  type OpencodeStep,
+  type OpencodeV1CostRow,
+} from './opencode-usage';
 import Database from 'better-sqlite3';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -42,6 +50,7 @@ import { estimateVisibleFromMessages } from '../adapters/utils/estimate-content-
 import {
   asContextLimit,
   assertOpencodeColumns,
+  opencodeRootFilter,
   assertOpencodeTables,
   capToolOutput,
   DEFAULT_MAX_TOOL_OUTPUT_CHARS,
@@ -49,7 +58,7 @@ import {
   parseOpencodeJson,
   parseSessionModelId,
   resolveContextWindowTokens,
-  resolveCostUsd,
+  resolveSessionCostUsd,
   withOpencodeDb,
   type OpencodeCandidateQuery,
   type OpencodeConnectionOptions,
@@ -83,7 +92,6 @@ interface SessionRow {
   title: string | null;
   model: string | null;
   agent: string | null;
-  parent_id: string | null;
   time_created: number;
   time_updated: number;
 }
@@ -141,6 +149,7 @@ interface RawPartData {
   state?: RawToolState;
   // step-finish
   tokens?: RawTokens;
+  cost?: unknown;
   // patch
   files?: string[];
 }
@@ -229,7 +238,7 @@ export class OpencodeSqliteV1Reader implements OpencodeTranscriptReader {
 
       const sessionRow = db
         .prepare(
-          `SELECT id, title, model, agent, parent_id, time_created, time_updated
+          `SELECT id, title, model, agent, time_created, time_updated
            FROM session WHERE id = ?`,
         )
         .get(providerSessionId) as SessionRow | undefined;
@@ -296,29 +305,14 @@ export class OpencodeSqliteV1Reader implements OpencodeTranscriptReader {
         | undefined;
       if (!sessionRow) throw new NotFoundError('OpenCode session', providerSessionId);
 
-      const tokenRow = db
+      const usage = readOpencodeSteps(db, providerSessionId, 'v1');
+      const tokenRow = opencodeTotals(usage);
+      const compactionCount = db
         .prepare(
-          `SELECT
-             COALESCE(SUM(CASE WHEN json_valid(data) AND json_extract(data, '$.type') = 'step-finish'
-               THEN COALESCE(json_extract(data, '$.tokens.input'), 0) ELSE 0 END), 0) AS inputTokens,
-             COALESCE(SUM(CASE WHEN json_valid(data) AND json_extract(data, '$.type') = 'step-finish'
-               THEN COALESCE(json_extract(data, '$.tokens.output'), 0)
-                  + COALESCE(json_extract(data, '$.tokens.reasoning'), 0) ELSE 0 END), 0) AS outputTokens,
-             COALESCE(SUM(CASE WHEN json_valid(data) AND json_extract(data, '$.type') = 'step-finish'
-               THEN COALESCE(json_extract(data, '$.tokens.cache.read'), 0) ELSE 0 END), 0) AS cacheReadTokens,
-             COALESCE(SUM(CASE WHEN json_valid(data) AND json_extract(data, '$.type') = 'step-finish'
-               THEN COALESCE(json_extract(data, '$.tokens.cache.write'), 0) ELSE 0 END), 0) AS cacheCreationTokens,
-             COALESCE(SUM(CASE WHEN json_valid(data) AND json_extract(data, '$.type') = 'compaction'
-               THEN 1 ELSE 0 END), 0) AS compactionCount
-           FROM part WHERE session_id = ?`,
+          `SELECT count(*) FROM part WHERE session_id=? AND json_valid(data) AND json_extract(data,'$.type')='compaction'`,
         )
-        .get(providerSessionId) as {
-        inputTokens: number;
-        outputTokens: number;
-        cacheReadTokens: number;
-        cacheCreationTokens: number;
-        compactionCount: number;
-      };
+        .pluck()
+        .get(providerSessionId) as number;
 
       const contentPredicate = `EXISTS (
         SELECT 1 FROM part p WHERE p.message_id = m.id AND json_valid(p.data) AND (
@@ -403,28 +397,26 @@ export class OpencodeSqliteV1Reader implements OpencodeTranscriptReader {
           contextRow.cacheReadTokens +
           contextRow.cacheCreationTokens
         : 0;
-      const costUsd = resolveCostUsd({
+      // Summed in JS, in the full read's row order, so both totals are bit-identical.
+      // The unary + keeps SQLite on the message_id index; the session index is quadratic here.
+      const costRows = db
+        .prepare(
+          `SELECT m.id, json_extract(m.data, '$.modelID') AS model,
+                  json_extract(m.data, '$.cost') AS messageCost,
+                  json_extract(p.data, '$.cost') AS cost
+           FROM message m
+           LEFT JOIN part p ON p.message_id = m.id AND +p.session_id = m.session_id
+             AND CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') END = 'step-finish'
+           WHERE m.session_id = ?
+             AND CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END = 'assistant'
+           ORDER BY m.time_created, m.id, p.id`,
+        )
+        .all(providerSessionId) as OpencodeV1CostRow[];
+      const costUsd = resolveSessionCostUsd({
         pricing: this.pricing,
         primaryModel,
-        tokens: {
-          input: tokenRow.inputTokens,
-          output: tokenRow.outputTokens,
-          cacheRead: tokenRow.cacheReadTokens,
-          cacheWrite: tokenRow.cacheCreationTokens,
-        },
-        recordedCostUsd: () => {
-          // Summed in JS, in message order, so the total is bit-identical to the full read's.
-          const rows = db
-            .prepare(
-              `SELECT json_extract(data, '$.cost') AS cost FROM message
-               WHERE session_id = ? AND json_valid(data)
-                 AND json_extract(data, '$.role') = 'assistant'
-                 AND json_type(data, '$.cost') IN ('integer', 'real')
-               ORDER BY time_created, id`,
-            )
-            .all(providerSessionId) as { cost: number }[];
-          return rows.reduce((sum, row) => sum + row.cost, 0);
-        },
+        usage: usage.models,
+        recordedCosts: opencodeV1RecordedCosts(costRows),
       });
       const contextWindowTokens = resolveContextWindowTokens(
         lastModel ? lookupCatalogContextWindow(this.modelsCatalogPath, lastModel) : null,
@@ -444,7 +436,7 @@ export class OpencodeSqliteV1Reader implements OpencodeTranscriptReader {
           cacheCreationTokens: tokenRow.cacheCreationTokens,
           totalTokens,
           totalContextConsumption: 0,
-          compactionCount: tokenRow.compactionCount,
+          compactionCount,
           phaseBreakdowns: [{ phaseNumber: 1, contribution: 0, peakTokens: 0 }],
           visibleContextTokens: 0,
           totalContextTokens,
@@ -500,6 +492,7 @@ export class OpencodeSqliteV1Reader implements OpencodeTranscriptReader {
            FROM session s
            LEFT JOIN project p ON p.id = s.project_id
            WHERE (s.directory = @dir OR p.worktree = @dir)
+             ${opencodeRootFilter(db, 'session')}
              AND abs(s.time_created - @startedAt) <= @window
            ORDER BY abs(s.time_created - @startedAt) ASC`,
         )
@@ -569,15 +562,12 @@ export function normalizeOpencodeV1Session(
   let primaryModel = '';
 
   // Session token totals come from `step-finish` parts (authoritative per OpenCode).
-  let totalInput = 0;
-  let totalOutput = 0;
-  let totalCacheRead = 0;
-  let totalCacheCreation = 0;
+  const steps: OpencodeStep[] = [];
   let compactionCount = 0;
   // "Current context" snapshot = the last assistant message's reported total.
   let lastAssistantContextTokens = 0;
   let lastModel: OpencodeModelRef | undefined;
-  let recordedCostUsd = 0;
+  const costRows: OpencodeV1CostRow[] = [];
 
   for (const messageRow of messageRows) {
     if (messageRow.time_updated > maxUpdated) maxUpdated = messageRow.time_updated;
@@ -593,13 +583,13 @@ export function normalizeOpencodeV1Session(
       if (data.modelID && data.providerID) {
         lastModel = { providerId: data.providerID, modelId: data.modelID };
       }
-      if (typeof data.cost === 'number' && Number.isFinite(data.cost)) recordedCostUsd += data.cost;
     }
 
     const content: UnifiedContentBlock[] = [];
     const toolCalls: UnifiedToolCall[] = [];
     const toolResults: UnifiedToolResult[] = [];
     let isCompactSummary = false;
+    const stepCosts: unknown[] = [];
 
     for (const part of partsByMessage.get(messageRow.id) ?? []) {
       const p = parseOpencodeJson<RawPartData>(part.data);
@@ -621,12 +611,13 @@ export function normalizeOpencodeV1Session(
           break;
         }
         case 'step-finish': {
-          if (p.tokens) {
-            totalInput += p.tokens.input ?? 0;
-            totalOutput += (p.tokens.output ?? 0) + (p.tokens.reasoning ?? 0);
-            totalCacheRead += p.tokens.cache?.read ?? 0;
-            totalCacheCreation += p.tokens.cache?.write ?? 0;
-          }
+          stepCosts.push(p.cost);
+          steps.push({
+            model: data.modelID,
+            time: messageRow.time_created,
+            tokens: p.tokens,
+            cost: null,
+          });
           break;
         }
         case 'compaction': {
@@ -649,6 +640,12 @@ export function normalizeOpencodeV1Session(
         // are intentionally ignored — graceful by default.
         default:
           break;
+      }
+    }
+
+    if (role === 'assistant') {
+      for (const cost of stepCosts.length ? stepCosts : [null]) {
+        costRows.push({ id: messageRow.id, model: data.modelID, cost, messageCost: data.cost });
       }
     }
 
@@ -693,17 +690,19 @@ export function normalizeOpencodeV1Session(
 
   if (!primaryModel) primaryModel = parseSessionModelId(sessionRow.model);
 
+  const sessionUsage = extractOpencodeUsage(steps);
+  const {
+    inputTokens: totalInput,
+    outputTokens: totalOutput,
+    cacheReadTokens: totalCacheRead,
+    cacheCreationTokens: totalCacheCreation,
+  } = opencodeTotals(sessionUsage);
   const totalTokens = totalInput + totalOutput + totalCacheRead + totalCacheCreation;
-  const costUsd = resolveCostUsd({
+  const costUsd = resolveSessionCostUsd({
     pricing,
     primaryModel,
-    tokens: {
-      input: totalInput,
-      output: totalOutput,
-      cacheRead: totalCacheRead,
-      cacheWrite: totalCacheCreation,
-    },
-    recordedCostUsd: () => recordedCostUsd,
+    usage: sessionUsage.models,
+    recordedCosts: opencodeV1RecordedCosts(costRows),
   });
   const visibleContextTokens = estimateVisibleFromMessages(messages);
   const contextWindowTokens = resolveContextWindowTokens(

@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import type { PricingServiceInterface } from '../services/pricing.interface';
+import { resolveCatalogKey, type ModelAliases } from './catalog-key';
 
 /**
  * Devin model → `pricing.json` key mapping (USD cost parity).
@@ -42,18 +43,26 @@ export function mapDevinModelToPricing(modelId?: string | null): string | null {
   return base.replace(VARIANT_SUFFIX_RE, '') || null;
 }
 
+export const DEVIN_MODEL_ALIASES: ModelAliases = {
+  effort: VARIANT_SUFFIX_RE,
+  spelling: (id) => id,
+  isFree: (id) => id === 'swe-2-flash-medium',
+};
+
 /**
  * The `pricing.json` key for a Devin model uid: the exact lowercased uid when
- * the catalog prices it, else the family key. Exact first, because stripping
- * `-medium` would let a `swe-2-flash` entry price `swe-2-flash-high` too.
+ * the catalog prices it, else the family key, which can be unpriced. Exact
+ * first, because stripping `-medium` would let a `swe-2-flash` entry price
+ * `swe-2-flash-high` too.
  */
 export function resolveDevinPricingKey(
   modelId: string | null | undefined,
   pricingService: Pick<PricingServiceInterface, 'hasPricing'>,
 ): string | null {
-  const exact = modelId?.trim().toLowerCase();
-  if (exact && pricingService.hasPricing?.(exact) === true) return exact;
-  return mapDevinModelToPricing(modelId);
+  return (
+    resolveCatalogKey(modelId, pricingService, DEVIN_MODEL_ALIASES)?.key ??
+    mapDevinModelToPricing(modelId)
+  );
 }
 
 /** Per-message token usage for Devin cost calculation. */

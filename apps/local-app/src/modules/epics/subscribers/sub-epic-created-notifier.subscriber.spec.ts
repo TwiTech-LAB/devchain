@@ -45,7 +45,10 @@ describe('SubEpicCreatedNotifierSubscriber', () => {
       recordHandledOk: jest.fn().mockResolvedValue({ id: 'ok' }),
       recordHandledFail: jest.fn().mockResolvedValue({ id: 'fail' }),
     };
-    deliverMock = jest.fn().mockResolvedValue({ status: 'queued', results: [] });
+    deliverMock = jest.fn().mockResolvedValue({
+      status: 'queued',
+      results: [{ agentId: 'recipient', status: 'queued' }],
+    });
     messageDelivery = { deliver: deliverMock } as unknown as AgentMessageDeliveryService;
     getAgentMock = jest.fn().mockResolvedValue({ id: 'agent-parent', name: 'Parent Agent' });
     getEpicMock = jest.fn().mockResolvedValue(parentEpic);
@@ -66,6 +69,24 @@ describe('SubEpicCreatedNotifierSubscriber', () => {
 
   afterEach(() => {
     jest.resetAllMocks();
+  });
+
+  it('records a notice that did not arrive as failed', async () => {
+    deliverMock.mockResolvedValue({
+      status: 'failed',
+      results: [{ agentId: 'agent-lead', status: 'failed', error: 'SESSION_NOT_RUNNING' }],
+    });
+
+    await subscriber.handleEpicCreated(makePayload());
+
+    expect(eventLogService.recordHandledFail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        handler: 'SubEpicCreatedNotifier',
+        detail: expect.objectContaining({ poolStatus: 'failed' }),
+      }),
+    );
+    expect(eventLogService.recordHandledOk).not.toHaveBeenCalled();
+    expect(deliverMock).toHaveBeenCalledTimes(1);
   });
 
   it('skips top-level epic (no parentId)', async () => {

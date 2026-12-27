@@ -1,4 +1,5 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { SessionUsageCoordinator } from '../../session-usage/session-usage-coordinator';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { ValidationError } from '../../../common/errors/error-types';
 import { operatorExecution, runOperatorExecution } from '../../../common/http/operator-request';
 import { createLogger } from '../../../common/logging/logger';
@@ -52,6 +53,7 @@ export class AgentLifecycleService {
       Pick<TransactionalStorage, 'createAgentInTransaction'>,
     private readonly teamsStore: TeamsStore,
     private readonly events: EventsService,
+    @Optional() private readonly usage?: SessionUsageCoordinator,
   ) {}
 
   async create(input: CreateAgent, { actor, team }: CreateOptions): Promise<Agent> {
@@ -89,6 +91,7 @@ export class AgentLifecycleService {
   }
 
   async delete(id: string, options: DeleteOptions): Promise<AgentDeleteResult['agent']> {
+    await this.usage?.drainPending({ agentIds: [id] });
     const deleted = await this.storage.deleteAgent(id, {
       ...options.guards,
       presets: 'remove',

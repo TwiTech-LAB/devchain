@@ -417,6 +417,14 @@ export class TeamsService {
     return { current, result, dedupedMembers };
   }
 
+  /** Replaces both profile link lists of a team, with the same validation as a team update. */
+  replaceTeamProfileLinksInTransaction(
+    id: string,
+    links: Required<Pick<UpdateTeam, 'profileIds' | 'profileConfigSelections'>>,
+  ): Team {
+    return this.updateTeamInTransaction(id, links).result;
+  }
+
   applyPresetTeamSelectionsInTransaction(
     id: string,
     profileConfigSelections: NonNullable<UpdateTeam['profileConfigSelections']>,

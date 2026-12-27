@@ -453,11 +453,25 @@ describe('host install block', () => {
       expect(result.stderr).toContain('HOST_NPM_REGISTRY');
     } else if (status !== '200') {
       expect(result.stderr).toContain(
-        `Could not verify devchain-cli 1.2.3 at https://registry.npmjs.org/ (answered ${status}).`,
+        `Could not verify devchain-cli 1.2.3 at https://registry.npmjs.org (answered ${status}).`,
       );
       expect(result.stderr).not.toContain('Publish it there');
     }
     if (status !== '200') expect(log).not.toContain('dpkg\t--configure -a');
+  });
+
+  it.each([
+    ['unreachable', { FAKE_REACH_FAIL: 'npm.corp.example' }],
+    ['404', { FAKE_VERSION_STATUS: '404' }],
+    ['503', { FAKE_VERSION_STATUS: '503' }],
+  ])('names a registry with credentials by its origin only when it is %s', (_case, env) => {
+    const npmRegistry = 'https://bot:s3cr3t-token@npm.corp.example/';
+    const result = run({ pins: { ...options().pins, npmRegistry } }, env);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('https://npm.corp.example');
+    expect(`${result.stdout}${result.stderr}`).not.toContain('s3cr3t-token');
+    expect(readFileSync(logPath, 'utf8')).toContain(npmRegistry);
   });
 
   it('reports found memory and free disk values', () => {

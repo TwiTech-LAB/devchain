@@ -3,12 +3,14 @@ import {
   OPERATOR_TOKEN_PREFIX,
   readOperatorBearerToken,
 } from '@devchain/shared';
-import { Injectable } from '@nestjs/common';
+import { EventLogService } from '../events/services/event-log.service';
+import { Injectable, Optional } from '@nestjs/common';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { getEnvConfig } from '../../common/config/env.config';
 import { AppError } from '../../common/errors/error-types';
 import { isClaimedHost } from '../remotes/host-api-key';
+import type { RoutineAnswersChange } from '../settings/local/delegates/operator-routine-answers.delegate';
 import type { OperatorMcpSettings } from '../settings/local/delegates/operator-mcp-settings.delegate';
 import { SettingsService } from '../settings/services/settings.service';
 import type { HostOperatorPublicSettingsSnapshot } from '../settings/local/delegates/operator-public-settings.delegate';
@@ -26,6 +28,7 @@ export interface OperatorMcpConfig extends OperatorMcpPublicLinkStatus {
   localEnabled: boolean;
   remoteEnabled: boolean;
   confirmDestructive: boolean;
+  codeReadingEnabled: boolean;
   hasToken: boolean;
   tokenCreatedAt: string | null;
   claimedHost: boolean;
@@ -44,6 +47,7 @@ export const OperatorMcpConfigPatchSchema = z
     localEnabled: z.boolean().optional(),
     remoteEnabled: z.boolean().optional(),
     confirmDestructive: z.boolean().optional(),
+    codeReadingEnabled: z.boolean().optional(),
     publicEnabled: z.boolean().optional(),
     tokenAccessEnabled: z.boolean().optional(),
     publicAllowlist: z.array(z.string()).optional(),
@@ -85,6 +89,11 @@ export const OperatorTokenRequestSchema = z
 export type OperatorTokenRequest = z.infer<typeof OperatorTokenRequestSchema>;
 
 type PublicAdmission = 'disabled' | 'forbidden' | 'unauthorized' | 'admitted';
+interface PublicCaller {
+  linkHash: string;
+  clientIp?: string | null;
+  authorization?: string | null;
+}
 type FallbackAdmission =
   | { kind: 'disabled' | 'forbidden' }
   | { kind: 'admitted'; settings: OperatorPublicSettings };
@@ -96,14 +105,44 @@ export class OperatorMcpAccessService {
   constructor(
     private readonly settings: SettingsService,
     private readonly tunnelStatus: OperatorMcpTunnelStatus,
+    @Optional() private readonly events?: EventLogService,
   ) {}
 
   getConfig(): OperatorMcpConfig {
     return this.toConfig(this.settings.getOperatorMcpSettings());
   }
 
+  private assertRoutineAnswersHome() {
+    if (this.isClaimed())
+      throw new AppError(
+        'Manage routine questions on Home.',
+        'OPERATOR_ROUTINE_ANSWERS_HOME_ONLY',
+        409,
+      );
+  }
+
+  getRoutineAnswers() {
+    this.assertRoutineAnswersHome();
+    return this.settings.getOperatorRoutineAnswers();
+  }
+
+  async updateRoutineAnswers(change: RoutineAnswersChange) {
+    const snapshot = await this.settings.updateOperatorRoutineAnswers(change, () =>
+      this.assertRoutineAnswersHome(),
+    );
+    await this.events?.recordPublished({
+      name: 'operator.routineAnswers.changed',
+      payload: change,
+    });
+    return snapshot;
+  }
+
   isLocalEnabled(): boolean {
     return this.settings.getOperatorMcpSettings().localEnabled;
+  }
+
+  isCodeReadingEnabled(): boolean {
+    return this.settings.getOperatorMcpSettings().codeReadingEnabled;
   }
 
   shouldConfirmDestructive(): boolean {
@@ -114,6 +153,37 @@ export class OperatorMcpAccessService {
     const { remoteEnabled, tokenSha256 } = this.settings.getOperatorMcpSettings();
     if (!remoteEnabled || this.isClaimed()) return 'disabled';
     return hasValidToken(authorization, tokenSha256) ? 'admitted' : 'unauthorized';
+  }
+
+  /**
+   * What admits a caller now. When the value changes during a long call, the access of the
+   * caller can be gone. A call of the public link brings its own check, so a change of another
+   * address or switch does not end it. An OAuth call has no value here, because its authority
+   * is checked again with each result.
+   */
+  admissionState(caller: {
+    kind: string;
+    kid?: string;
+    fallback?: object;
+    isAdmitted?: () => boolean;
+  }): string {
+    const settings = this.settings.getOperatorMcpSettings();
+    if (caller.kind === 'oauth') return '';
+    // The version of the pushed settings covers the switches, the link, the IPs and the helpers.
+    if (caller.fallback)
+      return this.settings.getHostOperatorPublicSettings()?.settings.version ?? '';
+    const { publicEnabled } = settings;
+    switch (caller.kind) {
+      case 'local':
+        return JSON.stringify([settings.localEnabled]);
+      case 'helper': {
+        const helper = settings.approvedHelpers.find(({ kid }) => kid === caller.kid);
+        return JSON.stringify([publicEnabled, helper?.approvedAt]);
+      }
+      default:
+        if (caller.isAdmitted) return String(caller.isAdmitted());
+        return JSON.stringify([settings.remoteEnabled, settings.tokenSha256]);
+    }
   }
 
   isProgressEnabled(): boolean {
@@ -128,21 +198,24 @@ export class OperatorMcpAccessService {
     return ip && isIpAllowed(ip, publicAllowlist) ? 'admitted' : 'forbidden';
   }
 
-  async checkPublic({
-    linkHash,
-    clientIp,
-    authorization,
-  }: {
-    linkHash: string;
-    clientIp?: string | null;
-    authorization?: string | null;
-  }): Promise<PublicAdmission> {
+  /** The same check as `checkPublic` for a call that already runs. It records nothing. */
+  admitsPublic(caller: PublicCaller): boolean {
+    return this.admitPublic(this.settings.getOperatorMcpSettings(), caller) === 'admitted';
+  }
+
+  private admitPublic(
+    settings: OperatorMcpSettings,
+    { linkHash, clientIp, authorization }: PublicCaller,
+  ): PublicAdmission {
+    return this.hasActivePublicLink(settings, linkHash)
+      ? checkPublicCaller(settings, parseIp(clientIp), authorization)
+      : 'disabled';
+  }
+
+  async checkPublic(caller: PublicCaller): Promise<PublicAdmission> {
     const settings = this.settings.getOperatorMcpSettings();
-    const ip = parseIp(clientIp);
-    const admit = (current: OperatorMcpSettings): PublicAdmission =>
-      this.hasActivePublicLink(current, linkHash)
-        ? checkPublicCaller(current, ip, authorization)
-        : 'disabled';
+    const ip = parseIp(caller.clientIp);
+    const admit = (current: OperatorMcpSettings) => this.admitPublic(current, caller);
     let admission = admit(settings);
     if (
       admission !== 'admitted' ||
@@ -240,6 +313,14 @@ export class OperatorMcpAccessService {
           409,
         );
       }
+      // Home publishes this setting to its VMs; a VM copy would never take effect.
+      if (patch.codeReadingEnabled !== undefined && this.isClaimed()) {
+        throw new AppError(
+          'Change code reading on home DevChain.',
+          'OPERATOR_CODE_READING_HOME_ONLY',
+          409,
+        );
+      }
       if (
         (patch.remoteEnabled === true || patch.tokenAccessEnabled === true) &&
         !current.tokenSha256
@@ -270,6 +351,13 @@ export class OperatorMcpAccessService {
         throw new AppError('Manage app access on Home.', 'OPERATOR_PUBLIC_HOME_ONLY', 409);
       const identity = this.tunnelStatus.getPermissionIdentity();
       const status = this.tunnelStatus.read(current.publicEnabled, current);
+      const approved = current.permissionApproval;
+      // Apps go on while a change waits. So taking a mode away must also work then.
+      const grows =
+        input.enabled &&
+        (approved?.accountId !== identity?.accountId ||
+          approved?.homeInstanceId !== identity?.homeInstanceId ||
+          (input.controlEnabled && !approved?.controlEnabled));
       if (
         !identity ||
         !current.publicEnabled ||
@@ -279,7 +367,7 @@ export class OperatorMcpAccessService {
         status.publicPermissionsRevision !== input.expectedPermissionsRevision ||
         !isSameInstant(current.publicStoppedAt, input.expectedStoppedAt) ||
         status.publicPermissionsSupported !== input.expectedPermissionsSupported ||
-        (input.enabled &&
+        (grows &&
           (!status.publicPermissionsSupported ||
             !status.publicPermissionsRevision ||
             status.publicStatus !== 'active'))
@@ -488,6 +576,7 @@ export class OperatorMcpAccessService {
       localEnabled: settings.localEnabled,
       remoteEnabled: settings.remoteEnabled && !claimedHost,
       confirmDestructive: settings.confirmDestructive,
+      codeReadingEnabled: settings.codeReadingEnabled,
       hasToken: settings.tokenSha256 !== null,
       tokenCreatedAt: settings.tokenCreatedAt,
       claimedHost,

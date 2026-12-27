@@ -171,6 +171,12 @@ export const epicMetadata: ToolMetadataEntry[] = [
           description:
             'Optional remote ClickUp or Jira task to link the new epic to: { ref, provider? }. Top-level epics only: together with parentId it fails with EXTERNAL_TASK_LINK_TOP_LEVEL_ONLY and nothing is created',
         },
+        kind: {
+          type: 'string',
+          enum: ['phase', 'remediation', 'backlog', 'general'],
+          description:
+            'What a top-level epic is for; not allowed with parentId. remediation needs exactly one related entry (relation or relations): the reviewed epic, one of its tasks or an earlier remediation of it',
+        },
       },
       additionalProperties: false,
     },
@@ -179,7 +185,7 @@ export const epicMetadata: ToolMetadataEntry[] = [
   {
     name: 'devchain_get_epic_by_id',
     description:
-      "Fetch a single epic, including comments and related hierarchy details. Linked lanes appear in worktrees with name, path, branch, baseBranch and projectRootPath, plus worktreeInstruction telling the worker to work by path and set up the lane from the root; both fields are omitted when no lane is linked. The parent is a summary ({ id, title, status, agentName }); pass includeParentDescription: true to also get the parent's full description for phase context, or call this tool with the parent id. Linked ClickUp/Jira tasks appear in externalLinks ({ linkId, provider, remoteKey, title, webUrl, managed }) from local data, with no vendor call; the field is omitted when there are none",
+      "Fetch a single epic, including comments and related hierarchy details. Linked lanes appear in worktrees with name, path, branch, baseBranch and projectRootPath, plus worktreeInstruction telling the worker to work by path and set up the lane from the root; both fields are omitted when no lane is linked. The parent is a summary ({ id, title, status, agentName }); pass includeParentDescription: true to also get the parent's full description for phase context, or call this tool with the parent id. Linked ClickUp/Jira tasks appear in externalLinks ({ linkId, provider, remoteKey, title, webUrl, managed }) from local data, with no vendor call; the field is omitted when there are none. Code review requests without a decision appear in reviewRequests.items ({ ref, epicIds, openFindings, senderName, recipients, state, createdAt }), newest first; epicIds is the set that one decision covers, openFindings the refs that the last decision left open, and the field is omitted when there are none",
     inputSchema: {
       type: 'object',
       required: ['sessionId', 'id'],
@@ -450,6 +456,12 @@ export const epicMetadata: ToolMetadataEntry[] = [
           type: 'array',
           items: { type: 'string' },
           description: 'Replace required skill slugs for this epic',
+        },
+        kind: {
+          type: 'string',
+          enum: ['phase', 'backlog', 'general'],
+          description:
+            'Set what a top-level epic is for. Not with parentId; clearParent with kind is valid. A remediation is set only at create and cannot change',
         },
         externalTask: {
           type: 'object',

@@ -1,4 +1,18 @@
 import type {
+  GateEvent,
+  GateRequest,
+  GateAttempt,
+  GateDelivery,
+  GateReply,
+  GateFinding,
+} from '../models/gate-event';
+import type {
+  WorkRoot,
+  WorkHistoryRow,
+  WorkCoverageGroup,
+  RemediationCreation,
+} from '../models/work-event';
+import type {
   ProjectReplicaAttachTables,
   ProjectReplicaIdSets,
   ProjectReplicaRow,
@@ -146,7 +160,9 @@ import {
   StoreExternalEstimateLogResolution,
   CreateProviderAuthEntry,
   ProviderAuthEntry,
+  ProviderAuthLoginRefresh,
   ProviderAuthPayload,
+  ProviderAuthRefreshOutcome,
   CreateVaultKeySlot,
   VaultKeySlot,
   CreateVaultEntry,
@@ -353,7 +369,15 @@ export interface ListEpicRelationsOptions extends EpicRelationReadOptions, ListO
   relatedEpicId?: string;
 }
 
+export type RemediationState = 'linked' | 'detached' | 'retargeted' | 'source_deleted';
+/** The recorded source of a remediation and the state of its live Related route. */
+export type RemediationSource = { epicId: string; taskId: string | null; state: RemediationState };
+/** Project and track of one epic. */
+export type EpicScope = { projectId: string; trackId: string | null };
+
 export interface CreateEpicForProjectInput {
+  kind?: Epic['kind'];
+  data?: Epic['data'];
   title: string;
   trackId?: string | null;
   description?: string | null;
@@ -423,6 +447,11 @@ export interface ProjectStorage {
    * The VM keeps the project's rows but no longer owns that copy.
    */
   isProjectAbandoned(projectId: string): Promise<boolean>;
+  /**
+   * Which of the IDs belong to an existing agent, epic, status, team, track, review, session or
+   * guest of another project. An ID without such a row is left out.
+   */
+  listForeignIds(projectId: string, ids: readonly string[]): Promise<string[]>;
   /**
    * Return every project whose stored ID starts with `prefix`, matching the
    * address case-insensitively. A full UUID can be supplied and is therefore
@@ -516,6 +545,14 @@ export interface ProjectReplicaSource {
   tracks: ProjectReplicaRow<'tracks'>[];
   agents: ProjectReplicaRow<'agents'>[];
   epics: ProjectReplicaRow<'epics'>[];
+  work_events: ProjectReplicaRow<'work_events'>[];
+  gate_events: ProjectReplicaRow<'gate_events'>[];
+  workEventCount?: number;
+  gateEventCount?: number;
+  usage_runs: ProjectReplicaRow<'usage_runs'>[];
+  usage_run_models: ProjectReplicaRow<'usage_run_models'>[];
+  usageRunCount?: number;
+  usageRunDigest?: string;
   epic_tags: ProjectReplicaRow<'epic_tags'>[];
   epic_comments: ProjectReplicaRow<'epic_comments'>[];
   /** Every relation touching a requested project's epic, with each end's project. */
@@ -580,6 +617,7 @@ export interface ProjectReplicaSource {
 }
 
 /**
+ * Work events are insert-only in both modes. For other tables,
  * `full` reconciles every table the payload carries: rows of the payload's
  * projects that the payload omits are deleted. `live` deletes only from the
  * tables that arrive whole on every pull (statuses, tags, profiles, provider
@@ -598,7 +636,18 @@ export interface ProjectReplicaApplySummary {
   skippedUnknownSkillCount: number;
 }
 
+export interface ReplicaReconciliation {
+  workEventCount?: number;
+  gateEventCount?: number;
+  usageRunCount: number;
+  usageRunDigest: string;
+}
+
 export interface ProjectReplicaStorage {
+  readReplicaReconciliation(
+    projectId: string,
+    includeEventCounts: boolean,
+  ): Promise<ReplicaReconciliation>;
   readProjectReplicaSource(
     projectIds: readonly string[],
     options: ReadProjectReplicaSourceOptions,
@@ -668,7 +717,11 @@ export interface ProjectHostStorage {
 
 export interface RemoteStorage {
   readRemoteApiKey(id: string): Promise<string | null>;
+  /** When it stores the key, it also deletes the pending one. */
   saveRemoteApiKey(id: string, key: string, onlyIfAbsent?: boolean): Promise<void>;
+  /** The key of a reset that the VM did not confirm yet; null also when it cannot be decrypted. */
+  readPendingRemoteApiKey(id: string): Promise<string | null>;
+  savePendingRemoteApiKey(id: string, key: string): Promise<void>;
   createRemote(data: CreateRemote): Promise<Remote>;
   listRemoteRegistrationIdentities(): Pick<Remote, 'id' | 'name'>[];
   getOperatorPermissionDirectory(): {
@@ -708,7 +761,10 @@ export interface RemoteStorage {
    * Returns the deleted row, or null when the project had no binding. The project's VM
    * link owner record goes with it.
    */
-  deleteRemoteProjectBinding(projectId: string): Promise<RemoteProjectBinding | null>;
+  deleteRemoteProjectBinding(
+    projectId: string,
+    options?: { ownerLost: boolean },
+  ): Promise<RemoteProjectBinding | null>;
   /**
    * Records that the VM of each given binding owns the project's ordinary links, only
    * while that binding (same remote and creation time) is the project's current `remote`
@@ -740,8 +796,19 @@ export interface ProviderAuthStorage {
   readProviderAuthPayload(id: string): Promise<ProviderAuthPayload>;
   createProviderAuthEntry(data: CreateProviderAuthEntry): Promise<ProviderAuthEntry>;
   deleteProviderAuthEntry(id: string): Promise<void>;
-  /** Re-encrypts one entry's payload and stamps `last_writeback_at` (family write-back only). */
-  updateProviderAuthPayload(id: string, payload: ProviderAuthPayload): Promise<ProviderAuthEntry>;
+  /**
+   * Deletes an entry only while no VM holds it and `updated_at` is still `updatedAt`, checked with
+   * the delete. True when the entry is gone afterwards.
+   */
+  deleteUnchangedProviderAuthEntry(id: string, updatedAt: string): Promise<boolean>;
+  /**
+   * The only way to replace a stored login. In one transaction it checks that the entry still has
+   * the given holder and that the reported login is a refresh of the stored one (`sameLogin`).
+   */
+  refreshProviderAuthLogin(
+    id: string,
+    refresh: ProviderAuthLoginRefresh,
+  ): Promise<ProviderAuthRefreshOutcome>;
   /** Renames one entry; `label` and `updated_at` change, the payload and checkout state stay. */
   renameProviderAuthEntry(id: string, label: string): Promise<ProviderAuthEntry>;
   /** 409 `PROVIDER_AUTH_ALREADY_CHECKED_OUT` for a family held by another remote; static never checks out. */
@@ -947,6 +1014,39 @@ export type EpicTransferEventFactory = (
 export interface SubEpicStatusCounts {
   parentId: string;
   counts: Record<string, number>;
+  /** The part of `counts` in statuses that the epic list calls archived. */
+  archivedCount: number;
+}
+
+export interface GateEventStorage {
+  appendGateRequestInTransaction(input: GateRequest): GateEvent;
+  appendGateAttemptInTransaction(input: GateAttempt): void;
+  appendGateDeliveryInTransaction(input: GateDelivery): void;
+  appendGateReplyInTransaction(input: GateReply): GateEvent;
+  appendGateFindingInTransaction(input: GateFinding): void;
+  getGateRequestByRef(projectId: string, ref: string): GateEvent | undefined;
+  listGateEventsByRequest(projectId: string, requestId: string): GateEvent[];
+  listGateEventsByEpic(projectId: string, epicId: string): GateEvent[];
+  /** All facts of each request that covers the phase. */
+  listGateEventsByPhase(projectId: string, phaseRootId: string): GateEvent[];
+  firstGateEventAt(projectId: string): string | null;
+  listGateEvents(projectId: string): GateEvent[];
+}
+
+export interface WorkEventStorage {
+  ensureAnalyticsTrackingStartedAt(collection?: 'work' | 'gates'): Promise<string>;
+  listWorkRoots(
+    projectId: string,
+    range: { from?: string; to?: string; epicIds?: readonly string[] },
+  ): Promise<WorkRoot[]>;
+  /** Resolves each epic by its current state, or its latest row after deletion, without cohort rules. */
+  listGatePhases(projectId: string, epicIds: readonly string[]): Promise<WorkRoot[]>;
+  listRemediationCreations(
+    projectId: string,
+    phaseIds: readonly string[],
+  ): Promise<Array<RemediationCreation>>;
+  listWorkHistory(projectId: string, rootIds: readonly string[]): Promise<WorkHistoryRow[]>;
+  getWorkCoverage(projectId: string): Promise<WorkCoverageGroup[]>;
 }
 
 export interface EpicStorage {
@@ -956,6 +1056,11 @@ export interface EpicStorage {
   listEpicsByStatus(statusId: string, options?: EpicListOptions): Promise<ListResult<Epic>>;
   listProjectEpics(projectId: string, options?: ListProjectEpicsOptions): Promise<ListResult<Epic>>;
   listTrackEpicSummaries(projectId: string): Promise<TrackEpicSummary[]>;
+  /** The titles of the given epics. An ID that is not in the project is left out. */
+  listEpicTitles(
+    projectId: string,
+    epicIds: readonly string[],
+  ): Promise<Array<{ id: string; title: string }>>;
   listRecentProjectEpics(
     projectId: string,
     limit?: number,
@@ -990,6 +1095,8 @@ export interface EpicStorage {
   deleteEpic(
     id: string,
     eventFactory?: (epic: Epic, workspaceId: string) => PreparedEvent | null,
+    /** Refuses the delete when the epic no longer has this parent. */
+    expectedParentId?: string,
   ): Promise<void>;
   listSubEpics(parentId: string, options?: EpicListOptions): Promise<ListResult<Epic>>;
   listDirectChildEpicIds(parentId: string): Promise<string[]>;
@@ -1053,6 +1160,9 @@ export interface EpicStorage {
     epicId: string,
     options?: ListEpicRelationCandidatesOptions,
   ): Promise<ListResult<EpicRelationCandidate>>;
+  getRemediationStates(epicIds: readonly string[]): Promise<Map<string, RemediationState>>;
+  /** Project and track of each epic that exists; a missing ID has no entry. */
+  getEpicScopes(epicIds: readonly string[]): Promise<Map<string, EpicScope>>;
   getWorkspaceEpicsByIdPrefix(
     epicId: string,
     prefix: string,
@@ -1464,7 +1574,8 @@ export interface ReviewStorage {
   getReview(id: string): Promise<Review>;
   getActiveReview(projectId: string, trackId: string | null): Promise<Review | null>;
   updateReview(id: string, data: UpdateReview, expectedVersion: number): Promise<Review>;
-  deleteReview(id: string): Promise<void>;
+  /** False when no review has this ID. */
+  deleteReview(id: string): Promise<boolean>;
   listReviews(projectId: string, options?: ListReviewsOptions): Promise<ListResult<Review>>;
   createReviewComment(data: CreateReviewComment, targetAgentIds?: string[]): Promise<ReviewComment>;
   getReviewComment(id: string): Promise<ReviewComment>;
@@ -1825,7 +1936,7 @@ export interface TransactionalStorage {
   getEpicSync(id: string): Epic;
   listEpicsSync(projectId: string, options?: ListOptions): ListResult<Epic>;
   getWorkspaceEpicsByIdPrefixSync(
-    epicId: string,
+    focal: string | { projectId: string },
     prefix: string,
     options?: EpicRelationReadOptions,
   ): EpicRelationCandidate[];
@@ -1863,6 +1974,11 @@ export interface TransactionalStorage {
   listProvidersSync(options?: ListOptions): ListResult<Provider>;
   createAgentProfileInTransaction(data: CreateAgentProfile): AgentProfile;
   deleteAgentProfileInTransaction(id: string): void;
+  /**
+   * Renames each listed profile of the project to a unique temporary name and clears its family,
+   * so new profiles can take the names. Saved presets are not rewritten.
+   */
+  parkAgentProfilesInTransaction(projectId: string, profileIds: string[]): void;
   getAgentProfileSync(id: string): AgentProfile;
   listAgentProfilesSync(options?: ProfileListOptions): ListResult<AgentProfile>;
   listProjectProfilePromptLinksSync(
@@ -1927,6 +2043,8 @@ export interface StorageService
     ProjectHostStorage,
     StatusStorage,
     EpicStorage,
+    GateEventStorage,
+    WorkEventStorage,
     PromptStorage,
     TagStorage,
     ProviderStorage,

@@ -32,6 +32,7 @@ describe('DevinAdapter', () => {
     it('has stop-hook traits and first-match discovery; restore needs providerSessionId', () => {
       expect(adapter.traits).toEqual({
         activity: 'stop-hook',
+        promptSource: 'devin',
         transcriptTurns: false,
         draftClearKeys: ['C-c'],
       });

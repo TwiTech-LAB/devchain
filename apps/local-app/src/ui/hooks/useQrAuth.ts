@@ -8,6 +8,8 @@ export type QrAuthStatus =
   | 'approved'
   | 'finalizing'
   | 'success'
+  /** The phone is signed in, but this computer did not confirm the pairing. */
+  | 'unconfirmed'
   | 'denied'
   | 'expired'
   | 'error';
@@ -42,6 +44,29 @@ const INITIAL_STATE: QrAuthState = {
   error: null,
   safetyNumber: null,
 };
+
+/** The user un-paired the phone after this code was opened (`e2ee-pairing.service.ts`). */
+const CODE_BEFORE_UNPAIR = 'E2EE_CODE_BEFORE_UNPAIR';
+
+/** How long "Finalizing..." waits for the answer of the computer to the scan result. */
+const CONFIRMATION_WAIT_MS = 10_000;
+
+/** What the computer answered to the scan result. */
+type PairingAnswer = { kind: 'confirmed' } | { kind: 'refused'; text: string } | { kind: 'failed' };
+const FAILED: PairingAnswer = { kind: 'failed' };
+
+/** `failed` if there is no answer in time. The answer can still come later. */
+async function answerInTime(answer: Promise<PairingAnswer>): Promise<PairingAnswer> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<PairingAnswer>((resolve) => {
+    timer = setTimeout(() => resolve(FAILED), CONFIRMATION_WAIT_MS);
+  });
+  try {
+    return await Promise.race([answer, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** Relayed device E2EE material the PC receives back through poll/finalize (Task:4). */
 interface DeviceE2eeExchange {
@@ -131,7 +156,10 @@ export function useQrAuth(
   const [state, setState] = useState<QrAuthState>(INITIAL_STATE);
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const abortedRef = useRef(false);
-  const e2eeCompletedRef = useRef(false);
+  /** The one completion of the present code. */
+  const e2eeCompletionRef = useRef<Promise<PairingAnswer> | null>(null);
+  /** A code with a refused phone. A late answer about it must not change the page any more. */
+  const refusedChannelRef = useRef<string | null>(null);
 
   const clearPollInterval = useCallback(() => {
     if (pollIntervalRef.current !== null) {
@@ -140,12 +168,29 @@ export function useQrAuth(
     }
   }, []);
 
+  const showSafetyNumber = useCallback(
+    async (kid: string) => {
+      try {
+        const res = await apiFetch(
+          `/api/e2ee/devices/${encodeURIComponent(kid)}/safety-number`,
+          undefined,
+          { backend },
+        );
+        if (!res.ok) return;
+        const { safetyNumber } = (await res.json()) as { safetyNumber?: string };
+        if (safetyNumber) setState((s) => ({ ...s, safetyNumber }));
+      } catch {
+        // The number is only for a comparison by the user.
+      }
+    },
+    [backend],
+  );
+
   // Store the QR-authenticated device key. Pairing is best-effort so a MAC mismatch
-  // does not block login. Runs at most once.
-  const completeE2ee = useCallback(
-    async (channelId: string, e2ee: DeviceE2eeExchange) => {
-      if (e2eeCompletedRef.current) return;
-      e2eeCompletedRef.current = true;
+  // does not block login. A phone that the user un-paired after this code was opened stays
+  // un-paired, and the page must say so.
+  const sendCompletion = useCallback(
+    async (channelId: string, e2ee: DeviceE2eeExchange): Promise<PairingAnswer> => {
       try {
         const res = await apiFetch(
           '/api/e2ee/pairing/complete',
@@ -163,30 +208,50 @@ export function useQrAuth(
           },
           { backend },
         );
-        if (!res.ok) return;
+        if (!res.ok) {
+          const refusal = (await res.json()) as { code?: string; message?: string };
+          return refusal.code === CODE_BEFORE_UNPAIR && refusal.message
+            ? { kind: 'refused', text: refusal.message }
+            : FAILED;
+        }
         // The safety number also supports later local verification after LAN pairing.
         const { kid } = (await res.json()) as { kid?: string };
-        if (!kid) return;
-        const snRes = await apiFetch(
-          `/api/e2ee/devices/${encodeURIComponent(kid)}/safety-number`,
-          undefined,
-          { backend },
-        );
-        if (!snRes.ok) return;
-        const { safetyNumber } = (await snRes.json()) as { safetyNumber?: string };
-        if (safetyNumber) setState((s) => ({ ...s, safetyNumber }));
+        if (kid) void showSafetyNumber(kid);
+        return { kind: 'confirmed' };
       } catch {
-        // Non-fatal: the peer simply remains unverified; pairing/login still succeeds.
+        // Non-fatal: the phone is signed in and delivers its key by itself.
+        return FAILED;
       }
     },
-    [backend],
+    [backend, showSafetyNumber],
+  );
+
+  const completeE2ee = useCallback(
+    (channelId: string, e2ee: DeviceE2eeExchange) => {
+      if (e2eeCompletionRef.current) return;
+      const completion = sendCompletion(channelId, e2ee);
+      e2eeCompletionRef.current = completion;
+      // In the mode `claim` the PC signs in anyway, and the phone shows its own refusal.
+      if (mode !== 'provision') return;
+      void completion.then((answer) => {
+        if (answer.kind === 'failed' || abortedRef.current) return;
+        if (answer.kind === 'refused') refusedChannelRef.current = channelId;
+        setState((s) => {
+          // The user can have opened a new code in the meantime.
+          if (s.channelId !== channelId) return s;
+          if (answer.kind === 'refused') return { ...s, status: 'error', error: answer.text };
+          return s.status === 'unconfirmed' ? { ...s, status: 'success' } : s;
+        });
+      });
+    },
+    [mode, sendCompletion],
   );
 
   const start = useCallback(async () => {
     if (abortedRef.current) return;
     setState({ ...INITIAL_STATE, status: 'loading' });
     clearPollInterval();
-    e2eeCompletedRef.current = false;
+    e2eeCompletionRef.current = null;
 
     const url =
       mode === 'provision' ? '/api/cloud/qr/initiate' : `${identityServiceUrl}/auth/qr/initiate`;
@@ -251,8 +316,10 @@ export function useQrAuth(
     const channelId = state.channelId;
     const pollToken = state.pollToken;
 
+    const isOver = () => abortedRef.current || refusedChannelRef.current === channelId;
+
     const tick = async () => {
-      if (abortedRef.current) return;
+      if (isOver()) return;
       try {
         const res = await apiFetch(
           `${identityServiceUrl}/auth/qr/poll/${channelId}`,
@@ -260,16 +327,16 @@ export function useQrAuth(
           { backend: 'home' },
         );
         if (!res.ok) {
-          if (abortedRef.current) return;
+          if (isOver()) return;
           setState((s) => ({ ...s, status: 'error', error: `poll:${res.status}` }));
           return;
         }
         const data = await res.json();
-        if (abortedRef.current) return;
+        if (isOver()) return;
 
         // The relay carries the device's key + MAC back once it has scanned+replied.
         // Verify + trust it (additive; never blocks the auth flow).
-        if (data.e2ee) void completeE2ee(channelId, data.e2ee);
+        if (data.e2ee) completeE2ee(channelId, data.e2ee);
 
         if (data.status === 'pending') return;
 
@@ -289,16 +356,16 @@ export function useQrAuth(
               { backend: 'home' },
             );
             if (!fin.ok) {
-              if (abortedRef.current) return;
+              if (isOver()) return;
               setState((s) => ({ ...s, status: 'error', error: `finalize:${fin.status}` }));
               return;
             }
             const tokens = await fin.json();
-            if (abortedRef.current) return;
-            if (tokens?.e2ee) void completeE2ee(channelId, tokens.e2ee);
+            if (isOver()) return;
+            if (tokens?.e2ee) completeE2ee(channelId, tokens.e2ee);
             setState((s) => ({ ...s, status: 'success', tokens }));
           } catch (err) {
-            if (abortedRef.current) return;
+            if (isOver()) return;
             setState((s) => ({
               ...s,
               status: 'error',
@@ -306,13 +373,23 @@ export function useQrAuth(
             }));
           }
         } else if (data.status === 'redeemed') {
-          setState((s) => ({ ...s, status: 'success' }));
+          // The phone is signed in, but this computer can still refuse it. So its answer comes first.
+          // An older app sends no key with the scan, so there is nothing to confirm.
+          const completion = mode === 'provision' ? e2eeCompletionRef.current : null;
+          let status: QrAuthStatus = 'success';
+          if (completion) {
+            setState((s) => ({ ...s, status: 'finalizing' }));
+            const answer = await answerInTime(completion);
+            if (answer.kind !== 'confirmed') status = 'unconfirmed';
+          }
+          if (isOver()) return;
+          setState((s) => (s.channelId === channelId ? { ...s, status } : s));
         } else {
           // 'denied' | 'expired' | unknown terminal
           setState((s) => ({ ...s, status: data.status }));
         }
       } catch (err) {
-        if (abortedRef.current) return;
+        if (isOver()) return;
         setState((s) => ({
           ...s,
           status: 'error',
@@ -331,6 +408,7 @@ export function useQrAuth(
     state.channelId,
     state.pollToken,
     identityServiceUrl,
+    mode,
     clearPollInterval,
     completeE2ee,
   ]);

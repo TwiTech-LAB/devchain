@@ -69,6 +69,7 @@ function createGateway() {
 
   const ptyService: Partial<PtyService> = {
     setOutputHandler: jest.fn(),
+    setExitHandler: jest.fn(),
     resize: jest.fn(),
     getDimensions: jest.fn().mockReturnValue({ cols: 80, rows: 24 }),
     cancelRedraw: jest.fn(),
@@ -80,7 +81,6 @@ function createGateway() {
   const seedService: Partial<TerminalSeedService> = {
     resolveSeedingConfig: jest.fn().mockReturnValue({ maxBytes: 4194304 }),
     emitSeedToClient: jest.fn().mockResolvedValue(undefined),
-    invalidateCache: jest.fn(),
     truncateToMaxBytes: jest.fn().mockImplementation((text: string, maxBytes: number) => ({
       truncated: text.slice(0, maxBytes),
       wasTruncated: Buffer.byteLength(text, 'utf-8') > maxBytes,
@@ -88,11 +88,10 @@ function createGateway() {
   };
 
   const terminalIO: Partial<TerminalIOService> = {
-    captureHistory: jest.fn().mockResolvedValue({ ok: true, output: '' }),
-    getCursorPosition: jest.fn().mockResolvedValue(null),
+    getWindowSize: jest.fn().mockResolvedValue(null),
     sendControl: jest.fn().mockResolvedValue(undefined),
     deliverImmediate: jest.fn().mockResolvedValue({ confirmed: true }),
-    sessionExists: jest.fn().mockResolvedValue(true),
+    checkSession: jest.fn().mockResolvedValue('alive'),
     ttySessionExists: jest.fn().mockResolvedValue(true),
     sendLiteralText: jest.fn().mockResolvedValue(undefined),
   };
@@ -102,7 +101,6 @@ function createGateway() {
     getDescriptor: jest.fn().mockImplementation((sessionId: string) => ({
       sessionId,
       tmuxSessionName: `tmux_${sessionId}`,
-      normalizeLf: true,
       usesAlternateScreen: false,
     })),
   };

@@ -12,6 +12,7 @@ import type {
 import { EXACT_SUMMARY_FIELDS } from './session-reader-adapter.interface';
 import type { UnifiedSession } from '../dtos/unified-session.types';
 import { parseCopilotJsonl } from '../parsers/copilot-jsonl.parser';
+import { calculateCopilotMessageCost } from '../readers/copilot-model-pricing';
 import { PRICING_SERVICE, type PricingServiceInterface } from '../services/pricing.interface';
 import { PROVIDER_TRANSCRIPT_SOURCE_KINDS } from '../services/transcript-path-validator.service';
 
@@ -150,7 +151,7 @@ export class CopilotSessionReaderAdapter implements SessionReaderAdapter {
   }
 
   /**
-   * Cost for parsed entries via the PricingService (P1-6 maps Copilot model ids → pricing keys).
+   * Cost for parsed entries, with the same catalog key as the parsed session.
    */
   calculateCost(entries: unknown[], model: string): number {
     let totalCost = 0;
@@ -159,12 +160,15 @@ export class CopilotSessionReaderAdapter implements SessionReaderAdapter {
         usage?: { input: number; output: number; cacheRead: number; cacheCreation: number };
       };
       if (msg.usage) {
-        totalCost += this.pricingService.calculateMessageCost(
+        totalCost += calculateCopilotMessageCost(
           model,
-          msg.usage.input,
-          msg.usage.output,
-          msg.usage.cacheRead,
-          msg.usage.cacheCreation,
+          {
+            inputTokens: msg.usage.input,
+            outputTokens: msg.usage.output,
+            cacheReadTokens: msg.usage.cacheRead,
+            cacheCreationTokens: msg.usage.cacheCreation,
+          },
+          this.pricingService,
         );
       }
     }

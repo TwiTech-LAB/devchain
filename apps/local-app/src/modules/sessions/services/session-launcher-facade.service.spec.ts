@@ -29,7 +29,7 @@ describe('SessionLauncherFacade', () => {
   let facade: SessionLauncherFacade;
   let activeSessionLookup: jest.Mocked<Pick<ActiveSessionLookup, 'getActiveSession'>>;
   let sessionRuntime: jest.Mocked<Pick<SessionRuntime, 'launch'>>;
-  let terminalIO: jest.Mocked<Pick<TerminalIOService, 'sessionExists'>>;
+  let terminalIO: jest.Mocked<Pick<TerminalIOService, 'checkSession'>>;
 
   beforeEach(async () => {
     activeSessionLookup = {
@@ -39,7 +39,7 @@ describe('SessionLauncherFacade', () => {
       launch: jest.fn(),
     };
     terminalIO = {
-      sessionExists: jest.fn(),
+      checkSession: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -57,13 +57,13 @@ describe('SessionLauncherFacade', () => {
   it('returns an existing active session when its tmux session is live', async () => {
     const existingSession = makeActiveSession();
     activeSessionLookup.getActiveSession.mockResolvedValue(existingSession);
-    terminalIO.sessionExists.mockResolvedValue(true);
+    terminalIO.checkSession.mockResolvedValue('alive');
 
     await expect(facade.ensureActiveSession('agent-1', 'project-1')).resolves.toBe(existingSession);
 
     expect(activeSessionLookup.getActiveSession).toHaveBeenCalledTimes(1);
     expect(activeSessionLookup.getActiveSession).toHaveBeenCalledWith('agent-1', 'project-1');
-    expect(terminalIO.sessionExists).toHaveBeenCalledWith({ name: 'tmux-1' });
+    expect(terminalIO.checkSession).toHaveBeenCalledWith({ name: 'tmux-1' });
     expect(sessionRuntime.launch).not.toHaveBeenCalled();
   });
 
@@ -92,7 +92,7 @@ describe('SessionLauncherFacade', () => {
 
     await expect(facade.ensureActiveSession('agent-1', 'project-1')).resolves.toBe(launchedSession);
 
-    expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    expect(terminalIO.checkSession).not.toHaveBeenCalled();
     expect(sessionRuntime.launch).toHaveBeenCalledWith({
       agentId: 'agent-1',
       projectId: 'project-1',
@@ -110,7 +110,7 @@ describe('SessionLauncherFacade', () => {
     activeSessionLookup.getActiveSession
       .mockResolvedValueOnce(staleSession)
       .mockResolvedValueOnce(launchedSession);
-    terminalIO.sessionExists.mockResolvedValue(false);
+    terminalIO.checkSession.mockResolvedValue('gone');
     sessionRuntime.launch.mockResolvedValue({
       id: 'session-new',
       epicId: null,
@@ -128,7 +128,7 @@ describe('SessionLauncherFacade', () => {
 
     await expect(facade.ensureActiveSession('agent-1', 'project-1')).resolves.toBe(launchedSession);
 
-    expect(terminalIO.sessionExists).toHaveBeenCalledWith({ name: 'tmux-1' });
+    expect(terminalIO.checkSession).toHaveBeenCalledWith({ name: 'tmux-1' });
     expect(sessionRuntime.launch).toHaveBeenCalledWith({
       agentId: 'agent-1',
       projectId: 'project-1',

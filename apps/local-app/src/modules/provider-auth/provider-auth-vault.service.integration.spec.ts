@@ -779,6 +779,42 @@ describe('ProviderAuthVaultService', () => {
     });
   });
 
+  it('saves a login from the VM although another held entry cannot be read', async () => {
+    const content = (state: string) =>
+      JSON.stringify({ tokens: { access_token: state, refresh_token: 'r1' } });
+    const codex = await storage.createProviderAuthEntry({
+      provider: 'codex',
+      kind: 'family',
+      label: 'Codex login',
+      payload: { payloadKind: 'files', content: content('old') },
+    });
+    const broken = await storage.createProviderAuthEntry({
+      provider: 'opencode',
+      kind: 'family',
+      label: 'OpenCode login',
+      payload: { payloadKind: 'opencode-entry', providerId: 'openai', entry: { type: 'oauth' } },
+    });
+    await service.checkout(codex.id, remoteA);
+    await service.checkout(broken.id, remoteA);
+    sqlite
+      .prepare('UPDATE provider_auth_entries SET payload_ciphertext = ? WHERE id = ?')
+      .run('unreadable', broken.id);
+    await expect(storage.readProviderAuthPayload(broken.id)).rejects.toThrow();
+
+    const contentBase64 = Buffer.from(content('new')).toString('base64');
+    const result = await service.writeBackFamilies(
+      remoteA,
+      [{ provider: 'codex', files: [{ path: '/auth.json', contentBase64, mtime: 1 }] }],
+      'operation',
+    );
+    expect(await storage.readProviderAuthPayload(codex.id)).toMatchObject({
+      content: content('new'),
+    });
+    expect(result.keptLogins).toEqual([
+      { entryId: broken.id, name: 'opencode', reason: 'no-login' },
+    ]);
+  });
+
   it('deletes an entry and reports a missing one', async () => {
     const entry = await createClaudeStatic();
     await service.delete(entry.id);

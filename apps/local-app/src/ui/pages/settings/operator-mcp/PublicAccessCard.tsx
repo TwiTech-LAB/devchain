@@ -18,6 +18,7 @@ import { AccessCard, type AccessCardStatus } from './AccessCard';
 import { ClientSetup } from './ClientSetup';
 import { CopyField, Disclosure } from './ConnectionFields';
 import { HelpersCard, type usePendingHelpers } from './HelpersCard';
+import { RelayNotice } from './RelayNotice';
 import { TokenCard } from './TokenCard';
 import type { OperatorActions } from './useOperatorActions';
 import { useConfirmationFocus } from './useConfirmationFocus';
@@ -262,6 +263,7 @@ export function PublicAccessCard({
         },
       }}
     >
+      <RelayNotice settings={settings} />
       <div className="space-y-3 rounded-lg border bg-card p-4">
         <h3 className="text-sm font-semibold">Public endpoint</h3>
         {stoppedAt && (

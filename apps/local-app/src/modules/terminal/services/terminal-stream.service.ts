@@ -5,6 +5,7 @@ import { TerminalDataPayload, WsEnvelope, createEnvelope } from '../dtos/ws-enve
 import { MetricsService } from '../../metrics/services/metrics.service';
 import { estimateObjectBytes } from '../../metrics/helpers/byte-accounting.helper';
 import type { FrameBufferStats } from '../../metrics/types/metrics.types';
+import { chunkUtf8 } from '../utils/chunk-utf8';
 
 const logger = createLogger('TerminalStreamService');
 
@@ -141,7 +142,7 @@ export class TerminalStreamService implements OnModuleInit, OnModuleDestroy {
     const buffer = this.ensureBuffer(sessionId);
     const envelopes: WsEnvelope[] = [];
 
-    for (const chunk of this.chunkUtf8(data)) {
+    for (const chunk of chunkUtf8(data, MAX_TERMINAL_FRAME_BYTES)) {
       const sequence = this.nextSequence(buffer);
       const payload: TerminalDataPayload = { data: chunk, sequence };
       const envelope = createEnvelope(`terminal/${sessionId}`, 'data', payload);
@@ -174,26 +175,6 @@ export class TerminalStreamService implements OnModuleInit, OnModuleDestroy {
 
   resumeRetention(sessionId: string): void {
     this.retentionPaused.delete(sessionId);
-  }
-
-  private chunkUtf8(data: string): string[] {
-    if (Buffer.byteLength(data, 'utf8') <= MAX_TERMINAL_FRAME_BYTES) return [data];
-    const chunks: string[] = [];
-    let chunk = '';
-    let chunkBytes = 0;
-
-    for (const codePoint of data) {
-      const codePointBytes = Buffer.byteLength(codePoint, 'utf8');
-      if (chunkBytes + codePointBytes > MAX_TERMINAL_FRAME_BYTES && chunk.length > 0) {
-        chunks.push(chunk);
-        chunk = '';
-        chunkBytes = 0;
-      }
-      chunk += codePoint;
-      chunkBytes += codePointBytes;
-    }
-    if (chunk.length > 0) chunks.push(chunk);
-    return chunks;
   }
 
   /**

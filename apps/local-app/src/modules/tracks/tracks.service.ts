@@ -1,4 +1,5 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { SessionUsageCoordinator } from '../session-usage/session-usage-coordinator';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import {
   AppError,
@@ -13,6 +14,8 @@ import type { EventName, EventPayload } from '../events/catalog';
 import { CommittedEventStore } from '../events/services/committed-event.store';
 import { EventsService } from '../events/services/events.service';
 import type { PreparedEvent } from '../events/services/durable-event-registry.service';
+import type { EventChangeDetail } from '../events/services/event-project-change';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
 import { ALL_PROJECT_ROWS } from '../projects/helpers/project-list-options';
 import { SessionLifecycleFacade } from '../sessions/services/session-lifecycle-facade.service';
 import { SessionRemovalService } from '../sessions/services/session-removal.service';
@@ -135,6 +138,8 @@ export class TracksService {
     private readonly sessionRemoval: SessionRemovalService,
     private readonly delivery: AgentMessageDeliveryService,
     private readonly gate: ProjectWriteGate,
+    private readonly journal: ProjectChangeJournal,
+    @Optional() private readonly usage?: SessionUsageCoordinator,
   ) {}
 
   async list(projectId: string, limit = 100, offset = 0): Promise<ListResult<TrackDetails>> {
@@ -284,6 +289,7 @@ export class TracksService {
       await this.worktrees.createTrackCheckout(projectId, trackId, {
         existingBranch: track.branch,
       });
+      this.recordUpdate(projectId, trackId, 'restored');
       await this.events.publish('track.updated', { projectId, trackId });
       return this.details(track);
     });
@@ -313,8 +319,10 @@ export class TracksService {
         ...merge,
         outcome: merge.oldSha === merge.newSha ? 'nothing_to_merge' : 'merged',
       };
-      if (result.outcome === 'merged')
+      if (result.outcome === 'merged') {
+        this.recordUpdate(projectId, trackId, 'merged');
         await this.events.publish('track.updated', { projectId, trackId });
+      }
       if (removeAfterMerge) {
         try {
           result.removal = await this.removeUnderLock(track, false);
@@ -432,6 +440,9 @@ export class TracksService {
 
   private cloneMain(track: Track, checkout: CreatedLane) {
     const projectId = track.projectId;
+    // First: the change journal keeps the order of these writes, and a reader of the copies
+    // must know their track.
+    const trackCreated = this.appendEvent('track.created', { projectId, trackId: track.id });
     const sourceAgents = this.storage.listAgentsSync(projectId, 'main', ALL_PROJECT_ROWS).items;
     const clones = new Map<string, Agent>();
     let ownerAgentId: string | null = null;
@@ -490,7 +501,7 @@ export class TracksService {
         providerConfigId: agent.providerConfigId,
       }),
     );
-    events.push(this.appendEvent('track.created', { projectId, trackId: track.id }));
+    events.push(trackCreated);
     return { track: active, agents, events };
   }
 
@@ -505,6 +516,7 @@ export class TracksService {
     let checkoutRemoved = false;
     try {
       await this.sessionRemoval.stopForRemoval(projectId, { trackId });
+      await this.usage?.drainPending({ trackId });
       if (checkout)
         await this.worktrees.removeTrackCheckout(projectId, trackId, {
           discard,
@@ -526,6 +538,15 @@ export class TracksService {
 
   private async assertRemovable(projectId: string, trackId: string, discard: boolean) {
     const checkout = await this.worktrees.inspectTrackCheckout(projectId, trackId);
+    // Git refuses to remove a locked checkout, also with discard.
+    if (checkout.locked) {
+      throw new WorktreeError(
+        'WORKTREE_STATE_UNKNOWN',
+        `The track checkout at ${checkout.path} is locked in Git. Find out why, then unlock it with "git worktree unlock" and retry.`,
+        409,
+        { path: checkout.path },
+      );
+    }
     if (checkout.status === 'wrong_branch') {
       assertTrackBranch(checkout.currentBranch, checkout.expectedBranch);
     }
@@ -598,7 +619,11 @@ export class TracksService {
     if (track.status === status) return track;
     const { current, event } = await this.storage.runInSyncTransaction(() => ({
       current: this.storage.updateTrackInTransaction(track.id, { status }),
-      event: this.appendEvent('track.updated', { projectId: track.projectId, trackId: track.id }),
+      event: this.appendEvent(
+        'track.updated',
+        { projectId: track.projectId, trackId: track.id },
+        { trackStatus: { before: track.status, after: status } },
+      ),
     }));
     this.events.emitCommitted(event);
     return current;
@@ -612,10 +637,25 @@ export class TracksService {
     }
   }
 
-  private appendEvent<T extends EventName>(name: T, payload: EventPayload<T>): PreparedEvent {
+  private appendEvent<T extends EventName>(
+    name: T,
+    payload: EventPayload<T>,
+    detail?: EventChangeDetail,
+  ): PreparedEvent {
     const event = this.events.prepareCommitted(name, payload);
-    this.committedEvents.appendInCurrentTransaction(event);
+    this.committedEvents.appendInCurrentTransaction(event, detail);
     return event;
+  }
+
+  /** For a Git change of the checkout, which has no storage transaction to record it. */
+  private recordUpdate(projectId: string, trackId: string, reason: 'merged' | 'restored'): void {
+    this.journal.append(projectId, {
+      kind: 'track',
+      code: 'updated',
+      reason,
+      ref: trackId,
+      trackId,
+    });
   }
 }
 

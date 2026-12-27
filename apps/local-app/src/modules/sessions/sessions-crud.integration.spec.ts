@@ -56,7 +56,7 @@ const mockTerminalIO = {
   destroyExpectedSession: jest.fn().mockResolvedValue({ outcome: 'destroyed' }),
   typeCommand: jest.fn().mockResolvedValue(undefined),
   waitForOutput: jest.fn().mockResolvedValue(true),
-  sessionExists: jest.fn().mockResolvedValue(false),
+  checkSession: jest.fn().mockResolvedValue('gone'),
   listAllSessionNames: jest.fn().mockResolvedValue(new Set()),
   startHealthCheck: jest.fn(),
   deliver: jest.fn().mockResolvedValue({ confirmed: true, method: 'bracketed-paste' }),
@@ -66,6 +66,7 @@ const mockTerminalIO = {
 };
 const mockPty = {
   setOutputHandler: jest.fn(),
+  setExitHandler: jest.fn(),
   startStreaming: jest.fn().mockResolvedValue(undefined),
   stopStreaming: jest.fn(),
   isStreaming: jest.fn().mockReturnValue(false),
@@ -798,7 +799,11 @@ describe('POST /api/sessions/:id/restore', () => {
     const staged = join(rootDir, attachmentId);
     const lookup = jest.spyOn(app.get(SessionImageStore), 'resolvePath').mockResolvedValue(staged);
     const pasteImage = jest.fn().mockResolvedValue('delivered');
-    const pane = { pasteImage, submit: jest.fn().mockResolvedValue('submitted') };
+    const pane = {
+      pasteImage,
+      refuseOpenPrompt: jest.fn(),
+      submit: jest.fn().mockResolvedValue('submitted'),
+    };
     mockTerminalIO.withComposer.mockImplementation((_target, write) => write(pane));
     try {
       const paste = { ...gesture, kind: 'image-paste' as const, index: 0, attachmentId };

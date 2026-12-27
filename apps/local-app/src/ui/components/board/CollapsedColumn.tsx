@@ -12,7 +12,7 @@ export interface CollapsedColumnProps {
   status: Status;
   count: number;
   epics: Epic[];
-  subEpicCounts?: Record<string, number>;
+  subEpicCounts?: Record<string, number | null>;
   /** Estimated-time totals in whole minutes by Epic ID (root epics only). */
   timeTotals?: ReadonlyMap<string, number>;
   trackNames?: ReadonlyMap<string, string>;
@@ -107,7 +107,7 @@ export function CollapsedColumn({
               agentName={getAgentName(epic.agentId)}
               timeMinutes={epic.parentId === null ? timeTotals?.get(epic.id) : undefined}
               relationTotal={relationCounts?.get(epic.id)?.total ?? 0}
-              childCount={subEpicCounts?.[epic.id] ?? 0}
+              childCount={subEpicCounts?.[epic.id]}
               isDragging={draggedEpic !== null}
               cardDrag={cardDrag}
               onEpicEdit={onEpicEdit}
@@ -138,7 +138,8 @@ type CollapsedRowProps = Pick<
   agentName: string | null;
   timeMinutes?: number;
   relationTotal: number;
-  childCount: number;
+  /** Null: the count could not be read. */
+  childCount?: number | null;
   isDragging: boolean;
 };
 
@@ -149,7 +150,7 @@ const CollapsedRow = memo(function CollapsedRow({
   agentName,
   timeMinutes,
   relationTotal,
-  childCount,
+  childCount = 0,
   isDragging,
   cardDrag,
   onEpicEdit,
@@ -215,7 +216,7 @@ const CollapsedRow = memo(function CollapsedRow({
         {relationTotal > 0 ? <EpicRelationTotalBadge total={relationTotal} /> : null}
         {hasTimeBadge && timeMinutes !== undefined && <EpicTimeBadge minutes={timeMinutes} />}
       </div>
-      {(trackName || childCount > 0 || epic.tags?.length > 0) && (
+      {(trackName || childCount !== 0 || epic.tags?.length > 0) && (
         <div className="mt-1 flex flex-wrap gap-1">
           {trackName && <EpicTrackButton epic={epic} name={trackName} />}
           {visibleTags.slice(0, 2).map((tag) => (
@@ -232,10 +233,15 @@ const CollapsedRow = memo(function CollapsedRow({
               +{visibleTags.length - 2}
             </span>
           )}
-          {childCount > 0 && (
-            <span className="inline-flex items-center gap-0.5 rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+          {childCount !== 0 && (
+            <span
+              className="inline-flex items-center gap-0.5 rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground"
+              title={
+                childCount === null ? 'The number of sub-epics could not be loaded' : undefined
+              }
+            >
               <span className="opacity-60">↳</span>
-              {childCount}
+              {childCount ?? '?'}
             </span>
           )}
         </div>

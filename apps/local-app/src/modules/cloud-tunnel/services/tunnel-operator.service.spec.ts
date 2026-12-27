@@ -1,5 +1,6 @@
 import type { TunnelOperatorRequestFrame } from '@devchain/shared';
 import { Test, type TestingModule } from '@nestjs/testing';
+import { nothingHeld } from '../../../common/test/operator-held.fixture';
 import { OperatorHelperService } from '../../operator-mcp/operator-helper.service';
 import { OperatorMcpAccessService } from '../../operator-mcp/operator-mcp-access.service';
 import { OperatorMcpRequestHandler } from '../../operator-mcp/operator-mcp-request-handler';
@@ -26,7 +27,10 @@ describe('TunnelOperatorService', () => {
     testingModule = await Test.createTestingModule({
       providers: [
         TunnelOperatorService,
-        { provide: OperatorMcpAccessService, useValue: { checkPublic: async () => 'admitted' } },
+        {
+          provide: OperatorMcpAccessService,
+          useValue: { checkPublic: async () => 'admitted', admitsPublic: () => true },
+        },
         { provide: OperatorMcpRequestHandler, useValue: { handle } },
         { provide: OperatorHelperService, useValue: {} },
       ],
@@ -46,7 +50,7 @@ describe('TunnelOperatorService', () => {
       ),
     );
 
-    const answer = await service.handle(frame);
+    const answer = await service.handle(frame, () => true, nothingHeld);
 
     expect(answer.headers).toEqual({
       'content-type': 'application/json',
@@ -57,7 +61,7 @@ describe('TunnelOperatorService', () => {
   it('maps a rejected handler to a fixed 500 answer', async () => {
     handle.mockRejectedValue(new Error('Private handler failure details'));
 
-    await expect(service.handle(frame)).resolves.toEqual({
+    await expect(service.handle(frame, () => true, nothingHeld)).resolves.toEqual({
       type: 'operator',
       v: 1,
       id: frame.id,

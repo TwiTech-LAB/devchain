@@ -7,9 +7,11 @@ import { writeSettingValue } from '../../../settings/local/project-settings-slic
 import { ProjectHostStorageDelegate } from './project-host.delegate';
 import { ProviderStorageDelegate } from './provider.delegate';
 import { createStorageDelegateContext } from './base-storage.delegate';
+import type { ProjectChangeJournal } from '../../../project-changes/project-change-journal';
 
 describe('ProjectHostStorageDelegate — release keeps scoped provider env scoped (integration)', () => {
   let sqlite: Database.Database;
+  let journal: ProjectChangeJournal;
   let db: BetterSQLite3Database;
   let delegate: ProjectHostStorageDelegate;
   let providers: ProviderStorageDelegate;
@@ -20,6 +22,7 @@ describe('ProjectHostStorageDelegate — release keeps scoped provider env scope
     sqlite.pragma('foreign_keys = ON');
 
     const context = createStorageDelegateContext(db);
+    journal = context.journal;
     delegate = new ProjectHostStorageDelegate(context);
     providers = new ProviderStorageDelegate(context, {
       updateProvider: async () => {
@@ -85,6 +88,23 @@ describe('ProjectHostStorageDelegate — release keeps scoped provider env scope
     await delegate.setProjectFrozen(projectId, new Date().toISOString());
     return projectId;
   }
+
+  it('journals one entry per real freeze and thaw', async () => {
+    const projectId = seedProject('Frozen twice');
+    const { generation } = journal.readAfter(projectId, null, 0);
+
+    await delegate.setProjectFrozen(projectId, new Date().toISOString());
+    await delegate.setProjectFrozen(projectId, new Date().toISOString());
+    await delegate.setProjectFrozen(projectId, null);
+    await delegate.setProjectFrozen(projectId, null);
+
+    const step = { kind: 'ownership', ref: projectId, trackId: null };
+    expect(journal.readAfter(projectId, generation, 0).entries).toMatchObject([
+      { ...step, code: 'frozen' },
+      { ...step, code: 'thawed' },
+    ]);
+    expect(journal.readAfter(projectId, generation, 0).entries).toHaveLength(2);
+  });
 
   it('drops a key scoped only to the released project and keeps a shared key, its other row and a global key', async () => {
     const providerId = seedProvider({

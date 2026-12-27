@@ -89,6 +89,17 @@ export function useProviderAuth() {
             title: 'Login released without a fresh pull',
             description: 'The remote was offline, so the vault keeps the last stored login.',
           });
+        } else if (pullStatus === 'not-saved') {
+          toast({
+            title: 'Login released, but not saved from the VM',
+            description:
+              'The VM uses another login, or a newer one that DevChain could not match. The stored login was kept. It may no longer work.',
+          });
+        } else if (pullStatus === 'no-login') {
+          toast({
+            title: 'Login released',
+            description: 'The VM does not have this login. The stored login was kept.',
+          });
         }
       },
       onError: (error: Error) =>

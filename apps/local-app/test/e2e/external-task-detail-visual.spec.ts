@@ -1,10 +1,12 @@
-import { test, expect, type Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
+import { test } from '../helpers/offline-page';
 
 /**
  * Deterministic visual/responsive lock for the connected ticket workspace.
  *
- * All provider data is served through page.route mocks — the browser never
- * reaches a live provider, and no credentials exist anywhere in this spec.
+ * All data is served through page.route mocks, and `offline-page.ts` answers
+ * every other request: the browser never reaches a DevChain or a live provider,
+ * and no credentials exist anywhere in this spec.
  * The linked-task route is used as the entry point because it renders the
  * same ExternalTaskDetailDialog full-screen without a Kanban interaction.
  */
@@ -13,6 +15,9 @@ const NOW = '2026-08-22T09:00:00.000Z';
 const EPIC_ID = 'epic-visual-1';
 const TASK_ID = 'task-vis-1';
 const WORKSPACE_URL = `/board/clickup/linked/${EPIC_ID}`;
+
+/** The product uses the system font, so a picture is the same only if the test names the font. */
+const PICTURE_FONT = 'DejaVu Sans';
 
 const TASK_TITLE = 'Ship the connected ticket workspace redesign';
 const DESCRIPTION = [
@@ -114,6 +119,11 @@ function jsonResponse(body: unknown): {
 
 async function installWorkspaceRoutes(page: Page): Promise<{ timeEntryRequests: () => number }> {
   let timeEntryRequests = 0;
+
+  // Pages wait for the project routing, so the workspace opens only after this answer.
+  await page.route('**/api/remotes/bindings', (route) =>
+    route.fulfill(jsonResponse({ items: [] })),
+  );
 
   await page.route('**/api/runtime', async (route) => {
     await route.fulfill(
@@ -276,12 +286,15 @@ async function openWorkspace(page: Page, theme: 'ocean' | 'dark'): Promise<void>
   await page.addInitScript(
     ([themeValue]) => {
       window.localStorage.setItem('devchain:theme', themeValue as string);
+      // The pictures show the expanded sidebar.
+      window.localStorage.setItem('devchain:sidebarExpanded', 'true');
       window.localStorage.setItem('devchain:selectedProjectId', 'test-project-1');
     },
     [theme],
   );
   const routes = await installWorkspaceRoutes(page);
   await page.goto(WORKSPACE_URL);
+  await page.addStyleTag({ content: `* { font-family: '${PICTURE_FONT}' !important; }` });
 
   await expect(page.locator('html')).toHaveClass(
     theme === 'ocean' ? /theme-ocean/ : /(^|\s)dark(\s|$)/,
@@ -301,6 +314,32 @@ async function openWorkspace(page: Page, theme: 'ocean' | 'dark'): Promise<void>
   );
   await expect(page.getByLabel('Notify everyone')).toBeVisible();
   await expect(routes.timeEntryRequests()).toBe(0);
+}
+
+/**
+ * The browser replaces a missing font without an error. This check names the environment as the
+ * cause, before a comparison reports only different pixels.
+ */
+async function expectPictureFont(page: Page): Promise<void> {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('DOM.enable');
+  await cdp.send('CSS.enable');
+  const { root } = await cdp.send('DOM.getDocument');
+  const { nodeIds } = await cdp.send('DOM.querySelectorAll', {
+    nodeId: root.nodeId,
+    selector: '[role="dialog"], [role="dialog"] *',
+  });
+  const used = new Set<string>();
+  for (const nodeId of nodeIds) {
+    const { fonts } = await cdp.send('CSS.getPlatformFontsForNode', { nodeId });
+    for (const font of fonts) used.add(font.familyName);
+  }
+  await cdp.detach();
+  expect(
+    [...used],
+    `Environment: these pictures need the font "${PICTURE_FONT}" for all text. ` +
+      'Install it on this machine (Ubuntu package fonts-dejavu-core), see docs/testing.md.',
+  ).toEqual([PICTURE_FONT]);
 }
 
 function dialogLocator(page: Page) {
@@ -327,6 +366,7 @@ test.describe('External task detail workspace — visual and responsive lock', (
   test('Ocean desktop baseline keeps the two-column workspace stable', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await openWorkspace(page, 'ocean');
+    await expectPictureFont(page);
 
     await expectNoHorizontalOverflow(page);
 
@@ -339,6 +379,7 @@ test.describe('External task detail workspace — visual and responsive lock', (
   test('Dark desktop baseline keeps the two-column workspace stable', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await openWorkspace(page, 'dark');
+    await expectPictureFont(page);
 
     await expectNoHorizontalOverflow(page);
 
@@ -351,6 +392,7 @@ test.describe('External task detail workspace — visual and responsive lock', (
   test('narrow stacked layout stays overflow-free, bounded, and anchored', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await openWorkspace(page, 'dark');
+    await expectPictureFont(page);
 
     await expectNoHorizontalOverflow(page);
 

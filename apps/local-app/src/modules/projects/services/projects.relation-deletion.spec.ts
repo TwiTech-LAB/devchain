@@ -4,6 +4,7 @@ import type { StorageService } from '../../storage/interfaces/storage.interface'
 import { PROJECT_WORKSPACE_CHANGED_EVENT } from '../events/project-workspace-changed.events';
 import { ProjectsService } from './projects.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 describe('ProjectsService relation invalidation and workspace changes', () => {
   const PROJECT_ID = 'aaaaaaaa-1111-4111-8111-111111111111';
@@ -56,6 +57,7 @@ describe('ProjectsService relation invalidation and workspace changes', () => {
         removeEmptyProjectWorktreesFolder: cleanup,
       } as never,
       { stopForRemoval: jest.fn() } as never,
+      new ProjectChangeJournal(),
       eventEmitter,
       undefined,
       undefined,

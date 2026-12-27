@@ -38,6 +38,7 @@ import { HostResolver } from '@devchain/shared';
 import { PreflightService } from '../../core/services/preflight.service';
 import { FakeProcessExecutor } from '../../terminal/services/process-executor/fake-process-executor';
 import { getEnvConfig } from '../../../common/config/env.config';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 jest.mock('../../../common/logging/logger', () => ({
   createLogger: () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }),
@@ -226,6 +227,7 @@ describe('restore of a family session into another agent', () => {
       providers: [
         ConversationCopyService,
         SessionRowStore,
+        ProjectChangeJournal,
         TeamsStore,
         { provide: DB_CONNECTION, useValue: db },
         { provide: STORAGE_SERVICE, useValue: storage() },

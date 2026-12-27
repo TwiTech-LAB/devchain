@@ -19,6 +19,10 @@ const REMOTE_OWNED_STATES: ReadonlySet<RemoteBindingState> = new Set([
   'detaching',
 ]);
 
+export interface UsageHandoff {
+  readonly projectId: string;
+}
+
 export interface RemoteOwnedProject {
   projectId: string;
   remoteId: string;
@@ -35,6 +39,42 @@ export class ProjectWriteGate implements OnModuleInit {
   private remoteOwned = new Map<string, RemoteOwnedProject>();
   private readonly deleting = new Set<string>();
   private readonly frozen = new Map<string, string>();
+
+  private readonly usageAdmissions = new WeakSet<UsageHandoff>();
+
+  // Only the outgoing owner can finish usage during the stop step. Pass
+  // admission explicitly so listeners and background tasks never inherit it.
+  async withUsageHandoff<T>(
+    projectId: string,
+    stop: (admission: UsageHandoff) => Promise<T>,
+  ): Promise<T> {
+    const remote = this.getRemoteOwner(projectId);
+    if (remote && remote.state !== 'attaching') this.assertLocallyOwned(projectId);
+    const admission = Object.freeze({ projectId });
+    this.usageAdmissions.add(admission);
+    try {
+      return await stop(admission);
+    } finally {
+      this.usageAdmissions.delete(admission);
+    }
+  }
+
+  canWriteUsage(projectId: string, admission?: UsageHandoff): boolean {
+    if (!admission) return this.isWritable(projectId);
+    const remote = this.getRemoteOwner(projectId);
+    return (
+      this.usageAdmissions.has(admission) &&
+      admission.projectId === projectId &&
+      (!remote || remote.state === 'attaching')
+    );
+  }
+
+  assertUsageWritable(projectId: string, admission?: UsageHandoff): void {
+    if (!admission) return this.assertWritable(projectId);
+    if (!this.canWriteUsage(projectId, admission))
+      throw new ConflictError('Usage handoff admission expired');
+    operatorExecution()?.assertWrite(projectId);
+  }
 
   // StorageModule binds this before lifecycle hooks. Constructor injection here
   // would form a cycle when storage injects the gate to guard its writes.
@@ -96,6 +136,13 @@ export class ProjectWriteGate implements OnModuleInit {
       )
         return;
     }
+    this.assertLocallyOwned(projectId);
+  }
+
+  // A launch admitted before a freeze must still undo its own running
+  // row. A transfer of ownership, however, forbids changing the mirror.
+  assertLaunchCompensationAllowed(projectId: string): void {
+    operatorExecution()?.assertWrite(projectId);
     this.assertLocallyOwned(projectId);
   }
 

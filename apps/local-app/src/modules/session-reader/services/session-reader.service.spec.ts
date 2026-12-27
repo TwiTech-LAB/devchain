@@ -137,7 +137,7 @@ const mockSessionCacheService = {
   invalidateDto: jest.fn(),
 };
 
-const mockChunksBySession = new Map<string, { sourceVersion: number; chunks: UnifiedChunk[] }>();
+const mockChunksBySession = new Map<string, { generation: number; chunks: UnifiedChunk[] }>();
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -206,14 +206,14 @@ describe('SessionReaderService', () => {
     mockSessionCacheService.getFreshSession.mockResolvedValue(undefined);
     mockAdapter.getSummary.mockResolvedValue(null);
     mockSessionCacheService.getChunks.mockImplementation(
-      (sessionId: string, sourceVersion: number) => {
+      (sessionId: string, generation: number) => {
         const cached = mockChunksBySession.get(sessionId);
-        return cached && cached.sourceVersion === sourceVersion ? cached.chunks : undefined;
+        return cached && cached.generation === generation ? cached.chunks : undefined;
       },
     );
     mockSessionCacheService.setChunks.mockImplementation(
-      (sessionId: string, sourceVersion: number, chunks: UnifiedChunk[]) => {
-        mockChunksBySession.set(sessionId, { sourceVersion, chunks });
+      (sessionId: string, generation: number, chunks: UnifiedChunk[]) => {
+        mockChunksBySession.set(sessionId, { generation, chunks });
       },
     );
     mockSessionCacheService.getChunksCacheStats.mockReturnValue({
@@ -936,7 +936,10 @@ describe('SessionReaderService', () => {
       const result = await watcherBackedService.getTranscriptSummary('sess-1');
 
       expect(result.metrics).toBe(metrics);
-      expect(watcher.getLastKnownSummaryMetrics).toHaveBeenCalledWith('sess-1');
+      expect(watcher.getLastKnownSummaryMetrics).toHaveBeenCalledWith(
+        'sess-1',
+        expect.objectContaining({ kind: 'file' }),
+      );
       expect(mockAdapter.getSummary).not.toHaveBeenCalled();
       expect(mockAdapter.parseFullSession).not.toHaveBeenCalled();
     });
@@ -1647,6 +1650,7 @@ describe('SessionReaderService', () => {
       });
       resolveFirstParse({
         session: firstSession,
+        generation: 1,
         cacheHit: false,
         sourceChangeKind: 'unknown-full-parse',
         lastOffset: 1000,
@@ -1757,6 +1761,7 @@ describe('SessionReaderService', () => {
           lastSize: 1000,
           lastMtime: Date.now(),
           sourceVersion: 1000,
+          generation: 1,
         })
         .mockResolvedValueOnce({
           session: session2,
@@ -1765,6 +1770,7 @@ describe('SessionReaderService', () => {
           lastSize: 2000,
           lastMtime: Date.now(),
           sourceVersion: 2000,
+          generation: 2,
         });
 
       const result1 = await service.getTranscript('sess-1');

@@ -113,6 +113,7 @@ function createHooksService(serviceEvents: EventsService) {
       pending as unknown as PendingAskUserQuestionService,
       { capture: jest.fn() } as never,
       eventEmitter as never,
+      {} as never,
     ),
     storage,
     pending,
@@ -323,6 +324,28 @@ describe('Claude regression seam: the same pipeline binds the transcript FROM th
     );
   });
 
+  // The actual hook fence can advance while a changed file's prefix is being read.
+  it('discards a replacement fenced during its baseline read', async () => {
+    sessionStore.getTranscriptMetadata.mockReturnValue({
+      transcript_path: '/previous.jsonl',
+      provider_session_id: 'previous',
+    });
+    const readBaseline = jest.fn(async () => {
+      service.fenceRuntime(SESSION_ID);
+      return { ok: true, baseline: [], checkpoint: null, limitations: [] };
+    });
+    Object.assign(sessionStore, { usage: { readBaseline } });
+    await listener.handleHookSessionStarted({
+      ...CLAUDE_RELAY_SESSION_START,
+      firedAtMs: Date.now() - 1000,
+    });
+    expect(readBaseline).toHaveBeenCalledWith(
+      expect.objectContaining({ transcriptPath: CLAUDE_RELAY_SESSION_START.transcriptPath }),
+    );
+    expect(sessionStore.bindTranscriptFromHook).not.toHaveBeenCalled();
+    expect(listenerEvents.publish).not.toHaveBeenCalled();
+  });
+
   // A rollback restarts the session under the same ID, so only the relay stamp separates a hook
   // of the stopped runtime from a hook of the new one. The seam covers every consumer, and a
   // SessionStart that passed the entry before the fence and is still in flight when it is set.
@@ -364,7 +387,8 @@ describe('Claude regression seam: the same pipeline binds the transcript FROM th
     expect(await deliver({ ...CLAUDE_RELAY_SESSION_START, firedAtMs: before })).toBe(false);
     expect(await deliver({ ...prompt, firedAtMs: before })).toBe(false);
     expect(sessionStore.bindTranscriptFromHook).not.toHaveBeenCalled();
-    expect(eventEmitter.emit).not.toHaveBeenCalled();
+    // Only the hook that came before the rollback was a sign of the session.
+    expect(eventEmitter.emit.mock.calls).toEqual([['session.hook', { sessionId: SESSION_ID }]]);
 
     const cleared = {
       ...CLAUDE_RELAY_SESSION_START,
@@ -376,7 +400,11 @@ describe('Claude regression seam: the same pipeline binds the transcript FROM th
     expect(await deliver(cleared)).toBe(true);
     expect(sessionStore.bindTranscriptFromHook).toHaveBeenCalledTimes(1);
     expect(sessionStore.bindTranscriptFromHook).toHaveBeenCalledWith(
-      expect.objectContaining({ sessionId: SESSION_ID, providerSessionId: 'claude-sess-e2e-2' }),
+      expect.objectContaining({
+        sessionId: SESSION_ID,
+        providerSessionId: 'claude-sess-e2e-2',
+        clear: true,
+      }),
     );
 
     // A relay from before the stamp existed sends none; such a hook is applied as before.

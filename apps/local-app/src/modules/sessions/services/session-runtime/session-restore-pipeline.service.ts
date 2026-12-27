@@ -328,9 +328,19 @@ export class SessionRestorePipeline {
           }
         });
 
+        const source = {
+          providerName: provider.name,
+          transcriptPath: locked.transcript_path,
+          providerSessionId: locked.provider_session_id,
+        };
+        await this.sessionRows.usage?.finishBeforeReuse(locked.id, source);
+        const prefix = await this.sessionRows.usage?.readBaseline(source);
         // Phase 6: claim the row (BEFORE createTmuxSession)
         const now = new Date().toISOString();
         const claim = await this.sessionRows.claimRestore({
+          configuredModel: providerRuntimePlan.configuredModel,
+          configuredEffort: providerRuntimePlan.configuredEffort,
+          prefix,
           sessionId: locked.id,
           ownerId,
           targetId,
@@ -486,7 +496,7 @@ export class SessionRestorePipeline {
   // Helpers
   // ─────────────────────────────────────────────────────────────────────────
 
-  /** Phase 9: emit session.restored (NOT session.started), the transcript, and presence. */
+  /** Announces and records a restore that succeeded. It emits session.restored, not session.started. */
   private async publishRestored(input: {
     sessionId: string;
     epicId: string | null;
@@ -530,6 +540,7 @@ export class SessionRestorePipeline {
     } catch {
       // Non-fatal
     }
+    this.sessionRows.recordStarted(input.sessionId, 'restored');
   }
 
   private readSessionRow(sessionId: string): RestoreSourceRow | undefined {

@@ -1,4 +1,3 @@
-import { tracksExistRefusal } from '../helpers/project-import';
 import { ExportSchema } from '@devchain/shared';
 import type { PreservationReview } from '../../../common/project-preservation.contract';
 import { Injectable, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
@@ -384,7 +383,6 @@ export class ProjectTemplateUpgradeService implements OnModuleInit, OnModuleDest
     logger.info({ projectId, targetVersion }, 'Starting project upgrade');
     // Admit before template downloads and backup creation.
     this.gate.assertWritable(projectId);
-    if (this.projectsService.hasTracks(projectId)) return tracksExistRefusal();
 
     try {
       this.settingsService.assertProjectMapsReadable(RESTORE_PROJECT_SETTING_KEYS);

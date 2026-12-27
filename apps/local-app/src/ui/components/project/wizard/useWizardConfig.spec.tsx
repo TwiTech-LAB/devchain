@@ -574,6 +574,7 @@ describe('useWizardConfigHandlers', () => {
       ]),
       templateModels: new Map(),
       templateEfforts: new Map(),
+      modelListFailed: false,
     };
     const configs = preview.payload.profiles![0].providerConfigs as TemplateProviderConfig[];
 

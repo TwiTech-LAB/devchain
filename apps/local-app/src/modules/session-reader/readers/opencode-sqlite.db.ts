@@ -18,6 +18,8 @@ import type {
   UnifiedToolResult,
 } from '../dtos/unified-session.types';
 import type { PricingServiceInterface } from '../services/pricing.interface';
+import { addUsage } from '../usage/jsonl-usage';
+import type { ModelUsage } from '../usage/usage-extract.types';
 
 type DatabaseInstance = Database.Database;
 
@@ -69,6 +71,50 @@ export function resolveCostUsd(args: {
     tokens.cacheRead,
     tokens.cacheWrite,
   );
+}
+
+/** A cost that OpenCode recorded, with the model that it belongs to. */
+export interface OpencodeRecordedCost {
+  model: string | null | undefined;
+  costUsd: number;
+}
+
+/**
+ * The cost of a session, each model by its own tokens and its own recorded cost. An entry
+ * without a model belongs to `primaryModel`. A recorded cost can have no usage row.
+ */
+export function resolveSessionCostUsd(args: {
+  pricing?: PricingServiceInterface;
+  primaryModel: string;
+  usage: readonly ModelUsage[];
+  recordedCosts: readonly OpencodeRecordedCost[];
+}): number {
+  const { pricing, primaryModel } = args;
+  const usage = new Map<string, ModelUsage>();
+  for (const row of args.usage) {
+    addUsage(usage, row.model || primaryModel, row.evidence, row, null, false);
+  }
+  const recorded = new Map<string, number>();
+  for (const { model, costUsd } of args.recordedCosts) {
+    const name = model || primaryModel;
+    recorded.set(name, (recorded.get(name) ?? 0) + costUsd);
+  }
+  let total = 0;
+  for (const model of new Set([...usage.keys(), ...recorded.keys()])) {
+    const row = usage.get(model);
+    total += resolveCostUsd({
+      pricing,
+      primaryModel: model,
+      tokens: {
+        input: row?.input ?? 0,
+        output: row?.output ?? 0,
+        cacheRead: row?.cacheRead ?? 0,
+        cacheWrite: row?.cacheWrite ?? 0,
+      },
+      recordedCostUsd: () => recorded.get(model) ?? 0,
+    });
+  }
+  return total;
 }
 
 /** A catalog `limit.context` is usable only as a positive finite number. */
@@ -130,6 +176,7 @@ export interface OpencodeTranscriptReader {
 
 export interface OpencodeConnectionOptions {
   busyTimeoutMs?: number;
+  /** Retries after the first attempt. Set to zero for a single attempt. */
   openRetries?: number;
 }
 
@@ -149,8 +196,7 @@ export function withOpencodeDb<T>(
   for (let attempt = 0; attempt <= openRetries; attempt++) {
     let db: DatabaseInstance | undefined;
     try {
-      db = new Database(dbPath, { readonly: true, fileMustExist: true });
-      db.pragma(`busy_timeout = ${busyTimeoutMs}`);
+      db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: busyTimeoutMs });
       return fn(db);
     } catch (error) {
       lastError = error;
@@ -163,6 +209,19 @@ export function withOpencodeDb<T>(
     }
   }
   throw wrapOpenError(lastError, dbPath);
+}
+
+export function opencodeTableColumns(db: DatabaseInstance, table: string): Set<string> {
+  return new Set(
+    db
+      .prepare('SELECT name FROM pragma_table_info(?)')
+      .all(table)
+      .map((row) => (row as { name: string }).name),
+  );
+}
+
+export function opencodeRootFilter(db: DatabaseInstance, table: 'session' | 'session_v2'): string {
+  return opencodeTableColumns(db, table).has('parent_id') ? 'AND s.parent_id IS NULL' : '';
 }
 
 export function assertOpencodeColumns(
@@ -184,6 +243,31 @@ export function assertOpencodeColumns(
   }
 }
 
+export function hasOpencodeV2Parts(db: DatabaseInstance): boolean {
+  if (!existingTables(db, ['session_part']).size) return false;
+  assertOpencodeColumns(db, 'session_part', [
+    'message_id',
+    'session_id',
+    'ordinal',
+    'type',
+    'call_id',
+    'time_created',
+    'time_updated',
+    'data',
+  ]);
+  return true;
+}
+
+/** Correlated with session_message m. Even an empty or invalid part shadows inline content. */
+export const V2_MESSAGE_PARTS =
+  'FROM session_part p WHERE p.session_id = m.session_id AND p.message_id = m.id';
+
+export function opencodeV2ContentSql(hasParts: boolean, stored: string, inline: string): string {
+  return hasParts
+    ? `CASE WHEN EXISTS (SELECT 1 ${V2_MESSAGE_PARTS}) THEN (${stored}) ELSE (${inline}) END`
+    : inline;
+}
+
 export function assertOpencodeTables(db: DatabaseInstance, required: readonly string[]): void {
   const present = existingTables(db, required);
   for (const table of required) {
@@ -203,7 +287,7 @@ export function assertOpencodeTables(db: DatabaseInstance, required: readonly st
 export type OpencodeLayout = 'v1' | 'v2';
 
 /** Session table of each layout; its presence marks the layout as present. */
-const SESSION_TABLE: Record<OpencodeLayout, string> = { v1: 'session', v2: 'session_v2' };
+export const SESSION_TABLE: Record<OpencodeLayout, string> = { v1: 'session', v2: 'session_v2' };
 
 export interface OpencodeDbInspection {
   layouts: ReadonlySet<OpencodeLayout>;
@@ -219,27 +303,32 @@ export function inspectOpencodeDb(
   providerSessionId?: string,
   options: OpencodeConnectionOptions = {},
 ): OpencodeDbInspection {
-  return withOpencodeDb(dbPath, options, (db) => {
-    const tables = existingTables(db, Object.values(SESSION_TABLE));
-    const layouts = new Set<OpencodeLayout>(
-      (Object.keys(SESSION_TABLE) as OpencodeLayout[]).filter((l) => tables.has(SESSION_TABLE[l])),
-    );
-    if (!providerSessionId) return { layouts, holder: null };
+  return withOpencodeDb(dbPath, options, (db) => inspectOpencodeConnection(db, providerSessionId));
+}
 
-    const updatedAt = (layout: OpencodeLayout): number | null => {
-      if (!layouts.has(layout)) return null;
-      const row = db
-        .prepare(`SELECT time_updated AS t FROM ${SESSION_TABLE[layout]} WHERE id = ?`)
-        .get(providerSessionId) as { t: number } | undefined;
-      return row ? (row.t ?? 0) : null;
-    };
-    const v1 = updatedAt('v1');
-    const v2 = updatedAt('v2');
-    let holder: OpencodeLayout | null = null;
-    if (v2 != null && (v1 == null || v2 >= v1)) holder = 'v2';
-    else if (v1 != null) holder = 'v1';
-    return { layouts, holder };
-  });
+export function inspectOpencodeConnection(
+  db: DatabaseInstance,
+  providerSessionId?: string,
+): OpencodeDbInspection {
+  const tables = existingTables(db, Object.values(SESSION_TABLE));
+  const layouts = new Set<OpencodeLayout>(
+    (Object.keys(SESSION_TABLE) as OpencodeLayout[]).filter((l) => tables.has(SESSION_TABLE[l])),
+  );
+  if (!providerSessionId) return { layouts, holder: null };
+
+  const updatedAt = (layout: OpencodeLayout): number | null => {
+    if (!layouts.has(layout)) return null;
+    const row = db
+      .prepare(`SELECT time_updated AS t FROM ${SESSION_TABLE[layout]} WHERE id = ?`)
+      .get(providerSessionId) as { t: number } | undefined;
+    return row ? (row.t ?? 0) : null;
+  };
+  const v1 = updatedAt('v1');
+  const v2 = updatedAt('v2');
+  let holder: OpencodeLayout | null = null;
+  if (v2 != null && (v1 == null || v2 >= v1)) holder = 'v2';
+  else if (v1 != null) holder = 'v1';
+  return { layouts, holder };
 }
 
 // ---------------------------------------------------------------------------

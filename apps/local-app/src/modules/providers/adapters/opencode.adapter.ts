@@ -51,6 +51,7 @@ export class OpencodeAdapter implements ProviderAdapter, EffortCapability, Sessi
   readonly mcpMode = 'project_config' as const;
   readonly configFileName = 'opencode.json';
   readonly requiresCliVersion = true as const;
+  readonly supportsQuestionPlugin = isOpencodeV2;
   readonly supportsForkForVersion = isOpencodeV2;
 
   // OpenCode effort is NOT a CLI flag — it is per-model JSON config
@@ -178,6 +179,8 @@ export class OpencodeAdapter implements ProviderAdapter, EffortCapability, Sessi
           })
         : [...stripFlag(options, '--prompt'), ...input.profileOptionArgs.slice(options.length)],
       env: input.env,
+      questionPluginDir: input.questionPluginDir,
+      trackCheckoutPath: destination,
       cliVersion: input.cliVersion,
       providerBinPath: input.providerBinPath,
     });

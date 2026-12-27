@@ -103,6 +103,9 @@ interface PoolFixture {
   humanHeldMessageCount: number;
   humanReleaseEligibleAt?: number;
   holdReason?: string;
+  logPromptIds?: string[];
+  hasDraft?: boolean;
+  permissionMarks?: { requestId: string; requests: number }[];
   forceEligibleAt?: number;
   activeSessionId?: string;
   deferredMessageIds?: string[];
@@ -120,6 +123,9 @@ function poolsResponse(pools: PoolFixture[], waitingMs: number) {
         humanHeldMessageCount: pool.humanHeldMessageCount,
         humanReleaseEligibleAt: pool.humanReleaseEligibleAt ?? 0,
         holdReason: pool.holdReason,
+        logPromptIds: pool.logPromptIds,
+        hasDraft: pool.hasDraft,
+        permissionMarks: pool.permissionMarks,
         forceEligibleAt: pool.forceEligibleAt,
         activeSessionId: pool.activeSessionId,
         deferredMessageIds: pool.deferredMessageIds,
@@ -288,6 +294,29 @@ describe('ChatPage human-held message counts mapping', () => {
     expect(sidebarData().humanHeldMessageCounts).not.toBe(countsBefore);
   });
 
+  it('says that a message is added to typed text before a draft is released', async () => {
+    global.fetch = stubFetch(
+      () => [
+        {
+          agentId: 'agent-a',
+          messageCount: 1,
+          humanHeldMessageCount: 1,
+          holdReason: 'human_draft',
+        },
+      ],
+      () => 31_000,
+    ) as unknown as typeof fetch;
+    await setup();
+    await waitFor(() => expect(sidebarData().humanHeldMessageCounts).toEqual({ 'agent-a': 1 }));
+    const controller = mockSidebarProps.current?.sessionController as {
+      onReleaseHeldMessages: (agentId: string) => void;
+    };
+    act(() => controller.onReleaseHeldMessages('agent-a'));
+    expect(screen.getByText(/will send when the terminal is quiet/)).toHaveTextContent(
+      'Then a message is added to it, and both are sent together. Look at the terminal first.',
+    );
+  });
+
   it('opens the explicit release confirmation from the sidebar action', async () => {
     global.fetch = stubFetch(
       () => [{ agentId: 'agent-a', messageCount: 2, humanHeldMessageCount: 2 }],
@@ -304,13 +333,169 @@ describe('ChatPage human-held message counts mapping', () => {
     expect(
       screen.getByRole('heading', { name: 'Release queued messages, my draft is clear' }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/will send when the terminal is quiet/)).toBeInTheDocument();
+    expect(screen.getByText(/will send when the terminal is quiet\.$/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Yes' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'No' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'No' }));
     expect(
       screen.queryByRole('heading', { name: 'Release queued messages, my draft is clear' }),
     ).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      'operator_input',
+      /may have left text or a menu in the prompt/,
+      'DevChain does not check it again, and each message ends with Enter.',
+    ],
+    [
+      'provider_prompt',
+      /Answer an open prompt in the terminal first/,
+      'So a message can answer a prompt.',
+    ],
+    [
+      'unsent_text',
+      /Your draft or text from an earlier message may still be in the input box/,
+      'Then the next message is added to this text, and both are sent together.',
+    ],
+    [
+      'terminal_menu',
+      /DevChain sees a menu in the terminal, and each message ends with Enter\./,
+      'This Enter can choose the marked option. Look at the terminal first.',
+    ],
+  ])('warns before the release of messages held by %s', async (holdReason, warning, risk) => {
+    global.fetch = stubFetch(
+      () => [
+        {
+          agentId: 'agent-a',
+          messageCount: 1,
+          humanHeldMessageCount: 1,
+          holdReason,
+        },
+      ],
+      () => 31_000,
+    ) as unknown as typeof fetch;
+    await setup();
+    await waitFor(() => expect(sidebarData().humanHeldMessageCounts).toEqual({ 'agent-a': 1 }));
+    const controller = mockSidebarProps.current?.sessionController as {
+      onReleaseHeldMessages: (agentId: string) => void;
+    };
+    act(() => controller.onReleaseHeldMessages('agent-a'));
+
+    expect(screen.getByText(warning)).toHaveTextContent(risk);
+  });
+
+  it.each([
+    ['terminal_menu', { projectId: 'project-1', menuWarningShown: true, logPromptIds: ['shown'] }],
+    ['terminal_menu', { projectId: 'project-1', menuWarningShown: true }],
+    ['provider_prompt', { projectId: 'project-1' }],
+  ])('tells the server if the dialog warned about a menu: %s', async (holdReason, body) => {
+    const fetchMock = stubFetch(
+      () => [
+        {
+          agentId: 'agent-a',
+          messageCount: 1,
+          humanHeldMessageCount: 1,
+          holdReason,
+          logPromptIds: 'logPromptIds' in body ? body.logPromptIds : undefined,
+        },
+      ],
+      () => 31_000,
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await setup();
+    await waitFor(() => expect(sidebarData().humanHeldMessageCounts).toEqual({ 'agent-a': 1 }));
+    const controller = mockSidebarProps.current?.sessionController as {
+      onReleaseHeldMessages: (agentId: string) => void;
+    };
+    act(() => controller.onReleaseHeldMessages('agent-a'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Yes' }));
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/release-human-hold'),
+      expect.objectContaining({ body: JSON.stringify(body) }),
+    );
+  });
+
+  it('warns about the log menu and draft in the same dialog and releases both together', async () => {
+    const fetchMock = stubFetch(
+      () => [
+        {
+          agentId: 'agent-a',
+          messageCount: 1,
+          humanHeldMessageCount: 1,
+          holdReason: 'terminal_menu',
+          logPromptIds: ['A'],
+          hasDraft: true,
+        },
+      ],
+      () => 31000,
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await setup();
+    await waitFor(() => expect(sidebarData().humanHeldMessageCounts).toEqual({ 'agent-a': 1 }));
+    const controller = mockSidebarProps.current?.sessionController as {
+      onReleaseHeldMessages: (id: string) => void;
+    };
+    act(() => controller.onReleaseHeldMessages('agent-a'));
+    expect(screen.getByText(/DevChain sees a menu/)).toHaveTextContent(
+      'Text that was typed in the terminal can also still be there. Then a message is added to it, and both are sent together.',
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Yes' }));
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/release-human-hold'),
+      expect.objectContaining({
+        body: JSON.stringify({
+          projectId: 'project-1',
+          menuWarningShown: true,
+          draftWarningShown: true,
+          logPromptIds: ['A'],
+        }),
+      }),
+    );
+  });
+
+  it('warns on the first click and sends exactly the Claude permissions that the person saw', async () => {
+    const permissionMarks = [{ requestId: 'entry', requests: 2 }];
+    const fetchMock = stubFetch(
+      () => [
+        {
+          agentId: 'agent-a',
+          messageCount: 1,
+          humanHeldMessageCount: 1,
+          holdReason: 'provider_prompt',
+          permissionMarks,
+        },
+      ],
+      () => 31000,
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await setup();
+    await waitFor(() => expect(sidebarData().humanHeldMessageCounts).toEqual({ 'agent-a': 1 }));
+    const controller = mockSidebarProps.current?.sessionController as {
+      onReleaseHeldMessages: (id: string) => void;
+    };
+    act(() => controller.onReleaseHeldMessages('agent-a'));
+    expect(screen.getByText(/Claude Code may still wait/)).toHaveTextContent(
+      'Claude Code may still wait for a permission. DevChain asks it first and refuses while it waits. Without an answer from it, the messages go out. Each message ends with Enter, and this Enter can approve the permission. Look at the terminal first.',
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Yes' }));
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/release-human-hold'),
+      expect.objectContaining({
+        body: JSON.stringify({
+          projectId: 'project-1',
+          permissionWarningShown: true,
+          permissionMarks,
+        }),
+      }),
+    );
   });
 
   describe('force delivery flow', () => {
@@ -334,6 +519,11 @@ describe('ChatPage human-held message counts mapping', () => {
           humanHeldMessageCount: 2,
           holdReason: 'human_draft',
         },
+        expected: {},
+      },
+      {
+        name: 'operator input',
+        pool: { ...forcePool, holdReason: 'operator_input' },
         expected: {},
       },
     ])('maps force eligibility: $name', async ({ pool, expected }) => {

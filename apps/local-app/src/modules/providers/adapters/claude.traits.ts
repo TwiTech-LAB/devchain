@@ -4,4 +4,5 @@ export const CLAUDE_TRAITS: ProviderTraits = Object.freeze({
   activity: 'hook-and-transcript',
   transcriptTurns: true,
   draftClearKeys: Object.freeze([]),
+  promptSource: 'claude-agents',
 });

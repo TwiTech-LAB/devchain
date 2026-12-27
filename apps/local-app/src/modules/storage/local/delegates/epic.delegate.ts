@@ -34,6 +34,8 @@ import {
   type EpicStorage,
   type SubEpicStatusCounts,
   type RecentProjectEpic,
+  type RemediationState,
+  type EpicScope,
   type TrackEpicSummary,
 } from '../../interfaces/storage.interface';
 import {
@@ -43,6 +45,7 @@ import {
   type CreateTag,
   type Epic,
   type EpicComment,
+  type EpicKind,
   type EpicRelation,
   type EpicRelationCandidate,
   type EpicRelationDirection,
@@ -82,6 +85,8 @@ import {
   tracks as tracksTable,
   worktrees as worktreesTable,
 } from '../../db/schema';
+import { OTHER_PROJECT } from '../../../project-changes/project-change-entry';
+import { toEpicUpdate } from '../../db/record-project-change';
 import { trackScopePredicate } from '../../db/track-scope-predicate';
 import { trackScopeFor, type TrackScope } from '../../models/track-scope';
 import {
@@ -91,6 +96,7 @@ import {
 } from '../helpers/storage-helpers';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 import type { PreparedEvent } from '../../../events/services/durable-event-registry.service';
+import type { EventChangeDetail } from '../../../events/services/event-project-change';
 
 const logger = createLogger('EpicStorageDelegate');
 const MAX_RELATION_BATCH_SIZE = 1000;
@@ -111,6 +117,17 @@ interface EpicRelationRow {
   created_at: string;
   updated_at: string;
 }
+
+type RelationPairRow = Pick<
+  EpicRelationRow,
+  'left_epic_id' | 'right_epic_id' | 'type' | 'direction'
+>;
+
+const INVERSE_RELATION: Record<EpicRelationType, EpicRelationType> = {
+  related: 'related',
+  blocks: 'blocked_by',
+  blocked_by: 'blocks',
+};
 
 interface EpicRelationContextRow {
   id: string;
@@ -139,7 +156,7 @@ export interface EpicStorageDelegateDependencies {
     options?: AgentReadOptions,
   ) => Promise<Agent>;
   getStatus: (id: string) => Promise<Status>;
-  appendEvent: (event: PreparedEvent) => void;
+  appendEvent: (event: PreparedEvent, detail?: EventChangeDetail) => void;
 }
 
 export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStorage {
@@ -173,10 +190,15 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   ): Epic {
     const now = new Date().toISOString();
 
+    if (data.kind && data.parentId) throw new ValidationError('Only root epics may have a kind.');
+    if (data.kind === 'remediation' && !data.remediatesEpicId) {
+      throw new ValidationError('A remediation requires a source epic.');
+    }
     const epicId = randomUUID();
     const trackId = this.resolveEpicTrackSync(data.projectId, data.parentId, data.trackId);
     this.assertActiveTrackSync(data.projectId, trackId);
     this.ensureValidAgentSync(data.projectId, trackId, data.agentId);
+    this.assertStatusOfProjectSync(data.projectId, data.statusId);
 
     const epic: Epic = {
       id: epicId,
@@ -191,6 +213,9 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       version: 1,
       data: data.data ?? null,
       skillsRequired: data.skillsRequired ?? null,
+      kind: data.kind ?? null,
+      remediatesEpicId: data.remediatesEpicId ?? null,
+      remediatesTaskId: data.remediatesTaskId ?? null,
       tags: data.tags ?? [],
       createdAt: now,
       updatedAt: now,
@@ -211,6 +236,9 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         version: epic.version,
         data: epic.data,
         skillsRequired: serializeSkillsRequired(epic.skillsRequired),
+        kind: epic.kind,
+        remediatesEpicId: epic.remediatesEpicId,
+        remediatesTaskId: epic.remediatesTaskId,
         createdAt: epic.createdAt,
         updatedAt: epic.updatedAt,
       })
@@ -545,6 +573,20 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     return { items, total };
   }
 
+  async listEpicTitles(
+    projectId: string,
+    epicIds: readonly string[],
+  ): Promise<Array<{ id: string; title: string }>> {
+    if (epicIds.length === 0) return [];
+    return this.db
+      .select({ id: epicsTable.id, title: epicsTable.title })
+      .from(epicsTable)
+      .where(
+        andSync(eqSync(epicsTable.projectId, projectId), inArraySync(epicsTable.id, [...epicIds])),
+      )
+      .all();
+  }
+
   async listAgentCurrentEpics(projectId: string): Promise<AgentCurrentEpic[]> {
     const ranked = this.db
       .select({
@@ -713,7 +755,8 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         createdBy: input.createdBy ?? null,
         skillsRequired: input.skillsRequired ?? null,
         tags: input.tags ?? [],
-        data: null,
+        kind: input.kind,
+        data: input.data ?? null,
       },
       eventFactory,
     );
@@ -804,6 +847,20 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       loadCurrent: () => this.getEpicSync(id),
       versionOf: (current) => current.version,
       prepare: ({ current }) => {
+        if (data.kind !== undefined) {
+          if (!data.kind || data.kind === 'remediation' || current.kind === 'remediation') {
+            throw new ValidationError(
+              'Only phase, general and backlog kinds can be set on a non-remediation epic.',
+            );
+          }
+          const resultingParent = data.parentId === undefined ? current.parentId : data.parentId;
+          if (resultingParent !== null) {
+            throw new ValidationError('Only root epics may have a kind.');
+          }
+        }
+        if (data.parentId && current.kind === 'remediation') {
+          throw new ValidationError('A remediation must remain a root epic.');
+        }
         if (data.parentId !== undefined) {
           if (data.parentId !== current.parentId) {
             this.ensureEpicIsNotRouteEndpointSync(id);
@@ -818,9 +875,16 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         if (data.agentId !== undefined) {
           this.ensureValidAgentSync(current.projectId, current.trackId, data.agentId);
         }
+        // An epic that already holds a foreign status stays editable when it is sent again.
+        if (data.statusId !== undefined && data.statusId !== current.statusId) {
+          this.assertStatusOfProjectSync(data.projectId ?? current.projectId, data.statusId);
+        }
 
         const { tags: requestedTags, ...scalarData } = data;
         const updateData: Record<string, unknown> = { ...scalarData };
+        if (data.parentId && current.kind) updateData.kind = null;
+        delete updateData.remediatesEpicId;
+        delete updateData.remediatesTaskId;
         delete updateData.createdBy;
         delete updateData.trackId;
         if (data.data !== undefined) {
@@ -855,13 +919,29 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         if (state.requestedTags !== undefined) {
           this.setEpicTagsSync(id, state.requestedTags, current.projectId, state.now);
         }
-        const event = eventFactory?.(this.getEpicSync(id), current);
+        const updated = this.getEpicSync(id);
+        const edited = isContentEdited(current, updated);
+        const event = eventFactory?.(updated, current);
         if (event) {
-          this.dependencies.appendEvent(event);
+          this.dependencies.appendEvent(event, { edited });
+        } else {
+          this.recordEpicUpdate(current, updated, edited);
         }
       },
       loadResult: () => this.getEpicSync(id),
     });
+  }
+
+  /** Covers cascades and reassignments that write an epic without an `epic.updated` event. */
+  private recordEpicUpdate(before: Epic, after: Epic, edited: boolean): void {
+    const changes = {
+      status: { before: before.statusId, after: after.statusId },
+      assignee: { before: before.agentId, after: after.agentId },
+      parent: { before: before.parentId, after: after.parentId },
+      kind: { before: before.kind, after: after.kind },
+    };
+    const change = toEpicUpdate({ ref: after.id, trackId: after.trackId ?? null }, changes, edited);
+    if (change) this.recordChange(after.projectId, change);
   }
 
   private writeEpicVersionSync(
@@ -1054,6 +1134,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   async deleteEpic(
     id: string,
     eventFactory?: (epic: Epic, workspaceId: string) => PreparedEvent | null,
+    expectedParentId?: string,
   ): Promise<void> {
     return this.txRunner.runImmediateQueued(() => {
       const rows = this.rawClient
@@ -1071,14 +1152,17 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       if (rows.length === 0) {
         throw new NotFoundError('Epic', id);
       }
-      const { workspace_id: workspaceId } = this.rawClient
+      const { workspace_id: workspaceId, parent_id: parentId } = this.rawClient
         .prepare(
-          `SELECT project.workspace_id
+          `SELECT project.workspace_id, epic.parent_id
            FROM epics epic
            INNER JOIN projects project ON project.id = epic.project_id
            WHERE epic.id = ?`,
         )
-        .get(id) as { workspace_id: string };
+        .get(id) as { workspace_id: string; parent_id: string | null };
+      if (expectedParentId !== undefined && parentId !== expectedParentId) {
+        throw new ConflictError('The epic was moved. Refresh and try again.');
+      }
 
       for (const row of rows) {
         const event = eventFactory?.(this.getEpicSync(row.id), workspaceId);
@@ -1086,6 +1170,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
           this.dependencies.appendEvent(event);
         }
       }
+      this.recordRelationsEndingWith(rows.map((row) => row.id));
       const deleteRow = this.rawClient.prepare('DELETE FROM epics WHERE id = ?');
       for (const row of rows) {
         deleteRow.run(row.id);
@@ -1229,6 +1314,9 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
           e.version,
           e.data,
           e.skills_required,
+          e.kind,
+          e.remediates_epic_id,
+          e.remediates_task_id,
           e.created_at,
           e.updated_at,
           ROW_NUMBER() OVER (
@@ -1270,6 +1358,9 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       version: number;
       data: string | null;
       skills_required: string | null;
+      kind: EpicKind | null;
+      remediates_epic_id: string | null;
+      remediates_task_id: string | null;
       created_at: string;
       updated_at: string;
       row_num: number;
@@ -1294,6 +1385,9 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
         version: row.version,
         data: row.data ? JSON.parse(row.data) : null,
         skillsRequired: parseSkillsRequired(row.skills_required),
+        kind: row.kind,
+        remediatesEpicId: row.remediates_epic_id,
+        remediatesTaskId: row.remediates_task_id,
         tags: [], // Will be hydrated below
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -1325,9 +1419,11 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   ): Promise<SubEpicStatusCounts[]> {
     const rows = this.rawClient
       .prepare(
-        `SELECT p.id AS parentId, c.status_id AS statusId, COUNT(c.id) AS total
+        `SELECT p.id AS parentId, c.status_id AS statusId, COUNT(c.id) AS total,
+           MAX(lower(s.label) LIKE '%archiv%') AS archived
          FROM epics p
          LEFT JOIN epics c ON c.parent_id = p.id AND c.project_id = p.project_id
+         LEFT JOIN statuses s ON s.id = c.status_id
          WHERE p.project_id = ? AND p.parent_id IS NULL
            AND p.id IN (SELECT value FROM json_each(?))
          GROUP BY p.id, c.status_id`,
@@ -1336,18 +1432,22 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       parentId: string;
       statusId: string | null;
       total: number;
+      archived: number | null;
     }>;
 
-    const byParent = new Map<string, Record<string, number>>();
-    for (const { parentId, statusId, total } of rows) {
-      let counts = byParent.get(parentId);
-      if (!counts) {
-        counts = Object.create(null) as Record<string, number>;
-        byParent.set(parentId, counts);
+    const byParent = new Map<string, SubEpicStatusCounts>();
+    for (const { parentId, statusId, total, archived } of rows) {
+      let item = byParent.get(parentId);
+      if (!item) {
+        const counts = Object.create(null) as Record<string, number>;
+        item = { parentId, counts, archivedCount: 0 };
+        byParent.set(parentId, item);
       }
-      if (statusId !== null) counts[statusId] = total;
+      if (statusId === null) continue;
+      item.counts[statusId] = total;
+      if (archived) item.archivedCount += total;
     }
-    return Array.from(byParent, ([parentId, counts]) => ({ parentId, counts }));
+    return [...byParent.values()];
   }
 
   async countSubEpicsByStatus(parentId: string): Promise<Record<string, number>> {
@@ -1386,12 +1486,26 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   updateEpicsStatusInTransaction(oldStatusId: string, newStatusId: string): number {
     this.txRunner.assertActiveOwnership();
     const now = new Date().toISOString();
-    const result = this.db
+    const moved = this.db
       .update(epicsTable)
       .set({ statusId: newStatusId, version: sqlSync`${epicsTable.version} + 1`, updatedAt: now })
       .where(eqSync(epicsTable.statusId, oldStatusId))
-      .run();
-    return result.changes ?? 0;
+      .returning({
+        id: epicsTable.id,
+        projectId: epicsTable.projectId,
+        trackId: epicsTable.trackId,
+      })
+      .all();
+    for (const { id, projectId, trackId } of moved) {
+      this.recordChange(projectId, {
+        kind: 'epic',
+        code: 'updated',
+        ref: id,
+        trackId,
+        changes: { status: { before: oldStatusId, after: newStatusId } },
+      });
+    }
+    return moved.length;
   }
 
   async listEpicComments(
@@ -1466,6 +1580,14 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     if (event) {
       this.dependencies.appendEvent(event);
     }
+    this.recordChange(epic.projectId, {
+      kind: 'epic',
+      code: 'comment_added',
+      ref: epic.id,
+      trackId: epic.trackId ?? null,
+      counters: { comments: 1 },
+      related: { commentId: comment.id },
+    });
     return comment;
   }
 
@@ -1645,6 +1767,11 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
              updated_at = excluded.updated_at`,
       )
       .run(id, leftEpicId, rightEpicId, type, direction, createdBy, createdByAgentId, now, now);
+    const previousType = existing && this.toFocalRelationType(focal.id, existing);
+    if (previousType && previousType !== data.type) {
+      this.recordRelationChange(focal, related, previousType, 'removed');
+    }
+    this.recordRelationChange(focal, related, data.type, 'set');
     if (newEligibleRoute) {
       this.deleteOutgoingEligibleRouteSync(newEligibleRoute.sourceEpicId, leftEpicId, rightEpicId);
     }
@@ -1675,12 +1802,94 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
       const pair = this.canonicalRelationPair(focal.id, related.id);
       // Explicit pair deletion is the one unconfirmed way to remove a pair —
       // it is the remedy both surfaces use to clear an eligible route.
-      const deleted =
-        this.rawClient
-          .prepare('DELETE FROM epic_relations WHERE left_epic_id = ? AND right_epic_id = ?')
-          .run(pair.leftEpicId, pair.rightEpicId).changes > 0;
-      return { deleted, workspaceId: focal.workspace_id };
+      const [removed] = this.rawClient
+        .prepare(
+          `DELETE FROM epic_relations WHERE left_epic_id = ? AND right_epic_id = ?
+           RETURNING left_epic_id, right_epic_id, type, direction`,
+        )
+        .all(pair.leftEpicId, pair.rightEpicId) as RelationPairRow[];
+      if (removed) {
+        this.recordRelationChange(
+          focal,
+          related,
+          this.toFocalRelationType(focal.id, removed),
+          'removed',
+        );
+      }
+      return { deleted: removed !== undefined, workspaceId: focal.workspace_id };
     });
+  }
+
+  /**
+   * Two epics of one project share one entry. Across projects, each project gets an entry for
+   * its own epic and no ID of the other project.
+   */
+  private recordRelationChange(
+    focal: EpicRelationContextRow,
+    related: EpicRelationContextRow,
+    relation: EpicRelationType,
+    reason: 'set' | 'removed',
+  ): void {
+    if (focal.project_id !== related.project_id) {
+      this.recordRelationSide(focal, relation, reason, OTHER_PROJECT);
+      this.recordRelationSide(related, INVERSE_RELATION[relation], reason, OTHER_PROJECT);
+      return;
+    }
+    const crossesTracks = focal.track_id !== related.track_id;
+    const otherTrackIds = crossesTracks ? [related.track_id] : undefined;
+    this.recordRelationSide(focal, relation, reason, related.id, otherTrackIds);
+  }
+
+  /** The one append of a relation change, as its `epic` sees it. */
+  private recordRelationSide(
+    epic: EpicRelationContextRow,
+    relation: EpicRelationType,
+    reason: 'set' | 'removed',
+    peer: string,
+    otherTrackIds?: (string | null)[],
+  ): void {
+    this.recordChange(epic.project_id, {
+      kind: 'relation',
+      code: 'relation_changed',
+      reason,
+      ref: epic.id,
+      trackId: epic.track_id,
+      related: { peer },
+      details: { relation, ...(relation !== 'related' && { blocks: true }) },
+      otherTrackIds,
+    });
+  }
+
+  /**
+   * Call it before the epics are deleted, in the same transaction. A reader of another project
+   * or track does not get the deletion of the epic, so it is told about each relation of its
+   * own epic that ends. The other readers are told by the deletion itself.
+   */
+  recordRelationsEndingWith(epicIds: readonly string[]): void {
+    const deleted = new Set(epicIds);
+    const relationsOf = this.rawClient.prepare(
+      `SELECT left_epic_id, right_epic_id, type, direction
+       FROM epic_relations
+       WHERE left_epic_id = @epicId OR right_epic_id = @epicId
+       ORDER BY left_epic_id, right_epic_id`,
+    );
+    for (const epicId of epicIds) {
+      for (const relation of relationsOf.all({ epicId }) as RelationPairRow[]) {
+        const { left_epic_id: left, right_epic_id: right } = relation;
+        const remainingId = left === epicId ? right : left;
+        if (deleted.has(remainingId)) continue;
+        const gone = this.getRelationContextSync(epicId);
+        const remaining = this.getRelationContextSync(remainingId);
+        const sameProject = gone.project_id === remaining.project_id;
+        if (sameProject && gone.track_id === remaining.track_id) continue;
+        this.recordRelationSide(
+          remaining,
+          this.toFocalRelationType(remainingId, relation),
+          'removed',
+          sameProject ? epicId : OTHER_PROJECT,
+        );
+      }
+    }
   }
 
   async listEpicRelations(
@@ -2014,12 +2223,12 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
   }
 
   getWorkspaceEpicsByIdPrefixSync(
-    epicId: string,
+    address: string | { projectId: string },
     prefix: string,
     options: EpicRelationReadOptions = {},
   ): EpicRelationCandidate[] {
-    const focal = this.getRelationContextSync(epicId);
-    this.assertRelationReadScope(focal, options);
+    const focal = typeof address === 'string' ? this.getRelationContextSync(address) : null;
+    if (focal) this.assertRelationReadScope(focal, options);
     const normalizedPrefix = typeof prefix === 'string' ? prefix.trim().toLowerCase() : '';
     if (!/^[a-f0-9-]{8,36}$/.test(normalizedPrefix)) {
       return [];
@@ -2033,7 +2242,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
          FROM epics candidate
          INNER JOIN projects project ON project.id = candidate.project_id
          INNER JOIN statuses status ON status.id = candidate.status_id
-         WHERE project.workspace_id = ?
+         WHERE ${focal ? 'project.workspace_id' : 'candidate.project_id'} = ?
            AND project.is_template = 0
            AND (? = 0 OR status.mcp_hidden = 0)
            AND (? = 0 OR candidate.track_id IS ?)
@@ -2043,10 +2252,10 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
          LIMIT ?`,
       )
       .all(
-        focal.workspace_id,
+        typeof address === 'string' ? focal?.workspace_id : address.projectId,
         options.excludeMcpHidden ? 1 : 0,
         ...epicTrackParams(options.trackScope),
-        focal.id,
+        focal?.id ?? '',
         normalizedPrefix.length,
         normalizedPrefix,
         MAX_RELATION_PREFIX_RESULTS,
@@ -2191,22 +2400,56 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     };
   }
 
+  async getRemediationStates(epicIds: readonly string[]): Promise<Map<string, RemediationState>> {
+    if (!epicIds.length) return new Map();
+    const rows = this.rawClient
+      .prepare(
+        `SELECT e.id, CASE WHEN original.id IS NULL THEN 'source_deleted'
+           ELSE COALESCE((
+             SELECT CASE WHEN original.id IN (left_epic.id, right_epic.id)
+                         THEN 'linked' ELSE 'retargeted' END
+             FROM epic_relations relation
+             JOIN epics left_epic ON left_epic.id = relation.left_epic_id
+             JOIN epics right_epic ON right_epic.id = relation.right_epic_id
+             WHERE${EpicStorageDelegate.eligibleRouteSourcePredicate('e.id')}
+           ), 'detached') END AS state
+         FROM epics e
+         LEFT JOIN epics original ON original.id = e.remediates_epic_id
+         WHERE e.kind = 'remediation' AND e.id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(epicIds)) as { id: string; state: RemediationState }[];
+    return new Map(rows.map((row) => [row.id, row.state]));
+  }
+
+  async getEpicScopes(epicIds: readonly string[]): Promise<Map<string, EpicScope>> {
+    if (!epicIds.length) return new Map();
+    const rows = this.rawClient
+      .prepare(
+        `SELECT id, project_id AS projectId, track_id AS trackId FROM epics
+         WHERE id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(epicIds)) as (EpicScope & { id: string })[];
+    return new Map(rows.map(({ id, ...scope }) => [id, scope]));
+  }
+
   /**
    * Eligibility cannot live in an index: it depends on the endpoint Epic rows
    * (both roots, one project). This predicate is shared by every route-owning
    * query so ownership, cycles, and the reparent guard all see the same
    * eligible subset of Related pairs.
    */
-  private static readonly ELIGIBLE_ROUTE_SOURCE_PREDICATE = `
+  private static eligibleRouteSourcePredicate(source: '?' | 'e.id' = '?'): string {
+    return `
       relation.type = 'related'
       AND relation.direction != 'none'
       AND left_epic.parent_id IS NULL
       AND right_epic.parent_id IS NULL
       AND left_epic.project_id = right_epic.project_id
       AND (
-        (relation.left_epic_id = ? AND relation.direction = 'left_to_right')
-        OR (relation.right_epic_id = ? AND relation.direction = 'right_to_left')
+        (relation.left_epic_id = ${source} AND relation.direction = 'left_to_right')
+        OR (relation.right_epic_id = ${source} AND relation.direction = 'right_to_left')
       )`;
+  }
 
   /**
    * Walks the post-change route graph from the proposed target; reaching the
@@ -2223,7 +2466,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
        FROM epic_relations relation
        INNER JOIN epics left_epic ON left_epic.id = relation.left_epic_id
        INNER JOIN epics right_epic ON right_epic.id = relation.right_epic_id
-       WHERE${EpicStorageDelegate.ELIGIBLE_ROUTE_SOURCE_PREDICATE}`,
+       WHERE${EpicStorageDelegate.eligibleRouteSourcePredicate()}`,
     );
     const visited = new Set<string>([newEffect.targetEpicId]);
     let current = newEffect.targetEpicId;
@@ -2268,7 +2511,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
          FROM epic_relations relation
          INNER JOIN epics left_epic ON left_epic.id = relation.left_epic_id
          INNER JOIN epics right_epic ON right_epic.id = relation.right_epic_id
-         WHERE${EpicStorageDelegate.ELIGIBLE_ROUTE_SOURCE_PREDICATE}
+         WHERE${EpicStorageDelegate.eligibleRouteSourcePredicate()}
          LIMIT 1`,
       )
       .get(sourceEpicId, sourceEpicId) as
@@ -2295,7 +2538,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     keepLeftEpicId: string,
     keepRightEpicId: string,
   ): void {
-    this.rawClient
+    const removed = this.rawClient
       .prepare(
         `DELETE FROM epic_relations
          WHERE id IN (
@@ -2303,11 +2546,22 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
            FROM epic_relations relation
            INNER JOIN epics left_epic ON left_epic.id = relation.left_epic_id
            INNER JOIN epics right_epic ON right_epic.id = relation.right_epic_id
-           WHERE${EpicStorageDelegate.ELIGIBLE_ROUTE_SOURCE_PREDICATE}
+           WHERE${EpicStorageDelegate.eligibleRouteSourcePredicate()}
          )
-         AND NOT (left_epic_id = ? AND right_epic_id = ?)`,
+         AND NOT (left_epic_id = ? AND right_epic_id = ?)
+         RETURNING left_epic_id, right_epic_id`,
       )
-      .run(sourceEpicId, sourceEpicId, keepLeftEpicId, keepRightEpicId);
+      .all(sourceEpicId, sourceEpicId, keepLeftEpicId, keepRightEpicId) as Array<
+      Pick<EpicRelationRow, 'left_epic_id' | 'right_epic_id'>
+    >;
+    for (const { left_epic_id: left, right_epic_id: right } of removed) {
+      this.recordRelationChange(
+        this.getRelationContextSync(sourceEpicId),
+        this.getRelationContextSync(left === sourceEpicId ? right : left),
+        'related',
+        'removed',
+      );
+    }
   }
 
   /**
@@ -2458,10 +2712,7 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     }
   }
 
-  private toFocalRelationType(
-    focalEpicId: string,
-    relation: Pick<EpicRelationRow, 'left_epic_id' | 'right_epic_id' | 'type' | 'direction'>,
-  ): EpicRelationType {
+  private toFocalRelationType(focalEpicId: string, relation: RelationPairRow): EpicRelationType {
     if (relation.type === 'related') {
       return 'related';
     }
@@ -2632,6 +2883,21 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
     }
   }
 
+  /** An unknown status passes. The foreign key refuses it. */
+  private assertStatusOfProjectSync(projectId: string, statusId: string): void {
+    const status = this.db
+      .select({ projectId: statusesTable.projectId })
+      .from(statusesTable)
+      .where(eqSync(statusesTable.id, statusId))
+      .get();
+    if (status && status.projectId !== projectId) {
+      throw new ValidationError('Status must belong to the target project.', {
+        statusId,
+        projectId,
+      });
+    }
+  }
+
   private ensureValidAgentSync(
     projectId: string,
     trackId: string | null,
@@ -2723,6 +2989,13 @@ export class EpicStorageDelegate extends BaseStorageDelegate implements EpicStor
 
     return tagsMap;
   }
+}
+
+/** `data` is internal, so a change of it is not an edit. */
+function isContentEdited(before: Epic, after: Epic): boolean {
+  const content = ({ title, description, tags, skillsRequired }: Epic) =>
+    JSON.stringify([title, description, [...new Set(tags)].sort(), skillsRequired]);
+  return content(before) !== content(after);
 }
 
 /**

@@ -74,6 +74,13 @@ const baseAgent = {
   profile: agentProfile,
 };
 
+type TestAgent = Omit<typeof baseAgent, 'modelOverride' | 'effortOverride' | 'providerConfigId'> & {
+  modelOverride: string | null;
+  effortOverride: string | null;
+  providerConfigId: string;
+  description?: string | null;
+};
+
 const projectSelectionValue = {
   projects: [],
   projectsLoading: false,
@@ -102,9 +109,25 @@ function createWrapper() {
 
 function buildFetchMock(overrides?: {
   onUpdate?: () => Promise<Response> | Response;
-  agents?: Array<typeof baseAgent>;
+  agents?: Array<TestAgent>;
+  configIds?: string[];
+  /** Providers that apply an effort only with a model. */
+  modelRequiredProviders?: string[];
 }) {
-  let currentAgents = overrides?.agents?.map((agent) => ({ ...agent })) ?? [{ ...baseAgent }];
+  let currentAgents: TestAgent[] = overrides?.agents?.map((agent) => ({ ...agent })) ?? [
+    { ...baseAgent },
+  ];
+  const providerIdOf = (configId: string) =>
+    configId === 'config-other' ? 'provider-2' : baseProvider.id;
+  /** As the server does, the row describes the config that the agent has now. */
+  const enriched = (agent: TestAgent) => ({
+    ...agent,
+    providerConfig: {
+      ...agent.providerConfig,
+      id: agent.providerConfigId,
+      providerId: providerIdOf(agent.providerConfigId),
+    },
+  });
   return jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
 
@@ -112,18 +135,36 @@ function buildFetchMock(overrides?: {
     if (url.match(/\/api\/profiles\/[^/]+\/provider-configs/)) {
       return {
         ok: true,
-        json: async () => [
-          {
-            id: 'config-1',
+        json: async () =>
+          (overrides?.configIds ?? ['config-1']).map((id) => ({
+            id,
             profileId: baseProfile.id,
-            providerId: baseProvider.id,
-            name: 'default',
+            providerId: providerIdOf(id),
+            name: id === 'config-1' ? 'default' : id,
             options: null,
             env: null,
             createdAt: '2024-01-01T00:00:00.000Z',
             updatedAt: '2024-01-01T00:00:00.000Z',
-          },
-        ],
+          })),
+      } as Response;
+    }
+
+    if (/^\/api\/providers\/[^/]+\/models$/.test(url)) {
+      return {
+        ok: true,
+        json: async () => ['model-a', 'model-b'].map((name) => ({ id: name, name })),
+      } as Response;
+    }
+
+    const efforts = url.match(/^\/api\/providers\/([^/]+)\/efforts$/);
+    if (efforts) {
+      return {
+        ok: true,
+        json: async () => ({
+          supportsEffort: true,
+          requiresModelForEffort: overrides?.modelRequiredProviders?.includes(efforts[1]) ?? false,
+          efforts: ['low', 'high'].map((name, position) => ({ id: name, name, position })),
+        }),
       } as Response;
     }
 
@@ -141,10 +182,18 @@ function buildFetchMock(overrides?: {
       } as Response;
     }
 
+    if (/^\/api\/agents\/[^/?]+$/.test(url) && !init?.method) {
+      const agent = currentAgents.find(({ id }) => url.endsWith(`/${id}`));
+      return { ok: true, json: async () => agent } as Response;
+    }
+
     if (url.startsWith('/api/agents') && (!init || init.method === undefined)) {
       return {
         ok: true,
-        json: async () => ({ items: currentAgents, total: currentAgents.length }),
+        json: async () => ({
+          items: currentAgents.map(enriched),
+          total: currentAgents.length,
+        }),
       } as Response;
     }
 
@@ -154,10 +203,11 @@ function buildFetchMock(overrides?: {
       }
 
       const id = url.slice('/api/agents/'.length);
-      const body = JSON.parse(String(init.body ?? '{}')) as Partial<typeof baseAgent>;
-      currentAgents = currentAgents.map((agent) =>
-        agent.id === id ? { ...agent, ...body, name: body.name ?? 'Agent One Updated' } : agent,
-      );
+      const body = JSON.parse(String(init.body ?? '{}')) as Partial<TestAgent>;
+      currentAgents = currentAgents.map((agent) => {
+        if (agent.id === id) return { ...agent, ...body };
+        return body.isProjectOwner ? { ...agent, isProjectOwner: false } : agent;
+      });
       const { type, providerConfig, ...updatedAgent } = currentAgents.find(
         (agent) => agent.id === id,
       )!;
@@ -224,7 +274,7 @@ describe('AgentsPage', () => {
         `/api/agents/${baseAgent.id}`,
         expect.objectContaining({
           method: 'PATCH',
-          body: expect.stringContaining('"isProjectOwner":false'),
+          body: JSON.stringify({ name: 'Agent One Updated' }),
         }),
       );
     });
@@ -389,6 +439,277 @@ describe('AgentsPage', () => {
     });
 
     queryClient.clear();
+  });
+
+  describe('saves only the changed fields', () => {
+    const stored: TestAgent = {
+      ...baseAgent,
+      description: 'Stored description',
+      modelOverride: 'model-a',
+      effortOverride: 'low',
+    };
+
+    async function openEditor(options: Parameters<typeof buildFetchMock>[0]) {
+      const fetchMock = buildFetchMock(options);
+      global.fetch = fetchMock as unknown as typeof fetch;
+      const { Wrapper, queryClient } = createWrapper();
+      render(<AgentsPage />, { wrapper: Wrapper });
+      const card = await screen.findByTestId('agent-card-agent-1');
+      fireEvent.click(within(card).getByRole('button', { name: /edit/i }));
+      await screen.findByRole('option', { name: 'model-b' });
+      await screen.findByRole('option', { name: 'high' });
+      /** Another view saves these values, and this page refetches the list. */
+      const changeElsewhere = async (id: string, changes: Partial<TestAgent>) => {
+        await fetchMock(`/api/agents/${id}`, { method: 'PATCH', body: JSON.stringify(changes) });
+        fetchMock.mockClear();
+        await act(() => queryClient.invalidateQueries({ queryKey: ['agents', 'project-1'] }));
+      };
+      const save = async () => {
+        fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+        await waitFor(() => expect(screen.queryByText('Edit Agent')).not.toBeInTheDocument());
+        const patch = fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH');
+        return JSON.parse(String(patch![1]!.body)) as Record<string, unknown>;
+      };
+      const agents = () =>
+        queryClient.getQueryData<{ items: TestAgent[] }>(agentQueryKeys.withGuests('project-1'))!
+          .items;
+      /** Saves and expects a refusal: the dialog stays open and nothing is written. */
+      const refusedSave = async (message = /configuration changed while you were editing/i) => {
+        fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+        await waitFor(() =>
+          expect(toastSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+              title: 'Update failed',
+              description: expect.stringMatching(message),
+            }),
+          ),
+        );
+        expect(screen.getByText('Edit Agent')).toBeInTheDocument();
+        expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toEqual([]);
+      };
+      return { fetchMock, changeElsewhere, save, refusedSave, agents };
+    }
+
+    const change = (label: RegExp, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+
+    it('keeps a Project Owner that changed elsewhere, also while the save runs', async () => {
+      let resolvePatch: ((value: Response) => void) | undefined;
+      let hold = false;
+      const second = { ...baseAgent, id: 'agent-2', name: 'Agent Two' };
+      const { fetchMock, changeElsewhere, agents } = await openEditor({
+        agents: [{ ...stored, isProjectOwner: true }, second],
+      });
+      await changeElsewhere('agent-2', { isProjectOwner: true });
+      const serve = fetchMock.getMockImplementation()!;
+      hold = true;
+      fetchMock.mockImplementation((input, init) =>
+        hold && init?.method === 'PATCH'
+          ? new Promise<Response>((resolve) => {
+              resolvePatch = resolve;
+            })
+          : serve(input, init),
+      );
+
+      change(/description/i, 'New description');
+      fireEvent.click(screen.getByRole('button', { name: /save changes/i }));
+      await waitFor(() => expect(resolvePatch).toBeDefined());
+      const owners = () => agents().map(({ id, isProjectOwner }) => [id, isProjectOwner]);
+      expect(agents()[0]!.description).toBe('New description');
+      expect(owners()).toEqual([
+        ['agent-1', false],
+        ['agent-2', true],
+      ]);
+      const [, init] = fetchMock.mock.calls.find(([, request]) => request?.method === 'PATCH')!;
+      expect(JSON.parse(String(init!.body))).toEqual({ description: 'New description' });
+
+      hold = false;
+      resolvePatch!(await serve('/api/agents/agent-1', init));
+      await waitFor(() => expect(screen.queryByText('Edit Agent')).not.toBeInTheDocument());
+      expect(owners()).toEqual([
+        ['agent-1', false],
+        ['agent-2', true],
+      ]);
+    });
+
+    it('keeps a config and model that changed elsewhere', async () => {
+      const { changeElsewhere, save, agents } = await openEditor({
+        agents: [stored],
+        configIds: ['config-1', 'config-2'],
+      });
+      const elsewhere = { providerConfigId: 'config-2', modelOverride: 'model-b' };
+      await changeElsewhere('agent-1', elsewhere);
+      change(/description/i, 'New description');
+      expect(await save()).toEqual({ description: 'New description' });
+      expect(agents()[0]).toMatchObject({ ...elsewhere, description: 'New description' });
+    });
+
+    it.each<[string, () => void, Record<string, unknown>]>([
+      ['name', () => change(/^name/i, 'Renamed'), { name: 'Renamed' }],
+      ['cleared description', () => change(/description/i, ' '), { description: null }],
+      ['model', () => change(/model override/i, 'model-b'), { modelOverride: 'model-b' }],
+      [
+        'model set to Default',
+        () => change(/model override/i, '__default_model_override__'),
+        { modelOverride: null },
+      ],
+      ['effort', () => change(/effort override/i, 'high'), { effortOverride: 'high' }],
+      [
+        'effort set to Default',
+        () => change(/effort override/i, '__default_effort_override__'),
+        { effortOverride: null },
+      ],
+      [
+        'Project Owner turned on',
+        () => fireEvent.click(screen.getByRole('checkbox', { name: /project owner/i })),
+        { isProjectOwner: true },
+      ],
+      [
+        'provider config, with its profile, model and effort',
+        () => change(/provider configuration/i, 'config-2'),
+        {
+          profileId: 'profile-1',
+          providerConfigId: 'config-2',
+          modelOverride: null,
+          effortOverride: 'low',
+        },
+      ],
+      ['nothing', () => undefined, {}],
+    ])('sends: %s', async (_name, edit, body) => {
+      const { save } = await openEditor({ agents: [stored], configIds: ['config-1', 'config-2'] });
+      edit();
+      expect(await save()).toEqual(body);
+      expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ title: 'Agent updated' }));
+    });
+
+    const configIds = ['config-1', 'config-2', 'config-3', 'config-other'];
+    const userEdits = [
+      ['model', /model override/i, 'model-b', { modelOverride: 'model-b' }],
+      ['effort', /effort override/i, 'high', { effortOverride: 'high' }],
+    ] as const;
+
+    it.each(userEdits)(
+      'keeps a same-provider config that changed elsewhere and saves the %s',
+      async (_field, label, value, body) => {
+        const { changeElsewhere, save, agents } = await openEditor({ agents: [stored], configIds });
+        await changeElsewhere('agent-1', { providerConfigId: 'config-2' });
+        change(label, value);
+        expect(await save()).toEqual(body);
+        expect(agents()[0]).toMatchObject({ providerConfigId: 'config-2', ...body });
+      },
+    );
+
+    it.each(userEdits)(
+      'refuses the %s when the config changed to another provider, and saves it after a reopen',
+      async (_field, label, value, body) => {
+        const { changeElsewhere, refusedSave, save, agents } = await openEditor({
+          agents: [stored],
+          configIds,
+        });
+        await changeElsewhere('agent-1', { providerConfigId: 'config-other' });
+        change(label, value);
+        change(/description/i, 'New description');
+        await refusedSave();
+        expect(screen.getByLabelText(label)).toHaveValue(value);
+        expect(screen.getByLabelText(/description/i)).toHaveValue('New description');
+        await waitFor(() =>
+          expect(agents()[0]).toMatchObject({
+            providerConfigId: 'config-other',
+            description: 'Stored description',
+          }),
+        );
+
+        fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
+        fireEvent.click(
+          within(screen.getByTestId('agent-card-agent-1')).getByRole('button', { name: /edit/i }),
+        );
+        await waitFor(() =>
+          expect(screen.getByLabelText(/provider configuration/i)).toHaveValue('config-other'),
+        );
+        await screen.findByLabelText(label);
+        await screen.findByRole('option', { name: value });
+        change(label, value);
+        expect(await save()).toEqual(body);
+      },
+    );
+
+    it.each(
+      userEdits.flatMap(([field, label, value]) => [
+        [field, 'no override', label, value, { ...stored, modelOverride: null }] as const,
+        [field, 'a stored model', label, value, stored] as const,
+      ]),
+    )(
+      'refuses the %s when the provider of the same config changed, with %s',
+      async (_field, _case, label, value, agent) => {
+        const { fetchMock, refusedSave } = await openEditor({ agents: [agent], configIds });
+        // The config keeps its ID and moves to another provider. The agent row does not change.
+        const serve = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (input, init) => {
+          const response = await serve(input, init);
+          if (!String(input).endsWith('/provider-configs')) return response;
+          const configs = (await response.json()) as Array<{ id: string; providerId: string }>;
+          return {
+            ok: true,
+            json: async () =>
+              configs.map((config) =>
+                config.id === 'config-1' ? { ...config, providerId: 'provider-2' } : config,
+              ),
+          } as Response;
+        });
+        change(label, value);
+        await refusedSave();
+        expect(screen.getByLabelText(label)).toHaveValue(value);
+      },
+    );
+
+    it('refuses a config pick when the config changed elsewhere', async () => {
+      const { changeElsewhere, refusedSave } = await openEditor({ agents: [stored], configIds });
+      await changeElsewhere('agent-1', { providerConfigId: 'config-2' });
+      change(/provider configuration/i, 'config-3');
+      await refusedSave();
+    });
+
+    it('refuses an effort that lost its model elsewhere', async () => {
+      const { changeElsewhere, refusedSave } = await openEditor({
+        agents: [stored],
+        configIds,
+        modelRequiredProviders: ['provider-1'],
+      });
+      await changeElsewhere('agent-1', { modelOverride: null });
+      change(/effort override/i, 'high');
+      await refusedSave();
+    });
+
+    it('saves nothing when the current agent cannot be read', async () => {
+      const { fetchMock, refusedSave } = await openEditor({ agents: [stored], configIds });
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input, init) =>
+        String(input) === '/api/agents/agent-1' && !init?.method
+          ? ({ ok: false, status: 500, json: async () => ({}) } as Response)
+          : serve(input, init),
+      );
+      change(/model override/i, 'model-b');
+      await refusedSave(/could not check/i);
+      expect(screen.getByLabelText(/model override/i)).toHaveValue('model-b');
+    });
+
+    it('reads the agent only for a config, model or effort change', async () => {
+      const { fetchMock, save } = await openEditor({ agents: [stored], configIds });
+      change(/description/i, 'New description');
+      await save();
+      expect(
+        fetchMock.mock.calls.filter(
+          ([url, init]) => String(url) === '/api/agents/agent-1' && !init?.method,
+        ),
+      ).toEqual([]);
+    });
+
+    it('sends: Project Owner turned off', async () => {
+      const { save, agents } = await openEditor({ agents: [{ ...stored, isProjectOwner: true }] });
+      fireEvent.click(screen.getByRole('checkbox', { name: /project owner/i }));
+      expect(await save()).toEqual({ isProjectOwner: false });
+      expect(agents()[0]!.isProjectOwner).toBe(false);
+    });
   });
 
   it('emits events:subscribe immediately when socket is already connected', async () => {

@@ -258,9 +258,8 @@ export class TranscriptPersistenceListener {
       return;
     }
 
-    // A rollback sets the fence before its commit, and nothing awaits between this check and the
-    // write. So a hook of the replaced runtime that was accepted before the fence either binds
-    // before the commit, which then replaces the binding, or stops here.
+    // A rollback fences the replaced runtime before commit. The last fence
+    // check must remain synchronous with the binding write.
     if (this.hooks.firedBeforeFence(sessionId, payload.firedAtMs)) {
       this.logger.debug(
         { sessionId, providerSessionId },
@@ -268,8 +267,30 @@ export class TranscriptPersistenceListener {
       );
       return;
     }
+    const previous = this.sessionRows.usage && this.sessionRows.getTranscriptMetadata(sessionId);
+    let prefix;
+    if (
+      previous?.transcript_path &&
+      previous.transcript_path !== normalizedPath &&
+      payload.source !== 'clear'
+    ) {
+      prefix = await this.sessionRows.usage?.readBaseline({
+        providerName,
+        transcriptPath: normalizedPath,
+        providerSessionId,
+      });
+      // Another hook or a rollback may have won during the provider read.
+      if (
+        this.hooks.firedBeforeFence(sessionId, payload.firedAtMs) ||
+        this.sessionRows.getTranscriptMetadata(sessionId)?.transcript_path !==
+          previous.transcript_path
+      )
+        return;
+    }
     const now = new Date().toISOString();
     const changes = this.sessionRows.bindTranscriptFromHook({
+      ...(payload.source === 'clear' ? { clear: true } : {}),
+      ...(prefix ? { prefix } : {}),
       sessionId,
       transcriptPath: normalizedPath,
       providerSessionId,
@@ -452,6 +473,8 @@ export class TranscriptPersistenceListener {
       return;
     }
 
+    // Each binding from this loop is for the run that is current now.
+    const expectedRunId = this.sessionRows.usageAttempt(sessionId);
     const realpathCache = new Map<string, string>();
     let resolvedProjectRoot: string | null = null;
     const getResolvedProjectRoot = async (): Promise<string> => {
@@ -501,6 +524,7 @@ export class TranscriptPersistenceListener {
           providerName,
           attempt,
           isFinalAttempt,
+          expectedRunId,
         );
         if (stop) return;
         if (!isFinalAttempt) await this.delayBeforeRetry(attempt);
@@ -520,6 +544,7 @@ export class TranscriptPersistenceListener {
             projectId,
             files[0],
             providerName,
+            expectedRunId,
           );
           if (this.shouldStopAfterPersistOutcome(outcome, isFinalAttempt, attempt)) {
             return;
@@ -566,6 +591,7 @@ export class TranscriptPersistenceListener {
                 projectId,
                 metadataMatch.file,
                 providerName,
+                expectedRunId,
               );
               if (this.shouldStopAfterPersistOutcome(outcome, isFinalAttempt, attempt)) {
                 return;
@@ -597,6 +623,7 @@ export class TranscriptPersistenceListener {
             projectId,
             contentMatch.file,
             providerName,
+            expectedRunId,
           );
           if (this.shouldStopAfterPersistOutcome(outcome, isFinalAttempt, attempt)) {
             return;
@@ -641,6 +668,7 @@ export class TranscriptPersistenceListener {
                 projectId,
                 timestampHeuristicMatch,
                 providerName,
+                expectedRunId,
               );
               this.shouldStopAfterPersistOutcome(outcome, isFinalAttempt, attempt);
               return;
@@ -727,6 +755,7 @@ export class TranscriptPersistenceListener {
     providerName: string,
     attempt: number,
     isFinalAttempt: boolean,
+    expectedRunId: string | undefined,
   ): Promise<boolean> {
     const candidates = this.excludeAssignedDbCandidates(files, sessionId);
 
@@ -737,6 +766,7 @@ export class TranscriptPersistenceListener {
         projectId,
         candidates[0],
         providerName,
+        expectedRunId,
       );
       return this.shouldStopAfterPersistOutcome(outcome, isFinalAttempt, attempt);
     }
@@ -810,6 +840,7 @@ export class TranscriptPersistenceListener {
     projectId: string,
     file: SessionFileInfo,
     providerName: string,
+    expectedRunId: string | undefined,
   ): Promise<PersistOutcome> {
     if (file.sizeBytes > DISCOVERED_FILE_WARN_BYTES) {
       this.logger.warn(
@@ -838,10 +869,15 @@ export class TranscriptPersistenceListener {
       transcriptPath: normalizedPath,
       providerSessionId,
       updatedAt: now,
+      expectedRunId,
     });
 
     if (outcome.kind === 'sessionNotFound') {
       return { kind: 'skipped', sessionId, reason: 'sessionNotFound' };
+    }
+    // The session started a new run after this discovery began: the file is not that run's source.
+    if (outcome.kind === 'staleAttempt') {
+      return { kind: 'skipped', sessionId, reason: 'staleAttempt' };
     }
     if (outcome.kind === 'providerSessionIdTaken') {
       this.logger.warn(
@@ -1032,7 +1068,22 @@ export class TranscriptPersistenceListener {
       if (content === null) {
         continue;
       }
-      const candidateMetadata = adapter.extractCandidateMetadata?.(content);
+      // A head without a complete first line proves nothing about the file, even when its name
+      // carries a provider id: classify it from the whole first line or leave it out until the
+      // provider has written that line.
+      const headEndsInsideFirstLine = !content.includes('\n');
+      const candidateMetadata =
+        headEndsInsideFirstLine && adapter.extractCandidateMetadataFromFile
+          ? await adapter.extractCandidateMetadataFromFile(file.filePath)
+          : adapter.extractCandidateMetadata?.(content);
+      if (candidateMetadata?.isSubagent) continue;
+      if (
+        headEndsInsideFirstLine &&
+        adapter.extractCandidateMetadataFromFile &&
+        !candidateMetadata
+      ) {
+        continue;
+      }
       const fileWithProviderSessionId =
         candidateMetadata?.providerSessionId && !file.providerSessionId
           ? { ...file, providerSessionId: candidateMetadata.providerSessionId }

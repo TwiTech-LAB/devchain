@@ -146,6 +146,19 @@ describe('SessionsController', () => {
       expect(mockMessagePoolService.releaseHumanHeldMessages).toHaveBeenCalledWith(
         VALID_AGENT_ID,
         VALID_PROJECT_ID,
+        { menuWarningShown: undefined },
+      );
+    });
+
+    it('passes on that the page showed the menu warning', async () => {
+      await controller.releaseHumanHold(VALID_AGENT_ID, {
+        projectId: VALID_PROJECT_ID,
+        menuWarningShown: true,
+      });
+      expect(mockMessagePoolService.releaseHumanHeldMessages).toHaveBeenCalledWith(
+        VALID_AGENT_ID,
+        VALID_PROJECT_ID,
+        { menuWarningShown: true },
       );
     });
 
@@ -165,6 +178,30 @@ describe('SessionsController', () => {
         controller.releaseHumanHold(VALID_AGENT_ID, { projectId: VALID_PROJECT_ID }),
       ).rejects.toBeInstanceOf(ConflictException);
     });
+  });
+
+  it('refuses Release and Send now with the same code while a prompt is open', async () => {
+    const reason = 'Answer the prompt in the terminal first';
+    const refusal = { code: 'PROMPT_OPEN', statusCode: 409, message: reason };
+    const id = '880e8400-e29b-41d4-a716-446655440003';
+    mockMessagePoolService.releaseHumanHeldMessages.mockResolvedValueOnce({
+      status: 'prompt_open',
+    });
+    mockMessagePoolService.forceDeferredDelivery.mockResolvedValueOnce({
+      status: 'conflict',
+      reason,
+      promptOpen: true,
+    });
+    await expect(
+      controller.releaseHumanHold(VALID_AGENT_ID, { projectId: VALID_PROJECT_ID }),
+    ).rejects.toMatchObject(refusal);
+    await expect(
+      controller.forceDeferred(VALID_AGENT_ID, {
+        projectId: VALID_PROJECT_ID,
+        sessionId: id,
+        messageIds: [id],
+      }),
+    ).rejects.toMatchObject(refusal);
   });
 
   describe('POST /pools/:agentId/force-deferred', () => {

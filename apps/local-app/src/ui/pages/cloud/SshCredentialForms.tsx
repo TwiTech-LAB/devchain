@@ -247,10 +247,13 @@ export function SshCredentialFields({
 export function HostInstallRetryForm({
   pending,
   onRetry,
+  onCancel,
   initialKeyName,
 }: {
   pending: boolean;
   onRetry: (credentials: SshCredentials) => void;
+  /** Given after a refused Cancel: the same credentials can then end the installation. */
+  onCancel?: (credentials: SshCredentials) => void;
   initialKeyName?: string;
 }) {
   const [draft, setDraft] = useState<SshCredentialDraft>(() => ({
@@ -259,12 +262,18 @@ export function HostInstallRetryForm({
   }));
   const valid = credentialsAreValid(draft);
 
+  // Both buttons share one pending flag; only the pressed one spins.
+  const [cancelPressed, setCancelPressed] = useState(false);
+  const send = (action: (credentials: SshCredentials) => void, cancels: boolean) => {
+    if (!valid) return;
+    setCancelPressed(cancels);
+    action(toCredentials(draft));
+    setDraft(EMPTY_SSH_DRAFT);
+  };
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!valid) return;
-    const credentials = toCredentials(draft);
-    onRetry(credentials);
-    setDraft(EMPTY_SSH_DRAFT);
+    if (onCancel) send(onCancel, true);
+    else send(onRetry, false);
   };
 
   return (
@@ -274,7 +283,11 @@ export function HostInstallRetryForm({
       className="space-y-3 rounded-md border border-status-warn/50 bg-status-warn/5 p-3 text-sm"
     >
       <p className="font-medium">SSH credentials required</p>
-      <p>Enter the credentials again to retry this host installation.</p>
+      <p>
+        {onCancel
+          ? 'Enter the credentials again to stop the installer and cancel, or to retry this host installation.'
+          : 'Enter the credentials again to retry this host installation.'}
+      </p>
       <IdentitySummary />
       <SshCredentialFields
         draft={draft}
@@ -282,9 +295,27 @@ export function HostInstallRetryForm({
         idPrefix="retry-ssh"
         disabled={pending}
       />
-      <Button type="submit" size="sm" disabled={!valid} pending={pending}>
-        {pending ? 'Retrying…' : 'Retry'}
-      </Button>
+      {onCancel ? (
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" size="sm" disabled={!valid} pending={pending && cancelPressed}>
+            {pending && cancelPressed ? 'Cancelling…' : 'Stop the installer and cancel'}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={!valid || pending}
+            pending={pending && !cancelPressed}
+            onClick={() => send(onRetry, false)}
+          >
+            {pending && !cancelPressed ? 'Retrying…' : 'Retry'}
+          </Button>
+        </div>
+      ) : (
+        <Button type="submit" size="sm" disabled={!valid} pending={pending}>
+          {pending ? 'Retrying…' : 'Retry'}
+        </Button>
+      )}
     </form>
   );
 }

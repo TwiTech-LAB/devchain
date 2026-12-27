@@ -211,7 +211,7 @@ describe('ChangeLoginsDialog', () => {
     await choose('codex', 'New login (sign in during setup)');
     await waitFor(() =>
       expect(screen.getByTestId('family-block')).toHaveTextContent(
-        '1 agent session is running on this VM. Stop them first. On its next token refresh, a running session writes its old login over the new one, so new sessions and the stored login get the old account.',
+        '1 agent session is running on this VM. Stop them first. On its next token refresh, a running session writes its old login over the new one, so new sessions get the old account and DevChain no longer saves the new login.',
       ),
     );
     expect(submit()).toHaveTextContent('Change anyway');

@@ -668,7 +668,7 @@ describe('RemoteOperationsService.installHost credentials', () => {
       getRemoteOperation: jest.fn().mockResolvedValue(failed),
       updateRemoteOperation: jest.fn().mockResolvedValue(failed),
     };
-    const runner = { retry: jest.fn().mockResolvedValue(failed) };
+    const runner = { retry: jest.fn().mockResolvedValue(failed), assertIdle: jest.fn() };
     const installOperation = { seedCredentials: jest.fn() };
     const service = new RemoteOperationsService(
       storage as never,

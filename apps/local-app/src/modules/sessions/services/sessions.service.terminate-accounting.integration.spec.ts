@@ -1,3 +1,20 @@
+import { ProjectSessionsStopper } from '../../remotes/services/project-sessions-stopper.service';
+import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { ProjectFrozenError } from '../../../common/errors/error-types';
+import { Test, type TestingModule } from '@nestjs/testing';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { SessionRowsModule } from '../../storage/sessions/session-rows.module';
+import { SessionUsageStore } from '../../storage/sessions/session-usage.store';
+import { DB_CONNECTION } from '../../storage/db/db.provider';
+import { TransactionRunner } from '../../storage/db/transaction-runner';
+import { SessionUsageCaptureService } from '../../session-usage/session-usage-capture.service';
+import { SessionUsageCoordinator } from '../../session-usage/session-usage-coordinator';
+import { usageSourceKey } from '../../session-usage/usage-extractor.registry';
+import { TranscriptPathValidator } from '../../session-reader/services/transcript-path-validator.service';
+import { createAntigravityFixtureDb } from '../../session-reader/__fixtures__/antigravity-fixture-db';
+import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 // Backend integration: real in-memory SQLite plus the real EpicTimeStore is
@@ -37,10 +54,23 @@ describe('session termination unlogged-time reset', () => {
   let liveTmux: Set<string>;
   let eventsService: { publish: jest.Mock };
 
-  beforeEach(() => {
+  let module: TestingModule;
+  let dir: string;
+  let usage: SessionUsageStore;
+  let capture: SessionUsageCaptureService;
+  beforeEach(async () => {
     ({ sqlite } = createTestDatabase());
     sqlite.pragma('foreign_keys = ON');
     db = drizzle(sqlite);
+    dir = mkdtempSync(join(tmpdir(), 'stop-usage-'));
+    module = await Test.createTestingModule({ imports: [SessionRowsModule] })
+      .overrideProvider(DB_CONNECTION)
+      .useValue(db)
+      .overrideProvider(TranscriptPathValidator)
+      .useValue(new TranscriptPathValidator({ claude: [dir], agy: [dir] }))
+      .compile();
+    usage = module.get(SessionUsageStore);
+    capture = module.get(SessionUsageCaptureService);
     store = new EpicTimeStore(db);
     seedProject();
     seedAgent(AGENT_ID, 'Coder');
@@ -69,11 +99,16 @@ describe('session termination unlogged-time reset', () => {
       { releaseProviderArtifacts: jest.fn().mockResolvedValue(undefined) } as never,
       store,
       { listRemoteOwnedProjectIds: () => [] } as never,
-      new SessionRowStore(db),
+      module.get(SessionRowStore),
     );
   });
 
-  afterEach(() => sqlite.close());
+  afterEach(async () => {
+    jest.useRealTimers();
+    await module.close();
+    sqlite.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   function seedProject(): void {
     const createdAt = '2026-01-01T00:00:00.000Z';
@@ -252,6 +287,245 @@ describe('session termination unlogged-time reset', () => {
   function publishedNames(): string[] {
     return eventsService.publish.mock.calls.map(([name]) => name);
   }
+
+  function bindUsage(providerName = 'claude', sessionId = SESSION_ID) {
+    const transcriptPath = join(dir, sessionId);
+    const source = { providerName, transcriptPath, providerSessionId: sessionId };
+    sqlite
+      .prepare(
+        'UPDATE sessions SET transcript_path=?,provider_session_id=?,provider_name_at_launch=? WHERE id=?',
+      )
+      .run(transcriptPath, sessionId, providerName, sessionId);
+    const run = module.get(TransactionRunner).runImmediate(() =>
+      usage.openRunSync({
+        sessionId,
+        agentId: AGENT_ID,
+        agentName: 'Coder',
+        projectId: PROJECT_ID,
+        kind: 'launch',
+        startedAt: T0,
+        providerName,
+        sourceKey: usageSourceKey(source),
+      }),
+    );
+    return {
+      source,
+      id: run.id,
+      write: (input: number) =>
+        writeFileSync(
+          transcriptPath,
+          JSON.stringify({
+            type: 'assistant',
+            message: { id: 'm', model: 'observed', usage: { input_tokens: input } },
+          }),
+        ),
+    };
+  }
+
+  it.each([true, false])(
+    'stores final usage before immediate agent deletion (heir: %s)',
+    async (heir) => {
+      if (heir) seedAgent(OTHER_AGENT_ID, 'Heir');
+      const run = bindUsage();
+      run.write(80);
+      await capture.captureRun(run.id, run.source);
+      run.write(120);
+      await sessionsService.terminateSession(SESSION_ID, TEST_TERMINATION);
+      expect(usage.getRunSync(run.id)).toMatchObject({
+        captureState: 'complete',
+        endedAt: sessionRow().ended_at,
+      });
+      expect(usage.modelRowsSync([run.id])).toMatchObject([{ input: 120 }]);
+      await module.get(LocalStorageService).deleteAgent(AGENT_ID, { presets: 'remove' });
+      expect(sessionsService.getSession(SESSION_ID)?.agentId).toBe(
+        heir ? OTHER_AGENT_ID : undefined,
+      );
+      expect(usage.getRunSync(run.id)).toMatchObject({ agentId: AGENT_ID, agentName: 'Coder' });
+      expect(usage.modelRowsSync([run.id])).toMatchObject([{ input: 120 }]);
+    },
+  );
+
+  it('times out a delayed source and discards its result even after the read finishes', async () => {
+    const run = bindUsage();
+    run.write(80);
+    await capture.captureRun(run.id, run.source);
+    run.write(150);
+    const validator = module.get(TranscriptPathValidator);
+    const validate = validator.validateForRead.bind(validator);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    jest.spyOn(validator, 'validateForRead').mockImplementationOnce(async (...args) => {
+      started();
+      await held;
+      return validate(...args);
+    });
+    const captures = jest.spyOn(capture, 'captureRun');
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+    const stopping = sessionsService.terminateSession(SESSION_ID, TEST_TERMINATION);
+    await reading;
+    expect(liveTmux.size).toBe(0);
+    expect(sessionRow().status).toBe('running');
+    await jest.advanceTimersByTimeAsync(5000);
+    await stopping;
+    expect(sessionRow().status).toBe('stopped');
+    const pending = usage.getRunSync(run.id);
+    expect(pending?.captureState).toBe('final_pending');
+    release();
+    await captures.mock.results[0].value;
+    expect(usage.getRunSync(run.id)).toEqual(pending);
+    expect(usage.modelRowsSync([run.id])).toMatchObject([{ input: 80 }]);
+  });
+
+  it('bounds a locked agy stop and retries the pending source before record deletion', async () => {
+    const run = bindUsage('agy');
+    createAntigravityFixtureDb(run.source.transcriptPath, SESSION_ID, [{ input: 70, output: 4 }]);
+    await capture.captureRun(run.id, run.source);
+    const lock = new Database(run.source.transcriptPath);
+    try {
+      lock.pragma('journal_mode = DELETE');
+      lock.exec('BEGIN EXCLUSIVE');
+      const start = Date.now();
+      await sessionsService.terminateSession(SESSION_ID, TEST_TERMINATION);
+      expect(Date.now() - start).toBeLessThan(5000);
+      expect(usage.getRunSync(run.id)?.captureState).toBe('final_pending');
+      expect(usage.modelRowsSync([run.id])).toMatchObject([{ input: 70 }]);
+    } finally {
+      lock.close();
+    }
+    await expect(sessionsService.hardDeleteRecord(SESSION_ID)).resolves.toEqual({ deleted: true });
+    expect(usage.getRunSync(run.id)).toMatchObject({
+      captureState: 'partial',
+      limitations: ['cache_not_reported'],
+    });
+  });
+
+  it('keeps the session when sealing fails and retains last good usage on a cleanup retry', async () => {
+    const run = bindUsage();
+    run.write(55);
+    await capture.captureRun(run.id, run.source);
+    rmSync(run.source.transcriptPath);
+    await sessionsService.terminateSession(SESSION_ID, TEST_TERMINATION);
+    sqlite.exec(
+      "CREATE TEMP TRIGGER fail_seal BEFORE UPDATE ON usage_runs BEGIN SELECT RAISE(ABORT,'usage seal failed'); END",
+    );
+    await expect(sessionsService.hardDeleteRecord(SESSION_ID)).rejects.toThrow('usage seal failed');
+    expect(sessionRow().status).toBe('stopped');
+    expect(usage.getRunSync(run.id)?.captureState).toBe('final_pending');
+    sqlite.exec('DROP TRIGGER fail_seal');
+    await sessionsService.hardDeleteRecord(SESSION_ID);
+    expect(usage.getRunSync(run.id)).toMatchObject({
+      captureState: 'partial',
+      limitations: ['source_gone_at_cleanup'],
+    });
+    expect(usage.modelRowsSync([run.id])).toMatchObject([{ input: 55 }]);
+  });
+
+  it('shares the handoff deadline between terminal stops and two slow usage reads while frozen', async () => {
+    seedAgent(OTHER_AGENT_ID, 'Other');
+    sqlite
+      .prepare(
+        "INSERT INTO sessions(id,agent_id,status,started_at,created_at,updated_at) VALUES ('other',?,'running',?,?,?)",
+      )
+      .run(OTHER_AGENT_ID, T0, T0, T0);
+    const runs = [bindUsage(), bindUsage('claude', 'other')];
+    for (const run of runs) {
+      run.write(80);
+      await capture.captureRun(run.id, run.source);
+      run.write(300);
+    }
+    const gate = module.get(ProjectWriteGate);
+    gate.markFrozen(PROJECT_ID, T1);
+    const stopper = new ProjectSessionsStopper(
+      sessionsService,
+      gate,
+      module.get(SessionUsageCoordinator),
+    );
+    const validate = module.get(TranscriptPathValidator);
+    const read = validate.validateForRead.bind(validate);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    jest.spyOn(validate, 'validateForRead').mockImplementation(async (...args) => {
+      started();
+      await held;
+      return read(...args);
+    });
+    const calls = jest.spyOn(capture, 'captureRun');
+    const terminate = sessionsService.terminateSession.bind(sessionsService);
+    jest.spyOn(sessionsService, 'terminateSession').mockImplementationOnce(async (...args) => {
+      jest.advanceTimersByTime(4000);
+      return terminate(...args);
+    });
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+    const start = Date.now();
+    const stopping = stopper.stop(PROJECT_ID);
+    await reading;
+    expect(sessionsService.getActiveSessionsForProject(PROJECT_ID)).toEqual([]);
+    await expect(
+      module.get(LocalStorageService).updateProject(PROJECT_ID, { name: 'not admitted' }),
+    ).rejects.toBeInstanceOf(ProjectFrozenError);
+    await jest.advanceTimersByTimeAsync(8000);
+    await expect(stopping).resolves.toBe(2);
+    expect(Date.now() - start).toBe(12000);
+    expect(calls).toHaveBeenCalledTimes(2);
+    const admission = calls.mock.calls[0][2]?.handoff;
+    expect(gate.canWriteUsage(PROJECT_ID, admission)).toBe(false);
+    release();
+    await Promise.all(calls.mock.results.map((call) => call.value));
+    for (const run of runs) {
+      expect(usage.getRunSync(run.id)).toMatchObject({
+        captureState: 'partial',
+        limitations: ['handoff_budget_exceeded'],
+      });
+      expect(usage.modelRowsSync([run.id])).toMatchObject([{ input: 80 }]);
+    }
+  });
+
+  it('shares one cleanup budget across pending sessions', async () => {
+    const first = bindUsage();
+    sqlite
+      .prepare(
+        "INSERT INTO sessions(id,agent_id,status,started_at,created_at,updated_at) VALUES ('other',?,'stopped',?,?,?)",
+      )
+      .run(AGENT_ID, T0, T0, T0);
+    const second = bindUsage('claude', 'other');
+    for (const run of [first, second]) {
+      run.write(60);
+      module
+        .get(TransactionRunner)
+        .runImmediate(() => usage.closeRunSync(run.id, { endReason: 'stop' }));
+    }
+    const validator = module.get(TranscriptPathValidator);
+    const read = validator.validateForRead.bind(validator);
+    const attempts = jest
+      .spyOn(validator, 'validateForRead')
+      .mockImplementation(async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        return read(...args);
+      });
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+    const calls = jest.spyOn(capture, 'captureRun');
+    const drain = module.get(SessionUsageCoordinator).drainPending({ agentIds: [AGENT_ID] });
+    await jest.advanceTimersByTimeAsync(3000);
+    await calls.mock.results[0].value;
+    await jest.advanceTimersByTimeAsync(2000);
+    await drain;
+    expect(attempts).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1000);
+    await calls.mock.results[1].value;
+    expect(usage.pendingRunsSync()).toHaveLength(1);
+  });
 
   it('commits the stopped state, final reconciliation, and the ownership-scoped reset in one transaction', async () => {
     const activation = await store.activate(new Date(T0));

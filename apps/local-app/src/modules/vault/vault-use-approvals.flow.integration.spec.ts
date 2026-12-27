@@ -80,7 +80,7 @@ describe('Vault use approvals end to end', () => {
     destroyExpectedSession: jest.fn().mockResolvedValue({ outcome: 'destroyed' }),
     typeCommand: jest.fn().mockResolvedValue(undefined),
     waitForOutput: jest.fn().mockResolvedValue(true),
-    sessionExists: jest.fn().mockResolvedValue(true),
+    checkSession: jest.fn().mockResolvedValue('alive'),
     listAllSessionNames: jest.fn().mockResolvedValue(new Set()),
     startHealthCheck: jest.fn(),
     deliver: jest.fn().mockResolvedValue({ confirmed: true, method: 'bracketed-paste' }),
@@ -167,6 +167,7 @@ describe('Vault use approvals end to end', () => {
       .overrideProvider(PtyService)
       .useValue({
         setOutputHandler: jest.fn(),
+        setExitHandler: jest.fn(),
         startStreaming: jest.fn().mockResolvedValue(undefined),
         stopStreaming: jest.fn(),
         isStreaming: jest.fn().mockReturnValue(false),

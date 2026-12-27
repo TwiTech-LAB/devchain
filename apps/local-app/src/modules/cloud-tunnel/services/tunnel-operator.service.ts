@@ -27,9 +27,16 @@ import { OperatorHelperService } from '../../operator-mcp/operator-helper.servic
 import { OperatorMcpAccessService } from '../../operator-mcp/operator-mcp-access.service';
 import {
   buildForwardedOperatorRequest,
+  isOperatorRead,
   OperatorMcpRequestHandler,
 } from '../../operator-mcp/operator-mcp-request-handler';
 import type { OperatorCaller, ScopedOperatorCaller } from '../../operator-mcp/operator-mcp.service';
+import { ACCESS_CHANGE_WAITS } from '../../operator-mcp/operator-mcp.error';
+import type {
+  OperatorHeldAccess,
+  OperatorHeldReach,
+} from '../../operator-mcp/operator-workspace-resources';
+import { codeReadingFromWire } from '../../settings/operator-public-settings';
 
 const logger = createLogger('TunnelOperator');
 
@@ -51,6 +58,11 @@ function ipNotAllowed(): Response {
   );
 }
 
+function changeWaits(): Response {
+  const { status, code, message } = ACCESS_CHANGE_WAITS;
+  return Response.json({ statusCode: status, code, message }, { status });
+}
+
 @Injectable()
 export class TunnelOperatorService {
   constructor(
@@ -62,7 +74,12 @@ export class TunnelOperatorService {
   async handleScoped(
     frame: OperatorScopedRequest,
     current: () =>
-      | { policy: OperatorPermissionPolicy | OperatorVmPermission; confirmDestructive: boolean }
+      | {
+          policy: OperatorPermissionPolicy | OperatorVmPermission;
+          held?: OperatorHeldReach;
+          confirmDestructive: boolean;
+          codeReadingEnabled: boolean;
+        }
       | undefined,
   ): Promise<OperatorScopedAnswer> {
     const answer = (result: OperatorScopedAnswer['result']): OperatorScopedAnswer => ({
@@ -90,7 +107,7 @@ export class TunnelOperatorService {
                   peerId: policy.instanceId,
                   projects: policy.projects,
                 }
-              : { kind: 'home' },
+              : { kind: 'home', held: snapshot.held },
         };
       };
       if (frame.expiresAt <= Date.now()) return answer({ op: 'error', code: 'expired' });
@@ -108,11 +125,14 @@ export class TunnelOperatorService {
         kind: 'oauth',
         authority,
         currentAuthority,
+        expiresAt: frame.expiresAt,
         ...(fallback && {
           fallback: {
             remoteId: fallback.proof.remoteId,
             peers: fallback.peers,
             confirmDestructive: current()?.confirmDestructive ?? true,
+            // Without pushed settings, code reading stays off.
+            codeReadingEnabled: current()?.codeReadingEnabled ?? false,
           },
         }),
       };
@@ -142,14 +162,23 @@ export class TunnelOperatorService {
     }
   }
 
-  async handle(frame: TunnelOperatorRequestFrame): Promise<TunnelOperatorAnswerFrame> {
+  /**
+   * `confirmed`: false while the link, token or address of this call is new and waits.
+   * `held`: the same for a new VM and for code reading.
+   * They have no default, so no new caller can forget what waits.
+   */
+  async handle(
+    frame: TunnelOperatorRequestFrame,
+    confirmed: () => boolean,
+    held: () => OperatorHeldAccess,
+  ): Promise<TunnelOperatorAnswerFrame> {
     const envelope = {
       type: TUNNEL_OPERATOR_FRAME_TYPE,
       v: TUNNEL_OPERATOR_FRAME_VERSION,
       id: frame.id,
     } as const;
     try {
-      const response = await this.respond(frame);
+      const response = await this.respond(frame, confirmed, held);
       return {
         ...envelope,
         status: response.status,
@@ -169,9 +198,12 @@ export class TunnelOperatorService {
     }
   }
 
+  /** `waits`: this PC knows no acceptance of the helper. The bridge can say the same in the frame. */
   async handleSealed(
-    { id, frame, clientIp, fallback }: TunnelOperatorSealedRequestFrame,
+    { id, frame, clientIp, fallback, helperPending }: TunnelOperatorSealedRequestFrame,
     instanceId: string,
+    waits: () => boolean,
+    held: () => OperatorHeldAccess,
   ): Promise<TunnelOperatorSealedAnswerFrame> {
     const envelope = {
       type: TUNNEL_OPERATOR_SEALED_FRAME_TYPE,
@@ -181,7 +213,14 @@ export class TunnelOperatorService {
     try {
       return {
         ...envelope,
-        ...(await this.helpers.handleSealed(frame, instanceId, clientIp, fallback)),
+        ...(await this.helpers.handleSealed(
+          frame,
+          instanceId,
+          clientIp,
+          () => helperPending === true || waits(),
+          held,
+          fallback,
+        )),
       };
     } catch {
       logger.warn('Failed to handle sealed operator helper request');
@@ -189,9 +228,14 @@ export class TunnelOperatorService {
     }
   }
 
-  private async respond(frame: TunnelOperatorRequestFrame): Promise<Response> {
-    let caller: OperatorCaller = { kind: 'token' };
+  private async respond(
+    frame: TunnelOperatorRequestFrame,
+    confirmed: () => boolean,
+    held: () => OperatorHeldAccess,
+  ): Promise<Response> {
     const { fallback, linkHash, clientIp } = frame;
+    let caller: OperatorCaller;
+    let isAdmitted: (() => boolean) | undefined;
     if (fallback !== undefined && (!fallback?.peerListOnly || this.access.isClaimed())) {
       if (fallback?.tokenChecked !== true) return new Response(null, { status: 404 });
       const admission = await this.access.checkPublicFallback({
@@ -210,6 +254,7 @@ export class TunnelOperatorService {
         fallback: {
           remoteId,
           confirmDestructive,
+          codeReadingEnabled: codeReadingFromWire(admission.settings),
           peers: fallback.peers,
           ...(fallback.peerListOnly && { peerListOnly: true }),
         },
@@ -219,19 +264,27 @@ export class TunnelOperatorService {
         .filter(([name]) => name.toLowerCase() === 'authorization')
         .map(([, value]) => value)
         .join(', ');
-      const admission = await this.access.checkPublic({ linkHash, clientIp, authorization });
+      const credentials = { linkHash, clientIp, authorization };
+      const admission = await this.access.checkPublic(credentials);
       if (admission === 'disabled') return new Response(null, { status: 404 });
       if (admission === 'forbidden') return ipNotAllowed();
       if (admission === 'unauthorized') {
         const { body, status, headers } = OPERATOR_TOKEN_REFUSAL;
         return Response.json(body, { status, headers });
       }
+      if (!confirmed()) return changeWaits();
+      isAdmitted = () => this.access.admitsPublic(credentials) && confirmed();
+      caller = { kind: 'token', held, isAdmitted };
     }
 
     const request = buildForwardedOperatorRequest(
       frame.headers,
       caller.fallback?.peerListOnly ? undefined : JSON.stringify(frame.body),
     );
-    return this.handler.handle(request, frame.body, caller);
+    const response = await this.handler.handle(request, frame.body, caller);
+    // A write already ran, so its caller must get the answer.
+    if (isAdmitted && isOperatorRead(frame.body) && !isAdmitted())
+      return new Response(null, { status: 404 });
+    return response;
   }
 }

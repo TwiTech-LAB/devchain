@@ -16,6 +16,7 @@ type Handler = (
 ) => void;
 const TOKEN_SECRET = 'private-proxmox-token';
 const VM_IDENTITY = '12345678-1234-1234-1234-123456789abc';
+const noRecord = async () => undefined;
 
 let dir = '';
 let caPem = '';
@@ -404,6 +405,7 @@ describe('ProxmoxVmProvider over fake HTTPS', () => {
         return respond(200, 'UPID:delete');
       if (method === 'POST' && url.pathname === '/api2/json/nodes/hw/qemu/101/status/stop')
         return respond(200, 'UPID:stop');
+      if (url.pathname === '/api2/json/nodes/hw/tasks') return respond(200, []);
       if (
         url.pathname === '/api2/json/nodes/hw/tasks/UPID%3Adelete/status' ||
         url.pathname === '/api2/json/nodes/hw/tasks/UPID%3Astop/status'
@@ -420,13 +422,13 @@ describe('ProxmoxVmProvider over fake HTTPS', () => {
     ['outside VMID range', {}, { vmidMax: 100 }, 'VMID range'],
   ] as const)('refuses destroy %s', async (_case, state, config, expected) => {
     destroyHandler(state);
-    await expect(provider(config).destroyVm(VM_IDENTITY)).rejects.toThrow(expected);
+    await expect(provider(config).destroyVm(VM_IDENTITY, noRecord)).rejects.toThrow(expected);
     expect(seen.some((request) => request.method === 'DELETE')).toBe(false);
   });
 
   it('deletes only a guarded VM with purge and unreferenced disk cleanup', async () => {
     destroyHandler();
-    await provider().destroyVm(VM_IDENTITY);
+    await provider().destroyVm(VM_IDENTITY, noRecord);
     expect(seen.find((request) => request.method === 'DELETE')?.path).toBe(
       '/api2/json/nodes/hw/qemu/101?purge=1&destroy-unreferenced-disks=1',
     );
@@ -450,7 +452,7 @@ describe('ProxmoxVmProvider over fake HTTPS', () => {
     expect(seen.some((request) => request.method === 'DELETE')).toBe(false);
     destroyHandler();
     await expect(provider().assertOwnedVmid(101)).resolves.toBeUndefined();
-    await provider().destroyOwnedVmid(101);
+    await provider().destroyOwnedVmid(101, noRecord, noRecord);
     expect(seen.find((request) => request.method === 'DELETE')?.path).toBe(
       '/api2/json/nodes/hw/qemu/101?purge=1&destroy-unreferenced-disks=1',
     );
@@ -458,7 +460,16 @@ describe('ProxmoxVmProvider over fake HTTPS', () => {
 
   it('stops a running VM before guarded deletion', async () => {
     destroyHandler({ status: 'running' });
-    await provider().destroyVm(VM_IDENTITY);
+    await provider().destroyVm(VM_IDENTITY, noRecord);
+    expect(
+      seen.filter(({ path }) => path.startsWith('/api2/json/nodes/hw/tasks?')).slice(0, 2),
+    ).toEqual(
+      ['qmstop', 'qmdestroy'].map((type) =>
+        expect.objectContaining({
+          path: `/api2/json/nodes/hw/tasks?source=all&vmid=101&typefilter=${type}&limit=500`,
+        }),
+      ),
+    );
     const stop = seen.findIndex((request) => request.path.endsWith('/status/stop'));
     const deletion = seen.findIndex((request) => request.method === 'DELETE');
     expect(stop).toBeGreaterThanOrEqual(0);

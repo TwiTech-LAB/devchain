@@ -2,13 +2,18 @@ import { Inject, Injectable } from '@nestjs/common';
 import { posix as path } from 'node:path';
 import { ConflictError, NotFoundError } from '../../../common/errors/error-types';
 import {
-  OPENCODE_AUTH_FILE_PATH,
+  placedLoginFiles,
   PROVIDER_AUTH_ADAPTERS,
 } from '../../provider-auth/provider-auth-adapters';
 import { familyFilePaths } from '../../provider-auth/provider-auth-watcher.service';
 import { ProviderAuthGeneratorService } from '../../provider-auth/provider-auth-generator.service';
+import {
+  ambiguousLoginMessage,
+  PROVIDER_AUTH_LOGIN_AMBIGUOUS,
+} from '../../provider-auth/provider-auth-not-saved.error';
 import { ProviderAuthVaultService } from '../../provider-auth/provider-auth-vault.service';
 import { ProviderAuthWritebackService } from '../../provider-auth/provider-auth-writeback.service';
+import { providerOfLogin } from '../../provider-auth/vm-logins';
 import {
   STORAGE_SERVICE,
   type ProviderAuthStorage,
@@ -22,23 +27,35 @@ import {
   type ClaimDetails,
   type ClaimProviderState,
 } from './claim.operation';
+import {
+  assertLossConfirmed,
+  loginCopies,
+  removeSavedLogins,
+  type FinalLoginPullDetails,
+} from './final-login-pull';
 import type { HostProviderAuthRemoveSpec } from '../host/host-provider-auth.dto';
 import { RemoteHostClient } from './remote-host.client';
+import type { RemoteOperationStepRefusedError } from './remote-operation.errors';
 import {
   HOST_LIFECYCLE_KINDS,
+  stepRunning,
   type RemoteOperationDefinition,
   type RemoteOperationStepDefinition,
   type RemoteOperationStepRun,
 } from './remote-operation.types';
 
+const PULL_FAILED = 'PROVIDER_AUTH_PULL_FAILED';
+
 /** The env keys and login files one provider's logins place on the VM. */
 export type AppliedProviderManifest = HostProviderAuthRemoveSpec;
 
-/** Providers whose logins are files a running agent session rewrites. */
-const FAMILY_PROVIDERS = new Set(familyFilePaths().map((file) => file.provider));
+/** Login files that a running agent session rewrites, by provider. */
+const FAMILY_FILES = new Map(familyFilePaths().map(({ provider, path }) => [provider, path]));
 
-export interface UpdateLoginsDetails extends ClaimDetails {
-  force: boolean;
+/** `familyPull` is about the changed providers only, and its `unsavedLogins` is the open question. */
+export interface UpdateLoginsDetails extends ClaimDetails, FinalLoginPullDetails {
+  /** Names of the logins on the VM that the user accepted to lose and that a step then ended. */
+  lostLogins?: string[];
   changedProviders: string[];
   previousProviderAuth: Record<string, ClaimProviderState>;
   releasedIds?: string[];
@@ -72,6 +89,13 @@ export class UpdateLoginsOperation implements RemoteOperationDefinition {
           await this.writeback.pause(run.operation.remoteId, run.operation.id);
           if (id === 'provider_auth_resolve') await this.release(run);
           if (id === 'claim') {
+            // Before `applyStarted`, so that a stop here still allows Cancel.
+            await this.assertNothingLost(
+              run,
+              targetsOf(details),
+              // The apply keeps the file of a dropped provider; `remove_dropped` checks it again.
+              (provider) => details.providerAuth[provider].choice !== 'skip',
+            );
             details.applyStarted = true;
             // Progress is throttled; this boundary must be durable before any host write.
             await this.storage.updateRemoteOperation(run.operation.id, { details: run.details });
@@ -123,16 +147,15 @@ export class UpdateLoginsOperation implements RemoteOperationDefinition {
   }
 
   assertCancellable(operation: RemoteOperation): void {
-    if (operation.details.applyStarted) {
+    if (operation.details.applyStarted || stepRunning(operation, 'claim')) {
       throw new ConflictError('The logins may already be applied; retry the operation instead.', {
         code: 'REMOTE_OPERATION_NOT_CANCELLABLE',
         operationId: operation.id,
       });
     }
-    this.claim.assertCancellable(operation);
   }
 
-  async rollback(operation: RemoteOperation): Promise<void> {
+  async rollback(operation: RemoteOperation): Promise<Record<string, unknown> | void> {
     this.assertCancellable(operation);
     const details = operation.details as unknown as UpdateLoginsDetails;
     if (details.writebackPaused) await this.writeback.pause(operation.remoteId, operation.id);
@@ -151,6 +174,7 @@ export class UpdateLoginsOperation implements RemoteOperationDefinition {
     details.writebackPaused = false;
     await this.storage.updateRemoteOperation(operation.id, { details: operation.details });
     this.forget(operation.id);
+    return removeSavedLogins(this.writeback, operation);
   }
 
   private async preflight({ operation, details: raw }: RemoteOperationStepRun): Promise<void> {
@@ -196,10 +220,7 @@ export class UpdateLoginsOperation implements RemoteOperationDefinition {
         }
       }
     }
-    if (
-      !details.force &&
-      details.changedProviders.some((provider) => FAMILY_PROVIDERS.has(provider))
-    ) {
+    if (!details.force && details.changedProviders.some((provider) => FAMILY_FILES.has(provider))) {
       let count: number;
       try {
         // A short read: an unknown count refuses the change, and the user can force it.
@@ -233,13 +254,76 @@ export class UpdateLoginsOperation implements RemoteOperationDefinition {
     }
   }
 
-  private async pull({ operation }: RemoteOperationStepRun): Promise<void> {
-    if (!(await this.writeback.pullFamiliesNow(operation.remoteId)).pulled) {
+  private async pull(run: RemoteOperationStepRun): Promise<void> {
+    const { operation, details: raw } = run;
+    const pull = await this.writeback.pullFamiliesNow(
+      operation.remoteId,
+      operation.id,
+      loginCopies(run),
+    );
+    const details = raw as unknown as UpdateLoginsDetails;
+    const { changedProviders } = details;
+    const blocked = pull.ambiguous?.filter((provider) => changedProviders.includes(provider)) ?? [];
+    if (blocked.length > 0) {
+      throw refused(PROVIDER_AUTH_LOGIN_AMBIGUOUS, ambiguousLoginMessage(blocked));
+    }
+    if (pull.notStored) {
       throw refused(
-        'PROVIDER_AUTH_PULL_FAILED',
-        'The VM must be online so its latest login families can be saved.',
+        PULL_FAILED,
+        `The VM returned its newest ${pull.notStored.join(' and ')} login, but DevChain could not store it. Sign in again on the VM, then retry.`,
       );
     }
+    // An ambiguous provider outside this change keeps its entries, so nothing is lost here.
+    if (!pull.pulled && !pull.ambiguous) throw pullFailed();
+    // The file of an unchanged provider stays on the VM.
+    const changed = ({ name }: { name: string }) =>
+      changedProviders.includes(providerOfLogin(name));
+    details.familyPull = {
+      ...pull,
+      unsavedLogins: pull.unsavedLogins?.filter(changed),
+      keptLogins: pull.keptLogins?.filter(changed),
+    };
+    this.assertConfirmed(details);
+  }
+
+  /**
+   * The user can sign in on the VM after `pull_families`: a sign-in choice takes minutes, and a
+   * Retry goes on at the failed step while the write-back is paused.
+   */
+  private async assertNothingLost(
+    run: RemoteOperationStepRun,
+    providers: string[],
+    endsLogin: (provider: string) => boolean = () => true,
+  ): Promise<void> {
+    const { operation, details: raw } = run;
+    const details = raw as unknown as UpdateLoginsDetails;
+    const withFile = providers.filter((provider) => FAMILY_FILES.has(provider));
+    if (withFile.length === 0) return;
+    const unsavedLogins = await this.writeback.loginsOnlyOnVm(
+      operation.remoteId,
+      withFile,
+      operation.id,
+      loginCopies(run),
+    );
+    if (unsavedLogins === null) throw pullFailed();
+    // The confirmation offers exactly these logins.
+    details.familyPull = { pulled: true, families: [], ...details.familyPull, unsavedLogins };
+    this.assertConfirmed(details);
+    details.familyPull.unsavedLogins = [];
+    const lost = unsavedLogins
+      .map(({ name }) => name)
+      .filter((name) => endsLogin(providerOfLogin(name)));
+    if (lost.length > 0) {
+      details.lostLogins = [...new Set([...(details.lostLogins ?? []), ...lost])];
+    }
+  }
+
+  private assertConfirmed({
+    familyPull,
+    confirmedUnsavedLogins,
+    applyStarted,
+  }: UpdateLoginsDetails): void {
+    assertLossConfirmed(familyPull?.unsavedLogins, confirmedUnsavedLogins, !applyStarted);
   }
 
   private async release({ operation, details: raw }: RemoteOperationStepRun): Promise<void> {
@@ -248,7 +332,7 @@ export class UpdateLoginsOperation implements RemoteOperationDefinition {
     details.writebackPaused = true;
     details.releasedIds ??= [];
     await this.storage.updateRemoteOperation(operation.id, { details: raw });
-    const targets = details.reauth?.length ? details.reauth : details.changedProviders;
+    const targets = targetsOf(details);
     const families = await this.vault.familiesOfRemote(operation.remoteId);
     for (const family of families) {
       if (!targets.includes(family.provider)) continue;
@@ -283,18 +367,25 @@ export class UpdateLoginsOperation implements RemoteOperationDefinition {
     }
   }
 
-  private async remove({ operation, details: raw }: RemoteOperationStepRun): Promise<void> {
+  private async remove(run: RemoteOperationStepRun): Promise<void> {
+    const { operation, details: raw } = run;
     const details = raw as unknown as UpdateLoginsDetails;
     await this.writeback.pause(operation.remoteId, operation.id);
     const kept = unionManifests(...Object.values(details.appliedManifest ?? {}));
     const old = unionManifests(...Object.values(details.replacedManifest ?? {}));
+    const files = old.files.filter((file) => !kept.files.includes(file));
+    // Only removed files: a new login that the VM already refreshed stays there.
+    await this.assertNothingLost(
+      run,
+      details.changedProviders.filter((provider) => {
+        const file = FAMILY_FILES.get(provider);
+        return file !== undefined && files.includes(path.join(details.homePath, file));
+      }),
+    );
     await this.host.applyProviderAuth(operation.remoteId, {
       env: {},
       files: [],
-      remove: {
-        envKeys: old.envKeys.filter((key) => !kept.envKeys.includes(key)),
-        files: old.files.filter((file) => !kept.files.includes(file)),
-      },
+      remove: { envKeys: old.envKeys.filter((key) => !kept.envKeys.includes(key)), files },
     });
   }
 
@@ -317,13 +408,20 @@ export class UpdateLoginsOperation implements RemoteOperationDefinition {
         if (adapter?.payloadKind === 'env') envKeys.add(adapter.envKey);
       }
     }
-    if (adapter?.payloadKind === 'files') files.add(path.join(homePath, adapter.filePath));
-    if (adapter?.payloadKind === 'env' && adapter.claimFile)
-      files.add(path.join(homePath, adapter.claimFile.path));
-    if (adapter?.payloadKind === 'opencode-entry')
-      files.add(path.join(homePath, OPENCODE_AUTH_FILE_PATH));
+    for (const file of placedLoginFiles()) {
+      if (file.provider === provider) files.add(path.join(homePath, file.path));
+    }
     return { envKeys: [...envKeys], files: [...files] };
   }
+}
+
+/** The providers that this run applies: all changed ones, or those whose login check failed. */
+function targetsOf(details: UpdateLoginsDetails): string[] {
+  return details.reauth?.length ? details.reauth : details.changedProviders;
+}
+
+function pullFailed(): RemoteOperationStepRefusedError {
+  return refused(PULL_FAILED, 'The VM must be online so its latest login families can be saved.');
 }
 
 function unionManifests(

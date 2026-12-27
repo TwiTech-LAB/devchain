@@ -11,6 +11,7 @@ import { TerminalSessionRegistry } from './services/terminal-session/terminal-se
 import { SettingsService } from '../settings/services/settings.service';
 import { TerminalRegistryRehydrator } from './services/terminal-registry-rehydrator.service';
 import { TerminalActivityService } from './services/terminal-activity.service';
+import { PermissionPromptWatchService } from './services/provider-prompt/permission-prompt-watch.service';
 import { RealtimeBroadcastModule } from '../realtime/realtime-broadcast.module';
 import { TerminalDeliveryModule } from './terminal-delivery.module';
 import { MetricsModule } from '../metrics/metrics.module';
@@ -23,12 +24,14 @@ import { HooksModule } from '../hooks/hooks.module';
 import { TerminalImageInputService } from './services/terminal-image-input.service';
 import { RuntimeDirectoryModule } from '../runtime-directory/runtime-directory.module';
 import { StorageModule } from '../storage/storage.module';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 
 @Module({
   imports: [
     RuntimeDirectoryModule,
     StorageModule,
     SessionRowsModule,
+    ProjectChangesModule,
     TerminalDeliveryModule,
     ProcessExecutorModule,
     EventsCoreModule,
@@ -57,6 +60,7 @@ import { StorageModule } from '../storage/storage.module';
     },
     TerminalRegistryRehydrator,
     TerminalActivityService,
+    PermissionPromptWatchService,
     StandaloneTerminalService,
   ],
   exports: [

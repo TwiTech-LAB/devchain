@@ -17,6 +17,7 @@ import {
 import { VmProvidersService } from '../../vm-providers/vm-providers.service';
 import { ClaimOperation, type ClaimDetails } from './claim.operation';
 import { MIN_VM_MEMORY_MIB } from './vm-operations.dto';
+import { cleanupRequests, type VmDestroyRecordDetails } from './guarded-vm-destroy';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
 import { RemoteHostClient } from './remote-host.client';
 import { sleep } from './remote-operation.timing';
@@ -29,7 +30,7 @@ import {
   withStepPrefix,
 } from './remote-operation.types';
 
-export interface CreateVmDetails extends ClaimDetails {
+export interface CreateVmDetails extends ClaimDetails, VmDestroyRecordDetails {
   connectionId: string;
   vmName: string;
   spec: VmSpec;
@@ -115,14 +116,22 @@ export class CreateVmOperation implements RemoteOperationDefinition {
   }
 
   async rollbackNewVm(operation: RemoteOperation): Promise<void> {
-    await this.claim.rollback(claimOperation(operation));
     const details = operation.details as unknown as CreateVmDetails;
+    const requests = cleanupRequests({
+      storage: this.storage,
+      providers: this.providers,
+      operation,
+      details: operation.details,
+      connectionId: details.connectionId,
+    });
+    await this.claim.rollback(claimOperation(operation));
     if (details.vmid) {
       await this.lifecycle.destroyCreated(
         details.connectionId,
         details.vmid,
         details.vmName,
         operation.id,
+        requests,
       );
     }
   }

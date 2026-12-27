@@ -134,7 +134,7 @@ export interface CodecApplyRuntime {
     mcpHidden: boolean;
   }>;
   /** Epic rows that the replace transaction read; their ids and titles do not change during it. */
-  readonly existingEpics?: ReadonlyArray<{ id: string; title: string }>;
+  readonly existingEpics?: ReadonlyArray<{ id: string; title: string; trackId: string | null }>;
   /** Settings service for codecs that apply project settings/presets (projectSettings, presets). */
   readonly settings?: SettingsService;
   /** Watchers service for the watchers codec (createWatcher). */

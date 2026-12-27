@@ -29,6 +29,7 @@ export function mockReplaceStorage<T extends Record<string, jest.Mock>>(storage:
     deletePromptInTransaction: storage.deletePrompt,
     createAgentProfileInTransaction: storage.createAgentProfile,
     deleteAgentProfileInTransaction: storage.deleteAgentProfile,
+    parkAgentProfilesInTransaction: storage.parkAgentProfiles ?? jest.fn(),
     createProfileProviderConfigInTransaction: storage.createProfileProviderConfig,
     createAgentInTransaction: storage.createAgent,
     deleteAgentInTransaction: storage.deleteAgent,

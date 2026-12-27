@@ -323,6 +323,20 @@ export interface CreateProviderAuthEntry {
   lastVerifiedAt?: string;
 }
 
+/** A login text that a VM reported for an entry it holds. */
+export interface ProviderAuthLoginRefresh {
+  /** The VM that must hold the entry; null for an entry that no VM holds. */
+  remoteId: string | null;
+  /** `codex`, or `opencode:<provider id>`. */
+  login: string;
+  /** The stored text that the caller saw; another text by now means a parallel change. */
+  seen: string;
+  content: string;
+}
+
+/** `kept`: the stored login stays, because the reported one is not proven to be a refresh of it. */
+export type ProviderAuthRefreshOutcome = 'updated' | 'unchanged' | 'kept';
+
 export const REMOTE_BINDING_STATE_IDS = ['attaching', 'remote', 'detaching', 'failed'] as const;
 export type RemoteBindingState = (typeof REMOTE_BINDING_STATE_IDS)[number];
 
@@ -423,6 +437,26 @@ export interface Status {
   updatedAt: string;
 }
 
+export const EPIC_KINDS = ['phase', 'remediation', 'backlog', 'general'] as const;
+/** Purpose of a root epic. `null` means unclassified; child epics never hold a kind. */
+export type EpicKind = (typeof EPIC_KINDS)[number];
+/** Kinds an update may set. A remediation is set only at create, with its source. */
+export const UPDATABLE_EPIC_KINDS = ['phase', 'backlog', 'general'] as const;
+/** Kinds a remediation may name as its source. */
+export const REMEDIATION_SOURCE_KINDS = ['phase', 'general'] as const;
+export type RemediationSourceKind = (typeof REMEDIATION_SOURCE_KINDS)[number];
+
+/** Values that the `gate_events` columns accept. DevChain writes only the kind `code_review`. */
+export const GATE_REQUEST_KINDS = ['plan_validation', 'code_review', 'peer_review'] as const;
+export const GATE_DECISIONS = ['approved', 'changes_requested'] as const;
+export const GATE_FINDING_TIERS = ['critical', 'defect'] as const;
+
+export function isRemediationSourceKind(
+  kind: EpicKind | null | undefined,
+): kind is RemediationSourceKind {
+  return kind === 'phase' || kind === 'general';
+}
+
 export interface Epic {
   id: string;
   projectId: string;
@@ -436,6 +470,10 @@ export interface Epic {
   version: number; // For optimistic locking
   data: Record<string, unknown> | null;
   skillsRequired: string[] | null;
+  kind: EpicKind | null;
+  /** Set only at create, for kind `remediation`; never updated. */
+  remediatesEpicId: string | null;
+  remediatesTaskId: string | null;
   tags: string[];
   createdAt: string;
   updatedAt: string;
@@ -1190,15 +1228,30 @@ export type CreateEpic = Omit<
   | 'agentId'
   | 'createdBy'
   | 'skillsRequired'
+  | 'kind'
+  | 'remediatesEpicId'
+  | 'remediatesTaskId'
 > & {
   parentId?: string | null;
   trackId?: string | null;
   agentId?: string | null;
   createdBy?: string | null;
   skillsRequired?: string[] | null;
+  kind?: EpicKind | null;
+  remediatesEpicId?: string | null;
+  remediatesTaskId?: string | null;
 };
 export type UpdateEpic = Partial<
-  Omit<Epic, 'id' | 'trackId' | 'createdBy' | 'createdAt' | 'updatedAt'>
+  Omit<
+    Epic,
+    | 'id'
+    | 'trackId'
+    | 'createdBy'
+    | 'remediatesEpicId'
+    | 'remediatesTaskId'
+    | 'createdAt'
+    | 'updatedAt'
+  >
 >;
 
 export type CreateSkill = Omit<Skill, 'id' | 'createdAt' | 'updatedAt'>;

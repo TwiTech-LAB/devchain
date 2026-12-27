@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { TestingModuleBuilder } from '@nestjs/testing';
 import { createProductionFileSyncPaths } from '../../modules/file-sync/file-sync-paths';
@@ -362,14 +362,93 @@ async function runOperation(
   });
   if (started.status !== 202) throw new Error(`${kind} refused: ${await started.text()}`);
   const { id } = (await started.json()) as RemoteOperation;
-  return waitForValue(async () => {
-    const operation = (await (
-      await fetch(`${pair.home.url}/api/remotes/operations/${id}`)
-    ).json()) as RemoteOperation;
-    if (operation.state === 'failed')
-      throw new Error(`${kind} failed: ${JSON.stringify(operation.steps)}`);
-    return operation.state === 'done' ? operation : null;
-  }, 90_000);
+  let last: RemoteOperation | undefined;
+  try {
+    return await waitForValue(async () => {
+      const operation = (await (
+        await fetch(`${pair.home.url}/api/remotes/operations/${id}`)
+      ).json()) as RemoteOperation;
+      last = operation;
+      if (operation.state === 'failed')
+        throw new Error(`${kind} failed: ${JSON.stringify(operation.steps)}`);
+      return operation.state === 'done' ? operation : null;
+    }, 90_000);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.startsWith('Condition not met')) throw error;
+    throw new Error(`${kind}: ${error.message}\n${await describeStall(pair, last)}`, {
+      cause: error,
+    });
+  }
+}
+
+interface SyncFolderStatus {
+  state: string;
+  needTotalItems: number;
+  errors: number;
+  pullErrors: number;
+  error?: string;
+  watchError?: string;
+}
+
+/**
+ * What a timed-out operation was waiting for: its steps, and both Syncthing instances. Device IDs
+ * and API keys are cut out, and a part that cannot be read says so instead of hiding the timeout.
+ */
+async function describeStall(
+  pair: TwoInstances,
+  operation: RemoteOperation | undefined,
+): Promise<string> {
+  const lines = ['Operation steps:'];
+  for (const step of operation?.steps ?? []) {
+    const failure = step.error ? ` error=${step.error.message}` : '';
+    lines.push(`  ${step.id} ${step.state} started=${step.startedAt ?? '-'}${failure}`);
+  }
+  const deviceIds: string[] = [];
+  for (const [side, instance] of [
+    ['home', pair.home],
+    ['vm', pair.host],
+  ] as const) {
+    lines.push(`Syncthing folders (${side}):`);
+    try {
+      const { client } = instance.app.get(SyncthingManager).getConnection()!;
+      const get = async <T>(path: string) => (await client.request('GET', path)) as T;
+      for (const device of await get<{ deviceID: string }[]>('/rest/config/devices'))
+        deviceIds.push(device.deviceID, device.deviceID.slice(0, 7));
+      const scans = await get<Record<string, { lastScan: string }>>('/rest/stats/folder');
+      for (const folder of await get<{ id: string; type: string; paused: boolean }[]>(
+        '/rest/config/folders',
+      )) {
+        const status = await get<SyncFolderStatus>(
+          `/rest/db/status?folder=${encodeURIComponent(folder.id)}`,
+        );
+        lines.push(
+          `  ${folder.id} ${folder.type}${folder.paused ? ' paused' : ''} state=${status.state}` +
+            ` need=${status.needTotalItems} errors=${status.errors}` +
+            ` pullErrors=${status.pullErrors} lastScan=${scans[folder.id]?.lastScan ?? '-'}` +
+            (status.error ? ` error=${status.error}` : '') +
+            (status.watchError ? ` watchError=${status.watchError}` : ''),
+        );
+      }
+    } catch (error) {
+      lines.push(`  not readable: ${(error as Error).message}`);
+    }
+    lines.push(`Syncthing log (${side}), last 20 lines:`);
+    try {
+      const log = readFileSync(
+        join(pathsFor(instance.dataDir).syncthingHome(), 'syncthing.log'),
+        'utf8',
+      );
+      lines.push(...log.trimEnd().split('\n').slice(-20));
+    } catch (error) {
+      lines.push(`  not readable: ${(error as Error).message}`);
+    }
+  }
+  let report = lines.join('\n');
+  for (const id of deviceIds) report = report.split(id).join('<device>');
+  return report
+    .replace(/[A-Z2-7]{7}(-[A-Z2-7]{7}){7}/g, '<device>')
+    .replace(/\b(device(?:ID)?=)\S+/gi, '$1<device>')
+    .replace(/\b[0-9a-f]{48}\b/gi, '<key>');
 }
 
 /** The FileSyncService of one side, for folder type assertions. */

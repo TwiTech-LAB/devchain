@@ -1,3 +1,4 @@
+import type { UsageHandoff } from '../../storage/write-gate/project-write-gate';
 import {
   SESSION_RECENCY_SORT,
   isBeforeRollbackRecord,
@@ -15,6 +16,7 @@ import {
   ValidationError,
 } from '../../../common/errors/error-types';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
+import { TerminalCheckFailedError } from '../../terminal/services/terminal-io/terminal-check-failed.error';
 import { createLogger } from '../../../common/logging/logger';
 import { PtyService } from '../../terminal/services/pty.service';
 import { PreflightService } from '../../core/services/preflight.service';
@@ -116,7 +118,7 @@ export class SessionsService {
   async terminateSession(
     sessionId: string,
     termination: SessionTerminationContext,
-    options: { expectedAgentId?: string; admit?: () => void } = {},
+    options: { expectedAgentId?: string; admit?: () => void; usageHandoff?: UsageHandoff } = {},
   ): Promise<void> {
     logger.info({ sessionId }, 'Terminating session');
     const { expectedAgentId, admit } = options;
@@ -151,7 +153,7 @@ export class SessionsService {
         // The owner changed while this stop waited: wait again for the new owner's lock.
         if ((session.agentId ?? session.id) !== lockKey) return false;
         admit?.();
-        await this.stopUnderLock(session, termination);
+        await this.stopUnderLock(session, termination, options.usageHandoff);
         return true;
       });
       if (stopped) return;
@@ -193,6 +195,7 @@ export class SessionsService {
   private async stopUnderLock(
     session: SessionDto,
     termination: SessionTerminationContext,
+    handoff?: UsageHandoff,
   ): Promise<void> {
     const sessionId = session.id;
     if (session.status !== 'running') {
@@ -233,6 +236,11 @@ export class SessionsService {
     this.terminalSessionRegistry.dispose(sessionId);
     await this.sessionTerminalRuntime.releaseProviderArtifacts(sessionId);
 
+    // A handoff drains the entire project once after every terminal is gone.
+    const final = handoff
+      ? undefined
+      : await this.sessionRows.usage?.coordinator.finalCapture(sessionId);
+
     // Best-effort: read transcript file size at stop time to avoid per-request stat on history queries.
     // If transcript_path is NULL or stat fails (deleted file, race with auto-discovery), leave size_bytes NULL.
     let sizeBytes: number | null = null;
@@ -257,7 +265,7 @@ export class SessionsService {
     const stoppedAt = new Date();
     const stoppedAtIso = stoppedAt.toISOString();
     const accounting = await this.txRunner.runImmediateQueued(() => {
-      this.sessionRows.stopSession(sessionId, stoppedAtIso, sizeBytes);
+      this.sessionRows.stopSession(sessionId, stoppedAtIso, sizeBytes, final, handoff);
       const settings = this.epicTimeStore.readActivationSettings();
       if (!settings.trackingStartedAt) {
         return null;
@@ -446,10 +454,12 @@ export class SessionsService {
       }));
   }
 
+  /** Throws when tmux gives no clear answer: callers can retire a session on false. */
   async hasLiveTerminal(session: SessionDto): Promise<boolean> {
-    return (
-      !!session.tmuxSessionId && this.terminalIO.sessionExists({ name: session.tmuxSessionId })
-    );
+    if (!session.tmuxSessionId) return false;
+    const presence = await this.terminalIO.checkSession({ name: session.tmuxSessionId });
+    if (presence === 'unknown') throw new TerminalCheckFailedError();
+    return presence === 'alive';
   }
 
   /** A replay under the agent lock must never restart work whose terminal disappeared. */
@@ -570,7 +580,12 @@ export class SessionsService {
             ? (this.sessionSteps?.getActivityTitle(session.id) ?? null)
             : null,
           recentSteps,
-          pendingQuestion: this.pendingQuestions?.hasPendingQuestion(session.id) ?? false,
+          pendingQuestion:
+            !!this.pendingQuestions &&
+            (this.pendingQuestions.hasPendingQuestion(session.id) ||
+              this.pendingQuestions
+                .getLogEntries(session.id)
+                .some((entry) => entry.kind === 'question')),
           turnActivityState,
           turnBusySince: session.busySince ?? null,
         });
@@ -661,13 +676,17 @@ export class SessionsService {
     return updated;
   }
 
-  hardDeleteRecord(sessionId: string): { deleted: boolean } {
+  async hardDeleteRecord(sessionId: string): Promise<{ deleted: boolean }> {
     const session = this.getSession(sessionId);
     if (session?.status === 'running') {
       throw new ValidationError('Cannot delete a running session', { sessionId });
     }
 
-    return this.txRunner.runImmediate(() => {
+    await this.sessionRows.usage?.coordinator.drainPending({ sessionIds: [sessionId] });
+    return this.txRunner.runImmediateQueued(() => {
+      // A restore can win while a pending source is read.
+      if (this.getSession(sessionId)?.status === 'running')
+        throw new ValidationError('Cannot delete a running session', { sessionId });
       return { deleted: this.sessionRows.deleteRecord(sessionId) };
     });
   }

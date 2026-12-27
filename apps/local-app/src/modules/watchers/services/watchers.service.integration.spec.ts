@@ -7,6 +7,7 @@ import type { CreateWatcher } from '../../storage/models/domain.models';
 import type { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
 import { WatcherRunnerService } from './watcher-runner.service';
 import { WatchersService } from './watchers.service';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 // A real writer and runner are needed to observe timer state at the next SQLite admission.
 describe('WatchersService commit ordering', () => {
@@ -27,6 +28,7 @@ describe('WatchersService commit ordering', () => {
       {} as SessionsService,
       {} as TerminalIOService,
       {} as EventsService,
+      new ProjectChangeJournal(),
     );
     service = new WatchersService(storage, runner, transactions);
     const project = await storage.createProject({

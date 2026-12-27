@@ -278,7 +278,7 @@ describeWithBootstrapPort('Proxmox create and reset through two DevChain instanc
       /^GET \/cluster\/nextid\?vmid=100$/,
       /^GET \/nodes\/hw\/storage\/local\/content\?content=import$/,
       /^POST \/nodes\/hw\/storage\/local\/download-url$/,
-      /^GET \/nodes\/hw\/tasks\/UPID%3Afake%3A\d+\/status$/,
+      /^GET \/nodes\/hw\/tasks\/UPID%3Ahw%3A[^/]+\/status$/,
       /^POST \/nodes\/hw\/qemu$/,
       /^GET \/nodes\/hw\/qemu\/100\/config$/,
       /^GET \/pools\/devchain$/,
@@ -350,9 +350,9 @@ describeWithBootstrapPort('Proxmox create and reset through two DevChain instanc
       /^GET \/nodes\/hw\/qemu\/101\/config$/,
       /^GET \/pools\/devchain$/,
       /^POST \/nodes\/hw\/qemu\/101\/status\/stop$/,
-      /^GET \/nodes\/hw\/tasks\/UPID%3Afake%3A\d+\/status$/,
+      /^GET \/nodes\/hw\/tasks\/UPID%3Ahw%3A[^/]+\/status$/,
       /^DELETE \/nodes\/hw\/qemu\/101\?.*purge=1.*destroy-unreferenced-disks=1$/,
-      /^GET \/nodes\/hw\/tasks\/UPID%3Afake%3A\d+\/status$/,
+      /^GET \/nodes\/hw\/tasks\/UPID%3Ahw%3A[^/]+\/status$/,
       /^GET \/nodes\/hw\/storage\/local\/content\?content=import$/,
       /^POST \/nodes\/hw\/qemu\/100\/clone$/,
       /^PUT \/nodes\/hw\/qemu\/101\/config$/,
@@ -550,9 +550,9 @@ describeWithBootstrapPort('Proxmox create and reset through two DevChain instanc
     const events: string[] = [];
     const writeback = instances.home.app.get(ProviderAuthWritebackService);
     const originalPull = writeback.pullFamiliesNow.bind(writeback);
-    const pull = jest.spyOn(writeback, 'pullFamiliesNow').mockImplementation(async (id) => {
+    const pull = jest.spyOn(writeback, 'pullFamiliesNow').mockImplementation(async (...args) => {
       events.push('pull');
-      return originalPull(id);
+      return originalPull(...args);
     });
     proxmox.onDelete = async () => {
       events.push('delete');
@@ -573,7 +573,8 @@ describeWithBootstrapPort('Proxmox create and reset through two DevChain instanc
             : true,
         10_000,
       );
-      expect(events).toEqual(['pull', 'delete']);
+      // The second save is the last check before the delete.
+      expect(events).toEqual(['pull', 'pull', 'delete']);
       expect(proxmox.vms.has(vmid!)).toBe(false);
       expect(proxmox.vms.has(199)).toBe(true);
       expect(await instances.home.storage.listRemoteOperations({ remoteId: remote.id })).toEqual(

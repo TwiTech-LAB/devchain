@@ -1336,6 +1336,7 @@ describe('composition', () => {
       unused,
       { assertRemoteHandoff: jest.fn().mockResolvedValue(null) } as never,
       sharedVmGuardStub(),
+      unused,
     );
     const resetDetails = { projectIds: [PROJECT], force: false };
     const ids = reset.stepsFor(resetDetails).map((step) => step.id);

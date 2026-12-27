@@ -395,4 +395,179 @@ describe('Agent API', () => {
       [],
     );
   });
+
+  describe('a move to a config of another provider', () => {
+    let profileId: string;
+    let claudeId: string;
+    let codexId: string;
+    let count = 0;
+
+    beforeAll(async () => {
+      profileId = (await api.storage.createAgentProfile({ projectId, name: 'Switcher' })).id;
+      claudeId = (
+        await api.storage.getProvider(
+          (
+            await api.storage
+              .getAgent(lead)
+              .then(({ providerConfigId }) =>
+                api.storage.getProfileProviderConfig(providerConfigId),
+              )
+          ).providerId,
+        )
+      ).id;
+      codexId = (await api.storage.createProvider({ name: 'codex' })).id;
+    });
+
+    const createConfig = async (providerId: string) =>
+      (
+        await api.storage.createProfileProviderConfig({
+          profileId,
+          providerId,
+          name: `Config ${++count}`,
+          options: null,
+          env: null,
+        })
+      ).id;
+
+    async function agentWith(overrides: { modelOverride?: string; effortOverride?: string }) {
+      const providerConfigId = await createConfig(claudeId);
+      return api.storage.createAgent({
+        projectId,
+        profileId,
+        providerConfigId,
+        name: `Switching ${++count}`,
+        ...overrides,
+      });
+    }
+    const row = (agentId: string) =>
+      api.sqlite.prepare('SELECT * FROM agents WHERE id = ?').get(agentId);
+    const stored = { modelOverride: 'claude-opus', effortOverride: 'high' };
+
+    it.each([
+      {
+        method: 'PUT',
+        overrides: stored,
+        request: {},
+        fields: ['modelOverride', 'effortOverride'],
+      },
+      {
+        method: 'PATCH',
+        overrides: stored,
+        request: {},
+        fields: ['modelOverride', 'effortOverride'],
+      },
+      {
+        method: 'PATCH',
+        overrides: stored,
+        request: { modelOverride: null },
+        fields: ['effortOverride'],
+      },
+      {
+        method: 'PUT',
+        overrides: { modelOverride: 'claude-opus' },
+        request: {},
+        fields: ['modelOverride'],
+      },
+      {
+        method: 'PATCH',
+        overrides: { effortOverride: 'high' },
+        request: { modelOverride: 'gpt-5' },
+        fields: ['effortOverride'],
+      },
+    ] as const)(
+      '$method refuses $request while the agent keeps $overrides',
+      async ({ method, overrides, request, fields }) => {
+        const agent = await agentWith(overrides);
+        const before = row(agent.id);
+
+        const { response, published } = await editAgent(method, agent.id, {
+          providerConfigId: await createConfig(codexId),
+          name: 'Renamed by a refused request',
+          ...request,
+        });
+
+        expect(response.statusCode).toBe(409);
+        expect(response.json()).toMatchObject({
+          details: { code: 'PROVIDER_CHANGE_KEEPS_MODEL', agentId: agent.id, fields },
+        });
+        for (const field of fields) expect(response.json().message).toContain(field);
+        expect(row(agent.id)).toEqual(before);
+        expect(published).toEqual([]);
+      },
+    );
+
+    it.each([
+      {
+        title: 'another provider with both fields set to values',
+        overrides: stored,
+        provider: 'codex',
+        request: { modelOverride: 'gpt-5', effortOverride: 'low' },
+      },
+      {
+        title: 'another provider with both fields cleared',
+        overrides: stored,
+        provider: 'codex',
+        request: { modelOverride: null, effortOverride: null },
+      },
+      {
+        title: 'another provider with the only stored field set',
+        overrides: { modelOverride: 'claude-opus' },
+        provider: 'codex',
+        request: { modelOverride: 'gpt-5' },
+      },
+      {
+        title: 'another provider without stored overrides',
+        overrides: {},
+        provider: 'codex',
+        request: {},
+      },
+      { title: 'the same provider', overrides: stored, provider: 'claude', request: {} },
+      { title: 'no config in the request', overrides: stored, request: { description: 'x' } },
+    ])('accepts $title', async ({ overrides, provider, request }) => {
+      const agent = await agentWith(overrides);
+      const config = provider && (await createConfig(provider === 'codex' ? codexId : claudeId));
+
+      const { response } = await editAgent('PATCH', agent.id, {
+        ...(config && { providerConfigId: config }),
+        ...request,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        providerConfigId: config || agent.providerConfigId,
+        modelOverride: agent.modelOverride,
+        effortOverride: agent.effortOverride,
+        ...request,
+      });
+    });
+
+    it.each(['the agent update', 'the config update'])(
+      'stores no wrong pair when %s is sent first beside the other',
+      async (first) => {
+        const agent = await agentWith({ modelOverride: 'claude-opus' });
+        const target = await createConfig(claudeId);
+        const moveAgent = () =>
+          api.app.inject({
+            method: 'PATCH',
+            url: `/api/agents/${agent.id}`,
+            payload: { providerConfigId: target },
+          });
+        const moveConfig = () =>
+          api.app.inject({
+            method: 'PUT',
+            url: `/api/provider-configs/${target}`,
+            payload: { providerId: codexId },
+          });
+
+        const responses = await Promise.all(
+          first === 'the agent update' ? [moveAgent(), moveConfig()] : [moveConfig(), moveAgent()],
+        );
+
+        expect(responses.map((response) => response.statusCode).sort()).toEqual([200, 409]);
+        const { providerConfigId } = await api.storage.getAgent(agent.id);
+        const { providerId } = await api.storage.getProfileProviderConfig(providerConfigId);
+        expect(providerId).toBe(claudeId);
+      },
+    );
+  });
 });

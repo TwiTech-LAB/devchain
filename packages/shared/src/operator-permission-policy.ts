@@ -15,6 +15,15 @@ export function isOperatorPermissionCapability(
   return capability.safeParse(value).success;
 }
 
+// Negotiated separately so older peers still accept operatorPermissions.
+export const OPERATOR_ROUTINE_ANSWERS_CAPABILITY = { v: 1 } as const;
+const routineAnswers = z.object({ v: z.literal(OPERATOR_ROUTINE_ANSWERS_CAPABILITY.v) }).strict();
+export function isOperatorRoutineAnswersCapability(
+  value: unknown,
+): value is typeof OPERATOR_ROUTINE_ANSWERS_CAPABILITY {
+  return routineAnswers.safeParse(value).success;
+}
+
 export const permissionDigest = z.string().regex(/^[a-f0-9]{64}$/);
 export const peerId = z
   .string()

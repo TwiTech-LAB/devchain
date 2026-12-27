@@ -5,8 +5,13 @@ import { HOME_BACKEND, apiFetch } from '@/ui/lib/api-transport';
 import { SHARED_VM_GUARD_CODE } from '@/modules/remotes/dtos/shared-vm.dto';
 import type { RemoteVmApi } from './remote-vm-api';
 import { SharedVmGuardApiError } from './remote-vm-errors';
-import type { SharedVmGuardContext, SharedVmNotifyResult } from './remote-vm-contracts';
 import type {
+  PhonesBeforeReset,
+  SharedVmGuardContext,
+  SharedVmNotifyResult,
+} from './remote-vm-contracts';
+import type {
+  SshCredentials,
   ProviderAuthEntryItem,
   ImportResult,
   ProviderAuthReleaseView,
@@ -366,6 +371,10 @@ export class RemoteVmHttpApi implements RemoteVmApi {
     return request(`/api/remotes/${remoteId}/shared-vm`, { signal });
   }
 
+  readPhonesBeforeReset(remoteId: string, signal: AbortSignal): Promise<PhonesBeforeReset> {
+    return request(`/api/remotes/${remoteId}/phones-before-reset`, { signal });
+  }
+
   notifySharedVm(
     remoteId: string,
     input: { action: 'reset' | 'destroy'; message?: string },
@@ -393,8 +402,11 @@ export class RemoteVmHttpApi implements RemoteVmApi {
     );
   }
 
-  cancelOperation(operationId: string): Promise<RemoteOperationDto> {
-    return request(`/api/remotes/operations/${operationId}/cancel`, jsonPost());
+  cancelOperation(
+    operationId: string,
+    input?: { ssh: SshCredentials },
+  ): Promise<RemoteOperationDto> {
+    return request(`/api/remotes/operations/${operationId}/cancel`, jsonPost(input));
   }
 
   async probeAddress(

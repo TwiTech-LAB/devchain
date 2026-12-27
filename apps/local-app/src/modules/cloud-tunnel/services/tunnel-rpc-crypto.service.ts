@@ -12,6 +12,7 @@ import {
 import { createLogger } from '../../../common/logging/logger';
 import { E2eeKeypairService } from '../../e2ee/services/e2ee-keypair.service';
 import { E2eeDeviceStoreService } from '../../e2ee/services/e2ee-device-store.service';
+import { toJsonRpcError } from './jsonrpc-error.util';
 import { getMobileRpcCryptoMode, isMobileRpcMethod } from './mobile-rpc-contract.generated';
 
 const logger = createLogger('TunnelRpcCrypto');
@@ -150,6 +151,11 @@ export class TunnelRpcCryptoService {
     }
 
     const service = await this.buildEnvelopeService(params.kid);
+    if (!service && this.deviceStore.isUnpaired(params.kid)) {
+      logger.info({ id: req.id, method: req.method, kid: params.kid }, 'Un-paired phone refused');
+      const refusal = this.deviceStore.unpairedError(params.kid);
+      return { jsonrpc: '2.0', id: req.id, error: toJsonRpcError(refusal) };
+    }
     if (!service) {
       // No paired device for this envelope kid → no shared key to derive. Surface a
       // crypto-failure (NOT any domain content) so the phone can flag a needed re-pair.

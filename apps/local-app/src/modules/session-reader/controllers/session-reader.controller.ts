@@ -110,8 +110,8 @@ const TranscriptQuerySchema = z.object({
 // Controller
 // ---------------------------------------------------------------------------
 
-function enrichmentFingerprint(session: UnifiedSession): string {
-  return `${session.providerName}:${session.metrics.contextWindowTokens ?? 0}`;
+function enrichmentFingerprint(session: UnifiedSession, childRevision?: string): string {
+  return `${session.providerName}:${session.metrics.contextWindowTokens ?? 0}${childRevision ? ':' + childRevision : ''}`;
 }
 
 @Controller('api/sessions')
@@ -157,9 +157,10 @@ export class SessionReaderController implements OnModuleInit {
         { maxToolResultLength },
       );
 
-      const fingerprint = enrichmentFingerprint(session);
+      const fingerprint = enrichmentFingerprint(session, timing.childRevision);
       const dtoCached = this.sessionCacheService.getDto(
         sessionId,
+        timing.generation,
         maxToolResultLength,
         fingerprint,
       );
@@ -201,7 +202,7 @@ export class SessionReaderController implements OnModuleInit {
       const responseBytes = Buffer.byteLength(serializedJson, 'utf8');
       const totalMs = performance.now() - tTotal;
 
-      this.sessionCacheService.setDto(sessionId, {
+      this.sessionCacheService.setDto(sessionId, timing.generation, {
         result: result as Record<string, unknown>,
         responseBytes,
         maxToolResultLength,

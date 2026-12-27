@@ -198,6 +198,11 @@ export type ImportReadinessIssue =
       code: 'template_plan_failed';
       message: string;
       details?: Record<string, unknown>;
+    }
+  | {
+      code: 'track_agents_unmatched';
+      message: string;
+      details: Array<{ trackName: string; agentName: string; profileName: string | null }>;
     };
 
 export interface ImportReadiness {

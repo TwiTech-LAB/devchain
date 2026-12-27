@@ -213,6 +213,7 @@ describe('RemotesController', () => {
           ...mockRemote,
           online: false,
           apiKeyRejected: false,
+          apiKeyUnreadable: false,
           version: null,
           versionMatches: false,
           uid: null,

@@ -16,12 +16,11 @@ import { TeamsService } from '../../teams/services/teams.service';
 import { renderTemplate } from '../../../common/template/handlebars-renderer';
 import type { EpicUpdatedEventPayload } from '../../events/catalog/epic.updated';
 import type { EpicCreatedEventPayload } from '../../events/catalog/epic.created';
-import type {
-  AssignmentIdentity,
-  DeliveryOutcome,
-  RecipientResult,
-} from '../../agent-message-delivery/dtos/delivery.types';
-import { withoutDisabledRecipients } from '../../agent-message-delivery/delivery-outcome';
+import type { AssignmentIdentity } from '../../agent-message-delivery/dtos/delivery.types';
+import {
+  classifyDeliveryErrorCode,
+  recordDeliveryOutcome,
+} from '../../agent-message-delivery/record-delivery-outcome';
 
 const UNKNOWN_STATUS = 'Unknown';
 
@@ -37,32 +36,12 @@ const LEGACY_VARIABLES = [
   'is_team_lead',
 ];
 
-const SAFE_DELIVERY_ERROR_CODES = [
-  'SESSION_NOT_RUNNING',
-  'SESSION_NOT_FOUND',
-  'SESSION_LAUNCH_FAILED',
-  'DELIVERY_FAILED',
-] as const;
-
-type SafeDeliveryErrorCode = (typeof SAFE_DELIVERY_ERROR_CODES)[number];
-
-type DeliveryHandlerDetail = {
-  readonly poolStatus: DeliveryOutcome['status'];
-  readonly recipientCount?: number;
-  readonly failedCount?: number;
-  readonly failedAgentIds?: readonly string[];
-  readonly errorCode?: SafeDeliveryErrorCode;
-};
-
-const SAFE_DELIVERY_ERROR_CODE_SET = new Set<string>(SAFE_DELIVERY_ERROR_CODES);
-const SESSION_LAUNCH_ERROR_PATTERN = /^Unable to ensure active session for agent \S+$/;
-
 @Injectable()
 export class EpicAssignmentNotifierSubscriber {
-  private readonly logger = new Logger(EpicAssignmentNotifierSubscriber.name);
+  readonly logger = new Logger(EpicAssignmentNotifierSubscriber.name);
 
   constructor(
-    private readonly eventLogService: EventLogService,
+    readonly eventLogService: EventLogService,
     private readonly settingsService: SettingsService,
     private readonly messageDelivery: AgentMessageDeliveryService,
     private readonly teamsService: TeamsService,
@@ -125,7 +104,7 @@ export class EpicAssignmentNotifierSubscriber {
         { submitKeys: ['Enter'] },
       );
 
-      await this.recordDeliveryOutcome({
+      await recordDeliveryOutcome(this, {
         eventId,
         handler,
         startedAt,
@@ -135,7 +114,7 @@ export class EpicAssignmentNotifierSubscriber {
         failureMessage: 'Failed to deliver epic assignment notification (epic.created)',
       });
     } catch (error) {
-      const errorCode = this.classifyErrorCode(error);
+      const errorCode = classifyDeliveryErrorCode(error);
       this.logger.error(
         { errorCode, eventId, epicId: payload.epicId },
         'Failed to notify agent about epic assignment (epic.created)',
@@ -211,7 +190,7 @@ export class EpicAssignmentNotifierSubscriber {
         { submitKeys: ['Enter'] },
       );
 
-      await this.recordDeliveryOutcome({
+      await recordDeliveryOutcome(this, {
         eventId,
         handler,
         startedAt,
@@ -221,7 +200,7 @@ export class EpicAssignmentNotifierSubscriber {
         failureMessage: 'Failed to deliver epic assignment notification',
       });
     } catch (error) {
-      const errorCode = this.classifyErrorCode(error);
+      const errorCode = classifyDeliveryErrorCode(error);
       this.logger.error(
         { errorCode, eventId, epicId: payload.epicId },
         'Failed to notify agent about epic assignment',
@@ -237,111 +216,6 @@ export class EpicAssignmentNotifierSubscriber {
         });
       }
     }
-  }
-
-  private async recordDeliveryOutcome(params: {
-    eventId: string | undefined;
-    handler: string;
-    startedAt: string;
-    result: DeliveryOutcome;
-    logContext: Record<string, unknown>;
-    successMessage: string;
-    failureMessage: string;
-  }): Promise<void> {
-    const result = withoutDisabledRecipients(params.result);
-    if (result.results.length === 0 && params.result.results.length > 0) {
-      this.logger.debug(params.logContext, 'Skipping notification: recipient agent is disabled');
-      return;
-    }
-    const detail = this.buildDeliveryDetail(result);
-    const endedAt = new Date().toISOString();
-    const failed = result.status === 'failed' || result.status === 'partial';
-
-    if (params.eventId) {
-      const recordParams = {
-        eventId: params.eventId,
-        handler: params.handler,
-        detail,
-        startedAt: params.startedAt,
-        endedAt,
-      };
-      if (failed) {
-        await this.eventLogService.recordHandledFail(recordParams);
-      } else {
-        await this.eventLogService.recordHandledOk(recordParams);
-      }
-    }
-
-    if (failed) {
-      this.logger.error({ ...params.logContext, ...detail }, params.failureMessage);
-      return;
-    }
-
-    this.logger.log({ ...params.logContext, poolStatus: result.status }, params.successMessage);
-  }
-
-  private buildDeliveryDetail(result: DeliveryOutcome): DeliveryHandlerDetail {
-    if (result.status !== 'failed' && result.status !== 'partial') {
-      return { poolStatus: result.status };
-    }
-
-    const failedResults = result.results.filter((recipient) => recipient.status === 'failed');
-    return {
-      poolStatus: result.status,
-      recipientCount: result.results.length,
-      failedCount: failedResults.length,
-      failedAgentIds: failedResults.map((recipient) => recipient.agentId),
-      errorCode: this.classifyAggregateErrorCode(failedResults),
-    };
-  }
-
-  private classifyAggregateErrorCode(results: readonly RecipientResult[]): SafeDeliveryErrorCode {
-    const codes = new Set(results.map((recipient) => this.classifyErrorCode(recipient.error)));
-    if (codes.size === 1) {
-      return codes.values().next().value as SafeDeliveryErrorCode;
-    }
-    return 'DELIVERY_FAILED';
-  }
-
-  private classifyErrorCode(error: unknown): SafeDeliveryErrorCode {
-    const message = this.errorMessage(error);
-    if (message && SAFE_DELIVERY_ERROR_CODE_SET.has(message)) {
-      return message as SafeDeliveryErrorCode;
-    }
-
-    if (message && SESSION_LAUNCH_ERROR_PATTERN.test(message)) {
-      return 'SESSION_LAUNCH_FAILED';
-    }
-
-    const code = this.errorCode(error);
-    if (code && SAFE_DELIVERY_ERROR_CODE_SET.has(code)) {
-      return code as SafeDeliveryErrorCode;
-    }
-
-    return 'DELIVERY_FAILED';
-  }
-
-  private errorMessage(error: unknown): string | undefined {
-    if (typeof error === 'string') {
-      return error;
-    }
-    if (error instanceof Error) {
-      return error.message;
-    }
-    if (error && typeof error === 'object' && 'message' in error) {
-      const message = (error as { message?: unknown }).message;
-      return typeof message === 'string' ? message : undefined;
-    }
-    return undefined;
-  }
-
-  private errorCode(error: unknown): string | undefined {
-    if (!error || typeof error !== 'object' || !('code' in error)) {
-      return undefined;
-    }
-
-    const code = (error as { code?: unknown }).code;
-    return typeof code === 'string' ? code : undefined;
   }
 
   private async resolveNames(

@@ -1,3 +1,4 @@
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { Test } from '@nestjs/testing';
 import { ValidationError } from '../../../common/errors/error-types';
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
@@ -21,17 +22,20 @@ const reply = (turnId: string, text = 'Done') => ({ turnId, completedAt, text })
 describe('AgentReportStore', () => {
   let owners: Map<string, AgentReportOwner>;
   let store: AgentReportStore;
+  let journal: ProjectChangeJournal;
 
   async function createStore(): Promise<AgentReportStore> {
     const module = await Test.createTestingModule({
       providers: [
         AgentReportStore,
+        ProjectChangeJournal,
         {
           provide: SessionRowStore,
           useValue: { getAgentReportOwner: (id: string) => owners.get(id) ?? null },
         },
       ],
     }).compile();
+    journal = module.get(ProjectChangeJournal);
     return module.get(AgentReportStore);
   }
 
@@ -85,6 +89,24 @@ describe('AgentReportStore', () => {
     owners.set('s', { ...main, transcriptPath: '/replacement' });
     expect(store.capture(main, reply('two'))).toBeNull();
     expect(store.get('p', 's', reportId)?.text).toBe('Done');
+  });
+
+  it('journals each new reply once, without its text', () => {
+    const { generation } = journal.readAfter('p', null, 0);
+    const reportId = store.capture(track, reply('one', 'Private reply'))!;
+    store.capture(track, reply('one', 'Private retry'));
+    const { entries } = journal.readAfter('p', generation, 0);
+    expect(entries).toEqual([
+      {
+        seq: 1,
+        at: expect.any(Number),
+        kind: 'report',
+        code: 'captured',
+        ref: reportId,
+        trackId: 'track',
+        related: { agentId: 'b', sessionId: 't', turnId: 'one' },
+      },
+    ]);
   });
 
   it('keeps project pages and cursor positions independent', () => {

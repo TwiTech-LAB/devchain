@@ -56,7 +56,10 @@ describe('EpicAssignmentNotifierSubscriber', () => {
         .fn()
         .mockReturnValue('[Epic Assignment]\n{epic_title} -> {agent_name}'),
     };
-    deliverMock = jest.fn().mockResolvedValue({ status: 'queued', results: [] });
+    deliverMock = jest.fn().mockResolvedValue({
+      status: 'queued',
+      results: [{ agentId: 'recipient', status: 'queued' }],
+    });
     messageDelivery = { deliver: deliverMock } as unknown as AgentMessageDeliveryService;
     getRecipientContextMock = jest
       .fn()

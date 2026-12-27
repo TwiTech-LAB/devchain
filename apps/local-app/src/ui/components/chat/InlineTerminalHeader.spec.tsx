@@ -249,6 +249,42 @@ describe('InlineTerminalHeader', () => {
     expect(renameSession).toHaveBeenCalledWith(SESSION_ID, 'proj-1', 'New', expect.anything());
   });
 
+  it('restores only its own name when a rename fails', async () => {
+    let refuse!: () => void;
+    jest.mocked(renameSession).mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          refuse = () => reject(new Error('Rename refused'));
+        }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const listKey = ['active-sessions', 'proj-1'];
+    qc.setQueryData(listKey, [{ id: SESSION_ID, name: 'Old' }]);
+    render(
+      <QueryClientProvider client={qc}>
+        <InlineTerminalHeader
+          {...defaultProps}
+          sessionId={SESSION_ID}
+          sessionName="Old"
+          projectId="proj-1"
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Rename session/i }));
+    const input = screen.getByRole('textbox', { name: /Session name/i });
+    fireEvent.change(input, { target: { value: 'New' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(qc.getQueryData(listKey)).toEqual([{ id: SESSION_ID, name: 'New' }]);
+
+    // A launch adds its session while the rename waits for the server.
+    const launched = { id: 'launched', name: null };
+    qc.setQueryData(listKey, [launched, { id: SESSION_ID, name: 'New' }]);
+    await act(async () => refuse());
+
+    expect(qc.getQueryData(listKey)).toEqual([launched, { id: SESSION_ID, name: 'Old' }]);
+  });
+
   it('exits edit mode on Escape', () => {
     renderWithQueryClient(
       <InlineTerminalHeader

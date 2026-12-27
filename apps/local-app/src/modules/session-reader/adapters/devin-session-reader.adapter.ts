@@ -17,7 +17,7 @@ import type { UnifiedSession } from '../dtos/unified-session.types';
 import { parseDevinAtif, extractAtifSessionId } from '../parsers/devin-atif.parser';
 import { PRICING_SERVICE, type PricingServiceInterface } from '../services/pricing.interface';
 import { PROVIDER_TRANSCRIPT_SOURCE_KINDS } from '../services/transcript-path-validator.service';
-import { mapDevinModelToPricing } from '../readers/devin-model-pricing';
+import { resolveDevinPricingKey } from '../readers/devin-model-pricing';
 import {
   DEVIN_TRANSCRIPTS_ROOT,
   devinTranscriptPath,
@@ -133,7 +133,7 @@ export class DevinSessionReaderAdapter implements SessionReaderAdapter, OnModule
 
   calculateCost(entries: unknown[], model: string): number {
     let totalCost = 0;
-    const pricingKey = mapDevinModelToPricing(model) ?? model;
+    const pricingKey = resolveDevinPricingKey(model, this.pricingService) ?? model;
     for (const entry of entries) {
       const msg = entry as { usage?: TokenUsage };
       if (msg.usage) {

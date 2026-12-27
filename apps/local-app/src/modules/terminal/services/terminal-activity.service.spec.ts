@@ -2,7 +2,9 @@ import { SessionRowStore } from '../../storage/sessions/session-row.store';
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import Database from 'better-sqlite3';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import {
+  MAX_CACHED_SCOPES,
   POST_STOP_OUTPUT_GRACE_MS,
   TerminalActivityService,
   TURN_FALLBACK_IDLE_MS,
@@ -41,7 +43,11 @@ describe('TerminalActivityService', () => {
   let mockEventEmitter: { emit: jest.Mock };
   let mockSettings: { getActivityIdleTimeoutMs: jest.Mock };
   let mockRegistry: { get: jest.Mock };
-  let mockPending: { hasPendingQuestion: jest.Mock; clearBySession: jest.Mock };
+  let journal: ProjectChangeJournal;
+  let mockPending: {
+    hasPendingQuestion: jest.Mock;
+    endMainTurn: jest.Mock;
+  };
 
   async function createService(): Promise<TerminalActivityService> {
     const module: TestingModule = await Test.createTestingModule({
@@ -53,6 +59,7 @@ describe('TerminalActivityService', () => {
         { provide: SettingsService, useValue: mockSettings },
         { provide: TerminalSessionRegistry, useValue: mockRegistry },
         { provide: PendingAskUserQuestionService, useValue: mockPending },
+        { provide: ProjectChangeJournal, useValue: journal },
       ],
     }).compile();
     return module.get<TerminalActivityService>(TerminalActivityService);
@@ -67,14 +74,18 @@ describe('TerminalActivityService', () => {
       busy_since TEXT,
       last_activity_at TEXT,
       updated_at TEXT,
-      provider_name_at_launch TEXT
-    )`);
+      provider_name_at_launch TEXT,
+      agent_id TEXT
+    );
+    CREATE TABLE agents (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, track_id TEXT);
+    INSERT INTO agents VALUES ('coder', 'project', 'track')`);
+    journal = new ProjectChangeJournal();
     mockEventEmitter = { emit: jest.fn() };
     mockSettings = { getActivityIdleTimeoutMs: jest.fn().mockReturnValue(30000) };
     mockRegistry = { get: jest.fn() };
     mockPending = {
       hasPendingQuestion: jest.fn().mockReturnValue(false),
-      clearBySession: jest.fn(),
+      endMainTurn: jest.fn(),
     };
     service = await createService();
   });
@@ -94,8 +105,8 @@ describe('TerminalActivityService', () => {
     status = 'running',
   ): void {
     db.prepare(
-      `INSERT INTO sessions (id, status, activity_state, provider_name_at_launch)
-       VALUES (?, ?, ?, ?)`,
+      `INSERT INTO sessions (id, status, activity_state, provider_name_at_launch, agent_id)
+       VALUES (?, ?, ?, ?, 'coder')`,
     ).run(id, status, activityState, provider);
   }
 
@@ -314,6 +325,62 @@ describe('TerminalActivityService', () => {
       expect(row('c1').activity_state).toBe('busy');
     });
 
+    // A controlled clock distinguishes first observation from the latest Stop across lifetimes.
+    it('forgets finished shells and resets observations on service restart or session cleanup', async () => {
+      const stop = (id?: string) =>
+        service.handleTurnHook({
+          sessionId: 'c1',
+          providerName: 'claude',
+          kind: 'stopped',
+          firedAtMs: Date.now(),
+          backgroundTasks: id ? [{ id, type: 'shell' }] : [],
+        });
+      const now = () => new Date().toISOString();
+      stop('one');
+      expect(service.getBackground('c1')).toEqual({
+        subagents: 0,
+        shells: 1,
+        other: 0,
+        oldestSince: now(),
+        observedAt: now(),
+      });
+      jest.advanceTimersByTime(100);
+      stop();
+      expect(service.getBackground('c1')?.oldestSince).toBeNull();
+      jest.advanceTimersByTime(100);
+      stop('two');
+      expect(service.getBackground('c1')?.oldestSince).toBe(now());
+      service.onModuleDestroy();
+      service = await createService();
+      service.onApplicationBootstrap();
+      expect(service.getBackground('c1')).toBeUndefined();
+      jest.advanceTimersByTime(100);
+      stop('two');
+      expect(service.getBackground('c1')?.oldestSince).toBe(now());
+      service.clearSession('c1');
+      expect(service.getBackground('c1')).toBeUndefined();
+      jest.advanceTimersByTime(100);
+      stop('two');
+      expect(service.getBackground('c1')?.oldestSince).toBe(now());
+    });
+
+    it('drops the old observation on a transcript-only open even when its Stop is lost', () => {
+      service.handleTurnHook({
+        sessionId: 'c1',
+        providerName: 'claude',
+        kind: 'stopped',
+        firedAtMs: Date.now(),
+        backgroundTasks: [{ id: 'one', type: 'subagent' }],
+      });
+      expect(service.getBackground('c1')?.subagents).toBe(1);
+      jest.advanceTimersByTime(100);
+      transcript('c1', { open: true, atMs: Date.now() });
+      expect(service.getBackground('c1')).toBeUndefined();
+      transcript('c1', { open: false, atMs: Date.now() });
+      expect(service.getBackground('c1')).toBeUndefined();
+      expect(transitions('c1')).toEqual(['busy', 'idle']);
+    });
+
     it('ignores a Stop that fired before the latest prompt', () => {
       const staleStop = Date.now();
       jest.advanceTimersByTime(1_000);
@@ -323,7 +390,9 @@ describe('TerminalActivityService', () => {
         providerName: 'claude',
         kind: 'stopped',
         firedAtMs: staleStop,
+        backgroundTasks: [{ id: 'stale', type: 'shell' }],
       });
+      expect(service.getBackground('c1')).toBeUndefined();
       expect(row('c1').activity_state).toBe('busy');
     });
 
@@ -411,7 +480,7 @@ describe('TerminalActivityService', () => {
       let clock: number;
 
       /** Records a question the way the AskUserQuestion PreToolUse hook does. */
-      const ask = (toolUseId = 'tu-1') =>
+      const ask = (toolUseId = 'tu-1', agoMs = 0) =>
         store.set({
           projectId: 'p1',
           agentId: 'a1',
@@ -419,11 +488,15 @@ describe('TerminalActivityService', () => {
           claudeSessionId: 'cs1',
           toolUseId,
           questions: [],
+          firedAtMs: Date.now() - agoMs,
           now: clock,
         });
 
       beforeEach(async () => {
-        store = new PendingAskUserQuestionService();
+        const scope = { agentId: 'coder', projectId: 'project', trackId: 'track' };
+        store = new PendingAskUserQuestionService({
+          getSessionProjectScope: (sessionId) => ({ ...scope, sessionId }),
+        } as SessionRowStore);
         service.onModuleDestroy();
         mockPending = store as unknown as typeof mockPending;
         service = await createService();
@@ -450,7 +523,7 @@ describe('TerminalActivityService', () => {
         jest.advanceTimersByTime(45 * 60 * 1000);
         expect(transitions(SESSION)).toEqual(['busy']);
 
-        store.clearByToolUseId(SESSION, 'tu-1');
+        store.clearByToolUseId(SESSION, 'tu-1', 'answered');
         jest.advanceTimersByTime(TURN_FALLBACK_IDLE_MS);
 
         expect(transitions(SESSION)).toEqual(['busy', 'idle']);
@@ -476,10 +549,144 @@ describe('TerminalActivityService', () => {
       it('clears the entry when the transcript shows the turn ended', () => {
         hook(SESSION, 'prompt-submitted');
         ask();
-        transcript(SESSION, { open: false, atMs: Date.now() + 1_000 });
+        jest.advanceTimersByTime(1_000);
+        transcript(SESSION, { open: false, atMs: Date.now() });
 
         expect(store.hasPendingQuestion(SESSION)).toBe(false);
         expect(transitions(SESSION)).toEqual(['busy', 'idle']);
+      });
+
+      const askPermission = (subagentId: string | null, tool = 'Bash') => {
+        const { requestId } = store.requestPermission({
+          sessionId: SESSION,
+          subagent: subagentId === null ? null : { id: subagentId, type: 'Explore' },
+          tool,
+          firedAtMs: Date.now(),
+        })!;
+        store.openPermission(SESSION, requestId);
+        return requestId;
+      };
+      const openIds = () => store.getOpenEntries(SESSION).map(({ requestId }) => requestId);
+      const turnEnds: Array<[string, (atMs: number) => void]> = [
+        [
+          'the hook',
+          (firedAtMs) =>
+            service.handleTurnHook({
+              sessionId: SESSION,
+              providerName: 'claude',
+              kind: 'stopped',
+              firedAtMs,
+            }),
+        ],
+        ['the transcript', (atMs) => transcript(SESSION, { open: false, atMs })],
+      ];
+
+      it.each(turnEnds)(
+        'ends the prompts of the main agent only, at the turn end of %s',
+        (_name, end) => {
+          hook(SESSION, 'prompt-submitted');
+          const sub = askPermission('sub');
+          ask();
+          jest.advanceTimersByTime(1_000);
+          askPermission(null);
+          expect(openIds()).toHaveLength(3);
+          jest.advanceTimersByTime(1_000);
+          end(Date.now());
+          expect(openIds()).toEqual([sub]);
+        },
+      );
+
+      // The turn ended at 400 ms, and the user sent the next prompt at 550 ms.
+      describe.each(turnEnds)('a late turn end of %s', (_name, end) => {
+        it.each([400, 650, 1500])(
+          'leaves only the request of the next turn: at %i ms',
+          (arrival) => {
+            const start = Date.now();
+            const at = (ms: number, run: () => unknown) => {
+              jest.advanceTimersByTime(start + ms - Date.now());
+              run();
+            };
+            const steps: Array<[number, () => unknown]> = [
+              [0, () => askPermission(null, 'Bash')],
+              [550, () => hook(SESSION, 'prompt-submitted')],
+              [1400, () => askPermission(null, 'Read')],
+              [arrival, () => end(start + 400)],
+            ];
+            hook(SESSION, 'prompt-submitted');
+            for (const [ms, run] of steps.sort(([a], [b]) => a - b)) at(ms, run);
+            // A request that DevChain had counted for the old prompt is a candidate again.
+            for (const { requestId } of store.listPermissionRequests(SESSION))
+              store.openPermission(SESSION, requestId);
+            expect(store.getOpenPermissions(SESSION)).toMatchObject([
+              { tool: 'Read', requests: 1, createdAt: start + 1400 },
+            ]);
+          },
+        );
+      });
+
+      it.each(turnEnds)('keeps a question when an older end of %s comes again', (_name, end) => {
+        hook(SESSION, 'prompt-submitted');
+        jest.advanceTimersByTime(500);
+        const stoppedAt = Date.now();
+        hook(SESSION, 'stopped');
+        jest.advanceTimersByTime(300);
+        ask();
+        const ids = openIds();
+        jest.advanceTimersByTime(250);
+        end(stoppedAt);
+        expect(ids).toHaveLength(1);
+        expect(openIds()).toEqual(ids);
+      });
+
+      it.each(turnEnds)(
+        'refuses the hook of a question from before the end of %s',
+        (_name, end) => {
+          hook(SESSION, 'prompt-submitted');
+          jest.advanceTimersByTime(500);
+          end(Date.now());
+          jest.advanceTimersByTime(100);
+          expect(ask('late', 200)).toBeUndefined();
+          expect(openIds()).toEqual([]);
+        },
+      );
+
+      it.each([
+        ['closes an older question', 0, 0],
+        ['keeps a newer question', 2_000, 1],
+      ])('%s with a transcript end that it reads 15 s late', (_name, askedAfter, left) => {
+        const start = Date.now();
+        jest.advanceTimersByTime(askedAfter);
+        ask();
+        jest.advanceTimersByTime(16_000 - askedAfter);
+        transcript(SESSION, { open: false, atMs: start + 1_000 });
+        expect(openIds()).toHaveLength(left);
+      });
+
+      it('closes nothing with a transcript end without a time, and still becomes idle', () => {
+        hook(SESSION, 'prompt-submitted');
+        ask();
+        const ids = openIds();
+        jest.advanceTimersByTime(1_000);
+        transcript(SESSION, { open: false, atMs: null });
+        expect(openIds()).toEqual(ids);
+        expect(transitions(SESSION)).toEqual(['busy', 'idle']);
+      });
+
+      it.each(turnEnds)('gives the store the time of the evidence of %s', (_name, end) => {
+        const stoppedAt = Date.now();
+        jest.advanceTimersByTime(1_000);
+        const newer = askPermission(null);
+        jest.advanceTimersByTime(1_000);
+        end(stoppedAt);
+        expect(openIds()).toEqual([newer]);
+      });
+
+      it('ends no permission prompt with the fallback', () => {
+        hook(SESSION, 'prompt-submitted');
+        const ids = [askPermission(null), askPermission('sub')];
+        jest.advanceTimersByTime(TURN_FALLBACK_IDLE_MS);
+        expect(transitions(SESSION)).toEqual(['busy', 'idle']);
+        expect(openIds()).toEqual(ids);
       });
 
       it('keeps the question when an earlier turn end arrives late', () => {
@@ -542,6 +749,69 @@ describe('TerminalActivityService', () => {
     });
   });
 
+  describe('project changes', () => {
+    const edges = () => {
+      const { generation } = journal.readAfter('project', null, 0);
+      return journal
+        .readAfter('project', generation, 0)
+        .entries.map(({ seq: _seq, at: _at, ...entry }) => entry);
+    };
+    const edge = (code: string, sessionId = 's1', extra: object = {}) => ({
+      kind: 'activity',
+      code,
+      ref: 'coder',
+      trackId: 'track',
+      related: { sessionId },
+      ...extra,
+    });
+
+    beforeEach(() => jest.useFakeTimers());
+
+    it('records the two edges around 1,000 busy observations and none of them', () => {
+      addSession('s1', 'opencode', 'busy');
+      const scope = jest.spyOn(SessionRowStore.prototype, 'getSessionProjectScope');
+      const output = watchOutput('s1');
+      for (let i = 0; i < 1_000; i++) output(`line ${i}`);
+      expect(edges()).toEqual([]);
+      expect(scope).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(30_000);
+      output();
+      expect(edges()).toEqual([edge('idle'), edge('busy')]);
+      expect(scope).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['the fallback', { details: { fallback: true } }],
+      ['a turn hook', {}],
+      ['the transcript', {}],
+    ])('records an idle that %s caused', (cause, extra) => {
+      addSession('s1', 'claude');
+      hook('s1', 'prompt-submitted');
+      if (cause === 'the fallback') jest.advanceTimersByTime(TURN_FALLBACK_IDLE_MS);
+      if (cause === 'a turn hook') hook('s1', 'stopped');
+      if (cause === 'the transcript') transcript('s1', { open: false, atMs: Date.now() + 1 });
+      expect(edges()).toEqual([edge('busy'), edge('idle', 's1', extra)]);
+    });
+
+    it('records nothing when a session that is not busy ends a turn', () => {
+      addSession('s1', 'claude', 'idle');
+      hook('s1', 'stopped');
+      expect(edges()).toEqual([]);
+    });
+
+    it('records the edges of a session whose cached scope was dropped', () => {
+      const sessions = Array.from({ length: MAX_CACHED_SCOPES + 1 }, (_, i) => `s${i}`);
+      for (const id of sessions) {
+        addSession(id, 'claude');
+        hook(id, 'prompt-submitted');
+      }
+      jest.advanceTimersByTime(1);
+      hook('s0', 'stopped');
+      expect(edges().at(-1)).toEqual(edge('idle', 's0'));
+    });
+  });
+
   describe('restart', () => {
     beforeEach(() => {
       jest.useFakeTimers();
@@ -552,6 +822,32 @@ describe('TerminalActivityService', () => {
       service.onApplicationBootstrap();
       jest.advanceTimersByTime(30_000);
       expect(transitions('s1')).toEqual(['idle']);
+    });
+
+    // The end of a stream clears the timers, but the row stays busy.
+    it.each([
+      ['opencode', 30_000],
+      ['claude', TURN_FALLBACK_IDLE_MS],
+    ])('gives a stored busy of %s a deadline when its stream starts again', (provider, wait) => {
+      addSession('s1', provider);
+      watchOutput('s1')();
+      service.clearSession('s1');
+      watchOutput('s1');
+
+      jest.advanceTimersByTime(wait - 1);
+      expect(transitions('s1')).toEqual(['busy']);
+      jest.advanceTimersByTime(1);
+      expect(transitions('s1')).toEqual(['busy', 'idle']);
+      expect(row('s1').activity_state).toBe('idle');
+    });
+
+    it('keeps the deadline of a held session when its stream is watched again', () => {
+      addSession('s1');
+      watchOutput('s1')();
+      jest.advanceTimersByTime(20_000);
+      watchOutput('s1');
+      jest.advanceTimersByTime(10_000);
+      expect(transitions('s1')).toEqual(['busy', 'idle']);
     });
 
     it.each([

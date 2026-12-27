@@ -92,6 +92,7 @@ describe('ActivityDialog', () => {
         kind: 'disconnect_all',
         projectId: null,
         state,
+        cancellable: true,
         details: { projects: [{ projectId: 'p1', operationId: 'child' }] },
       });
       const child = operation({

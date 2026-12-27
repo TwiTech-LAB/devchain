@@ -73,26 +73,29 @@ describe('SessionRowStore transcript operations', () => {
     expect(store.getTranscriptMetadata('missing')).toBeUndefined();
   });
 
-  it.each([true, false])('keeps hook binding one synchronous statement (existing=%s)', (exists) => {
-    seed('untouched', '/tmp/untouched', 'other-id');
-    if (exists) seed('session', '/tmp/previous', 'previous-id');
-    const untouched = read('untouched');
-    const exec = jest.spyOn(sqlite, 'exec');
-    const changes = store.bindTranscriptFromHook(input);
-    expect(changes).toBe(exists ? 1 : 0);
-    expect(read()).toStrictEqual(
-      exists
-        ? {
-            transcript_path: TRANSCRIPT_PATH,
-            provider_session_id: 'native-id',
-            updated_at: UPDATED_AT,
-          }
-        : undefined,
-    );
-    expect(read('untouched')).toStrictEqual(untouched);
-    expect(exec).not.toHaveBeenCalled();
-    exec.mockRestore();
-  });
+  it.each([true, false])(
+    'commits hook binding in one synchronous transaction (existing=%s)',
+    (exists) => {
+      seed('untouched', '/tmp/untouched', 'other-id');
+      if (exists) seed('session', '/tmp/previous', 'previous-id');
+      const untouched = read('untouched');
+      const exec = jest.spyOn(sqlite, 'exec');
+      const changes = store.bindTranscriptFromHook(input);
+      expect(changes).toBe(exists ? 1 : 0);
+      expect(read()).toStrictEqual(
+        exists
+          ? {
+              transcript_path: TRANSCRIPT_PATH,
+              provider_session_id: 'native-id',
+              updated_at: UPDATED_AT,
+            }
+          : undefined,
+      );
+      expect(read('untouched')).toStrictEqual(untouched);
+      expect(exec.mock.calls).toEqual([['BEGIN IMMEDIATE'], ['COMMIT']]);
+      exec.mockRestore();
+    },
+  );
 
   it.each(['native-id', null])(
     'binds a new path with provider id %s',

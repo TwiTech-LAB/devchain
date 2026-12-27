@@ -13,6 +13,7 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { ValidationError } from '../../../common/errors/error-types';
 import { ApiContract } from '../../../common/http/api-contract';
 import {
   ListResult,
@@ -20,14 +21,14 @@ import {
   type SubEpicStatusCounts,
 } from '../../storage/interfaces/storage.interface';
 import {
-  CreateEpic,
-  UpdateEpic,
-  Epic,
+  EPIC_KINDS,
+  type Epic,
   INTEGRATION_PROVIDER_IDS,
+  UPDATABLE_EPIC_KINDS,
 } from '../../storage/models/domain.models';
 import { z } from 'zod';
 import { createLogger } from '../../../common/logging/logger';
-import { EpicsService } from '../services/epics.service';
+import { EpicsService, type EpicRead } from '../services/epics.service';
 import { SkillsRequiredInputSchema } from '../../skills/dtos/skill.dto';
 import { IntegrationAdmissionGuard } from '../../../common/guards/integration-admission.guard';
 import { normalizeExternalTaskSourceUrl } from '../../external-integrations/models/external-task-source';
@@ -54,12 +55,26 @@ const SubEpicCountsBatchSchema = z.object({
     .refine((ids) => new Set(ids).size === ids.length, 'Parent IDs must be unique'),
 });
 
+const EpicUuidSchema = z.string().uuid();
+const EpicRelationTypeSchema = z.enum(['related', 'blocks', 'blocked_by']);
+
+const DeleteEpicQuerySchema = z.object({
+  expectedParentId: EpicUuidSchema.optional().describe(
+    'Delete only while the epic is a child of this parent. Otherwise the answer is 409.',
+  ),
+});
+
 const CreateEpicSchema = z.object({
+  kind: z.enum(EPIC_KINDS).optional(),
+  relation: z
+    .object({ relatedEpicId: EpicUuidSchema, relation: EpicRelationTypeSchema })
+    .strict()
+    .optional(),
   projectId: z.string(),
   trackId: z.string().uuid().optional(),
   title: z.string().min(1),
   description: z.string().nullable().optional(),
-  statusId: z.string(),
+  statusId: z.string().optional(),
   data: z.record(z.unknown()).nullable().optional(),
   skillsRequired: SkillsRequiredInputSchema.nullable().optional(),
   tags: z.array(z.string()).optional(),
@@ -68,6 +83,7 @@ const CreateEpicSchema = z.object({
 });
 
 const UpdateEpicSchema = z.object({
+  kind: z.enum(UPDATABLE_EPIC_KINDS).optional(),
   title: z.string().min(1).optional(),
   description: z.string().nullable().optional(),
   statusId: z.string().optional(),
@@ -75,6 +91,8 @@ const UpdateEpicSchema = z.object({
   skillsRequired: SkillsRequiredInputSchema.nullable().optional(),
   tags: z.array(z.string()).optional(),
   parentId: z.string().nullable().optional(),
+  // Promotes before the kind is validated, in the same versioned write.
+  clearParent: z.boolean().optional(),
   agentId: z.string().nullable().optional(),
   version: z.number().optional(),
 });
@@ -110,10 +128,9 @@ const BulkUpdateSchema = z.union([
 export type BulkUpdateEpicsPayload = z.infer<typeof BulkUpdateSchema>;
 
 const ExternalProviderSchema = z.enum(INTEGRATION_PROVIDER_IDS);
-const EpicUuidSchema = z.string().uuid();
 const SetEpicRelationSchema = z
   .object({
-    type: z.enum(['related', 'blocks', 'blocked_by']),
+    type: EpicRelationTypeSchema,
     confirmation: RelationConfirmationSchema.optional(),
   })
   .strict();
@@ -207,6 +224,10 @@ export class EpicsController {
       type: z.string().optional(),
       q: z.string().optional(),
       track: TrackQuerySchema,
+      parentOnly: z
+        .enum(['true', 'false'])
+        .describe('With projectId: true leaves out sub-epics.')
+        .optional(),
     }),
   })
   async listEpics(
@@ -218,7 +239,8 @@ export class EpicsController {
     @Query('type') type?: string,
     @Query('q') q?: string,
     @Query('track') track?: string,
-  ): Promise<ListResult<Epic>> {
+    @Query('parentOnly') parentOnly?: string,
+  ): Promise<ListResult<EpicRead>> {
     const trackFilter = track === undefined ? {} : { trackScope: trackScopeFromQuery(track) };
     logger.info({ projectId, statusId, parentId, limit, offset, type, q }, 'GET /api/epics');
 
@@ -248,7 +270,7 @@ export class EpicsController {
     return this.epicsService.listEpics({
       projectId,
       type: listType,
-      options: { ...options, ...trackFilter },
+      options: { ...options, ...trackFilter, ...(parentOnly === 'true' && { parentOnly: true }) },
     });
   }
 
@@ -408,7 +430,7 @@ export class EpicsController {
     effect: 'read',
     routing: 'project',
   })
-  async getEpic(@Param('id') id: string): Promise<Epic> {
+  async getEpic(@Param('id') id: string): Promise<EpicRead> {
     logger.info({ id }, 'GET /api/epics/:id');
     return this.epicsService.getEpicById(id);
   }
@@ -417,26 +439,16 @@ export class EpicsController {
   @ApiContract({
     id: 'epics.create',
     summary: 'Create an epic in a project.',
+    description:
+      'Only root epics accept kind. A remediation requires a related link to a phase or general epic or one of its tasks.',
     effect: 'write',
     routing: 'project',
     body: CreateEpicSchema,
   })
   async createEpic(@Body() body: unknown): Promise<Epic> {
     logger.info('POST /api/epics');
-    const parsed = CreateEpicSchema.parse(body);
-    const data: CreateEpic = {
-      projectId: parsed.projectId,
-      ...(parsed.trackId === undefined ? {} : { trackId: parsed.trackId }),
-      title: parsed.title,
-      description: parsed.description ?? null,
-      statusId: parsed.statusId,
-      data: parsed.data ?? null,
-      skillsRequired: parsed.skillsRequired ?? null,
-      tags: parsed.tags ?? [],
-      parentId: parsed.parentId ?? null,
-      agentId: parsed.agentId ?? null,
-    };
-    return this.epicsService.createEpic(data);
+    const { projectId, ...input } = CreateEpicSchema.parse(body);
+    return this.epicsService.createEpicForProject(projectId, input);
   }
 
   @Post('import-external-task')
@@ -543,15 +555,23 @@ export class EpicsController {
   @ApiContract({
     id: 'epics.update',
     summary: 'Update an epic with optional version checking.',
+    description:
+      'A root epic can change between phase, backlog and general. Remediation kind is fixed at creation.',
     effect: 'write',
     routing: 'project',
     body: UpdateEpicSchema,
   })
   async updateEpic(@Param('id') id: string, @Body() body: unknown): Promise<Epic> {
     logger.info({ id }, 'PUT /api/epics/:id');
-    const { version = 1, ...rest } = UpdateEpicSchema.parse(body);
-    const data = rest as UpdateEpic;
-    return this.epicsService.updateEpic(id, data, version);
+    const { version = 1, clearParent, ...rest } = UpdateEpicSchema.parse(body);
+    if (clearParent && typeof rest.parentId === 'string') {
+      throw new ValidationError('Specify either parentId or clearParent.');
+    }
+    return this.epicsService.updateEpic(
+      id,
+      clearParent ? { ...rest, parentId: null } : rest,
+      version,
+    );
   }
 
   @Delete(':id')
@@ -560,10 +580,12 @@ export class EpicsController {
     summary: 'Delete an epic and its descendants.',
     effect: 'destructive',
     routing: 'project',
+    query: DeleteEpicQuerySchema,
   })
-  async deleteEpic(@Param('id') id: string): Promise<void> {
+  async deleteEpic(@Param('id') id: string, @Query() query?: unknown): Promise<void> {
     logger.info({ id }, 'DELETE /api/epics/:id');
-    await this.epicsService.deleteEpic(id);
+    const { expectedParentId } = DeleteEpicQuerySchema.parse(query ?? {});
+    await this.epicsService.deleteEpic(id, undefined, expectedParentId);
   }
 
   /**

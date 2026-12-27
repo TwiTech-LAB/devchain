@@ -10,6 +10,7 @@ import { mockReplaceStorage } from '../testing/mock-replace-storage';
 import { importProjectWithHelper } from './project-import';
 import { preserveImportedEnv } from './profile-mapping.helpers';
 import { createMockSessionPlanCounts } from '../../../../test/factories';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 jest.mock('../../../common/logging/logger', () => ({
   createLogger: () => ({ info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() }),
@@ -163,10 +164,12 @@ describe('importProjectWithHelper', () => {
         createWatcherInTransaction: jest.fn(),
         deleteWatcherInTransaction: jest.fn(),
       },
+      journal: new ProjectChangeJournal(),
       teamsService: {
         listTeamsSync: jest.fn().mockReturnValue({ items: [] }),
         getTeamSync: jest.fn().mockReturnValue(null),
-        deleteTeamsByProjectInTransaction: jest.fn(),
+        deleteTeamsByIdsInTransaction: jest.fn(),
+        replaceTeamProfileLinksInTransaction: jest.fn(),
         createTeamInTransaction: jest.fn(),
         applyPresetTeamSelectionsInTransaction: jest.fn(),
         listTeams: jest.fn().mockReturnValue({ items: [] }),

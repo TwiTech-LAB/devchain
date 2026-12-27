@@ -1,11 +1,12 @@
 import { useCallback, useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAppSocket } from './useAppSocket';
+import { reviewQueryKeys } from '@/ui/lib/reviews';
 import type { WsEnvelope } from '@/ui/lib/socket';
 
 /**
  * Subscribe to real-time review updates via WebSocket.
- * Invalidates React Query caches when review events occur.
+ * Invalidates React Query caches when review events occur and after a reconnect.
  *
  * @param reviewId - The review ID to subscribe to
  * @param projectId - The project ID for project-level subscriptions
@@ -54,17 +55,30 @@ export function useReviewSubscription(reviewId: string | null, projectId: string
         } else if (type === 'review.updated') {
           // Update review in list
           queryClient.invalidateQueries({ queryKey: ['reviews', projectId] });
+          queryClient.invalidateQueries({ queryKey: reviewQueryKeys.activeOfProject(projectId) });
         }
       }
     },
     [queryClient, reviewId, projectId],
   );
 
+  // The server does not repeat events that were sent while the socket was down.
+  const handleConnect = useCallback(() => {
+    if (reviewId) {
+      queryClient.invalidateQueries({ queryKey: ['review', reviewId] });
+      queryClient.invalidateQueries({ queryKey: ['review-comments', reviewId] });
+    }
+    if (projectId) {
+      queryClient.invalidateQueries({ queryKey: reviewQueryKeys.activeOfProject(projectId) });
+    }
+  }, [queryClient, reviewId, projectId]);
+
   const handlers = useMemo(
     () => ({
       message: handleMessage,
+      connect: handleConnect,
     }),
-    [handleMessage],
+    [handleMessage, handleConnect],
   );
 
   useAppSocket(handlers, [reviewId, projectId]);

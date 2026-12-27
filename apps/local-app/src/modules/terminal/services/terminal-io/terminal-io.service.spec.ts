@@ -525,42 +525,75 @@ describe('TerminalIOService', () => {
     });
   });
 
-  describe('sessionExists', () => {
-    it('returns true when has-session succeeds', async () => {
-      fake.enqueueResponse({ type: 'success' });
-
-      const exists = await svc.sessionExists({ name: 'my-session' });
-
-      expect(exists).toBe(true);
-      expect(fake.calls[0].argv).toEqual(['tmux', 'has-session', '-t', '=my-session']);
-    });
-
-    it('returns false when has-session fails', async () => {
-      fake.enqueueResponse({ type: 'failure' });
-
-      const exists = await svc.sessionExists({ name: 'gone' });
-      expect(exists).toBe(false);
-    });
-
-    // Only the fallback response can distinguish a lost CLI from an absent tmux session.
-    it.each([
+  describe('checkSession', () => {
+    const failedReply = {
+      success: false,
+      exitCode: 1,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      truncated: false,
+    };
+    // Only the response can distinguish a lost CLI from an absent tmux session.
+    const unclearReplies = [
       { reason: 'failed spawn', exitCode: null, stderr: '' },
       { reason: 'interrupted child', exitCode: null, stderr: "can't find session: exact-name" },
       { reason: 'timed out', timedOut: true, stderr: "can't find session: exact-name" },
       { reason: 'truncated', truncated: true, stderr: "can't find session: exact-name" },
       { reason: 'wrong target', stderr: "can't find session: another-name" },
       { reason: 'access denied', stderr: 'permission denied on /private/path' },
-    ])(
+    ];
+
+    it('returns alive when has-session succeeds, within a time limit', async () => {
+      const run = jest.spyOn(fake, 'run');
+
+      await expect(svc.checkSession({ name: 'my-session' })).resolves.toBe('alive');
+
+      expect(run).toHaveBeenCalledWith(
+        expect.objectContaining({
+          argv: ['tmux', 'has-session', '-t', '=my-session'],
+          timeout: 5000,
+        }),
+      );
+    });
+
+    it.each([
+      "can't find session: exact-name",
+      'no server running on /tmp/tmux-1000/default',
+      'error connecting to /tmp/tmux-1000/default (No such file or directory)',
+      'no current target',
+    ])('returns gone when tmux answers: %s', async (stderr) => {
+      fake.enqueueResponse({ type: 'failure', stderr: stderr + '\n' });
+      await expect(svc.checkSession({ name: 'exact-name' })).resolves.toBe('gone');
+    });
+
+    it.each([
+      ...unclearReplies,
+      { reason: 'truncated success', success: true, exitCode: 0, truncated: true, stderr: '' },
+    ])('returns unknown without an authoritative answer ($reason)', async (row) => {
+      const { reason: _reason, ...reply } = row;
+      jest.spyOn(fake, 'run').mockResolvedValueOnce({ ...failedReply, ...reply });
+      await expect(svc.checkSession({ name: 'exact-name' })).resolves.toBe('unknown');
+    });
+
+    it('returns unknown when the executor throws, but still throws for an aborted caller', async () => {
+      const run = jest.spyOn(fake, 'run').mockRejectedValue(new Error('private command'));
+      await expect(svc.checkSession({ name: 'exact-name' })).resolves.toBe('unknown');
+
+      const caller = new AbortController();
+      run.mockImplementationOnce(async () => {
+        caller.abort(new Error('caller left'));
+        throw new Error('private command');
+      });
+      await expect(svc.checkSession({ name: 'exact-name' }, caller.signal)).rejects.toThrow(
+        'caller left',
+      );
+    });
+
+    it.each(unclearReplies)(
       'rejects a TTY check without an authoritative answer ($reason)',
       async ({ reason: _reason, ...reply }) => {
-        jest.spyOn(fake, 'run').mockResolvedValueOnce({
-          success: false,
-          exitCode: 1,
-          stdout: '',
-          timedOut: false,
-          truncated: false,
-          ...reply,
-        });
+        jest.spyOn(fake, 'run').mockResolvedValueOnce({ ...failedReply, ...reply });
         const { signal } = new AbortController();
         await expect(svc.ttySessionExists({ name: 'exact-name' }, signal)).rejects.toThrow(
           /^TTY session check failed$/,
@@ -601,9 +634,9 @@ describe('TerminalIOService', () => {
           if (options.signal?.aborted) fake.enqueueResponse({ type: 'timeout' });
           return run(options);
         });
-        const probe = svc.sessionExists({ name: 'slow-live-session' });
+        const probe = svc.checkSession({ name: 'slow-live-session' });
         await jest.advanceTimersByTimeAsync(2400);
-        await expect(probe).resolves.toBe(true);
+        await expect(probe).resolves.toBe('alive');
       } finally {
         timeout.mockRestore();
         jest.useRealTimers();
@@ -663,6 +696,35 @@ describe('TerminalIOService', () => {
       expect(result.output).toBe('fallback text');
       expect(fake.calls).toHaveLength(2);
       expect(fake.calls[1].argv).not.toContain('-e');
+    });
+
+    // The executor keeps the first 5 MB of an output, which are the oldest lines.
+    it.each([
+      ['with escapes', []],
+      ['on the fallback', [{ type: 'failure', stderr: 'unknown option -- e' } as const]],
+    ])('asks for fewer lines until the newest line fits, %s', async (_case, before) => {
+      const limit = 5 * 1024 * 1024;
+      fake.enqueueResponse(
+        ...before,
+        { type: 'success', stdout: 'old\n'.repeat(limit / 2) + 'newest\n' },
+        { type: 'success', stdout: 'old\n'.repeat(limit / 3) + 'newest\n' },
+        { type: 'success', stdout: 'old\nnewest\n' },
+      );
+
+      const result = await svc.captureHistory({ name: 'sess' }, 10_001);
+
+      expect(result).toMatchObject({ ok: true, output: 'old\nnewest\n' });
+      const calls = fake.calls.slice(before.length);
+      expect(calls.map(({ argv }) => argv[4])).toEqual(['-10001', '-5000', '-2500']);
+      expect(calls.every(({ argv }) => argv.includes('-e') === !before.length)).toBe(true);
+    });
+
+    it('stops at the visible screen when that is still too large', async () => {
+      fake.setDefaultResponse({ type: 'success', stdout: 'x'.repeat(5 * 1024 * 1024 + 1) });
+
+      await expect(svc.captureHistory({ name: 'sess' }, 2)).resolves.toMatchObject({ ok: true });
+
+      expect(fake.calls.map(({ argv }) => argv[4])).toEqual(['-2', '-1', '-0']);
     });
 
     it('returns error on capture failure', async () => {
@@ -727,35 +789,104 @@ describe('TerminalIOService', () => {
     });
   });
 
-  describe('getCursorPosition', () => {
-    it('parses cursor x y from tmux output', async () => {
-      fake.enqueueResponse({ type: 'success', stdout: '12 5\n' });
+  describe('captureScreen', () => {
+    const LIST = ['list-clients', '-t', '=sess', '-F'];
+    const COUNTERS = '#{client_pid} #{client_written} #{client_discarded}';
 
-      const pos = await svc.getCursorPosition({ name: 'sess' });
+    it('reads the counters, the cursor and the picture in one tmux call', async () => {
+      const text = '12 34 56\ncursor 1 1\nlast line\n';
+      fake.enqueueResponse({
+        type: 'success',
+        stdout: `4242 1000 0\n4343 2000 50\ncursor 12 5\n${text}`,
+      });
 
-      expect(pos).toEqual({ x: 12, y: 5 });
+      expect(await svc.captureScreen({ name: 'sess' }, 500)).toEqual({
+        output: text,
+        cursor: { x: 12, y: 5 },
+        clients: new Map([
+          [4242, { written: 1000, discarded: 0 }],
+          [4343, { written: 2000, discarded: 50 }],
+        ]),
+      });
+      expect(fake.calls.map(({ argv }) => argv)).toEqual([
+        [
+          ...['tmux', ...LIST, COUNTERS, ';'],
+          ...['display-message', '-p', '-t', '=sess:', 'cursor #{cursor_x} #{cursor_y}', ';'],
+          ...['capture-pane', '-p', '-S', '-500', '-t', '=sess:', '-J', '-e'],
+        ],
+      ]);
+    });
+
+    it('gives no clients for a tmux that does not know the counters, and for none attached', async () => {
+      fake.enqueueResponse(
+        { type: 'success', stdout: '4242  \ncursor 0 1\ntext\n' },
+        { type: 'success', stdout: 'cursor 0 1\ntext\n' },
+      );
+      for (let i = 0; i < 2; i += 1)
+        expect(await svc.captureScreen({ name: 'sess' }, 500)).toEqual({
+          output: 'text\n',
+          cursor: { x: 0, y: 1 },
+          clients: new Map(),
+        });
+    });
+
+    it('asks for fewer lines when the picture is larger than 5 MB', async () => {
+      fake.enqueueResponse(
+        { type: 'success', stdout: 'cursor 0 1\n' + 'old\n'.repeat(2 * 1024 * 1024) },
+        { type: 'success', stdout: '7 9 0\ncursor 0 2\nnewest\n' },
+      );
+      expect(await svc.captureScreen({ name: 'sess' }, 1000)).toEqual({
+        output: 'newest\n',
+        cursor: { x: 0, y: 2 },
+        clients: new Map([[7, { written: 9, discarded: 0 }]]),
+      });
+      expect(fake.calls.map(({ argv }) => argv[argv.indexOf('-S') + 1])).toEqual(['-1000', '-500']);
+    });
+
+    it.each([
+      { type: 'failure', stderr: 'no session' } as const,
+      { type: 'success', stdout: 'text without a header\n' } as const,
+    ])('gives null for %j', async (response) => {
+      fake.enqueueResponse(response);
+      expect(await svc.captureScreen({ name: 'sess' }, 500)).toBeNull();
+    });
+
+    it('reads only the counters with getClientOutputs', async () => {
+      fake.enqueueResponse({ type: 'success', stdout: '4242 1000 3\n' }, { type: 'failure' });
+      expect(await svc.getClientOutputs({ name: 'sess' })).toEqual(
+        new Map([[4242, { written: 1000, discarded: 3 }]]),
+      );
+      expect(fake.calls[0].argv).toEqual(['tmux', ...LIST, COUNTERS]);
+      expect(await svc.getClientOutputs({ name: 'sess' })).toEqual(new Map());
+    });
+  });
+
+  describe('getWindowSize', () => {
+    it('reads the size of the exact session', async () => {
+      fake.enqueueResponse({ type: 'success', stdout: '180 50\n' });
+
+      await expect(svc.getWindowSize({ name: 'sess' })).resolves.toEqual({ cols: 180, rows: 50 });
       expect(fake.calls[0].argv).toEqual([
         'tmux',
         'display-message',
         '-p',
         '-t',
         '=sess:',
-        '#{cursor_x} #{cursor_y}',
+        '#{window_width} #{window_height}',
       ]);
     });
 
-    it('returns null when command fails', async () => {
+    it.each(['', ' ', '0 50', '180 0', '-1 50', '180', '180 50 1', '18.5 50'])(
+      'returns null for the reply %j',
+      async (stdout) => {
+        fake.enqueueResponse({ type: 'success', stdout });
+        await expect(svc.getWindowSize({ name: 'sess' })).resolves.toBeNull();
+      },
+    );
+
+    it('returns null when the command fails', async () => {
       fake.enqueueResponse({ type: 'failure' });
-
-      const pos = await svc.getCursorPosition({ name: 'gone' });
-      expect(pos).toBeNull();
-    });
-
-    it('returns null when output is unparseable', async () => {
-      fake.enqueueResponse({ type: 'success', stdout: 'garbage' });
-
-      const pos = await svc.getCursorPosition({ name: 'sess' });
-      expect(pos).toBeNull();
+      await expect(svc.getWindowSize({ name: 'sess' })).resolves.toBeNull();
     });
   });
 
@@ -921,24 +1052,6 @@ describe('TerminalIOService', () => {
 
   // ── Monitoring ──────────────────────────────────────────────────────────
 
-  describe('healthCheck', () => {
-    it('returns alive true when session exists', async () => {
-      fake.enqueueResponse({ type: 'success' });
-
-      const result = await svc.healthCheck({ name: 'sess' });
-
-      expect(result).toEqual({ alive: true });
-      expect(fake.calls[0].argv).toEqual(['tmux', 'has-session', '-t', '=sess']);
-    });
-
-    it('returns alive false when session is gone', async () => {
-      fake.enqueueResponse({ type: 'failure' });
-
-      const result = await svc.healthCheck({ name: 'gone' });
-      expect(result).toEqual({ alive: false });
-    });
-  });
-
   describe('waitForOutput', () => {
     it('returns true when predicate matches', async () => {
       // baseline capture
@@ -1025,6 +1138,154 @@ describe('TerminalIOService', () => {
       await svc.createEmptySession('sess');
 
       expect(fake.calls[0].argv).toContain(process.cwd());
+    });
+
+    describe('history limit', () => {
+      const getScrollbackLines = jest.fn(() => 10_000);
+      const limit = (lines: number) => ['set-option', '-g', 'history-limit', String(lines)];
+      const read = ['tmux', 'show-options', '-gv', 'history-limit'];
+      const ids = () =>
+        Object.entries(processIdsEnv()).flatMap(([key, value]) => ['-e', `${key}=${value}`]);
+      const create = (name: string, idArgs = ids()) => [
+        ...['new-session', '-d', '-s', name, '-c', '/tmp'],
+        ...idArgs,
+      ];
+      const chain = (name: string, idArgs = ids()) => [
+        ...['tmux', ...limit(10_000), ';', ...create(name, idArgs), ';', ...limit(2000)],
+      ];
+      const argvs = () => fake.calls.map(({ argv }) => argv);
+
+      beforeEach(() => {
+        getScrollbackLines.mockReset().mockReturnValue(10_000);
+        svc = new TerminalIOService(fake, {} as EventsService, humanPromptState, {
+          getScrollbackLines,
+        } as unknown as SettingsService);
+      });
+
+      it('raises the limit for the new pane and sets the old value again in one call', async () => {
+        fake.enqueueResponse({ type: 'success', stdout: '2000\n' });
+
+        await svc.createEmptySession('s', { cwd: '/tmp', env: { A: 'b' } });
+
+        expect(argvs().slice(0, 2)).toEqual([read, chain('s')]);
+        expect(
+          argvs()
+            .flat()
+            .filter((arg) => arg === 'history-limit'),
+        ).toHaveLength(3);
+        for (const { env } of fake.calls.slice(0, 2)) {
+          expect(env).toEqual({ A: 'b', ...processIdsEnv() });
+        }
+      });
+
+      it.each([
+        'no server running on /tmp/tmux-1000/default',
+        'error connecting to /tmp/tmux-1000/default (No such file or directory)',
+      ])('reads the value through a helper session when tmux says: %s', async (stderr) => {
+        fake.enqueueResponse({ type: 'failure', stderr }, { type: 'success', stdout: '2000\n' });
+
+        await svc.createEmptySession('s', { cwd: '/tmp', env: { A: 'b' } });
+
+        const [, helper, created] = argvs();
+        expect(helper).toEqual([
+          ...['tmux', 'new-session', '-d', '-s', expect.not.stringMatching(/^devchain_/)],
+          ...['sleep', '5', ';', ...read.slice(1)],
+        ]);
+        expect(created).toEqual(chain('s'));
+        expect(fake.calls[1].env).toEqual({ A: 'b', ...processIdsEnv() });
+      });
+
+      it.each<[string, () => void]>([
+        ['is larger', () => fake.enqueueResponse({ type: 'success', stdout: '20000\n' })],
+        ['is equal', () => fake.enqueueResponse({ type: 'success', stdout: '10000\n' })],
+        ['is not a number', () => fake.enqueueResponse({ type: 'success', stdout: '' })],
+        ['cannot be read', () => fake.enqueueResponse({ type: 'failure', stderr: 'other' })],
+        ['is not read in time', () => fake.enqueueResponse({ type: 'timeout' })],
+        [
+          'cannot be read through the helper',
+          () =>
+            fake.enqueueResponse(
+              { type: 'failure', stderr: 'no server running on /tmp/x' },
+              { type: 'failure', stderr: 'other' },
+            ),
+        ],
+        [
+          'is not asked for because the setting cannot be read',
+          () =>
+            getScrollbackLines.mockImplementation(() => {
+              throw new Error('database busy');
+            }),
+        ],
+      ])('changes no limit when the tmux value %s', async (_case, arrange) => {
+        arrange();
+
+        await expect(svc.createEmptySession('s', { cwd: '/tmp' })).resolves.toEqual({ name: 's' });
+
+        expect(argvs()).toContainEqual(['tmux', ...create('s')]);
+        expect(argvs().filter((argv) => argv.join(' ').includes('-g history-limit'))).toEqual([]);
+      });
+
+      it('sets the old value again and throws when the session cannot be created', async () => {
+        fake.enqueueResponse(
+          { type: 'success', stdout: '2000\n' },
+          { type: 'failure', stderr: 'duplicate session: s' },
+          { type: 'failure', stderr: 'repair failed too' },
+        );
+
+        await expect(svc.createEmptySession('s', { cwd: '/tmp' })).rejects.toThrow(
+          'Failed to create tmux session "s": duplicate session: s',
+        );
+
+        expect(argvs()).toEqual([read, chain('s'), ['tmux', ...limit(2000)]]);
+      });
+
+      it('keeps the chain and its repair on a tmux older than 3.2', async () => {
+        const uid = jest.spyOn(process, 'getuid').mockReturnValue(1001);
+        const gid = jest.spyOn(process, 'getgid').mockReturnValue(1002);
+        try {
+          fake.enqueueResponse(
+            { type: 'success', stdout: '2000\n' },
+            { type: 'failure', stderr: 'usage: new-session [-AdDEPX] [-c start-directory]' },
+          );
+
+          await svc.createEmptySession('s', { cwd: '/tmp' });
+
+          expect(argvs().slice(0, 4)).toEqual([
+            read,
+            chain('s'),
+            ['tmux', ...limit(2000)],
+            chain('s', []),
+          ]);
+        } finally {
+          uid.mockRestore();
+          gid.mockRestore();
+        }
+      });
+
+      it('does not mix the steps of two creations', async () => {
+        fake.setDefaultResponse({ type: 'success', stdout: '2000\n' });
+
+        await Promise.all(['a', 'b'].map((name) => svc.createEmptySession(name, { cwd: '/tmp' })));
+
+        const steps = argvs().filter((argv) => argv.includes('history-limit'));
+        expect(steps).toEqual([read, chain('a'), read, chain('b')]);
+      });
+
+      it('creates the next session after a failed one', async () => {
+        fake.enqueueResponse(
+          { type: 'success', stdout: '2000\n' },
+          { type: 'failure', stderr: 'duplicate session: a' },
+          { type: 'success' },
+          { type: 'success', stdout: '2000\n' },
+        );
+
+        const results = await Promise.allSettled(
+          ['a', 'b'].map((name) => svc.createEmptySession(name, { cwd: '/tmp' })),
+        );
+
+        expect(results.map(({ status }) => status)).toEqual(['rejected', 'fulfilled']);
+        expect(argvs()).toContainEqual(chain('b'));
+      });
     });
   });
 

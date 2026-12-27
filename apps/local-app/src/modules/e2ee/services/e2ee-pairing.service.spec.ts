@@ -13,6 +13,8 @@ import {
 import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { ForbiddenError, NotFoundError, ValidationError } from '../../../common/errors/error-types';
 import { E2eeDeviceStoreService } from './e2ee-device-store.service';
+import { E2eeVmLinksStore } from './e2ee-vm-links.store';
+import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { E2eeKeypairService } from './e2ee-keypair.service';
 import { E2eePairingService, type CompleteQrPairingInput } from './e2ee-pairing.service';
 
@@ -65,6 +67,8 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
       providers: [
         E2eePairingService,
         E2eeDeviceStoreService,
+        E2eeVmLinksStore,
+        { provide: STORAGE_SERVICE, useValue: { listRemoteOperatorLinkRegistrations: () => [] } },
         { provide: DB_CONNECTION, useValue: db },
         { provide: E2eeKeypairService, useValue: fakeKeypair },
       ],
@@ -164,21 +168,22 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
     expect(deviceStore.get(next.kid)).toBeNull();
   });
 
-  it('QR complete supersedes ALL of the phone’s prior rows for the same installId (verified + unverified)', async () => {
+  it('QR complete keeps the phone’s prior rows for the same installId (verified + unverified)', async () => {
     const INSTALL = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-    // The phone paired before under two now-dead kids (a verified one and a stale unverified one).
-    deviceStore.add({
-      kid: 'oldverified'.padEnd(32, '0'),
-      publicKeyB64: bytesToBase64(new Uint8Array(32).fill(7)),
-      trust: 'verified',
-      verifiedVia: 'qr',
-      installId: INSTALL,
-    });
-    deviceStore.add({
-      kid: 'oldunverified'.padEnd(32, '0'),
-      publicKeyB64: bytesToBase64(new Uint8Array(32).fill(8)),
-      installId: INSTALL,
-    });
+    const prior = [
+      deviceStore.add({
+        kid: 'oldverified'.padEnd(32, '0'),
+        publicKeyB64: bytesToBase64(new Uint8Array(32).fill(7)),
+        trust: 'verified',
+        verifiedVia: 'qr',
+        installId: INSTALL,
+      }),
+      deviceStore.add({
+        kid: 'oldunverified'.padEnd(32, '0'),
+        publicKeyB64: bytesToBase64(new Uint8Array(32).fill(8)),
+        installId: INSTALL,
+      }),
+    ];
 
     const mobile = fromX25519PrivateKey(bytes(0xbeef));
     const begin = await service.beginQrPairing('chan-repair');
@@ -189,9 +194,23 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
 
     const result = await completeLocally(reply);
 
-    // Both stale rows are gone; only the freshly-verified re-pair remains for this phone.
-    expect(deviceStore.list().map((d) => d.kid)).toEqual([result.kid]);
-    expect(deviceStore.get(result.kid)?.trust).toBe('verified');
+    expect(deviceStore.list()).toHaveLength(3);
+    for (const record of prior) expect(deviceStore.get(record.kid)).toEqual(record);
+    expect(deviceStore.get(result.kid)).toMatchObject({ trust: 'verified', adoptedVia: 'qr' });
+  });
+
+  it('saves the normal base64 text when the scan result carries another text of the key', async () => {
+    const mobile = fromX25519PrivateKey(bytes(0xbeef));
+    const begin = await service.beginQrPairing('chan-text');
+    const reply = mobileResponds('chan-text', begin.pairingSecret, mobile);
+    const text = reply.deviceEncPubKey;
+    const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const otherText = `${text.slice(0, 42)}${ALPHABET[ALPHABET.indexOf(text[42]) ^ 1]}=`;
+
+    const result = await completeLocally({ ...reply, deviceEncPubKey: otherText });
+
+    expect(otherText).not.toBe(text);
+    expect(deviceStore.get(result.kid)?.publicKeyB64).toBe(text);
   });
 
   it('both ends derive the identical shared key (HKDF works)', async () => {
@@ -281,5 +300,93 @@ describe('E2eePairingService (Task:4 — QR auto-verified key exchange)', () => 
     await expect(
       completeLocally(mobileResponds('chan-7', begin.pairingSecret, mobile)),
     ).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  describe('a phone that the user un-paired', () => {
+    const phones = [1, 2, 3, 4, 5, 6].map((seed) => fromX25519PrivateKey(bytes(seed)));
+    const [phone, other] = phones;
+
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    async function scan(channelId: string, mobile = phone) {
+      const { pairingSecret } = await service.beginQrPairing(channelId);
+      return mobileResponds(channelId, pairingSecret, mobile);
+    }
+    /** Starts all these waits together. Milliseconds until each one ended. */
+    async function waitTimes(...kids: string[]): Promise<number[]> {
+      const start = Date.now();
+      const ends = Promise.all(
+        kids.map((kid) => service.waitForScan(kid).then(() => Date.now() - start)),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(9_000);
+      return ends;
+    }
+
+    it('is refused by a code that was open before, and paired by a new one', async () => {
+      const early = await scan('early');
+      const forOther = await scan('for-other', other);
+      service.unpairByUser(phone.kid);
+
+      await expect(completeLocally(early)).rejects.toMatchObject({
+        code: 'E2EE_CODE_BEFORE_UNPAIR',
+        statusCode: 409,
+        message:
+          'You un-paired this phone after this code was opened. Open a new code and scan it.',
+      });
+      expect(deviceStore.isUnpaired(phone.kid)).toBe(true);
+      await expect(completeLocally(early)).rejects.toThrow(NotFoundError);
+      await expect(completeLocally(forOther)).resolves.toMatchObject({ kid: other.kid });
+
+      await completeLocally(await scan('new'));
+      expect(deviceStore.get(phone.kid)).toMatchObject({ trust: 'verified' });
+    });
+
+    it('is refused also if the un-pair comes while the result is checked', async () => {
+      const early = await scan('early');
+      const completion = completeLocally(early);
+      service.unpairByUser(phone.kid);
+
+      await expect(completion).rejects.toMatchObject({ code: 'E2EE_CODE_BEFORE_UNPAIR' });
+      expect(deviceStore.list()).toEqual([]);
+    });
+
+    it('can still use the open code if the un-pair failed', async () => {
+      const early = await scan('early');
+      jest.spyOn(deviceStore, 'unpairByUser').mockImplementationOnce(() => {
+        throw new Error('disk full');
+      });
+
+      expect(() => service.unpairByUser(phone.kid)).toThrow('disk full');
+      expect(() => service.unpairByUser(phone.kid.toUpperCase())).toThrow(ValidationError);
+
+      await expect(completeLocally(early)).resolves.toMatchObject({ kid: phone.kid });
+    });
+
+    it('waits for the scan result of an open code, and only then', async () => {
+      expect(await waitTimes(phone.kid)).toEqual([0]);
+      service.unpairByUser(phone.kid);
+      expect(await waitTimes(phone.kid)).toEqual([0]);
+
+      const input = await scan('open');
+      setTimeout(() => void completeLocally(input), 2_500);
+      const [arrived, paired] = await waitTimes(phone.kid, other.kid);
+      expect(arrived).toBeGreaterThanOrEqual(2_500);
+      expect(arrived).toBeLessThanOrEqual(2_750);
+      expect(paired).toBe(0);
+      expect(deviceStore.isUnpaired(phone.kid)).toBe(false);
+    });
+
+    it('waits at most 8 s, once for each phone and for at most 5 phones', async () => {
+      for (const { kid } of phones) service.unpairByUser(kid);
+      await service.beginQrPairing('open');
+
+      const kids = phones.map(({ kid }) => kid);
+      expect(await waitTimes(...kids, kids[0])).toEqual([
+        8_000, 8_000, 8_000, 8_000, 8_000, 0, 8_000,
+      ]);
+      expect(await waitTimes(kids[5])).toEqual([8_000]);
+    });
   });
 });

@@ -20,7 +20,7 @@ import {
 } from '@devchain/shared';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -29,6 +29,7 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { readVmDirectory } from '../../../../../packages/operator-helper/src/profile';
 import { SealedClient } from '../../../../../packages/operator-helper/src/sealed-client';
+import { nothingHeld } from '../../common/test/operator-held.fixture';
 import { fixtureTls } from '../../common/test/tls-fixture';
 import { startTwoInstances, type TestInstance } from '../../common/test/two-instance.fixture';
 import { certificateFingerprint } from '../../common/tls/certificate';
@@ -130,6 +131,8 @@ async function startRelay(tunnel: TunnelOperatorService) {
           ...(vm && offline && { fallback: offline.fallback }),
         },
         vm?.instanceId ?? instanceId,
+        () => false,
+        nothingHeld,
       );
       response.writeHead(answer.status, { 'content-type': 'application/json' });
       response.end(JSON.stringify(answer.body));
@@ -197,6 +200,19 @@ function startStdio(home: string) {
       ]);
       expect(reply).toMatchObject({ jsonrpc: '2.0', id: message.id });
       return reply;
+    },
+    /** Writes every request before it reads an answer, as a client with queued calls does. */
+    async sendTogether(method: string, requests: object[]) {
+      const messages = requests.map((params) => rpc(++id, method, params));
+      const answers = on(lines, 'line', { signal: AbortSignal.timeout(8_000) });
+      child.stdin.write(messages.map((message) => JSON.stringify(message) + '\n').join(''));
+      const replies: RpcResult[] = [];
+      for await (const [line] of answers) {
+        replies.push(JSON.parse(line) as RpcResult);
+        if (replies.length === messages.length) break;
+      }
+      expect(replies.map((reply) => reply.id)).toEqual(messages.map((message) => message.id));
+      return replies;
     },
     async close() {
       child.stdin.end();
@@ -316,15 +332,19 @@ describe('Operator helper through the Home tunnel', () => {
     const { publicLinkId } = app.get(SettingsService).getOperatorMcpSettings();
     if (!publicLinkId) throw new Error('Home did not create an Operator link');
     const tokenCall = () =>
-      app.get(TunnelOperatorService).handle({
-        type: TUNNEL_OPERATOR_FRAME_TYPE,
-        v: TUNNEL_OPERATOR_FRAME_VERSION,
-        id: randomUUID(),
-        linkHash: createHash('sha256').update(publicLinkId).digest('hex'),
-        clientIp: '127.0.0.1',
-        headers: { ...mcpHeaders, authorization: `Bearer ${token}` },
-        body: request,
-      });
+      app.get(TunnelOperatorService).handle(
+        {
+          type: TUNNEL_OPERATOR_FRAME_TYPE,
+          v: TUNNEL_OPERATOR_FRAME_VERSION,
+          id: randomUUID(),
+          linkHash: createHash('sha256').update(publicLinkId).digest('hex'),
+          clientIp: '127.0.0.1',
+          headers: { ...mcpHeaders, authorization: `Bearer ${token}` },
+          body: request,
+        },
+        () => true,
+        nothingHeld,
+      );
     expect(await tokenCall()).toMatchObject({ status: 200 });
     expect((await tokenAccess(false)).json()).toMatchObject({
       publicEnabled: true,
@@ -671,6 +691,36 @@ describe('Operator helper through the Home tunnel', () => {
         }
         expect(text.includes(description)).toBe(true);
       }
+      // A held change read must not delay the next command of a serial client.
+      const changes = { operation: 'projects.get-changes', params: { id: project.id } };
+      const bootstrap = await owner.send('tools/call', { name: readTool, arguments: changes });
+      const { cursor } = JSON.parse((bootstrap.result as ToolResult).content[0].text) as {
+        cursor: string;
+      };
+      const idle = async (id: string) =>
+        (
+          await owner.send('tools/call', {
+            name: readTool,
+            arguments: { ...changes, query: { after: id } },
+          })
+        ).result as ToolResult;
+      const immediate = await idle(cursor);
+      const [waited, written] = await owner.sendTogether('tools/call', [
+        { name: readTool, arguments: { ...changes, query: { after: cursor, waitMs: 20_000 } } },
+        {
+          name: 'devchain_operations_write',
+          arguments: {
+            operation: 'projects.update',
+            params: { id: project.id },
+            body: { name: 'Written after a waiting read' },
+          },
+        },
+      ]);
+      expect((written.result as ToolResult).isError).toBeUndefined();
+      // The helper asked for no wait, so the answer is the plain read without `waited`.
+      expect(waited.result).toEqual(immediate);
+      expect(JSON.parse(immediate.content[0].text)).toEqual({ outcome: 'unchanged' });
+
       await Promise.all(clients.map((client) => client.close()));
     } finally {
       await Promise.all(clients.map((client) => client.dispose()));

@@ -1,3 +1,4 @@
+import type { ExternalRichBlock } from '../models/external-rich-document';
 import type { ClickUpIntegrationCredentials } from '../../storage/models/domain.models';
 import type { ExternalProviderConnectionContext } from '../models/external-provider.models';
 import { SafeVendorHttpClient, SafeVendorHttpError } from '../transport/safe-vendor-http-client';
@@ -37,6 +38,10 @@ function commentPage(ids: string[], oldestCursor: { date: number; id: string } |
 
 function cursorOf(date: number, id: string): string {
   return Buffer.from(JSON.stringify({ date, id }), 'utf8').toString('base64url');
+}
+
+function paragraph(text: string): ExternalRichBlock {
+  return { type: 'paragraph', content: [{ type: 'text', text, marks: [] }] };
 }
 
 describe('ClickUp owned mutations and description editing', () => {
@@ -170,6 +175,43 @@ describe('ClickUp owned mutations and description editing', () => {
         }),
       }),
     );
+  });
+
+  it.each<[string, ExternalRichBlock[], boolean]>([
+    [
+      'one paragraph with marks',
+      [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'a ', marks: [] },
+            { type: 'text', text: 'b', marks: [{ type: 'bold' }] },
+          ],
+        },
+      ],
+      true,
+    ],
+    ['two paragraphs', [paragraph('a'), paragraph('b')], false],
+    [
+      'a line break',
+      [
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'a', marks: [] },
+            { type: 'hardBreak' },
+            { type: 'text', text: 'b', marks: [] },
+          ],
+        },
+      ],
+      false,
+    ],
+    ['a list', [{ type: 'bulletList', items: [[{ type: 'text', text: 'a', marks: [] }]] }], false],
+  ])('canHoldComment answers for %s without a vendor request', (_name, blocks, held) => {
+    const requestJson = jest.fn();
+    const provider = providerWith(requestJson);
+    expect(provider.ownedMutations!.canHoldComment({ version: 1, blocks })).toBe(held);
+    expect(requestJson).not.toHaveBeenCalled();
   });
 
   it('updateOwnedComment fails closed for markdown-unrepresentable content', async () => {

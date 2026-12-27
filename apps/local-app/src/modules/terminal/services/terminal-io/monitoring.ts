@@ -1,5 +1,5 @@
 import type { ProcessExecutor } from '../process-executor/process-executor.port';
-import type { SessionTarget, HealthResult, WaitForOutputOptions } from './types';
+import type { SessionTarget, WaitForOutputOptions } from './types';
 import { captureHistory } from './capture';
 import { readForegroundState } from './foreground';
 
@@ -35,18 +35,6 @@ export async function readCliState(
   } catch {
     return 'unknown';
   }
-}
-
-export async function healthCheck(
-  executor: ProcessExecutor,
-  target: SessionTarget,
-): Promise<HealthResult> {
-  const result = await executor.run({
-    argv: ['tmux', 'has-session', '-t', `=${target.name}`],
-    mode: 'pipe',
-  });
-
-  return { alive: result.success };
 }
 
 export async function waitForOutput(

@@ -26,7 +26,10 @@ describe('EpicAssignmentNotifierSubscriber characterization', () => {
       getEpicAssignedTemplate: jest.fn().mockReturnValue(DEFAULT_EPIC_ASSIGNED_TEMPLATE),
     };
     const delivery = {
-      deliver: jest.fn().mockResolvedValue({ status: 'queued', results: [] }),
+      deliver: jest.fn().mockResolvedValue({
+        status: 'queued',
+        results: [{ agentId: 'recipient', status: 'queued' }],
+      }),
     };
     const teams = {
       getRecipientContext: jest

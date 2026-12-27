@@ -1,4 +1,6 @@
+import type { PermissionMark } from '../../../hooks/services/pending-ask-user-question.service';
 import { replacesDraft } from '../../utils/control-keys';
+import { findTerminalKey, isNavigationKey, type TerminalKey } from '../../utils/terminal-keys';
 import { BeforeApplicationShutdown, Injectable, Optional } from '@nestjs/common';
 import { createLogger } from '../../../../common/logging/logger';
 import { waitWithSignal } from '../../../../common/wait-with-signal';
@@ -10,10 +12,13 @@ import type { TtyKey } from './tmux-control-client';
 import { ProcessExecutor } from '../process-executor/process-executor.port';
 import type {
   SessionTarget,
+  PinnedPane,
   CreateSessionOptions,
   CaptureResult,
-  CursorPosition,
-  HealthResult,
+  ClientOutputs,
+  ScreenCapture,
+  WindowSize,
+  SessionPresence,
   WaitForOutputOptions,
   DeliveryOptions,
   DeliveryResult,
@@ -25,13 +30,39 @@ import type {
 import * as lifecycle from './lifecycle';
 import * as capture from './capture';
 import * as monitoring from './monitoring';
+import {
+  ProviderPromptPort,
+  UNKNOWN_PROMPT_STATE,
+  type ProviderInputBox,
+  type ProviderPromptState,
+} from '../provider-prompt/provider-prompt.port';
 import * as deliveryMod from './delivery';
 import type { DeliveryGuard, SendGap, SubmitGuard } from './delivery';
 import { TypeCommandFailedError } from './delivery';
+import * as guardedKey from './guarded-key';
+import type {
+  GuardedKeyRequest,
+  GuardedKeyResult,
+  GuardedKeySession,
+  PaneScreen,
+  RefusedKey,
+  ScreenTokenParts,
+  TokenScreen,
+} from './guarded-key';
+import { readForegroundState } from './foreground';
+import {
+  canReadPromptBox,
+  isAnyPromptBoxClear,
+  isKnownPromptBox,
+  isPromptBoxClear,
+  showsPromptInput,
+} from './prompt-box';
 import { quoteShellArg } from './quote-shell-arg';
 import {
+  HUMAN_DRAFT_IDLE_GRACE_MS,
   HumanPromptStateService,
   type HumanPromptQuietSnapshot,
+  type ReleaseOptions,
   type TerminalInputState,
   sanitizeTmuxSessionName,
 } from '../human-prompt-state.service';
@@ -48,6 +79,26 @@ const MAX_TYPED_COMMAND_BYTES = 1_000;
 const MAX_LITERAL_SEND_KEYS_BYTES = 4_096;
 /** After a transient control-client failure, TTY input uses the CLI for this long. */
 const CONTROL_RETRY_COOLDOWN_MS = 5_000;
+
+const MIN_GUARDED_KEY_GAP_MS = 150;
+/** The wait for a new screen after a guarded key. */
+const SCREEN_CHANGE_TIMEOUT_MS = 300;
+const SCREEN_CHANGE_INTERVAL_MS = 25;
+
+interface PromptReading {
+  readonly state: ProviderPromptState;
+  /** The question that was open when the request started. The state says nothing about a later one. */
+  readonly questionId?: string;
+}
+
+const UNKNOWN_READING: PromptReading = { state: UNKNOWN_PROMPT_STATE };
+
+/** A guarded key that tmux confirmed, with the screen that tmux read directly before it. */
+interface WrittenKey {
+  readonly outcome: 'written';
+  readonly screenAtSend: 'same' | 'changed';
+  readonly screen: PaneScreen;
+}
 
 /**
  * tmux reads an argv value that ends in ";" as a command separator, also after -l --, and
@@ -68,6 +119,20 @@ interface HealthMonitorRecord {
   cliSeen: boolean;
   shellTicks: number;
   checking: boolean;
+}
+
+interface PaneOperationOptions {
+  readonly endsDraft?: () => boolean;
+  readonly admissionSignal?: AbortSignal;
+  readonly preserveContinuation?: boolean;
+  /** The operation calls `recordPossibleWrite` itself, because it can also end without a write. */
+  readonly recordsOwnWrites?: boolean;
+  /** Each key of a person can answer the prompt of the provider. */
+  readonly fromPerson?: boolean;
+  /** A person presses Enter. It can clear a prompt that holds messages back. */
+  readonly submits?: boolean;
+  /** One digit can answer a prompt, and it also starts a draft. */
+  readonly isDigit?: boolean;
 }
 
 interface SessionLifecycleState {
@@ -92,8 +157,12 @@ export class TerminalIOService implements BeforeApplicationShutdown {
   private readonly paneDeliveryStates = new Map<string, SerialQueue>();
   private readonly controlClients = new Map<string, TmuxControlClient>();
   private readonly controlRetryAfter = new WeakMap<AbortSignal, number>();
+  /** One creation at a time: see `lifecycle.createSession`. */
+  private readonly sessionCreations = new SerialQueue();
   private readonly ttyShutdown = new AbortController();
   private readonly ttyProcesses = new Set<Promise<unknown>>();
+  private readonly answeredPromptTimers = new Map<string, NodeJS.Timeout>();
+  private readonly unwatchHolds: () => void;
   private controlUnsupported = false;
   private nextMonitorToken = 0;
   private destroyed = false;
@@ -105,14 +174,24 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     private readonly humanPromptState: HumanPromptStateService,
     private readonly settingsService: SettingsService,
     @Optional() private readonly controlProcess?: TmuxControlProcess,
+    @Optional() private readonly providerPrompt?: ProviderPromptPort,
   ) {
     this.gap = new InMemorySendGap();
+    this.providerPrompt?.watchQuestionEnds((name, logIds) => {
+      const terminal = this.humanPromptState.findTerminalInput(name);
+      if (logIds) terminal?.syncLogPrompts(logIds);
+      terminal?.requestPromptCheck();
+    });
+    this.unwatchHolds = this.humanPromptState.watchHolds((name) => this.followAnsweredPrompt(name));
   }
 
   async beforeApplicationShutdown(): Promise<void> {
     this.closing = true;
     this.ttyShutdown.abort(new TerminalIOClosingError());
     this.destroyed = true;
+    this.unwatchHolds();
+    for (const timer of this.answeredPromptTimers.values()) clearTimeout(timer);
+    this.answeredPromptTimers.clear();
     for (const monitor of this.healthMonitors.values()) {
       clearInterval(monitor.interval);
     }
@@ -201,8 +280,8 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     return lifecycle.listSessions(this.executor);
   }
 
-  async sessionExists(target: SessionTarget, signal?: AbortSignal): Promise<boolean> {
-    return lifecycle.sessionExists(this.executor, target, signal);
+  async checkSession(target: SessionTarget, signal?: AbortSignal): Promise<SessionPresence> {
+    return lifecycle.checkSession(this.executor, target, signal);
   }
 
   async ttySessionExists(target: SessionTarget, lifetime: AbortSignal): Promise<boolean> {
@@ -291,10 +370,22 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     name: string,
     options?: { cwd?: string; env?: Record<string, string> },
   ): Promise<SessionTarget> {
-    return lifecycle.createSession(this.executor, name, [], {
-      cwd: options?.cwd ?? process.cwd(),
-      env: options?.env,
-    });
+    return this.sessionCreations.run(() =>
+      lifecycle.createSession(this.executor, name, [], {
+        cwd: options?.cwd ?? process.cwd(),
+        env: options?.env,
+        historyLimit: this.readScrollbackLines(),
+      }),
+    );
+  }
+
+  private readScrollbackLines(): number | undefined {
+    try {
+      return this.settingsService.getScrollbackLines();
+    } catch (error) {
+      logger.warn({ error }, 'No scrollback setting; new session keeps the tmux history limit');
+      return undefined;
+    }
   }
 
   /**
@@ -396,8 +487,16 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     return capture.captureStrict(this.executor, target, tailLines);
   }
 
-  async getCursorPosition(target: SessionTarget): Promise<CursorPosition | null> {
-    return capture.getCursorPosition(this.executor, target);
+  async captureScreen(target: SessionTarget, lines: number): Promise<ScreenCapture | null> {
+    return capture.captureScreen(this.executor, target, lines);
+  }
+
+  async getClientOutputs(target: SessionTarget): Promise<ClientOutputs> {
+    return capture.getClientOutputs(this.executor, target);
+  }
+
+  async getWindowSize(target: SessionTarget): Promise<WindowSize | null> {
+    return capture.getWindowSize(this.executor, target);
   }
 
   async getGuestSessionIdentity(target: SessionTarget, lifetime?: AbortSignal): Promise<string> {
@@ -447,10 +546,6 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     options?: WaitForOutputOptions,
   ): Promise<boolean> {
     return monitoring.waitForOutput(this.executor, target, predicate, options);
-  }
-
-  async healthCheck(target: SessionTarget): Promise<HealthResult> {
-    return monitoring.healthCheck(this.executor, target);
   }
 
   startHealthCheck(sessionName: string, sessionId: string, intervalMs = 5000): void {
@@ -511,9 +606,13 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     monitor.checking = true;
     state.observers += 1;
     try {
-      const result = await this.healthCheck({ name: monitor.sessionName });
+      const presence = await this.checkSession({ name: monitor.sessionName });
       if (!this.isActiveMonitor(monitor, state)) return;
-      if (result.alive) {
+      if (presence === 'unknown') {
+        monitor.shellTicks = 0;
+        return;
+      }
+      if (presence === 'alive') {
         const cliState = await monitoring.readCliState(
           this.executor,
           { name: monitor.sessionName },
@@ -525,7 +624,7 @@ export class TerminalIOService implements BeforeApplicationShutdown {
         if (monitor.shellTicks < 3) return;
       }
       // A live session reaches this point only after the shell stayed in front: the CLI exited.
-      const cliExited = result.alive;
+      const cliExited = presence === 'alive';
 
       await this.runSerializedLifecycle(monitor.sessionName, async (serializedState) => {
         if (!this.isActiveMonitor(monitor, serializedState)) return;
@@ -669,6 +768,8 @@ export class TerminalIOService implements BeforeApplicationShutdown {
       previousContinuation?: symbol;
       checkpoint(): symbol;
       snapshot(paneId: string): Promise<string | null>;
+      /** Rejects with `PromptNotClearError` while the provider waits for an answer. */
+      refuseOpenPrompt(): Promise<void>;
       pasteText(
         text: string,
         assertCurrent: deliveryMod.ComposerGuard,
@@ -693,6 +794,7 @@ export class TerminalIOService implements BeforeApplicationShutdown {
             ...(signal ? [signal] : []),
           ]);
         };
+        const isPromptOpen = this.personalPromptReader(terminal, target);
         return operation({
           previousContinuation,
           checkpoint: () => {
@@ -701,6 +803,9 @@ export class TerminalIOService implements BeforeApplicationShutdown {
           },
           snapshot: (paneId) =>
             capture.composerSnapshot(this.executor, paneId, commandBudget()).catch(() => null),
+          refuseOpenPrompt: async () => {
+            if (await isPromptOpen()) throw new deliveryMod.PromptNotClearError('provider_prompt');
+          },
           pasteText: (text, assertCurrent) =>
             deliveryMod.pasteDraftText(this.executor, target, text, assertCurrent, commandBudget()),
           submit: async (assertCurrent) => {
@@ -720,6 +825,7 @@ export class TerminalIOService implements BeforeApplicationShutdown {
               commandBudget(),
             );
             if (result === 'submitted') terminal.recordSubmission(submittedPane);
+            terminal.requestHoldCheck(HUMAN_DRAFT_IDLE_GRACE_MS);
             return result;
           },
           pasteImage: (path, provider, assertCurrent) =>
@@ -733,8 +839,7 @@ export class TerminalIOService implements BeforeApplicationShutdown {
             ),
         });
       },
-      undefined,
-      signal,
+      { admissionSignal: signal },
     );
   }
 
@@ -880,13 +985,19 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     target: SessionTarget,
     keys: readonly string[],
     lifetime?: AbortSignal,
+    { fromOperator = false }: { fromOperator?: boolean } = {},
   ): Promise<void> {
     const input = lifetime && ttyControlKey(keys);
     // A closed or disposed TTY operation must not invalidate a restored draft.
     const admission = this.ttyAdmission(lifetime);
+    let isRefused = false;
     return this.runPaneOperation(
       target,
       async (terminal) => {
+        if (fromOperator && (await this.isPromptForUser(terminal, target, keys))) {
+          isRefused = true;
+          throw new deliveryMod.PromptNotClearError('provider_prompt');
+        }
         if (deliveryMod.isSubmission(keys) && terminal.pendingPaste()) {
           const signal = admission
             ? AbortSignal.any([terminal.signal, admission])
@@ -909,8 +1020,13 @@ export class TerminalIOService implements BeforeApplicationShutdown {
         if (input && lifetime) return this.sendTtyKey(target, input, lifetime);
         await deliveryMod.sendControl(this.executor, target, keys);
       },
-      () => !admission?.aborted && replacesDraft(keys),
-      admission,
+      {
+        endsDraft: () => !isRefused && !admission?.aborted && replacesDraft(keys),
+        admissionSignal: admission,
+        fromPerson: true,
+        submits: deliveryMod.isSubmission(keys),
+        isDigit: isSingleDigit(keys),
+      },
     );
   }
 
@@ -939,9 +1055,199 @@ export class TerminalIOService implements BeforeApplicationShutdown {
           });
         }
       },
-      () => !admission?.aborted && replacesDraft(keys),
-      admission,
+      {
+        endsDraft: () => !admission?.aborted && replacesDraft(keys),
+        admissionSignal: admission,
+        fromPerson: true,
+        submits: /[\r\n]/.test(data),
+        isDigit: isSingleDigit(keys),
+      },
     );
+  }
+
+  // ── Guarded keys ────────────────────────────────────────────────────────
+
+  /** The visible screen and its token, or null when tmux gave no clear answer. */
+  async readTokenScreen(session: GuardedKeySession): Promise<TokenScreen | null> {
+    const target = { name: session.tmuxSessionName };
+    const terminal = this.humanPromptState.captureTerminalInput(target.name);
+    return (await this.readScreen(session, terminal, target))?.token ?? null;
+  }
+
+  /**
+   * Sends one key if the terminal, its input and its screen are still the ones of the token.
+   * `docs/risks.md#terminal-io` describes the gap that stays. Never send the key again after
+   * `unconfirmed`.
+   */
+  async sendGuardedKey(
+    session: GuardedKeySession,
+    request: GuardedKeyRequest,
+  ): Promise<GuardedKeyResult> {
+    const lookup = findTerminalKey(request.key, request.modifiers, request.group);
+    if (!lookup.key) return guardedKey.refuseKey('key_not_supported', { message: lookup.message });
+    const { key } = lookup;
+    if (request.allowScreenChange && !key.navigation) {
+      return guardedKey.refuseKey('key_not_supported', {
+        message: 'Only arrows, Home, End, PageUp and PageDown may go to a changed screen.',
+      });
+    }
+    const token = guardedKey.parseScreenToken(request.screenToken);
+    if (!token) return guardedKey.refuseKey('terminal_changed');
+
+    const target = { name: session.tmuxSessionName };
+    const terminal = this.humanPromptState.captureTerminalInput(target.name);
+    let sent: WrittenKey | RefusedKey | { outcome: 'unconfirmed' };
+    let possiblySent = false;
+    try {
+      sent = await this.runPaneOperation(
+        target,
+        async () => {
+          const result = await this.sendKeyToScreen(session, terminal, key, token, {
+            allowScreenChange: request.allowScreenChange === true,
+          });
+          possiblySent = result.outcome !== 'refused';
+          return result;
+        },
+        {
+          endsDraft: () => possiblySent && replacesDraft(key.tmuxKeys),
+          admissionSignal: this.ttyAdmission(session.disposedSignal),
+          preserveContinuation: true,
+          recordsOwnWrites: true,
+        },
+      );
+    } catch (error) {
+      if (!session.disposedSignal.aborted && !terminal.signal.aborted) throw error;
+      return guardedKey.refuseKey('not_running');
+    }
+    if (sent.outcome !== 'written') return sent;
+    const { outcome, screenAtSend, screen } = sent;
+    const after = await this.waitForScreenChange(session, terminal, screen);
+    return {
+      outcome,
+      screenAtSend,
+      screenChanged: !!after && after.screen.frame !== screen.frame,
+      ...after?.token,
+    };
+  }
+
+  /** Runs inside the pane queue. It throws only before the key can be sent. */
+  private async sendKeyToScreen(
+    session: GuardedKeySession,
+    terminal: TerminalInputState,
+    key: TerminalKey,
+    token: ScreenTokenParts,
+    { allowScreenChange }: { allowScreenChange: boolean },
+  ): Promise<WrittenKey | RefusedKey | { outcome: 'unconfirmed' }> {
+    const target = { name: session.tmuxSessionName };
+    const lifetime = AbortSignal.any([session.disposedSignal, terminal.signal]);
+    const last = terminal.lastGuardedKey;
+    if (last && performance.now() - last.at < MIN_GUARDED_KEY_GAP_MS)
+      return guardedKey.refuseKey('too_fast');
+
+    const noPersonActed = this.submitGuard(target);
+    const hasDraft = () => this.humanPromptState.getState(target.name).phase === 'draft_active';
+    if (hasDraft()) return guardedKey.refuseKey('unsent_input');
+
+    const reading = await this.readScreen(session, terminal, target);
+    lifetime.throwIfAborted();
+    if (!reading) return guardedKey.refuseKey('not_running');
+    const { screen, parts, token: current } = reading;
+    const refuse = (reason: guardedKey.GuardedKeyRefusal, message?: string) =>
+      guardedKey.refuseKey(reason, { message, screen: current });
+
+    if (terminal.pendingPaste(screen.pane.paneId)) return refuse('unsent_input');
+    if (parts.terminal !== token.terminal) return refuse('terminal_changed');
+    if (screen.blocked) return refuse(screen.blocked);
+    const otherInput = 'Other input reached the terminal after the screen was read.';
+    if (parts.input !== token.input) return refuse('screen_changed', otherInput);
+    if (!allowScreenChange && parts.screen !== token.screen) return refuse('screen_changed');
+    if (!screen.canSearchScreen) return refuse('tmux_too_old');
+
+    const readForeground = async () => {
+      const state = await readForegroundState(
+        this.executor,
+        screen.pane,
+        AbortSignal.any([lifetime, this.ttyShutdown.signal]),
+        (pid, paneId) => pid === screen.panePid && paneId === screen.pane.paneId,
+      );
+      lifetime.throwIfAborted();
+      this.ttyShutdown.signal.throwIfAborted();
+      return state.kind === 'program' ? state.foregroundGroup : null;
+    };
+    const foreground = await readForeground();
+    if (foreground === null || (await readForeground()) !== foreground)
+      return refuse('no_agent_in_foreground');
+    // Without the screen, because it can show the question or the command.
+    if (await this.isPromptForUser(terminal, target, key.tmuxKeys, foreground))
+      return guardedKey.refuseKey('prompt_open');
+    lifetime.throwIfAborted();
+
+    // No await from here to the dispatch.
+    if (hasDraft() || terminal.pendingPaste(screen.pane.paneId)) return refuse('unsent_input');
+    if (!noPersonActed()) return refuse('screen_changed', otherInput);
+    const at = performance.now();
+    terminal.recordPossibleWrite();
+    session.signalInput();
+    const textParts = allowScreenChange ? [] : guardedKey.findTextParts(screen);
+    const sent = await this.ttyCommand(undefined, (signal) =>
+      guardedKey.dispatchKey(this.executor, screen, key.tmuxKeys, textParts, signal),
+    ).catch(() => ({ outcome: 'unconfirmed' as const }));
+    // A token that was made during the dispatch can show the screen before the key.
+    terminal.recordPossibleWrite();
+
+    if (sent.outcome === 'refused') {
+      const now = await this.readScreen(session, terminal, target).catch(() => null);
+      if (!now) return guardedKey.refuseKey('not_running');
+      const reason =
+        now.parts.terminal !== token.terminal
+          ? 'terminal_changed'
+          : (now.screen.blocked ?? 'screen_changed');
+      return guardedKey.refuseKey(reason, { screen: now.token });
+    }
+    this.humanPromptState.takePaneContinuation(target.name);
+    terminal.recordGuardedKey({
+      lifetimeId: session.lifetimeId,
+      key: key.tmuxKeys.at(-1)!,
+      at,
+    });
+    if (sent.outcome !== 'written') {
+      logger.warn({ sessionName: target.name }, 'Guarded key was not confirmed');
+      return { outcome: 'unconfirmed' };
+    }
+    const screenAtSend = sent.screen.frame === screen.frame ? 'same' : 'changed';
+    return { outcome: 'written', screenAtSend, screen: sent.screen };
+  }
+
+  /** Null when tmux gave no clear answer. The token holds the input state from before the reading. */
+  private async readScreen(
+    session: GuardedKeySession,
+    terminal: TerminalInputState,
+    target: SessionTarget | PinnedPane,
+  ): Promise<{ screen: PaneScreen; parts: ScreenTokenParts; token: TokenScreen } | null> {
+    const { writeSequence } = terminal;
+    const screen = await this.ttyCommand(session.disposedSignal, (signal) =>
+      guardedKey.readPaneScreen(this.executor, target, signal),
+    ).catch(() => null);
+    this.ttyShutdown.signal.throwIfAborted();
+    if (!screen || session.disposedSignal.aborted || terminal.signal.aborted) return null;
+    const parts = guardedKey.screenTokenParts(session.lifetimeId, writeSequence, screen);
+    const screenToken = guardedKey.formatScreenToken(parts);
+    return { screen, parts, token: { screenToken, text: screen.text } };
+  }
+
+  /** Outside the pane queue, so that a person can type during this time. */
+  private async waitForScreenChange(
+    session: GuardedKeySession,
+    terminal: TerminalInputState,
+    before: PaneScreen,
+  ) {
+    const deadline = performance.now() + SCREEN_CHANGE_TIMEOUT_MS;
+    while (true) {
+      const now = await this.readScreen(session, terminal, before.pane).catch(() => null);
+      if (!now || now.screen.identity !== before.identity) return null;
+      if (now.screen.frame !== before.frame || performance.now() >= deadline) return now;
+      await new Promise((resolve) => setTimeout(resolve, SCREEN_CHANGE_INTERVAL_MS));
+    }
   }
 
   async deliverGuarded(
@@ -1002,9 +1308,27 @@ export class TerminalIOService implements BeforeApplicationShutdown {
             ? await this.tryPinPane(target, terminal.signal)
             : undefined);
         if (protection) draft = this.humanPromptState.captureDraftTarget(target.name);
+        const personal = options.humanPrompt || options.directReply;
+        const destination = () => guard?.destination ?? target;
+        const operatorCheck = personal
+          ? undefined
+          : this.checkOperatorHold(terminal, options, destination);
+        const choosePromptCheck = () => {
+          if (options.directReply) return this.checkReply(terminal, target, options);
+          if (options.humanPrompt)
+            return this.checkPersonalMessage(terminal, target, options, destination);
+          if (guest) return operatorCheck;
+          return this.checkPromptHold(terminal, target, options, operatorCheck, destination);
+        };
         const assertPaneAvailable = (paneId?: string) => {
           const pending = terminal.pendingPaste(paneId);
-          if (pending === 'interrupted') throw new deliveryMod.InterruptedPasteError();
+          if (
+            pending === 'interrupted' ||
+            (pending === 'stopped' && (guest || options.directReply))
+          )
+            throw new deliveryMod.InterruptedPasteError();
+          // `checkPromptHold` decides on it.
+          if (pending === 'stopped') return;
           if (options.failureNotice && pending)
             throw new Error('Failure notice would submit pending paste-only input');
         };
@@ -1018,28 +1342,60 @@ export class TerminalIOService implements BeforeApplicationShutdown {
             : terminal.signal,
           options.humanPrompt ? undefined : assertPaneAvailable,
           binding?.verify,
+          choosePromptCheck(),
         );
-        await guard.check('entry');
         try {
+          await guard.check('entry');
           const pending = terminal.pendingPaste(guard.paneId);
           return await send(guard, this.applyFollowNoteGate(options, pending));
+        } catch (error) {
+          if (guard.writePossible) throw error;
+          if (error instanceof deliveryMod.PromptHeldError && error.reason !== 'operator_input')
+            throw error;
+          if (operatorCheck && deliveryMod.canWaitForClearPrompt(error)) {
+            terminal.recordPromptNotClear();
+            throw new deliveryMod.PromptHeldError();
+          }
+          if (personal || !deliveryMod.isUnreadableTerminal(error)) throw error;
+          if (this.isPromptUnresolved(terminal, target)) {
+            terminal.postponePromptCheck();
+            throw new deliveryMod.PromptHeldError('provider_prompt');
+          }
+          const draftBox = this.draftBox(terminal, target);
+          if (terminal.pendingPaste(guard.paneId) === 'stopped' || draftBox !== undefined) {
+            terminal.recordUnsentText(draftBox?.marker ?? options.inputPromptMarker);
+            throw new deliveryMod.PromptHeldError('unsent_text');
+          }
+          throw error;
         } finally {
           if (binding?.pane.inputPossible)
             terminal.recordGuestInput(binding.pane.paneId, binding.lifetime);
           // A failed paste can still leave text for the next operation in the pane FIFO.
-          if (!options.humanPrompt && guard.pastePossible && !guard.submitKeysSucceeded) {
+          if (
+            !options.humanPrompt &&
+            guard.pastePossible &&
+            !guard.submitKeysSucceeded &&
+            !guard.stopped
+          ) {
             const kind = pendingPasteKind(pasteOnly, options.outsideText, text);
             terminal.recordPaste(guard.paneId, kind, binding?.lifetime);
           }
           if (guard.submitted) terminal.recordSubmission(guard.paneId, binding?.lifetime);
+          if (guard.stopped && guard.pastePossible) terminal.recordPaste(guard.paneId, 'stopped');
+          if (guard.submitted && personal) terminal.requestHoldCheck(HUMAN_DRAFT_IDLE_GRACE_MS);
         }
       },
-      () =>
-        Boolean(
-          !guest && guard?.writePossible && sameDraft() && (protection || changesComposer(options)),
-        ),
-      protectedDelivery?.signal,
-      guest || Boolean(protection),
+      {
+        endsDraft: () =>
+          Boolean(
+            !guest &&
+              guard?.writePossible &&
+              sameDraft() &&
+              (protection || changesComposer(options)),
+          ),
+        admissionSignal: protectedDelivery?.signal,
+        preserveContinuation: guest || Boolean(protection),
+      },
     );
     if (!protectedDelivery) return pending;
     const { signal } = protectedDelivery;
@@ -1056,16 +1412,702 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     });
   }
 
+  /**
+   * The one place that lets an automatic message into a terminal while the provider can wait for a
+   * person. It runs inside the pane queue directly before each write. A prompt can still open
+   * between the answer of the provider and the write.
+   */
+  private checkPromptHold(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+    options: Omit<DeliveryOptions, 'agentId'>,
+    operatorCheck: deliveryMod.PromptHoldCheck | undefined,
+    destination: () => SessionTarget | PinnedPane,
+  ): deliveryMod.PromptHoldCheck | undefined {
+    if (!this.providerPrompt) return operatorCheck;
+    // The queue of the recipient keeps the order with the messages that wait already.
+    if (options.refuseDuringHold && (terminal.promptHold || terminal.hasLine))
+      throw new deliveryMod.PromptHeldError('provider_prompt');
+    const { inputPromptMarker } = options;
+    const read = this.promptReader(terminal, target, options);
+    const isOpen = (reading: PromptReading) =>
+      this.recordPromptState(terminal, target, reading, inputPromptMarker);
+    // This delivery is the one that a person released over a menu.
+    let passesMenu = false;
+    // The first write consumes the hold. Keep its IDs through the final Enter.
+    let releasedIds: readonly string[] | undefined;
+    const requireReadable = terminal.releasedOnReadableLog;
+    const mayContinue = (reading: PromptReading) => {
+      // The watcher may already have retired the last ID. An unreadable log could
+      // now hide its successor even though there is no cached prompt to return.
+      if (requireReadable && !reading.state.logComplete) {
+        if (reading.state.kind === 'waiting') {
+          isOpen(reading);
+          return false;
+        }
+        terminal.recordOpenPrompt({
+          isReported: true,
+          fromScreen: true,
+          logPromptIds: [],
+          screenMenu: reading.state.kind !== 'clear' && terminal.promptHold?.screenMenu,
+          inputPromptMarker,
+        });
+        return false;
+      }
+      return (
+        (passesMenu && coversPrompt(releasedIds, reading.state, requireReadable)) ||
+        !isOpen(reading)
+      );
+    };
+    const verifyPrompt = async (foregroundGroup: number) => {
+      const isTyping =
+        terminal.promptHold && this.humanPromptState.getState(target.name).phase === 'draft_active';
+      if (isTyping) {
+        terminal.postponePromptCheck();
+        throw new deliveryMod.PromptHeldError('provider_prompt');
+      }
+      const reading = await read(foregroundGroup);
+      const hold = terminal.promptHold;
+      if (
+        hold?.releasedOverMenu &&
+        coversPrompt(hold.logPromptIds, reading.state, requireReadable)
+      ) {
+        passesMenu = true;
+        releasedIds = hold.logPromptIds;
+      }
+      if (!mayContinue(reading)) throw new deliveryMod.PromptHeldError('provider_prompt');
+      return reading.state;
+    };
+    let draftVerified = false;
+    const verifyNoTextLeft = async (foregroundGroup: number) => {
+      await verifyPrompt(foregroundGroup);
+      const screen = await this.readPromptScreen(terminal, destination());
+      if (screen && isInputBoxEmpty(terminal, inputPromptMarker, screen))
+        return terminal.endStoppedPaste(screen.pane.paneId);
+      terminal.recordUnsentText(inputPromptMarker);
+      throw new deliveryMod.PromptHeldError('unsent_text');
+    };
+    return {
+      get passesMenu() {
+        return passesMenu;
+      },
+      end: () => {
+        operatorCheck?.end();
+        if (draftVerified) terminal.draftEndUnproven = false;
+        terminal.recheckPermissionOnDelivery = false;
+        terminal.releasedOnReadableLog = false;
+        terminal.endPromptHold();
+      },
+      verify: async (stage, foregroundGroup) => {
+        const pane = destination();
+        const paneId = 'paneId' in pane ? pane.paneId : undefined;
+        if (foregroundGroup !== undefined && terminal.pendingPaste(paneId) === 'stopped')
+          await verifyNoTextLeft(foregroundGroup);
+        await operatorCheck?.verify(stage);
+        // The next check comes directly before the first write.
+        if (stage === 'entry' || foregroundGroup === undefined) return;
+        const before = this.humanPromptState.getState(target.name);
+        // Not every writer waits in the queue, so an open draft counts here too. It needs no reading.
+        const isDrafting = before.phase === 'draft_active';
+        const box = isDrafting
+          ? this.providerPrompt?.inputBox?.(target)
+          : this.draftBox(terminal, target);
+        const state = await verifyPrompt(foregroundGroup);
+        if (!isDrafting && state.kind === 'unknown' && state.allowUnknownDraft) return;
+        // A provider can take the key and leave the draft. Consume the proof only when
+        // the first write is authorized, so a cancelled delivery cannot waive the next check.
+        if (box === undefined) return;
+        const screen = box && !isDrafting && (await this.readPromptScreen(terminal, pane));
+        if (
+          !box ||
+          !screen ||
+          !('paneId' in pane) ||
+          ('pid' in pane && pane.pid !== screen.panePid) ||
+          !this.humanPromptState.sameInput(target.name, before) ||
+          !this.sameInputBox(target, box) ||
+          !isInputBoxEmpty(terminal, box.marker, screen)
+        ) {
+          // The draft can be over already, for example a digit that answered a prompt.
+          terminal.recordUnsentText(box?.marker, isDrafting && !terminal.promptHold);
+          throw new deliveryMod.PromptHeldError('unsent_text');
+        }
+        draftVerified = true;
+      },
+      canGoOn: async (foregroundGroup) => mayContinue(await read(foregroundGroup)),
+      verifyBeforeRefusal: async (foregroundGroup) => {
+        await verifyPrompt(foregroundGroup);
+      },
+    };
+  }
+
+  private draftBox(terminal: TerminalInputState, target: SessionTarget) {
+    return terminal.draftEndUnproven ? this.providerPrompt?.inputBox?.(target) : undefined;
+  }
+
+  hasUnprovenDraft(name: string): boolean {
+    const terminal = this.humanPromptState.findTerminalInput(name);
+    return !!terminal && this.draftBox(terminal, { name }) !== undefined;
+  }
+
+  private sameInputBox(target: SessionTarget, box: ProviderInputBox): boolean {
+    const current = this.providerPrompt?.inputBox?.(target);
+    return current?.sessionId === box.sessionId && current.marker === box.marker;
+  }
+
+  /** For one delivery. */
+  private promptReader(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+    { protectedDelivery }: Pick<DeliveryOptions, 'protectedDelivery'>,
+  ): (foregroundGroup: number | undefined) => Promise<PromptReading> {
+    // The first write consumes the hold. A release must never exempt the later Enter.
+    const recheck = terminal.recheckPermissionOnDelivery || terminal.promptHold?.released === true;
+    let isReadable = true;
+    return async (foregroundGroup) => {
+      if (!isReadable) return UNKNOWN_READING;
+      const signal = protectedDelivery?.signal;
+      const reading = await this.readPromptState(terminal, target, foregroundGroup, signal);
+      isReadable = recheck || canAskAgain(reading.state);
+      return reading;
+    };
+  }
+
+  /** For one delivery of a person. True while a prompt can be open. */
+  private personalPromptReader(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+  ): (foregroundGroup?: number) => Promise<boolean> {
+    let isReadable = true;
+    return async (foregroundGroup) => {
+      if (!this.providerPrompt) return false;
+      const reading = isReadable
+        ? await this.readPromptOfProgram(terminal, target, foregroundGroup)
+        : UNKNOWN_READING;
+      if (!reading) return false;
+      isReadable = canAskAgain(reading.state);
+      return this.recordPromptState(terminal, target, reading);
+    };
+  }
+
+  /** A message of a person is never the answer to a prompt. */
+  private checkPersonalMessage(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+    options: Omit<DeliveryOptions, 'agentId'>,
+    destination: () => SessionTarget | PinnedPane,
+  ): deliveryMod.PromptHoldCheck {
+    const inputCheck = options.refuseVisibleInput
+      ? this.checkVisibleInput(terminal, options, destination)
+      : undefined;
+    const isPromptOpen = options.refuseOpenPrompt && this.personalPromptReader(terminal, target);
+    return {
+      end: () => undefined,
+      verify: async (stage, foregroundGroup) => {
+        // The next check comes directly before the first write.
+        if (stage === 'entry') return;
+        if (isPromptOpen && (await isPromptOpen(foregroundGroup)))
+          throw new deliveryMod.PromptNotClearError('provider_prompt');
+        await inputCheck?.verify(stage);
+      },
+      canGoOn: async (foregroundGroup) => !isPromptOpen || !(await isPromptOpen(foregroundGroup)),
+    };
+  }
+
+  /**
+   * True when the operator must not send these keys. A menu that a person opened needs no answer of
+   * the user. In a menu of a screen that can confirm something, the operator can still move, and
+   * leave it with the keys that the screen offers for that.
+   */
+  private async isPromptForUser(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+    keys: readonly string[],
+    foregroundGroup?: number,
+  ): Promise<boolean> {
+    if (!this.providerPrompt) return false;
+    const reading = await this.readPromptOfProgram(terminal, target, foregroundGroup);
+    if (!reading) return false;
+    // It can close a question that is over.
+    this.recordPromptState(terminal, target, reading);
+    const { state } = reading;
+    if (state.kind === 'waiting' && state.prompt !== 'dialog open') {
+      const onlyMoves =
+        state.fromScreen &&
+        state.prompt === 'other' &&
+        keys.every((key) => isNavigationKey(key) || state.leaveKeys?.includes(key));
+      if (!onlyMoves) return true;
+    }
+    return (
+      this.providerPrompt.findOpenQuestion(target) !== undefined ||
+      (state.kind === 'unknown' && this.permissionMarks(target).length > 0)
+    );
+  }
+
+  /** Undefined when the shell has the terminal: then no prompt of the provider can be open. */
+  private async readPromptOfProgram(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+    foregroundGroup?: number,
+  ): Promise<PromptReading | undefined> {
+    if (foregroundGroup !== undefined)
+      return this.readPromptState(terminal, target, foregroundGroup);
+    const signal = AbortSignal.any([terminal.signal, this.ttyShutdown.signal]);
+    const foreground = await readForegroundState(this.executor, target, signal);
+    if (foreground.kind === 'shell') return undefined;
+    return this.readPromptState(
+      terminal,
+      target,
+      foreground.kind === 'program' ? foreground.foregroundGroup : undefined,
+    );
+  }
+
+  /**
+   * The reply to a question closes its picker with Escape and then sends text. It may answer only
+   * this question, so another prompt refuses it or stops it. So does an unknown state: the Escape can
+   * bring the permission prompt of a sub-agent to the front, and an Enter would approve it.
+   */
+  private checkReply(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+    options: Omit<DeliveryOptions, 'agentId'>,
+  ): deliveryMod.PromptHoldCheck | undefined {
+    const { providerPrompt } = this;
+    if (!providerPrompt) return undefined;
+    const read = this.promptReader(terminal, target, options);
+    let answeredId: string | undefined;
+    return {
+      end: () => undefined,
+      verify: async (stage, foregroundGroup) => {
+        // The next check comes directly before the first write.
+        if (stage === 'entry') return;
+        const { state, questionId } = await read(foregroundGroup);
+        if (!isQuestion(state)) throw new deliveryMod.PromptNotClearError('provider_prompt');
+        answeredId = questionId;
+      },
+      canGoOn: async (foregroundGroup) => {
+        const { state } = await read(foregroundGroup);
+        // The provider can still report the picker that the Escape just closed.
+        if (state.kind !== 'clear' && !isQuestion(state)) return false;
+        const question = providerPrompt.findOpenQuestion(target);
+        return !question || question.id === answeredId;
+      },
+    };
+  }
+
+  private async readPromptState(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+    foregroundGroup: number | undefined,
+    signal?: AbortSignal,
+  ): Promise<PromptReading> {
+    if (!this.providerPrompt) return UNKNOWN_READING;
+    const questionId = this.providerPrompt.findOpenQuestion(target)?.id;
+    const signals = [terminal.signal, this.ttyShutdown.signal, ...(signal ? [signal] : [])];
+    const askedAt = performance.now();
+    const state = await this.providerPrompt.read(target, foregroundGroup, AbortSignal.any(signals));
+    this.ttyShutdown.signal.throwIfAborted();
+    terminal.signal.throwIfAborted();
+    this.providerPrompt.observePermissions?.(target, state, askedAt);
+    // Another prompt can be open while the hook of the question still runs.
+    if (isQuestion(state) && questionId !== undefined) terminal.seenQuestionId = questionId;
+    return { state, questionId };
+  }
+
+  logPromptIds(sessionId: string): string[] {
+    return this.providerPrompt?.logPrompts?.(sessionId).map((entry) => entry.requestId) ?? [];
+  }
+
+  permissionMarks(target: SessionTarget): readonly PermissionMark[] {
+    return this.providerPrompt?.permissionMarks?.(target) ?? [];
+  }
+
+  /** Records the answer of the provider. Returns true while a prompt can be open. */
+  private recordPromptState(
+    terminal: TerminalInputState,
+    target: SessionTarget,
+    { state, questionId }: PromptReading,
+    inputPromptMarker?: string,
+  ): boolean {
+    const { providerPrompt } = this;
+    if (!providerPrompt) return false;
+    // Read after the request, because a question can open or end during it.
+    const question = providerPrompt.findOpenQuestion(target);
+    const hold = terminal.promptHold;
+    if (state.kind === 'waiting') {
+      const { fromScreen } = state;
+      const marks =
+        !fromScreen && (state.prompt === 'permission prompt' || (isQuestion(state) && question))
+          ? this.permissionMarks(target)
+          : [];
+      // A refused chat or key must not take back the release over this menu.
+      if (
+        !(
+          fromScreen &&
+          hold?.releasedOverMenu &&
+          coversPrompt(hold.logPromptIds, state, terminal.releasedOnReadableLog)
+        )
+      )
+        terminal.recordOpenPrompt({
+          isReported: true,
+          fromScreen,
+          screenMenu:
+            state.screen === 'unknown'
+              ? hold?.screenMenu
+              : state.screen === 'waiting' || (fromScreen && !state.logPromptIds),
+          logPromptIds: state.logPromptIds,
+          permissionIds: marks.length ? marks.map((mark) => mark.requestId) : undefined,
+          inputPromptMarker,
+        });
+      return true;
+    }
+    if (state.kind === 'clear') {
+      terminal.recordPromptOver();
+      if (!question) return false;
+      // `busy` can also mean that the picker did not open yet. No elapsed time proves the opposite.
+      const isOver = state.activity === 'idle' || terminal.seenQuestionId === question.id;
+      if (question.id === questionId && isOver) {
+        providerPrompt.closeQuestion(target, question);
+        return false;
+      }
+      terminal.recordOpenPrompt({ isReported: false, inputPromptMarker });
+      return true;
+    }
+    const marks = this.permissionMarks(target);
+    if (
+      (state.logComplete && hold?.logPromptIds && !hold.screenMenu) ||
+      (hold?.permissionIds && !marks.some((mark) => hold.permissionIds?.includes(mark.requestId)))
+    )
+      terminal.recordPromptOver();
+    const reported = terminal.promptHold?.isReported ?? false;
+    if (!question && !marks.length && (!reported || hold?.released)) return false;
+    terminal.recordOpenPrompt({
+      isReported: reported,
+      permissionIds: reported
+        ? hold?.permissionIds
+        : marks.length
+          ? marks.map((mark) => mark.requestId)
+          : undefined,
+      fromScreen: hold?.fromScreen,
+      screenMenu: hold?.screenMenu,
+      logPromptIds: hold?.logPromptIds,
+      inputPromptMarker,
+    });
+    return true;
+  }
+
+  /** The last known state still holds messages. */
+  private isPromptUnresolved(terminal: TerminalInputState, target: SessionTarget): boolean {
+    const hold = terminal.promptHold;
+    if (!hold || hold.released) return false;
+    return (
+      hold.isReported ||
+      !!this.providerPrompt?.findOpenQuestion(target) ||
+      this.permissionMarks(target).length > 0
+    );
+  }
+
+  /**
+   * A person wants to send the waiting messages now. Returns false while the provider reports an open
+   * prompt, or while a recent question has no known end. A menu that only the screen shows does not
+   * refuse a person who was warned about it. Otherwise the holds are released.
+   */
+  async releaseHolds(target: SessionTarget, options?: ReleaseOptions): Promise<boolean> {
+    const before = this.humanPromptState.getState(target.name);
+    return this.runPaneOperation(
+      target,
+      async (terminal) => {
+        const { providerPrompt } = this;
+        let logComplete: boolean | undefined;
+        if (providerPrompt) {
+          const reading = (await this.readPromptOfProgram(terminal, target)) ?? UNKNOWN_READING;
+          if (!this.humanPromptState.sameInput(target.name, before)) return false;
+          const { state, questionId } = reading;
+          if (
+            options?.logPromptIds?.length &&
+            !options.draftWarningShown &&
+            (before.phase === 'draft_active' || this.draftBox(terminal, target) !== undefined)
+          )
+            return false;
+          logComplete = state.logComplete;
+          if (state.kind === 'waiting') {
+            if (!state.fromScreen) return false;
+            // Also when refused, so that the page shows the menu and can warn about it.
+            this.recordPromptState(terminal, target, reading);
+            if (!options?.menuWarningShown || !coversPrompt(options.logPromptIds, state))
+              return false;
+          }
+          const question = providerPrompt.findOpenQuestion(target);
+          const isClear = state.kind === 'clear' && question?.id === questionId;
+          if (question && !isClear && question.expiresAt > Date.now()) return false;
+          if (
+            state.kind === 'unknown' &&
+            (this.permissionMarks(target).length || options?.permissionMarks?.length)
+          ) {
+            if (
+              !options?.permissionWarningShown ||
+              !options.permissionMarks?.length ||
+              !providerPrompt.releasePermissions?.(target, options.permissionMarks)
+            )
+              return false;
+            terminal.recheckPermissionOnDelivery = true;
+          }
+          if (question) providerPrompt.closeQuestion(target, question);
+          if (state.kind === 'waiting' && state.logPromptIds)
+            providerPrompt.releaseUncertain?.(target, state.logPromptIds);
+        }
+        if (!this.humanPromptState.sameInput(target.name, before)) return false;
+        terminal.releaseHolds(options, logComplete);
+        return true;
+      },
+      { preserveContinuation: true, recordsOwnWrites: true },
+    );
+  }
+
+  /**
+   * Call when the time for the next check came, but nothing that waits may go out. Without a delivery
+   * nobody else would end a released hold, or see that the prompt is over or that the text of a
+   * draft or a stopped delivery is gone.
+   */
+  settleHoldWithoutDelivery({ name }: SessionTarget): void {
+    const terminal = this.humanPromptState.findTerminalInput(name);
+    terminal?.endReleasedHolds();
+    if (!terminal?.promptHold) return;
+    if (terminal.pendingPaste() === 'stopped' || this.draftBox(terminal, { name }) !== undefined)
+      this.checkInputBox(name);
+    else if (terminal.promptHold.reason === 'unsent_text' && !terminal.hasReportedPrompt)
+      terminal.endPromptHold();
+    else this.runCheck(this.endAnsweredPromptHold({ name }));
+  }
+
+  /** `unknown` never ends the hold. The next event or the 30 s timer asks again. */
+  private endAnsweredPromptHold(target: SessionTarget): Promise<void> {
+    return this.runPaneOperation(
+      target,
+      async (terminal) => {
+        const reading = (await this.readPromptOfProgram(terminal, target)) ?? UNKNOWN_READING;
+        if (this.recordPromptState(terminal, target, reading)) return;
+        // A waiting notice still needs the hold if typing began during the read.
+        if (
+          terminal.promptHold?.logPromptIds &&
+          this.humanPromptState.getState(target.name).phase === 'draft_active'
+        )
+          return;
+        if (
+          reading.state.kind === 'clear' ||
+          (reading.state.kind === 'unknown' &&
+            ((reading.state.logComplete && terminal.promptHold?.logPromptIds) ||
+              terminal.promptHold?.permissionIds))
+        )
+          terminal.endPromptHold();
+        else terminal.postponePromptCheck();
+      },
+      { preserveContinuation: true, recordsOwnWrites: true },
+    );
+  }
+
+  /**
+   * A key that answers the prompt of the provider can look like the start of a draft. When the
+   * provider then has no open prompt, an empty input box proves that no draft is left. It also
+   * proves that the text of a stopped delivery is gone. Both must end although nothing waits.
+   */
+  private followAnsweredPrompt(name: string): void {
+    clearTimeout(this.answeredPromptTimers.get(name));
+    this.answeredPromptTimers.delete(name);
+    const terminal = this.humanPromptState.findTerminalInput(name);
+    if (this.closing || !terminal) return;
+    const checkAt =
+      terminal.promptHold && this.canEndDraft(terminal, name)
+        ? terminal.nextCheckAt
+        : terminal.boxCheckAt;
+    if (checkAt === undefined) return;
+    const delayMs = Math.max(
+      0,
+      Math.ceil(Math.max(checkAt, terminal.keyQuietUntil) - performance.now()),
+    );
+    const timer = setTimeout(() => {
+      this.answeredPromptTimers.delete(name);
+      this.checkInputBox(name);
+    }, delayMs);
+    timer.unref?.();
+    this.answeredPromptTimers.set(name, timer);
+  }
+
+  private checkInputBox(name: string): void {
+    this.runCheck(this.readBoxAfterPrompt({ name }));
+  }
+
+  private runCheck(check: Promise<void>): void {
+    void check.catch((error: unknown) =>
+      logger.debug(
+        { error: error instanceof Error ? error.name : typeof error },
+        'Could not check the terminal after a prompt',
+      ),
+    );
+  }
+
+  private canEndDraft(terminal: TerminalInputState, name: string): boolean {
+    return (
+      (terminal.keyCanHaveAnswered || isKnownPromptBox(terminal.promptHold?.inputPromptMarker)) &&
+      this.humanPromptState.getState(name).phase === 'draft_active'
+    );
+  }
+
+  private readBoxAfterPrompt(target: SessionTarget): Promise<void> {
+    return this.runPaneOperation(
+      target,
+      async (terminal) => {
+        // A key came in between, or the timer was a fraction of a millisecond early.
+        const quietMs = terminal.keyQuietUntil - performance.now();
+        if (quietMs > 0) return terminal.requestPromptCheck(quietMs);
+        terminal.takeBoxCheck();
+        const hasDraft = this.canEndDraft(terminal, target.name);
+        if (!hasDraft) terminal.keyCanHaveAnswered = false;
+        const hasStoppedText = terminal.pendingPaste() === 'stopped';
+        const box = terminal.promptHold ? this.draftBox(terminal, target) : undefined;
+        if (!hasDraft && !hasStoppedText && box === undefined) return;
+        const launch =
+          hasDraft && box === undefined ? this.providerPrompt?.inputBox?.(target) : box;
+        const marker = launch?.marker ?? terminal.promptHold?.inputPromptMarker;
+        const before = this.humanPromptState.getState(target.name);
+        const { generation } = before;
+        const reading = (await this.readPromptOfProgram(terminal, target)) ?? UNKNOWN_READING;
+        if (
+          hasDraft &&
+          terminal.logAnswerEnded(this.humanPromptState.getState(target.name)) &&
+          this.humanPromptState.endDraft(target.name, generation)
+        ) {
+          // A picker ending says nothing about text left by a stopped paste.
+          terminal.recordEmptyBox(false);
+          return;
+        }
+        if (this.recordPromptState(terminal, target, reading)) return;
+        const isClear = reading.state.kind === 'clear';
+        if (!isClear && !hasStoppedText && box === undefined) return terminal.postponePromptCheck();
+        const screen = await this.readPromptScreen(terminal, target);
+        if (
+          !screen ||
+          launch === null ||
+          (launch && !this.sameInputBox(target, launch)) ||
+          !this.humanPromptState.sameInput(target.name, before) ||
+          !isInputBoxEmpty(terminal, marker, screen)
+        ) {
+          if (terminal.promptHold && (terminal.pendingPaste() === 'stopped' || box !== undefined))
+            terminal.recordUnsentText(marker);
+          else terminal.postponePromptCheck();
+          return;
+        }
+        terminal.endStoppedPaste(screen.pane.paneId);
+        if (!hasDraft || (isClear && this.humanPromptState.endDraft(target.name, generation)))
+          terminal.recordEmptyBox(hasStoppedText || box !== undefined);
+        else terminal.postponePromptCheck();
+      },
+      { preserveContinuation: true, recordsOwnWrites: true },
+    );
+  }
+
+  /** Runs inside the pane queue, where no other key can come between the check and the write. */
+  private checkOperatorHold(
+    terminal: TerminalInputState,
+    options: Omit<DeliveryOptions, 'agentId'>,
+    destination: () => SessionTarget | PinnedPane,
+  ): deliveryMod.PromptHoldCheck | undefined {
+    const hold = terminal.operatorHold;
+    if (!hold) return undefined;
+    if (options.refuseDuringHold || performance.now() < hold.until)
+      throw new deliveryMod.PromptHeldError();
+    const pending = terminal.pendingPaste();
+    if (pending && pending !== 'stopped') {
+      terminal.recordPromptNotClear();
+      throw new deliveryMod.PromptHeldError();
+    }
+    const marker = options.inputPromptMarker;
+    return {
+      end: () => terminal.endOperatorHold(),
+      verify: async () => {
+        // A person can release the hold during the checks.
+        const current = terminal.operatorHold;
+        if (!current) return;
+        const target = destination();
+        const screen = await this.readPromptScreen(terminal, target);
+        const clear =
+          screen &&
+          !screen.blocked &&
+          !terminal.pendingPaste() &&
+          this.humanPromptState.getState(target.name).phase !== 'draft_active' &&
+          (canReadPromptBox(marker, screen.text.split('\n'))
+            ? isPromptBoxClear(marker, screen)
+            : current.turnStarted);
+        if (!clear) throw new deliveryMod.PromptHeldError();
+      },
+    };
+  }
+
+  /**
+   * For a message that a person sends now. It never waits, and it goes out when nobody can tell what
+   * the prompt shows. The hold stays as it is.
+   */
+  private checkVisibleInput(
+    terminal: TerminalInputState,
+    { inputPromptMarker: marker }: Omit<DeliveryOptions, 'agentId'>,
+    destination: () => SessionTarget | PinnedPane,
+  ): deliveryMod.PromptHoldCheck {
+    return {
+      end: () => undefined,
+      verify: async (stage) => {
+        // The next check comes directly before the first write.
+        const hasUnsentText = terminal.pendingPaste() === 'stopped';
+        if (stage === 'entry' || !isKnownPromptBox(marker)) return;
+        if (!hasUnsentText && !terminal.operatorHold) return;
+        const target = destination();
+        // A key that answered the prompt can look like a draft, so a draft does not excuse the text.
+        const hasDraft = () =>
+          !hasUnsentText && this.humanPromptState.getState(target.name).phase === 'draft_active';
+        if (hasDraft()) return;
+        const screen = await this.readPromptScreen(terminal, target);
+        if (screen && !screen.blocked && !hasDraft() && showsPromptInput(marker, screen))
+          throw new deliveryMod.PromptNotClearError(
+            hasUnsentText ? 'unsent_text' : 'operator_input',
+          );
+      },
+    };
+  }
+
+  private async readPromptScreen(terminal: TerminalInputState, target: SessionTarget | PinnedPane) {
+    const screen = await this.ttyCommand(terminal.signal, (signal) =>
+      guardedKey.readPaneScreen(this.executor, target, signal),
+    ).catch(() => null);
+    this.ttyShutdown.signal.throwIfAborted();
+    terminal.signal.throwIfAborted();
+    return screen;
+  }
+
+  /**
+   * Repeats an automatic delivery that `PromptHeldError` refused, until it ran, failed in another
+   * way or the terminal ended.
+   */
+  async deliverAfterHold<T>(target: SessionTarget, attempt: () => Promise<T>): Promise<T> {
+    const terminal = this.humanPromptState.captureTerminalInput(target.name);
+    const notice = terminal.addWaitingNotice();
+    try {
+      while (true) {
+        await this.humanPromptState.waitForTurn(target.name, notice, terminal.signal);
+        terminal.signal.throwIfAborted();
+        try {
+          return await attempt();
+        } catch (error) {
+          if (!(error instanceof deliveryMod.PromptHeldError)) throw error;
+        }
+      }
+    } finally {
+      notice.end();
+    }
+  }
+
   // Must be created inside the pane operation: human input bumps these counters before its
   // keys queue behind the pane lock, so a change means a human acted during this delivery.
   private submitGuard(target: SessionTarget): SubmitGuard {
     const before = this.humanPromptState.getState(target.name);
-    return () => {
-      const now = this.humanPromptState.getState(target.name);
-      return (
-        now.generation === before.generation && now.executedInputEpoch === before.executedInputEpoch
-      );
-    };
+    return () => this.humanPromptState.sameInput(target.name, before);
   }
 
   // The typed note applies to the whole line, including pastes from earlier receipts.
@@ -1087,9 +2129,15 @@ export class TerminalIOService implements BeforeApplicationShutdown {
   private runPaneOperation<T>(
     target: SessionTarget,
     operation: (terminal: TerminalInputState, previousContinuation?: symbol) => Promise<T> | T,
-    endsDraft?: () => boolean,
-    admissionSignal?: AbortSignal,
-    preserveContinuation = false,
+    {
+      endsDraft,
+      admissionSignal,
+      preserveContinuation = false,
+      recordsOwnWrites = false,
+      fromPerson = false,
+      submits = false,
+      isDigit = false,
+    }: PaneOperationOptions = {},
   ): Promise<T> {
     if (this.closing) return Promise.reject(new TerminalIOClosingError());
 
@@ -1102,12 +2150,22 @@ export class TerminalIOService implements BeforeApplicationShutdown {
     return queue
       .run(async () => {
         terminal.signal.throwIfAborted();
+        if (!recordsOwnWrites) terminal.recordPossibleWrite();
         try {
           return await operation(
             terminal,
             preserveContinuation ? undefined : this.humanPromptState.takePaneContinuation(key),
           );
         } finally {
+          // A token that was made during the operation can show a screen before its last write.
+          if (!recordsOwnWrites) terminal.recordPossibleWrite();
+          if (fromPerson)
+            terminal.recordPersonKey(
+              isDigit && this.providerPrompt !== undefined,
+              this.humanPromptState.getState(key),
+            );
+          if (submits) terminal.requestHoldCheck(HUMAN_DRAFT_IDLE_GRACE_MS);
+          else if (fromPerson) terminal.requestPromptCheck(HUMAN_DRAFT_IDLE_GRACE_MS);
           if (!terminal.signal.aborted && endsDraft?.())
             this.humanPromptState.invalidateDraftTarget(key);
         }
@@ -1171,6 +2229,45 @@ function pendingPasteKind(pasteOnly: boolean, outsideText: boolean | undefined, 
   if (!pasteOnly) return 'interrupted';
   if (outsideText !== false || deliveryMod.startsWithCommand(text)) return 'no-note';
   return 'eligible';
+}
+
+function coversPrompt(
+  ids: readonly string[] | undefined,
+  state: ProviderPromptState,
+  requireReadable = false,
+): boolean {
+  if (requireReadable && !state.logComplete) return false;
+  if (state.kind === 'clear') return false;
+  if (state.kind === 'unknown') return !state.logComplete || !ids?.length;
+  return state.logPromptIds ? state.logPromptIds.every((id) => ids?.includes(id)) : !ids?.length;
+}
+
+function isQuestion(state: ProviderPromptState): boolean {
+  return state.kind === 'waiting' && state.prompt === 'input needed';
+}
+
+/**
+ * After a request to a provider without an answer, ask no second time in this delivery: it can cost
+ * the whole time limit. A reading of the screen is cheap, and it often fails while a program starts.
+ */
+function canAskAgain(state: ProviderPromptState): boolean {
+  return state.kind !== 'unknown' || state.fromScreen === true;
+}
+
+/** Such a key can choose an entry of a prompt without Enter. */
+function isSingleDigit(keys: readonly string[]): boolean {
+  return /^\d$/.test(keys.at(-1) ?? '');
+}
+
+/** Also true for a box where a stopped delivery left text before. */
+function isInputBoxEmpty(
+  terminal: TerminalInputState,
+  marker: string | undefined,
+  screen: PaneScreen,
+): boolean {
+  const pending = terminal.pendingPaste(screen.pane.paneId);
+  if (screen.blocked || (pending && pending !== 'stopped')) return false;
+  return marker === undefined ? isAnyPromptBoxClear(screen) : isPromptBoxClear(marker, screen);
 }
 
 function changesComposer(options: Pick<DeliveryOptions, 'submitKeys' | 'preKeys'>): boolean {

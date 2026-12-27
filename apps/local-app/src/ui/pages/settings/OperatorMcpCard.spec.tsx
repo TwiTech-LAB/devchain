@@ -5,7 +5,7 @@ import {
   CLOUD_TARGET_STORAGE_KEY,
 } from '@/ui/lib/cloud-target';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { OperatorMcpConfig } from '@/modules/operator-mcp/operator-mcp-access.service';
 import { BackendBoundary } from '@/ui/components/BackendBoundary';
@@ -24,6 +24,7 @@ const config: OperatorMcpConfig = {
   localEnabled: true,
   remoteEnabled: false,
   confirmDestructive: true,
+  codeReadingEnabled: true,
   hasToken: false,
   tokenCreatedAt: null,
   claimedHost: false,
@@ -67,6 +68,8 @@ const publicLinkUrl = '/api/operator-mcp/public-link';
 const fetchMock = jest.fn();
 const remotesFetchMock = jest.fn();
 const helperFetchMock = jest.fn();
+const routineUrl = '/api/operator-mcp/routine-answers';
+const routineFetch = jest.fn();
 const helpersUrl = '/api/operator-mcp/helpers';
 const originalFetch = global.fetch;
 
@@ -84,6 +87,18 @@ function pendingResponse() {
 
 function refused(message: string, code?: string) {
   return { ok: false, status: 409, json: async () => ({ message, code }) };
+}
+
+/**
+ * React can wait for its next step on the simulated clock. If the clock goes first, that step is
+ * lost, and React renders nothing more in this file.
+ */
+async function restoreRealClock() {
+  cleanup();
+  await act(async () => {
+    jest.runOnlyPendingTimers();
+  });
+  jest.useRealTimers();
 }
 
 function selectMethod(name: string) {
@@ -138,11 +153,13 @@ function renderCard(method: McpMethod = 'public') {
 }
 
 beforeEach(() => {
+  routineFetch.mockReset().mockResolvedValue(response({ unreadable: false, projects: [] }));
   fetchMock.mockReset();
   remotesFetchMock.mockReset().mockResolvedValue(response({ items: [], total: 0 }));
   helperFetchMock.mockReset().mockResolvedValue(response([]));
   global.fetch = (...args) => {
     const url = String(args[0]);
+    if (url === routineUrl) return routineFetch(...args);
     if (url.startsWith('/api/remotes')) return remotesFetchMock(...args);
     if (url.startsWith(helpersUrl)) return helperFetchMock(...args);
     return fetchMock(...args);
@@ -277,6 +294,122 @@ describe('Operator MCP helpers', () => {
       });
     },
   );
+});
+
+describe('Operator MCP relay state', () => {
+  const endsAt = '2030-01-01T10:20:30.000Z';
+  const shownTime = new Date(endsAt).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const on = {
+    ...config,
+    publicEnabled: true,
+    publicStatus: 'active',
+    publicPublishState: 'accepted',
+    publicUrlBase: 'https://bridge.example/v1/operator-links/c65e5fe4-a00d-403b-bdad-7a4ec8fe2cb9',
+  } satisfies OperatorMcpConfig;
+  type Relay = NonNullable<OperatorMcpConfig['publicRelay']>;
+  const relay = (patch: Partial<Relay>) => ({
+    publicRelay: { problem: null, endsAt: null, changeWaits: false, ...patch },
+  });
+  const outage = `The DevChain sign-in service is not reachable. Connected apps can keep working until about ${shownTime}. If this connection drops or you restart DevChain, it comes back only when the service works again. You can remove access at any time. New VMs, helpers and wider access start when the service is back. The same is true for new projects in connected apps. You stay signed in.`;
+  const paused =
+    'The relay is paused until the sign-in service is back. You stay signed in. Local work continues.';
+  const tooOld =
+    'The relay server is too old for this version of DevChain. Update the server. You stay signed in.';
+  const heldInOutage =
+    'Your change is saved here. Access that you removed has ended. New access starts when the sign-in service is back. Everything else keeps working.';
+  const held =
+    'Your change is saved here. Access that you removed has ended. New access starts when the sign-in service has confirmed it. After many quick changes, this can take up to about a minute. Everything else keeps working.';
+  const down = 'sign-in-unreachable';
+
+  it.each([
+    ['an open tunnel in an outage', relay({ problem: down, endsAt }), outage],
+    [
+      'a held change in an outage',
+      relay({ problem: down, endsAt, changeWaits: true }),
+      outage + heldInOutage,
+    ],
+    ['a held change', relay({ changeWaits: true }), held],
+    [
+      'an outage without a tunnel',
+      { publicStatus: 'connecting', ...relay({ problem: down }) },
+      paused,
+    ],
+    [
+      'an old server',
+      { publicStatus: 'connecting', ...relay({ problem: 'server-too-old' }) },
+      tooOld,
+    ],
+  ] as const)('explains %s under Public access and under OAuth', async (_name, patch, text) => {
+    fetchMock.mockResolvedValue(response({ ...on, ...patch }));
+    renderCard();
+    const notice = async (region: string) =>
+      (
+        await within(await screen.findByRole('region', { name: region })).findAllByRole('status')
+      ).map(({ textContent }) => textContent);
+    expect(await notice('Public access')).toContain(text);
+    selectMethod('OAuth Connections');
+    expect(await notice('OAuth Connections')).toEqual([text]);
+    // Nobody has to sign in again, and no dialog asks for anything.
+    expect(screen.queryByRole('button', { name: /sign in/i })).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('shows nothing while the relay works, or while only the phone uses an open tunnel', async () => {
+    for (const settings of [
+      on,
+      { ...config, ...relay({ problem: down, endsAt, changeWaits: true }) },
+      { ...on, claimedHost: true, ...relay({ problem: down }) },
+    ]) {
+      fetchMock.mockResolvedValue(response(settings));
+      const { unmount } = renderCard();
+      await screen.findByRole('switch', { name: 'Public access' });
+      expect(document.body).not.toHaveTextContent(/sign-in service|is saved here/);
+      unmount();
+    }
+  });
+
+  it('shows the paused relay also while Public access is off, because the phone uses it too', async () => {
+    fetchMock.mockResolvedValue(response({ ...config, ...relay({ problem: down }) }));
+    renderCard();
+    const card = within(await screen.findByRole('region', { name: 'Public access' }));
+    expect(card.getByText(paused)).toBeVisible();
+  });
+
+  it.each(['waiting', 'approved'])('explains the wait next to an %s helper', async (state) => {
+    const helper = {
+      pendingId: 'test',
+      kid: '1a2b3c4d'.repeat(4),
+      label: 'Workstation',
+      safetyCode: '123456',
+      createdAt: 0,
+      approvedAt: '2026-02-01T10:20:30.000Z',
+      lastSeenAt: '2026-02-02T10:20:30.000Z',
+    };
+    let list = [helper];
+    fetchMock.mockResolvedValue(
+      response({ ...on, ...relay({ problem: down, endsAt, changeWaits: true }) }),
+    );
+    helperFetchMock.mockImplementation(async (url) =>
+      response(url === helpersUrl + (state === 'waiting' ? '/pending' : '') ? list : []),
+    );
+    const { unmount } = renderCard();
+    await expand('End-to-end encrypted access');
+    expect(await screen.findByText('Workstation')).toBeVisible();
+    const notes = () =>
+      screen
+        .getAllByRole('note')
+        .filter(({ textContent }) => textContent === outage + heldInOutage);
+    expect(notes()).toHaveLength(1);
+    unmount();
+    list = [];
+    renderCard();
+    await expand('End-to-end encrypted access');
+    expect(await screen.findByText('No approved helpers.')).toBeVisible();
+    expect(notes()).toHaveLength(0);
+  });
 });
 
 it.each([
@@ -534,6 +667,26 @@ it('allows changing destructive call confirmation on a claimed VM', async () => 
   );
 });
 
+it('reads and writes the code reading switch on home', async () => {
+  fetchMock
+    .mockResolvedValueOnce(response(config))
+    .mockResolvedValueOnce(response({ ...config, codeReadingEnabled: false }));
+  renderCard();
+  selectMethod('Advanced');
+  const codeReading = await screen.findByRole('switch', { name: 'Allow code reading' });
+  expect(codeReading).toBeChecked();
+  expect(codeReading).toHaveAccessibleDescription(/DevChain Cloud accepts it/);
+  fireEvent.click(codeReading);
+  await waitFor(() => expect(codeReading).not.toBeChecked());
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    configUrl,
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ codeReadingEnabled: false }),
+    }),
+  );
+});
+
 it('hides the remote access, token card, and allowlist editor on a claimed VM', async () => {
   fetchMock.mockResolvedValue(response({ ...config, claimedHost: true, hasToken: true }));
   renderCard();
@@ -541,6 +694,7 @@ it('hides the remote access, token card, and allowlist editor on a claimed VM', 
   expect(await screen.findByRole('switch', { name: 'Local access' })).toBeVisible();
   selectMethod('Advanced');
   expect(screen.queryByRole('region', { name: 'Custom HTTPS proxy' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('switch', { name: 'Allow code reading' })).not.toBeInTheDocument();
   selectMethod('Public access');
   expect(screen.queryByRole('button', { name: 'Allowed IP addresses' })).toBeNull();
   expect(screen.queryByRole('textbox', { name: 'Allowed IP addresses' })).not.toBeInTheDocument();
@@ -592,6 +746,67 @@ describe('Operator MCP public access', () => {
     publicPermissionsPublishState: 'accepted',
   } satisfies OperatorMcpConfig;
   const permissionsUrl = '/api/operator-mcp/permissions';
+
+  // The card runs with an active remote binding. Only the Home API may receive these changes.
+  it('updates just the VM project on Home and waits for confirmation', async () => {
+    fetchMock.mockResolvedValue(response(readReady));
+    const local = { id: 'local', name: 'Local', workspace: 'Main', remote: null, enabled: true };
+    const vm = {
+      id: 'project-fixture',
+      name: 'Remote',
+      workspace: 'Main',
+      remote: 'VM 1',
+      enabled: true,
+    };
+    const next = { unreadable: false, projects: [local, { ...vm, enabled: false }] };
+    const pending = pendingResponse();
+    routineFetch
+      .mockResolvedValueOnce(response({ unreadable: false, projects: [local, vm] }))
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue(response(next));
+    renderCard('oauth');
+    const remote = await appRegion().findByRole('switch', { name: /routine questions for Remote/ });
+    expect(remote).toBeChecked();
+    fireEvent.click(remote);
+    await waitFor(() => expect(remote).toBeDisabled());
+    expect(routineFetch).toHaveBeenCalledWith(
+      routineUrl,
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ projectId: vm.id, enabled: false }),
+      }),
+    );
+    await act(async () => pending.respond(response(next)));
+    await waitFor(() => expect(remote).toBeEnabled());
+    expect(remote).not.toBeChecked();
+    expect(appRegion().getByRole('switch', { name: /routine questions for Local/ })).toBeChecked();
+  });
+
+  // Exercise the real portaled confirmation and ensure cancel never submits a repair.
+  it('locks unreadable switches and confirms a repair that leaves all projects off', async () => {
+    fetchMock.mockResolvedValue(response(readReady));
+    const projects = [
+      { id: 'p', name: 'Project', workspace: 'Main', remote: null, enabled: false },
+    ];
+    routineFetch
+      .mockResolvedValueOnce(response({ unreadable: true, projects }))
+      .mockResolvedValue(response({ unreadable: false, projects }));
+    renderCard('oauth');
+    const repair = await screen.findByRole('button', { name: 'Repair settings' });
+    const toggle = appRegion().getByRole('switch', { name: /routine questions for Project/ });
+    expect(toggle).toBeDisabled();
+    fireEvent.click(repair);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(routineFetch).toHaveBeenCalledTimes(1);
+    fireEvent.click(repair);
+    fireEvent.click(screen.getByRole('button', { name: 'Repair and keep all off' }));
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).not.toBeChecked();
+    expect(routineFetch).toHaveBeenCalledWith(
+      routineUrl,
+      expect.objectContaining({ method: 'PUT', body: '{"repair":true}' }),
+    );
+  });
 
   // MemoryRouter exercises history changes while a portaled dialog owns keyboard focus.
   it.each([
@@ -725,7 +940,7 @@ describe('Operator MCP public access', () => {
       label,
     );
     expect(appRegion().queryByRole('button', { name: 'Copy app URL' })).toBeNull();
-    if (reason === 'pending permissions')
+    if (reason.startsWith('pending'))
       expect(appRegion().getByRole('button', { name: 'Enable Full' })).toBeDisabled();
     else expect(appRegion().queryByRole('button', { name: 'Enable Full' })).toBeNull();
   });
@@ -790,6 +1005,28 @@ describe('Operator MCP public access', () => {
       expectedPermissionsRevision: '2'.repeat(64),
     });
     expect(onTokenCreated).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Turn off Full', { enabled: true, controlEnabled: false }],
+    ['Pause workspace access', { enabled: false, controlEnabled: false }],
+  ])('offers "%s" while another change waits for Cloud', async (name, expected) => {
+    const waiting = {
+      ...readReady,
+      publicControlEnabled: true,
+      publicStatus: 'pending',
+      publicPublishState: 'pending',
+      publicPermissionsPublishState: 'pending',
+    };
+    fetchMock.mockResolvedValue(response(waiting));
+    renderCard('oauth');
+    fireEvent.click(await appRegion().findByRole('button', { name }));
+    const dialog = screen.queryByRole('dialog');
+    if (dialog) fireEvent.click(within(dialog).getByRole('button', { name }));
+    await waitFor(() => {
+      const write = fetchMock.mock.calls.find(([url]) => url === permissionsUrl);
+      expect(JSON.parse(write![1].body)).toMatchObject(expected);
+    });
   });
 
   it('refreshes after encrypted-only setup and waits for accepted Public access before a permissions write', async () => {
@@ -936,7 +1173,7 @@ describe('Operator MCP public access', () => {
         true,
       );
     } finally {
-      jest.useRealTimers();
+      await restoreRealClock();
     }
   });
 
@@ -1181,7 +1418,7 @@ describe('Operator MCP public access', () => {
         [publicLinkUrl, undefined],
       ]);
     } finally {
-      jest.useRealTimers();
+      await restoreRealClock();
     }
   });
 
@@ -1617,7 +1854,7 @@ describe('Operator MCP public access', () => {
     fetchMock.mockResolvedValue(
       response({ ...connectedConfig, hasPublicLink: false, publicLastConnection: lastConnection }),
     );
-    const view = renderCard();
+    renderCard();
     try {
       const section = within(await screen.findByRole('region', { name: 'Public access' }));
       await expand('Connection details');
@@ -1633,8 +1870,7 @@ describe('Operator MCP public access', () => {
         lastConnection.at,
       );
     } finally {
-      view.unmount();
-      jest.useRealTimers();
+      await restoreRealClock();
     }
   });
 
@@ -1685,8 +1921,7 @@ describe('Operator MCP public access', () => {
       );
       expect(writeText).toHaveBeenLastCalledWith(nextUrl);
     } finally {
-      view.unmount();
-      jest.useRealTimers();
+      await restoreRealClock();
       if (savedClipboard) Object.defineProperty(navigator, 'clipboard', savedClipboard);
       else Reflect.deleteProperty(navigator, 'clipboard');
     }

@@ -55,7 +55,6 @@ function createGateway() {
   const seedService = {
     resolveSeedingConfig: jest.fn().mockReturnValue({ maxBytes: 65536 }),
     emitSeedToClient: jest.fn(),
-    invalidateCache: jest.fn(),
   } as unknown as TerminalSeedService;
   const terminalIO = {} as TerminalIOService;
   const humanPromptState = new HumanPromptStateService();

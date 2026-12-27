@@ -354,6 +354,7 @@ describe('TerminalDock collapsed bar pills', () => {
             blocked: false,
             dismissed: new Set(),
             writes: new Map(),
+            refused: new Set(),
             activate,
             remember: jest.fn(),
             discuss: jest.fn(),

@@ -171,6 +171,13 @@ export const RetryRemoteOperationSchema = z
   })
   .strict();
 
+export const CancelRemoteOperationSchema = z
+  .object({
+    /** For a failed host installation whose rollback must reach the VM. */
+    ssh: SshCredentialsSchema.optional(),
+  })
+  .strict();
+
 export const UpdateHostSchema = z.object({ installDocker: z.literal(true).optional() }).strict();
 
 export const UpdateLoginsSchema = z

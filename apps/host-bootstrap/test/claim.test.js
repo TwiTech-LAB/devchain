@@ -345,7 +345,12 @@ test("a retry skips provider CLIs already installed at the pins", async (t) => {
   assert.equal(readClaim(sys), null);
   failService = false;
   await performClaim(claimIn(root), sys, silent);
-  assert.equal(calls.filter(([command]) => command === "npm").length, 8);
+  // Each attempt installs DevChain and its bootstrap; only the first one installs the npm CLIs.
+  const npmClis = Object.values(pins).filter((pin) => pin.package).length;
+  assert.equal(
+    calls.filter(([command]) => command === "npm").length,
+    2 * 2 + npmClis,
+  );
   assert.equal(calls.filter(([command]) => command === "curl").length, 2);
   assert.deepEqual(readClaim(sys).cliVersions, cliVersions);
 });

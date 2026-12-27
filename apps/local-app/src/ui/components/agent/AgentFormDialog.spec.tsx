@@ -932,4 +932,161 @@ describe('AgentFormDialog', () => {
     await user.click(screen.getByRole('button', { name: /^create$/i }));
     expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ effortOverride: null }));
   });
+
+  // ---- Keeping typed edits ----
+
+  const storedValues = () => ({
+    name: 'Agent One',
+    profileId: 'profile-1',
+    providerConfigId: 'config-1',
+    description: '',
+    modelOverride: null,
+    effortOverride: null,
+  });
+
+  it('keeps typed edits across parent renders and reseeds for another agent', async () => {
+    setupFetchMock();
+    const user = userEvent.setup();
+    const { Wrapper } = createWrapper();
+    const props = () =>
+      buildProps({ mode: 'edit', initialValues: storedValues(), editAgentId: 'agent-1' });
+    const { rerender } = render(<AgentFormDialog {...props()} />, { wrapper: Wrapper });
+
+    await user.type(screen.getByLabelText(/description/i), 'typed');
+    // A presence update or a refused save renders the parent with an equal, new object.
+    rerender(<AgentFormDialog {...props()} />);
+    expect(screen.getByLabelText(/description/i)).toHaveValue('typed');
+
+    rerender(
+      <AgentFormDialog
+        {...buildProps({
+          mode: 'edit',
+          initialValues: { ...storedValues(), name: 'Agent Two', description: 'stored two' },
+          editAgentId: 'agent-2',
+        })}
+      />,
+    );
+    expect(screen.getByLabelText('Name *')).toHaveValue('Agent Two');
+    expect(screen.getByLabelText(/description/i)).toHaveValue('stored two');
+  });
+
+  const config = (id: string, model: string | null) => ({
+    id,
+    profileId: 'profile-1',
+    providerId: 'provider-1',
+    name: id,
+    options: null,
+    env: null,
+    model,
+  });
+  const effortCatalog = (requiresModelForEffort: boolean) => ({
+    'provider-1': { efforts: [{ name: 'high' }], supportsEffort: true, requiresModelForEffort },
+  });
+
+  it.each([
+    ['clears the effort when the picked OpenCode config has no model', true, null],
+    ['keeps the effort when the picked provider lists it too', false, 'high'],
+  ])('%s', async (_case, requiresModelForEffort, savedEffort) => {
+    setupFetchMock(
+      [config('config-1', null), { ...config('config-2', null), providerId: 'provider-2' }],
+      { 'provider-1': [{ id: 'm1', name: 'sonnet-4' }] },
+      {
+        ...effortCatalog(false),
+        'provider-2': {
+          efforts: [{ name: 'high' }],
+          supportsEffort: true,
+          requiresModelForEffort,
+        },
+      },
+    );
+    const user = userEvent.setup();
+    const onSubmit = jest.fn();
+    const { Wrapper } = createWrapper();
+    render(
+      <AgentFormDialog
+        {...buildProps({
+          mode: 'edit',
+          initialValues: { ...storedValues(), modelOverride: 'sonnet-4', effortOverride: 'high' },
+          editAgentId: 'agent-1',
+          onSubmit,
+        })}
+      />,
+      { wrapper: Wrapper },
+    );
+    await screen.findByRole('option', { name: /^config-2/ });
+
+    await user.selectOptions(screen.getByLabelText(/provider configuration/i), 'config-2');
+    // The second provider's catalog has arrived once its effort select shows.
+    await screen.findByLabelText('Effort override');
+    if (requiresModelForEffort) await screen.findByText('Select a model first');
+    await user.click(screen.getByRole('button', { name: /save changes/i }));
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ modelOverride: null, effortOverride: savedEffort }),
+    );
+  });
+
+  it.each([
+    ['no model is stored', null],
+    ['the stored model left the catalog', 'retired-model'],
+  ])('does not save an effort that needs a model when %s', async (_case, modelOverride) => {
+    setupFetchMock(
+      [config('config-1', null)],
+      { 'provider-1': [{ id: 'm1', name: 'sonnet-4' }] },
+      effortCatalog(true),
+    );
+    const user = userEvent.setup();
+    const onSubmit = jest.fn();
+    const { Wrapper } = createWrapper();
+    render(
+      <AgentFormDialog
+        {...buildProps({
+          mode: 'edit',
+          initialValues: { ...storedValues(), modelOverride, effortOverride: 'high' },
+          editAgentId: 'agent-1',
+          onSubmit,
+        })}
+      />,
+      { wrapper: Wrapper },
+    );
+    await screen.findByText('Select a model first');
+    await screen.findByRole('option', { name: 'sonnet-4' });
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Effort override')).toHaveDisplayValue('Default'),
+    );
+    await user.click(screen.getByRole('button', { name: /save changes/i }));
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ modelOverride: null, effortOverride: null }),
+    );
+  });
+
+  it('keeps the stored model override on save when the model list read fails', async () => {
+    const answer = setupFetchMock([config('config-1', null)]);
+    global.fetch = jest.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith('/models')
+        ? ({ ok: false, status: 500, json: async () => ({}) } as Response)
+        : answer(input),
+    ) as unknown as typeof fetch;
+    const user = userEvent.setup();
+    const onSubmit = jest.fn();
+    const { Wrapper } = createWrapper();
+    render(
+      <AgentFormDialog
+        {...buildProps({
+          mode: 'edit',
+          initialValues: { ...storedValues(), modelOverride: 'sonnet-4' },
+          editAgentId: 'agent-1',
+          onSubmit,
+        })}
+      />,
+      { wrapper: Wrapper },
+    );
+    await screen.findByText(/could not load the model list/i);
+
+    await user.click(screen.getByRole('button', { name: /save changes/i }));
+
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ modelOverride: 'sonnet-4' }));
+  });
 });

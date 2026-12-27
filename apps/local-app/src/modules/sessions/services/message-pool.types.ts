@@ -1,3 +1,6 @@
+import type { PermissionMark } from '../../hooks/services/pending-ask-user-question.service';
+import type { HoldReason } from '../../terminal/services/human-prompt-state.service';
+
 export const FAILURE_NOTICE_SOURCE = 'pool.failure_notice';
 
 export type FailureDisclosurePolicy = 'legacy' | 'project-safe';
@@ -58,7 +61,25 @@ export function assignmentForRecipient(
   return assignment;
 }
 
-export interface PooledMessage {
+export interface ReviewDelivery {
+  readonly requestId?: string;
+  readonly attemptId?: string;
+}
+
+export function reviewDelivery({ requestId, attemptId }: ReviewDelivery): ReviewDelivery {
+  return requestId && attemptId ? { requestId, attemptId } : {};
+}
+
+/** Who sent a message, for the record of a failed delivery. */
+export interface MessageOrigin {
+  /** The project of the sender. It differs from the recipient's for a cross-project message. */
+  readonly projectId: string;
+  /** An agent or guest ID, `operator` for a message of a person or an operator, or `system`. */
+  readonly sender: string;
+}
+
+export interface PooledMessage extends ReviewDelivery {
+  readonly origin?: MessageOrigin;
   readonly assignment?: AssignmentIdentity;
   text: string;
   source: string;
@@ -80,7 +101,9 @@ export interface PooledMessage {
   outsideText?: boolean;
 }
 
-export interface EnqueueOptions {
+export interface EnqueueOptions extends ReviewDelivery {
+  /** Omit it when `senderAgentId` or the system sends inside the recipient's project. */
+  readonly origin?: MessageOrigin;
   readonly assignment?: AssignmentIdentity;
   source?: string;
   submitKeys?: string[];
@@ -124,6 +147,27 @@ export interface EnqueueOptions {
 /** Enqueue and recipient error for an agent that is disabled. */
 export const AGENT_DISABLED_DELIVERY_ERROR = 'AGENT_DISABLED';
 
+/** Why the prompt was not free for a message of a person: enqueue and recipient errors. */
+export const PROMPT_REFUSALS = {
+  /** A key of the operator left text or a menu in the prompt. */
+  operator_input: 'PROMPT_NOT_CLEAR',
+  /** The provider waits for an answer. */
+  provider_prompt: 'PROMPT_OPEN',
+  /** The input box may still contain a draft or an earlier message. */
+  unsent_text: 'PROMPT_HAS_UNSENT_TEXT',
+} as const satisfies Record<HoldReason, string>;
+
+export type PromptRefusal = (typeof PROMPT_REFUSALS)[HoldReason];
+
+export function isPromptRefusal(error: unknown): error is PromptRefusal {
+  return Object.values<unknown>(PROMPT_REFUSALS).includes(error);
+}
+
+/** A repeated send gets only this reason again. Other failures answer with the status alone. */
+export function repeatedRefusal({ error }: Pick<MessageLogEntry, 'error'>): { error?: string } {
+  return isPromptRefusal(error) ? { error } : {};
+}
+
 export interface EnqueueResult {
   status: 'queued' | 'delivered' | 'failed' | 'unconfirmed';
   poolSize?: number;
@@ -139,6 +183,8 @@ export interface FlushResult {
   discardedCount?: number;
   reason?: string;
   outcome?: 'delivered' | 'unconfirmed' | 'deferred';
+  /** With `deferred`: the hold that kept the messages back. */
+  heldBy?: HoldReason;
 }
 
 export type DeliveryFailureCode =
@@ -150,7 +196,7 @@ export type DeliveryFailureCode =
   | 'shell_foreground'
   | 'tmux_error';
 
-export interface MessageLogEntry {
+export interface MessageLogEntry extends ReviewDelivery {
   id: string;
   timestamp: number;
   projectId: string;
@@ -172,18 +218,36 @@ export interface MessageLogEntry {
   failureCode?: DeliveryFailureCode;
 }
 
-export type DeferredHoldReason = 'human_draft' | 'awaiting_quiet' | 'awaiting_idle';
+export type DeferredHoldReason =
+  | 'human_draft'
+  /** A guarded key was sent, and the prompt was not read as clear since. */
+  | 'operator_input'
+  /** The provider waits for a person, or a question that it reported has no known end. */
+  | 'provider_prompt'
+  /** DevChain sees a menu on the screen. A person can release after a warning about it. */
+  | 'terminal_menu'
+  /** The input box may still contain a draft or an earlier message. */
+  | 'unsent_text'
+  | 'awaiting_quiet'
+  | 'awaiting_idle';
 
 export interface PoolDetails {
   agentId: string;
   agentName: string;
   projectId: string;
+  /**
+   * Both counts include the notices that wait outside the queue for a clear prompt. `messages`
+   * does not list them.
+   */
   messageCount: number;
   humanHeldMessageCount: number;
   /** When the delayed explicit-release affordance may be shown. */
   humanReleaseEligibleAt?: number;
   /** Why the deferred lane is held. */
   holdReason?: DeferredHoldReason;
+  logPromptIds?: readonly string[];
+  hasDraft?: boolean;
+  permissionMarks?: readonly PermissionMark[];
   /** Earliest time force delivery becomes eligible. */
   forceEligibleAt?: number;
   /** Active session that owns the deferred lane. */
@@ -205,4 +269,4 @@ export type ForceDeferredResult =
   | { readonly status: 'deferred'; readonly reason: string }
   | { readonly status: 'failed'; readonly reason: string }
   | { readonly status: 'not_found' }
-  | { readonly status: 'conflict'; readonly reason: string };
+  | { readonly status: 'conflict'; readonly reason: string; readonly promptOpen?: true };

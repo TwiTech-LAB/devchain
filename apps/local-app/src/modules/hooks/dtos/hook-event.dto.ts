@@ -5,13 +5,16 @@ import { MAX_RUNTIME_CONTEXT_WINDOW_TOKENS } from '../../runtime-context-capture
  * Incoming hook event payload from a provider relay script.
  * The relay augments the provider's hook JSON with env-derived fields.
  *
- * `hookEventName` is the discriminator. Six variants are accepted:
+ * `hookEventName` is the discriminator. These variants are accepted:
  *  - `SessionStart`  — session lifecycle start; requires `source`. Claude + Copilot + Devin.
  *  - `UserPromptSubmit` — the provider accepted a prompt; a turn starts (busy). Claude + Devin.
  *  - `Stop`          — agent finished a turn (Claude `Stop`, Copilot `agentStop`, Devin `Stop`);
  *                      the turn ends (idle). Carries `transcriptPath` + `stopReason`.
  *  - `PreToolUse`    — matched to `AskUserQuestion`; carries the pending questions.
  *  - `PostToolUse`   — matched to `AskUserQuestion`; reconciliation (resolved).
+ *  - `PermissionRequest` — an agent of Claude asks for a permission. Only the name of the tool.
+ *  - `SubagentStop`  — a sub-agent of Claude ended its turn. It can go on with the same ID.
+ *  - `DevinPrompt` — only the identity and time of a question or permission hook.
  *  - `StatusLine`     — minimal direct-Claude runtime context report.
  *
  * Each variant is `.strict()`: unknown keys are rejected. The Claude ingestion
@@ -99,9 +102,22 @@ export const UserPromptSubmitHookSchema = z
   })
   .strict();
 
+export const MAX_BACKGROUND_TASKS = 256;
+export const MAX_BACKGROUND_FIELD_LENGTH = 128;
+const taskField = z.string().max(MAX_BACKGROUND_FIELD_LENGTH).regex(/\S/);
+// An oversized list must not allocate a validation error per task or reject the Stop.
+const backgroundTasks = z.preprocess(
+  (value) => (Array.isArray(value) && value.length <= MAX_BACKGROUND_TASKS ? value : undefined),
+  z
+    .array(z.object({ id: taskField, type: taskField }).strict())
+    .optional()
+    .catch(undefined),
+);
+
 export const StopHookSchema = z
   .object({
     hookEventName: z.literal('Stop'),
+    backgroundTasks,
     /** Why the turn ended (e.g. Copilot "end_turn"). Optional — providers may omit it. */
     stopReason: z.string().min(1).optional(),
     ...firedAtFields,
@@ -111,12 +127,24 @@ export const StopHookSchema = z
   })
   .strict();
 
+export const DevinPromptHookSchema = z
+  .object({
+    hookEventName: z.literal('DevinPrompt'),
+    event: z.enum(['PreToolUse', 'PostToolUse', 'PermissionRequest']),
+    sessionId: z.string().uuid(),
+    providerSessionId: z.string().min(1).max(200),
+    toolName: z.string().min(1).max(1000),
+    toolUseId: z.string().min(1).max(200).nullish(),
+    firedAtMs: firedAtFields.firedAtMs.unwrap(),
+  })
+  .strict();
+
 export const PreToolUseHookSchema = z
   .object({
     hookEventName: z.literal('PreToolUse'),
     /** Tool about to run (relay matcher restricts this to "AskUserQuestion"). */
     toolName: z.string().min(1),
-    /** Raw tool input object — forwarded with --argjson so the questions OBJECT is preserved. */
+    /** Raw tool input object, including the questions. */
     toolInput: z.record(z.unknown()),
     /** Claude tool-use id correlating Pre/Post for the same call. */
     toolUseId: z.string().min(1),
@@ -133,10 +161,40 @@ export const PostToolUseHookSchema = z
     toolName: z.string().min(1),
     toolInput: z.record(z.unknown()),
     toolUseId: z.string().min(1),
-    /** Tool response — string or object; relay size-caps large values. */
+    /** The question receipt contains only answers. Older relays may send a string or a truncated result. */
     toolResponse: z.union([z.string(), z.record(z.unknown())]).optional(),
     ...firedAtFields,
     ...claudeMetaFields,
+    ...claudeSessionIdRequired,
+    ...baseInjectedFields,
+  })
+  .strict();
+
+/** The sub-agent of Claude. `agentId` is the DevChain agent. */
+const subagentId = z.string().min(1).max(200);
+
+/**
+ * It has no field for the tool call, so a relay that sends one is refused. A sub-agent without a
+ * type is an internal helper of Claude.
+ */
+export const PermissionRequestHookSchema = z
+  .object({
+    hookEventName: z.literal('PermissionRequest'),
+    toolName: z.string().min(1).max(1000),
+    subagentId: subagentId.optional(),
+    subagentType: z.string().min(1).max(1000).optional(),
+    ...firedAtFields,
+    ...claudeSessionIdRequired,
+    ...baseInjectedFields,
+  })
+  .strict();
+
+export const SubagentStopHookSchema = z
+  .object({
+    hookEventName: z.literal('SubagentStop'),
+    subagentId,
+    subagentType: z.string().min(1).max(1000).optional(),
+    ...firedAtFields,
     ...claudeSessionIdRequired,
     ...baseInjectedFields,
   })
@@ -158,20 +216,34 @@ export const StatusLineHookSchema = z
   })
   .strict();
 
-export const HookEventSchema = z.discriminatedUnion('hookEventName', [
-  SessionStartHookSchema,
-  UserPromptSubmitHookSchema,
-  StopHookSchema,
-  PreToolUseHookSchema,
-  PostToolUseHookSchema,
-  StatusLineHookSchema,
-]);
+export const HookEventSchema = z
+  .discriminatedUnion('hookEventName', [
+    SessionStartHookSchema,
+    UserPromptSubmitHookSchema,
+    StopHookSchema,
+    DevinPromptHookSchema,
+    PreToolUseHookSchema,
+    PostToolUseHookSchema,
+    PermissionRequestHookSchema,
+    SubagentStopHookSchema,
+    StatusLineHookSchema,
+  ])
+  .refine(
+    (data) =>
+      data.hookEventName !== 'DevinPrompt' ||
+      data.event === 'PermissionRequest' ||
+      data.toolUseId != null,
+    { path: ['toolUseId'], message: 'A question requires a tool use ID' },
+  );
 
 export type SessionStartHookEvent = z.infer<typeof SessionStartHookSchema>;
 export type UserPromptSubmitHookEvent = z.infer<typeof UserPromptSubmitHookSchema>;
 export type StopHookEvent = z.infer<typeof StopHookSchema>;
+export type DevinPromptHookEvent = z.infer<typeof DevinPromptHookSchema>;
 export type PreToolUseHookEvent = z.infer<typeof PreToolUseHookSchema>;
 export type PostToolUseHookEvent = z.infer<typeof PostToolUseHookSchema>;
+export type PermissionRequestHookEvent = z.infer<typeof PermissionRequestHookSchema>;
+export type SubagentStopHookEvent = z.infer<typeof SubagentStopHookSchema>;
 export type StatusLineHookEvent = z.infer<typeof StatusLineHookSchema>;
 export type HookEventData = z.infer<typeof HookEventSchema>;
 

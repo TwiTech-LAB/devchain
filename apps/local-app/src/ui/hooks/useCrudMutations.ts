@@ -1,4 +1,9 @@
-import { useMutation, useQueryClient, type QueryKey } from '@tanstack/react-query';
+import {
+  useMutation,
+  useQueryClient,
+  type NetworkMode,
+  type QueryKey,
+} from '@tanstack/react-query';
 import { useToastHelpers } from '@/ui/lib/toast-helpers';
 
 /**
@@ -92,6 +97,9 @@ export interface UseCrudMutationOptions<TData, TVars, TMeta> {
   /** Names the mutation in the shared cache, so `useIsMutating` sees it after the caller unmounts. */
   mutationKey?: QueryKey;
 
+  /** `'always'` sends the write at once, also offline, instead of pausing it until a reconnect. */
+  networkMode?: NetworkMode;
+
   /**
    * Optimistic projection over a single list-cache key. `project` receives the
    * current cached value (unknown — the consumer narrows) and the mutation vars,
@@ -144,6 +152,7 @@ export function useCrudMutation<TData = unknown, TVars = void, TMeta = void>(
   const {
     mutationFn,
     mutationKey,
+    networkMode,
     optimistic,
     rollbackKeys,
     invalidateKeys,
@@ -156,6 +165,8 @@ export function useCrudMutation<TData = unknown, TVars = void, TMeta = void>(
   return useMutation<TData, unknown, TVars, CrudMutationContext<TMeta>>({
     mutationFn,
     mutationKey,
+    // Omitted, so a client default still applies to every other caller.
+    ...(networkMode && { networkMode }),
     onMutate: async (vars) => {
       const keys: QueryKey[] = [];
       if (optimistic) keys.push(optimistic.queryKey);

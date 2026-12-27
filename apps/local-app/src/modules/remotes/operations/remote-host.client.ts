@@ -17,6 +17,7 @@ import type {
 import { getEnvConfig } from '../../../common/config/env.config';
 import { AppError, ConflictError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
+import type { HomePhoneList, VmPhones } from '../../e2ee/services/home-phone-list';
 import type { VaultRequestPendingEventPayload } from '../../events/catalog/vault.request.pending';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import type { FrozenProject, RemoteStorage } from '../../storage/interfaces/storage.interface';
@@ -1027,11 +1028,18 @@ export class RemoteHostClient {
     });
   }
 
-  async syncScan(remoteId: string, folderId: string, gitFence?: GitFence): Promise<void> {
-    await this.call(remoteId, hostRoutes.syncScan, {
-      folderId,
-      gitFence: folderFence(folderId, gitFence),
-    });
+  async syncScan(
+    remoteId: string,
+    folderId: string,
+    gitFence?: GitFence,
+    waitForSlowScan?: boolean,
+  ): Promise<void> {
+    await this.call(
+      remoteId,
+      hostRoutes.syncScan,
+      { folderId, gitFence: folderFence(folderId, gitFence) },
+      { fullTimeout: waitForSlowScan },
+    );
   }
 
   async syncRevert(
@@ -1320,6 +1328,21 @@ export class RemoteHostClient {
     const route = hostRoutes.putOperatorPublicSettings;
     const response = await this.call(remoteId, route, {}, { body });
     checkSettingsRevision(remoteId, route.path({}), response, body.revision);
+  }
+
+  async getPhones(
+    remoteId: string,
+    homeId: string,
+  ): Promise<{ answer: VmPhones; certificateFingerprint: string }> {
+    const target = await this.target(remoteId);
+    return {
+      answer: (await send(target, hostRoutes.getPhones, { homeId })).body,
+      certificateFingerprint: certificateFingerprint(target.certificate),
+    };
+  }
+
+  async putPhones(remoteId: string, list: HomePhoneList): Promise<void> {
+    await this.call(remoteId, hostRoutes.putPhones, {}, { body: list });
   }
 
   async getProviderSettingsStatus(remoteId: string): Promise<HostProviderSettingsStatus> {

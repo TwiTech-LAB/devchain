@@ -6,8 +6,10 @@ import { eventNames } from '../../modules/events/catalog';
 const SRC_ROOT = resolve(__dirname, '../..');
 const CATALOG_EVENTS: ReadonlySet<string> = new Set(eventNames);
 const INTERNAL_SIGNALS = new Set([
+  'SESSION_HOOK_SIGNAL',
   'SESSION_TURN_HOOK_SIGNAL',
   'SESSION_TRANSCRIPT_TURN_SIGNAL',
+  'SESSION_LOG_SIGNAL',
   'RUNTIME_CONTEXT_CAPTURE_TUPLE_CHANGED_EVENT',
   'WORKSPACE_MODE_CHANGED_EVENT',
   'OPERATOR_MCP_PUBLIC_ACCESS_CHANGED_EVENT',
@@ -17,7 +19,10 @@ const INTERNAL_SIGNALS = new Set([
   'OPERATOR_DIRECTORY_CHANGED_EVENT',
   'REMOTE_REGISTRATIONS_CHANGED_EVENT',
   'PAIRED_DEVICE_WORKSPACE_ACCESS_REVOKED_EVENT',
+  'E2EE_PHONES_CHANGED_EVENT',
   'PROJECT_WORKSPACE_CHANGED_EVENT',
+  'PROJECT_THAWED_SIGNAL',
+  'PROVIDER_USAGE_SETTINGS_CHANGED_EVENT',
 ]);
 
 // Activity bypasses event-log writes; settings validates before emit; project deletion supports a missing publisher.

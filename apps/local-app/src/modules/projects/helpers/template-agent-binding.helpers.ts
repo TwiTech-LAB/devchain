@@ -1,4 +1,4 @@
-import type { ExportData } from '@devchain/shared';
+import { presetNameKey, type ExportData } from '@devchain/shared';
 import { agentNameKey } from '../../storage/models/agent-name-key';
 import type { CreateProfileProviderConfig } from '../../storage/models/domain.models';
 
@@ -10,6 +10,14 @@ type TemplateAgent = Pick<
 
 export function buildProviderConfigLookupKey(profileId: string, configName: string): string {
   return `${profileId}:${configName.trim().toLowerCase()}`;
+}
+
+/**
+ * The key of a template profile in `profileIdMap`. Two profiles can have the same name key
+ * (the stored names differ only by case or spaces), so a name does not identify a created row.
+ */
+export function templateProfileKey(profile: Pick<TemplateProfile, 'id' | 'name'>): string {
+  return profile.id || `name:${presetNameKey(profile.name)}`;
 }
 
 /**

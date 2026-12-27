@@ -50,7 +50,7 @@ describe('SessionsService', () => {
   let ptyService: { startStreaming: jest.Mock; stopStreaming: jest.Mock };
   let eventsService: { publish: jest.Mock };
   let mockTerminalIO: {
-    sessionExists: jest.Mock;
+    checkSession: jest.Mock;
     createEmptySession: jest.Mock;
     setAlternateScreen: jest.Mock;
     destroySession: jest.Mock;
@@ -108,7 +108,7 @@ describe('SessionsService', () => {
     };
 
     mockTerminalIO = {
-      sessionExists: jest.fn().mockResolvedValue(false),
+      checkSession: jest.fn().mockResolvedValue('gone'),
       createEmptySession: jest.fn().mockResolvedValue({ name: 'tmux-session' }),
       setAlternateScreen: jest.fn().mockResolvedValue(undefined),
       destroySession: jest.fn().mockResolvedValue(undefined),
@@ -232,7 +232,7 @@ describe('SessionsService', () => {
         { name: 'tmux-session' },
         { onUnknownError: 'rearm', sessionId: 'session-1' },
       );
-      expect(mockTerminalIO.sessionExists).not.toHaveBeenCalled();
+      expect(mockTerminalIO.checkSession).not.toHaveBeenCalled();
       expect(eventsService.publish).toHaveBeenCalledWith('session.stopped', {
         sessionId: 'session-1',
         ...TEST_TERMINATION,
@@ -333,7 +333,7 @@ describe('SessionsService', () => {
         sessionId: 'session-absent',
         ...TEST_TERMINATION,
       });
-      expect(mockTerminalIO.sessionExists).not.toHaveBeenCalled();
+      expect(mockTerminalIO.checkSession).not.toHaveBeenCalled();
     });
 
     it('dispose is called after stopStreaming in terminateSession', async () => {
@@ -849,7 +849,7 @@ describe('SessionsService', () => {
       ask('tool-1');
       expect((await service.getAgentPresence()).get('agent-1')?.pendingQuestion).toBe(true);
 
-      pendingQuestions.clearByToolUseId('session-1', 'tool-1');
+      pendingQuestions.clearByToolUseId('session-1', 'tool-1', 'answered');
       expect((await service.getAgentPresence()).get('agent-1')?.pendingQuestion).toBe(false);
 
       ask('tool-2');
@@ -927,7 +927,7 @@ describe('SessionsService', () => {
           }),
         ],
       ]);
-      expect(mockTerminalIO.sessionExists).not.toHaveBeenCalled();
+      expect(mockTerminalIO.checkSession).not.toHaveBeenCalled();
       expect(mockTerminalIO.destroySession).not.toHaveBeenCalled();
       expect(insertRunMock).not.toHaveBeenCalled();
       expect(ptyService.stopStreaming).not.toHaveBeenCalled();
@@ -1089,7 +1089,7 @@ describe('SessionsService', () => {
       updated_at: '2024-01-01T00:00:00.000Z',
     };
 
-    it('deletes session and invite rows in a transaction', () => {
+    it('deletes session and invite rows in a transaction', async () => {
       const runMock = jest
         .fn()
         .mockReturnValueOnce(undefined) // DELETE invites
@@ -1100,7 +1100,7 @@ describe('SessionsService', () => {
         all: jest.fn().mockReturnValue([]),
       });
 
-      const result = service.hardDeleteRecord('session-1');
+      const result = await service.hardDeleteRecord('session-1');
 
       expect(result).toEqual({ deleted: true });
       expect(sqliteExec).toHaveBeenCalledWith('BEGIN IMMEDIATE');
@@ -1112,7 +1112,7 @@ describe('SessionsService', () => {
       expect(preparedSqls).toContain('DELETE FROM sessions WHERE id = ?');
     });
 
-    it('returns { deleted: false } when session does not exist', () => {
+    it('returns { deleted: false } when session does not exist', async () => {
       const runMock = jest
         .fn()
         .mockReturnValueOnce(undefined) // DELETE invites
@@ -1123,12 +1123,12 @@ describe('SessionsService', () => {
         all: jest.fn().mockReturnValue([]),
       });
 
-      const result = service.hardDeleteRecord('nonexistent');
+      const result = await service.hardDeleteRecord('nonexistent');
 
       expect(result).toEqual({ deleted: false });
     });
 
-    it('throws ValidationError when session is running', () => {
+    it('throws ValidationError when session is running', async () => {
       const runningRow = { ...stoppedRow, status: 'running' };
       sqlitePrepare.mockReturnValue({
         run: jest.fn(),
@@ -1136,10 +1136,10 @@ describe('SessionsService', () => {
         all: jest.fn().mockReturnValue([]),
       });
 
-      expect(() => service.hardDeleteRecord('session-1')).toThrow(ValidationError);
+      await expect(service.hardDeleteRecord('session-1')).rejects.toThrow(ValidationError);
     });
 
-    it('rolls back on error', () => {
+    it('rolls back on error', async () => {
       sqlitePrepare.mockImplementation((sql: string) => {
         if (sql.includes('chat_thread_session_invites')) {
           return {
@@ -1157,7 +1157,7 @@ describe('SessionsService', () => {
         };
       });
 
-      expect(() => service.hardDeleteRecord('session-1')).toThrow('DB error');
+      await expect(service.hardDeleteRecord('session-1')).rejects.toThrow('DB error');
       expect(sqliteExec).toHaveBeenCalledWith('BEGIN IMMEDIATE');
       expect(sqliteExec).toHaveBeenCalledWith('ROLLBACK');
       expect(sqliteExec).not.toHaveBeenCalledWith('COMMIT');

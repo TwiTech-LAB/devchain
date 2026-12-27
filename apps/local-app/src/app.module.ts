@@ -45,11 +45,13 @@ import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 import { AllWsExceptionsFilter } from './common/filters/ws-exception.filter';
 import { ExternalIntegrationsModule } from './modules/external-integrations/external-integrations.module';
 import { EpicTimeModule } from './modules/epic-time/epic-time.module';
+import { AnalyticsModule } from './modules/analytics/analytics.module';
 import { WorktreesModule } from './modules/worktrees/worktrees.module';
 import { TracksModule } from './modules/tracks/tracks.module';
 import { ProviderUsageModule } from './modules/provider-usage/provider-usage.module';
 import { VaultModule } from './modules/vault/vault.module';
 import { GithubStarModule } from './modules/github-star/github-star.module';
+import { CodeReadingModule } from './modules/code-reading/code-reading.module';
 
 @Module({
   imports: [
@@ -82,6 +84,7 @@ import { GithubStarModule } from './modules/github-star/github-star.module';
     ScheduledEpicsModule,
     RecordsModule,
     FsModule,
+    CodeReadingModule,
     WatchersModule,
     DataSeederModule,
     SubscribersModule,
@@ -96,6 +99,7 @@ import { GithubStarModule } from './modules/github-star/github-star.module';
     AgentMessageDeliveryModule,
     ExternalIntegrationsModule,
     EpicTimeModule,
+    AnalyticsModule,
     WorktreesModule,
     TracksModule,
     ProviderUsageModule,

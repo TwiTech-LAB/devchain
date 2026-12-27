@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { utils } from 'ssh2';
 import { BASE_URL_MESSAGE } from '../modules/remotes/dtos/remote.dto';
 import { SshKeyService } from '../modules/remotes/host-install/ssh-key.service';
 import { SafeVendorHttpClient } from '../modules/external-integrations/transport/safe-vendor-http-client';
+import { generateEd25519KeyPair } from './test/ssh-key.fixture';
 import { createApiTestApp } from './test/api-test-app';
 
 type ApiMethod = 'GET' | 'POST' | 'PUT';
@@ -81,7 +81,7 @@ describe('API route groups', () => {
     );
     const sshDir = join(fixture.rootDir, '.ssh');
     mkdirSync(sshDir);
-    const sshKey = utils.generateKeyPairSync('ed25519');
+    const sshKey = generateEd25519KeyPair();
     sshPublicKey = `${sshKey.public} API fixture`;
     writeFileSync(join(sshDir, 'id_ed25519.pub'), `${sshPublicKey}\n`);
     writeFileSync(join(sshDir, 'id_ed25519'), sshKey.private, { mode: 0o600 });

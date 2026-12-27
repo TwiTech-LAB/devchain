@@ -48,6 +48,10 @@ export interface SyncthingManagerTimings {
   /** A run at least this long resets the restart backoff. */
   stableAfterMs: number;
   shutdownTimeoutMs: number;
+  /** How long `stop()` repeats the shutdown request to an instance that is still starting. */
+  startingShutdownMs: number;
+  /** How long an instance that never took the request gets after SIGTERM. */
+  terminateTimeoutMs: number;
 }
 
 export const SYNCTHING_MANAGER_TIMINGS = Symbol('SYNCTHING_MANAGER_TIMINGS');
@@ -60,6 +64,8 @@ export const DEFAULT_SYNCTHING_MANAGER_TIMINGS: SyncthingManagerTimings = {
   restartMaxDelayMs: 60_000,
   stableAfterMs: 60_000,
   shutdownTimeoutMs: 5_000,
+  startingShutdownMs: 1_000,
+  terminateTimeoutMs: 2_000,
 };
 
 interface Instance {
@@ -143,7 +149,10 @@ export class SyncthingManager implements OnApplicationBootstrap, BeforeApplicati
     return this.starting;
   }
 
-  /** Asks the instance to shut down, and kills it after `shutdownTimeoutMs`. */
+  /**
+   * Asks the instance to shut down, and kills it after `shutdownTimeoutMs`. An instance that is
+   * still starting and never took the request gets SIGTERM and `terminateTimeoutMs` instead.
+   */
   async stop(): Promise<void> {
     this.stopping = true;
     this.clearRestartTimer();
@@ -154,14 +163,35 @@ export class SyncthingManager implements OnApplicationBootstrap, BeforeApplicati
     this.state = { ...this.state, running: false, privileged: false };
     if (!instance) return;
     instance.childPid ??= await this.launcher.findChildPid(instance.proc.pid);
-    try {
-      await instance.client.shutdown();
-    } catch {
-      // Not answering; the kill below ends it.
+    const accepted = await this.requestShutdown(instance);
+    if (this.isGone(instance)) return;
+    let timeoutMs = this.timings.shutdownTimeoutMs;
+    if (!accepted && instance.readyAt === null) {
+      await this.signal(instance, (pid) => this.launcher.terminate(pid));
+      timeoutMs = this.timings.terminateTimeoutMs;
     }
-    if (!(await this.waitGone(instance, this.timings.shutdownTimeoutMs))) {
+    if (!(await this.waitGone(instance, timeoutMs))) {
       logger.warn('Syncthing did not shut down in time; killing it');
       await this.kill(instance);
+    }
+  }
+
+  /**
+   * Returns whether the instance took the shutdown request. While it starts, the API refuses
+   * connections and opens a moment later, so the request is repeated. SIGTERM is no substitute:
+   * Syncthing can swallow it during startup and keep running.
+   */
+  private async requestShutdown(instance: Instance): Promise<boolean> {
+    const starting = instance.readyAt === null;
+    const deadline = Date.now() + this.timings.startingShutdownMs;
+    for (;;) {
+      try {
+        await instance.client.shutdown(starting ? this.timings.startingShutdownMs : undefined);
+        return true;
+      } catch {
+        if (!starting || Date.now() >= deadline || this.isGone(instance)) return false;
+      }
+      await sleep(this.timings.pollIntervalMs);
     }
   }
 
@@ -442,18 +472,27 @@ export class SyncthingManager implements OnApplicationBootstrap, BeforeApplicati
     this.restartTimer = null;
   }
 
-  /** Kills the monitor parent and the child; killing only the parent would orphan the child. */
-  private async kill(instance: Instance): Promise<void> {
-    const childPid = instance.childPid ?? (await this.launcher.findChildPid(instance.proc.pid));
-    if (!instance.proc.hasExited()) this.launcher.kill(instance.proc.pid);
-    if (childPid !== null && childPid !== instance.proc.pid) this.launcher.kill(childPid);
+  private kill(instance: Instance): Promise<void> {
+    return this.signal(instance, (pid) => this.launcher.kill(pid));
+  }
+
+  /** Signals the monitor parent and the child; ending only the parent could orphan the child. */
+  private async signal(instance: Instance, send: (pid: number) => void): Promise<void> {
+    instance.childPid ??= await this.launcher.findChildPid(instance.proc.pid);
+    const { childPid, proc } = instance;
+    if (!proc.hasExited()) send(proc.pid);
+    if (childPid !== null && childPid !== proc.pid) send(childPid);
+  }
+
+  private isGone(instance: Instance): boolean {
+    const childGone = instance.childPid === null || !this.launcher.isAlive(instance.childPid);
+    return instance.proc.hasExited() && childGone;
   }
 
   private async waitGone(instance: Instance, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      const childGone = instance.childPid === null || !this.launcher.isAlive(instance.childPid);
-      if (instance.proc.hasExited() && childGone) return true;
+      if (this.isGone(instance)) return true;
       if (Date.now() >= deadline) return false;
       await sleep(this.timings.pollIntervalMs);
     }

@@ -34,6 +34,7 @@ import {
   VM_LIFECYCLE_KINDS,
   type RemoteOperationDefinition,
   type RemoteOperationStepDefinition,
+  type RemoteOperationView,
 } from './remote-operation.types';
 import { UpdateLoginsOperation } from './update-logins.operation';
 import { InstallHostOperation } from './install-host.operation';
@@ -143,9 +144,31 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
     this.stopped = true;
   }
 
+  /**
+   * The one place that states `cancellable`, for replies and live updates. It only controls the
+   * button: `cancel` checks the stored operation again for each request.
+   */
+  view(operation: RemoteOperation): RemoteOperationView {
+    return { ...operation, cancellable: this.cancellable(operation) };
+  }
+
+  private cancellable(operation: RemoteOperation): boolean {
+    if (operation.state !== 'running' && operation.state !== 'failed') return false;
+    // A batch leaves a child open only while the batch itself is open, and then it owns the child.
+    if (typeof operation.details.parentOperationId === 'string') return false;
+    const definition = this.definitions.get(operation.kind);
+    if (!definition) return false;
+    try {
+      definition.assertCancellable(operation);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Persists the operation, then runs it in the background. */
-  async start(input: Omit<CreateRemoteOperation, 'steps'>): Promise<RemoteOperation> {
-    if (input.supersedes) this.assertCanSupersede(input.supersedes.id);
+  async start(input: Omit<CreateRemoteOperation, 'steps'>): Promise<RemoteOperationView> {
+    if (input.supersedes) this.assertIdle(input.supersedes.id);
     const definition = this.definition(input.kind);
     const steps = definition.stepsFor?.(input.details) ?? definition.steps;
     const operation = await this.storage.createRemoteOperation({
@@ -163,11 +186,11 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
     );
     this.publish(operation);
     this.launch(operation.id);
-    return operation;
+    return this.view(operation);
   }
 
   /** Re-runs a failed operation from its failed step. */
-  async retry(id: string): Promise<RemoteOperation> {
+  async retry(id: string): Promise<RemoteOperationView> {
     const current = await this.storage.getRemoteOperation(id);
     if (current.state !== 'failed' || this.active.has(id)) {
       throw new ConflictError('Only a failed operation can be retried.', {
@@ -190,17 +213,17 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
     // Active before the write, so a cancel during it stops the run instead of
     // rolling back beside it.
     this.launch(id, reopened);
-    return reopened;
+    return this.view(await reopened);
   }
 
   /**
    * Rolls the operation back and marks it `cancelled`. A running operation is
    * stopped after its current step, and this call waits for the rollback.
    */
-  async cancel(id: string): Promise<RemoteOperation> {
+  async cancel(id: string): Promise<RemoteOperationView> {
     const current = await this.storage.getRemoteOperation(id);
     const rollingBack = this.rollbacks.get(id);
-    if (rollingBack) return rollingBack;
+    if (rollingBack) return this.view(await rollingBack);
     if (current.state !== 'running' && current.state !== 'failed') {
       throw new ConflictError(`Operation is already ${current.state}.`, {
         code: 'REMOTE_OPERATION_FINISHED',
@@ -218,15 +241,15 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
       await running;
       const after = await this.storage.getRemoteOperation(id);
       if (after.state === 'failed' && after.details.cancelError) {
-        throw new ConflictError('Cancelling the operation failed; it can be cancelled again.', {
+        throw new ConflictError(cancelFailedMessage(definition, after), {
           code: 'REMOTE_OPERATION_CANCEL_FAILED',
           operationId: id,
           error: after.details.cancelError,
         });
       }
-      return after;
+      return this.view(after);
     }
-    return this.rollbackFailed(current, definition);
+    return this.view(await this.rollbackFailed(current, definition));
   }
 
   /**
@@ -239,7 +262,7 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
     operation: RemoteOperation,
     details: Record<string, unknown>,
   ): Promise<RemoteOperation> {
-    this.assertCanSupersede(operation.id);
+    this.assertIdle(operation.id);
     const cancelled = await this.persist(operation, {
       state: 'cancelled',
       expectedState: 'failed',
@@ -249,7 +272,8 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
     return cancelled;
   }
 
-  private assertCanSupersede(id: string): void {
+  /** Refuses while a run or a rollback of the operation is active; its row can still say `failed`. */
+  assertIdle(id: string): void {
     if (this.active.has(id)) {
       throw new ConflictError('The operation is running.', {
         code: 'REMOTE_OPERATION_IN_PROGRESS',
@@ -421,8 +445,9 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
 
       const details = { ...operation.details };
       const progress = this.progressReporter(id, details);
+      let outcome: void | 'skipped';
       try {
-        await stepDefinition.run({ operation, details, progress: progress.report });
+        outcome = await stepDefinition.run({ operation, details, progress: progress.report });
       } catch (error) {
         await progress.close();
         if (this.stopped) return;
@@ -450,7 +475,7 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
       operation = await this.persist(operation, {
         details,
         steps: withStep(operation.steps, index, {
-          state: 'done',
+          state: outcome ?? 'done',
           endedAt: new Date().toISOString(),
         }),
       });
@@ -508,7 +533,7 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
 
   private publish(operation: RemoteOperation): void {
     this.lastPublishedAt.set(operation.id, Date.now());
-    this.broadcaster.broadcastEvent(REMOTE_OPERATIONS_TOPIC, 'progress', operation);
+    this.broadcaster.broadcastEvent(REMOTE_OPERATIONS_TOPIC, 'progress', this.view(operation));
   }
 
   /**
@@ -572,6 +597,19 @@ export class RemoteOperationRunner implements OnApplicationBootstrap, OnApplicat
       },
     };
   }
+}
+
+/** What the user can do after a failed Cancel: cancel again, or what the operation says instead. */
+function cancelFailedMessage(
+  definition: RemoteOperationDefinition,
+  operation: RemoteOperation,
+): string {
+  try {
+    definition.assertCancellable(operation);
+  } catch (error) {
+    return `Cancelling the operation failed. ${toStepError(error).message}`;
+  }
+  return 'Cancelling the operation failed; it can be cancelled again.';
 }
 
 function initialStep(

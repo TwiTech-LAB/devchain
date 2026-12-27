@@ -58,6 +58,8 @@ export interface TerminalWindowConfig {
   content: ReactNode;
   attention?: AttentionPopup;
   sessionId?: string;
+  /** The project that owns the session, when the opener knows it. */
+  projectId?: string;
   initialBounds?: Partial<WindowBounds>;
   subtitle?: string;
   menuItems?: TerminalWindowMenuItem[];
@@ -68,6 +70,7 @@ export interface TerminalWindowState {
   id: string;
   title: string;
   sessionId?: string;
+  projectId?: string;
   subtitle?: string;
   menuItems?: TerminalWindowMenuItem[];
   details?: TerminalWindowDetail[];
@@ -408,6 +411,7 @@ export function TerminalWindowsProvider({ children }: { children: ReactNode }) {
             {
               id: config.id,
               sessionId: config.sessionId,
+              projectId: config.projectId,
               attention: config.attention,
               title: config.title,
               subtitle: config.subtitle,

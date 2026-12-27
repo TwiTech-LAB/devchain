@@ -50,6 +50,7 @@ export type ForkResumeInput = Pick<
   | 'cliVersion'
   | 'env'
   | 'trackCheckoutPath'
+  | 'questionPluginDir'
 >;
 
 export interface SessionForkCapability {

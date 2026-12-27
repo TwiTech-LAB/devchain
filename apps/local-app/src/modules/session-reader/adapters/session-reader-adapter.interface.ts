@@ -13,7 +13,10 @@ import type {
   UnifiedMessage,
   UnifiedToolResult,
 } from '../dtos/unified-session.types';
-import type { TranscriptTurnState } from '../../events/signals/session-turn-signals';
+import type {
+  TranscriptTurnState,
+  TranscriptQuestionResult,
+} from '../../events/signals/session-turn-signals';
 import type { TurnStep } from './utils/turn-steps';
 
 /**
@@ -163,6 +166,7 @@ export interface IncrementalResult {
  * is optional — the adapter surfaces only what its native format carries.
  */
 export interface TranscriptCandidateMetadata {
+  isSubagent?: boolean;
   /** Provider-specific session identifier parsed from the file content. */
   providerSessionId?: string;
   /** Absolute workspace path the session was launched from. */
@@ -322,6 +326,7 @@ export interface SessionReaderAdapter {
    */
   continuationFromSession?(session: UnifiedSession): unknown;
 
+  questionResult?(continuationState: unknown): TranscriptQuestionResult | undefined;
   /** Presence opts into transcript turn signals, including passes with no new message. */
   turnState?(metrics: UnifiedMetrics, continuationState: unknown): TranscriptTurnState | null;
 
@@ -400,6 +405,17 @@ export interface SessionReaderAdapter {
    *   (malformed content, missing session header, etc.)
    */
   extractCandidateMetadata?(content: string): TranscriptCandidateMetadata | undefined;
+
+  /**
+   * Classify a candidate whose file head ended before its first line did.
+   *
+   * Optional companion of {@link extractCandidateMetadata}: discovery calls it only when the
+   * head read has no complete first line. Returns `undefined` while the first line is unflushed
+   * or longer than the adapter's bound; discovery keeps such a file ineligible.
+   */
+  extractCandidateMetadataFromFile?(
+    filePath: string,
+  ): Promise<TranscriptCandidateMetadata | undefined>;
 
   /**
    * Extract a timestamp from raw transcript content for candidate matching.

@@ -332,23 +332,27 @@ function ScopedReviews({
     enabled: !paused,
   });
 
-  // Restore UI state from active review when it loads
+  // Restore UI state when a review becomes active. A refetch of the same review
+  // (new version or comment count) must not undo what the user selected since.
+  const activeReviewId = activeReview?.id;
+  const activeReviewMode = activeReview?.mode;
+  const activeReviewBaseRef = activeReview?.baseRef;
+  const activeReviewHeadRef = activeReview?.headRef;
   useEffect(() => {
-    if (activeReview) {
+    if (activeReviewId && activeReviewBaseRef !== undefined) {
       // Convert mode from API format (underscore) to UI format (hyphen)
-      const uiMode = activeReview.mode === 'working_tree' ? 'working-tree' : 'commit';
-      setMode(uiMode);
-      setBaseRef(activeReview.baseRef);
+      setMode(activeReviewMode === 'working_tree' ? 'working-tree' : 'commit');
+      setBaseRef(activeReviewBaseRef);
 
       // For commit mode, find and set the selected commit from the commits list
-      if (activeReview.mode === 'commit' && commits.length > 0) {
-        const commit = commits.find((c) => c.sha === activeReview.headRef);
+      if (activeReviewMode === 'commit' && commits.length > 0) {
+        const commit = commits.find((c) => c.sha === activeReviewHeadRef);
         if (commit) {
           setSelectedCommit(commit);
         }
       }
     }
-  }, [activeReview, commits]);
+  }, [activeReviewId, activeReviewMode, activeReviewBaseRef, activeReviewHeadRef, commits]);
 
   // Fetch branches for base selector
   const { data: branches = [] } = useQuery({
@@ -403,7 +407,11 @@ function ScopedReviews({
   );
 
   // Terminal window manager for opening agent terminals
-  const openTerminalWindow = useTerminalWindowManager();
+  const openSessionWindow = useTerminalWindowManager();
+  const openTerminalWindow = useCallback(
+    (session: ActiveSession) => openSessionWindow(session, selectedProjectId),
+    [openSessionWindow, selectedProjectId],
+  );
 
   // Close review mutation
   const closeReviewMutation = useMutation({

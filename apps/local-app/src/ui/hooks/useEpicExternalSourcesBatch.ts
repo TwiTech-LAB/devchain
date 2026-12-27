@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import type { ExternalTaskSourceSummary } from '@/modules/external-integrations/models/external-provider.models';
 import { boardBatchOptions, useBoardBadges, type BoardBatchOptions } from './board/useBoardBadges';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
+import { readEpicBatches } from '@/ui/lib/epics';
 import { epicExternalSourceQueryKeys } from '@/ui/lib/external-my-work';
 
 export interface EpicExternalSourceBatchItem extends ExternalTaskSourceSummary {
@@ -29,14 +30,17 @@ export function useEpicExternalSourcesBatch(
   const query = useQuery({
     ...boardBatchOptions(epicExternalSourceQueryKeys.batch(sortedIds), board),
     queryFn: async ({ signal }): Promise<{ items: EpicExternalSourceBatchItem[] }> => {
-      const response = await apiFetch('/api/epics/external-sources/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ epicIds: sortedIds }),
-        signal,
+      const items = await readEpicBatches(sortedIds, async (epicIds) => {
+        const response = await apiFetch('/api/epics/external-sources/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ epicIds }),
+          signal,
+        });
+        if (!response.ok) throw new Error('External task sources could not be loaded.');
+        return ((await response.json()) as { items?: EpicExternalSourceBatchItem[] }).items ?? [];
       });
-      if (!response.ok) throw new Error('External task sources could not be loaded.');
-      return response.json() as Promise<{ items: EpicExternalSourceBatchItem[] }>;
+      return { items };
     },
     enabled: enabled && sortedIds.length > 0,
   });

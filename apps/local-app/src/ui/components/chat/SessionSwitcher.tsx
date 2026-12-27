@@ -24,7 +24,13 @@ import type { AgentPresence, SessionTreeNode } from '@/ui/lib/sessions';
 import { SavePointList, type SavePointListProps } from './SavePointList';
 import { SESSION_NAME_INPUT_LABEL } from './SessionNameEditor';
 import { SessionsTable } from './SessionsTable';
-import { sessionTreeLabel, showSavePointControls, switchRestoreWarning } from './SessionTree';
+import {
+  savePointsUnavailableReason,
+  sessionProviderMismatch,
+  sessionTreeLabel,
+  showSavePointControls,
+  switchRestoreWarning,
+} from './SessionTree';
 
 interface SessionSwitcherProps {
   agentId: string;
@@ -43,6 +49,7 @@ interface SessionSwitcherProps {
     | 'handleStartFromSavePoint'
     | 'handleRestoreSession'
     | 'handleRollbackSession'
+    | 'restartingAgentId'
     | 'savingSessionIds'
     | 'forkingSessionIds'
     | 'restoringSessionIds'
@@ -133,9 +140,20 @@ export function SessionSwitcher({
   const label = (live ? live.node.name : liveSessionName) || liveSessionId.slice(0, 8);
   const savePoints = tree.savePoints;
   const showSaveControls = showSavePointControls(savePoints);
+  // The server answers for the agent's current provider, but a save uses the live session's
+  // launch provider. After a switch, only the save itself can tell whether it is supported.
+  const saveAvailability: typeof savePoints =
+    savePoints?.available === false &&
+    savePoints.reason === 'PROVIDER_UNSUPPORTED' &&
+    live &&
+    sessionProviderMismatch(live.node, currentProviderName)
+      ? { available: true }
+      : savePoints;
   let saveDisabledReason: string | undefined;
-  if (savePoints?.available === false) {
-    saveDisabledReason = 'Save points are not available for this provider yet.';
+  if (controls.restartingAgentId === agentId) {
+    saveDisabledReason = 'Wait until the current action completes.';
+  } else if (saveAvailability?.available === false) {
+    saveDisabledReason = savePointsUnavailableReason(saveAvailability.reason);
   } else if (activityState === 'busy') {
     saveDisabledReason = 'Wait until the agent completes its turn.';
   }
@@ -257,7 +275,7 @@ export function SessionSwitcher({
           <SavePointButton
             disabledReason={saveDisabledReason}
             saving={Boolean(controls.savingSessionIds[liveSessionId])}
-            onSave={() => void controls.handleSavePoint(liveSessionId, agentId, savePoints)}
+            onSave={() => void controls.handleSavePoint(liveSessionId, agentId, saveAvailability)}
           />
           {live && (
             <SavePointList

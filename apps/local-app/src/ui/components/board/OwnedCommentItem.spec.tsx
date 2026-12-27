@@ -5,6 +5,9 @@ import type { ReactNode } from 'react';
 import type { ExternalTaskComment } from '@/modules/external-integrations/models/external-provider.models';
 import { OwnedCommentItem } from './OwnedCommentItem';
 import type { useOwnedCommentActions } from '@/ui/hooks/board/useOwnedCommentActions';
+import { ExternalRichEditor } from '@/ui/components/board/rich/ExternalRichEditor';
+import { canonicalToTipTapJson, richDraftFromEditor } from '@/ui/lib/rich/tiptap-json';
+import type { ExternalEditSessionView } from '@/modules/external-integrations/models/external-edit-session.models';
 
 // Component-level contract: gate independence, owned-only affordances,
 // irreversible confirmation flow, read-only fallbacks, and the timestamp
@@ -15,6 +18,21 @@ jest.mock('@/ui/components/board/rich/ExternalRichEditor', () => ({
 }));
 
 type Actions = ReturnType<typeof useOwnedCommentActions>;
+
+const SESSION: ExternalEditSessionView = {
+  sessionId: 'session-1',
+  kind: 'comment_edit',
+  provider: 'jira',
+  remoteTaskId: 'KAN-1',
+  remoteCommentId: 'c1',
+  state: 'editable',
+  revision: 0,
+  baselineFingerprint: 'fp',
+  createdAt: '',
+  lastActivityAt: '',
+  idleExpiresAt: '',
+  absoluteExpiresAt: '',
+};
 
 function comment(overrides: Partial<ExternalTaskComment> = {}): ExternalTaskComment {
   return {
@@ -41,7 +59,7 @@ function actionsWith(overrides: Partial<Actions> = {}): Actions {
   return {
     edit: {
       target: null,
-      state: { status: 'idle', session: null, error: null },
+      state: { status: 'idle', session: null, baseline: null, submitted: null, message: null },
       draft: null,
       setDraft: jest.fn(),
       start: jest.fn(),
@@ -50,7 +68,6 @@ function actionsWith(overrides: Partial<Actions> = {}): Actions {
       retrySamePayload: jest.fn(),
       verify: jest.fn(),
       pending: false,
-      commitEditToCache: jest.fn(),
     },
     delete: {
       target: null,
@@ -229,21 +246,10 @@ describe('OwnedCommentItem', () => {
         target: 'c1',
         state: {
           status: 'editing',
-          session: {
-            sessionId: 'session-1',
-            kind: 'comment_edit',
-            provider: 'jira',
-            remoteTaskId: 'KAN-1',
-            remoteCommentId: 'c1',
-            state: 'editable',
-            revision: 0,
-            baselineFingerprint: 'fp',
-            createdAt: '',
-            lastActivityAt: '',
-            idleExpiresAt: '',
-            absoluteExpiresAt: '',
-          },
-          error: null,
+          session: SESSION,
+          baseline: { version: 1, blocks: [] },
+          submitted: null,
+          message: null,
         },
       },
     });
@@ -253,18 +259,151 @@ describe('OwnedCommentItem', () => {
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
   });
 
-  it('refresh_required shows the refresh notice and no Save', async () => {
+  it('starts the editor from the checked baseline, not from the listed comment', async () => {
+    const baseline = {
+      version: 1 as const,
+      blocks: [
+        {
+          type: 'paragraph' as const,
+          content: [{ type: 'text' as const, text: 'baseline', marks: [] }],
+        },
+      ],
+    };
     const actions = actionsWith({
       edit: {
         ...actionsWith().edit,
         target: 'c1',
-        state: { status: 'refresh_required', session: null, error: null },
+        state: { status: 'editing', session: SESSION, baseline, submitted: null, message: null },
       },
     });
     render(item(comment(), actions, { richEdit: true, ownedDelete: true }));
     await screen.findByTestId('rich-editor-mock');
+    expect(ExternalRichEditor).toHaveBeenCalledWith(
+      expect.objectContaining({ initialDocument: canonicalToTipTapJson(baseline) }),
+      expect.anything(),
+    );
+  });
+
+  it('a session that could not open shows why and mounts no editor', () => {
+    const actions = actionsWith({
+      edit: {
+        ...actionsWith().edit,
+        target: 'c1',
+        state: {
+          status: 'refresh_required',
+          session: null,
+          baseline: null,
+          submitted: null,
+          message: 'The comment could not be found.',
+        },
+      },
+    });
+    render(item(comment(), actions, { richEdit: true, ownedDelete: true }));
+    expect(screen.getByText('The comment could not be found.')).toBeInTheDocument();
+    expect(screen.queryByTestId('rich-editor-mock')).toBeNull();
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
-    expect(screen.getByText(/comment list changed/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Copy my draft' })).toBeInTheDocument();
+  });
+
+  it.each([
+    { status: 'unknown', recovery: ['Verify', 'Retry same content', 'Copy my draft'] },
+    { status: 'unverified', recovery: ['Verify', 'Copy my draft'] },
+    { status: 'diverged', recovery: ['Copy my draft'] },
+    { status: 'expired', recovery: ['Copy my draft'] },
+    { status: 'gone', recovery: ['Copy my draft'] },
+  ] as const)('$status offers only $recovery', async ({ status, recovery }) => {
+    const actions = actionsWith({
+      edit: {
+        ...actionsWith().edit,
+        target: 'c1',
+        draft: richDraftFromEditor({
+          type: 'doc',
+          content: [{ type: 'paragraph', content: [{ type: 'text', text: 'my draft' }] }],
+        }),
+        state: {
+          status,
+          session: SESSION,
+          baseline: null,
+          submitted: null,
+          message: 'Why it stopped.',
+        },
+      },
+    });
+    render(item(comment(), actions, { richEdit: true, ownedDelete: true }));
+    await screen.findByTestId('rich-editor-mock');
+
+    const surface = within(screen.getByRole('region', { name: 'Edit comment' }));
+    expect(surface.getByText('Why it stopped.')).toBeInTheDocument();
+    expect(surface.getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(surface.getAllByRole('button').map((button) => button.textContent)).toEqual([
+      'Cancel',
+      'Save',
+      ...recovery,
+    ]);
+  });
+
+  it('a dirty Cancel closes the edit only after Discard changes', async () => {
+    const user = userEvent.setup();
+    const base = actionsWith().edit;
+    const actions = actionsWith({
+      edit: {
+        ...base,
+        target: 'c1',
+        state: { ...base.state, status: 'editing', session: SESSION },
+        draft: richDraftFromEditor({ type: 'doc', content: [] }),
+      },
+    });
+    render(item(comment(), actions, { richEdit: true, ownedDelete: true }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(actions.edit.close).not.toHaveBeenCalled();
+    await user.click(await screen.findByRole('button', { name: 'Discard changes' }));
+    expect(actions.edit.close).toHaveBeenCalledTimes(1);
+  });
+
+  describe('Edit while another comment is edited', () => {
+    async function chooseEdit(draft: Actions['edit']['draft']) {
+      const user = userEvent.setup();
+      const base = actionsWith().edit;
+      const actions = actionsWith({
+        edit: {
+          ...base,
+          target: 'other-comment',
+          state: { ...base.state, status: 'editing', session: SESSION },
+          draft,
+        },
+      });
+      render(item(comment(), actions, { richEdit: true, ownedDelete: true }));
+      await user.click(screen.getByRole('button', { name: /comment actions/i }));
+      await user.click(screen.getByRole('menuitem', { name: 'Edit' }));
+      return { user, edit: actions.edit };
+    }
+    const draft = richDraftFromEditor({
+      type: 'doc',
+      content: [{ type: 'paragraph', content: [{ type: 'text', text: 'my draft' }] }],
+    });
+
+    it('asks before it drops a draft, and Keep editing changes nothing', async () => {
+      const { user, edit } = await chooseEdit(draft);
+      const dialog = await screen.findByRole('dialog', { name: 'Discard your comment changes?' });
+      expect(edit.start).not.toHaveBeenCalled();
+
+      await user.click(within(dialog).getByRole('button', { name: 'Keep editing' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(edit.start).not.toHaveBeenCalled();
+      expect(edit.close).not.toHaveBeenCalled();
+    });
+
+    it('opens the edit after Discard changes', async () => {
+      const { user, edit } = await chooseEdit(draft);
+      await user.click(await screen.findByRole('button', { name: 'Discard changes' }));
+      expect(edit.start).toHaveBeenCalledTimes(1);
+      expect(edit.start).toHaveBeenCalledWith(comment());
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    });
+
+    it('opens the edit without a question when there is no draft', async () => {
+      const { edit } = await chooseEdit(null);
+      expect(edit.start).toHaveBeenCalledWith(comment());
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
   });
 });

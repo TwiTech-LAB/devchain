@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ValidationError } from '../../../common/errors/error-types';
 import { E2eeTrustService } from '../services/e2ee-trust.service';
 import { E2eeTrustController } from './e2ee-trust.controller';
+import { E2eePairingService } from '../services/e2ee-pairing.service';
 import { PairedDeviceWorkspaceAccessService } from '../services/paired-device-workspace-access.service';
 
 describe('E2eeTrustController', () => {
@@ -11,7 +11,6 @@ describe('E2eeTrustController', () => {
     getSafetyNumber: jest.Mock;
     verifyDevice: jest.Mock;
     revokeDevice: jest.Mock;
-    adoptPeerKeyTofu: jest.Mock;
     setLocalAlias: jest.Mock;
   };
   let workspaceAccess: { getAccess: jest.Mock; updateAccess: jest.Mock };
@@ -30,7 +29,6 @@ describe('E2eeTrustController', () => {
         .fn()
         .mockReturnValue({ kid: 'k', trust: 'verified', verifiedVia: 'safety-number' }),
       revokeDevice: jest.fn().mockReturnValue({ kid: 'k', removed: true }),
-      adoptPeerKeyTofu: jest.fn().mockReturnValue({ kid: 'k', trust: 'unverified' }),
       setLocalAlias: jest.fn().mockImplementation((kid: string, localAlias: string | null) => ({
         kid,
         label: 'Pixel',
@@ -48,6 +46,7 @@ describe('E2eeTrustController', () => {
       providers: [
         { provide: E2eeTrustService, useValue: service },
         { provide: PairedDeviceWorkspaceAccessService, useValue: workspaceAccess },
+        { provide: E2eePairingService, useValue: {} },
       ],
     }).compile();
     controller = module.get(E2eeTrustController);
@@ -63,10 +62,5 @@ describe('E2eeTrustController', () => {
     expect(service.setLocalAlias).toHaveBeenLastCalledWith('k', null);
     controller.setLocalAlias('k', { localAlias: null });
     expect(service.setLocalAlias).toHaveBeenLastCalledWith('k', null);
-  });
-
-  it('adopt rejects when kid or publicKeyB64 is missing', () => {
-    expect(() => controller.adopt({ kid: 'k' })).toThrow(ValidationError);
-    expect(service.adoptPeerKeyTofu).not.toHaveBeenCalled();
   });
 });

@@ -22,6 +22,7 @@ const NAMES: ActivityNames = {
   projects: new Map([['p1', 'Project One']]),
 };
 
+import { VM_SIGN_INS_LOST_TEXT } from '@/modules/remotes/dtos/shared-vm.dto';
 function step(
   id: string,
   state: Step['state'],
@@ -278,6 +279,13 @@ it('shows the reported Docker uid warning for a finished claim', () => {
   expect(screen.getByRole('note', { name: 'Docker user ids' })).toHaveTextContent(warning);
 });
 
+it('shows what is left to do when the VM runs another version', () => {
+  const versionNote =
+    'The VM runs DevChain 1.5.0. Update it to 1.6.0 before you connect a project.';
+  renderDetail(operation({ kind: 'claim', state: 'done', steps: [], details: { versionNote } }));
+  expect(screen.getByRole('note', { name: 'DevChain version' })).toHaveTextContent(versionNote);
+});
+
 describe('OperationDetail check warnings', () => {
   it.each([undefined, '2026-10-12T13:00:00Z'])(
     'shows the join port only once reserved, without reading an unclaimed instance: %p',
@@ -374,6 +382,7 @@ describe('OperationDetail sudo-password retry', () => {
         kind: 'install_host',
         projectId: null,
         state: 'failed',
+        cancellable: true,
         steps: [
           step('check', 'failed', 'Check the VM', {
             message:
@@ -442,9 +451,279 @@ describe('OperationDetail notes', () => {
     );
     const note = screen.getByRole('note', { name: 'Forced destruction loss note' });
     expect(note).toHaveTextContent(
-      'The VM could not return its logins; the destruction used the last saved copies.',
+      'The VM could not return its logins, so the newest ones were not saved; the destruction used the last saved copies.',
     );
     expect(note).toHaveTextContent('Codex login last saved at an unknown time.');
+  });
+
+  it.each([
+    ['no pull ran', undefined, null],
+    [
+      'every login was stored',
+      { pulled: true },
+      'The logins that DevChain manages were saved from the VM first.',
+    ],
+    [
+      'the VM held two logins',
+      { pulled: false, ambiguous: ['codex'] },
+      'The newest Codex login of the VM was not saved; the destruction used the last saved copies.',
+    ],
+    [
+      'a login could not be stored',
+      { pulled: false, notStored: ['opencode'] },
+      'The newest OpenCode login of the VM was not saved; the destruction used the last saved copies.',
+    ],
+    [
+      'no entry holds the login of the VM',
+      { pulled: true, unsavedLogins: [{ name: 'codex', id: 'f1' }, 'opencode:xai'] },
+      'Not saved, and now lost: Codex, OpenCode (xai).',
+    ],
+    [
+      'the VM has no login',
+      {
+        pulled: true,
+        keptLogins: [
+          { name: 'codex', reason: 'no-login' },
+          { name: 'agy', reason: 'other-login' },
+        ],
+      },
+      'The VM has no Codex login. The stored login was kept.',
+    ],
+    [
+      'the VM held two logins and one that no entry holds',
+      { pulled: false, ambiguous: ['codex'], unsavedLogins: [{ name: 'agy', id: 'f1' }] },
+      'Not saved, and now lost: Antigravity.',
+    ],
+  ])('says that logins were saved only if they were: %s', (_case, familyPull, line) => {
+    renderDetail(
+      operation({
+        kind: 'destroy_vm',
+        projectId: null,
+        state: 'done',
+        steps: [],
+        details: { force: true, familyPull },
+      }),
+    );
+    const note = screen.getByRole('note', { name: 'Forced destruction loss note' });
+    if (line) expect(note).toHaveTextContent(line);
+    if (!familyPull || line !== 'The logins that DevChain manages were saved from the VM first.') {
+      expect(note).not.toHaveTextContent('were saved from the VM');
+    }
+  });
+
+  describe('logins saved from the VM as new logins', () => {
+    const copy = (name: string) => ({ name, id: 'f1', entryId: 'e1', updatedAt: 'now' });
+    const renderSaved = (
+      state: 'done' | 'failed' | 'cancelled',
+      details: Record<string, unknown>,
+    ) => {
+      renderDetail(operation({ kind: 'reset_vm', projectId: null, state, steps: [], details }));
+      return screen.queryByRole('note', { name: 'Saved logins' });
+    };
+
+    it.each([
+      [
+        'done' as const,
+        { savedLogins: [copy('codex'), copy('opencode:xai')] },
+        'Saved from the VM as a new login: Codex, OpenCode (xai). To use it, assign it on the Logins tab.',
+      ],
+      [
+        'cancelled' as const,
+        { savedLogins: [copy('codex')], removedLogins: [] },
+        'If this VM still uses it, do not assign it to another VM.',
+      ],
+      [
+        'cancelled' as const,
+        { savedLogins: [{ ...copy('agy'), reason: 'unproven' }], removedLogins: [] },
+        'Saved from the VM as a new login: Antigravity. The saved copy stays on the Logins tab, because DevChain cannot prove that the VM still has this login. Do not assign it to another VM while this VM uses it. Delete it if you do not need it.',
+      ],
+      [
+        'cancelled' as const,
+        { savedLogins: [], removedLogins: ['codex'] },
+        'The saved copy was removed. The VM still has this login.',
+      ],
+      [
+        'cancelled' as const,
+        { savedLogins: [{ ...copy('codex'), reason: 'delete-failed' }], removedLogins: [] },
+        'DevChain could not remove the saved copy: Codex. Delete it on the Logins tab.',
+      ],
+    ])('names them in a %s operation', (state, details, line) => {
+      expect(renderSaved(state, details)).toHaveTextContent(line);
+    });
+
+    // The copy must stay free until then, because the VM still renews its login.
+    it('does not offer them while the operation is open', () => {
+      expect(renderSaved('failed', { savedLogins: [copy('codex')] })).toBeNull();
+    });
+  });
+
+  it('says of a stopped forced Destroy that the login is still on the VM', () => {
+    renderDetail(
+      operation({
+        kind: 'destroy_vm',
+        projectId: null,
+        state: 'failed',
+        steps: [],
+        details: {
+          force: true,
+          familyPull: { pulled: true, unsavedLogins: [{ name: 'codex', id: 'f1' }] },
+        },
+      }),
+    );
+    expect(screen.getByRole('note', { name: 'Forced destruction loss note' })).toHaveTextContent(
+      'Not saved, only on the VM: Codex.',
+    );
+  });
+
+  it('says that a login is lost when a forced Reset failed after the delete', () => {
+    renderDetail(
+      operation({
+        kind: 'reset_vm',
+        projectId: null,
+        state: 'failed',
+        steps: [
+          step('destroy', 'done', 'Destroy the old VM'),
+          step('create_preflight', 'failed', 'Check Proxmox and the host image'),
+        ],
+        details: {
+          force: true,
+          familyPull: { pulled: true, unsavedLogins: [{ name: 'codex', id: 'f1' }] },
+        },
+      }),
+    );
+    expect(screen.getByRole('note', { name: 'Forced reset loss note' })).toHaveTextContent(
+      'Not saved, and now lost: Codex.',
+    );
+  });
+
+  it.each([
+    ['done', 'done', true],
+    ['failed', 'done', true],
+    ['failed', 'failed', false],
+  ] as const)(
+    'says that the logins were not read again only when the VM is deleted: %s, %s',
+    (state, destroyed, shown) => {
+      renderDetail(
+        operation({
+          kind: 'reset_vm',
+          projectId: null,
+          state,
+          steps: [step('destroy', destroyed, 'Destroy the old VM')],
+          details: { force: false, loginsNotReadAgain: true, familyPull: { pulled: true } },
+        }),
+      );
+      const note = screen.queryByRole('note', { name: 'Logins not read again' });
+      if (shown) expect(note).toHaveTextContent('could not read its logins again');
+      else expect(note).toBeNull();
+    },
+  );
+
+  it.each([
+    ['reset_vm', 'done', 'done', { phonesKept: 'unreadable' }, 'Phones not saved'],
+    ['reset_vm', 'failed', 'done', { phonesKept: 'unreadable' }, 'Phones not saved'],
+    ['reset_vm', 'failed', 'failed', { phonesKept: 'unreadable' }, null],
+    [
+      'reset_vm',
+      'done',
+      'done',
+      { phonesKept: 'saved', phonesNotReadAgain: true },
+      'Phones not read again',
+    ],
+    ['reset_vm', 'failed', 'failed', { phonesKept: 'saved', phonesNotReadAgain: true }, null],
+    ['reset_vm', 'done', 'done', { phonesKept: 'saved' }, null],
+    ['reset_vm', 'done', 'done', {}, null],
+    ['destroy_vm', 'done', 'done', { phonesKept: 'unreadable' }, null],
+  ] as const)(
+    'says what happened to the phones of the old VM: %s, %s, %s, %j',
+    (kind, state, destroyed, details, title) => {
+      renderDetail(
+        operation({
+          kind,
+          projectId: null,
+          state,
+          steps: [step('destroy', destroyed, 'Destroy the old VM')],
+          details: { force: false, familyPull: { pulled: true }, ...details },
+        }),
+      );
+      const texts = {
+        'Phones not saved':
+          'DevChain could not read the phones of the old VM. Phones that you un-paired on its page can connect to the new VM again. Check Paired devices of this VM.',
+        'Phones not read again':
+          'The VM did not answer before it was deleted. If you un-paired a phone on its page after the reset started, this phone can connect to the new VM again. Check Paired devices of this VM.',
+      };
+      for (const [name, text] of Object.entries(texts)) {
+        const note = screen.queryByRole('note', { name });
+        if (name === title) expect(note).toHaveTextContent(text);
+        else expect(note).toBeNull();
+      }
+    },
+  );
+
+  it('names the logins that an unforced Reset did not save', () => {
+    renderDetail(
+      operation({
+        kind: 'reset_vm',
+        projectId: null,
+        state: 'done',
+        steps: [],
+        details: {
+          force: false,
+          familyPull: { pulled: true, unsavedLogins: [{ name: 'codex', id: 'f1' }] },
+        },
+      }),
+    );
+    const note = screen.getByRole('note', { name: 'Logins not saved' });
+    expect(note).toHaveTextContent('Not saved, and now lost: Codex.');
+    expect(note).not.toHaveTextContent('f1');
+  });
+
+  it.each([
+    ['a lost login', { lostLogins: ['codex'] }, 'Not saved, and now lost: Codex.'],
+    ['no lost login', {}, null],
+  ])('shows only lost logins of finished Change logins: %s', (_name, details, line) => {
+    renderDetail(
+      operation({
+        kind: 'update_logins',
+        projectId: null,
+        state: 'done',
+        steps: [],
+        details: {
+          ...details,
+          familyPull: {
+            pulled: true,
+            unsavedLogins: [{ name: 'opencode:xai', id: 'f1' }],
+            keptLogins: [{ name: 'agy', reason: 'no-login' }],
+          },
+        },
+      }),
+    );
+    const note = screen.queryByRole('note', { name: 'Logins not saved' });
+    if (line) expect(note?.textContent).toBe(`Logins not saved${line}`);
+    else expect(note).not.toBeInTheDocument();
+  });
+
+  it('shows equal result lines of two logins once', () => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const family = { provider: 'opencode', lastWritebackAt: null };
+    const kept = { name: 'opencode:openai', reason: 'no-login' };
+    renderDetail(
+      operation({
+        kind: 'destroy_vm',
+        projectId: null,
+        state: 'done',
+        steps: [],
+        details: {
+          force: true,
+          familyPull: { pulled: true, keptLogins: [kept, kept], families: [family, family] },
+        },
+      }),
+    );
+    expect(
+      screen.getAllByText('The VM has no OpenCode (openai) login. The stored login was kept.'),
+    ).toHaveLength(1);
+    expect(screen.getAllByText('OpenCode login last saved at an unknown time.')).toHaveLength(1);
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
   });
 
   it('shows copied files, bytes and files missing on this PC', () => {
@@ -766,38 +1045,24 @@ describe('OperationDetail Docker progress and result', () => {
 
 describe('OperationDetail actions', () => {
   it.each([
-    ['install_host', true],
-    ['create_vm', true],
-    ['update_logins', true],
-    ['attach', true],
-    ['detach', false],
-    ['update_host', false],
-  ])('offers Cancel on a running %s: %s', (kind, cancellable) => {
-    renderDetail(operation({ kind }));
-    expect(screen.queryByRole('button', { name: 'Cancel' }) !== null).toBe(cancellable);
-    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
-  });
-
-  it.each([
-    ['pending', true],
-    ['running', false],
-  ] as const)('offers Cancel on a running attach with bind_remote %s: %s', (state, cancellable) => {
-    renderDetail(
-      operation({ steps: [step('file_sync_initial', 'done'), step('bind_remote', state)] }),
-    );
-    expect(screen.queryByRole('button', { name: 'Cancel' }) !== null).toBe(cancellable);
+    [true, true],
+    [false, false],
+    [undefined, false],
+  ])('follows the server: with cancellable %s, offers Cancel: %s', (cancellable, offered) => {
+    for (const state of ['running', 'failed'] as const) {
+      renderDetail(operation({ kind: 'update_host', state, cancellable }));
+    }
+    expect(screen.queryAllByRole('button', { name: 'Cancel' })).toHaveLength(offered ? 2 : 0);
   });
 
   it('sends the running attach to the cancel action', async () => {
-    const handlers = renderDetail(
-      operation({ steps: [step('file_sync_initial', 'running'), step('bind_remote', 'pending')] }),
-    );
+    const handlers = renderDetail(operation({ cancellable: true }));
     await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(handlers.cancel).toHaveBeenCalledWith(expect.objectContaining({ id: 'op1' }));
   });
 
   it('spins only the pressed action while its request runs', async () => {
-    const detail = renderDetail(operation({ kind: 'detach', state: 'failed' }));
+    const detail = renderDetail(operation({ kind: 'detach', state: 'failed', cancellable: true }));
 
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
     detail.setPending(true);
@@ -812,24 +1077,11 @@ describe('OperationDetail actions', () => {
     }
   });
 
-  it.each([
-    ['pending', true],
-    ['running', false],
-    ['done', false],
-  ] as const)(
-    'offers Cancel on a running destroy with its destroy step %s: %s',
-    (state, cancellable) => {
-      renderDetail(
-        operation({ kind: 'destroy_vm', projectId: null, steps: [step('destroy', state)] }),
-      );
-      expect(screen.queryByRole('button', { name: 'Cancel' }) !== null).toBe(cancellable);
-    },
-  );
-
   it('offers Retry and Cancel on a failed attach before bind_remote', async () => {
     const handlers = renderDetail(
       operation({
         state: 'failed',
+        cancellable: true,
         steps: [step('push_replica', 'failed'), step('bind_remote', 'pending')],
       }),
     );
@@ -847,20 +1099,21 @@ describe('OperationDetail actions', () => {
     expect(screen.queryByRole('button', { name: 'Disconnect instead' })).not.toBeInTheDocument();
   });
 
-  it('offers "Disconnect instead" and no Cancel after bind_remote is done', async () => {
+  it('offers "Disconnect instead" after bind_remote is done', async () => {
     const handlers = renderDetail(
       operation({
         state: 'failed',
         steps: [step('bind_remote', 'done'), step('thaw_host', 'failed')],
       }),
     );
-    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Disconnect instead' }));
     expect(handlers.disconnectInstead).toHaveBeenCalledWith(expect.objectContaining({ id: 'op1' }));
   });
 
   it('offers Retry, Cancel and "Force disconnect" on a failed detach', async () => {
-    const handlers = renderDetail(operation({ kind: 'detach', state: 'failed' }));
+    const handlers = renderDetail(
+      operation({ kind: 'detach', state: 'failed', cancellable: true }),
+    );
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Force disconnect' }));
@@ -980,80 +1233,41 @@ it.each(['home', 'vm'] as const)(
     );
   },
 );
-it.each(
-  [
-    ...(['pending', 'running', 'failed', 'done'] as const).map((copyState) => ({
-      operationState: 'failed' as const,
-      copyState,
-      startedAt: null,
-    })),
-    { operationState: 'running' as const, copyState: 'pending' as const, startedAt: null },
-    {
-      operationState: 'running' as const,
-      copyState: 'pending' as const,
-      startedAt: '2026-09-28T10:03:00.000Z',
-    },
-    {
-      operationState: 'failed' as const,
-      copyState: 'pending' as const,
-      startedAt: '2026-09-28T10:03:00.000Z',
-    },
-  ].flatMap((entry) => [{ ...entry, kind: 'force_sync', stepId: 'force_copy' }]),
-)(
-  'keeps the persisted $kind cancellation cutoff ($operationState/$copyState, startedAt=$startedAt)',
-  async ({ operationState, copyState, startedAt, kind, stepId }) => {
-    const handlers = renderDetail(
-      operation({
-        kind,
-        state: operationState,
-        steps: [{ ...step(stepId, copyState), startedAt }],
-      }),
-    );
-    if (operationState === 'failed') {
-      await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
-      expect(handlers.retry).toHaveBeenCalled();
-    }
-    if (copyState === 'pending' && startedAt === null) {
-      await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-      expect(handlers.cancel).toHaveBeenCalled();
-    } else {
-      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
-      expect(handlers.cancel).not.toHaveBeenCalled();
-      if (operationState === 'failed' && kind === 'force_sync')
-        expect(
-          screen.getByText('Retry, or force a disconnect from the project row.'),
-        ).toBeInTheDocument();
-    }
-  },
-);
-
 it.each([
-  { checkpoint: false, code: 'LANES_EXIST', cancellable: true },
-  { checkpoint: false, code: 'LANES_UNKNOWN', cancellable: true },
-  { checkpoint: true, code: 'LANES_EXIST', cancellable: false },
-  { checkpoint: undefined, code: 'LANES_EXIST', cancellable: false },
-])(
-  'offers Cancel after $code with a copy checkpoint of $checkpoint: $cancellable',
-  async ({ checkpoint, code, cancellable }) => {
-    const handlers = renderDetail(
+  { copyState: 'pending', startedAt: null, checkpoint: undefined, code: null, hint: false },
+  { copyState: 'running', startedAt: null, checkpoint: undefined, code: null, hint: true },
+  { copyState: 'done', startedAt: null, checkpoint: undefined, code: null, hint: true },
+  {
+    copyState: 'pending',
+    startedAt: '2026-09-28T10:03:00.000Z',
+    checkpoint: undefined,
+    code: null,
+    hint: true,
+  },
+  { copyState: 'failed', startedAt: null, checkpoint: false, code: 'LANES_EXIST', hint: false },
+  { copyState: 'failed', startedAt: null, checkpoint: false, code: 'LANES_UNKNOWN', hint: false },
+  { copyState: 'failed', startedAt: null, checkpoint: true, code: 'LANES_EXIST', hint: true },
+  { copyState: 'failed', startedAt: null, checkpoint: undefined, code: 'LANES_EXIST', hint: true },
+] as const)(
+  'points a failed Force sync past its copy to Retry or a forced disconnect: %o',
+  ({ copyState, startedAt, checkpoint, code, hint }) => {
+    renderDetail(
       operation({
         kind: 'force_sync',
         state: 'failed',
         details: { forceSyncCopyStarted: checkpoint },
         steps: [
-          { ...step('force_copy', 'failed'), error: { code, message: 'VM worktree refusal' } },
+          {
+            ...step('force_copy', copyState),
+            startedAt,
+            error: code ? { code, message: 'VM worktree refusal' } : null,
+          },
         ],
       }),
     );
-    if (cancellable) {
-      await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-      expect(handlers.cancel).toHaveBeenCalled();
-      expect(
-        screen.queryByText('Retry, or force a disconnect from the project row.'),
-      ).not.toBeInTheDocument();
-    } else {
-      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
-    }
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    const text = screen.queryByText('Retry, or force a disconnect from the project row.');
+    expect(text !== null).toBe(hint);
   },
 );
 
@@ -1073,3 +1287,79 @@ it.each(['running', 'failed', 'cancelled', 'done'] as const)(
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
   },
 );
+
+describe('OperationDetail refused Cancel of an installation', () => {
+  const refused = operation({
+    kind: 'install_host',
+    projectId: null,
+    state: 'failed',
+    cancellable: true,
+    details: { cancelError: { code: 'SSH_CREDENTIALS_REQUIRED' }, sshKeyName: undefined },
+    steps: [step('install', 'failed', 'Install', { message: 'lost', code: null })],
+  });
+
+  async function fill() {
+    const form = screen.getByRole('form', { name: 'SSH credentials retry' });
+    await userEvent.type(within(form).getByLabelText(/^SSH user/i), 'admin');
+    await userEvent.type(within(form).getByLabelText(/^SSH password/i), 'secret');
+    return form;
+  }
+
+  it('sends the credentials with Cancel and hides the plain Cancel and Retry', async () => {
+    const handlers = renderDetail(refused);
+    const form = await fill();
+
+    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
+    expect(
+      within(form)
+        .getAllByRole('button')
+        .map((button) => button.textContent),
+    ).toEqual(expect.arrayContaining(['Stop the installer and cancel', 'Retry']));
+    await userEvent.click(
+      within(form).getByRole('button', { name: 'Stop the installer and cancel' }),
+    );
+
+    expect(handlers.cancel).toHaveBeenCalledWith(
+      refused,
+      expect.objectContaining({ user: 'admin', password: 'secret' }),
+    );
+    expect(handlers.retry).not.toHaveBeenCalled();
+  });
+
+  it('can retry with the same form', async () => {
+    const handlers = renderDetail(refused);
+    const form = await fill();
+
+    await userEvent.click(within(form).getByRole('button', { name: 'Retry' }));
+
+    expect(handlers.retry).toHaveBeenCalledWith(
+      refused,
+      expect.objectContaining({ user: 'admin' }),
+    );
+    expect(handlers.cancel).not.toHaveBeenCalled();
+  });
+
+  it('shows the normal Retry after a Retry that failed for another reason', () => {
+    renderDetail({ ...refused, details: {} });
+
+    expect(screen.queryByRole('form', { name: 'SSH credentials retry' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument();
+  });
+});
+
+describe('OperationDetail sign-in warning', () => {
+  it('shows the warning of a Reset or Destroy that another caller started', () => {
+    renderDetail(
+      operation({
+        kind: 'destroy_vm',
+        projectId: null,
+        details: { signInWarning: VM_SIGN_INS_LOST_TEXT },
+      }),
+    );
+
+    expect(screen.getByRole('note', { name: 'Sign-ins made on the VM' })).toHaveTextContent(
+      VM_SIGN_INS_LOST_TEXT,
+    );
+  });
+});

@@ -491,11 +491,16 @@ export function TerminalSessionWindowContent({
   );
 }
 
+/**
+ * Opens the window of a session, or shows the one that is open. `projectId` is the project that
+ * owns the session, not just the selected one: its list decides when the window closes. Pass null
+ * if the owner is not known.
+ */
 export function useTerminalWindowManager() {
   const { windows, openWindow, closeWindow, focusWindow, restoreWindow } = useTerminalWindows();
 
   return useCallback(
-    (session: ActiveSession, questionKey?: string) => {
+    (session: ActiveSession, projectId: string | null | undefined, questionKey?: string) => {
       const existing = windows.find((w) => w.sessionId === session.id);
       if (existing) {
         if (existing.minimized) restoreWindow(existing.id);
@@ -506,6 +511,8 @@ export function useTerminalWindowManager() {
         attention: questionKey ? { questionKey } : undefined,
         id: session.id,
         sessionId: session.id,
+        // The list of a project omits a session without an agent, so it cannot show that it ended.
+        projectId: (session.agentId && projectId) || undefined,
         title: session.name ?? `Session ${shortSessionId(session.id)}`,
         subtitle: 'Loading metadata…',
         menuItems: [],

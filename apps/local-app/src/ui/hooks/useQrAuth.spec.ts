@@ -515,6 +515,167 @@ describe('useQrAuth', () => {
     });
   });
 
+  describe('a phone that the user un-paired after the code was opened', () => {
+    const REFUSAL =
+      'You un-paired this phone after this code was opened. Open a new code and scan it.';
+    const e2ee = { deviceEncPubKey: 'mobpub', deviceEncKid: 'mobkid', pairingMac: 'themac' };
+    const refused = {
+      ok: false,
+      status: 409,
+      json: async () => ({ code: 'E2EE_CODE_BEFORE_UNPAIR', message: REFUSAL }),
+    };
+    type Answer = { ok?: boolean; status?: number; json: () => Promise<unknown> };
+
+    /** Answers by URL. The test decides when the computer answers the completion. */
+    function backend(polls: unknown[]) {
+      let complete!: (answer: Answer) => void;
+      const completion = new Promise<Answer>((resolve) => (complete = resolve));
+      let codes = 0;
+      global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        let answer: Answer = { json: async () => ({}) };
+        if (url.endsWith('/qr/initiate')) answer = initiateOk({ channelId: `ch-${++codes}` });
+        else if (url.endsWith('/pairing/begin')) answer = beginOk;
+        else if (url.endsWith('/pairing/complete')) answer = await completion;
+        else if (url.includes('/qr/poll/ch-1')) answer = { json: async () => polls.shift() };
+        else if (url.includes('/qr/poll/')) answer = { json: async () => ({ status: 'pending' }) };
+        else if (url.endsWith('/qr/finalize')) {
+          answer = { json: async () => ({ accessToken: 'at', refreshToken: 'rt' }) };
+        }
+        return { ok: true, status: 200, ...answer };
+      }) as unknown as typeof fetch;
+      return complete;
+    }
+    async function openCode(mode: 'claim' | 'provision') {
+      const seen: string[] = [];
+      const { result } = renderHook(() => {
+        const qr = useQrAuth(IDENTITY_URL, mode);
+        seen.push(qr.status);
+        return qr;
+      });
+      await act(async () => result.current.start());
+      return { result, seen };
+    }
+    const poll = () => act(async () => void (await jest.advanceTimersByTimeAsync(2500)));
+
+    it.each([
+      ['with the sign-in of the phone', [{ status: 'redeemed', e2ee }]],
+      ['before it', [{ status: 'pending', e2ee }, { status: 'redeemed' }]],
+    ])('shows the refusal that comes %s, and never "Connected!"', async (_name, polls) => {
+      const complete = backend(polls);
+      const { result, seen } = await openCode('provision');
+      for (let i = polls.length; i > 0; i--) await poll();
+      expect(result.current.status).toBe('finalizing');
+
+      await act(async () => complete(refused));
+      await poll();
+
+      expect(result.current).toMatchObject({ status: 'error', error: REFUSAL });
+      expect(seen).not.toContain('success');
+
+      await act(async () => result.current.retry());
+      await poll();
+      expect(result.current).toMatchObject({ status: 'waiting', channelId: 'ch-2', error: null });
+      expect(seen).not.toContain('success');
+    });
+
+    it('stops the open code when the refusal comes before the phone signed in', async () => {
+      const complete = backend([{ status: 'pending', e2ee }]);
+      const { result } = await openCode('provision');
+      await poll();
+      await act(async () => complete(refused));
+      expect(result.current).toMatchObject({ status: 'error', error: REFUSAL });
+    });
+
+    const good: Answer = { json: async () => ({ kid: 'mobkid' }) };
+    const failed: Answer = { ok: false, status: 403, json: async () => ({ code: 'forbidden' }) };
+    const wait = (ms: number) => act(async () => void (await jest.advanceTimersByTimeAsync(ms)));
+
+    it('connects after a good answer', async () => {
+      const complete = backend([{ status: 'redeemed', e2ee }]);
+      const { result, seen } = await openCode('provision');
+      await poll();
+      await act(async () => complete(good));
+      expect(result.current.status).toBe('success');
+      await wait(20_000);
+      expect(seen).not.toContain('unconfirmed');
+    });
+
+    it('connects a phone that sends no key with the scan', async () => {
+      backend([{ status: 'redeemed' }]);
+      const { result } = await openCode('provision');
+      await poll();
+      expect(result.current.status).toBe('success');
+    });
+
+    it.each([
+      ['another failure', (complete: (answer: Answer) => void) => complete(failed), 0],
+      [
+        'a lost connection',
+        (complete: (answer: Answer) => void) =>
+          complete({
+            json: async () => {
+              throw new TypeError('Failed to fetch');
+            },
+          }),
+        0,
+      ],
+      ['no answer for 10 s', () => undefined, 10_000],
+    ])('does not claim a connection after %s', async (_name, answer, ms) => {
+      const complete = backend([{ status: 'redeemed', e2ee }]);
+      const { result, seen } = await openCode('provision');
+      await poll();
+      if (ms > 0) await wait(ms - 1_000);
+      expect(result.current.status).toBe('finalizing');
+
+      await act(async () => answer(complete));
+      if (ms > 0) await wait(1_000);
+      expect(result.current).toMatchObject({ status: 'unconfirmed', error: null });
+
+      await wait(60_000);
+      expect(result.current.status).toBe('unconfirmed');
+      expect(seen).not.toContain('success');
+    });
+
+    it.each([
+      ['a good answer', good, { status: 'success', error: null }],
+      ['a refusal', refused, { status: 'error', error: REFUSAL }],
+    ])('still shows %s that comes later', async (_name, answer, expected) => {
+      const complete = backend([{ status: 'redeemed', e2ee }]);
+      const { result, seen } = await openCode('provision');
+      await poll();
+      await wait(15_000);
+      expect(result.current.status).toBe('unconfirmed');
+
+      await act(async () => complete(answer));
+      await wait(15_000);
+      expect(result.current).toMatchObject(expected);
+      expect(seen.includes('success')).toBe(expected.status === 'success');
+    });
+
+    it.each([
+      ['a good answer', good],
+      ['a refusal', refused],
+    ])('does not use %s for an older code', async (_name, answer) => {
+      const complete = backend([{ status: 'redeemed', e2ee }]);
+      const { result, seen } = await openCode('provision');
+      await poll();
+      await wait(10_000);
+      await act(async () => result.current.retry());
+      await act(async () => complete(answer));
+      expect(result.current).toMatchObject({ status: 'waiting', channelId: 'ch-2', error: null });
+      expect(seen).not.toContain('success');
+    });
+
+    it('does not stop the sign-in of the PC', async () => {
+      const complete = backend([{ status: 'approved', e2ee }]);
+      const { result } = await openCode('claim');
+      await poll();
+      await act(async () => complete(refused));
+      expect(result.current).toMatchObject({ status: 'success', error: null });
+    });
+  });
+
   describe('StrictMode regression', () => {
     it('reaches status=waiting under StrictMode double-invoke', async () => {
       mockFetch([

@@ -254,8 +254,8 @@ describe('SessionCacheService', () => {
         });
         await service.getOrParse(SESSION_ID, FILE_PATH, adapter);
         const obsolete = service.getEntry(SESSION_ID)!;
-        service.setChunks(SESSION_ID, obsolete.sourceVersion, []);
-        service.setDto(SESSION_ID, {
+        service.setChunks(SESSION_ID, obsolete.generation, []);
+        service.setDto(SESSION_ID, obsolete.generation, {
           result: {},
           responseBytes: 100,
           maxToolResultLength: 100,
@@ -1125,10 +1125,10 @@ describe('SessionCacheService', () => {
     (adapter.parseFullSession as jest.Mock).mockResolvedValue(session);
     mockedFsStat.mockResolvedValue(makeStat(1_000, 1706000000000));
     await service.getOrParse('session-a', '/tmp/a.jsonl', adapter);
-    const sourceVersion = service.getEntry('session-a')!.sourceVersion;
+    const generation = service.getEntry('session-a')!.generation;
     const chunks: UnifiedChunk[] = [];
-    service.setChunks('session-a', sourceVersion, chunks);
-    service.setDto('session-a', {
+    service.setChunks('session-a', generation, chunks);
+    service.setDto('session-a', generation, {
       result: { messages: session.messages },
       responseBytes: 1_500,
       maxToolResultLength: 2_000,
@@ -1138,8 +1138,50 @@ describe('SessionCacheService', () => {
     service.invalidateDto('session-a');
 
     expect(service.getEntry('session-a')?.session).toBe(session);
-    expect(service.getChunks('session-a', sourceVersion)).toBe(chunks);
-    expect(service.getDto('session-a', 2_000, 'claude:200000')).toBeUndefined();
+    expect(service.getChunks('session-a', generation)).toBe(chunks);
+    expect(service.getDto('session-a', generation, 2_000, 'claude:200000')).toBeUndefined();
+  });
+
+  // module-unit: admission is the cache's own check; a DB rebind with an equal revision is cheapest here.
+  it('module-unit: rejects chunks and DTOs from a parse the session was rebound away from', async () => {
+    const dbAdapter = makeAdapter({
+      sourceKind: 'db',
+      providerName: 'opencode',
+      getFreshnessToken: jest.fn().mockResolvedValue({ count: 1, maxUpdated: 5_000 }),
+    });
+    const ref = (providerSessionId: string): SessionSourceRef => ({
+      filePath: '/tmp/opencode.db',
+      providerName: 'opencode',
+      providerSessionId,
+      kind: 'db',
+    });
+    (dbAdapter.parseFullSession as jest.Mock)
+      .mockResolvedValueOnce(makeSession({ id: 'a' }))
+      .mockResolvedValueOnce(makeSession({ id: 'b' }));
+    const early = await service.getOrParseWithMeta(SESSION_ID, ref('a'), dbAdapter);
+    const current = await service.getOrParseWithMeta(SESSION_ID, ref('b'), dbAdapter);
+    expect(current.sourceVersion).toBe(early.sourceVersion);
+    const dto = (result: Record<string, unknown>) => ({
+      result,
+      responseBytes: 100,
+      maxToolResultLength: 2_000,
+      enrichmentFingerprint: 'opencode:200000',
+    });
+
+    service.setChunks(SESSION_ID, early.generation, []);
+    service.setDto(SESSION_ID, early.generation, dto({ from: 'a' }));
+
+    expect(service.getChunks(SESSION_ID, current.generation)).toBeUndefined();
+    expect(
+      service.getDto(SESSION_ID, current.generation, 2_000, 'opencode:200000'),
+    ).toBeUndefined();
+    const chunks: UnifiedChunk[] = [];
+    service.setChunks(SESSION_ID, current.generation, chunks);
+    service.setDto(SESSION_ID, current.generation, dto({ from: 'b' }));
+    expect(service.getChunks(SESSION_ID, current.generation)).toBe(chunks);
+    expect(
+      service.getDto(SESSION_ID, current.generation, 2_000, 'opencode:200000')?.result,
+    ).toEqual({ from: 'b' });
   });
 
   it('module-unit: evicts every representation of the oldest session when over budget', async () => {
@@ -1152,10 +1194,10 @@ describe('SessionCacheService', () => {
     (adapter.parseFullSession as jest.Mock).mockResolvedValue(first);
     mockedFsStat.mockResolvedValue(makeStat(1_000, 1706000000000));
     await service.getOrParse('session-a', '/tmp/a.jsonl', adapter);
-    const firstSourceVersion = service.getEntry('session-a')!.sourceVersion;
+    const firstGeneration = service.getEntry('session-a')!.generation;
     const chunks: UnifiedChunk[] = [];
-    service.setChunks('session-a', firstSourceVersion, chunks);
-    service.setDto('session-a', {
+    service.setChunks('session-a', firstGeneration, chunks);
+    service.setDto('session-a', firstGeneration, {
       result: { messages: first.messages },
       responseBytes: 1_500,
       maxToolResultLength: 2_000,
@@ -1166,8 +1208,8 @@ describe('SessionCacheService', () => {
     await service.getOrParse('session-b', '/tmp/b.jsonl', adapter);
 
     expect(service.getEntry('session-a')).toBeUndefined();
-    expect(service.getChunks('session-a', firstSourceVersion)).toBeUndefined();
-    expect(service.getDto('session-a', 2_000, 'claude:200000')).toBeUndefined();
+    expect(service.getChunks('session-a', firstGeneration)).toBeUndefined();
+    expect(service.getDto('session-a', firstGeneration, 2_000, 'claude:200000')).toBeUndefined();
     expect(Array.from(service.getChunksRetainedRoots())).not.toContain(chunks);
     expect(service.getCacheStats()).toMatchObject({
       budgetUsedBytes: 2_000,
@@ -1184,12 +1226,12 @@ describe('SessionCacheService', () => {
     });
     mockedFsStat.mockResolvedValue(makeStat(1_000, 1706000000000));
     await service.getOrParse(SESSION_ID, FILE_PATH, adapter);
-    const sourceVersion = service.getEntry(SESSION_ID)!.sourceVersion;
+    const generation = service.getEntry(SESSION_ID)!.generation;
 
     const weakChunks = (() => {
       const chunks: UnifiedChunk[] = [];
       const weak = new WeakRef(chunks);
-      service.setChunks(SESSION_ID, sourceVersion, chunks);
+      service.setChunks(SESSION_ID, generation, chunks);
       return weak;
     })();
 
@@ -1339,10 +1381,10 @@ describe('SessionCacheService', () => {
       mockedFsStat.mockResolvedValue(makeStat(4_000, 1706000000000));
       (adapter.parseFullSession as jest.Mock).mockResolvedValue(makeSession({ id: 'file-b' }));
       await service.getOrParse('file-b', '/tmp/b.jsonl', adapter);
-      const sourceVersion = service.getEntry('file-b')!.sourceVersion;
+      const generation = service.getEntry('file-b')!.generation;
 
       // file-b parsed weighs 8_000; its 4_000 chunks would need 12_000 > 10_000 budget.
-      service.setChunks('file-b', sourceVersion, []);
+      service.setChunks('file-b', generation, []);
 
       expect(service.getEntry('file-b')).toBeDefined();
       expect(service.getEntry('file-b')!.chunks).toBeUndefined();
@@ -1353,9 +1395,9 @@ describe('SessionCacheService', () => {
     it('skips a DTO that cannot fit alongside the parsed entry instead of evicting others', async () => {
       mockedFsStat.mockResolvedValue(makeStat(4_000, 1706000000000));
       await service.getOrParse('file-a', '/tmp/a.jsonl', adapter);
-      const sourceVersion = service.getEntry('file-a')!.sourceVersion;
+      const { generation, sourceVersion } = service.getEntry('file-a')!;
 
-      service.setDto('file-a', {
+      service.setDto('file-a', generation, {
         result: { messages: [] },
         responseBytes: 5_000,
         maxToolResultLength: 2_000,
@@ -1364,7 +1406,7 @@ describe('SessionCacheService', () => {
 
       expect(service.getEntry('file-a')).toBeDefined();
       expect(service.getEntry('file-a')!.sourceVersion).toBe(sourceVersion);
-      expect(service.getDto('file-a', 2_000, 'claude:200000')).toBeUndefined();
+      expect(service.getDto('file-a', generation, 2_000, 'claude:200000')).toBeUndefined();
     });
   });
 
@@ -1414,9 +1456,9 @@ describe('SessionCacheService', () => {
         (adapter.parseFullSession as jest.Mock).mockResolvedValue(makeSession({ id: sessionId }));
         await service.getOrParse(sessionId, `/tmp/${sessionId}.jsonl`, adapter);
         expectExactBudget(service);
-        service.setChunks(sessionId, service.getEntry(sessionId)!.sourceVersion, []);
+        service.setChunks(sessionId, service.getEntry(sessionId)!.generation, []);
         expectExactBudget(service);
-        service.setDto(sessionId, {
+        service.setDto(sessionId, service.getEntry(sessionId)!.generation, {
           result: { sessionId },
           responseBytes: 1_000,
           maxToolResultLength: 2_000,

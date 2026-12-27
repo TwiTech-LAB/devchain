@@ -5,6 +5,7 @@ import type { RemoteStorage } from '../../storage/interfaces/storage.interface';
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import type { RemoteOperationStepDefinition } from '../operations/remote-operation.types';
 import { CLAIM_IDENTITY_KINDS, homeIdentity } from '../home-identity';
+import { HOST_API_KEY_REJECTED } from '../host-api-key';
 import { RemoteHostClient, RemoteHostRequestError } from '../operations/remote-host.client';
 import {
   SHARED_VM_GUARD_CODE,
@@ -40,6 +41,19 @@ export function notifyForcedStep(
         .catch(() => undefined);
     },
   };
+}
+
+/** Whether a forced delete may go on although the VM did not set the fence. */
+function forcePassesFenceError(error: unknown): boolean {
+  if (!(error instanceof RemoteHostRequestError)) return true;
+  const { status, hostCode } = error;
+  return (
+    status === null ||
+    status >= 500 ||
+    (status === 401 && hostCode === HOST_API_KEY_REJECTED) ||
+    // The fence route never answers 404: DevChain before v0.26 and the bootstrap have no such route.
+    status === 404
+  );
 }
 
 @Injectable()
@@ -114,14 +128,25 @@ export class RemoteSharedVmService {
   async fencedDestroy(input: {
     operation: RemoteOperation;
     details: SharedVmOperationDetails;
-    destroy: () => Promise<void>;
+    destroy: (vmGone?: boolean) => Promise<void>;
     confirmedIdle: () => Promise<boolean>;
     previouslyAttempted?: boolean;
+    /** Whether `destroy` got as far as a delete request; without it, every failure may have. */
+    attempted?: () => boolean;
     confirmedGone?: () => Promise<boolean>;
+    /**
+     * Whether an earlier attempt exists. Throws while the outcome of its last request is unknown;
+     * the fence then stays as it is.
+     */
+    settleEarlier?: () => Promise<boolean>;
   }): Promise<void> {
     const { operation, details } = input;
-    if (input.previouslyAttempted && input.confirmedGone && (await input.confirmedGone())) {
-      await input.destroy();
+    const gone = async () => (await input.confirmedGone?.()) === true;
+    if (
+      (input.previouslyAttempted && (await gone())) ||
+      ((await input.settleEarlier?.()) && (await gone()))
+    ) {
+      await input.destroy(true);
       return;
     }
     try {
@@ -130,9 +155,7 @@ export class RemoteSharedVmService {
         operationId: operation.id,
       });
     } catch (error) {
-      if (error instanceof RemoteHostRequestError && error.status !== null && error.status < 500)
-        throw error;
-      if (!details.forceOccupied) throw error;
+      if (!details.forceOccupied || !forcePassesFenceError(error)) throw error;
     }
     try {
       const context = await this.context(operation.remoteId);
@@ -151,7 +174,8 @@ export class RemoteSharedVmService {
     } catch (error) {
       await this.releaseFenceIfIdle(
         input,
-        error instanceof ConflictError && !input.previouslyAttempted,
+        !input.previouslyAttempted &&
+          (error instanceof ConflictError || input.attempted?.() === false),
       );
       throw error;
     }
@@ -203,7 +227,8 @@ export class RemoteSharedVmService {
     );
   }
 
-  private async clearFence(operation: RemoteOperation): Promise<void> {
+  /** Best effort: a fence that stays blocks only new imports, and it expires on the VM. */
+  async clearFence(operation: RemoteOperation): Promise<void> {
     await this.client
       .sharedVmFence(operation.remoteId, { mode: 'clear', operationId: operation.id })
       .catch((error: unknown) => {

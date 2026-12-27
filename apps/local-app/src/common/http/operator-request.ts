@@ -1,14 +1,38 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FastifyRequest } from 'fastify';
 
-const operatorRequests = new WeakSet<FastifyRequest>();
+export type OperatorRequestCaller =
+  | { kind: 'local' | 'token' | 'link' | 'proxy'; isAdmitted?: () => boolean }
+  | { kind: 'helper'; connectionId: string; isAdmitted?: () => boolean }
+  | {
+      kind: 'oauth';
+      connectionId: string;
+      access: () => 'read' | 'full' | 'routine' | 'forwarded';
+    };
 
-export function markOperatorRequest(request: FastifyRequest): void {
-  operatorRequests.add(request);
+const operatorRequests = new WeakMap<FastifyRequest, OperatorRequestCaller>();
+
+export function markOperatorRequest(request: FastifyRequest, caller: OperatorRequestCaller): void {
+  operatorRequests.set(request, caller);
+}
+
+export function operatorRequestCaller(request: FastifyRequest): OperatorRequestCaller | undefined {
+  return operatorRequests.get(request);
 }
 
 export function isOperatorRequest(request: FastifyRequest | undefined): boolean {
   return request !== undefined && operatorRequests.has(request);
+}
+
+const waitPermits = new WeakSet<FastifyRequest>();
+
+/** Lets the handler of `request` hold it open. Never call this for an untrusted sender. */
+export function grantWaitPermit(request: FastifyRequest): void {
+  waitPermits.add(request);
+}
+
+export function hasWaitPermit(request: FastifyRequest): boolean {
+  return waitPermits.has(request);
 }
 
 interface OperatorExecution {

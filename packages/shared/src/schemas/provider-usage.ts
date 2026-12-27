@@ -3,6 +3,9 @@ import { z } from 'zod';
 export const PROVIDER_USAGE_PROVIDERS = ['claude', 'codex', 'agy'] as const;
 export type ProviderUsageProvider = (typeof PROVIDER_USAGE_PROVIDERS)[number];
 
+/** A window is near its limit from this percent on; it applies to the displayed (rounded) percent. */
+export const PROVIDER_USAGE_NEAR_LIMIT_PERCENT = 90;
+
 export const UsageWindowSchema = z
   .object({
     id: z.string().min(1),

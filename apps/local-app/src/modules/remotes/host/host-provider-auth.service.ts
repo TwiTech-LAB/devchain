@@ -1,6 +1,7 @@
 import { applyProviderCliNoUpdate } from '../../providers/adapters/provider-cli-policy';
 import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, lstat, mkdir, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
@@ -8,9 +9,15 @@ import { ValidationError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
 import { isOpencodeV2 } from '../../providers/adapters/opencode-cli-version';
 import {
+  readWaitingOpencodeAuthFile,
+  type WaitingOpencodeAuthFile,
+} from '../../provider-auth/opencode-credential-family.v2';
+import {
   OPENCODE_AUTH_FILE_PATH,
+  OPENCODE_DB_FILE_PATH,
   PROVIDER_AUTH_ENV_KEY_PATTERN,
   PROVIDER_AUTH_VERIFY,
+  placedLoginFiles,
   RESERVED_PROVIDER_AUTH_ENV_KEYS,
   type ProviderAuthClaimBundle,
 } from '../../provider-auth/provider-auth-adapters';
@@ -20,7 +27,6 @@ import {
   resolveExecutable,
 } from '../../provider-auth/provider-auth-generator.service';
 import {
-  familyFilePaths,
   ProviderAuthWatcherService,
   type ProviderAuthFamilyReport,
 } from '../../provider-auth/provider-auth-watcher.service';
@@ -31,7 +37,9 @@ import { HostHelperService } from './host-helper.service';
 import { REFUSED_FILES } from './host-home-files';
 import type { HostProviderApplyInput, HostProviderAuthRemoveSpec } from './host-provider-auth.dto';
 import {
+  exportOpencodeCredentialsV2,
   logoutDevchainOpencodeCredentialsV2,
+  logoutOpencodeCopyV2,
   replaceOpencodeCredentialsV2,
   type OpencodeCliRunner,
 } from './host-opencode-credentials.v2';
@@ -116,24 +124,64 @@ export class HostProviderAuthService implements OnModuleInit {
    */
   async onModuleInit(): Promise<void> {
     if (!this.helper.isClaimedHost()) return;
-    await this.syncOpencodeCredentialsFromAuthFile().catch((error: unknown) =>
-      logger.error({ error: String(error) }, 'Could not import the OpenCode logins'),
-    );
+    await this.importWaitingOpencodeLogins();
+  }
+
+  /** False when a waiting `auth.json` could not be imported; it stays for the next try. */
+  private async importWaitingOpencodeLogins(): Promise<boolean> {
+    try {
+      await this.syncOpencodeCredentialsFromAuthFile();
+      return true;
+    } catch (error) {
+      logger.error({ error: String(error) }, 'Could not import the OpenCode logins');
+      return false;
+    }
   }
 
   /**
-   * OpenCode 2 ignores `auth.json`: on a v2 host its logins replace the CLI's
-   * credentials and the file is deleted. On a v1 host the file stays as written.
+   * On a v2 host the logins of `auth.json` replace DevChain's credentials in OpenCode, and the
+   * file is deleted. On a v1 host the file stays as written.
    */
   async syncOpencodeCredentialsFromAuthFile(): Promise<void> {
-    const authPath = join(this.home, OPENCODE_AUTH_FILE_PATH);
-    const content = await readFile(authPath, 'utf8').catch(() => null);
-    if (content === null) return;
+    if (!existsSync(this.opencodeAuthPath)) return;
     const run = await this.opencodeV2Runner();
     if (!run) return;
-    const providers = await replaceOpencodeCredentialsV2(run, content);
-    await rm(authPath, { force: true });
+    const credentials = await exportOpencodeCredentialsV2(run);
+    const waiting = await this.waitingOpencodeAuthFile();
+    if (!waiting) throw new Error('auth.json does not hold a JSON object');
+    const providers = await replaceOpencodeCredentialsV2(run, credentials, waiting);
+    await rm(this.opencodeAuthPath, { force: true });
     logger.info({ providers }, 'Imported the OpenCode logins into OpenCode 2');
+  }
+
+  /**
+   * After an update from OpenCode 1, OpenCode 2 can have its own copies of the logins in
+   * `auth.json`. Only that file tells them from the user's logins, so they go before it does.
+   */
+  private async logoutOpencodeCopies(): Promise<void> {
+    if (!existsSync(this.opencodeAuthPath)) return;
+    const run = await this.opencodeV2Runner();
+    if (!run) return;
+    const waiting = await this.waitingOpencodeAuthFile();
+    for (const { integrationID, id } of waiting?.copies ?? []) {
+      await logoutOpencodeCopyV2(run, integrationID, id);
+    }
+  }
+
+  /** Writes renewed tokens to the file first, so that a stop after a logout loses no login. */
+  private async waitingOpencodeAuthFile(): Promise<WaitingOpencodeAuthFile | null> {
+    const waiting = readWaitingOpencodeAuthFile(
+      this.opencodeAuthPath,
+      join(this.home, OPENCODE_DB_FILE_PATH),
+    );
+    if (waiting?.renewed) {
+      await this.refuseSymlinkedParents(this.opencodeAuthPath);
+      await refuseSymlink(this.opencodeAuthPath);
+      const content = Buffer.from(JSON.stringify(waiting.entries));
+      // A file newer than OpenCode's copies would turn them into logins of the user.
+      await writeAtomic(this.opencodeAuthPath, content, Math.floor(waiting.mtimeMs));
+    }
+    return waiting;
   }
 
   /** This host's OpenCode binary when it is 2.x; null on 1.x or without a readable CLI. */
@@ -186,6 +234,10 @@ export class HostProviderAuthService implements OnModuleInit {
     return process.env.HOME || homedir();
   }
 
+  private get opencodeAuthPath(): string {
+    return join(this.home, OPENCODE_AUTH_FILE_PATH);
+  }
+
   private get envFile(): string {
     return hostEnvFilePath();
   }
@@ -197,6 +249,10 @@ export class HostProviderAuthService implements OnModuleInit {
       throw new ValidationError(`Provider "${provider}" has no login check.`, {
         reason: 'provider_not_supported',
       });
+    }
+    // Else a login of the user can pass the check while the delivered one is missing.
+    if (provider === 'opencode' && !(await this.importWaitingOpencodeLogins())) {
+      return { ok: false, summary: '', hint: 'DevChain could not import the OpenCode logins.' };
     }
     const hostEnv = await this.readHostEnv();
     const binPath = await this.binPath(provider);
@@ -256,6 +312,12 @@ export class HostProviderAuthService implements OnModuleInit {
     for (const [key, value] of Object.entries(bundle.env)) validateEnv(key, value);
     const remove = this.validateRemove(bundle.remove);
 
+    const sendsOpencode = files.some((file) => file.path === this.opencodeAuthPath);
+    if (sendsOpencode || remove.files.includes(this.opencodeAuthPath)) {
+      await this.refuseSymlinkedParents(this.opencodeAuthPath);
+      await refuseSymlink(this.opencodeAuthPath);
+      await this.logoutOpencodeCopies();
+    }
     // Removals run first so a login that is both removed and re-sent in one
     // request ends up present with the new value.
     const removed = await this.removeLogins(remove);
@@ -279,9 +341,7 @@ export class HostProviderAuthService implements OnModuleInit {
       }
     }
     // Only a sent OpenCode file replaces the OpenCode credentials.
-    if (files.some((file) => file.path === join(this.home, OPENCODE_AUTH_FILE_PATH))) {
-      await this.syncOpencodeCredentialsFromAuthFile();
-    }
+    if (sendsOpencode) await this.syncOpencodeCredentialsFromAuthFile();
     logger.info(
       { envKeys, files: files.map((file) => file.path), removed },
       'Applied provider logins',
@@ -343,7 +403,7 @@ export class HostProviderAuthService implements OnModuleInit {
         });
       }
     }
-    const familyPaths = new Set(familyFilePaths().map((entry) => entry.path));
+    const loginPaths = new Set(placedLoginFiles().map((file) => file.path));
     const files = [...new Set(spec.files)].map((raw) => {
       const path = normalize(raw);
       const inside = relative(this.home, path);
@@ -358,7 +418,7 @@ export class HostProviderAuthService implements OnModuleInit {
           reason: 'provider_auth_file_refused',
         });
       }
-      if (!familyPaths.has(relativePath)) {
+      if (!loginPaths.has(relativePath)) {
         throw new ValidationError(`${inside} is not a provider login file.`, {
           reason: 'provider_auth_file_not_family',
         });
@@ -405,7 +465,7 @@ export class HostProviderAuthService implements OnModuleInit {
       await rm(path, { force: true });
       removedFiles.push(path);
     }
-    const opencodePath = join(this.home, OPENCODE_AUTH_FILE_PATH);
+    const opencodePath = this.opencodeAuthPath;
     if (remove.files.includes(opencodePath)) {
       // On OpenCode 2 the logins live in its DB, not in the file.
       const run = await this.opencodeV2Runner();
@@ -458,11 +518,12 @@ async function refuseSymlink(path: string): Promise<void> {
   }
 }
 
-async function writeAtomic(path: string, content: Buffer): Promise<void> {
+async function writeAtomic(path: string, content: Buffer, mtimeMs?: number): Promise<void> {
   const tmp = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(tmp, content, { mode: 0o600, flag: 'wx' });
     await chmod(tmp, 0o600);
+    if (mtimeMs !== undefined) await utimes(tmp, mtimeMs / 1000, mtimeMs / 1000);
     await rename(tmp, path);
   } finally {
     await rm(tmp, { force: true });

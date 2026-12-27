@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { utils } from 'ssh2';
 import { createHash } from 'node:crypto';
 import { resetEnvConfig } from '../../../common/config/env.config';
+import { generateEd25519KeyPair } from '../../../common/test/ssh-key.fixture';
 import { MAX_SSH_PRIVATE_KEY_BYTES } from '../operations/remote-operation.dto';
 import { SshKeyService } from './ssh-key.service';
 
@@ -22,7 +23,7 @@ describe('SshKeyService', () => {
 
   beforeAll(() => {
     rsa = utils.generateKeyPairSync('rsa', { bits: 2_048 });
-    encrypted = utils.generateKeyPairSync('ed25519', {
+    encrypted = generateEd25519KeyPair({
       passphrase: 'correct-passphrase',
       cipher: 'aes256-ctr',
       rounds: 16,

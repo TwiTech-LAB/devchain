@@ -3,6 +3,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { getEventMetadata } from '../../events/services/events.service';
 import { EventLogService } from '../../events/services/event-log.service';
+import { recordDeliveryOutcome } from '../../agent-message-delivery/record-delivery-outcome';
 import { TeamsService } from '../services/teams.service';
 import type { TeamMemberAddedEventPayload } from '../../events/catalog/team.member.added';
 import type { TeamMemberRemovedEventPayload } from '../../events/catalog/team.member.removed';
@@ -11,10 +12,10 @@ type TeamMembershipPayload = TeamMemberAddedEventPayload | TeamMemberRemovedEven
 
 @Injectable()
 export class TeamMembershipChangedNotifierSubscriber {
-  private readonly logger = new Logger(TeamMembershipChangedNotifierSubscriber.name);
+  readonly logger = new Logger(TeamMembershipChangedNotifierSubscriber.name);
 
   constructor(
-    private readonly eventLogService: EventLogService,
+    readonly eventLogService: EventLogService,
     private readonly messageDelivery: AgentMessageDeliveryService,
     private readonly teamsService: TeamsService,
   ) {}
@@ -67,20 +68,15 @@ export class TeamMembershipChangedNotifierSubscriber {
         { submitKeys: ['Enter'], requireActiveSession: true },
       );
 
-      this.logger.log(
-        { eventId, leadAgentId, recipientIds, poolStatus: result.status },
-        `Notified team lead about membership change (${source})`,
-      );
-
-      if (eventId) {
-        await this.eventLogService.recordHandledOk({
-          eventId,
-          handler,
-          detail: { poolStatus: result.status },
-          startedAt,
-          endedAt: new Date().toISOString(),
-        });
-      }
+      await recordDeliveryOutcome(this, {
+        eventId,
+        handler,
+        startedAt,
+        result,
+        logContext: { eventId, leadAgentId, recipientIds },
+        successMessage: `Notified team lead about membership change (${source})`,
+        failureMessage: `Failed to notify team lead (${source})`,
+      });
     } catch (error) {
       this.logger.error({ error, payload }, `Failed to notify team lead (${source})`);
 

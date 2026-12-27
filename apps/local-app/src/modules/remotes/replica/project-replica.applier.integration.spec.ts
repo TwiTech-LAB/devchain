@@ -13,10 +13,12 @@ import fs from 'node:fs';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { VM_DESTROY_FENCE_PATH } from '../../../common/config/vm-destroy-fence';
 import { HostSharedVmStore } from '../host/host-shared-vm.store';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { readAbandonedProjects } from '../../storage/local/helpers/host-abandoned-projects';
 import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_CLAUDE_LAUNCH_SETTINGS_JSON,
+  ProjectReplicaV1Schema,
   type ProjectReplicaScope,
   type ProjectReplicaV1,
 } from '@devchain/shared';
@@ -80,6 +82,8 @@ const MIRRORED_TABLES = [
   'reviews',
   'review_comments',
   'epic_time_segments',
+  'work_events',
+  'gate_events',
   'sessions',
   'epic_time_session_watermarks',
   'external_task_links',
@@ -93,6 +97,7 @@ describe('ProjectReplicaApplier (integration)', () => {
   let hostBuilder: ProjectReplicaBuilder;
   let hostStorage: LocalStorageService;
   let homeStorage: LocalStorageService;
+  let hostJournal: ProjectChangeJournal;
   let applier: ProjectReplicaApplier;
   let homeApplier: ProjectReplicaApplier;
   let emitted: PreparedEvent[];
@@ -128,7 +133,17 @@ describe('ProjectReplicaApplier (integration)', () => {
     }
 
     homeStorage = new LocalStorageService(homeDb.db);
-    hostStorage = new LocalStorageService(hostDb.db);
+    hostJournal = new ProjectChangeJournal();
+    hostStorage = new LocalStorageService(
+      hostDb.db,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      hostJournal,
+    );
     homeBuilder = new ProjectReplicaBuilder(homeStorage);
     hostBuilder = new ProjectReplicaBuilder(hostStorage);
     emitted = [];
@@ -196,7 +211,7 @@ describe('ProjectReplicaApplier (integration)', () => {
   it('refuses an import queued before the fence when its write transaction starts after it', async () => {
     const replica = await build('attach');
     const fence = fenceFixture();
-    const store = new HostSharedVmStore(drizzle(host));
+    const store = new HostSharedVmStore(drizzle(host), new ProjectChangeJournal());
     await store.abandon('A');
     const { held, release } = holdTransactionAdmission(host);
     const importing = applier.apply(replica, {
@@ -222,7 +237,7 @@ describe('ProjectReplicaApplier (integration)', () => {
 
   it('counts a committed frozen import after a fence is written and excludes templates and abandonment without deleting rows', async () => {
     const fence = fenceFixture();
-    const store = new HostSharedVmStore(drizzle(host));
+    const store = new HostSharedVmStore(drizzle(host), new ProjectChangeJournal());
     await applier.apply(await build('attach'), {
       mode: 'full',
       remoteId: null,
@@ -250,7 +265,7 @@ describe('ProjectReplicaApplier (integration)', () => {
 
   it('treats an expired fence as absent and atomically clears abandonment on reimport', async () => {
     const fence = fenceFixture();
-    const store = new HostSharedVmStore(drizzle(host));
+    const store = new HostSharedVmStore(drizzle(host), new ProjectChangeJournal());
     await store.abandon('A');
     await store.abandon('unrelated');
     fence.set(
@@ -274,7 +289,7 @@ describe('ProjectReplicaApplier (integration)', () => {
 
   it('rolls back abandonment clearing when the imported transaction fails', async () => {
     fenceFixture();
-    const store = new HostSharedVmStore(drizzle(host));
+    const store = new HostSharedVmStore(drizzle(host), new ProjectChangeJournal());
     await store.abandon('A');
     const replica = await build('attach');
     await expect(
@@ -642,6 +657,197 @@ describe('ProjectReplicaApplier (integration)', () => {
     expect(snapshot(host)).toEqual(before);
   });
 
+  // The revision is the only evidence the digest has that a model set arrived.
+  it.each(['live', 'full'] as const)(
+    'keeps an incomplete %s usage update retryable',
+    async (mode) => {
+      const run = {
+        id: 'run',
+        project_id: 'A',
+        session_id: 'removed',
+        ordinal: 0,
+        kind: 'launch',
+        started_at: T,
+        updated_at: T,
+      };
+      homeSeed.insert('usage_runs', { ...run, revision: 1 });
+      homeSeed.insert('usage_run_models', {
+        run_id: 'run',
+        observed_model: 'm',
+        model_evidence: 'request',
+        input: 10,
+      });
+      await applier.apply(await build('attach'), { mode: 'full', remoteId: null, cursor: null });
+      hostSeed.insert('usage_runs', { ...run, id: 'other', session_id: 'other' });
+      home.exec('UPDATE usage_runs SET revision=2; UPDATE usage_run_models SET input=20');
+      const payload = await build(mode === 'live' ? 'live' : 'detach');
+      const apply = () => applier.apply(payload, { mode, remoteId: 'remote-1', cursor: T });
+      const rows = () =>
+        host
+          .prepare(
+            'SELECT id,revision,input FROM usage_runs LEFT JOIN usage_run_models ON run_id=id ORDER BY id',
+          )
+          .all();
+      const before = rows();
+      const { usage_runs, usage_run_models } = payload.tables;
+      delete payload.tables.usage_runs;
+      await apply();
+      expect(rows()).toEqual(before);
+      payload.tables.usage_runs = usage_runs;
+      delete payload.tables.usage_run_models;
+      await apply();
+      expect(rows()).toEqual(before);
+      payload.tables.usage_run_models = usage_run_models;
+      await apply();
+      expect(rows()).toEqual([
+        ...(mode === 'live' ? [{ id: 'other', revision: 1, input: null }] : []),
+        { id: 'run', revision: 2, input: 20 },
+      ]);
+    },
+  );
+
+  it('replaces only accepted usage revisions on live pulls and trusts a full owner snapshot', async () => {
+    homeSeed.insert('usage_runs', {
+      id: 'run',
+      project_id: 'A',
+      session_id: 'removed',
+      ordinal: 0,
+      kind: 'launch',
+      started_at: T,
+      updated_at: T,
+      revision: 2,
+    });
+    homeSeed.insert('usage_run_models', {
+      run_id: 'run',
+      observed_model: 'initial',
+      model_evidence: 'request',
+      input: 12,
+    });
+    const full = { mode: 'full' as const, remoteId: null, cursor: null };
+    const live = { mode: 'live' as const, remoteId: 'remote-1', cursor: T };
+    const snapshot = await build('attach');
+    await applier.apply(snapshot, full);
+    const rows = () =>
+      host
+        .prepare(
+          'SELECT revision,observed_model,input FROM usage_runs LEFT JOIN usage_run_models ON run_id=id',
+        )
+        .all();
+    const delta = await build('live');
+    const run = delta.tables.usage_runs![0];
+    const model = delta.tables.usage_run_models![0];
+    model.observed_model = 'updated';
+    model.input = 30;
+    for (const revision of [1, 2, 3]) {
+      run.revision = revision;
+      await applier.apply(delta, live);
+      expect(rows()).toEqual([
+        revision === 3
+          ? { revision: 3, observed_model: 'updated', input: 30 }
+          : { revision: 2, observed_model: 'initial', input: 12 },
+      ]);
+    }
+    const legacy = await build('detach');
+    delete legacy.tables.usage_runs;
+    delete legacy.tables.usage_run_models;
+    await applier.apply(legacy, full);
+    expect(rows()).toEqual([{ revision: 3, observed_model: 'updated', input: 30 }]);
+    snapshot.tables.usage_runs![0].revision = 3;
+    await applier.apply(snapshot, full);
+    expect(rows()).toEqual([{ revision: 3, observed_model: 'initial', input: 12 }]);
+    run.revision = 4;
+    delta.tables.usage_run_models = [];
+    await applier.apply(delta, live);
+    expect(rows()).toEqual([{ revision: 4, observed_model: null, input: null }]);
+    snapshot.tables.usage_runs = [];
+    snapshot.tables.usage_run_models = [];
+    await applier.apply(snapshot, full);
+    expect(rows()).toEqual([]);
+  });
+
+  it('applies a review request and its decision without a project change', async () => {
+    const review = (storage: LocalStorageService) =>
+      storage.runInSyncTransaction(() => {
+        const actor = { projectId: 'A', agentId: 'agent-1' };
+        const request = storage.appendGateRequestInTransaction({
+          ...actor,
+          epics: [],
+          attemptId: 'one',
+          recipientIds: ['agent-2'],
+        });
+        const requestId = request.id;
+        storage.appendGateReplyInTransaction({ ...actor, requestId, decision: 'approved' });
+        return request;
+      });
+    const applied = await review(homeStorage);
+    const full = { mode: 'full' as const, remoteId: null, cursor: null };
+    await applier.apply(await build('attach'), full);
+    expect(hostStorage.getGateRequestByRef('A', applied.ref!)).toMatchObject({ id: applied.id });
+
+    // The same journal does record a request that is written here.
+    const written = await review(hostStorage);
+    const { generation, floor } = hostJournal.readAfter('A', null, 0);
+    const { entries } = hostJournal.readAfter('A', generation, floor);
+    expect(
+      entries.flatMap(({ kind, code, ref }) => (kind === 'review_request' ? [[code, ref]] : [])),
+    ).toEqual([
+      ['requested', written.id],
+      ['decided', written.id],
+    ]);
+  });
+
+  it('keeps attached history immutable across source and row ID conflicts and missing tables', async () => {
+    homeSeed.insert('gate_events', {
+      id: 'gate-finding',
+      project_id: 'A',
+      recorded_at: T,
+      fact: 'finding',
+      request_id: 'request',
+      ref: 'C1',
+      tier: 'critical',
+    });
+    const replica = await build('attach');
+    const apply = () => applier.apply(replica, { mode: 'full', remoteId: null, cursor: null });
+    await apply();
+    const rows = () => host.prepare('SELECT * FROM work_events').all();
+    const gates = replica.tables.gate_events!;
+    const gateRows = () => host.prepare('SELECT * FROM gate_events ORDER BY id').all();
+    expect(gateRows()).toEqual(gates);
+    expect(gates).toMatchObject([
+      { id: 'gate-A' },
+      { id: 'gate-finding', ref: 'C1', tier: 'critical' },
+    ]);
+    replica.tables.gate_events = gates.map((gate) => ({ ...gate, agent_name: 'changed' }));
+    const [original] = replica.tables.work_events!;
+    expect(rows()).toEqual([original]);
+    replica.tables.work_events = [
+      { ...original, actor_name: 'changed' },
+      { ...original, id: 'different' },
+    ];
+    await apply();
+    delete replica.tables.work_events;
+    delete replica.tables.gate_events;
+    await applier.apply(ProjectReplicaV1Schema.parse(replica), {
+      mode: 'full',
+      remoteId: null,
+      cursor: null,
+    });
+    expect(gateRows()).toEqual(gates);
+    expect(rows()).toEqual([original]);
+  });
+
+  it.each(['work_events', 'gate_events'] as const)(
+    'refuses %s for another project before committing the replica',
+    async (table) => {
+      const replica = await build('attach');
+      replica.tables[table]![0].project_id = 'B';
+      await expect(
+        applier.apply(replica, { mode: 'full', remoteId: null, cursor: null }),
+      ).rejects.toBeInstanceOf(ReplicaApplyError);
+      expect(host.prepare("SELECT id FROM projects WHERE id='A'").get()).toBeUndefined();
+    },
+  );
+
   it('is a no-op when the same payload is applied twice', async () => {
     const replica = await build('attach');
     await applier.apply(replica, { mode: 'full', remoteId: null, cursor: null });
@@ -663,6 +869,16 @@ describe('ProjectReplicaApplier (integration)', () => {
       status: 'stopped',
       started_at: T,
       ...stamps,
+    });
+    hostSeed.insert('usage_runs', {
+      id: 'retained',
+      project_id: 'A',
+      session_id: 'host-session-agent-2',
+      ordinal: 0,
+      kind: 'launch',
+      started_at: T,
+      updated_at: T,
+      revision: 3,
     });
     hostSeed.insert('epic_time_session_watermarks', {
       session_id: 'host-session-agent-2',
@@ -695,6 +911,22 @@ describe('ProjectReplicaApplier (integration)', () => {
       { id: 'A-status', position: 1 },
     ]);
     expect(count(host, "SELECT 1 FROM agents WHERE id = 'agent-2'")).toBe(0);
+    const retained = () =>
+      host.prepare("SELECT revision,capture_state FROM usage_runs WHERE id='retained'").get();
+    expect(retained()).toEqual({ revision: 3, capture_state: 'open' });
+    homeSeed.insert('usage_runs', {
+      id: 'retained',
+      project_id: 'A',
+      session_id: 'host-session-agent-2',
+      ordinal: 0,
+      kind: 'launch',
+      started_at: T,
+      updated_at: T,
+      revision: 4,
+      capture_state: 'complete',
+    });
+    await applier.apply(await build('live'), { mode: 'live', remoteId: 'remote-1', cursor: T });
+    expect(retained()).toEqual({ revision: 4, capture_state: 'complete' });
     expect(count(host, "SELECT 1 FROM sessions WHERE id = 'host-session-agent-2'")).toBe(0);
     expect(
       host
@@ -836,6 +1068,51 @@ describe('ProjectReplicaApplier (integration)', () => {
       ).toEqual({ agent_id: 'same-name-agent', status: 'failed', ended_at: T });
     },
   );
+
+  it('carries epic kinds, keeps the local kind for an absent key and writes an explicit null', async () => {
+    const full = { mode: 'full', remoteId: null, cursor: null } as const;
+    const epicOne = () =>
+      host
+        .prepare(
+          "SELECT title, kind, remediates_epic_id, remediates_task_id FROM epics WHERE id = 'epic-1'",
+        )
+        .get();
+    await applier.apply(await build('attach'), full);
+    expect(epicOne()).toEqual({
+      title: 'Epic epic-1',
+      kind: 'remediation',
+      remediates_epic_id: 'source-root',
+      remediates_task_id: 'source-task',
+    });
+
+    home.prepare("UPDATE epics SET title = 'Renamed' WHERE id = 'epic-1'").run();
+    const absent = await build('attach');
+    for (const row of absent.tables.epics) {
+      delete row.kind;
+      delete row.remediates_epic_id;
+      delete row.remediates_task_id;
+    }
+    await applier.apply(absent, full);
+    expect(epicOne()).toEqual({
+      title: 'Renamed',
+      kind: 'remediation',
+      remediates_epic_id: 'source-root',
+      remediates_task_id: 'source-task',
+    });
+
+    home
+      .prepare(
+        "UPDATE epics SET kind = NULL, remediates_epic_id = NULL, remediates_task_id = NULL WHERE id = 'epic-1'",
+      )
+      .run();
+    await applier.apply(await build('attach'), full);
+    expect(epicOne()).toEqual({
+      title: 'Renamed',
+      kind: null,
+      remediates_epic_id: null,
+      remediates_task_id: null,
+    });
+  });
 
   it('applies a relation-only change without touching epics', async () => {
     await applier.apply(await build('attach'), { mode: 'full', remoteId: null, cursor: null });

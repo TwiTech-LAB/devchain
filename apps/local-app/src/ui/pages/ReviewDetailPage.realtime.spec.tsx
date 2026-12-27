@@ -164,6 +164,43 @@ describe('ReviewDetailPage realtime subscription', () => {
     await waitFor(() => expect(spy).toHaveBeenCalledWith({ queryKey }));
   });
 
+  it('shows a comment that arrived while the socket was down', async () => {
+    let items: unknown[] = [];
+    const serve = global.fetch;
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/api/reviews/review-1/comments')
+        ? ({ ok: true, json: async () => ({ items, total: items.length }) } as Response)
+        : serve(input, init),
+    ) as unknown as typeof fetch;
+    const { Wrapper } = createWrapper('review-1');
+    render(<ReviewDetailPage />, { wrapper: Wrapper });
+    await screen.findByText('Test Review');
+
+    const now = new Date().toISOString();
+    items = [
+      {
+        id: 'comment-1',
+        reviewId: 'review-1',
+        filePath: null,
+        parentId: null,
+        lineStart: null,
+        lineEnd: null,
+        side: null,
+        content: 'Missed comment',
+        commentType: 'comment',
+        status: 'open',
+        authorType: 'user',
+        authorAgentId: null,
+        targetAgents: [],
+        version: 1,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
+    act(() => handlers['connect']?.forEach((fn) => fn()));
+    expect((await screen.findAllByText('Missed comment')).length).toBeGreaterThan(0);
+  });
+
   it('cleans up message listener and releases socket on unmount', async () => {
     const { Wrapper } = createWrapper('review-1');
     const { unmount } = render(<ReviewDetailPage />, { wrapper: Wrapper });

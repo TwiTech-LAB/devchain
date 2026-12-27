@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { machineNamesFile } from '../storage/local/machine-names';
 import { assertSharePath, managedHomePaths, shareFolderId } from './share-paths';
 
 // Unit over a real temporary home: links, missing folders and canonical paths are file-system
@@ -42,6 +43,8 @@ describe('assertSharePath', () => {
     ['a path under a linked parent', () => at('link/child'), /is a link/],
     ['~/.devchain', () => at('.devchain'), /the DevChain data folder/],
     ['a folder inside ~/.devchain', () => at('.devchain/skills'), /the DevChain data folder/],
+    ['the folder of the computer names', () => dirname(machineNamesFile(home)), managedOverlap],
+    ['a folder above it', () => dirname(dirname(machineNamesFile(home))), managedOverlap],
     ['a project root', () => at('code/app'), /a project folder/],
     ['a folder inside a project', () => at('code/app/src'), /a project folder/],
     ['a folder containing a project', () => at('code'), /a project folder/],

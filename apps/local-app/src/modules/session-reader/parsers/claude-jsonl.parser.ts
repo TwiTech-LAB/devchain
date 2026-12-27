@@ -13,12 +13,23 @@ import type {
 } from '../dtos/unified-session.types';
 import type { PricingServiceInterface } from '../services/pricing.interface';
 import type { TailDescriptor } from '../adapters/session-reader-adapter.interface';
-import { classifyClaudeTurnEntry, type ClaudeTurnEvidence } from './claude-turn-evidence';
+import {
+  classifyClaudeTurnEntry,
+  ClaudeQuestions,
+  foldMainThread,
+  type ClaudeMainFold,
+  type ClaudeRequestUsage,
+  type ClaudeTurnEvidence,
+} from './claude-turn-evidence';
 import { estimateMessageTokens } from '../adapters/utils/estimate-content-tokens';
 import { isToolResultOnlyMessage } from '../adapters/utils/tool-result-fold';
 import { applyTurnSteps } from '../adapters/utils/turn-steps';
 import type { TurnStep } from '../adapters/utils/turn-steps';
 import { lastCompleteLineEnd, noLines } from './bounded-line-read';
+
+import { addUsage, count, failedUsage, usageRecords, usageTime } from '../usage/jsonl-usage';
+import { EXTRACT_LIMITATIONS } from '../usage/usage-extract.types';
+import type { ModelUsage, UsageExtract } from '../usage/usage-extract.types';
 
 const logger = createLogger('ClaudeJsonlParser');
 
@@ -56,8 +67,11 @@ interface RawContentBlock {
 interface RawClaudeEntry {
   type: string;
   uuid?: string;
+  requestId?: string;
+  isApiErrorMessage?: boolean;
   parentUuid?: string | null;
   isSidechain?: boolean;
+  agentId?: string;
   timestamp?: string;
   attachment?: {
     type?: string;
@@ -82,6 +96,77 @@ interface RawClaudeEntry {
 }
 
 // ---------------------------------------------------------------------------
+// An entry without an ID cannot be matched to another entry.
+export function requestUsage(entry: RawClaudeEntry): ClaudeRequestUsage | undefined {
+  const msg = entry.message;
+  if (
+    entry.type !== 'assistant' ||
+    !msg?.usage ||
+    msg.model === '<synthetic>' ||
+    entry.isApiErrorMessage
+  )
+    return;
+  const counts = {
+    input: count(msg.usage.input_tokens),
+    output: count(msg.usage.output_tokens),
+    cacheRead: count(msg.usage.cache_read_input_tokens),
+    cacheWrite: count(msg.usage.cache_creation_input_tokens),
+  };
+  if (Object.values(counts).every((value) => value === null)) return;
+  return {
+    key: msg.id ? JSON.stringify([msg.id, entry.requestId]) : '',
+    counts,
+    model: typeof msg.model === 'string' ? msg.model : '',
+    at: usageTime(entry.timestamp),
+    ...(typeof entry.agentId === 'string' && entry.agentId && { agent: entry.agentId }),
+  };
+}
+
+export function extractClaudeUsage(
+  jsonl: string,
+): UsageExtract & Pick<ClaudeParseResult, 'inlineRequests'> {
+  const inlineRequests = new Map<string | number, ClaudeRequestUsage>();
+  const requests = new Map<string | number, ClaudeRequestUsage>();
+  let subagents = false;
+  let unreported = false;
+  let unreadable = false;
+  const entries = usageRecords(jsonl) as RawClaudeEntry[] | null;
+  if (!entries) return failedUsage();
+  for (const entry of entries) {
+    if (entry.type !== 'assistant') continue;
+    const blocks = entry.message?.content;
+    if (
+      Array.isArray(blocks) &&
+      blocks.some(
+        (block) => block?.type === 'tool_use' && (block.name === 'Task' || block.name === 'Agent'),
+      )
+    )
+      subagents = true;
+    const request = requestUsage(entry);
+    if (request) {
+      const target = entry.isSidechain ? inlineRequests : requests;
+      target.set(request.key || target.size, request);
+    } else if (
+      !entry.isSidechain &&
+      entry.message?.model !== '<synthetic>' &&
+      !entry.isApiErrorMessage
+    ) {
+      unreported = true;
+      unreadable ||= !!entry.message?.usage;
+    }
+  }
+  const inline = inlineRequests.size ? { inlineRequests } : {};
+  // With no measured request, a usage block without one readable count is a malformed record.
+  if (!requests.size && unreadable) return { ...failedUsage(), ...inline };
+  const models = new Map<string, ModelUsage>();
+  for (const { model, counts, at } of requests.values())
+    addUsage(models, model, 'request', counts, at, true);
+  const limitations: string[] = [];
+  if (subagents) limitations.push(EXTRACT_LIMITATIONS.subagentsNotIncluded);
+  if (!requests.size && unreported) limitations.push(EXTRACT_LIMITATIONS.ownUsagePending);
+  return { ...inline, ok: true, models: [...models.values()], limitations, continuity: null };
+}
+
 // Compaction tracking state
 // ---------------------------------------------------------------------------
 
@@ -116,6 +201,10 @@ export interface ClaudeParseResult {
   recentSteps?: TurnStep[];
   /** Latest main-thread turn evidence, including the baseline; null when there is none. */
   turn: ClaudeTurnEvidence | null;
+  questions: ClaudeQuestions;
+  lastUsage?: ClaudeRequestUsage;
+  inlineRequests?: ReadonlyMap<string | number, ClaudeRequestUsage>;
+  mainFold?: ClaudeMainFold;
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +222,11 @@ export interface ClaudeParseOptions {
   retainMessages?: boolean;
   /** Turn evidence of the bytes before `byteOffset`, from the previous parse. */
   turnBaseline?: ClaudeTurnEvidence | null;
+  questionsBaseline?: ClaudeQuestions;
+  usageBaseline?: ClaudeRequestUsage;
+  inlineBaseline?: ClaudeParseResult['inlineRequests'];
+  /** Main-thread fold of the bytes before `byteOffset`, from the previous parse. */
+  mainFoldBaseline?: ClaudeMainFold;
 }
 
 // ---------------------------------------------------------------------------
@@ -152,8 +246,15 @@ export async function parseClaudeJsonl(
 
   const messages: UnifiedMessage[] = [];
   let messageCount = 0;
+  // Displayed count: main-thread messages after the main-thread fold, continuing the baseline.
+  let mainThreadMessageCount = 0;
+  let mainFold = options?.mainFoldBaseline;
+  const inlineRequests = new Map(options?.inlineBaseline);
 
   // Token accumulators
+  let lastUsage = options?.usageBaseline;
+  const requests = new Map<string, ClaudeRequestUsage>();
+  if (lastUsage?.key) requests.set(lastUsage.key, lastUsage);
   let totalInput = 0;
   let totalOutput = 0;
   let totalCacheRead = 0;
@@ -184,14 +285,15 @@ export async function parseClaudeJsonl(
   let visibleContextTokensMerge = 0;
   let totalContextTokens = 0;
 
-  // Metrics-only lane seed: the POSITIONAL first message timestamp and the last merged message
-  // (its descriptor + timestamp), tracked even when messages are not retained.
+  // The lane folds against the structural tail but dates only main-thread messages.
   let firstMessageTimestamp: Date | undefined;
+  let lastMessageTimestamp: Date | undefined;
   let lastMessage: UnifiedMessage | undefined;
   let recentSteps: TurnStep[] | undefined = retainMessages ? undefined : [];
 
   // Ongoing detection: track last assistant stop_reason
   let lastAssistantStopReason: string | null = null;
+  const questions = new ClaudeQuestions(options?.questionsBaseline);
   let turn: ClaudeTurnEvidence | null = options?.turnBaseline ?? null;
 
   // Tool-result folding: the last assistant message pushed (per stream), so a standalone
@@ -288,8 +390,10 @@ export async function parseClaudeJsonl(
 
       // Track timestamps
       const ts = entry.timestamp ? new Date(entry.timestamp) : new Date();
-      if (!firstTimestamp || ts < firstTimestamp) firstTimestamp = ts;
-      if (!lastTimestamp || ts > lastTimestamp) lastTimestamp = ts;
+      if (!entry.isSidechain) {
+        if (!firstTimestamp || ts < firstTimestamp) firstTimestamp = ts;
+        if (!lastTimestamp || ts > lastTimestamp) lastTimestamp = ts;
+      }
 
       const msg = entry.message;
       if (!msg) continue;
@@ -298,6 +402,7 @@ export async function parseClaudeJsonl(
       const unified = buildUnifiedMessage(entry, ts, includeToolCalls);
       if (!unified) continue;
 
+      questions.observe(unified);
       const turnOpen = classifyClaudeTurnEntry(unified);
       if (turnOpen !== null) turn = { open: turnOpen, atMs: ts.getTime() };
 
@@ -308,26 +413,47 @@ export async function parseClaudeJsonl(
       }
 
       // Process assistant-specific metrics
-      if (entry.type === 'assistant' && msg.usage) {
-        const usage = msg.usage;
-        const input = usage.input_tokens ?? 0;
-        const output = usage.output_tokens ?? 0;
-        const cacheRead = usage.cache_read_input_tokens ?? 0;
-        const cacheCreation = usage.cache_creation_input_tokens ?? 0;
+      const request = requestUsage(entry);
+      if (request && entry.isSidechain) {
+        inlineRequests.set(request.key || inlineRequests.size, request);
+      } else if (request) {
+        const previous = request.key ? requests.get(request.key) : undefined;
+        if (request.key) requests.set(request.key, request);
+        lastUsage = request;
+        const input = request.counts.input ?? 0;
+        const output = request.counts.output ?? 0;
+        const cacheRead = request.counts.cacheRead ?? 0;
+        const cacheCreation = request.counts.cacheWrite ?? 0;
 
-        totalInput += input;
-        totalOutput += output;
-        totalCacheRead += cacheRead;
-        totalCacheCreation += cacheCreation;
+        // Both the cache and the turn fold add slice usage. Context still needs the absolute value.
+        unified.usage = {
+          input: input - (previous?.counts.input ?? 0),
+          output: output - (previous?.counts.output ?? 0),
+          cacheRead: cacheRead - (previous?.counts.cacheRead ?? 0),
+          cacheCreation: cacheCreation - (previous?.counts.cacheWrite ?? 0),
+        };
+        totalInput += unified.usage.input;
+        totalOutput += unified.usage.output;
+        totalCacheRead += unified.usage.cacheRead;
+        totalCacheCreation += unified.usage.cacheCreation;
 
-        // Cost calculation via PricingService
-        if (pricing && msg.model) {
+        if (pricing && request.model) {
           costUsd += pricing.calculateMessageCost(
-            msg.model,
+            request.model,
             input,
             output,
             cacheRead,
             cacheCreation,
+          );
+        }
+        if (pricing && previous?.model) {
+          const old = previous.counts;
+          costUsd -= pricing.calculateMessageCost(
+            previous.model,
+            old.input ?? 0,
+            old.output ?? 0,
+            old.cacheRead ?? 0,
+            old.cacheWrite ?? 0,
           );
         }
 
@@ -340,29 +466,27 @@ export async function parseClaudeJsonl(
         // Last assistant stop_reason for ongoing detection
         lastAssistantStopReason = msg.stop_reason ?? null;
 
-        // Compaction tracking (main thread only)
-        if (!entry.isSidechain) {
-          const inputTokens = input + cacheRead + cacheCreation;
+        // Compaction tracking
+        const inputTokens = input + cacheRead + cacheCreation;
 
-          if (compaction.awaitingPostCompaction) {
-            // Record post-compaction on current phase
-            const currentPhase = compaction.phases[compaction.phases.length - 1];
-            if (currentPhase) {
-              currentPhase.postCompaction = inputTokens;
-              currentPhase.contribution =
-                currentPhase.peakTokens -
-                (compaction.phases.length > 1
-                  ? (compaction.phases[compaction.phases.length - 2]?.postCompaction ?? 0)
-                  : 0);
-            }
-            // Start new phase
-            compaction.currentPhaseNumber++;
-            compaction.awaitingPostCompaction = false;
+        if (compaction.awaitingPostCompaction) {
+          // Record post-compaction on current phase
+          const currentPhase = compaction.phases[compaction.phases.length - 1];
+          if (currentPhase) {
+            currentPhase.postCompaction = inputTokens;
+            currentPhase.contribution =
+              currentPhase.peakTokens -
+              (compaction.phases.length > 1
+                ? (compaction.phases[compaction.phases.length - 2]?.postCompaction ?? 0)
+                : 0);
           }
-
-          compaction.lastMainAssistantInputTokens = inputTokens;
-          totalContextTokens = input + output + cacheRead + cacheCreation;
+          // Start new phase
+          compaction.currentPhaseNumber++;
+          compaction.awaitingPostCompaction = false;
         }
+
+        compaction.lastMainAssistantInputTokens = inputTokens;
+        totalContextTokens = input + output + cacheRead + cacheCreation;
       }
 
       // Compaction detection (user compact summary)
@@ -380,6 +504,12 @@ export async function parseClaudeJsonl(
 
       // Continuation calls still count when their entry folds into an earlier assistant message.
       if (recentSteps) recentSteps = applyTurnSteps(recentSteps, [unified], 'claude');
+
+      if (!entry.isSidechain) {
+        const main = foldMainThread(mainFold, unified);
+        if (!main.folds) mainThreadMessageCount++;
+        mainFold = main.next;
+      }
 
       // Fold a standalone user(tool_result) entry onto the preceding assistant turn
       // instead of pushing it as its own message. Tool plumbing is not a conversational
@@ -438,7 +568,10 @@ export async function parseClaudeJsonl(
       if (retainMessages) messages.push(unified);
       // Positional first/last message for the lane seed (kept even without retained messages);
       // a later continuation coalesces into `lastMessage` in place, so its timestamp is stable.
-      if (!firstMessageTimestamp) firstMessageTimestamp = ts;
+      if (!entry.isSidechain) {
+        firstMessageTimestamp ??= ts;
+        lastMessageTimestamp = ts;
+      }
       lastMessage = unified;
 
       // Track the fold target + its stop_reason. A real user / compact-summary message (or a
@@ -531,6 +664,7 @@ export async function parseClaudeJsonl(
     modelsUsed,
     durationMs,
     messageCount,
+    ...(mainThreadMessageCount !== messageCount && { mainThreadMessageCount }),
     isOngoing,
   };
 
@@ -557,10 +691,14 @@ export async function parseClaudeJsonl(
     warnings: warnings.length > 0 ? warnings : undefined,
     tail,
     firstMessageTimestamp: firstMessageTimestamp?.getTime(),
-    lastMessageTimestamp: lastMessage?.timestamp.getTime(),
+    lastMessageTimestamp: lastMessageTimestamp?.getTime(),
     visibleContextTokensMerge,
     recentSteps,
     turn,
+    questions,
+    lastUsage,
+    ...(inlineRequests.size && { inlineRequests }),
+    ...(mainFold && { mainFold }),
   };
 }
 
@@ -612,19 +750,7 @@ function buildUnifiedMessage(
   let content: UnifiedContentBlock[] = [];
   let toolCalls: UnifiedToolCall[] = [];
   let toolResults: UnifiedToolResult[] = [];
-  let usage: TokenUsage | undefined;
-
   if (entry.type === 'assistant') {
-    // Extract usage
-    if (msg.usage) {
-      usage = {
-        input: msg.usage.input_tokens ?? 0,
-        output: msg.usage.output_tokens ?? 0,
-        cacheRead: msg.usage.cache_read_input_tokens ?? 0,
-        cacheCreation: msg.usage.cache_creation_input_tokens ?? 0,
-      };
-    }
-
     // Extract content blocks from assistant message
     if (Array.isArray(msg.content)) {
       const extracted = extractAssistantContent(msg.content as RawContentBlock[], includeToolCalls);
@@ -649,7 +775,6 @@ function buildUnifiedMessage(
     role,
     timestamp,
     content,
-    usage,
     model,
     toolCalls,
     toolResults,

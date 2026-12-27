@@ -5,7 +5,7 @@ import type {
   ProfileListOptions,
 } from '../../interfaces/storage.interface';
 import type { SQL } from 'drizzle-orm';
-import { asc, eq, isNull, or } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type {
   AgentProfile,
   CreateAgentProfile,
@@ -159,6 +159,20 @@ export class AgentProfileStorageDelegate
   deleteAgentProfileInTransaction(id: string): void {
     this.txRunner.assertActiveOwnership();
     this.db.delete(agentProfiles).where(eq(agentProfiles.id, id)).run();
+  }
+
+  parkAgentProfilesInTransaction(projectId: string, profileIds: string[]): void {
+    this.txRunner.assertActiveOwnership();
+    if (profileIds.length === 0) return;
+    this.db
+      .update(agentProfiles)
+      .set({
+        name: sql`'parked:' || ${agentProfiles.id}`,
+        familySlug: null,
+        updatedAt: new Date().toISOString(),
+      })
+      .where(and(eq(agentProfiles.projectId, projectId), inArray(agentProfiles.id, profileIds)))
+      .run();
   }
 
   async setAgentProfilePrompts(profileId: string, promptIdsOrdered: string[]): Promise<void> {

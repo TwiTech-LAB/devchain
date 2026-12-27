@@ -5,9 +5,10 @@ import {
   CollapsibleTrigger,
 } from '@/ui/components/ui/collapsible';
 import { ChevronRight, Cpu, Layers } from 'lucide-react';
-import type {
-  UnifiedMetrics,
-  PhaseTokenBreakdown,
+import {
+  displayMessageCount,
+  type UnifiedMetrics,
+  type PhaseTokenBreakdown,
 } from '@/modules/session-reader/dtos/unified-session.types';
 import {
   formatTokensCompact as formatTokens,
@@ -15,6 +16,7 @@ import {
   formatDuration,
   formatContextPercent,
 } from '@/ui/utils/session-reader-formatters';
+import { NativeChildrenHint } from './NativeChildrenHint';
 
 const DEFAULT_CONTEXT_WINDOW = 200_000;
 
@@ -126,6 +128,8 @@ export function SessionMetricsHeader({ metrics, onScrollToMessage }: SessionMetr
           {formatCost(metrics.costUsd)}
         </span>
 
+        {metrics.nativeChildren && <NativeChildrenHint nativeChildren={metrics.nativeChildren} />}
+
         <span className="border-r border-border/40 h-4" aria-hidden="true" />
 
         {/* Status cluster */}
@@ -173,7 +177,7 @@ export function SessionMetricsHeader({ metrics, onScrollToMessage }: SessionMetr
           ·
         </span>
         <span className="tabular-nums" data-testid="metrics-messages">
-          {metrics.messageCount} msgs
+          {displayMessageCount(metrics)} msgs
         </span>
 
         {/* Compaction count */}

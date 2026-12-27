@@ -1,5 +1,6 @@
 import { QueryClient } from '@tanstack/react-query';
 import { dispatchRealtimeEnvelope } from '@/ui/lib/realtime-invalidation-registry';
+import { epicQueryKeys } from '@/ui/lib/epics';
 import { epicRelationQueryKeys } from '@/ui/lib/epic-relations';
 import { epicTimeQueryKeys } from '@/ui/lib/epic-time';
 import { createEpicRelationsInvalidationRegistry } from './useEpicRelationsSync';
@@ -26,6 +27,7 @@ describe('useEpicRelationsSync registry', () => {
         epicRelationQueryKeys.detailRoot(),
         epicRelationQueryKeys.candidateRoot(),
         epicRelationQueryKeys.batchRoot(),
+        epicQueryKeys.root,
         epicTimeQueryKeys.detailRoot(),
         epicTimeQueryKeys.batchRoot(),
       ]);

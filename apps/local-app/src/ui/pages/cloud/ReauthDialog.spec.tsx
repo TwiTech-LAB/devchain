@@ -76,6 +76,27 @@ describe('ReauthDialog', () => {
     });
   });
 
+  it('does not preselect a copy that vm-lab can still use, and sends it when chosen', async () => {
+    const savedFrom = { remoteId: 'r-lab', name: 'vm-lab' };
+    entries = [
+      entry({ id: 'c1', provider: 'codex', label: 'Copy', savedFrom }),
+      entry({ id: 'c2', provider: 'agy', label: 'Agy copy', savedFrom }),
+      entry({ id: 'f2', provider: 'agy', label: 'Agy login' }),
+    ];
+    renderDialog();
+    await waitFor(() => expect(trigger('agy')).toHaveTextContent('Agy login · Login'));
+    expect(trigger('codex')).toHaveTextContent('None');
+
+    await userEvent.click(trigger('codex'));
+    await userEvent.click(
+      await screen.findByRole('option', {
+        name: 'Copy · Login · may still be in use on vm-lab',
+      }),
+    );
+    await userEvent.click(screen.getByTestId('reauth-submit'));
+    expect(retried?.providerAuth).toEqual({ codex: 'reuse:c1', agy: 'reuse:f2' });
+  });
+
   it('never preselects a Codex family that vm-lab holds for another VM', async () => {
     entries = [
       entry({ id: 'f1', provider: 'codex', label: 'Codex family', checkedOutRemoteId: 'r-lab' }),

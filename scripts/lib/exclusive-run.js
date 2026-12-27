@@ -4,6 +4,11 @@ const { randomBytes } = require("node:crypto");
 const { homedir, constants } = require("node:os");
 const { delimiter, join, resolve } = require("node:path");
 const { setImmediate: nextTurn } = require("node:timers/promises");
+const {
+  openTestLog,
+  reportTestLog,
+  reportJoin,
+} = require("./exclusive-run-log");
 
 const QUEUE_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
@@ -207,7 +212,7 @@ function scopedSpawnArgs(command, args, env) {
 }
 
 async function spawnAndForward(
-  { command, args, env, pollMs, name, gated, inherited },
+  { command, args, env, pollMs, name, gated, inherited, log },
   state,
   onSpawn,
 ) {
@@ -219,7 +224,12 @@ async function spawnAndForward(
         [require.resolve("./exclusive-run-gate"), command, file, ...argv],
         {
           env,
-          stdio: ["inherit", "inherit", "inherit", "pipe"],
+          stdio: [
+            "inherit",
+            log ? "pipe" : "inherit",
+            log ? "pipe" : "inherit",
+            "pipe",
+          ],
           detached: true,
         },
       )
@@ -227,6 +237,7 @@ async function spawnAndForward(
   // An inherited command stays in its parent's already reserved group.
   const pgid = !inherited && child.pid;
   state.target = pgid ? -pgid : child.pid;
+  log?.capture(child);
   const gate = child.stdio[3];
   // Cancellation can close the reader while permission is in flight.
   gate?.on("error", () => gate.destroy());
@@ -237,7 +248,8 @@ async function spawnAndForward(
       );
       done(1);
     });
-    child.once("exit", (code, signal) => {
+    // The last output can arrive after exit. Drain it before publishing a result.
+    child.once(log ? "close" : "exit", (code, signal) => {
       if (inherited) state.target = null;
       done(signal ? signalCode(signal) : code);
     });
@@ -313,6 +325,7 @@ async function schedule(
     pollMs = 2000,
     onRefused,
     onComplete,
+    fingerprint,
     parentToken = env.DEVCHAIN_TEST_QUEUE_TOKEN,
     ...request
   },
@@ -324,32 +337,73 @@ async function schedule(
   const { openTestCapacity, createOwner } = require("./test-capacity");
   const root = queueRoot(lockRoot, env);
   const owner = createOwner();
+  const shareKey =
+    !parentToken && request.mode === "shared" && fingerprint?.(root);
+  const inputsMatch = () => fingerprint(root) === shareKey;
   const queue = openTestCapacity(root);
   let waitStart;
   let lastNotice;
+  let completed;
+  let log;
   try {
     while (!state.signal) {
-      const decision = queue.admit({ ...request, owner, parentToken });
+      const decision = queue.admit({
+        ...request,
+        owner,
+        parentToken,
+        shareKey,
+      });
       if (decision.status === "nested") return rejectNested();
+      if (decision.status === "lost") {
+        process.stderr.write(
+          'Queue "full-tests" lost the shared run. Run the tests again.\n',
+        );
+        return 2;
+      }
+      if (decision.status === "finished") {
+        const code =
+          decision.code === 0 && !inputsMatch()
+            ? changedInputs()
+            : decision.code;
+        if (decision.code === 2) {
+          process.stderr.write(
+            'Queue "full-tests" could not verify the shared result. Run the tests again.\n',
+          );
+        }
+        reportTestLog(root, decision.leader, code);
+        return code;
+      }
       if (decision.status === "refused") {
         onRefused?.(decision);
         return 2;
       }
-      if (decision.status === "wait") {
+      if (decision.status === "wait" || decision.status === "joined") {
         const now = Date.now();
-        waitStart ??= now;
-        if (lastNotice === undefined || now - lastNotice >= 60000) {
-          process.stderr.write('Queue "full-tests" waiting for capacity.\n');
-          lastNotice = now;
+        if (decision.status === "wait") waitStart ??= now;
+        if (
+          lastNotice?.status !== decision.status ||
+          now - lastNotice.at >= 60000
+        ) {
+          if (decision.status === "joined") {
+            reportJoin(root, decision.leader, lastNotice?.status === "joined");
+          } else {
+            process.stderr.write('Queue "full-tests" waiting for capacity.\n');
+          }
+          lastNotice = { status: decision.status, at: now };
         }
         await pause(pollMs, state);
         continue;
       }
 
       const waited = waitStart === undefined ? null : Date.now() - waitStart;
+      if (decision.runId) {
+        if (waited !== null && !inputsMatch()) return changedInputs();
+        log = openTestLog(root, decision.runId, queue);
+      }
       const code = await spawnAndForward(
         {
           name: "full-tests",
+          log,
           command,
           args: typeof args === "function" ? args(decision) : args,
           env: {
@@ -368,18 +422,29 @@ async function schedule(
           publish?.(pgid);
         },
       );
-      onComplete?.(decision, code);
+      completed =
+        decision.runId && code === 0 && !inputsMatch() ? changedInputs() : code;
+      if (decision.runId) reportTestLog(root, decision.runId, completed);
+      onComplete?.(decision, completed);
       reportWait("full-tests", waited);
-      return code;
+      return completed;
     }
     return signalCode(state.signal);
   } finally {
     try {
-      queue.release(owner);
+      queue.release(owner, completed);
     } finally {
       queue.close();
+      log?.close();
     }
   }
+}
+
+function changedInputs() {
+  process.stderr.write(
+    'Queue "full-tests" inputs changed. Run the tests again.\n',
+  );
+  return 2;
 }
 
 function delegatesAdmission(command, [filter, project, script]) {

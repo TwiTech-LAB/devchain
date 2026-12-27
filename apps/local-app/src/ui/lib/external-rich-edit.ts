@@ -88,7 +88,7 @@ export function saveSession(
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ document, revision }),
     },
-    'The description could not be saved.',
+    'The change could not be saved.',
     fetchFn,
   );
 }

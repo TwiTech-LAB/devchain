@@ -83,6 +83,12 @@ export interface RemoteVmSectionPresentation {
     readonly activity: ComponentProps<typeof ActivityDialog>;
     readonly loginAttach: ComponentProps<typeof GenerateLoginDialog> | null;
     readonly docker: ComponentProps<typeof ConfirmDialog>;
+    readonly unsavedLogins: {
+      readonly confirm: ComponentProps<typeof ConfirmDialog>;
+      /** What Save as a new login does; null without a login that can be saved. */
+      readonly saveText: string | null;
+      readonly error: string | null;
+    } | null;
     readonly deleteVm: ComponentProps<typeof RemoteDeleteDialog> | null;
   };
 }

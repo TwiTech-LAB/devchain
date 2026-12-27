@@ -1,3 +1,4 @@
+import { QuestionAnswerService } from '../../hooks/services/question-answer.service';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   createOperatorProgressPolicy,
@@ -5,12 +6,15 @@ import {
   type ProgressRead,
 } from '@devchain/shared';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { createTrackInput } from '../../../../test/factories/track';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import type { CloudSessionManagerService } from '../../cloud/services/cloud-session-manager.service';
 import type { E2eeKeypairService } from '../../e2ee/services/e2ee-keypair.service';
 import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
 import { OperatorMcpAccessService } from '../../operator-mcp/operator-mcp-access.service';
 import { OperatorMcpTunnelStatus } from '../../operator-mcp/operator-mcp-tunnel-status';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
+import { QuestionsService } from '../../questions/questions.service';
 import * as hostApiKey from '../../remotes/host-api-key';
 import { HostOperatorPublicSettingsService } from '../../remotes/host/host-operator-public-settings.service';
 import { operatorPublicSettingsRevision } from '../../remotes/host/host-operator-public-settings-revision';
@@ -19,6 +23,7 @@ import { SettingsService } from '../../settings/services/settings.service';
 import { writeAbandonedProjects } from '../../storage/local/helpers/host-abandoned-projects';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
+import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import type { TunnelKeypairService } from './tunnel-keypair.service';
 import { TunnelProgressReadService } from './tunnel-progress-read.service';
 
@@ -31,6 +36,7 @@ describe('TunnelProgressReadService', () => {
   let tunnel: OperatorMcpTunnelStatus;
   let rows: SessionRowStore;
   let questions: PendingAskUserQuestionService;
+  let terminals: TerminalSessionRegistry;
   let claimed: boolean;
   const remoteId = randomUUID();
   const instanceId = randomUUID();
@@ -62,7 +68,8 @@ describe('TunnelProgressReadService', () => {
     database = createTestDatabase();
     storage = new LocalStorageService(database.db);
     rows = new SessionRowStore(database.db);
-    questions = new PendingAskUserQuestionService();
+    questions = new PendingAskUserQuestionService(rows);
+    terminals = new TerminalSessionRegistry();
     const settings = new SettingsService(database.db, new EventEmitter2());
     await settings.updateOperatorMcpSettings((s) => ({
       ...s,
@@ -76,10 +83,20 @@ describe('TunnelProgressReadService', () => {
       { getStatus: () => ({ connected: true }) } as CloudSessionManagerService,
       {} as E2eeKeypairService,
     );
+    const waiting = new QuestionsService(
+      storage,
+      {} as never,
+      { getActiveSessionForAgent: (id: string) => rows.getActiveSessionForAgent(id) } as never,
+      terminals,
+      questions,
+      {} as never,
+      new ProjectChangeJournal(),
+      new QuestionAnswerService(questions),
+    );
     reader = new TunnelProgressReadService(
       storage,
       new ActiveSessionLookup(rows),
-      questions,
+      waiting,
       new OperatorMcpAccessService(settings, tunnel),
       tunnel,
       host,
@@ -230,6 +247,7 @@ describe('TunnelProgressReadService', () => {
       now: new Date().toISOString(),
       admit: () => undefined,
     });
+    terminals.create(sessionId, 'agent');
     questions.set({
       projectId: waiting.id,
       sessionId,
@@ -239,8 +257,45 @@ describe('TunnelProgressReadService', () => {
       questions: [],
       now: Date.now(),
     });
+    // A second prompt of the same agent counts, and a question of a track agent does not.
+    const prompt = questions.requestPermission({
+      sessionId,
+      subagent: { id: 'sub-1', type: 'Explore' },
+      tool: 'Bash',
+    })!;
+    questions.openPermission(sessionId, prompt.requestId);
+    const track = await storage.createTrack(createTrackInput(waiting.id, 'inbox'));
+    const copy = storage.runInSyncTransaction(() =>
+      storage.createAgentInTransaction({
+        projectId: waiting.id,
+        trackId: track.id,
+        name: 'Agent',
+        profileId,
+        providerConfigId,
+      }),
+    );
+    const trackSessionId = randomUUID();
+    await rows.insertSession({
+      sessionId: trackSessionId,
+      agentId: (await copy).id,
+      epicId: null,
+      tmuxSessionName: 'copy',
+      providerName: 'claude',
+      now: new Date().toISOString(),
+      admit: () => undefined,
+    });
+    terminals.create(trackSessionId, 'copy');
+    questions.set({
+      projectId: waiting.id,
+      sessionId: trackSessionId,
+      agentId: (await copy).id,
+      claudeSessionId: 'claude-copy',
+      toolUseId: 'ask-copy',
+      questions: [],
+      now: Date.now(),
+    });
     const items = [
-      { projectId: waiting.id, waitingQuestions: 1 },
+      { projectId: waiting.id, waitingQuestions: 2 },
       { projectId: zero.id, waitingQuestions: 0 },
     ].sort((a, b) => a.projectId.localeCompare(b.projectId));
     const counts = { ...vm, op: 'vm-counts' as const, projectIds: ids };

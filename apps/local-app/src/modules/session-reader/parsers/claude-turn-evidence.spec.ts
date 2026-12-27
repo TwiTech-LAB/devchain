@@ -1,9 +1,9 @@
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
-import { appendFile, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { parseClaudeJsonl } from './claude-jsonl.parser';
+import { extractClaudeUsage, parseClaudeJsonl } from './claude-jsonl.parser';
 import { claudeTurnFromMessages, readClaudeContinuation } from './claude-turn-evidence';
 import { ClaudeSessionReaderAdapter } from '../adapters/claude-session-reader.adapter';
 import { SessionCacheService } from '../services/session-cache.service';
@@ -213,6 +213,116 @@ describe('Claude turn evidence', () => {
     });
   });
 
+  const request = (id: string, model: string, output = 3, error = false) =>
+    assistant(null, {
+      requestId: 'req-' + id,
+      isApiErrorMessage: error,
+      message: {
+        id,
+        model,
+        content: [{ type: 'tool_use', name: 'Agent', id: 'tool' }],
+        usage: { input_tokens: 7, output_tokens: output },
+      },
+    });
+  it('keeps inline sidechain usage separate across full, summary and incremental reads', async () => {
+    const adapter = new ClaudeSessionReaderAdapter({
+      ...pricing,
+      calculateMessageCost: (_model, input) => input,
+      getContextWindowSize: (model) => (model === 'B' ? 100000 : 200000),
+    });
+    const main = prompt('hello') + request('a', 'B');
+    const child = (id: string, output: number) =>
+      line({ ...JSON.parse(request(id, 'C', output)), isSidechain: true, agentId: 'agent-' + id });
+    await writeFile(filePath, main);
+    const parent = await adapter.parseFullSession(filePath);
+    const first = main + child('b', 2) + child('c', 3);
+    await writeFile(filePath, first);
+    const seed = await adapter.getSummary({ filePath, providerName: 'claude', kind: 'file' });
+    const suffix = prompt('compact', { isCompactSummary: true, isSidechain: true }) + child('b', 4);
+    await appendFile(filePath, suffix);
+    const slice = await adapter.parseIncremental(filePath, {
+      byteOffset: seed.laneSeed.endOffset,
+      continuationState: seed.laneSeed.continuationState,
+    });
+    const full = await adapter.parseFullSession(filePath);
+    expect(full.messages.map((m) => m.isSidechain)).toEqual([false, false, true, true, true]);
+    expect(full.metrics).toEqual({ ...parent.metrics, messageCount: 5, mainThreadMessageCount: 2 });
+    expect(slice.metrics?.totalTokens).toBe(0);
+    const state = adapter.continuationFromSession(full);
+    expect(slice.continuationState).toEqual(state);
+    expect(state.lastUsage?.model).toBe('B');
+    expect([...state.inlineRequests!.values()]).toMatchObject([
+      { key: '["b","req-b"]', model: 'C', counts: { output: 4 }, agent: 'agent-b' },
+      { key: '["c","req-c"]', model: 'C', counts: { output: 3 }, agent: 'agent-c' },
+    ]);
+    expect(extractClaudeUsage(first + suffix).inlineRequests).toEqual(state.inlineRequests);
+    expect(extractClaudeUsage(first + suffix).models).toEqual(extractClaudeUsage(main).models);
+  });
+
+  it('replaces usage per request across the cache, lane and full parse', async () => {
+    const cache = new SessionCacheService({
+      registerCacheStatsProvider: jest.fn(),
+      registerStatsProvider: jest.fn(),
+    } as never);
+    const adapter = new ClaudeSessionReaderAdapter(pricing);
+    try {
+      await writeFile(filePath, request('a', 'B'));
+      await cache.getOrParseWithMeta('usage', filePath, adapter);
+      const seed = await adapter.getSummary({ filePath, providerName: 'claude', kind: 'file' });
+      await appendFile(filePath, request('a', 'B') + request('a', 'B'));
+      const slice = await adapter.parseIncremental(filePath, {
+        byteOffset: seed.laneSeed.endOffset,
+        continuationState: seed.laneSeed.continuationState,
+      });
+      expect(slice.metrics).toMatchObject({ totalTokens: 0, totalContextTokens: 10 });
+      const repeated = await cache.getOrParseWithMeta('usage', filePath, adapter);
+      expect(repeated.session.metrics.totalTokens).toBe(10);
+      expect((await parseClaudeJsonl(filePath)).metrics.totalTokens).toBe(10);
+      await appendFile(
+        filePath,
+        request('a', 'B', 2) +
+          request('b', 'C') +
+          request('c', '<synthetic>') +
+          request('d', 'D', 4, true),
+      );
+      const merged = await cache.getOrParseWithMeta('usage', filePath, adapter);
+      const full = await parseClaudeJsonl(filePath);
+      expect(full.metrics.totalTokens).toBe(19);
+      expect(merged.session.metrics.totalTokens).toBe(full.metrics.totalTokens);
+      expect(merged.session.messages.map((m) => m.usage)).toEqual([
+        { input: 14, output: 5, cacheRead: 0, cacheCreation: 0 },
+      ]);
+    } finally {
+      cache.onModuleDestroy();
+    }
+  });
+
+  // The raw entries retain each request's model even when the displayed turn is folded.
+  it('reports the final usage per model and marks omitted subagents', () => {
+    const usage = extractClaudeUsage(
+      request('a', 'B') +
+        request('a', 'B', 2) +
+        request('b', 'C') +
+        request('c', '<synthetic>') +
+        request('d', 'D', 4, true),
+    );
+    expect(usage).toMatchObject({
+      ok: true,
+      limitations: ['subagents_not_included'],
+      models: [
+        {
+          model: 'B',
+          evidence: 'request',
+          input: 7,
+          output: 2,
+          requestCount: 1,
+          cacheRead: null,
+        },
+        { model: 'C', evidence: 'request', input: 7, output: 3, requestCount: 1 },
+      ],
+    });
+  });
+
   it('resumes from a full parse in the parsed cache (the continuation survives it)', async () => {
     const cache = new SessionCacheService({
       registerCacheStatsProvider: jest.fn(),
@@ -241,6 +351,7 @@ describe('Claude turn evidence', () => {
     const caches: SessionCacheService[] = [];
     let db: Database.Database;
     let activity: TerminalActivityService;
+    let pending: PendingAskUserQuestionService;
 
     function newCache(): SessionCacheService {
       const cache = new SessionCacheService({
@@ -252,13 +363,14 @@ describe('Claude turn evidence', () => {
     }
 
     /** What the watcher reports to the activity service for one cache read. */
-    async function report(cache: SessionCacheService) {
+    async function report(cache: SessionCacheService, grew = true) {
       const result = await cache.getOrParseWithMeta('c1', filePath, adapter);
       activity.handleTranscriptTurn({
         sessionId: 'c1',
         providerName: 'claude',
         turn: adapter.turnState(result.session.metrics, result.continuationState),
-        grew: true,
+        questionResult: adapter.questionResult(result.continuationState),
+        grew,
       });
       return result;
     }
@@ -279,13 +391,14 @@ describe('Claude turn evidence', () => {
       db.prepare(
         `INSERT INTO sessions (id, status, provider_name_at_launch) VALUES ('c1', 'running', 'claude')`,
       ).run();
+      pending = new PendingAskUserQuestionService();
       activity = new TerminalActivityService(
         db as never,
         { emit: jest.fn() } as never,
         { getActivityIdleTimeoutMs: () => 30000 } as never,
         { get: jest.fn() } as never,
         new SessionRowStore(db as never),
-        new PendingAskUserQuestionService() as never,
+        pending,
       );
     });
 
@@ -294,6 +407,70 @@ describe('Claude turn evidence', () => {
       caches.splice(0).forEach((cache) => cache.onModuleDestroy());
       db.close();
     });
+
+    // Selected records from isolated sessions. The newer CLI repeats the first result inside
+    // an API request before opening the same question again, even though no tool has just ended.
+    it.each([
+      ['2.1.281.dismissed-twice', true],
+      ['2.1.358.dismissed-twice', true],
+      ['2.1.281.chat-about-this', true],
+      ['2.1.358.answered-in-terminal', false],
+    ] as const)(
+      'ends only the exact question across split reads and rescans of %s',
+      async (name, rejected) => {
+        const raw = await readFile(join(__dirname, '__fixtures__', `claude-${name}.jsonl`), 'utf8');
+        const [call, result, ...rest] = raw
+          .trimEnd()
+          .split('\n')
+          .map((record) => record + '\n');
+        const toolId = (record: string): string => JSON.parse(record).message.content[0].id;
+        const id = toolId(call);
+        const child = line({ ...JSON.parse(result), isSidechain: true, agentId: 'child' });
+        const blob = rest.find((record) => JSON.parse(record).type === 'api-request-blob') ?? '';
+        const ended = jest.fn();
+        pending.watchQuestionEnds(ended);
+        const open = (toolUseId: string) =>
+          pending.set({
+            sessionId: 'c1',
+            claudeSessionId: 'claude',
+            projectId: 'p',
+            agentId: 'agent',
+            toolUseId,
+            questions: [],
+          })!;
+        const first = open(id);
+        const cache = newCache();
+        await writeFile(filePath, call + toolUse() + child + blob + toolResult());
+        const base = await report(cache);
+        expect(ended).not.toHaveBeenCalled();
+        const restored = adapter.continuationFromSession({ ...base.session });
+        expect(restored.questions?.open).toEqual(new Set([id]));
+        const byteOffset = (await stat(filePath)).size;
+        await appendFile(filePath, result + toolUse() + toolResult());
+        const expected = { toolUseId: id, rejected };
+        for (const continuationState of [base.continuationState, restored]) {
+          const slice = await adapter.parseIncremental(filePath, { byteOffset, continuationState });
+          expect(adapter.questionResult(slice.continuationState)).toEqual(expected);
+        }
+        await cache.getOrParseWithMeta('c1', filePath, adapter);
+        await report(cache, false);
+        expect(ended).toHaveBeenCalledWith(first, rejected ? 'not_open' : 'answered');
+        if (rest.length) {
+          const next = open(toolId(rest.at(-1)!));
+          expect(next.requestId).not.toBe(first.requestId);
+          await appendFile(filePath, rest.join('') + result + result);
+          await report(cache);
+          await report(cache, false);
+          await report(newCache());
+          expect(ended).toHaveBeenCalledTimes(1);
+          expect(pending.getOpenQuestion('c1')).toBe(next);
+        }
+        const full = await adapter.parseFullSession(filePath);
+        expect(adapter.questionResult(adapter.continuationFromSession({ ...full }))).toEqual(
+          expected,
+        );
+      },
+    );
 
     it('ends the turn when the closing pass is a full parse (no Stop hook)', async () => {
       // Prompt at 0 s, assistant text at 1 s, tool_use at 30 s: the incremental pass stamps the

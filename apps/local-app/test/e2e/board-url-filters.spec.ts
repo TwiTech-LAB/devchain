@@ -70,7 +70,7 @@ test.describe('Board URL filters — back/forward navigation', () => {
     });
 
     // Root epics list (top-level epics)
-    await page.route('**/api/epics?projectId=test-project-1&limit=1000&type=active', async (route) => {
+    await page.route('**/api/epics?projectId=test-project-1&limit=1000&type=active&parentOnly=true', async (route) => {
       rootFetchCount++;
       await route.fulfill({
         status: 200,
@@ -110,7 +110,7 @@ test.describe('Board URL filters — back/forward navigation', () => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ items: [{ parentId: 'root-1', counts: {} }] }),
+        body: JSON.stringify({ items: [{ parentId: 'root-1', counts: {}, archivedCount: 0 }] }),
       });
     });
 

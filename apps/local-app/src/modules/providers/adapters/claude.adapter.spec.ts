@@ -131,12 +131,6 @@ describe('ClaudeAdapter', () => {
     });
   });
 
-  describe('terminalOutputBehavior', () => {
-    it('uses normalized LF handling for live terminal output', () => {
-      expect(adapter.terminalOutputBehavior).toEqual({ rawLineEndings: false });
-    });
-  });
-
   describe('EffortCapability', () => {
     it('injects the native `--effort <value>` flag', () => {
       const { argv } = adapter.applyEffort(['--verbose'], {}, 'high');

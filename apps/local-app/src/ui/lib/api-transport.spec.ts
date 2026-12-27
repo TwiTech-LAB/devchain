@@ -179,6 +179,13 @@ describe('resolveBackend', () => {
     ).toBe(REMOTE_B);
   });
 
+  it('routes an analytics read by its projectId query, whichever project is active', () => {
+    const overview = (projectId: string) =>
+      resolveBackend(`/api/analytics/overview?projectId=${projectId}`, undefined, {}, context);
+    expect(overview(BOUND_OTHER)).toBe(REMOTE_B);
+    expect(overview(LOCAL_PROJECT)).toBe(HOME_BACKEND);
+  });
+
   it('routes a named but unbound project home even when the active project is remote', () => {
     expect(resolveBackend(`/api/epics?projectId=${LOCAL_PROJECT}`, undefined, {}, context)).toBe(
       HOME_BACKEND,

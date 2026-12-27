@@ -1,4 +1,4 @@
-> **Type:** instructions SOP (v1.19)
+> **Type:** instructions SOP (v1.24)
 > **Priority:** mandatory
 
 ---
@@ -52,21 +52,22 @@
 4. Make a **Final Decision** on the reviewed Sub‑Epic (Section 5).
 5. Move to the **next Sub‑Epic**.
 6. After all sub-epics of current Epic are completed (completion check):
-     a) Run the full test suite once, and the static check of the project (its type check or its build) when it has one. This is the only run that covers the combined changes of all sub-epics.
-        Run the suite through the queue: `devchain queue full-tests -- <test command> > /tmp/full-tests-<epic-id>.log 2>&1; echo "exit=$?"; tail -n 40 /tmp/full-tests-<epic-id>.log`
-        If `devchain queue` is not available, run the same command without `devchain queue full-tests --`.
-        Keep the result for the review request: the command, the passed and failed counts, and the log file.
-     b) List your remaining work: `devchain_list_assigned_epics_tasks(agentName={agent_name})`. Only parent epics assigned to you count; never pick up an unassigned epic.
-     c) IF an assigned parent Epic is `Draft` or `New` and passes Section 6 step 2 → run **Parent Epic Initialization** (Section 6). Then repeat from step 2.
+     a) List your remaining work: `devchain_list_assigned_epics_tasks(agentName={agent_name})`. Only parent epics assigned to you count; never pick up an unassigned epic.
+     b) IF an assigned parent Epic is `Draft` or `New` and passes Section 6 step 2 → run **Parent Epic Initialization** (Section 6). Then repeat from step 2.
         (Keep current Epic in "In Progress" until all assigned epics complete)
-     d) IF an assigned parent Epic is `In Progress` and has sub-epics not yet `Done` → wait. Its sub-epic reviews continue the flow and run this check again.
-     e) IF neither remains → proceed to step 7
+     c) IF an assigned parent Epic is `In Progress` and has sub-epics not yet `Done` → wait. Its sub-epic reviews continue the flow and run this check again.
+     d) When neither remains, verify the combined changes once. Stop at the first failure.
+        Run the project's static check (type check or build) and "Affected tests" when available.
+        Reuse a passing affected run only if it explicitly covered the full suite on these same changes. Otherwise run the full suite through the queue.
+        `devchain queue full-tests -- <test command> > /tmp/full-tests-<epic-id>.log 2>&1; echo "exit=$?"; tail -n 40 /tmp/full-tests-<epic-id>.log`
+        If `devchain queue` is not available, run the same command without `devchain queue full-tests --`.
+        On failure, comment with the failing check and reassign the responsible sub-epic to its Worker as `In Progress` (§5B). Repeat step 6d after fixes. Proceed to step 7 only when all checks pass on the current changes.
 
 7. After ALL assigned epics are complete (step 6 found no assigned parent Epic to start or wait for):
      a) Move only parent epics currently in In Progress and fully completed by this workflow to Review. Do not change parent epics already in Done.
      b) Request code review: use devchain_list_agents to identify the Code Reviewer agent
-     c) Send ONE message summarizing all completed epics and changed files. Also list any assigned parent Epic left `Not started: needs planning` (Section 6 step 2).
-        Include the result of the last full test suite run and of the static check (step 6a): the reviewers rely on it and do not run the suite again.
+     c) Send ONE message summarizing all completed epics and changed files, with `review: { request: { epicIds: ["<id of each parent epic from step a>"] } }`. Also list any assigned parent Epic left `Not started: needs planning` (Section 6 step 2).
+        Include the static check result and test evidence from step 6d (commands, scope, passed and failed counts, log paths). Identify the run that covered the full suite.
      d) Code Reviewer reviews the uncommitted changes, or the epic's commits when the work is already committed
      e) After approval, user commits at their discretion
 
@@ -226,9 +227,7 @@ Before assigning any sub-epic to a Coder, discover and attach relevant skills:
 
 ## 6b) Team Agent Selection (before assigning)
 
-When you need to assign a sub-epic to a Worker, pick the right team agent per the team-management decision flow.
-
-**See prompt:** `Team Management — Routing & Scaling`. Fetch via devchain_list_prompts(tags:["agent:reference:team-management"]) for the full rules, failure table, fallback path, and guardrails.
+Before assigning tasks, load and follow the complete routing rules using `devchain_get_prompt({ sessionId, name: "Team Management — Routing & Scaling" })`. Load once per session and reload only if the full rules are missing from context.
 
 ---
 
@@ -246,7 +245,7 @@ Upon receiving a notification of a **newly assigned task**:
 ## 7) Quality Checklist (use on every review)
 
 * [ ] All acceptance criteria satisfied.
-* [ ] No failing tests in the Worker's evidence or in the parent-level run; new tests/docs added if scope demands.
+* [ ] The Worker's targeted checks pass. Tests and docs cover the scope. Combined checks pass before code review (§2 step 6d).
 * [ ] No unexplained diffs; changes are minimal and relevant.
 * [ ] Security/performance implications considered where relevant.
 * [ ] Worker TODOs/Concerns triaged through the §3.3 value gate (dropping most is normal); new backlog items created only after §4 dedup — recurrences commented onto existing items, not duplicated.

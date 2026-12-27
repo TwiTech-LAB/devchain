@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { transcriptMetricsSchema } from './transcript-metrics.schema';
 
 const sourceChangeKindSchema = z.enum([
   'cache-hit',
@@ -22,13 +23,7 @@ export const sessionTranscriptUpdatedEvent = {
       .extend({
         kind: z.literal('delta'),
         newMessageCount: z.number().int().nonnegative(),
-        metrics: z.object({
-          totalTokens: z.number().int().nonnegative(),
-          inputTokens: z.number().int().nonnegative(),
-          outputTokens: z.number().int().nonnegative(),
-          costUsd: z.number().nonnegative(),
-          messageCount: z.number().int().nonnegative(),
-        }),
+        metrics: transcriptMetricsSchema,
         cursor: z.string().min(1),
         prevCursor: z.string().min(1),
         replaceFromChunkIndex: z.number().int().nonnegative(),

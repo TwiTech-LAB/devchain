@@ -97,6 +97,25 @@ export function QrDisplayPanel({
     );
   }
 
+  if (status === 'unconfirmed') {
+    return (
+      <div className="text-center py-8 space-y-3" data-testid="qr-unconfirmed">
+        <p className="text-sm" role="status">
+          Your phone is signed in, but DevChain did not confirm the pairing. You can close this
+          window. If the phone does not work here, try again with a new code.
+        </p>
+        <div className="flex justify-center gap-2">
+          <Button variant="outline" size="sm" onClick={onCancel}>
+            Close
+          </Button>
+          <Button variant="outline" size="sm" onClick={onRetry}>
+            Try again
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   if (status === 'finalizing') {
     return (
       <div className="text-center py-8 space-y-2" data-testid="qr-finalizing">

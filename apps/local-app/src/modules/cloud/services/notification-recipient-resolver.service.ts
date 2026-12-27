@@ -32,11 +32,11 @@ export class NotificationRecipientResolverService {
   /**
    * Resolve the authorized recipient routing kids for a project. Empty array means
    * "no authorized recipient" (including an unknown/deleted project) — the caller must
-   * not enqueue the event then. `deviceKids` narrows the candidates to those paired devices.
+   * not enqueue the event then. The native filter applies the opt-in from the same directory read as the routing key.
    */
   async resolveProjectRecipientRoutingKids(
     projectId: string,
-    deviceKids?: ReadonlySet<string>,
+    filter?: ReadonlySet<string> | 'native',
   ): Promise<string[]> {
     let workspaceId: string;
     try {
@@ -48,7 +48,9 @@ export class NotificationRecipientResolverService {
     const routingKids = new Set<string>();
     for (const device of this.deviceStore.list()) {
       if (!device.notificationRoutingKid) continue;
-      if (deviceKids && !deviceKids.has(device.kid)) continue;
+      if (filter === 'native') {
+        if (device.native !== true) continue;
+      } else if (filter && !filter.has(device.kid)) continue;
       if (canAccessWorkspace(this.deviceAccess.getAccess(device.kid), workspaceId)) {
         routingKids.add(device.notificationRoutingKid);
       }

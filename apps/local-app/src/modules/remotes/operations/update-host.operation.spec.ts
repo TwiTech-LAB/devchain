@@ -107,6 +107,27 @@ describe('UpdateHostOperation registry', () => {
       ).rejects.toMatchObject({ code: 'HOST_UPDATE_FAILED', message });
     },
   );
+
+  it.each(['https://bot:s3cr3t@npm.example/', 'https://s3cr3t@npm.example/'])(
+    'removes the credentials that an older VM helper reports in %s',
+    async (url) => {
+      const step = makeUpdate({
+        remoteRuntime: async () => ({ version: '1.0.0' }),
+        hostUpdateStatus: async () => ({
+          state: 'failed',
+          version: '2.0.0',
+          error: `npm install failed: GET ${url}devchain-cli`,
+        }),
+      })('wait_healthy');
+
+      await expect(
+        step.run({ operation, details: { version: '2.0.0' }, progress }),
+      ).rejects.toMatchObject({
+        message:
+          'The host could not install 2.0.0: npm install failed: GET https://npm.example/devchain-cli.',
+      });
+    },
+  );
 });
 
 // Layer: unit. The restart hooks decide from the saved step states and details alone.

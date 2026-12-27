@@ -9,6 +9,7 @@ import type { EpicsService } from '../../../epics/services/epics.service';
 import type { EpicRelationsService } from '../../../epics/services/epic-relations.service';
 import type { McpResponse } from '../../dtos/mcp.dto';
 import type { ExternalTaskReadDeps } from './external-task-resolution';
+import type { ReviewRequestReader } from './review-requests';
 
 export type EpicToolStorage = EpicStorage &
   StatusStorage &
@@ -21,4 +22,6 @@ export interface EpicToolContext extends ExternalTaskReadDeps {
   epicsService: EpicsService;
   epicRelationsService?: EpicRelationsService;
   resolveSessionContext: (sessionId: string) => Promise<McpResponse>;
+  /** Without it, devchain_get_epic_by_id omits reviewRequests. */
+  gateEvents?: ReviewRequestReader;
 }

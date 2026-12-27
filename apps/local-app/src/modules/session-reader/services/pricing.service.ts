@@ -49,10 +49,13 @@ function calculateTieredCost(tokens: number, baseRate: number, tieredRate?: numb
 @Injectable()
 export class PricingService implements PricingServiceInterface {
   private readonly pricingMap: Map<string, ModelPricing>;
+  private readonly snapshotDate: string | null;
 
   constructor() {
     this.pricingMap = new Map();
     const data = pricingData as Record<string, unknown>;
+    const meta = data._meta as { snapshotDate?: string } | undefined;
+    this.snapshotDate = meta?.snapshotDate ?? null;
 
     for (const [key, entry] of Object.entries(data)) {
       if (this.isValidPricing(entry)) {
@@ -69,6 +72,11 @@ export class PricingService implements PricingServiceInterface {
    */
   getPricing(modelName: string): ModelPricing | null {
     return this.pricingMap.get(modelName.toLowerCase()) ?? null;
+  }
+
+  /** Day (UTC, `YYYY-MM-DD`) of the last successful price refresh. */
+  getSnapshotDate(): string | null {
+    return this.snapshotDate;
   }
 
   hasPricing(modelName: string): boolean {

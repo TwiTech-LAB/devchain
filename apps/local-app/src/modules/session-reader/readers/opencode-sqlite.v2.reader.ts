@@ -8,7 +8,7 @@
  * - `session_message(id, session_id, type, seq, time_created, time_updated, data)` — one row per
  *   message, ordered by `seq`. `data` is a JSON blob whose shape depends on `type`:
  *   `user | synthetic | system | skill` carry `text`; `shell` carries `command` + `output.output`;
- *   `compaction` carries `status`; `assistant` carries `content[]` (text | reasoning | tool),
+ *   `compaction` carries `status`; `assistant` carries `content[]` (or separate `session_part` rows),
  *   `model`, `finish` and `tokens`; `idle` and the `*-switched` rows carry no transcript content.
  *
  * The model's context window comes from OpenCode's own catalog in `kv` (key
@@ -21,6 +21,13 @@
  * `streaming | running | completed | error`; only the last two carry a result.
  */
 
+import {
+  extractOpencodeUsage,
+  readOpencodeSteps,
+  opencodeTotals,
+  type OpencodeStep,
+} from './opencode-usage';
+import type { UsageExtract } from '../usage/usage-extract.types';
 import { OPENCODE_IMPORT_PREFIX } from '../../../common/opencode-import';
 import type Database from 'better-sqlite3';
 import { createLogger } from '../../../common/logging/logger';
@@ -38,7 +45,11 @@ import type { PricingServiceInterface } from '../services/pricing.interface';
 import { estimateVisibleFromMessages } from '../adapters/utils/estimate-content-tokens';
 import {
   asContextLimit,
+  hasOpencodeV2Parts,
+  opencodeV2ContentSql,
+  V2_MESSAGE_PARTS,
   assertOpencodeColumns,
+  opencodeRootFilter,
   assertOpencodeTables,
   capToolOutput,
   DEFAULT_MAX_TOOL_OUTPUT_CHARS,
@@ -46,7 +57,7 @@ import {
   parseOpencodeJson,
   parseSessionModelId,
   resolveContextWindowTokens,
-  resolveCostUsd,
+  resolveSessionCostUsd,
   withOpencodeDb,
   type OpencodeCandidateQuery,
   type OpencodeConnectionOptions,
@@ -75,11 +86,6 @@ interface SessionV2Row {
   model: string | null;
   time_created: number;
   time_updated: number;
-  tokens_input: number;
-  tokens_output: number;
-  tokens_reasoning: number;
-  tokens_cache_read: number;
-  tokens_cache_write: number;
 }
 
 interface SessionMessageRow {
@@ -89,6 +95,7 @@ interface SessionMessageRow {
   time_created: number;
   time_updated: number;
   data: string;
+  parts: string | null;
 }
 
 interface RawTokens {
@@ -126,8 +133,7 @@ interface RawMessageData {
   status?: unknown;
 }
 
-const SESSION_COLUMNS = `id, model, time_created, time_updated, tokens_input, tokens_output,
-  tokens_reasoning, tokens_cache_read, tokens_cache_write`;
+const SESSION_COLUMNS = 'id, model, time_created, time_updated';
 
 /** Row types whose `data.text` is rendered, with the role and meta flag they render as. */
 const TEXT_MESSAGE_TYPES: Record<string, { role: UnifiedMessageRole; isMeta: boolean }> = {
@@ -150,20 +156,28 @@ function sqlNonBlankText(json: string, path: string): string {
 }
 
 /** SQL twin of the normalizer's "this row renders content" rule. */
-const RENDERED_ROW_PREDICATE = `json_valid(m.data) AND (
+function renderedRowPredicate(hasParts: boolean): string {
+  const renders = (block: string) => `(
+      (json_extract(${block}, '$.type') IN ('text', 'reasoning')
+        AND ${sqlNonBlankText(block, '$.text')})
+      OR json_extract(${block}, '$.type') = 'tool')`;
+  const assistant = opencodeV2ContentSql(
+    hasParts,
+    `EXISTS (SELECT 1 ${V2_MESSAGE_PARTS} AND CASE WHEN json_valid(p.data) THEN ${renders('p.data')} END)`,
+    `json_type(m.data, '$.content') = 'array' AND EXISTS (
+      SELECT 1 FROM json_each(m.data, '$.content') c
+      WHERE CASE WHEN c.type = 'object' THEN ${renders('c.value')} END)`,
+  );
+  return `json_valid(m.data) AND (
   (m.type IN (${Object.keys(TEXT_MESSAGE_TYPES)
     .map((t) => `'${t}'`)
     .join(', ')}) AND ${sqlNonBlankText('m.data', '$.text')})
   OR (m.type = 'shell'
     AND COALESCE(json_type(m.data, '$.metadata.background'), '') <> 'true')
   OR (m.type = 'compaction' AND json_extract(m.data, '$.status') = 'completed')
-  OR (m.type = 'assistant' AND json_type(m.data, '$.content') = 'array' AND EXISTS (
-    SELECT 1 FROM json_each(m.data, '$.content') c
-    WHERE c.type = 'object' AND (
-      (json_extract(c.value, '$.type') IN ('text', 'reasoning')
-        AND ${sqlNonBlankText('c.value', '$.text')})
-      OR json_extract(c.value, '$.type') = 'tool')))
+  OR (m.type = 'assistant' AND (${assistant}))
 )`;
+}
 
 // ---------------------------------------------------------------------------
 // Model catalog (context window)
@@ -214,11 +228,6 @@ function lookupCatalogContextWindow(
   }
 }
 
-/** A finite number from a JSON field, else null. */
-function recordedCost(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
 // ---------------------------------------------------------------------------
 // Reader
 // ---------------------------------------------------------------------------
@@ -241,16 +250,21 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
    */
   readSession(dbPath: string, providerSessionId: string): OpencodeSessionRead {
     return withOpencodeDb(dbPath, this.connection, (db) => {
-      assertSchema(db);
+      const hasParts = assertSchema(db);
       const sessionRow = db
         .prepare(`SELECT ${SESSION_COLUMNS} FROM session_v2 WHERE id = ?`)
         .get(providerSessionId) as SessionV2Row | undefined;
       if (!sessionRow) throw new NotFoundError('OpenCode session', providerSessionId);
 
+      const parts = opencodeV2ContentSql(
+        hasParts,
+        `SELECT json_group_array(json_array(p.time_updated,p.data) ORDER BY p.ordinal) ${V2_MESSAGE_PARTS}`,
+        'NULL',
+      );
       const messageRows = db
         .prepare(
-          `SELECT id, type, seq, time_created, time_updated, data
-           FROM session_message WHERE session_id = ? ORDER BY seq`,
+          `SELECT id, type, seq, time_created, time_updated, data, ${parts} AS parts
+           FROM session_message m WHERE session_id = ? ORDER BY seq`,
         )
         .all(providerSessionId) as SessionMessageRow[];
 
@@ -268,28 +282,27 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
     toolCallId: string,
   ): UnifiedToolResult | null {
     return withOpencodeDb(dbPath, this.connection, (db) => {
-      assertSchema(db);
-      const rows = db
-        .prepare(
-          `SELECT m.data FROM session_message m
-           WHERE m.session_id = ? AND m.type = 'assistant' AND json_valid(m.data)
-             AND EXISTS (
-               SELECT 1 FROM json_each(m.data, '$.content') b
-               -- A primitive entry's value is decoded text, not JSON; CASE keeps json_extract off it.
-               WHERE CASE WHEN b.type = 'object'
-                 THEN json_extract(b.value, '$.type') = 'tool' AND json_extract(b.value, '$.id') = ?
-               END)
-           ORDER BY m.seq`,
-        )
-        .all(providerSessionId, toolCallId) as { data: string }[];
-      for (const row of rows) {
-        const data = asRecord(parseOpencodeJson(row.data)) as RawMessageData;
-        for (const raw of Array.isArray(data.content) ? data.content : []) {
-          const block = asRecord(raw) as RawContentBlock;
-          if (block.type !== 'tool' || block.id !== toolCallId) continue;
-          const result = toolBlockResult(block, toolCallId, Number.POSITIVE_INFINITY);
-          if (result) return result;
-        }
+      const hasParts = assertSchema(db);
+      const stored = hasParts
+        ? `
+        SELECT p.data FROM session_part p
+        JOIN session_message m ON m.session_id = p.session_id AND m.id = p.message_id
+        WHERE p.session_id = @sid AND p.call_id = @call AND m.type = 'assistant'
+        UNION ALL`
+        : '';
+      const inline = opencodeV2ContentSql(hasParts, '0', '1');
+      const rows = db.prepare<{ sid: string; call: string }, { data: string }>(
+        `${stored}
+         SELECT b.value AS data FROM session_message m, json_each(m.data, '$.content') b
+         WHERE m.session_id = @sid AND m.type = 'assistant' AND json_valid(m.data)
+           AND ${inline} AND json_type(m.data, '$.content') = 'array'
+           AND CASE WHEN b.type = 'object' THEN json_extract(b.value, '$.id') = @call END`,
+      );
+      for (const row of rows.iterate({ sid: providerSessionId, call: toolCallId })) {
+        const block = asRecord(parseOpencodeJson(row.data)) as RawContentBlock;
+        if (block.type !== 'tool' || block.id !== toolCallId) continue;
+        const result = toolBlockResult(block, toolCallId, Number.POSITIVE_INFINITY);
+        if (result) return result;
       }
       return null;
     });
@@ -298,7 +311,7 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
   /** Summary metrics in SQL; the exact fields match {@link readSession}. */
   readSummary(dbPath: string, providerSessionId: string): OpencodeSummaryRead {
     return withOpencodeDb(dbPath, this.connection, (db) => {
-      assertSchema(db);
+      const hasParts = assertSchema(db);
       const sessionRow = db
         .prepare(`SELECT ${SESSION_COLUMNS} FROM session_v2 WHERE id = ?`)
         .get(providerSessionId) as SessionV2Row | undefined;
@@ -307,7 +320,7 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
       const shape = db
         .prepare(
           `SELECT COUNT(*) AS messageCount, MIN(seq) AS firstSeq, MAX(seq) AS lastSeq
-           FROM session_message m WHERE m.session_id = ? AND ${RENDERED_ROW_PREDICATE}`,
+           FROM session_message m WHERE m.session_id = ? AND ${renderedRowPredicate(hasParts)}`,
         )
         .get(providerSessionId) as {
         messageCount: number;
@@ -386,18 +399,7 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
           contextWindowCatalog: lastModel
             ? lookupCatalogContextWindow(db, dbPath, lastModel)
             : null,
-          recordedCostUsd: () => {
-            // Summed in JS, in row order, so the total is bit-identical to the full read's.
-            const rows = db
-              .prepare(
-                `SELECT json_extract(data, '$.cost') AS cost FROM session_message
-                 WHERE session_id = ? AND type = 'assistant' AND json_valid(data)
-                   AND json_type(data, '$.cost') IN ('integer', 'real')
-                 ORDER BY seq`,
-              )
-              .all(providerSessionId) as { cost: number }[];
-            return rows.reduce((sum, row) => sum + row.cost, 0);
-          },
+          usage: readOpencodeSteps(db, providerSessionId, 'v2'),
           visibleContextTokens: 0,
           messageCount: shape.messageCount,
           spanMs:
@@ -409,15 +411,17 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
     });
   }
 
-  /** `count` = message rows; `maxUpdated` covers in-place edits of any row of the session. */
+  /** `count` = message and part rows; `maxUpdated` covers in-place edits of any row of the session. */
   getFreshness(dbPath: string, providerSessionId: string): OpencodeFreshness {
     return withOpencodeDb(dbPath, this.connection, (db) => {
-      assertSchema(db);
+      const hasParts = assertSchema(db);
       const row = db
         .prepare(
           `SELECT
-             (SELECT count(*) FROM session_message WHERE session_id = @sid) AS count,
+             (SELECT count(*) FROM session_message WHERE session_id = @sid)
+               ${hasParts ? '+ (SELECT count(*) FROM session_part WHERE session_id = @sid)' : ''} AS count,
              max(
+               ${hasParts ? 'COALESCE((SELECT max(time_updated) FROM session_part WHERE session_id = @sid), 0),' : ''}
                COALESCE((SELECT max(time_updated) FROM session_message WHERE session_id = @sid), 0),
                COALESCE((SELECT time_updated FROM session_v2 WHERE id = @sid), 0)
              ) AS maxUpdated`,
@@ -441,6 +445,7 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
            FROM session_v2 s
            LEFT JOIN project p ON p.id = s.project_id
            WHERE (s.directory = @dir OR p.worktree = @dir)
+             ${opencodeRootFilter(db, 'session_v2')}
              AND abs(s.time_created - @startedAt) <= @window
              AND s.fork_session_id IS NULL
              AND s.id NOT GLOB @imports
@@ -456,7 +461,7 @@ export class OpencodeSqliteV2Reader implements OpencodeTranscriptReader {
   }
 }
 
-function assertSchema(db: Database.Database): void {
+function assertSchema(db: Database.Database): boolean {
   assertOpencodeTables(db, ['session_v2', 'session_message']);
   assertOpencodeColumns(db, 'session_v2', [
     'id',
@@ -465,11 +470,6 @@ function assertSchema(db: Database.Database): void {
     'model',
     'time_created',
     'time_updated',
-    'tokens_input',
-    'tokens_output',
-    'tokens_reasoning',
-    'tokens_cache_read',
-    'tokens_cache_write',
   ]);
   assertOpencodeColumns(db, 'session_message', [
     'id',
@@ -480,6 +480,7 @@ function assertSchema(db: Database.Database): void {
     'time_updated',
     'data',
   ]);
+  return hasOpencodeV2Parts(db);
 }
 
 // ---------------------------------------------------------------------------
@@ -504,17 +505,27 @@ function normalizeOpencodeV2Session(
   const messages: UnifiedMessage[] = [];
   const modelsSet = new Set<string>();
   let sizeBytes = 0;
+  let count = messageRows.length;
   let maxUpdated = sessionRow.time_updated ?? 0;
   let compactionCount = 0;
   let lastAssistantContextTokens = 0;
   let lastModel: OpencodeModelRef | undefined;
-  let recordedCostUsd = 0;
+  const steps: OpencodeStep[] = [];
 
   for (const row of messageRows) {
     sizeBytes += Buffer.byteLength(row.data, 'utf8');
     if (row.time_updated > maxUpdated) maxUpdated = row.time_updated;
 
     const data = asRecord(parseOpencodeJson(row.data)) as RawMessageData;
+    if (row.parts) {
+      const parts = JSON.parse(row.parts) as [number, string][];
+      count += parts.length;
+      data.content = parts.map(([updated, json]) => {
+        sizeBytes += Buffer.byteLength(json);
+        maxUpdated = Math.max(maxUpdated, updated);
+        return parseOpencodeJson(json);
+      });
+    }
     const base = {
       id: row.id,
       parentId: null,
@@ -543,7 +554,12 @@ function normalizeOpencodeV2Session(
         if (modelId && typeof data.model?.providerID === 'string') {
           lastModel = { providerId: data.model.providerID, modelId };
         }
-        recordedCostUsd += recordedCost(data.cost) ?? 0;
+        steps.push({
+          model: modelId,
+          tokens: data.tokens,
+          cost: data.cost,
+          time: row.time_created,
+        });
 
         let usage: TokenUsage | undefined;
         if (isRecord(data.tokens)) {
@@ -614,7 +630,7 @@ function normalizeOpencodeV2Session(
     compactionCount,
     totalContextTokens: lastAssistantContextTokens,
     contextWindowCatalog: lastModel ? (options?.catalogContextWindow?.(lastModel) ?? null) : null,
-    recordedCostUsd: () => recordedCostUsd,
+    usage: extractOpencodeUsage(steps),
     visibleContextTokens,
     messageCount: messages.length,
     spanMs:
@@ -631,7 +647,7 @@ function normalizeOpencodeV2Session(
     metrics,
     isOngoing: false,
   };
-  return { session, sizeBytes, freshness: { count: messageRows.length, maxUpdated } };
+  return { session, sizeBytes, freshness: { count, maxUpdated } };
 }
 
 /** Metrics shared by the full read and the SQL summary, so the exact fields cannot drift. */
@@ -644,18 +660,16 @@ function buildMetrics(args: {
   totalContextTokens: number;
   /** OpenCode's catalog window for the last assistant model, null when it has none. */
   contextWindowCatalog: number | null;
-  /** OpenCode's own cost for the session; read only when pricing.json lacks the model. */
-  recordedCostUsd: () => number;
+  usage: UsageExtract;
   visibleContextTokens: number;
   messageCount: number;
   /** First-to-last rendered message span; null falls back to the session row times. */
   spanMs: number | null;
 }): UnifiedMetrics {
   const { sessionRow: s, pricing, primaryModel } = args;
-  const inputTokens = s.tokens_input ?? 0;
-  const outputTokens = (s.tokens_output ?? 0) + (s.tokens_reasoning ?? 0);
-  const cacheReadTokens = s.tokens_cache_read ?? 0;
-  const cacheCreationTokens = s.tokens_cache_write ?? 0;
+  const { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens } = opencodeTotals(
+    args.usage,
+  );
   return {
     inputTokens,
     outputTokens,
@@ -678,16 +692,14 @@ function buildMetrics(args: {
       primaryModel,
       pricing,
     ),
-    costUsd: resolveCostUsd({
+    costUsd: resolveSessionCostUsd({
       pricing,
       primaryModel,
-      tokens: {
-        input: inputTokens,
-        output: outputTokens,
-        cacheRead: cacheReadTokens,
-        cacheWrite: cacheCreationTokens,
-      },
-      recordedCostUsd: args.recordedCostUsd,
+      usage: args.usage.models,
+      recordedCosts: args.usage.models.map((row) => ({
+        model: row.model,
+        costUsd: row.recordedCostUsd ?? 0,
+      })),
     }),
     primaryModel,
     modelsUsed: args.models.length > 1 ? args.models : undefined,

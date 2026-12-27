@@ -1,4 +1,5 @@
 import type {
+  SshCredentials,
   ProviderAuthEntryItem,
   ImportResult,
   ProviderAuthReleaseView,
@@ -56,6 +57,7 @@ import type {
   StopSharingResult,
 } from './remote-vm-contracts';
 import type {
+  PhonesBeforeReset,
   SharedVmGuardContext,
   SharedVmForceRequest,
   SharedVmNotifyResult,
@@ -96,6 +98,7 @@ export interface RemoteVmApi {
   resetVm(remoteId: string, input: ResetVmRequestBody): Promise<RemoteOperationDto>;
   destroyVm(remoteId: string, input: SharedVmForceRequest): Promise<RemoteOperationDto>;
   readSharedVm(remoteId: string, signal: AbortSignal): Promise<SharedVmGuardContext>;
+  readPhonesBeforeReset(remoteId: string, signal: AbortSignal): Promise<PhonesBeforeReset>;
   notifySharedVm(
     remoteId: string,
     input: { action: 'reset' | 'destroy'; message?: string },
@@ -103,7 +106,10 @@ export interface RemoteVmApi {
   updateLogins(remoteId: string, input: UpdateLoginsRequestBody): Promise<RemoteOperationDto>;
   claimHost(input: ClaimRequestBody): Promise<RemoteOperationDto>;
   retryOperation(operationId: string, input?: RetryOperationRequest): Promise<RemoteOperationDto>;
-  cancelOperation(operationId: string): Promise<RemoteOperationDto>;
+  cancelOperation(
+    operationId: string,
+    input?: { ssh: SshCredentials },
+  ): Promise<RemoteOperationDto>;
   probeAddress(
     address: string,
     options: { checkSsh: boolean; signal?: AbortSignal },

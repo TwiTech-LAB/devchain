@@ -87,7 +87,7 @@ const operatorTools = [
   ),
   tool(
     readTool,
-    'Run a read operation. For each additional part, send only operation, the trailer resultId, and nextOffset as resultOffset. Call devchain_operations_find with no arguments for the operator briefing.',
+    'Run a read operation. For each additional part, send only operation, the trailer resultId, and nextOffset as resultOffset. Call devchain_operations_find with no arguments for the operator briefing. To explore project code, use the operations code.get-tree, code.list-files, code.search and code.read-file.',
     operationReadArgs,
     true,
     false,

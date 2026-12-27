@@ -1,3 +1,5 @@
+import { QuestionAnswerService } from '../hooks/services/question-answer.service';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
 import { randomUUID } from 'node:crypto';
 import { Test } from '@nestjs/testing';
 import { EventEmitterModule } from '@nestjs/event-emitter';
@@ -101,12 +103,18 @@ async function setup(inTrack = false, previous?: QuestionCaller) {
   const launch = jest.fn(async (agentId: string) => ({
     sessionId: sessions.find((s) => s.agentId === agentId)!.id,
   }));
-  const eventLog = { recordPublished: jest.fn() };
+  const eventLog = {
+    recordPublished: jest
+      .fn()
+      .mockResolvedValue({ id: randomUUID(), publishedAt: new Date().toISOString() }),
+  };
   const module = await Test.createTestingModule({
     imports: [EventEmitterModule.forRoot()],
     providers: [
+      QuestionAnswerService,
       QuestionsService,
       QuestionDeliveryService,
+      ProjectChangeJournal,
       PendingAskUserQuestionService,
       HumanPromptStateService,
       EventsService,
@@ -138,6 +146,16 @@ async function setup(inTrack = false, previous?: QuestionCaller) {
   await module.init();
   const pending = module.get(PendingAskUserQuestionService);
   const service = module.get(QuestionsService);
+  const journal = module.get(ProjectChangeJournal);
+  const { generation } = journal.readAfter(projectId, null, 0);
+  const entries = () => journal.readAfter(projectId, generation, 0).entries;
+  const questionEntries = () => entries().filter(({ kind }) => kind === 'question');
+  const steps = () =>
+    questionEntries().map((entry) => [
+      entry.code,
+      ...('reason' in entry ? [entry.reason] : []),
+      entry.counters?.revision,
+    ]);
   const user = (requestId: string) => service.get(projectId, requestId, 'User');
   const native = async () => {
     const entry = pending.set({
@@ -175,6 +193,9 @@ async function setup(inTrack = false, previous?: QuestionCaller) {
     native,
     pending,
     eventLog,
+    entries,
+    questionEntries,
+    steps,
     prompts: module.get(HumanPromptStateService),
   };
 }
@@ -182,6 +203,35 @@ async function setup(inTrack = false, previous?: QuestionCaller) {
 // Service tests keep the real lifetime registry, event listener and delivery guards. The
 // terminal boundary can pause exactly before a write, without racing a real provider.
 describe('QuestionsService', () => {
+  // The registry and actual action records exercise the bounded web read across run lifetimes.
+  it('limits receipts to the most recent ten web answers in the current session scope', async () => {
+    const { service, caller, projectId, session, terminals } = await setup();
+    const clock = jest.spyOn(Date, 'now');
+    try {
+      for (let index = 0; index < 11; index++) {
+        clock.mockReturnValue(1700000000000 + index);
+        const q = await service.ask(caller, { ...ask, requestKey: String(index) });
+        const grant = await service.act(projectId, q.requestId, 'Web', {
+          ...target(q),
+          action: 'delegate',
+        });
+        await service.act(projectId, q.requestId, 'Operator', answer(grant));
+      }
+      const result = await service.list(projectId, 'Web', session.id);
+      expect(result.items).toEqual([]);
+      expect(result.operatorAnswers?.map((q) => q.operatorAnswer?.at)).toEqual(
+        Array.from({ length: 10 }, (_, i) => 1700000000010 - i),
+      );
+      expect(await service.list(projectId, 'Web', randomUUID())).toEqual({ items: [] });
+      expect(await service.list(projectId, 'User')).toEqual({ items: [] });
+      expect(await service.list(projectId, 'Operator')).toEqual({ items: [] });
+      terminals.dispose(session.id);
+      expect(await service.list(projectId, 'Web')).toEqual({ items: [] });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('keeps the first human read out of requester and Operator views and decision state', async () => {
     const { service, caller, projectId, user, deliver, gate, track } = await setup(true);
     const q = await service.ask(caller, ask);
@@ -290,9 +340,9 @@ describe('QuestionsService', () => {
       notice: 'sending',
       result: { responder: 'Operator', choiceId: 'one', text: 'Retry', actionKey: input.actionKey },
     });
-    expect((await action('Operator', input)).notice).toBe('sending');
+    expect(await action('Operator', input)).toEqual(status);
     finish.resolve({ confirmed: true });
-    expect((await winner).notice).toBe('sent');
+    expect(await winner).toMatchObject({ notice: 'sent', revision: delegated.revision + 1 });
     await loser;
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(deliver.mock.calls[0][1]).toContain(q.requestId);
@@ -562,6 +612,120 @@ describe('QuestionsService', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
+  it('journals each decision with its revision and run, and no question or answer text', async () => {
+    const { service, caller, projectId, native, entries, questionEntries, steps } =
+      await setup(true);
+    await native();
+    const q = await service.ask(caller, ask);
+    await service.ask(caller, ask);
+    const act = (input: Parameters<typeof service.act>[3]) =>
+      service.act(projectId, q.requestId, 'User', input);
+    const delegated = await act({ ...target(q), action: 'delegate' });
+    const revoked = await act({ ...target(delegated), action: 'revoke' });
+    expect(steps()).toEqual([
+      ['opened', 1],
+      ['delegated', 2],
+      ['revoked', 3],
+    ]);
+    const { runId, revision, actionKey } = target(revoked);
+    const input = { runId, revision, actionKey, action: 'withdraw' as const };
+    await service.resolve(caller, q.requestId, input);
+    await service.resolve(caller, q.requestId, input);
+    expect(steps().slice(3)).toEqual([['withdrawn', 4]]);
+    const second = await service.ask(caller, { ...ask, requestKey: 'two' });
+    await service.act(projectId, second.requestId, 'User', {
+      ...target(second),
+      action: 'answer',
+      text: 'Private answer',
+    });
+    expect(steps().slice(4)).toEqual([
+      ['opened', 1],
+      ['answered', 2],
+      // The pending native question blocks the notice.
+      ['delivery', 'failed', 2],
+    ]);
+    const { agentId, sessionId, trackId } = caller;
+    for (const entry of questionEntries()) {
+      expect(entry).toMatchObject({
+        trackId,
+        related: { agentId, sessionId, runId },
+      });
+    }
+    expect(JSON.stringify(entries())).not.toMatch(/Which checks|Retry|Private answer|Native/);
+  });
+
+  it('journals a notice outcome against the answer after its terminal is gone', async () => {
+    const { service, caller, projectId, terminals, session, deliver, steps } = await setup();
+    const settled = await service.ask(caller, { ...ask, requestKey: 'settled' });
+    await service.act(projectId, settled.requestId, 'User', answer(settled));
+    const before = steps().length;
+    const q = await service.ask(caller, ask);
+    const started = deferred<void>();
+    const finish = deferred<{ confirmed: boolean }>();
+    deliver.mockImplementationOnce(async (_pane, _text, options) => {
+      options.firstMutationGuard?.();
+      started.resolve();
+      return finish.promise;
+    });
+    const answering = expect(
+      service.act(projectId, q.requestId, 'User', answer(q)),
+    ).rejects.toThrow(ConflictError);
+    await started.promise;
+    terminals.dispose(session.id);
+    finish.resolve({ confirmed: true });
+    await answering;
+    expect(steps().slice(before)).toEqual([
+      ['opened', 1],
+      ['answered', 2],
+      ['gone', 2],
+      ['delivery', 'sent', 2],
+    ]);
+  });
+
+  it('journals a resolution during an escalation and a retried notice with their own revisions', async () => {
+    const { service, caller, projectId, deliver, steps } = await setup();
+    const q = await service.ask(caller, ask);
+    const started = deferred<void>();
+    const finish = deferred<{ confirmed: boolean }>();
+    deliver.mockImplementationOnce(async (_pane, _text, options) => {
+      options.firstMutationGuard?.();
+      started.resolve();
+      return finish.promise;
+    });
+    const forward = service.act(projectId, q.requestId, 'User', {
+      ...target(q),
+      action: 'escalate',
+    });
+    await started.promise;
+    await service.resolve(caller, q.requestId, {
+      action: 'resolve',
+      actionKey: randomUUID(),
+      revision: 2,
+      runId: q.runId,
+    });
+    finish.resolve({ confirmed: false });
+    await forward;
+    expect(steps()).toEqual([
+      ['opened', 1],
+      ['escalated', 2],
+      ['resolved', 3],
+      ['delivery', 'uncertain', 2],
+    ]);
+
+    const second = await service.ask(caller, { ...ask, requestKey: 'two' });
+    deliver.mockRejectedValueOnce(new Error('No input'));
+    const failed = await service.act(projectId, second.requestId, 'User', answer(second));
+    await service.act(projectId, second.requestId, 'User', {
+      ...target(failed),
+      action: 'retryNotice',
+    });
+    expect(steps().slice(5)).toEqual([
+      ['answered', 2],
+      ['delivery', 'failed', 2],
+      ['delivery', 'sent', 3],
+    ]);
+  });
+
   it('avoids submitting a human draft', async () => {
     const { service, caller, projectId, prompts, session, deliver } = await setup();
     const q = await service.ask(caller, ask);
@@ -593,15 +757,15 @@ describe('QuestionsService', () => {
       ).rejects.toThrow(ForbiddenError);
       expect(eventLog.recordPublished).not.toHaveBeenCalled();
       jest.advanceTimersByTime(1);
-      expect(() => service.markRead(picker, { agentId: caller.agentId })).toThrow(ConflictError);
-      expect((await service.get(projectId, picker.requestId, 'User')).readAt).toBeNull();
+      expect(service.markRead(picker, { agentId: caller.agentId })).toEqual({ readAt: Date.now() });
+      expect((await service.get(projectId, picker.requestId, 'User')).readAt).toBe(Date.now());
       expect(service.markRead(picker, 'web')).toEqual({ readAt: Date.now() });
       expect((await service.get(projectId, picker.requestId, 'User')).text).toBe(
         'Answer in terminal',
       );
       expect((await service.act(projectId, q.requestId, 'User', answer(q))).notice).toBe('failed');
-      expect(deliver).not.toHaveBeenCalled();
-      pending.clearByToolUseId(caller.sessionId, ask.requestKey);
+      await expect(deliver.mock.results[0].value).rejects.toThrow('refused');
+      pending.clearByToolUseId(caller.sessionId, ask.requestKey, 'answered');
       expect(() => service.markRead(picker, 'web')).toThrow(ConflictError);
       await native();
       expect(pending.hasPendingQuestion(caller.sessionId)).toBe(false);

@@ -1,5 +1,10 @@
+import type { FastifyReply } from 'fastify';
+import {
+  QuestionAnswerHookSchema,
+  type QuestionAnswerResponse,
+} from '../dtos/ask-user-question.dto';
 import { ApiExcluded } from '../../../common/http/api-contract';
-import { Controller, Post, Body, BadRequestException } from '@nestjs/common';
+import { Controller, Post, Body, Res, BadRequestException } from '@nestjs/common';
 import { HooksService } from '../services/hooks.service';
 import { HookEventSchema, type HookEventResponse } from '../dtos/hook-event.dto';
 import { createLogger } from '../../../common/logging/logger';
@@ -10,6 +15,24 @@ const logger = createLogger('HooksController');
 @Controller('api/hooks')
 export class HooksController {
   constructor(private readonly hooksService: HooksService) {}
+
+  @Post('question-answer')
+  async questionAnswer(
+    @Body() body: unknown,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ): Promise<QuestionAnswerResponse> {
+    const parsed = QuestionAnswerHookSchema.safeParse(body);
+    if (!parsed.success || reply.raw.destroyed) return {};
+    // The request closes when its body is consumed, even while curl is still waiting.
+    const stop = new AbortController();
+    const close = () => stop.abort();
+    reply.raw.once('close', close);
+    try {
+      return await this.hooksService.waitForAnswer(parsed.data, stop.signal);
+    } finally {
+      reply.raw.off('close', close);
+    }
+  }
 
   /**
    * POST /api/hooks/events

@@ -2,6 +2,11 @@ import type { GuestsService } from '../../../guests/services/guests.service';
 import type { SessionsService } from '../../../sessions/services/sessions.service';
 import type { StorageService } from '../../../storage/interfaces/storage.interface';
 import type { TerminalIOService } from '../../../terminal/services/terminal-io/terminal-io.service';
+import { checkSession } from '../../../terminal/services/terminal-io/lifecycle';
+import {
+  FakeProcessExecutor,
+  UNCLEAR_TMUX_REPLIES,
+} from '../../../terminal/services/process-executor/fake-process-executor';
 import { SessionContextResolver } from './session-context-resolver';
 import { createMockAgent } from '../../../../../test/factories';
 import {
@@ -197,35 +202,44 @@ describe('SessionContextResolver', () => {
     });
   });
 
-  it('resolves a live guest by prefix when no active session matches', async () => {
-    const storage = createStorage();
-    storage.getGuestsByIdPrefix.mockResolvedValue([
-      {
-        id: 'guest000-0000-0000-0000-000000000001',
-        name: 'Guest',
-        description: null,
-        projectId: PROJECT_ID,
-        tmuxSessionId: 'guest-tmux',
-        lastSeenAt: '2024-01-01T00:00:00Z',
-        createdAt: '2024-01-01T00:00:00Z',
-        updatedAt: '2024-01-01T00:00:00Z',
-      },
-    ]);
-    const terminal = {
-      sessionExists: jest.fn().mockResolvedValue(true),
-    } as unknown as TerminalIOService;
-    const resolver = new SessionContextResolver(
-      storage,
-      createSessions([]),
-      {} as GuestsService,
-      terminal,
-    );
+  it.each([['success', { type: 'success' as const }], ...UNCLEAR_TMUX_REPLIES])(
+    'resolves a guest by prefix only on proof that its terminal lives (%s)',
+    async (_name, reply) => {
+      const storage = createStorage();
+      storage.getGuestsByIdPrefix.mockResolvedValue([
+        {
+          id: 'guest000-0000-0000-0000-000000000001',
+          name: 'Guest',
+          description: null,
+          projectId: PROJECT_ID,
+          tmuxSessionId: 'guest-tmux',
+          lastSeenAt: '2024-01-01T00:00:00Z',
+          createdAt: '2024-01-01T00:00:00Z',
+          updatedAt: '2024-01-01T00:00:00Z',
+        },
+      ]);
+      const executor = new FakeProcessExecutor();
+      executor.setDefaultResponse(reply);
+      const terminal = {
+        checkSession: jest.fn((target) => checkSession(executor, target)),
+      } as unknown as TerminalIOService;
+      const resolver = new SessionContextResolver(
+        storage,
+        createSessions([]),
+        {} as GuestsService,
+        terminal,
+      );
 
-    await expect(resolver.resolve('guest000')).resolves.toMatchObject({
-      success: true,
-      data: { type: 'guest', guest: { name: 'Guest' }, project: { id: PROJECT_ID } },
-    });
-  });
+      await expect(resolver.resolve('guest000')).resolves.toMatchObject(
+        reply.type === 'success'
+          ? {
+              success: true,
+              data: { type: 'guest', guest: { name: 'Guest' }, project: { id: PROJECT_ID } },
+            }
+          : { success: false, error: { code: 'SESSION_NOT_FOUND' } },
+      );
+    },
+  );
 
   it('maps active-session lookup failures to SESSION_RESOLUTION_FAILED', async () => {
     const sessions = {

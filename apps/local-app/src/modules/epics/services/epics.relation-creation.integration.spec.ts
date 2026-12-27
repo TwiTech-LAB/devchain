@@ -1,3 +1,5 @@
+import { createTrackInput } from '../../../../test/factories/track';
+import type { EpicRelationInputOperation } from './epics.service';
 import {
   createTestDatabase,
   observeIndependentWriteOnEpicInsert,
@@ -212,6 +214,209 @@ describe('EpicsService atomic relation creation', () => {
     }
     throw new Error('Expected the composite create to fail');
   }
+
+  // SQLite exercises the actual route direction, versioned writes and event rollback together.
+  describe('epic kinds and remediation sources', () => {
+    const related = (relatedEpicId: string) => ({ relatedEpicId, relation: 'related' as const });
+    const human = { trustedLocalHuman: true } as const;
+    const context = () => ({
+      actor: { type: 'agent' as const, id: actor.id },
+      sessionId: 'session',
+    });
+
+    async function phase() {
+      return storage.createEpicForProject(project.id, { title: 'Delivery', kind: 'phase' });
+    }
+
+    async function remediate(id: string) {
+      return service.createEpicForProject(project.id, {
+        title: 'Fix',
+        kind: 'remediation',
+        relation: related(id),
+      });
+    }
+
+    it.each([false, true])(
+      'routes to the original root when addressing a child is %s',
+      async (child) => {
+        const root = await phase();
+        const source = child
+          ? await storage.createEpicForProject(project.id, { title: 'Task', parentId: root.id })
+          : root;
+        const data = { idempotencyKey: 'synthetic' };
+        const created = await service.createEpicForProject(
+          project.id,
+          {
+            title: 'Fix',
+            kind: 'remediation',
+            relation: related(source.id.slice(0, 12)),
+            data,
+          },
+          context(),
+        );
+        const fields = {
+          kind: 'remediation',
+          remediatesEpicId: root.id,
+          remediatesTaskId: child ? source.id : null,
+        };
+        expect(await storage.getEpic(created.id)).toMatchObject({ ...fields, data });
+        expect(await storage.listEpicRelations(created.id)).toMatchObject({
+          total: 1,
+          items: [{ epicId: root.id, type: 'related' }],
+        });
+        expect(emitted).toHaveBeenCalledWith(
+          expect.objectContaining({
+            name: 'epic.created',
+            payload: expect.objectContaining({
+              ...fields,
+              actor: { ...context().actor, sessionId: 'session' },
+            }),
+          }),
+        );
+      },
+    );
+
+    it('persists import data on the plain create path', async () => {
+      jest.mocked(events.prepareCommitted).mockRestore();
+      const data = { idempotencyKey: 'import' };
+      const created = await service.createEpicForProject(project.id, { title: 'Import', data });
+      expect((await storage.getEpic(created.id)).data).toEqual(data);
+    });
+
+    it.each([
+      ['missing', ValidationError, null],
+      ['two', ValidationError, null],
+      ['backlog', ValidationError, 'REMEDIATION_SOURCE_NOT_DELIVERY'],
+      ['deleted original', ValidationError, 'REMEDIATION_SOURCE_UNAVAILABLE'],
+      ['track', IndexedRelationError, null],
+      ['project', IndexedRelationError, null],
+      ['duplicate root', IndexedRelationError, null],
+      ['child', ValidationError, null],
+      ['guest', IndexedRelationError, null],
+    ] as const)('leaves no writes for %s', async (reason, errorType, code) => {
+      const root = await phase();
+      let source = root;
+      if (reason === 'backlog')
+        source = await storage.createEpicForProject(project.id, {
+          title: 'Queue',
+          kind: 'backlog',
+        });
+      if (reason === 'deleted original') {
+        source = await remediate(root.id);
+        await storage.deleteEpic(root.id);
+      }
+      if (reason === 'track')
+        source = await storage.createEpicForProject(project.id, {
+          title: 'Track',
+          kind: 'phase',
+          trackId: (await storage.createTrack(createTrackInput(project.id))).id,
+        });
+      if (reason === 'project')
+        source = await storage.createEpicForProject((await createProject('Other')).id, {
+          title: 'Other',
+          kind: 'phase',
+        });
+      if (reason === 'duplicate root')
+        source = await storage.createEpicForProject(project.id, {
+          title: 'Child',
+          parentId: root.id,
+        });
+      const relations: EpicRelationInputOperation[] =
+        reason === 'missing' ? [] : [related(source.id)];
+      if (reason === 'two') relations.push(related(target.id));
+      if (reason === 'duplicate root')
+        relations.push({ relatedEpicId: root.id, relation: 'blocks' });
+      const before = persistedCounts();
+      emitted.mockClear();
+      const result = service.createEpicForProject(
+        project.id,
+        {
+          title: 'Invalid',
+          tags: ['rollback'],
+          kind: reason === 'child' ? 'general' : 'remediation',
+          parentId: reason === 'child' ? target.id : null,
+          relations,
+        },
+        reason === 'guest' ? { actor: { type: 'guest', id: 'guest' } } : undefined,
+      );
+      await expect(result).rejects.toBeInstanceOf(errorType);
+      if (code) await expect(result).rejects.toMatchObject({ details: { code } });
+      if (reason === 'guest')
+        await expect(result).rejects.toMatchObject({ cause: expect.any(ForbiddenError) });
+      if (reason === 'duplicate root')
+        await expect(result).rejects.toMatchObject({ cause: expect.any(ValidationError) });
+      if (reason === 'track' || reason === 'project')
+        await expect(result).rejects.toMatchObject({
+          relationIndex: 0,
+          cause: expect.any(NotFoundError),
+        });
+      expect(persistedCounts()).toEqual(before);
+      expect(emitted).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['classify', null, { kind: 'phase' }, 'phase'],
+      ['to remediation', null, { kind: 'remediation' }, 'invalid'],
+      ['from remediation', 'remediation', { kind: 'general' }, 'invalid'],
+      ['both', null, { kind: 'general', parentId: 'parent' }, 'invalid'],
+      ['promote', null, { kind: 'backlog', parentId: null }, 'backlog'],
+      ['demote', 'general', { parentId: 'parent' }, null],
+      ['demote remediation', 'remediation', { parentId: 'parent' }, 'invalid'],
+    ] as const)('%s in a single versioned edit', async (name, kind, patch, expected) => {
+      const current =
+        kind === 'remediation'
+          ? await remediate((await phase()).id)
+          : await storage.createEpicForProject(project.id, {
+              title: 'Editable',
+              kind: kind ?? undefined,
+              parentId: name === 'promote' ? target.id : null,
+            });
+      const update = service.updateEpic(
+        current.id,
+        { ...patch, ...('parentId' in patch && patch.parentId && { parentId: target.id }) },
+        current.version,
+        context(),
+      );
+      if (expected === 'invalid') {
+        await expect(update).rejects.toBeInstanceOf(ValidationError);
+        expect(await storage.getEpic(current.id)).toEqual(current);
+        return;
+      }
+      expect(await update).toMatchObject({
+        kind: expected,
+        version: current.version + 1,
+        parentId: name === 'demote' ? target.id : null,
+      });
+      expect(emitted.mock.calls.at(-1)?.[0]).toMatchObject({
+        name: 'epic.updated',
+        payload: {
+          actor: { sessionId: 'session' },
+          changes: { kind: { previous: kind, current: expected } },
+        },
+      });
+    });
+
+    it('keeps the original source through route changes and deletion', async () => {
+      const root = await phase();
+      const fix = await remediate(root.id);
+      const states = () => storage.getRemediationStates([fix.id, target.id]);
+      expect(await states()).toEqual(new Map([[fix.id, 'linked']]));
+      await storage.deleteEpicRelation(fix.id, root.id, human);
+      expect((await states()).get(fix.id)).toBe('detached');
+      await storage.setEpicRelation(
+        { epicId: fix.id, relatedEpicId: target.id, type: 'related' },
+        human,
+      );
+      expect((await states()).get(fix.id)).toBe('retargeted');
+      await service.deleteEpic(root.id, context());
+      expect(emitted.mock.calls.at(-1)?.[0]).toMatchObject({
+        name: 'epic.deleted',
+        payload: { actor: { sessionId: 'session' } },
+      });
+      expect((await states()).get(fix.id)).toBe('source_deleted');
+      expect((await storage.getEpic(fix.id)).remediatesEpicId).toBe(root.id);
+    });
+  });
 
   it('requires a synchronous before-event hook', () => {
     type Hook = NonNullable<Parameters<TransactionalStorage['createEpicInTransaction']>[2]>;

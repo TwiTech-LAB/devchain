@@ -5,6 +5,7 @@ import { useRemoteVmApi } from '@/ui/pages/cloud/lib/remote-vm-api-context';
 import {
   REMOTES_LIST_QUERY_KEY,
   REMOTE_BINDINGS_QUERY_KEY,
+  providerAuthKeys,
   remoteOperationsKeys,
 } from '@/ui/pages/cloud/lib/remote-vm-query-keys';
 import type { WsEnvelope } from '@/ui/lib/socket';
@@ -57,7 +58,7 @@ function scrubSshCredentials(credentials: SshCredentials): SshCredentials {
 function scrubOperationCredentials(input: OperationAction): void {
   if (input.action === 'installHost') {
     input.body.ssh = scrubSshCredentials(input.body.ssh);
-  } else if (input.action === 'retry' && input.ssh) {
+  } else if ((input.action === 'retry' || input.action === 'cancel') && input.ssh) {
     input.ssh = scrubSshCredentials(input.ssh);
   }
 }
@@ -111,6 +112,10 @@ export function useRemoteOperations() {
         if (previous?.state !== payload.state) {
           void client.invalidateQueries({ queryKey: REMOTE_BINDINGS_QUERY_KEY });
           void client.invalidateQueries({ queryKey: REMOTES_LIST_QUERY_KEY });
+          // Only the operation knows that it stored a login of the VM as a new entry or deleted it.
+          if (payload.details.savedLogins) {
+            void client.invalidateQueries({ queryKey: providerAuthKeys.all });
+          }
           // A finished Connect or Disconnect records its cleanup error only in
           // the project's newest-operation query.
           if (payload.projectId) {
@@ -172,8 +177,11 @@ export function useRemoteOperations() {
             scrubOperationCredentials(input);
             return api.retryOperation(input.operationId, body);
           }
-          case 'cancel':
-            return api.cancelOperation(input.operationId);
+          case 'cancel': {
+            const body = input.ssh ? { ssh: { ...input.ssh } } : undefined;
+            scrubOperationCredentials(input);
+            return api.cancelOperation(input.operationId, body);
+          }
           case 'attach':
             return api.attachProject(input.remoteId, {
               projectId: input.projectId,
@@ -203,6 +211,10 @@ export function useRemoteOperations() {
         void client.invalidateQueries({ queryKey: REMOTES_LIST_QUERY_KEY });
       },
       // No toast here: each caller shows the error where the request started.
+      onError: (_error, input) => {
+        // A refused Cancel means the operation moved past what the screen shows.
+        if (input.action === 'cancel') refresh();
+      },
       onSettled: (_operation, _error, variables) => scrubOperationCredentials(variables),
     },
     client,

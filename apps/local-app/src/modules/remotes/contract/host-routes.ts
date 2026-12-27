@@ -46,6 +46,7 @@ import {
   ReplicaProviderSettingsRowSchema,
   type ProjectReplicaV1,
 } from '@devchain/shared';
+import { HomePhoneListSchema, VmPhonesSchema } from '../../e2ee/services/home-phone-list';
 import { DockerRuntimeSchema } from '../../core/controllers/docker-runtime';
 import {
   SCAN_TIMEOUT_MS,
@@ -126,6 +127,7 @@ export const HostRuntimeSchema = z
     bootId: z.string().optional(),
     docker: DockerRuntimeSchema.optional(),
     version: z.string().nullable().optional(),
+    operatorRoutineAnswers: z.object({ v: z.number() }).optional(),
     /** Absent on older builds and bootstraps. */
     homePath: z.string().nullable().optional(),
     uid: z.number().nullable().optional(),
@@ -934,6 +936,21 @@ export const hostRoutes = {
     body: HostIntegrationsPushSchema,
     timeoutMs: CONTROL_TIMEOUT_MS,
     statuses: { 200: HostIntegrationsPutResultSchema },
+  },
+  /** The phones of the VM, and which list of this Home it holds. An older VM answers 404. */
+  getPhones: {
+    method: 'GET',
+    path: ({ homeId }: { homeId: string }) => `/api/host/phones?${new URLSearchParams({ homeId })}`,
+    timeoutMs: SETTINGS_TIMEOUT_MS,
+    statuses: { 200: VmPhonesSchema },
+  },
+  /** 409 with `PHONE_LIST_REVISION`: the VM holds this revision or a later one of this Home. */
+  putPhones: {
+    method: 'PUT',
+    path: fixed('/api/host/phones'),
+    body: HomePhoneListSchema,
+    timeoutMs: SETTINGS_TIMEOUT_MS,
+    statuses: { 200: z.object({ revision: z.number() }) },
   },
   /**
    * Metadata only: never carries a value. The VM lists its store's requests, which are

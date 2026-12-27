@@ -8,6 +8,7 @@ import {
   errorAnswer,
   errorText,
   forwardNotification,
+  immediateRead,
   LEGACY_PROTOCOL_VERSIONS,
   MODERN_PROTOCOL_VERSIONS,
   parseMessage,
@@ -29,6 +30,8 @@ const MAX_CONNECTIONS = 32;
 const HEADERS_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const KEEP_ALIVE_TIMEOUT_MS = 5_000;
+// Held reads stay below OPERATOR_INFLIGHT_CAP, so that commands still find a free place.
+const MAX_OPEN_WAITS = 3;
 
 const HEADER_MISMATCH = -32020;
 const UNSUPPORTED_PROTOCOL_VERSION = -32022;
@@ -358,6 +361,7 @@ export async function serveHttp(
   const client = new SealedClient(profile, { frameLimitBytes: SEALED_FRAME_LIMIT_BYTES });
   const lifetime = new AbortController();
   let active = 0;
+  let openWaits = 0;
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const refused = admit(request, port, token);
@@ -409,15 +413,23 @@ export async function serveHttp(
         await forwardNotification(client, message, headers, lifetime.signal);
         return;
       }
-      const result = await dispatch(
-        client,
-        profile,
-        { ...message, id: message.id },
-        headers,
-        signal,
-        { negotiateOffline: true },
-      );
-      send(response, result.status, result.answer);
+      const immediate = immediateRead(message);
+      const holdsWait = immediate !== undefined && openWaits < MAX_OPEN_WAITS;
+      const forwarded = holdsWait ? message : (immediate ?? message);
+      if (holdsWait) openWaits += 1;
+      try {
+        const result = await dispatch(
+          client,
+          profile,
+          { ...forwarded, id: message.id },
+          headers,
+          signal,
+          { negotiateOffline: true },
+        );
+        send(response, result.status, result.answer);
+      } finally {
+        if (holdsWait) openWaits -= 1;
+      }
     } catch (error) {
       if (!signal.aborted) {
         send(response, 500, errorAnswer(null, -32000, errorText(error)));

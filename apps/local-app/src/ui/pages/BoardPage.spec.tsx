@@ -11,7 +11,8 @@ import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/reac
 import { RuntimeProvider } from '@/ui/hooks/useRuntime';
 import { fetchSubEpics } from './board/lib/board-api';
 import { readBoardMembership, recordBoardTransfer } from '@/ui/lib/board-membership';
-import { boardCacheKeys } from '@/ui/lib/board-cache';
+import { boardCacheKeys, refreshBoardCache } from '@/ui/lib/board-cache';
+import { ToastHost } from '@/ui/components/shared/ToastHost';
 import { tracksQueryKeys } from '@/ui/lib/tracks';
 import { emptyTrackActions } from '@/ui/components/chat/ChatSidebar.test-helpers';
 import { ChatTrackPicker } from '@/ui/components/chat/ChatTrackPicker';
@@ -268,6 +269,9 @@ describe('BoardPage.url-filters', () => {
     let children: Epic[];
     let createCalls: unknown[];
     let deletedPaths: string[];
+    let expectedParents: (string | null)[];
+    let childReads: string[];
+    let failChildren: boolean;
     let bulkCalls: unknown[];
     let extraStatus: boolean;
     let trackDelay: Promise<void> | undefined;
@@ -279,6 +283,8 @@ describe('BoardPage.url-filters', () => {
     let updates: Partial<Epic>[];
     let saved: Map<string, Epic>;
     let projectRows: Epic[] | undefined;
+    let failCounts: boolean;
+    let archivedCount: number;
     let listDelay: Promise<void> | undefined;
     let otherProjectRows: Epic[] | null;
     const conflict = () =>
@@ -292,6 +298,9 @@ describe('BoardPage.url-filters', () => {
       children = [];
       createCalls = [];
       deletedPaths = [];
+      expectedParents = [];
+      childReads = [];
+      failChildren = false;
       bulkCalls = [];
       extraStatus = false;
       trackDelay = undefined;
@@ -303,6 +312,8 @@ describe('BoardPage.url-filters', () => {
       updates = [];
       saved = new Map();
       projectRows = undefined;
+      failCounts = false;
+      archivedCount = 0;
       listDelay = undefined;
       otherProjectRows = null;
       global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -338,17 +349,26 @@ describe('BoardPage.url-filters', () => {
           }
           await listDelay;
           if (failList) return { ok: false, status: 503 } as Response;
-          if (searchParams.has('parentId'))
-            return json({ items: children, total: children.length });
+          if (searchParams.has('parentId')) {
+            const parentId = searchParams.get('parentId')!;
+            childReads.push(parentId);
+            if (failChildren) return { ok: false, status: 503 } as Response;
+            const items = children.filter((row) => row.parentId === parentId);
+            return json({ items, total: items.length });
+          }
           if (otherProjectRows && searchParams.get('projectId') === 'project-2') {
             return json({ items: otherProjectRows });
           }
-          return json({
-            items: projectRows ?? (projectTracks.length ? [root, trackRoot] : [root]),
-          });
+          const rows = projectRows ?? (projectTracks.length ? [root, trackRoot] : [root]);
+          const parentOnly = searchParams.get('parentOnly') === 'true';
+          return json({ items: rows.filter((row) => !parentOnly || !row.parentId) });
         }
         if (pathname.endsWith('/sub-epics/counts/batch'))
-          return json({ items: [{ parentId: root.id, counts: { s1: children.length } }] });
+          return failCounts
+            ? ({ ok: false, status: 503 } as Response)
+            : json({
+                items: [{ parentId: root.id, counts: { s1: children.length }, archivedCount }],
+              });
         if (pathname === '/api/epics/bulk-update') {
           bulkCalls.push(JSON.parse(String(init?.body)));
           if (failWrites) return conflict();
@@ -357,6 +377,7 @@ describe('BoardPage.url-filters', () => {
         if (pathname.startsWith('/api/epics/')) {
           if (init?.method === 'DELETE') {
             deletedPaths.push(pathname);
+            expectedParents.push(searchParams.get('expectedParentId'));
             await deleteDelay;
             return failWrites ? conflict() : json({});
           }
@@ -1236,6 +1257,107 @@ describe('BoardPage.url-filters', () => {
       fireEvent.change(screen.getByLabelText('Title *'), { target: { value: 'Draft title' } });
       return screen.getByRole('button', { name: 'Create' });
     }
+
+    // The full Board controller determines the destination and constructs the REST payload.
+    it.each(['Phase', 'Backlog', 'General', null])('creates a root with type %s', async (label) => {
+      renderBoard('?tr=main');
+      const create = await startDraft();
+      if (label) {
+        fireEvent.click(screen.getByRole('combobox', { name: 'Type' }));
+        fireEvent.click(await screen.findByRole('option', { name: label }));
+      }
+      fireEvent.click(create);
+      await waitFor(() => expect(createCalls).toHaveLength(1));
+      if (label) expect(createCalls[0]).toMatchObject({ kind: label.toLowerCase() });
+      else expect(createCalls[0]).not.toHaveProperty('kind');
+      expect(createCalls[0]).not.toHaveProperty('relation');
+    });
+
+    it('clears a stale source without restoring it or losing the Board draft on refresh', async () => {
+      projectRows = [{ ...root, kind: 'phase' }];
+      renderBoard('?tr=main');
+      const create = await startDraft();
+      fireEvent.click(screen.getByRole('combobox', { name: 'Type' }));
+      fireEvent.click(await screen.findByRole('option', { name: 'Remediation' }));
+      const picker = screen.getByRole('combobox', { name: 'Original phase (required)' });
+      fireEvent.click(picker);
+      fireEvent.click(await screen.findByRole('option', { name: root.title }));
+      expect(create).toBeEnabled();
+      const refresh = (kind: 'phase' | 'backlog') => {
+        projectRows = [{ ...root, kind }];
+        act(() =>
+          handlers.message.forEach((handler) =>
+            handler({
+              topic: `project/${projectId}/epics`,
+              type: 'updated',
+              payload: { epicId: root.id, parentId: null },
+            }),
+          ),
+        );
+      };
+      refresh('backlog');
+      await waitFor(() => expect(create).toBeDisabled());
+      expect(screen.getByLabelText('Title *')).toHaveValue('Draft title');
+      refresh('phase');
+      fireEvent.click(picker);
+      await screen.findByRole('option', { name: root.title });
+      fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+      expect(create).toBeDisabled();
+      expect(picker).toHaveTextContent('Choose a phase or general epic');
+    });
+
+    it('requires an eligible Main source in All tracks and keeps refused drafts for retry', async () => {
+      projectRows = [
+        { ...root, kind: 'phase' },
+        { ...trackRoot, kind: 'phase' },
+        { ...root, id: 'unknown', title: 'Untyped' },
+        { ...root, id: 'queue', title: 'Queue', kind: 'backlog' },
+        { ...root, id: 'other-fix', title: 'Other fix', kind: 'remediation' },
+        { ...root, id: 'child', title: 'Subtask', parentId: root.id },
+      ];
+      failWrites = true;
+      renderBoard('?tr=all');
+      const create = await startDraft();
+      fireEvent.click(screen.getByRole('combobox', { name: 'Type' }));
+      fireEvent.click(await screen.findByRole('option', { name: 'Remediation' }));
+      expect(create).toBeDisabled();
+      const picker = screen.getByRole('combobox', { name: 'Original phase (required)' });
+      fireEvent.click(picker);
+      expect(
+        await screen.findByRole('option', { name: /Untyped.*Set its type first/ }),
+      ).toHaveAttribute('aria-disabled', 'true');
+      expect(
+        screen.queryByRole('option', { name: /Track epic|Queue|Other fix|Subtask/ }),
+      ).toBeNull();
+      fireEvent.click(screen.getByRole('option', { name: root.title }));
+      fireEvent.click(create);
+      expect(await screen.findByRole('alert')).toHaveTextContent('Conflict');
+      expect(createCalls[0]).toMatchObject({
+        kind: 'remediation',
+        relation: { relatedEpicId: root.id, relation: 'related' },
+      });
+      expect(createCalls[0]).not.toHaveProperty('trackId');
+      expect(screen.getByLabelText('Title *')).toHaveValue('Draft title');
+      expect(picker).toHaveTextContent(root.title);
+      expect(create).toBeEnabled();
+
+      act(() => navigate('/board?tr=track-1'));
+      fireEvent.click(await screen.findByRole('button', { name: 'Create in Feature Work' }));
+      expect(picker).not.toHaveTextContent(root.title);
+      expect(create).toBeDisabled();
+      fireEvent.click(picker);
+      fireEvent.click(await screen.findByRole('option', { name: trackRoot.title }));
+      failWrites = false;
+      fireEvent.click(create);
+      await waitFor(() =>
+        expect(createCalls[1]).toMatchObject({
+          trackId,
+          kind: 'remediation',
+          relation: { relatedEpicId: trackRoot.id, relation: 'related' },
+        }),
+      );
+    });
 
     // Exercise the dialog and mutation observer together across two draft lifetimes.
     it.each([true, false])(
@@ -2248,7 +2370,143 @@ describe('BoardPage.url-filters', () => {
       await waitFor(() => expect(createCalls[0]).toHaveProperty('parentId', parentId));
     });
 
+    describe('a selected sub-epic of a collapsed row', () => {
+      const child = { ...root, id: 'child', title: 'Child', parentId: root.id };
+      const next = { ...root, id: 'next-root', title: 'Next epic' };
+      const childBox = () => screen.queryByRole('checkbox', { name: 'Select Child' });
+      const press = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+
+      async function selectAndCollapse() {
+        children = [child];
+        projectRows = [root, next];
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        render(
+          <Wrapper initialEntries={['/board?tr=main&v=list']} client={client}>
+            <ToastHost>
+              <BoardPage />
+            </ToastHost>
+          </Wrapper>,
+        );
+        fireEvent.click(await screen.findByRole('button', { name: 'Expand sub-epics' }));
+        fireEvent.click(await screen.findByRole('checkbox', { name: 'Select Child' }));
+        press('Collapse sub-epics');
+        expect(childBox()).toBeNull();
+        await waitFor(() => expect(client.isFetching()).toBe(0));
+        return () => act(() => refreshBoardCache(client, { projectId }));
+      }
+
+      it.each(['retained selection', 'open bulk delete dialog'])(
+        'drops a %s when the sub-epic moves to another parent',
+        async (held) => {
+          const refresh = await selectAndCollapse();
+          if (held === 'open bulk delete dialog') {
+            press('Delete');
+            expect(screen.getByRole('heading', { name: 'Delete 1 Epic' })).toBeInTheDocument();
+          }
+          children = [{ ...child, parentId: next.id, version: 2 }];
+          await refresh();
+          await waitFor(() => expect(screen.queryByText('1 selected')).toBeNull());
+          expect(screen.queryByRole('heading', { name: 'Delete 1 Epic' })).toBeNull();
+          expect(screen.queryByRole('button', { name: 'Delete All' })).toBeNull();
+          expect(deletedPaths).toEqual([]);
+        },
+      );
+
+      it('names the shown parent when the sub-epics cannot be read, and keeps a refused row', async () => {
+        const refresh = await selectAndCollapse();
+        failChildren = true;
+        failWrites = true;
+        await refresh();
+        expect(screen.getByText('1 selected')).toBeInTheDocument();
+        press('Delete');
+        press('Delete All');
+        expect(await screen.findByText('Conflict')).toBeInTheDocument();
+        expect(deletedPaths).toEqual(['/api/epics/child']);
+        expect(expectedParents).toEqual([root.id]);
+        press('Expand sub-epics');
+        expect(childBox()).toBeInTheDocument();
+      });
+
+      it('keeps and deletes an unchanged selection after a refresh', async () => {
+        const refresh = await selectAndCollapse();
+        const reads = childReads.length;
+        await refresh();
+        expect(childReads.length).toBeGreaterThan(reads);
+        expect(screen.getByText('1 selected')).toBeInTheDocument();
+        press('Delete');
+        press('Delete All');
+        await waitFor(() => expect(deletedPaths).toEqual(['/api/epics/child']));
+        expect(expectedParents).toEqual([root.id]);
+      });
+
+      it('reads no sub-epics while only top-level epics are selected', async () => {
+        projectRows = [root, next];
+        renderBoard('?tr=main&v=list');
+        fireEvent.click(await screen.findByRole('checkbox', { name: `Select ${root.title}` }));
+        fireEvent.click(screen.getByRole('checkbox', { name: `Select ${next.title}` }));
+        press('Delete');
+        press('Delete All');
+        await waitFor(() => expect(deletedPaths).toHaveLength(2));
+        expect(expectedParents).toEqual([null, null]);
+        expect(childReads).toEqual([]);
+      });
+    });
+
     const archivedParent = { ...root, id: 'outside-list', title: 'Archived parent' };
+
+    describe('sub-epic counts of the List', () => {
+      const child = { ...root, id: 'child', title: 'Child', parentId: root.id };
+      const arrow = () => screen.queryByRole('button', { name: 'Expand sub-epics' });
+      const open = async () => {
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        renderBoard('?tr=main&v=list', client);
+        await screen.findByRole('checkbox', { name: `Select ${root.title}` });
+        await waitFor(() => expect(client.isFetching()).toBe(0));
+        return () => act(() => refreshBoardCache(client, { projectId }));
+      };
+
+      const closed = async () => {
+        await waitFor(() =>
+          expect(screen.queryByRole('button', { name: /sub-epics$/ })).toBeNull(),
+        );
+        expect(screen.queryByRole('checkbox', { name: 'Select Child' })).toBeNull();
+        expect(screen.queryByText('No sub-epics')).toBeNull();
+      };
+
+      it.each([
+        ['no sub-epic', [], 0],
+        ['only an archived sub-epic', [child], 1],
+      ])('opens a row with an unread count, and closes it when it has %s', async (_, rows, old) => {
+        children = rows;
+        failCounts = true;
+        const refresh = await open();
+        expect(arrow()).toHaveAttribute('title', 'The number of sub-epics could not be loaded');
+        await refresh();
+        fireEvent.click(arrow()!);
+        if (rows.length) await screen.findByRole('checkbox', { name: 'Select Child' });
+        else await screen.findByText('No sub-epics');
+        failCounts = false;
+        archivedCount = old;
+        await refresh();
+        await closed();
+      });
+
+      it.each([false, true])(
+        'follows a status that is renamed to archived elsewhere, with no status read (open=%s)',
+        async (expanded) => {
+          children = [child];
+          const refresh = await open();
+          expect(arrow()).not.toHaveAttribute('title');
+          if (expanded) {
+            fireEvent.click(arrow()!);
+            await screen.findByRole('checkbox', { name: 'Select Child' });
+          }
+          archivedCount = 1;
+          await refresh();
+          await closed();
+        },
+      );
+    });
 
     describe('parent recovery', () => {
       const child = { ...root, id: 'child', title: 'Child', parentId: root.id };
@@ -2323,7 +2581,7 @@ describe('BoardPage.url-filters', () => {
           failChildren(true);
           resume();
           const retry = () => screen.findByRole('button', { name: 'Retry' });
-          const first = await retry();
+          await retry();
           const box = () => screen.getByRole('checkbox', { name: 'Select Child' });
           expect(box()).toBeChecked();
           requests.length = 0;
@@ -2332,7 +2590,8 @@ describe('BoardPage.url-filters', () => {
             release = resolve;
           });
           failChildren(false);
-          fireEvent.click(first);
+          // The notice can be drawn again before it settles, so click the button that is shown now.
+          fireEvent.click(await retry());
           await waitFor(() => expect(requests).toEqual(['detail']));
           const key = boardCacheKeys.parentLookup(projectId, root.id);
           await act(async () => {
@@ -3065,7 +3324,9 @@ describe('BoardPage.bulk-edit', () => {
         if (url.endsWith('/sub-epics/counts/batch')) {
           return {
             ok: true,
-            json: async () => ({ items: [{ parentId: parentEpic.id, counts: { s1: 1 } }] }),
+            json: async () => ({
+              items: [{ parentId: parentEpic.id, counts: { s1: 1 }, archivedCount: 0 }],
+            }),
           } as Response;
         }
         if (url === '/api/epics/bulk-update' && init?.method === 'POST') {

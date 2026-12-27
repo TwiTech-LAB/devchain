@@ -3,6 +3,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { getEventMetadata } from '../../events/services/events.service';
 import { EventLogService } from '../../events/services/event-log.service';
+import { recordDeliveryOutcome } from '../../agent-message-delivery/record-delivery-outcome';
 import { STORAGE_SERVICE, type AgentStorage } from '../../storage/interfaces/storage.interface';
 import { TeamsService } from '../services/teams.service';
 import type { TeamConfigUpdatedEventPayload } from '../../events/catalog/team.config.updated';
@@ -32,10 +33,10 @@ export function buildMessage(payload: TeamConfigUpdatedEventPayload): string {
 
 @Injectable()
 export class TeamConfigUpdatedNotifierSubscriber {
-  private readonly logger = new Logger(TeamConfigUpdatedNotifierSubscriber.name);
+  readonly logger = new Logger(TeamConfigUpdatedNotifierSubscriber.name);
 
   constructor(
-    private readonly eventLogService: EventLogService,
+    readonly eventLogService: EventLogService,
     private readonly messageDelivery: AgentMessageDeliveryService,
     private readonly teamsService: TeamsService,
     @Inject(STORAGE_SERVICE) private readonly storage: AgentStorage,
@@ -79,26 +80,20 @@ export class TeamConfigUpdatedNotifierSubscriber {
         { submitKeys: ['Enter'] },
       );
 
-      this.logger.log(
-        {
+      await recordDeliveryOutcome(this, {
+        eventId,
+        handler,
+        startedAt,
+        result,
+        logContext: {
           eventId,
           leadAgentId: payload.teamLeadAgentId,
           leadAgentName,
           recipientIds,
-          poolStatus: result.status,
         },
-        'Notified team lead about config update',
-      );
-
-      if (eventId) {
-        await this.eventLogService.recordHandledOk({
-          eventId,
-          handler,
-          detail: { poolStatus: result.status },
-          startedAt,
-          endedAt: new Date().toISOString(),
-        });
-      }
+        successMessage: 'Notified team lead about config update',
+        failureMessage: 'Failed to notify team lead about config update',
+      });
     } catch (error) {
       this.logger.error({ error, payload }, 'Failed to notify team lead about config update');
 

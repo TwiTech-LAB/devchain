@@ -20,6 +20,7 @@ export const NATIVE_PUSH_GRACE_MS = 12_000;
 
 export interface NativePushCandidate {
   readonly projectId: string;
+  readonly graceMs?: number;
   /**
    * Stable, prompt-scoped idempotency key: re-emissions of the same prompt collapse to one
    * notification via the notifications-service unique (source, sourceEventId) constraint.
@@ -27,11 +28,13 @@ export interface NativePushCandidate {
   readonly sourceEventId: string;
   /** Identifiers for debug logs; never content. */
   readonly logContext: Record<string, unknown>;
-  /**
-   * Re-checked when the grace timer fires: a prompt the user already answered
-   * (for example in the web modal) sends no push and no generic notice.
-   */
+  /** Synchronous because the queue also checks it immediately before each attempt. */
   stillRelevant?(): boolean;
+  /**
+   * True in the same step as the last check, when the alert is on its way. False when the queue
+   * dropped it and it certainly did not arrive.
+   */
+  noteAlert?(isOut: boolean): void;
   /**
    * The routing kids the push and the notice go to; omit for the default recipients.
    * An empty list sends nothing.
@@ -84,69 +87,53 @@ export abstract class NativePushGate implements OnModuleDestroy {
     const userId = status.userId;
     const timer = setTimeout(() => {
       this.pendingTimers.delete(timer);
-      void this.decide(candidate, userId);
-    }, NATIVE_PUSH_GRACE_MS);
+      void this.decide(candidate, userId).catch(() => {
+        logger.warn(candidate.logContext, 'Could not prepare native prompt notification');
+      });
+    }, candidate.graceMs ?? NATIVE_PUSH_GRACE_MS);
     if (typeof timer.unref === 'function') timer.unref();
     this.pendingTimers.add(timer);
   }
 
   private async decide(candidate: NativePushCandidate, userId: string): Promise<void> {
-    if (candidate.stillRelevant && !candidate.stillRelevant()) {
-      logger.debug(candidate.logContext, 'Prompt already answered — suppressing native push');
-      return;
-    }
-    const recipients = candidate.recipientDeviceKids
-      ? await candidate.recipientDeviceKids().catch(() => [])
-      : undefined;
-    if (recipients?.length === 0) {
-      logger.debug(candidate.logContext, 'No recipient device — suppressing native push');
-      return;
-    }
-    if (await this.requiresGenericNotice()) {
-      this.enqueueGenericNotice(candidate, userId, recipients);
-      return;
-    }
-
-    let live = false;
-    try {
-      ({ live } = await this.tunnelClient.querySseLiveness());
-    } catch {
-      live = false; // fail toward delivering the native push
+    const relevant = () => {
+      try {
+        return (
+          (candidate.stillRelevant?.() ?? true) && this.projectConfig.isEnabled(candidate.projectId)
+        );
+      } catch {
+        return false;
+      }
+    };
+    if (!relevant()) return;
+    let recipients: string[] | undefined;
+    if (candidate.recipientDeviceKids) {
+      recipients = await candidate.recipientDeviceKids();
+      if (!recipients.length || !relevant()) return;
     }
 
-    if (await this.requiresGenericNotice()) {
-      this.enqueueGenericNotice(candidate, userId, recipients);
-      return;
+    let generic = await this.requiresGenericNotice();
+    if (!relevant()) return;
+    if (!generic) {
+      const { live } = await this.tunnelClient.querySseLiveness().catch(() => ({ live: false }));
+      if (!relevant()) return;
+      generic = await this.requiresGenericNotice();
+      if (!relevant() || (live && !generic)) return;
     }
 
-    if (live) {
-      logger.debug(candidate.logContext, 'SSE live — suppressing native push');
-      return;
-    }
-
-    this.egressQueue.enqueue(
-      addressed(
-        candidate.push(candidate.sourceEventId, userId, this.tunnelClient.getInstanceId()),
-        recipients,
-      ),
+    const payload = generic
+      ? candidate.genericNotice(candidate.sourceEventId, userId)
+      : candidate.push(candidate.sourceEventId, userId, this.tunnelClient.getInstanceId());
+    candidate.noteAlert?.(true);
+    this.egressQueue.enqueue(addressed(payload, recipients), relevant, () =>
+      candidate.noteAlert?.(false),
     );
-    logger.debug(candidate.logContext, 'SSE down — enqueued native push');
+    logger.debug(candidate.logContext, 'Enqueued native prompt notice');
   }
 
   private async requiresGenericNotice(): Promise<boolean> {
     const mode = await this.workspaceMode.getSnapshot().catch(() => null);
     return !mode || mode.multiWorkspaceMode || mode.failClosedPending;
-  }
-
-  private enqueueGenericNotice(
-    candidate: NativePushCandidate,
-    userId: string,
-    recipients: string[] | undefined,
-  ): void {
-    this.egressQueue.enqueue(
-      addressed(candidate.genericNotice(candidate.sourceEventId, userId), recipients),
-    );
-    logger.debug(candidate.logContext, 'Enqueued account-level notice');
   }
 
   onModuleDestroy(): void {

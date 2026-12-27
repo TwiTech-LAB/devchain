@@ -129,7 +129,7 @@ function redactPaths(value: unknown, paths: PathSegment[][]): unknown {
 }
 
 function scrub(value: unknown): unknown {
-  if (typeof value === 'string') return value.replace(URL_CREDENTIALS, '$1');
+  if (typeof value === 'string') return scrubUrlCredentials(value);
   if (Array.isArray(value)) return value.map(scrub);
   if (!isRecord(value)) return value;
 
@@ -139,6 +139,12 @@ function scrub(value: unknown): unknown {
       if (key === 'env' && isRecord(child)) return [key, maskValue(child)];
       return [key, scrub(child)];
     }),
+  );
+}
+
+function scrubUrlCredentials(text: string): string {
+  return text.replace(URL_CREDENTIALS, (match, scheme: string) =>
+    match.slice(scheme.length, -1) === OPERATOR_SECRET_MARKER ? match : scheme,
   );
 }
 

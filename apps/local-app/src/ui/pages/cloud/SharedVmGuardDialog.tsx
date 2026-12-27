@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { ChangeEvent, ReactNode } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import type { RemoteListItemDto } from '@/modules/remotes/dtos/remote.dto';
-import { sharedVmOccupied } from '@/modules/remotes/dtos/shared-vm.dto';
+import { sharedVmOccupied, VM_SIGN_INS_LOST_TEXT } from '@/modules/remotes/dtos/shared-vm.dto';
 import type { SharedVmGuardContext, SharedVmForceRequest } from './lib/remote-vm-contracts';
 import { useHomeQueryClient } from '@/ui/components/BackendBoundary';
 import { useRemoteVmApi } from './lib/remote-vm-api-context';
@@ -26,6 +26,7 @@ export function SharedVmGuardDialog({
   projects,
   pending,
   bindingsLoading = false,
+  childrenLoading = false,
   error,
   refusal,
   children,
@@ -38,6 +39,8 @@ export function SharedVmGuardDialog({
   projects: Array<{ id: string; name: string }>;
   pending: boolean;
   bindingsLoading?: boolean;
+  /** The confirmation waits until the user can read `children`. */
+  childrenLoading?: boolean;
   error?: string | null;
   refusal?: SharedVmGuardContext | null;
   children?: ReactNode;
@@ -85,6 +88,7 @@ export function SharedVmGuardDialog({
     : `Force ${action} and accept the possible loss`;
   const cannotStart =
     checking ||
+    childrenLoading ||
     (warn && !accepted) ||
     (action === 'destroy' && (bindingsLoading || projects.length > 0));
   const close = (open: boolean) => {
@@ -118,6 +122,7 @@ export function SharedVmGuardDialog({
           </DialogDescription>
         </DialogHeader>
         {children}
+        <p className="text-sm">{VM_SIGN_INS_LOST_TEXT}</p>
         {checking && <p role="status">Checking other users…</p>}
         {projects.length > 0 && (
           <section className="space-y-2 text-sm">
@@ -183,9 +188,11 @@ export function SharedVmGuardDialog({
               <p>
                 {remote.apiKeyRejected
                   ? "This VM rejects this PC's API key."
-                  : remote.powerState === 'stopped'
-                    ? 'This VM is powered off.'
-                    : 'This VM is unreachable.'}{' '}
+                  : remote.apiKeyUnreadable
+                    ? 'DevChain cannot open the stored API key of this VM.'
+                    : remote.powerState === 'stopped'
+                      ? 'This VM is powered off.'
+                      : 'This VM is unreachable.'}{' '}
                 The latest provider logins cannot be pulled; DevChain uses their last saved copies.
                 Your unsynced changes may be lost.
                 {action === 'reset' &&

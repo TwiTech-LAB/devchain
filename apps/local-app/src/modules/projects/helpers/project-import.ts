@@ -1,3 +1,4 @@
+import type { SessionUsageCoordinator } from '../../session-usage/session-usage-coordinator';
 import { ExportSchema } from '@devchain/shared';
 import { ZodError } from 'zod';
 import { ALL_PROJECT_ROWS } from './project-list-options';
@@ -20,6 +21,7 @@ import {
   type ReviewedScheduleDeletions,
 } from '../../../common/project-replace.contract';
 import type { TeamsService } from '../../teams/services/teams.service';
+import type { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { publishAgentsUpdated } from '../../events/catalog/agent.updated';
 import type { EventsService } from '../../events/services/events.service';
 import type { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
@@ -103,6 +105,13 @@ import {
   referencedConfigIds,
   type ProjectTemplatePlanReaderDeps,
 } from './project-template-plan-reader';
+import {
+  planTrackRebind,
+  planTrackRebindTargets,
+  resolveTrackRebindIds,
+  type TrackRebindPlan,
+  type UnmatchedTrackAgent,
+} from './track-rebind';
 import {
   validateTemplateProviderCatalogNames,
   type CodecApplyRuntime,
@@ -202,6 +211,11 @@ export type ImportReadinessIssue =
       code: 'template_plan_failed';
       message: string;
       details?: Record<string, unknown>;
+    }
+  | {
+      code: 'track_agents_unmatched';
+      message: string;
+      details: UnmatchedTrackAgent[];
     };
 
 export interface ImportReadiness {
@@ -333,6 +347,7 @@ export type ReplaceImportStorage = CodecApplyRuntime['storage'] &
     | 'countEpicsByStatus'
     | 'deleteAgentInTransaction'
     | 'deleteAgentProfileInTransaction'
+    | 'parkAgentProfilesInTransaction'
     | 'deletePromptInTransaction'
     | 'deleteSubscriberInTransaction'
     | 'deleteScheduledEpicInTransaction'
@@ -349,11 +364,13 @@ type ReplaceTeamsService = NonNullable<CodecApplyRuntime['teamsService']> &
     | 'getTeamSync'
     | 'listTeamsSync'
     | 'createTeamInTransaction'
-    | 'deleteTeamsByProjectInTransaction'
+    | 'deleteTeamsByIdsInTransaction'
+    | 'replaceTeamProfileLinksInTransaction'
     | 'applyPresetTeamSelectionsInTransaction'
   >;
 
 interface ImportProjectDeps {
+  usage?: Pick<SessionUsageCoordinator, 'drainPending'>;
   storage: ReplaceImportStorage;
   snapshotPromptWriter?: SnapshotPromptWriter;
   settings: SettingsService;
@@ -374,6 +391,7 @@ interface ImportProjectDeps {
   ) => Promise<FamilyAlternativesResult>;
   getImportErrorMessage: (error: unknown) => string;
   teamsService: ReplaceTeamsService;
+  journal: Pick<ProjectChangeJournal, 'append' | 'muteDuring'>;
   scheduledEpicsRefresh?: { refreshScheduleWindow: () => void };
   computeNextRunAt?: (cronExpression: string, timezone: string) => Date | null;
   eventsService?: Pick<EventsService, 'publish'>;
@@ -421,15 +439,6 @@ export function preMutationFailure(error: unknown): PreMutationImportFailure {
   };
 }
 
-export function tracksExistRefusal(): PreMutationImportFailure {
-  return {
-    success: false,
-    mutationStarted: false,
-    code: 'TRACKS_EXIST',
-    error: 'Remove the project tracks before replacing its configuration.',
-  };
-}
-
 function mapImportApplyError(
   error: unknown,
   getImportErrorMessage: ImportProjectDeps['getImportErrorMessage'],
@@ -456,7 +465,6 @@ export async function importProjectWithHelper(
   deps: ImportProjectDeps,
 ) {
   const { projectId } = input;
-  if (deps.storage.listTracksSync(projectId).length > 0) return tracksExistRefusal();
   logger.info(
     { projectId, dryRun: input.dryRun, promptTransferPolicy: input.promptTransferPolicy },
     'importProject',
@@ -563,11 +571,11 @@ export async function importProjectWithHelper(
   const plannedEpicIds = new Set(snapshot.data.epics.items.map(({ id }) => id));
   let outcome: ReplaceApplyOutcome;
   try {
+    await deps.usage?.drainPending({
+      agentIds: snapshot.data.agents.items.map((agent) => agent.id),
+    });
     outcome = await deps.storage.runInSyncTransaction(() => {
       deps.gate.assertWritable(projectId);
-      if (deps.storage.listTracksSync(projectId).length > 0) {
-        return { committed: false as const, failure: tracksExistRefusal() };
-      }
       const live = readTarget(preparation.payload.scheduledEpics, plannedEpicIds);
       const matchedSchedules = matchScheduledEpics(preparation.payload.scheduledEpics, live.data);
       const deletedSchedules = schedulesToDelete(live.data.scheduledEpics.items, matchedSchedules);
@@ -624,19 +632,34 @@ export async function importProjectWithHelper(
           ),
         };
       }
+      // Tracks can change after the dry-run; only the live rows decide the rebind.
+      const trackRebind = planTrackRebindFromStorage(projectId, deps, preparation);
+      if (trackRebind.unmatched.length > 0) {
+        return {
+          committed: false as const,
+          failure: buildReadinessFailure(
+            { ready: false, issues: [buildTrackAgentsUnmatchedIssue(trackRebind.unmatched)] },
+            null,
+            preparation.preservationPlan,
+          ),
+        };
+      }
       return {
         committed: true as const,
-        ...applyReplace(
-          input,
-          deps,
-          live.data,
-          preparation,
-          pipeline,
-          plans,
-          matchedSchedules,
-          deletedSchedules,
-          plannedTemplateMetadata ?? upgradeMetadata,
-          (error) => warn('watcherRunner', error),
+        ...deps.journal.muteDuring(projectId, () =>
+          applyReplace(
+            input,
+            deps,
+            live.data,
+            preparation,
+            pipeline,
+            plans,
+            matchedSchedules,
+            deletedSchedules,
+            trackRebind,
+            plannedTemplateMetadata ?? upgradeMetadata,
+            (error) => warn('watcherRunner', error),
+          ),
         ),
       };
     });
@@ -647,6 +670,15 @@ export async function importProjectWithHelper(
     throw mapped;
   }
   if (!outcome.committed) return outcome.failure;
+  // One entry for the whole replace: the reader reads the board and the roster again.
+  deps.journal.append(projectId, {
+    kind: 'track',
+    code: 'board_and_roster_invalidated',
+    reason: 'replaced',
+    ref: projectId,
+    trackId: null,
+    counters: outcome.counts,
+  });
   if (input.sidecars?.kind === 'upgrade') input.sidecars.onCommitted();
 
   async function effect<T>(name: ReplaceEffect, run: () => T): Promise<Awaited<T> | undefined> {
@@ -719,6 +751,7 @@ function applyReplace(
   plans: ReadonlyMap<string, PlannedSection>,
   matchedSchedules: ScheduleMatches,
   deletedSchedules: ExistingSchedules,
+  trackRebind: TrackRebindPlan,
   templateMetadata: RegistryTemplateMetadataDto | undefined,
   onWatcherFailure: (error: unknown) => void,
 ) {
@@ -738,6 +771,12 @@ function applyReplace(
   }));
   const oldAgentIdToName = buildOldAgentIdToNameMap(live.agents.items);
   const parked = storage.parkSessionsFromAgentsInTransaction(oldAgents.map(({ id }) => id));
+  // Track agents and team links still use the old profiles and configs until the rebind.
+  const parkedProfileIds =
+    trackRebind.agents.length > 0 || trackRebind.teams.length > 0
+      ? live.profiles.items.map(({ id }) => id)
+      : null;
+  if (parkedProfileIds) storage.parkAgentProfilesInTransaction(projectId, parkedProfileIds);
   const clearedPrompts = clearExistingProjectData(
     projectId,
     live,
@@ -745,6 +784,7 @@ function applyReplace(
     deletedSchedules,
     deps,
     onWatcherFailure,
+    { deleteProfiles: parkedProfileIds === null },
   );
 
   const context = new ImportContext(
@@ -789,6 +829,22 @@ function applyReplace(
   const agentNameToId = context.get('agentNameToId');
   const recreatedAgents = new Map(Object.entries(agentNameToId));
   const updatedAgentIds = new Set<string>();
+  if (parkedProfileIds) {
+    const rebind = resolveTrackRebindIds(trackRebind, {
+      profileIdMap: context.get('profileIdMap'),
+      configLookupMap: context.get('configLookupMap'),
+      selectionEligibleConfigLookupMap: context.get('selectionEligibleConfigLookupMap'),
+    });
+    for (const { agentId, update } of rebind.agents) {
+      storage.updateAgentInTransaction(agentId, update);
+      updatedAgentIds.add(agentId);
+    }
+    for (const { teamId, ...links } of rebind.teams) {
+      teamsService.replaceTeamProfileLinksInTransaction(teamId, links);
+    }
+    // A track agent left on an old config fails this delete (RESTRICT) and rolls back the import.
+    for (const id of parkedProfileIds) storage.deleteAgentProfileInTransaction(id);
+  }
   if (input.agentOverrides?.length) {
     const result = applyAgentConfigsInTransaction(projectId, input.agentOverrides, storage, {
       agentNameToId: recreatedAgents,
@@ -892,6 +948,12 @@ function applyReplace(
       ...result,
       ...(preservationPlan ? { preservationPlan } : {}),
       ...(vaultAccessSkipped && { vaultAccessSkipped }),
+    },
+    counts: {
+      // Every Main assignee is rewritten: the replace deletes all Main agents.
+      epics: captureEpicAgentAssignments(live.epics).size,
+      agents: recreatedAgents.size,
+      teams: teamsImported,
     },
     schedulesChanged: live.scheduledEpics.items.length > 0 || schedulesImported > 0,
     updatedAgentIds,
@@ -1107,6 +1169,14 @@ async function prepareImportContext(
         ),
       });
   const duplicateAgentNames = findDuplicateAgentNames(template.agents);
+  // Until required family mappings are resolved, the created profiles are not known.
+  const unmatchedTrackAgents = providerMappingRequired
+    ? []
+    : planTrackRebindFromStorage(input.projectId, deps, {
+        selectedProfilesByFamily,
+        installedProviders: installed,
+        selectedProviders: selected,
+      }).unmatched;
   const readiness = buildImportReadiness({
     promptReferenceIssues,
     unavailableSelectedProviderNames,
@@ -1116,6 +1186,7 @@ async function prepareImportContext(
     profileAdmission,
     activeSessions,
     duplicateAgentNames,
+    unmatchedTrackAgents,
     preservationIssues: preservation
       ? [
           ...preservation.issues,
@@ -1485,6 +1556,7 @@ function buildImportReadiness(input: {
   profileAdmission: ReturnType<typeof inspectProfileAdmission> | null;
   activeSessions: ActiveSessionSummary[];
   duplicateAgentNames: string[];
+  unmatchedTrackAgents: UnmatchedTrackAgent[];
   preservationIssues: PreservationIssue[];
 }): ImportReadiness {
   const issues: ImportReadinessIssue[] = [];
@@ -1563,6 +1635,9 @@ function buildImportReadiness(input: {
       details: { agentNames: input.duplicateAgentNames },
     });
   }
+  if (input.unmatchedTrackAgents.length > 0) {
+    issues.push(buildTrackAgentsUnmatchedIssue(input.unmatchedTrackAgents));
+  }
   issues.push(...input.preservationIssues);
   return { ready: issues.length === 0, issues };
 }
@@ -1611,6 +1686,62 @@ function buildReadinessFailureProperties(
   };
 }
 
+const NO_TRACK_REBIND: TrackRebindPlan = { agents: [], teams: [], unmatched: [] };
+
+/** Plans the rebind from the live track rows onto the profiles that this import creates. */
+function planTrackRebindFromStorage(
+  projectId: string,
+  { storage, teamsService }: Pick<ImportProjectDeps, 'storage' | 'teamsService'>,
+  {
+    selectedProfilesByFamily,
+    installedProviders,
+    selectedProviders,
+  }: Pick<
+    ImportPreparation,
+    'selectedProfilesByFamily' | 'installedProviders' | 'selectedProviders'
+  >,
+): TrackRebindPlan {
+  const tracks = storage.listTracksSync(projectId);
+  if (tracks.length === 0) return NO_TRACK_REBIND;
+  const agents = storage
+    .listAgentsSync(projectId, 'all', ALL_PROJECT_ROWS)
+    .items.filter(({ trackId }) => trackId !== null);
+  const teams = teamsService
+    .listTeamsSync(projectId, 'all', ALL_PROJECT_ROWS)
+    .items.flatMap(({ id, trackId }) => {
+      const team = trackId ? teamsService.getTeamSync(id) : null;
+      return team ? [team] : [];
+    });
+  return planTrackRebind({
+    trackNames: new Map(tracks.map(({ id, name }) => [id, name])),
+    agents,
+    teams,
+    profiles: storage.listAgentProfilesSync({ projectId, ...ALL_PROJECT_ROWS }).items,
+    configs: storage.listProfileProviderConfigsByIdsSync(referencedConfigIds(agents, teams)),
+    providers: storage.listProvidersSync(ALL_PROJECT_ROWS).items,
+    targets: planTrackRebindTargets(
+      selectedProfilesByFamily.profilesToCreate,
+      installedProviders,
+      selectedProviders,
+    ),
+  });
+}
+
+function buildTrackAgentsUnmatchedIssue(unmatched: UnmatchedTrackAgent[]): ImportReadinessIssue {
+  const agents = unmatched
+    .map(({ trackName, agentName, profileName }) =>
+      profileName
+        ? `"${agentName}" in track "${trackName}" (profile "${profileName}")`
+        : `"${agentName}" in track "${trackName}"`,
+    )
+    .join(', ');
+  return {
+    code: 'track_agents_unmatched',
+    message: `The template has no profile with a selectable option for track agents: ${agents}. Add a matching profile to the template or change these agents.`,
+    details: unmatched,
+  };
+}
+
 function buildOldAgentIdToNameMap(existingAgents: ExistingProjectData['agents']['items']) {
   const oldAgentIdToName = new Map<string, string>();
   for (const agent of existingAgents) {
@@ -1621,14 +1752,15 @@ function buildOldAgentIdToNameMap(existingAgents: ExistingProjectData['agents'][
 
 function clearExistingProjectData(
   projectId: string,
-  existing: ExistingProjectData,
+  existing: ReplaceData,
   promptReplacementPlan: PromptReplacementPlan,
   deletedSchedules: ExistingSchedules,
   deps: ImportProjectDeps,
   onWatcherFailure: (error: unknown) => void,
+  { deleteProfiles }: { deleteProfiles: boolean },
 ): Pick<PromptTransferCounts, 'deleted' | 'preserved'> {
   // Clean up teams before deleting agents to avoid FK RESTRICT errors on team leads
-  deps.teamsService.deleteTeamsByProjectInTransaction(projectId);
+  deps.teamsService.deleteTeamsByIdsInTransaction(existing.teams.map(({ id }) => id));
 
   // Bulk template-import cleanup intentionally does NOT emit agent.deleted — this is internal
   // data replacement, not a user action. Per-agent broadcasts here would spam the UI during
@@ -1636,8 +1768,10 @@ function clearExistingProjectData(
   for (const agent of existing.agents.items) {
     deps.storage.deleteAgentInTransaction(agent.id, { presets: 'keep' });
   }
-  for (const profile of existing.profiles.items) {
-    deps.storage.deleteAgentProfileInTransaction(profile.id);
+  if (deleteProfiles) {
+    for (const profile of existing.profiles.items) {
+      deps.storage.deleteAgentProfileInTransaction(profile.id);
+    }
   }
   for (const promptId of promptReplacementPlan.deleteIds) {
     deps.storage.deletePromptInTransaction(promptId);
@@ -1669,7 +1803,9 @@ function schedulesToDelete(
 }
 
 function captureEpicAgentAssignments(epics: ProjectEpics): Map<string, string> {
-  return new Map(epics.items.flatMap(({ id, agentId }) => (agentId ? [[id, agentId]] : [])));
+  return new Map(
+    epics.items.flatMap(({ id, agentId, trackId }) => (agentId && !trackId ? [[id, agentId]] : [])),
+  );
 }
 
 export function remapEpicAgentAssignmentsInTransaction(
@@ -1679,9 +1815,12 @@ export function remapEpicAgentAssignmentsInTransaction(
   storage: Pick<StorageService, 'listEpicsSync' | 'updateEpicInTransaction'>,
   previousAssignments?: Map<string, string>,
 ) {
-  const existingEpics = storage.listEpicsSync(projectId, ALL_PROJECT_ROWS);
+  // Track epics keep their assignee: oldAgentIdToName holds Main agents only.
+  const mainEpics = storage
+    .listEpicsSync(projectId, ALL_PROJECT_ROWS)
+    .items.filter(({ trackId }) => !trackId);
   const { updates, epicsRemapped, epicsCleared } = planEpicAssignmentRemap(
-    existingEpics,
+    mainEpics,
     oldAgentIdToName,
     agentNameToNewId,
     previousAssignments,
@@ -1689,11 +1828,11 @@ export function remapEpicAgentAssignmentsInTransaction(
   for (const { id, agentId, version } of updates) {
     storage.updateEpicInTransaction(id, { agentId }, version);
   }
-  return { epicsTotal: existingEpics.total, epicsRemapped, epicsCleared };
+  return { epicsTotal: mainEpics.length, epicsRemapped, epicsCleared };
 }
 
 function planEpicAssignmentRemap(
-  existingEpics: ProjectEpics,
+  mainEpics: ProjectEpics['items'],
   oldAgentIdToName: Map<string, string>,
   agentNameToNewId: Map<string, string>,
   previousAssignments?: Map<string, string>,
@@ -1702,7 +1841,7 @@ function planEpicAssignmentRemap(
   let epicsRemapped = 0;
   let epicsCleared = 0;
 
-  for (const epic of existingEpics.items) {
+  for (const epic of mainEpics) {
     const previousAgentId = epic.agentId ?? previousAssignments?.get(epic.id);
     if (!previousAgentId) continue;
 

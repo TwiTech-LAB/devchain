@@ -8,6 +8,8 @@
  * retired direct-API models, and old transcripts still need their prices. Upstream
  * values win for models LiteLLM still lists. CONTEXT_WINDOW_OVERRIDES apply last.
  *
+ * `_meta.snapshotDate` is the UTC day of the last successful refresh. It is not a model.
+ *
  * On failure: logs a warning and keeps the existing pricing.json when present.
  * Usage: pnpm --filter local-app pricing:update
  */
@@ -79,9 +81,9 @@ function isValidPricing(entry: unknown): entry is LiteLLMEntry {
   return typeof e.input_cost_per_token === 'number' && typeof e.output_cost_per_token === 'number';
 }
 
-function readExistingSnapshot(): Record<string, LiteLLMEntry> {
-  if (!fs.existsSync(OUTPUT_PATH)) return {};
-  const data = JSON.parse(fs.readFileSync(OUTPUT_PATH, 'utf8')) as Record<string, unknown>;
+function readExistingSnapshot(outputPath: string): Record<string, LiteLLMEntry> {
+  if (!fs.existsSync(outputPath)) return {};
+  const data = JSON.parse(fs.readFileSync(outputPath, 'utf8')) as Record<string, unknown>;
   const existing: Record<string, LiteLLMEntry> = {};
   for (const [key, entry] of Object.entries(data)) {
     if (isValidPricing(entry)) existing[key] = entry;
@@ -89,7 +91,10 @@ function readExistingSnapshot(): Record<string, LiteLLMEntry> {
   return existing;
 }
 
-async function main(): Promise<void> {
+export async function refreshPricing({
+  outputPath = OUTPUT_PATH,
+  now = new Date(),
+}: { outputPath?: string; now?: Date } = {}): Promise<void> {
   console.log('[fetch-pricing] Fetching LiteLLM pricing data...');
 
   const controller = new AbortController();
@@ -146,8 +151,10 @@ async function main(): Promise<void> {
       accepted++;
     }
 
+    if (accepted === 0) throw new Error('The response has no supported model');
+
     let retained = 0;
-    for (const [key, entry] of Object.entries(readExistingSnapshot())) {
+    for (const [key, entry] of Object.entries(readExistingSnapshot(outputPath))) {
       if (key in filtered) continue;
       filtered[key] = entry;
       retained++;
@@ -158,14 +165,18 @@ async function main(): Promise<void> {
     }
 
     // Ensure output directory exists
-    const outputDir = path.dirname(OUTPUT_PATH);
+    const outputDir = path.dirname(outputPath);
     if (!fs.existsSync(outputDir)) {
       fs.mkdirSync(outputDir, { recursive: true });
     }
 
-    fs.writeFileSync(OUTPUT_PATH, JSON.stringify(filtered, null, 2) + '\n', 'utf8');
+    const snapshot = {
+      _meta: { snapshotDate: now.toISOString().slice(0, 10) },
+      ...filtered,
+    };
+    fs.writeFileSync(outputPath, JSON.stringify(snapshot, null, 2) + '\n', 'utf8');
     console.log(
-      `[fetch-pricing] Done: ${accepted} models (Claude/OpenAI/Gemini) from ${total} total entries, ${retained} retired models kept → ${OUTPUT_PATH}`,
+      `[fetch-pricing] Done: ${accepted} models (Claude/OpenAI/Gemini) from ${total} total entries, ${retained} retired models kept → ${outputPath}`,
     );
   } catch (error) {
     clearTimeout(timeout);
@@ -177,20 +188,22 @@ async function main(): Promise<void> {
       console.warn(`[fetch-pricing] Fetch failed: ${message}`);
     }
 
-    if (fs.existsSync(OUTPUT_PATH)) {
+    if (fs.existsSync(outputPath)) {
       console.warn('[fetch-pricing] Keeping existing pricing.json — refresh not applied');
     } else {
       console.warn('[fetch-pricing] No existing pricing.json — writing empty fallback');
-      const outputDir = path.dirname(OUTPUT_PATH);
+      const outputDir = path.dirname(outputPath);
       if (!fs.existsSync(outputDir)) {
         fs.mkdirSync(outputDir, { recursive: true });
       }
-      fs.writeFileSync(OUTPUT_PATH, '{}\n', 'utf8');
+      fs.writeFileSync(outputPath, '{}\n', 'utf8');
     }
   }
 }
 
-main().catch((err) => {
-  console.error('[fetch-pricing] Unexpected error:', err);
-  process.exit(0); // Preserve the existing non-blocking refresh behavior
-});
+if (require.main === module) {
+  refreshPricing().catch((err) => {
+    console.error('[fetch-pricing] Unexpected error:', err);
+    process.exit(0); // Preserve the existing non-blocking refresh behavior
+  });
+}

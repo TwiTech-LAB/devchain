@@ -2,10 +2,7 @@ import { Inject, Injectable, Optional } from '@nestjs/common';
 import { SharedFoldersLifecycle } from '../shared-folders/shared-folders.lifecycle';
 import { ConflictError, NotFoundError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
-import {
-  ProviderAuthWritebackService,
-  type PullFamiliesResult,
-} from '../../provider-auth/provider-auth-writeback.service';
+import { ProviderAuthWritebackService } from '../../provider-auth/provider-auth-writeback.service';
 import { STORAGE_SERVICE, type RemoteStorage } from '../../storage/interfaces/storage.interface';
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import { ProxmoxVmLifecycleService } from '../../vm-providers/proxmox-vm-lifecycle.service';
@@ -15,7 +12,18 @@ import {
   confirmedVmIdle,
   destroyGuardedVm,
   destroyGuardedVmid,
+  olderAttemptDetails,
+  settleEarlierRequest,
+  type VmDestroyRecordDetails,
 } from './guarded-vm-destroy';
+import {
+  assertLoginsSaved,
+  assertUnreadVmStopped,
+  loginCopies,
+  removeSavedLogins,
+  vmAnswered,
+  type FinalLoginPullDetails,
+} from './final-login-pull';
 import { RemoteOperationStepRefusedError } from './remote-operation.errors';
 import {
   RemoteSharedVmService,
@@ -23,6 +31,7 @@ import {
   type SharedVmOperationDetails,
 } from '../services/remote-shared-vm.service';
 import {
+  stepRunning,
   stepStarted,
   type RemoteOperationDefinition,
   type RemoteOperationStepDefinition,
@@ -31,7 +40,13 @@ import {
 
 const logger = createLogger('DestroyVmOperation');
 
-export interface DestroyVmDetails extends SharedVmOperationDetails {
+const NO_ANSWER =
+  'The host did not answer the final provider login pull. Retry or force deletion to use the last stored logins.';
+
+export interface DestroyVmDetails
+  extends SharedVmOperationDetails,
+    FinalLoginPullDetails,
+    VmDestroyRecordDetails {
   connectionId: string;
   vmIdentity: string | null;
   expectedRemoteIdentity: string | null;
@@ -43,10 +58,8 @@ export interface DestroyVmDetails extends SharedVmOperationDetails {
   targetVmid?: number;
   targetVmName?: string;
   supersededOperationId?: string;
-  force: boolean;
   vmid?: number;
   destroyAttempted?: boolean;
-  familyPull?: PullFamiliesResult;
 }
 
 @Injectable()
@@ -60,11 +73,16 @@ export class DestroyVmOperation implements RemoteOperationDefinition {
     },
     {
       id: 'pull_families',
-      label: 'Save the logins from the VM',
+      label: 'Save the logins that DevChain manages',
       run: (run) => this.pullFamilies(run),
     },
     notifyForcedStep(() => this.sharedVm),
-    { id: 'destroy', label: 'Destroy the VM', run: (run) => this.destroy(run) },
+    {
+      id: 'destroy',
+      label: 'Destroy the VM',
+      detailsBeforeStart: (operation) => olderAttemptDetails(operation) as Record<string, unknown>,
+      run: (run) => this.destroy(run),
+    },
   ];
 
   constructor(
@@ -77,7 +95,13 @@ export class DestroyVmOperation implements RemoteOperationDefinition {
   ) {}
 
   assertCancellable(operation: RemoteOperation): void {
-    if (stepStarted(operation, 'destroy')) {
+    const details = operation.details as unknown as DestroyVmDetails;
+    if (
+      details.destroyAttempted === true ||
+      stepRunning(operation, 'destroy') ||
+      // Only this operation still names the clone, so a Cancel would lose it.
+      (details.targetVmid !== undefined && stepStarted(operation, 'destroy'))
+    ) {
       throw new ConflictError('VM deletion has started; retry the operation instead.', {
         code: 'REMOTE_OPERATION_NOT_CANCELLABLE',
         operationId: operation.id,
@@ -85,7 +109,17 @@ export class DestroyVmOperation implements RemoteOperationDefinition {
     }
   }
 
-  async rollback(): Promise<void> {}
+  reconcileRetry(operation: RemoteOperation): Pick<RemoteOperation, 'steps' | 'details'> | null {
+    const older = olderAttemptDetails(operation);
+    return older ? { steps: operation.steps, details: { ...operation.details, ...older } } : null;
+  }
+
+  async rollback(operation: RemoteOperation): Promise<Record<string, unknown> | void> {
+    // The delete can start after the Cancel was accepted, and the Cancel then waits for the step.
+    this.assertCancellable(operation);
+    if (stepStarted(operation, 'destroy')) await this.sharedVm.clearFence(operation);
+    return removeSavedLogins(this.writeback, operation);
+  }
 
   async completed(operation: RemoteOperation): Promise<void> {
     const details = operation.details as unknown as DestroyVmDetails;
@@ -149,17 +183,37 @@ export class DestroyVmOperation implements RemoteOperationDefinition {
     }
   }
 
-  private async pullFamilies({ operation, details }: RemoteOperationStepRun): Promise<void> {
+  private async pullFamilies(run: RemoteOperationStepRun): Promise<void> {
+    const { operation, details } = run;
     const destroy = details as unknown as DestroyVmDetails;
-    destroy.familyPull = await this.writeback.pullFamiliesNow(operation.remoteId);
-    if (!destroy.familyPull.pulled && destroy.familyPull.families.length > 0) {
-      if (!destroy.force) {
-        throw new RemoteOperationStepRefusedError(
-          'REMOTE_OFFLINE',
-          'The host did not answer the final provider login pull. Retry or force deletion to use the last stored logins.',
+    const attempted = destroy.destroyAttempted === true;
+    const pull = await this.writeback.pullFamiliesNow(
+      operation.remoteId,
+      operation.id,
+      loginCopies(run),
+    );
+    const { pulled, families } = pull;
+    // A clone without a registered identity or address was never set up, so it has no logins.
+    const canHoldLogins =
+      families.length > 0 ||
+      (destroy.vmIdentity !== null &&
+        (await this.storage.getRemote(operation.remoteId)).baseUrl !== null);
+    if (attempted && !vmAnswered(pull)) {
+      if (canHoldLogins)
+        await assertUnreadVmStopped(destroy, NO_ANSWER, async () =>
+          (await this.providers.forConnection(destroy.connectionId)).getPowerState(
+            destroy.vmIdentity!,
+          ),
         );
-      }
-      for (const family of destroy.familyPull.families) {
+      return;
+    }
+    destroy.familyPull = pull;
+    delete destroy.loginsNotReadAgain;
+    if (!destroy.force && (pulled || canHoldLogins)) {
+      assertLoginsSaved(pull, destroy.confirmedUnsavedLogins, !attempted, NO_ANSWER);
+    }
+    if (!pulled) {
+      for (const family of families) {
         logger.warn(
           {
             remoteId: operation.remoteId,
@@ -174,39 +228,56 @@ export class DestroyVmOperation implements RemoteOperationDefinition {
     }
   }
 
-  private async destroy({ operation, details }: RemoteOperationStepRun): Promise<void> {
+  private async destroy(run: RemoteOperationStepRun): Promise<void> {
+    const { operation, details } = run;
     const target = details as unknown as DestroyVmDetails;
+    const attempt = {
+      storage: this.storage,
+      providers: this.providers,
+      operation,
+      details,
+      connectionId: target.connectionId,
+      attemptKey: 'destroyAttempted',
+      currentVmid: async () =>
+        target.vmid ??
+        target.targetVmid ??
+        (await this.providers.forConnection(target.connectionId)).assertOwnedVmIdentity(
+          target.vmIdentity!,
+        ),
+    };
     if (target.vmIdentity || target.targetVmid !== undefined)
       await this.sharedVm.fencedDestroy({
         operation,
         details: target,
         previouslyAttempted: target.destroyAttempted,
-        confirmedGone: async () => {
-          if (!target.vmIdentity) return false;
-          return confirmedVmGone(this.providers, target.connectionId, target.vmIdentity);
-        },
+        attempted: () => target.destroyAttempted === true,
+        confirmedGone: async () =>
+          target.vmIdentity
+            ? confirmedVmGone(this.providers, target.connectionId, target.vmIdentity, target.vmid)
+            : this.isSupersededClone(target).then(
+                (present) => !present,
+                () => false,
+              ),
         confirmedIdle: () => confirmedVmIdle(this.providers, target.connectionId, target.vmid),
-        destroy: async () => {
+        settleEarlier: () => settleEarlierRequest(attempt),
+        destroy: async (vmGone) => {
           if (target.vmIdentity) {
             await destroyGuardedVm({
-              storage: this.storage,
-              providers: this.providers,
-              operation,
-              details,
-              connectionId: target.connectionId,
+              ...attempt,
               vmIdentity: target.vmIdentity,
               vmidKey: 'vmid',
-              attemptKey: 'destroyAttempted',
+              vmGone,
+              // The VM can get a new login until here.
+              beforeRequest: () => this.pullFamilies(run),
             });
           } else if (target.targetVmid !== undefined && (await this.isSupersededClone(target))) {
             await destroyGuardedVmid({
-              storage: this.storage,
-              providers: this.providers,
-              operation,
-              details,
-              connectionId: target.connectionId,
+              ...attempt,
               vmid: target.targetVmid,
-              attemptKey: 'destroyAttempted',
+              assertVm: async () => {
+                if (!(await this.isSupersededClone(target)))
+                  throw new NotFoundError('VM', String(target.targetVmid));
+              },
             });
           }
         },
@@ -215,7 +286,7 @@ export class DestroyVmOperation implements RemoteOperationDefinition {
     await this.storage.updateRemoteVmIdentity(operation.remoteId, null);
   }
 
-  /** Checked again right before the delete, so a VMID taken over meanwhile is never destroyed. */
+  /** Checked again right before each request, so a VMID taken over meanwhile is never destroyed. */
   private async isSupersededClone(target: DestroyVmDetails): Promise<boolean> {
     if (target.targetVmid === undefined || !target.targetVmName || !target.supersededOperationId) {
       return false;

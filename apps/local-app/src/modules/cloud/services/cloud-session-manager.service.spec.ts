@@ -496,7 +496,9 @@ describe('CloudSessionManagerService', () => {
 
       await service.refreshAccessToken();
 
-      expect(tokenStore.store).toHaveBeenCalledTimes(2);
+      expect(tokenStore.store).toHaveBeenLastCalledWith(
+        expect.objectContaining({ accessToken: newAccessToken, refreshToken: 'new-refresh' }),
+      );
       expect(service.getAccessToken()).toBe(newAccessToken);
     });
 
@@ -537,6 +539,186 @@ describe('CloudSessionManagerService', () => {
         expect(service.getStatus().connected).toBe(true);
         expect(service.getAccessToken()).toBe(accessToken);
       }
+    });
+
+    /** Identity whose answer to each refresh stays open until the test gives it. */
+    function openRefreshes() {
+      const refreshes: {
+        token: string;
+        answer: (status: number, body?: object) => Promise<void>;
+      }[] = [];
+      jest.spyOn(global, 'fetch').mockImplementation((input, init) => {
+        const json = (status: number, body: object = {}) =>
+          new Response(JSON.stringify(body), { status });
+        if (String(input).includes('.well-known/jwks.json'))
+          return Promise.resolve(json(200, { keys: [publicJwk] }));
+        return new Promise<Response>((resolve, reject) => {
+          const signal = init?.signal;
+          signal?.addEventListener('abort', () => reject(signal.reason));
+          refreshes.push({
+            token: (JSON.parse(String(init?.body)) as { refresh_token: string }).refresh_token,
+            answer: async (status, body) => {
+              resolve(json(status, body));
+              await flush();
+            },
+          });
+        });
+      });
+      return { refreshes };
+    }
+    /** Real signature checks need real ticks; the timers of the class are fake. */
+    const flush = async () => {
+      for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    };
+    const useFakeTimeouts = () =>
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask', 'Date'] });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('stores the new refresh token before it checks the access token', async () => {
+      await service.storeTokens(await signTestJwt(), 'r0');
+      const identity = openRefreshes();
+
+      const failed = expect(service.refreshAccessToken()).rejects.toThrow('Invalid Compact JWS');
+      await identity.refreshes[0].answer(200, { access_token: 'unusable', refresh_token: 'r1' });
+
+      await failed;
+      expect(tokenStore.store).toHaveBeenLastCalledWith(
+        expect.objectContaining({ refreshToken: 'r1' }),
+      );
+      void service.refreshAccessToken().catch(() => undefined);
+      expect(identity.refreshes[1].token).toBe('r1');
+    });
+
+    it('keeps the refresh token when a 200 answer has none', async () => {
+      await service.storeTokens(await signTestJwt(), 'r0');
+      const identity = openRefreshes();
+
+      const failed = expect(service.refreshAccessToken()).rejects.toThrow('no refresh token');
+      await identity.refreshes[0].answer(200, {});
+      await failed;
+
+      void service.refreshAccessToken().catch(() => undefined);
+      expect(identity.refreshes[1].token).toBe('r0');
+    });
+
+    it('tries again after the new access token could not be stored', async () => {
+      await service.storeTokens(await signTestJwt(), 'r0');
+      const identity = openRefreshes();
+      const access_token = await signTestJwt();
+      useFakeTimeouts();
+      tokenStore.store
+        .mockImplementationOnce(() => undefined)
+        .mockImplementationOnce(() => {
+          throw new Error('database is locked');
+        });
+
+      const failed = expect(service.refreshAccessToken()).rejects.toThrow('database is locked');
+      await identity.refreshes[0].answer(200, { access_token, refresh_token: 'r1' });
+      await failed;
+
+      jest.advanceTimersByTime(45_000);
+      expect(identity.refreshes.map(({ token }) => token)).toEqual(['r0', 'r1']);
+    });
+
+    it('stays signed out after a sign-out while it checks the new access token', async () => {
+      await service.storeTokens(await signTestJwt(), 'r0');
+      const identity = openRefreshes();
+      const access_token = await signTestJwt();
+      tokenStore.store.mockClear();
+      tokenStore.store.mockImplementationOnce(() => void service.disconnect());
+
+      const refresh = service.refreshAccessToken();
+      await identity.refreshes[0].answer(200, { access_token, refresh_token: 'r1' });
+      await refresh;
+
+      expect(service.getStatus().connected).toBe(false);
+      expect(tokenStore.store).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends one refresh for all callers that ask while it runs', async () => {
+      await service.storeTokens(await signTestJwt(), 'r0');
+      const identity = openRefreshes();
+
+      const calls = [service.refreshAccessToken(), service.refreshAccessToken()];
+      await flush();
+      calls.push(service.refreshAccessToken());
+      expect(identity.refreshes).toHaveLength(1);
+      await identity.refreshes[0].answer(200, {
+        access_token: await signTestJwt(),
+        refresh_token: 'r1',
+      });
+      await Promise.all(calls);
+
+      void service.refreshAccessToken().catch(() => undefined);
+      expect(identity.refreshes).toHaveLength(2);
+    });
+
+    it.each([200, 401, 503])('a late %s of an old login changes nothing', async (status) => {
+      await service.storeTokens(await signTestJwt({ sub: 'user-123' }), 'r-old');
+      const identity = openRefreshes();
+      const old = service.refreshAccessToken();
+      await service.disconnect();
+      const newAccess = await signTestJwt({ sub: 'user-456' });
+      await service.storeTokens(newAccess, 'r-new');
+      tokenStore.clear.mockClear();
+      tokenStore.store.mockClear();
+
+      // The refresh of the new login does not join the old one.
+      void service.refreshAccessToken().catch(() => undefined);
+      expect(identity.refreshes.map(({ token }) => token)).toEqual(['r-old', 'r-new']);
+
+      await identity.refreshes[0].answer(status, {
+        access_token: await signTestJwt({ sub: 'user-123' }),
+        refresh_token: 'r-late',
+      });
+      await expect(old).resolves.toBeUndefined();
+      expect(service.getAccessToken()).toBe(newAccess);
+      expect(tokenStore.store).not.toHaveBeenCalled();
+      expect(tokenStore.clear).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [0, 30_000],
+      [0.999999, 45_000],
+    ])(
+      'tries again 30 to 45 s after the start of the last try (random %s)',
+      async (random, due) => {
+        await service.storeTokens(await signTestJwt(), 'r0');
+        const identity = openRefreshes();
+        useFakeTimeouts();
+        jest.spyOn(Math, 'random').mockReturnValue(random);
+
+        const failed = expect(service.refreshAccessToken()).rejects.toThrow('503');
+        jest.advanceTimersByTime(20_000);
+        await identity.refreshes[0].answer(503);
+        await failed;
+
+        jest.advanceTimersByTime(due - 20_000 - 100);
+        expect(identity.refreshes).toHaveLength(1);
+        jest.advanceTimersByTime(200);
+        expect(identity.refreshes).toHaveLength(2);
+      },
+    );
+
+    it('gives Identity 50 s, and then tries again at once', async () => {
+      await service.storeTokens(await signTestJwt(), 'r0');
+      const identity = openRefreshes();
+      const limit = new AbortController();
+      const timeout = jest.spyOn(AbortSignal, 'timeout').mockReturnValue(limit.signal);
+      useFakeTimeouts();
+
+      const failed = expect(service.refreshAccessToken()).rejects.toThrow('no answer');
+      expect(timeout).toHaveBeenCalledWith(50_000);
+      jest.advanceTimersByTime(50_000);
+      limit.abort(new Error('no answer'));
+      await flush();
+      await failed;
+
+      jest.advanceTimersByTime(1);
+      expect(identity.refreshes.map(({ token }) => token)).toEqual(['r0', 'r0']);
     });
   });
 

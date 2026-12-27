@@ -11,7 +11,21 @@ import {
   type PairedDevice,
   type PairedDeviceWorkspace,
 } from '@/ui/hooks/usePairedDevices';
-import type { BackendId } from '@/ui/lib/api-transport';
+import type { RemoteListItemDto } from '@/modules/remotes/dtos/remote.dto';
+import { HOME_BACKEND, type BackendId } from '@/ui/lib/api-transport';
+
+export type PairedDevicesVm = Pick<
+  RemoteListItemDto,
+  'id' | 'name' | 'online' | 'apiKeyRejected' | 'version' | 'versionMatches'
+>;
+
+/** The phone in the un-pair dialog, and the VMs that the dialog showed when it opened. */
+interface PendingRemoval {
+  device: PairedDevice;
+  /** Null if the list of VMs was not loaded. */
+  vmIds: string[] | null;
+  alsoOnVms: boolean;
+}
 
 /**
  * Desktop "Paired devices" card — lists the phones/devices paired with this account and lets
@@ -20,14 +34,18 @@ import type { BackendId } from '@/ui/lib/api-transport';
  */
 export function PairedDevicesCard({
   backend,
+  vms = NO_VMS,
   className,
 }: {
   /** Lists the selected instance's devices; defaults to this PC. */
   backend?: BackendId;
+  /** The VMs of this PC, or null while they are not loaded. */
+  vms?: PairedDevicesVm[] | null;
   className?: string;
 }) {
   const {
     devices,
+    unpairedDevices,
     workspaces,
     loading,
     error,
@@ -39,7 +57,43 @@ export function PairedDevicesCard({
     updateWorkspaceAccess,
     setHelperApproval,
   } = usePairedDevices(backend);
-  const [pendingRemoval, setPendingRemoval] = useState<PairedDevice | null>(null);
+  const [pending, setPending] = useState<PendingRemoval | null>(null);
+  const [unpairFailed, setUnpairFailed] = useState(false);
+  const isHome = backend === undefined || backend === HOME_BACKEND;
+  const machine = isHome ? 'this computer' : 'this VM';
+  const pendingRemoval = pending?.device ?? null;
+  // A VM that the user adds while the dialog is open keeps the phone.
+  const shownVms = (vms ?? []).filter(({ id }) => pending?.vmIds?.includes(id));
+  const olderEntries = devices.filter((device) => device.olderEntry);
+
+  const unpair = async (kid: string, remoteIds: string[]) => {
+    setUnpairFailed(false);
+    try {
+      await unpairDevice(kid, remoteIds);
+    } catch {
+      setUnpairFailed(true);
+    }
+  };
+
+  const renderRow = (device: PairedDevice) => (
+    <DeviceRow
+      key={JSON.stringify([backend, device.kid])}
+      device={device}
+      workspaces={workspaces}
+      fetchSafetyNumber={fetchSafetyNumber}
+      verifyDevice={verifyDevice}
+      updateLocalAlias={updateLocalAlias}
+      updateWorkspaceAccess={updateWorkspaceAccess}
+      setHelperApproval={setHelperApproval}
+      onUnpair={() =>
+        setPending({
+          device,
+          vmIds: isHome ? (vms?.map(({ id }) => id) ?? null) : [],
+          alsoOnVms: true,
+        })
+      }
+    />
+  );
 
   return (
     <div
@@ -53,6 +107,11 @@ export function PairedDevicesCard({
         <Smartphone className="h-5 w-5 text-muted-foreground" />
         <span className="text-base font-semibold">Paired devices</span>
       </div>
+      {unpairFailed && (
+        <p className="text-sm text-destructive" role="alert">
+          Couldn’t un-pair this device.
+        </p>
+      )}
 
       {loading ? (
         <p className="text-sm text-muted-foreground">Checking paired devices…</p>
@@ -68,52 +127,176 @@ export function PairedDevicesCard({
           No devices paired yet. Sign in a phone to compare its safety number here.
         </p>
       ) : (
-        <div className="divide-y divide-border border-y border-border">
-          {devices.map((device) => (
-            <DeviceRow
-              key={JSON.stringify([backend, device.kid])}
-              device={device}
-              workspaces={workspaces}
-              fetchSafetyNumber={fetchSafetyNumber}
-              verifyDevice={verifyDevice}
-              updateLocalAlias={updateLocalAlias}
-              updateWorkspaceAccess={updateWorkspaceAccess}
-              setHelperApproval={setHelperApproval}
-              onUnpair={() => setPendingRemoval(device)}
-            />
-          ))}
-        </div>
+        <>
+          <div className="divide-y divide-border border-y border-border">
+            {devices.filter((device) => !device.olderEntry).map(renderRow)}
+          </div>
+          {olderEntries.length > 0 && (
+            <details>
+              <summary className="cursor-pointer text-sm text-muted-foreground">
+                Older entries of the same app ({olderEntries.length})
+              </summary>
+              <div className="mt-2 divide-y divide-border border-y border-border">
+                {olderEntries.map(renderRow)}
+              </div>
+            </details>
+          )}
+        </>
+      )}
+
+      {!loading && !error && unpairedDevices.length > 0 && (
+        <details>
+          <summary className="cursor-pointer text-sm text-muted-foreground">
+            Un-paired phones ({unpairedDevices.length})
+          </summary>
+          <ul className="mt-2 divide-y divide-border border-y border-border">
+            {unpairedDevices.map((device) => (
+              <li key={device.kid} className="space-y-1 py-3">
+                <p className="truncate text-sm font-medium">{device.name ?? 'Mobile device'}</p>
+                <p className="text-xs text-muted-foreground">
+                  Un-paired {formatPairedDate(device.at)}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Scan the QR code of {machine} with the phone to pair it again.
+                </p>
+                {device.vms
+                  ?.filter(({ confirmed }) => !confirmed)
+                  .map(({ remoteId }) => {
+                    const vm = vms?.find(({ id }) => id === remoteId);
+                    const name = vm?.name ?? 'a VM';
+                    return (
+                      <p key={remoteId} className="text-xs text-muted-foreground">
+                        Waiting for {name}. DevChain repeats this until the VM confirms.
+                        {vm && vm.version !== null && !vm.versionMatches && (
+                          <> Update DevChain on {name}.</>
+                        )}
+                      </p>
+                    );
+                  })}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       <ConfirmDialog
         open={pendingRemoval !== null}
         onOpenChange={(open) => {
-          if (!open) setPendingRemoval(null);
+          if (!open) setPending(null);
         }}
         onConfirm={() => {
-          if (pendingRemoval) void unpairDevice(pendingRemoval.kid);
+          if (!pending) return;
+          const remoteIds = pending.alsoOnVms ? shownVms.map(({ id }) => id) : [];
+          void unpair(pending.device.kid, remoteIds);
         }}
         title="Un-pair this device?"
         description={
-          <>
-            <span className="block">
-              Remove "{pendingRemoval ? displayName(pendingRemoval) : 'this device'}" from your
-              paired devices. Handy for clearing stale entries from old app installs. If it is still
-              your active phone, encryption re-establishes automatically the next time it connects.
-            </span>
-            {pendingRemoval?.localAlias !== undefined && pendingRemoval.label !== undefined && (
-              <span className="mt-2 block text-xs text-muted-foreground">
-                Reported name: {pendingRemoval.label}
+          pendingRemoval && (
+            <>
+              <span className="block">
+                "{displayName(pendingRemoval)}" loses its access to {machine}. It cannot connect
+                again by itself. To use it again, scan the QR code of {machine} with the phone.
               </span>
-            )}
-          </>
+              <span className="mt-2 block">
+                Paired {formatPairedDate(pendingRemoval.addedAt)} ·{' '}
+                {trustBadge(pendingRemoval).text}
+              </span>
+              {pendingRemoval.olderEntry && (
+                <span className="mt-2 block">
+                  This can still be a phone that you use. If you are not sure, compare its safety
+                  number first.
+                </span>
+              )}
+              {pendingRemoval.localAlias !== undefined && pendingRemoval.label !== undefined && (
+                <span className="mt-2 block text-xs text-muted-foreground">
+                  Reported name: {pendingRemoval.label}
+                </span>
+              )}
+              <span className="mt-2 block text-xs text-muted-foreground">
+                A new installation of the app that signs in to your account counts as a new phone.
+              </span>
+            </>
+          )
         }
-        confirmText="Un-pair"
+        confirmText={unpairButtonText(shownVms.length, pending?.alsoOnVms ?? true)}
+        wrapText
         cancelText="Cancel"
         variant="destructive"
-      />
+      >
+        {pending && shownVms.length > 0 && (
+          <VmScope
+            vms={shownVms}
+            checked={pending.alsoOnVms}
+            onCheckedChange={(alsoOnVms) => setPending({ ...pending, alsoOnVms })}
+          />
+        )}
+        {pending?.vmIds === null && (
+          <p className="text-sm">
+            DevChain could not read the list of your VMs. If you have VMs, this phone stays paired
+            with them.
+          </p>
+        )}
+      </ConfirmDialog>
     </div>
   );
+}
+
+const NO_VMS: PairedDevicesVm[] = [];
+
+/** The VMs that the un-pair reaches, or does not reach. Each one is named. */
+function VmScope({
+  vms,
+  checked,
+  onCheckedChange,
+}: {
+  vms: PairedDevicesVm[];
+  checked: boolean;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  return (
+    <div className="space-y-2 text-sm">
+      <div className="flex items-center gap-2">
+        <Checkbox
+          id="unpair-on-vms"
+          checked={checked}
+          onCheckedChange={(value) => onCheckedChange(value === true)}
+        />
+        <label htmlFor="unpair-on-vms" className="font-medium">
+          Also un-pair it on my VMs
+        </label>
+      </div>
+      <p id="unpair-vm-scope">
+        {checked
+          ? 'This phone loses its access to these VMs:'
+          : 'This phone stays paired with these VMs:'}
+      </p>
+      <ul
+        aria-labelledby="unpair-vm-scope"
+        className="max-h-60 list-disc space-y-1 overflow-y-auto pl-5"
+      >
+        {vms.map((vm) => (
+          <li key={vm.id}>
+            {vm.name}
+            <span className="text-muted-foreground">
+              {checked ? `: ${unpairTime(vm)}` : ` (${vm.online ? 'online' : 'offline'})`}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function unpairTime(vm: PairedDevicesVm): string {
+  if (!vm.online) return 'as soon as it is online';
+  if (vm.apiKeyRejected) return 'as soon as it accepts the API key of this computer';
+  return vm.versionMatches ? 'now' : 'now, or after an update if DevChain on this VM is too old';
+}
+
+function unpairButtonText(vmCount: number, alsoOnVms: boolean): string {
+  if (vmCount === 0) return 'Un-pair';
+  if (!alsoOnVms) return 'Un-pair only here';
+  return `Un-pair here and on ${vmCount} ${vmCount === 1 ? 'VM' : 'VMs'}`;
 }
 
 function displayName(device: Pick<PairedDevice, 'localAlias' | 'label'>): string {

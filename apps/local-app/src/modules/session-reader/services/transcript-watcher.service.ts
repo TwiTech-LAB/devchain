@@ -1,3 +1,6 @@
+import { NativeChildUsageReader } from '../../session-usage/native-child-usage.reader';
+import { composeSessionUsage, readChildUsage, type ChildUsage } from './compose-session-usage';
+import { SessionUsageCoordinator } from '../../session-usage/session-usage-coordinator';
 import { OnCatalogEvent } from '../../events/catalog/on-catalog-event';
 import { Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -6,6 +9,7 @@ import * as fsPromises from 'node:fs/promises';
 import {
   SessionCacheService,
   type GetOrParseResult,
+  type SessionCacheEntry,
   type SourceChangeKind,
 } from './session-cache.service';
 import {
@@ -21,7 +25,11 @@ import type {
   SessionSourceRef,
   TailDescriptor,
 } from '../adapters/session-reader-adapter.interface';
-import type { UnifiedMessage, UnifiedMetrics } from '../dtos/unified-session.types';
+import type {
+  NativeChildrenUsage,
+  UnifiedMessage,
+  UnifiedMetrics,
+} from '../dtos/unified-session.types';
 import { EventsService } from '../../events/services/events.service';
 import { SessionStepStore } from '../../sessions/services/session-step.store';
 import { ProviderAdapterFactory } from '../../providers/adapters/provider-adapter.factory';
@@ -35,7 +43,13 @@ import {
   type FileContentAnchors,
   type FileFreshnessSnapshot,
 } from './bounded-anchor-proof';
-import { computeLeadingContinuationFold, describeTail, mergeMetrics } from './metrics-merge';
+import {
+  computeLeadingContinuationFold,
+  describeTail,
+  isSidechainOnly,
+  mainThreadTimes,
+  mergeMetrics,
+} from './metrics-merge';
 import {
   estimateMessageTokens,
   estimateVisibleFromMessages,
@@ -53,6 +67,7 @@ import type { SessionStoppedEventPayload } from '../../events/catalog/session.st
 import type { SessionCrashedEventPayload } from '../../events/catalog/session.crashed';
 import {
   SESSION_TRANSCRIPT_TURN_SIGNAL,
+  SESSION_LOG_SIGNAL,
   type SessionTranscriptTurnSignal,
 } from '../../events/signals/session-turn-signals';
 
@@ -88,6 +103,9 @@ function assertNever(value: never): never {
 }
 
 interface MetricsSnapshot {
+  nativeChildren?: NativeChildrenUsage;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
   totalTokens: number;
   inputTokens: number;
   outputTokens: number;
@@ -99,6 +117,7 @@ interface MetricsSnapshot {
  * O(1) per-session state for the metrics-only lane (file+delta adapters without a cache entry).
  * The watcher advances this from small transient slices and drops the message bodies, so an
  * unviewed session costs O(new bytes) CPU and O(1) memory and never enters the parsed cache.
+ * The Codex continuation state also keeps one ID with token counts for each response.
  * Kept ALWAYS current — refreshed from every body-path result too — so no reseed is needed if
  * the entry is later evicted (eviction gives no signal).
  */
@@ -161,6 +180,17 @@ interface WatcherState {
   lastMetrics: MetricsSnapshot;
   /** Complete last parsed metrics for O(1) summary reads while this watcher is active. */
   lastSummaryMetrics: UnifiedMetrics | null;
+  parentMetrics?: UnifiedMetrics;
+  children?: ChildUsage;
+  /** A child ledger was read; before that, `lastSummaryMetrics` holds only the parent's usage. */
+  childrenRead?: boolean;
+  /** A summary read found no child ledger yet, so its caller composed a value of its own. */
+  summaryReadBeforeChildren?: boolean;
+  /**
+   * A poll tick is owed a child read. It survives coalescing into a parent refresh pass, which
+   * reads children only when the parent changed.
+   */
+  childPollDue?: boolean;
   /** Opaque DB freshness token from the last observed revision (DB sources). */
   lastFreshnessToken?: unknown;
   /** Numeric source revision for the cursor's first component. */
@@ -192,6 +222,21 @@ interface WatcherState {
   activeRefresh?: Promise<void>;
 }
 
+/** What a summary shows of composed usage; a child file revision alone is not visible. */
+function visibleUsage(metrics: UnifiedMetrics): string {
+  const children = metrics.nativeChildren;
+  return JSON.stringify([
+    metrics.inputTokens,
+    metrics.outputTokens,
+    metrics.cacheReadTokens,
+    metrics.cacheCreationTokens,
+    metrics.costUsd,
+    children?.count ?? 0,
+    children?.state ?? null,
+    [...new Set(children?.limitations ?? [])].sort(),
+  ]);
+}
+
 @Injectable()
 export class TranscriptWatcherService implements OnModuleDestroy {
   private readonly logger = new Logger(TranscriptWatcherService.name);
@@ -206,6 +251,8 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     @Optional() private readonly sessionSteps?: SessionStepStore,
     @Optional() private readonly providerAdapters?: ProviderAdapterFactory,
     @Optional() private readonly reportCapture?: TranscriptReportCapture,
+    @Optional() private readonly usage?: SessionUsageCoordinator,
+    @Optional() private readonly childReader?: NativeChildUsageReader,
   ) {}
 
   onModuleDestroy(): void {
@@ -432,6 +479,11 @@ export class TranscriptWatcherService implements OnModuleDestroy {
           }
           this.recordSteps(state, () => seed.recentSteps ?? [], seed.activityTitle);
         }
+        if (this.childReader && state.parentMetrics) {
+          await this.refreshUsage(state, state.parentMetrics);
+          if (!this.isCurrent(state)) return;
+        }
+        this.requestUsage(state);
         if (seedFreshnessToken !== undefined && this.isCurrent(state)) {
           state.lastFreshnessToken = seedFreshnessToken;
         }
@@ -443,6 +495,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       this.logger.warn({ error, sessionId }, 'Failed to seed watcher state — starting from zero');
     }
     if (!this.isCurrent(state)) return;
+    this.signalLog(state);
     state.pollTimer = setInterval(() => this.requestRefresh(state, true), STAT_POLL_INTERVAL_MS);
     state.active = false;
     if (state.pending) this.requestRefresh(state);
@@ -459,14 +512,69 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     );
   }
 
-  private toMetricsSnapshot(metrics: {
-    totalTokens: number;
-    inputTokens: number;
-    outputTokens: number;
-    costUsd: number;
-    messageCount: number;
-  }): MetricsSnapshot {
+  private setSummary(state: WatcherState, own: UnifiedMetrics) {
+    state.parentMetrics = own;
+    state.lastSummaryMetrics = composeSessionUsage(own, state.children);
+    state.lastMetrics = this.toMetricsSnapshot(state.lastSummaryMetrics);
+  }
+
+  private async refreshUsage(
+    state: WatcherState,
+    own: UnifiedMetrics,
+    ending = false,
+    notify = false,
+    continuation = state.lane?.continuationState,
+  ) {
+    const previous = state.lastSummaryMetrics;
+    state.childPollDue = false;
+    let ledger: ChildUsage | undefined;
+    try {
+      ledger = await readChildUsage(this.childReader, this.laneRef(state), continuation);
+    } catch (error) {
+      this.logger.warn(
+        { error, sessionId: state.sessionId },
+        'Retaining child usage until the next poll',
+      );
+      return;
+    }
+    if (!this.laneOwned(state, ending)) return;
+    const first = !state.childrenRead;
+    state.childrenRead = true;
+    // With no earlier part, a failed ledger is still the honest partial value to show.
+    if (ledger?.failed && state.children) {
+      this.logger.debug(
+        { sessionId: state.sessionId },
+        'Retaining child usage until the next poll',
+      );
+      return;
+    }
+    if (!first && previous && state.children?.revision === ledger?.revision) return;
+    if (!first && notify && !ending) this.requestUsage(state);
+    state.children = ledger;
+    this.setSummary(state, own);
+    const current = state.lastSummaryMetrics;
+    // A reader that arrived before the first ledger composed its own value; ask it to read again.
+    const changed = first
+      ? !ending && !!ledger && !!state.summaryReadBeforeChildren
+      : notify && !!previous && !!current && visibleUsage(previous) !== visibleUsage(current);
+    if (changed) {
+      await this.events.publish('session.runtime-context.updated', { sessionId: state.sessionId });
+    }
+  }
+
+  private async pollChildren(state: WatcherState) {
+    if (this.childReader && state.parentMetrics && this.isCurrent(state)) {
+      await this.refreshUsage(state, state.parentMetrics, false, true);
+    }
+  }
+
+  private toMetricsSnapshot(metrics: UnifiedMetrics): MetricsSnapshot {
     return {
+      ...(metrics.nativeChildren && {
+        nativeChildren: metrics.nativeChildren,
+        cacheReadTokens: metrics.cacheReadTokens,
+        cacheCreationTokens: metrics.cacheCreationTokens,
+      }),
       totalTokens: metrics.totalTokens,
       inputTokens: metrics.inputTokens,
       outputTokens: metrics.outputTokens,
@@ -505,8 +613,21 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         } else {
           // DB sources resolve the session via the source-ref; file sources by path.
           const source = state.sourceKind === 'db' && state.sourceRef ? state.sourceRef : filePath;
-          const session = await this.cacheService.getOrParse(sessionId, source, adapter);
-          finalMetrics = this.toMetricsSnapshot(session.metrics);
+          if (this.childReader) {
+            const result = await this.cacheService.getOrParseWithMeta(sessionId, source, adapter);
+            this.setSummary(state, result.session.metrics);
+            await this.refreshUsage(
+              state,
+              result.session.metrics,
+              true,
+              false,
+              result.continuationState,
+            );
+            finalMetrics = state.lastMetrics;
+          } else {
+            const session = await this.cacheService.getOrParse(sessionId, source, adapter);
+            finalMetrics = this.toMetricsSnapshot(session.metrics);
+          }
         }
         await this.captureReports(state, undefined, 'stop');
       }
@@ -550,8 +671,37 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     return this.watchers.get(sessionId)?.lastMessageCount ?? null;
   }
 
-  getLastKnownSummaryMetrics(sessionId: string): UnifiedMetrics | null {
-    return this.watchers.get(sessionId)?.lastSummaryMetrics ?? null;
+  getLastKnownSummaryMetrics(
+    sessionId: string,
+    source?: SessionSourceRef,
+    entry?: SessionCacheEntry,
+  ): UnifiedMetrics | null {
+    const state = this.watchers.get(sessionId);
+    if (!state || !state.lastSummaryMetrics) return null;
+    if (this.childReader && !state.childrenRead) {
+      state.summaryReadBeforeChildren = true;
+      return null;
+    }
+    // A row can already point at a rollback copy while its old watcher is winding down.
+    if (
+      source &&
+      (state.filePath !== source.filePath ||
+        state.providerName !== source.providerName ||
+        (source.kind === 'db' && state.providerSessionId !== source.providerSessionId))
+    )
+      return null;
+    if (entry) {
+      const sameParent =
+        state.sourceKind === 'db'
+          ? state.lastSourceVersion === entry.sourceVersion &&
+            JSON.stringify(state.lastFreshnessToken) === JSON.stringify(entry.freshnessToken)
+          : state.lane &&
+            state.lane.offset === entry.lastOffset &&
+            state.lane.fileIdentity === entry.fileIdentity &&
+            state.lane.revision === entry.lastMtime;
+      if (!sameParent) return null;
+    }
+    return state.lastSummaryMetrics;
   }
 
   invalidateLastKnownSummaryMetrics(sessionId: string): void {
@@ -615,9 +765,14 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     }
   }
 
+  private signalLog({ sessionId }: WatcherState): void {
+    this.eventEmitter?.emit(SESSION_LOG_SIGNAL, { sessionId });
+  }
+
   private requestRefresh(state: WatcherState, poll = false): void {
     if (!this.isCurrent(state)) return;
     state.pending = true;
+    if (poll && this.childReader) state.childPollDue = true;
     if (state.active || state.debounceTimer) return;
 
     const remaining = state.nextEligibleAt - performance.now();
@@ -659,6 +814,8 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       } else {
         await this.handleFileChanged(state);
       }
+      // A poll pass reads children itself or hands that read to the parent refresh it requests.
+      if (!poll && state.childPollDue && this.isCurrent(state)) await this.pollChildren(state);
     } catch (error) {
       this.logger.error({ error, sessionId: state.sessionId }, 'Source refresh failed');
     } finally {
@@ -685,6 +842,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
   private async checkDbPoll(state: WatcherState): Promise<void> {
     const adapter = this.adapterFactory.getAdapter(state.providerName);
     if (!adapter?.getFreshnessToken || !state.sourceRef) return;
+    if (!state.fsWatcher && this.followWal(state)) this.signalLog(state);
 
     let token: unknown;
     try {
@@ -697,8 +855,10 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     if (!this.isCurrent(state)) return;
 
     if (state.seedPending || JSON.stringify(token) !== JSON.stringify(state.lastFreshnessToken)) {
+      this.signalLog(state);
       this.requestRefresh(state);
     } else {
+      await this.pollChildren(state);
       await this.captureReports(state, undefined, 'poll');
     }
   }
@@ -735,6 +895,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
         await this.captureReports(state, stat, 'attach');
         if (!this.isCurrent(state)) return;
       }
+      this.signalLog(state);
       this.requestRefresh(state);
       this.logger.log(
         { sessionId, filePath: state.filePath },
@@ -760,10 +921,21 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       state.replacementPending ||
       stat.size !== state.lastSize
     ) {
+      this.signalLog(state);
       this.requestRefresh(state);
     } else {
+      await this.pollChildren(state);
       await this.captureReports(state, stat, 'poll');
     }
+  }
+
+  private requestUsage(state: WatcherState): void {
+    if (!this.isCurrent(state)) return;
+    this.usage?.changed(state.sessionId, {
+      providerName: state.providerName,
+      transcriptPath: state.filePath,
+      providerSessionId: state.sourceRef?.providerSessionId,
+    });
   }
 
   private async handleFileChanged(state: WatcherState): Promise<void> {
@@ -954,8 +1126,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     const lane = state.lane;
     if (!lane) return;
     state.lastMessageCount = lane.messageCount;
-    state.lastMetrics = this.toMetricsSnapshot(lane.metrics);
-    state.lastSummaryMetrics = lane.metrics;
+    this.setSummary(state, lane.metrics);
   }
 
   /**
@@ -987,8 +1158,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       metrics: result.session.metrics,
       tail: describeTail(last),
       visibleContextTokens,
-      firstMessageTimestamp: msgs.length > 0 ? msgs[0].timestamp.getTime() : undefined,
-      lastMessageTimestamp: last ? last.timestamp.getTime() : undefined,
+      ...mainThreadTimes(msgs),
       continuationState: result.continuationState,
       messageCount: msgs.length,
     };
@@ -998,11 +1168,11 @@ export class TranscriptWatcherService implements OnModuleDestroy {
   private advanceVisible(base: number, messages: UnifiedMessage[]): number {
     let visible = base;
     for (const m of messages) {
+      if (m.isSidechain) continue;
       if (m.isCompactSummary) {
         visible = 0; // reset AND drop the compact summary's own tokens
         continue;
       }
-      if (m.isSidechain) continue;
       visible += estimateMessageTokens(m.content);
     }
     return visible;
@@ -1023,22 +1193,19 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     const netNew = newMessages.length - fold.foldCount;
     const newCount = lane.messageCount + netNew;
     const newVisible = this.advanceVisible(lane.visibleContextTokens, newMessages);
-    const firstTs =
-      lane.firstMessageTimestamp ??
-      (newMessages.length > 0 ? newMessages[0].timestamp.getTime() : undefined);
-    // The merged tail is the slice's last message unless the whole slice folded onto the prior
-    // tail (then the tail — and its timestamp — is unchanged).
-    const lastTs =
-      netNew > 0
-        ? newMessages[newMessages.length - 1].timestamp.getTime()
-        : lane.lastMessageTimestamp;
+    const times = mainThreadTimes(newMessages, fold.foldCount);
+    const firstTs = lane.firstMessageTimestamp ?? times.firstMessageTimestamp;
+    const lastTs = times.lastMessageTimestamp ?? lane.lastMessageTimestamp;
     let durationMs = lane.metrics.durationMs;
     if (newCount >= 2 && firstTs !== undefined && lastTs !== undefined) {
       durationMs = lastTs - firstTs;
     }
     const derived = { messageCount: newCount, visibleContextTokens: newVisible, durationMs };
     lane.metrics = slice.metrics
-      ? mergeMetrics(lane.metrics, slice.metrics, derived)
+      ? mergeMetrics(lane.metrics, slice.metrics, {
+          ...derived,
+          sidechainOnly: isSidechainOnly(newMessages),
+        })
       : { ...lane.metrics, ...derived };
     lane.offset = slice.nextByteOffset;
     lane.anchors = proofAnchors;
@@ -1151,7 +1318,12 @@ export class TranscriptWatcherService implements OnModuleDestroy {
 
     this.markStatConsumed(state, stat);
     this.applyLaneToState(state);
+    if (!ending && state.lane && this.childReader) {
+      await this.refreshUsage(state, state.lane.metrics, false, !changed);
+      if (!this.isCurrent(state)) return;
+    }
     if (!ending && state.lane) {
+      this.requestUsage(state);
       this.emitTranscriptTurn(
         state,
         adapter,
@@ -1222,6 +1394,8 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     }
 
     await this.runFileLane(state, stat, adapter, false, { ending: true });
+    if (this.childReader && state.lane && this.laneOwned(state, true))
+      await this.refreshUsage(state, state.lane.metrics, true);
     return this.laneOwned(state, true) ? state.lastMetrics : fallback;
   }
 
@@ -1237,7 +1411,9 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     grew: boolean,
   ): void {
     if (!this.eventEmitter || !adapter.turnState) return;
+    const questionResult = adapter.questionResult?.(continuationState);
     const signal: SessionTranscriptTurnSignal = {
+      ...(questionResult && { questionResult }),
       sessionId: state.sessionId,
       providerName: state.providerName,
       turn: adapter.turnState(metrics, continuationState),
@@ -1257,8 +1433,7 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     state.lastChunkCount = buildChunks(result.session.messages).length;
     state.lastSourceVersion = result.sourceVersion;
     state.lastCursorProof = result.cursorProof;
-    state.lastMetrics = this.toMetricsSnapshot(result.session.metrics);
-    state.lastSummaryMetrics = result.session.metrics;
+    this.setSummary(state, result.session.metrics);
     state.inLane = false;
     if (stat && this.isLaneEligible(adapter)) this.refreshLaneFromResult(state, result, stat);
   }
@@ -1315,24 +1490,30 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     const deltaMessages = truncatedDeltaMessages.map(serializeMessageToWire);
 
     this.markStatConsumed(state, stat);
+    if (grew || isReplacement || sourceChangeKind !== 'cache-hit') this.requestUsage(state);
     this.emitTranscriptTurn(state, adapter, session.metrics, result.continuationState, grew);
     state.lastSourceVersion = sourceVersion;
     state.lastCursorProof = cursorProof;
     state.lastMessageCount = session.metrics.messageCount;
     state.lastChunkCount = chunks.length;
-    state.lastMetrics = this.toMetricsSnapshot(session.metrics);
-    state.lastSummaryMetrics = session.metrics;
     if (this.isLaneEligible(adapter)) this.refreshLaneFromResult(state, result, stat);
-
     const isInPlaceTailFold = boundaryFold && newMessageCount === 0 && !isFullRefresh;
-    if (isReplacement || changedCacheHit || requiresCanonicalRefetch(sourceChangeKind)) {
+    const refetch = isReplacement || changedCacheHit || requiresCanonicalRefetch(sourceChangeKind);
+    const delta = newMessageCount > 0 || isFullRefresh || isInPlaceTailFold;
+    this.setSummary(state, session.metrics);
+    if (this.childReader) {
+      await this.refreshUsage(state, session.metrics, false, !refetch && !delta);
+      if (!this.isCurrent(state)) return;
+    }
+
+    if (refetch) {
       await this.events.publish('session.transcript.updated', {
         kind: 'full-refetch-required',
         sessionId,
         transcriptPath: state.filePath,
         sourceChangeKind,
       });
-    } else if (newMessageCount > 0 || isFullRefresh || isInPlaceTailFold) {
+    } else if (delta) {
       await this.events.publish('session.transcript.updated', {
         kind: 'delta',
         sessionId,
@@ -1442,13 +1623,17 @@ export class TranscriptWatcherService implements OnModuleDestroy {
       const deltaChunks = truncatedDeltaChunks.map(serializeChunkToWire);
       const deltaMessages = truncatedDeltaMessages.map(serializeMessageToWire);
 
+      this.requestUsage(state);
       state.lastFreshnessToken = token;
       state.seedPending = false;
       state.lastSourceVersion = sourceVersion;
       state.lastMessageCount = session.metrics.messageCount;
       state.lastChunkCount = chunks.length;
-      state.lastMetrics = this.toMetricsSnapshot(session.metrics);
-      state.lastSummaryMetrics = session.metrics;
+      this.setSummary(state, session.metrics);
+      if (this.childReader) {
+        await this.refreshUsage(state, session.metrics);
+        if (!this.isCurrent(state)) return;
+      }
 
       // Emit on ANY revision change (newMessageCount may be 0 for in-place edits).
       await this.events.publish('session.transcript.updated', {
@@ -1484,6 +1669,8 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     const { sessionId } = state;
     const watcher = fs.watch(state.watchPath, (eventType) => {
       if (!this.isCurrent(state) || state.fsWatcher !== watcher) return;
+      if (eventType === 'rename' && state.sourceKind === 'db') this.followWal(state);
+      this.signalLog(state);
       if (eventType === 'change' || eventType === 'rename') {
         this.requestRefresh(state);
       }
@@ -1497,6 +1684,22 @@ export class TranscriptWatcherService implements OnModuleDestroy {
     });
 
     return watcher;
+  }
+
+  /**
+   * SQLite deletes the `-wal` file when the last program closes the database, and the next program
+   * makes a new one. Without a file, the poll tries again.
+   */
+  private followWal(state: WatcherState): boolean {
+    const previous = state.fsWatcher;
+    state.fsWatcher = null;
+    previous?.close();
+    try {
+      state.fsWatcher = this.createFsWatcher(state);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private reopenFsWatcher(state: WatcherState): void {

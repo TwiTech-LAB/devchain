@@ -325,8 +325,8 @@ describe('Codex pipeline: fixture → parser → unified model', () => {
     const result = await parseCodexJsonl(filePath);
 
     expect(result.metrics.inputTokens).toBe(650);
-    // output + reasoning: 120 + 45 = 165
-    expect(result.metrics.outputTokens).toBe(165);
+    // The 120 output tokens already include the 45 reasoning tokens.
+    expect(result.metrics.outputTokens).toBe(120);
     expect(result.metrics.cacheReadTokens).toBe(200);
   });
 

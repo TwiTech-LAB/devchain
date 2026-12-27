@@ -1,20 +1,18 @@
 import { Logger } from '@nestjs/common';
 import type { PricingServiceInterface } from '../services/pricing.interface';
+import { resolveCatalogKey, type ModelAliases } from './catalog-key';
 
 /**
  * GitHub Copilot model → `pricing.json` key mapping (USD cost parity).
  *
  * Copilot proxies third-party models (Claude / GPT / Gemini) and records the
  * underlying model id in `assistant.message.model`, `session.shutdown.modelMetrics`
- * keys, and `currentModel`. Per spike S3 (epic 02db5306, APPROVED), the observed
- * id convention is `<family>-<variant>-<version>` (captured exactly:
- * `claude-haiku-4.5`, `gpt-5-mini`) — matching the LiteLLM / `pricing.json` key
- * style. Only two families were capturable on this host (the GitHub account is
- * entitlement-limited; backlog 829f9fd9 tracks validating more), so — exactly
- * like `antigravity-model-pricing.ts` — this maps on the model FAMILY via regex
- * to an EXACT `pricing.json` key rather than enumerating every id. Extend the
- * rules as new ids are observed; all target keys are already present in
- * `data/pricing.json` (verified), so no pricing-data regeneration is required.
+ * keys, and `currentModel`, in the form `<family>-<variant>-<version>`
+ * (`claude-haiku-4.5`, `gpt-5-mini`). `pricing.json` has `github_copilot/` entries
+ * for most of them, which can differ from the generic rate; `resolveCatalogKey`
+ * tries those first. The rules below only add spellings that the catalog lacks,
+ * and each matches a WHOLE id: an unlisted variant is unpriced and never gets
+ * the price of its family.
  *
  * `auto` is a SELECTOR, not a billable model (`session.model_change.newModel`):
  * it returns `null`. Callers must resolve `auto` to the concrete per-message
@@ -27,37 +25,36 @@ import type { PricingServiceInterface } from '../services/pricing.interface';
 
 const logger = new Logger('CopilotModelPricing');
 
-/**
- * Family matchers, checked in order against the lower-cased model id. ORDER
- * MATTERS: more specific variants precede their base (e.g. `gpt-5-mini` before
- * `gpt-5`). Each `pricingKey` is an EXACT key present in `data/pricing.json`.
- */
+// `max` is not listed: it also names models (`gpt-5.1-codex-max`).
+const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh)$/;
+
+/** Each `pricingKey` is an EXACT key present in `data/pricing.json`. */
 const FAMILY_RULES: Array<{ test: RegExp; pricingKey: string }> = [
-  // Copilot emits dot-form ids (e.g. `claude-haiku-4.5`); the Claude keys in
-  // pricing.json are the DASH form (`claude-haiku-4-5`), so the map translates.
-  { test: /claude.*haiku.*4[.\-]?5|haiku-4-5/, pricingKey: 'claude-haiku-4-5' },
-  { test: /claude.*sonnet.*4[.\-]?5|sonnet-4-5/, pricingKey: 'claude-sonnet-4-5' },
-  { test: /claude.*opus.*4[.\-]?5|opus-4-5/, pricingKey: 'claude-opus-4-5' },
-  { test: /gpt-?5-?mini/, pricingKey: 'gpt-5-mini' },
-  { test: /gpt-?5/, pricingKey: 'gpt-5' },
-  { test: /gemini.*2[.\-]?5.*pro/, pricingKey: 'gemini-2.5-pro' },
-  { test: /gemini.*2[.\-]?5.*flash/, pricingKey: 'gemini-2.5-flash' },
+  { test: /^(claude-)?haiku-4[.-]5$/, pricingKey: 'claude-haiku-4-5' },
+  { test: /^(claude-)?sonnet-4[.-]5$/, pricingKey: 'claude-sonnet-4-5' },
+  { test: /^(claude-)?opus-4[.-]5$/, pricingKey: 'claude-opus-4-5' },
+  { test: /^gpt-?5-?mini$/, pricingKey: 'gpt-5-mini' },
+  { test: /^gpt-?5$/, pricingKey: 'gpt-5' },
+  { test: /^gemini-2[.-]5-pro$/, pricingKey: 'gemini-2.5-pro' },
+  { test: /^gemini-2[.-]5-flash$/, pricingKey: 'gemini-2.5-flash' },
 ];
 
 /**
- * Resolve the exact `pricing.json` key for a Copilot underlying model id, or
- * `null` when the id is empty, `auto`, or matches no known family (the caller
- * treats `null` as a fail-loud "unknown model" signal, never silently free).
+ * The generic `pricing.json` key that a Copilot model id is a spelling of, or
+ * `null` when the id is empty, `auto`, or has no rule (the caller treats `null`
+ * as a fail-loud "unknown model" signal, never silently free).
  */
 export function mapCopilotModelToPricing(modelId?: string | null): string | null {
   if (!modelId) return null;
-  const haystack = modelId.trim().toLowerCase();
-  if (haystack.length === 0 || haystack === 'auto') return null;
-  for (const rule of FAMILY_RULES) {
-    if (rule.test.test(haystack)) return rule.pricingKey;
-  }
-  return null;
+  const id = modelId.trim().toLowerCase().replace(EFFORT_SUFFIX_RE, '');
+  return FAMILY_RULES.find((rule) => rule.test.test(id))?.pricingKey ?? null;
 }
+
+export const COPILOT_MODEL_ALIASES: ModelAliases = {
+  prefix: 'github_copilot/',
+  effort: EFFORT_SUFFIX_RE,
+  spelling: mapCopilotModelToPricing,
+};
 
 /** Per-message token usage for Copilot cost calculation. */
 export interface CopilotPricingUsage {
@@ -68,9 +65,9 @@ export interface CopilotPricingUsage {
 }
 
 /**
- * Compute USD cost for a Copilot message by mapping its underlying model id to a
- * `pricing.json` key and delegating to `PricingService`. An UNKNOWN model (no
- * family match) is fail-loud: it logs a WARNING and returns `$0` — it never
+ * Compute USD cost for a Copilot message by resolving its underlying model id to
+ * a `pricing.json` key and delegating to `PricingService`. An UNKNOWN model (no
+ * catalog entry) is fail-loud: it logs a WARNING and returns `$0` — it never
  * folds into parity or invents a rate. (Copilot's own `session.shutdown`
  * `requests.cost` AI-Credits figure is a separate native metric, not this USD map.)
  */
@@ -80,11 +77,11 @@ export function calculateCopilotMessageCost(
   pricingService: PricingServiceInterface,
   log: Pick<Logger, 'warn'> = logger,
 ): number {
-  const pricingKey = mapCopilotModelToPricing(modelId);
+  const pricingKey = resolveCatalogKey(modelId, pricingService, COPILOT_MODEL_ALIASES)?.key;
   if (!pricingKey) {
     log.warn(
       `No USD pricing mapping for Copilot model "${modelId ?? ''}" — cost reported as $0 ` +
-        `(not folded into parity). Add a family rule in copilot-model-pricing.ts.`,
+        `(not folded into parity). Refresh pricing.json, or add a spelling in copilot-model-pricing.ts.`,
     );
     return 0;
   }

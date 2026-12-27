@@ -12,6 +12,7 @@ import { removeGitShimFromPath } from './common/git-shim-paths';
 import { hasUiBuild, resolveUiRoot } from './modules/ui/ui-root';
 import { registerHostApiKeyBoundary } from './modules/remotes/host/host-api-key.setup';
 import { registerHostTls } from './modules/remotes/host/host-tls.setup';
+import { SessionUsageDrainService } from './modules/session-usage/session-usage-drain.service';
 
 async function bootstrap() {
   removeGitShimFromPath();
@@ -109,6 +110,8 @@ async function bootstrap() {
   configureSwagger(app);
 
   await app.listen(config.PORT, config.HOST);
+  // After every start-up rehydrator: the drain reads provider sources.
+  app.get(SessionUsageDrainService).start();
 
   // Resolve actual port (may differ from config.PORT when PORT=0 for OS-assigned ports)
   const serverAddress = app.getHttpServer().address();

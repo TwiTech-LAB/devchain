@@ -33,7 +33,7 @@ export async function resolveEpicRelationTarget(
 /** The synchronous form for a transaction body; it always hides MCP-hidden prefix matches. */
 export function resolveEpicRelationTargetSync(
   storage: Pick<TransactionalStorage, 'getWorkspaceEpicsByIdPrefixSync'>,
-  focalEpicId: string,
+  focalEpicId: string | { projectId: string },
   relatedEpicAddress: string,
   trackScope?: EpicRelationReadOptions['trackScope'],
 ): EpicRelationCandidate {

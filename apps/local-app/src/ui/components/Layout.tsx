@@ -1,6 +1,6 @@
 import { ReactNode, useContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, matchPath, useLocation, useNavigate } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { useSelectedProject } from '../hooks/useProjectSelection';
 import { useProjectActivityReporter } from '../hooks/useProjectActivityReporter';
 import { preloadReviewsPage } from '../pages/ReviewsPage.lazy';
@@ -14,11 +14,7 @@ import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import { GithubStarPrompt } from './GithubStarPrompt';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Breadcrumbs, ToastHost, EpicSearchInput, type BreadcrumbItem } from './shared';
-import {
-  TerminalDock,
-  OPEN_TERMINAL_DOCK_EVENT,
-  TERMINAL_SESSIONS_QUERY_KEY,
-} from './terminal-dock';
+import { TerminalDock, OPEN_TERMINAL_DOCK_EVENT } from './terminal-dock';
 import {
   TerminalWindowsProvider,
   TerminalWindowsLayer,
@@ -26,10 +22,11 @@ import {
   useTerminalWindows,
 } from '../terminal-windows';
 import { useAppSocket } from '../hooks/useAppSocket';
+import { useCloseEndedSessionWindows } from '../hooks/useCloseEndedSessionWindows';
 import { isTerminalControl, terminalBlockedByDialog } from './terminal/terminal-controls';
 import { TerminalDrafts } from './terminal/useFormImageDraft';
 import { TerminalQuestionsProvider } from './terminal/questions/TerminalQuestionsProvider';
-import { ProjectGate, RemoteBadge, unusableRemote } from './BackendBoundary';
+import { ProjectGate, RemoteBadge, remoteUsable } from './BackendBoundary';
 import {
   Dialog,
   DialogContent,
@@ -55,7 +52,6 @@ import { fetchPreflightChecks } from '../lib/preflight';
 import { HOME_BACKEND, apiFetch } from '../lib/api-transport';
 import { healthQueries } from '../lib/health';
 import { fetchActiveSessions, type ActiveSession } from '../lib/sessions';
-import { isRollbackHeld, onRollbackHoldReleased } from '../lib/rollback-holds';
 import type { WsEnvelope } from '../lib/socket';
 import {
   Menu,
@@ -85,6 +81,7 @@ import {
   Package,
   Sparkles,
   GitCompareArrows,
+  ChartColumn,
   UsersRound,
   Cloud,
   Bell,
@@ -152,6 +149,7 @@ const navSections: NavSection[] = [
       { label: 'Chat', path: '/chat', icon: MessageSquare, waitsForRuntime: true },
       { label: 'Board', path: '/board', icon: LayoutGrid },
       { label: 'Reviews', path: '/reviews', icon: GitCompareArrows, waitsForRuntime: true },
+      { label: 'Analytics', path: '/analytics', icon: ChartColumn },
       { label: 'Registry', path: '/registry', icon: Package },
       { label: 'Skills', path: '/skills', icon: Sparkles },
       {
@@ -234,7 +232,14 @@ const routeRedirectMap: Record<string, { label: string; href: string }> = {
   epics: { label: 'Board', href: '/board' },
 };
 
-const SIDEBAR_COLLAPSED_STORAGE_KEY = 'devchain:sidebarCollapsed';
+// Holds the choice of the user only. The older key `devchain:sidebarCollapsed` was written on every
+// page load, so its value does not show a choice and is not read.
+const SIDEBAR_EXPANDED_STORAGE_KEY = 'devchain:sidebarExpanded';
+const DESKTOP_MEDIA_QUERY = '(min-width: 1024px)';
+
+/** The sidebar starts collapsed until the user expands it. */
+const readSidebarCollapsed = () =>
+  window.localStorage.getItem(SIDEBAR_EXPANDED_STORAGE_KEY) !== 'true';
 const DOCK_EXPANDED_STORAGE_KEY = 'devchain:dockExpanded';
 const OPEN_SESSIONS_STORAGE_KEY = 'devchain:terminalOpenSessionIds';
 
@@ -280,8 +285,7 @@ function RemoteGateStatusRow({ reason, children }: { reason: string; children: R
 export function Layout(props: LayoutProps) {
   const { selectedProjectId } = useSelectedProject();
   const backend = useOptionalBackend();
-  const ready =
-    !backend || (backend.ready && !(backend.activeRemote && unusableRemote(backend.activeRemote)));
+  const ready = remoteUsable(backend);
   return (
     <BreadcrumbsProvider>
       <TerminalWindowsProvider key={selectedProjectId}>
@@ -298,7 +302,6 @@ function LayoutShell({ children }: LayoutProps) {
   const [trackTarget, setTrackTarget] = useState<HTMLDivElement | null>(null);
   const { cloudUiEnabled, runtimeInfo, runtimeLoading } = useRuntime();
   const fetchFn = useFetchFactory();
-  const queryClient = useQueryClient();
   const location = useLocation();
   const navigate = useNavigate();
   const activeRemote = useOptionalBackend()?.activeRemote ?? null;
@@ -335,7 +338,7 @@ function LayoutShell({ children }: LayoutProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     if (typeof window === 'undefined') return false;
     if (window.innerWidth < 1024) return false;
-    return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === 'true';
+    return readSidebarCollapsed();
   });
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showThemeTerminalNotice, setShowThemeTerminalNotice] = useState(false);
@@ -604,18 +607,13 @@ function LayoutShell({ children }: LayoutProps) {
     setAutoCompactRec(null);
   }, [autoCompactRec]);
 
-  // Persist sidebar collapsed state
+  // Force-expand sidebar on small screens to prevent mobile UX trap; a wide screen gets the
+  // user's choice back.
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, sidebarCollapsed ? 'true' : 'false');
-  }, [sidebarCollapsed]);
-
-  // Force-expand sidebar on small screens to prevent mobile UX trap
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const mql = window.matchMedia('(min-width: 1024px)');
+    const mql = window.matchMedia(DESKTOP_MEDIA_QUERY);
     const handler = (e: MediaQueryListEvent) => {
-      if (!e.matches) setSidebarCollapsed(false);
+      setSidebarCollapsed(e.matches && readSidebarCollapsed());
     };
     mql.addEventListener('change', handler);
     return () => mql.removeEventListener('change', handler);
@@ -860,7 +858,11 @@ function LayoutShell({ children }: LayoutProps) {
   };
 
   const toggleSidebar = () => setSidebarOpen(!sidebarOpen);
-  const toggleCollapse = () => setSidebarCollapsed(!sidebarCollapsed);
+  const toggleCollapse = () => {
+    // `sidebarCollapsed` is the state before the click, so it is also the new "expanded" value.
+    window.localStorage.setItem(SIDEBAR_EXPANDED_STORAGE_KEY, String(sidebarCollapsed));
+    setSidebarCollapsed(!sidebarCollapsed);
+  };
   const hasProjects = projects.length > 0;
   const projectPath = selectedProject?.rootPath;
   const { items: breadcrumbItems } = useBreadcrumbs();
@@ -934,65 +936,7 @@ function LayoutShell({ children }: LayoutProps) {
     setSelectedProjectId(projectId);
   };
 
-  /** Sessions whose rollback hold ended and whose fresh list is not applied yet, with counts. */
-  const reconcilingSessionIdsRef = useRef(new Map<string, number>());
-  const handleDockSessionsChange = useCallback(
-    (sessionsList: ActiveSession[]) => {
-      setDockSessions(sessionsList);
-      const sessionIds = new Set(sessionsList.map((session) => session.id));
-      terminalWindows.forEach((window) => {
-        if (
-          window.sessionId &&
-          !sessionIds.has(window.sessionId) &&
-          !isRollbackHeld(window.sessionId) &&
-          !reconcilingSessionIdsRef.current.has(window.sessionId)
-        ) {
-          closeWindow(window.id);
-        }
-      });
-    },
-    [closeWindow, terminalWindows],
-  );
-
-  // A rollback hold hides only the lists that arrived during it, so its end gets a fresh list.
-  // Until that list is applied, a cached list from the stopped state must not close the window.
-  // `fetchQuery` also runs while the dock query is disabled (collapsed dock).
-  const handleDockSessionsChangeRef = useRef(handleDockSessionsChange);
-  handleDockSessionsChangeRef.current = handleDockSessionsChange;
-  useEffect(() => {
-    let active = true;
-    const unsubscribe = onRollbackHoldReleased((sessionId) => {
-      const reconciling = reconcilingSessionIdsRef.current;
-      reconciling.set(sessionId, (reconciling.get(sessionId) ?? 0) + 1);
-      const endReconcile = () => {
-        const count = (reconciling.get(sessionId) ?? 1) - 1;
-        if (count > 0) reconciling.set(sessionId, count);
-        else reconciling.delete(sessionId);
-      };
-      const queryKey = [...TERMINAL_SESSIONS_QUERY_KEY, selectedProjectId ?? 'all'] as const;
-      void (async () => {
-        let sessions: ActiveSession[];
-        try {
-          // A poll sent while the row was stopped must not land after this list.
-          await queryClient.cancelQueries({ queryKey });
-          sessions = await queryClient.fetchQuery({
-            queryKey,
-            queryFn: () => fetchActiveSessions(selectedProjectId ?? undefined, fetchFn),
-            staleTime: 0,
-          });
-        } finally {
-          endReconcile();
-        }
-        // A list of the project or backend that the user left must not close current windows.
-        if (!active) return;
-        handleDockSessionsChangeRef.current(sessions);
-      })().catch(() => undefined);
-    });
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, [fetchFn, queryClient, selectedProjectId]);
+  useCloseEndedSessionWindows(selectedProjectId);
 
   const handleDockSessionTerminated = useCallback(
     (sessionId: string) => {
@@ -1047,7 +991,7 @@ function LayoutShell({ children }: LayoutProps) {
       storedSessionIds.forEach((sessionId) => {
         const session = dockSessions.find((item) => item.id === sessionId);
         if (session && !terminalWindows.some((window) => window.id === sessionId)) {
-          openTerminalWindow(session);
+          openTerminalWindow(session, selectedProjectId);
         }
       });
     } catch {
@@ -1055,7 +999,7 @@ function LayoutShell({ children }: LayoutProps) {
     } finally {
       restoredWindowsRef.current = true;
     }
-  }, [dockSessions, openTerminalWindow, terminalWindows]);
+  }, [dockSessions, openTerminalWindow, selectedProjectId, terminalWindows]);
 
   return (
     <ToastHost>
@@ -1439,9 +1383,9 @@ function LayoutShell({ children }: LayoutProps) {
               onToggle={toggleTerminalDock}
               onOpenSession={(session) => {
                 setDockExpanded(true);
-                openTerminalWindow(session);
+                openTerminalWindow(session, selectedProjectId);
               }}
-              onSessionsChange={handleDockSessionsChange}
+              onSessionsChange={setDockSessions}
               onSessionTerminated={handleDockSessionTerminated}
               rightSlot={remoteDockSlot || (cloudUiEnabled ? <CloudStatusIndicator /> : null)}
             />

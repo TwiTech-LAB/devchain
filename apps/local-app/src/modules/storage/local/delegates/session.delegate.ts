@@ -95,6 +95,7 @@ export class SessionStorageDelegate extends BaseStorageDelegate implements Sessi
     }
 
     if (allSessionIds.length > 0) {
+      this.sessionUsage.sealSessionsSync(allSessionIds);
       const now = new Date().toISOString();
       this.db
         .update(sessions)
@@ -144,6 +145,11 @@ export class SessionStorageDelegate extends BaseStorageDelegate implements Sessi
       else deleteIds.push(...sessionIds);
     }
 
+    this.sessionUsage.sealSessionsSync([
+      ...deleteIds,
+      ...toReassign.map((row) => row.sessionId),
+      ...familyMoves.flatMap(([, ids]) => ids),
+    ]);
     if (deleteIds.length > 0) {
       this.db
         .delete(chatThreadSessionInvites)

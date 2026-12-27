@@ -64,14 +64,21 @@ function openTestCapacity(root) {
           workers INTEGER,
           automaticWorkers INTEGER,
           capacity INTEGER,
-          waited INTEGER NOT NULL DEFAULT 0
+          waited INTEGER NOT NULL DEFAULT 0,
+          shareKey TEXT
         )`);
-        if (
-          !db.pragma("table_info(jobs)").some(({ name }) => name === "waited")
-        )
+        const columns = db.pragma("table_info(jobs)").map(({ name }) => name);
+        if (!columns.includes("waited"))
           db.exec(
             "ALTER TABLE jobs ADD COLUMN waited INTEGER NOT NULL DEFAULT 0",
           );
+        if (!columns.includes("shareKey"))
+          db.exec("ALTER TABLE jobs ADD COLUMN shareKey TEXT");
+        // Only callers already attached at completion can collect an exit code.
+        db.exec(`CREATE TABLE IF NOT EXISTS followers (
+          tokenHash TEXT PRIMARY KEY, pid INTEGER NOT NULL,
+          leader TEXT NOT NULL, code INTEGER
+        )`);
       }).immediate();
       return scheduler(db);
     } catch (error) {
@@ -141,7 +148,7 @@ function scheduler(db) {
     "INSERT INTO jobs (tokenHash, pid, mode) VALUES (?, ?, ?)",
   );
   const grant =
-    db.prepare(`UPDATE jobs SET workers = ?, automaticWorkers = ?, capacity = ?, waited = ?
+    db.prepare(`UPDATE jobs SET workers = ?, automaticWorkers = ?, capacity = ?, waited = ?, shareKey = ?
     WHERE tokenHash = ? AND pid = ?`);
   const publish = db.prepare(`UPDATE jobs SET pgid = ?
     WHERE tokenHash = ? AND pid = ? AND workers IS NOT NULL AND pgid IS NULL`);
@@ -149,6 +156,22 @@ function scheduler(db) {
     "SELECT pgid FROM jobs WHERE tokenHash = ? AND pid = ?",
   );
   const remove = db.prepare("DELETE FROM jobs WHERE tokenHash = ? AND pid = ?");
+  const followers = db.prepare("SELECT tokenHash, pid FROM followers");
+  const follow = db.prepare(
+    "INSERT INTO followers (tokenHash, pid, leader) VALUES (?, ?, ?)",
+  );
+  const receipt = db.prepare(
+    "SELECT leader, code FROM followers WHERE tokenHash = ? AND pid = ?",
+  );
+  const finish = db.prepare("UPDATE followers SET code = ? WHERE leader = ?");
+  const detach = db.prepare(
+    "DELETE FROM followers WHERE tokenHash = ? AND pid = ?",
+  );
+  const liveLogs = db
+    .prepare(
+      "SELECT tokenHash FROM jobs WHERE shareKey IS NOT NULL UNION SELECT leader FROM followers",
+    )
+    .pluck();
 
   function write(operation) {
     const run = db.transaction(operation).immediate;
@@ -156,6 +179,9 @@ function scheduler(db) {
   }
 
   function liveJobs() {
+    for (const { tokenHash, pid } of followers.all()) {
+      if (!isAlive(pid)) detach.run(tokenHash, pid);
+    }
     return list.all().filter((job) => {
       // The launch gate cannot start a command before its group is published.
       if (isAlive(job.pid) || (job.pgid && isAlive(-job.pgid))) return true;
@@ -194,6 +220,13 @@ function scheduler(db) {
 
     const key = digest(owner.token);
     const jobs = liveJobs();
+    const joined = receipt.get(key, owner.pid);
+    if (joined) {
+      if (joined.code !== null) return { status: "finished", ...joined };
+      const leader = jobs.find((job) => job.tokenHash === joined.leader);
+      if (!leader || !isAlive(leader.pid)) return { status: "lost" };
+      return { status: "joined", leader: joined.leader };
+    }
     const current = jobs.find((job) => job.tokenHash === key);
     if (current && (current.pid !== owner.pid || current.mode !== mode))
       throw new Error("Mismatched full-tests owner or mode.");
@@ -203,6 +236,7 @@ function scheduler(db) {
         token: owner.token,
         workers: current.workers,
         automaticWorkers: current.automaticWorkers,
+        ...(current.shareKey && { runId: key }),
       };
     }
 
@@ -221,6 +255,24 @@ function scheduler(db) {
     }
 
     const active = jobs.filter((job) => job.workers !== null);
+    // A follower consumes no slots. Join before checking capacity, even if a
+    // full pool previously put this request in the FIFO.
+    const shareKey =
+      mode === "shared" &&
+      !parentToken &&
+      /^[a-f0-9]{64}$/.test(request.shareKey)
+        ? request.shareKey
+        : null;
+    if (shareKey) {
+      const match = active.find(
+        (job) => job.shareKey === shareKey && isAlive(job.pid),
+      );
+      if (match) {
+        if (current) remove.run(key, owner.pid);
+        follow.run(key, owner.pid, match.tokenHash);
+        return { status: "joined", leader: match.tokenHash };
+      }
+    }
     const head = jobs.find((job) => job.workers === null);
     const idle = active.length === 0;
     const { capacity, available } = budget(active, system);
@@ -250,23 +302,27 @@ function scheduler(db) {
       result.automaticWorkers,
       capacity,
       Number(waited),
+      shareKey,
       key,
       owner.pid,
     );
-    return { ...result, token: owner.token };
+    return { ...result, token: owner.token, ...(shareKey && { runId: key }) };
   });
 
   return {
     admit,
+    activeLogIds: () => retryBusy(() => new Set(liveLogs.all())),
     parentMode: write((token) => liveParent(liveJobs(), token)?.mode),
     publishGroup: write(({ token, pid }, pgid) => {
       if (!validPid(pgid)) throw new TypeError("Invalid process group.");
       return publish.run(pgid, digest(token), pid).changes === 1;
     }),
-    release: write(({ token, pid }) => {
+    release: write(({ token, pid }, code) => {
       const key = digest(token);
+      if (detach.run(key, pid).changes) return true;
       const job = find.get(key, pid);
       if (!job || (job.pgid && isAlive(-job.pgid))) return false;
+      if (Number.isInteger(code)) finish.run(code, key);
       return remove.run(key, pid).changes === 1;
     }),
     close: () => db.close(),

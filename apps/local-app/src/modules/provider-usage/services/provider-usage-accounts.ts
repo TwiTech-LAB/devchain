@@ -89,6 +89,15 @@ export function claudeConfigDir(env: Readonly<Record<string, string>>): string {
   return customDir !== null ? resolve(customDir) : join(homeDir(env), '.claude');
 }
 
+/** A parent Claude session leaks `CLAUDECODE` and `CLAUDE_CODE_*`; they change what the child loads. */
+export function withoutParentClaudeEnv(
+  env: Readonly<Record<string, string>>,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => key !== 'CLAUDECODE' && !key.startsWith('CLAUDE_CODE_')),
+  );
+}
+
 export function compareUsageAccounts(a: ProviderUsageAccount, b: ProviderUsageAccount): number {
   return (
     PROVIDER_USAGE_PROVIDERS.indexOf(a.provider) - PROVIDER_USAGE_PROVIDERS.indexOf(b.provider)
@@ -104,6 +113,6 @@ function valueOf(env: Readonly<Record<string, string>>, key: string): string | n
   return value === undefined || value === '' ? null : value;
 }
 
-function sha256Prefix(value: string): string {
+export function sha256Prefix(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 12);
 }

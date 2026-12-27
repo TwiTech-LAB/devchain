@@ -26,6 +26,9 @@ function createEpicContext(runtime: McpBindingRuntime): EpicToolContext {
       runtime.epicRelationsService ??
       createNullAdapter<EpicRelationsService>('EpicRelationsService'),
     resolveSessionContext: runtime.resolveSessionContext,
+    // Every real store has gate facts. A partial test store without them reads none.
+    gateEvents:
+      typeof runtime.storage.listGateEventsByEpic === 'function' ? runtime.storage : undefined,
     ...createExternalTaskReadDeps(runtime),
   };
 }

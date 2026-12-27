@@ -18,6 +18,7 @@ import type { SessionDto } from '../sessions/dtos/sessions.dto';
 import { ProjectWriteGate } from '../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../storage/write-gate/testing/project-write-gate.stub';
 import { createMockAgent as createAgentFixture } from '../../../test/factories';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
 
 /**
  * End-to-end integration test for the watcher → subscriber flow.
@@ -44,7 +45,7 @@ describe('Watcher → Subscriber E2E Flow', () => {
   };
   let mockTerminalIO: {
     captureHistory: jest.Mock;
-    sessionExists: jest.Mock;
+    checkSession: jest.Mock;
     deliver: jest.Mock;
     deliverImmediate: jest.Mock;
     sendControl: jest.Mock;
@@ -167,7 +168,7 @@ describe('Watcher → Subscriber E2E Flow', () => {
 
     mockTerminalIO = {
       captureHistory: jest.fn().mockResolvedValue({ ok: true, output: '' }),
-      sessionExists: jest.fn().mockResolvedValue(true),
+      checkSession: jest.fn().mockResolvedValue('alive'),
       deliver: jest.fn().mockResolvedValue({ confirmed: true, method: 'bracketed-paste' }),
       deliverImmediate: jest.fn().mockResolvedValue({ confirmed: true, method: 'bracketed-paste' }),
       sendControl: jest.fn().mockResolvedValue(undefined),
@@ -203,6 +204,7 @@ describe('Watcher → Subscriber E2E Flow', () => {
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         { provide: HooksService, useValue: { firedBeforeFence: () => false } },
         WatcherRunnerService,
+        ProjectChangeJournal,
         SubscriberExecutorService,
         AutomationSchedulerService,
         EventsService,

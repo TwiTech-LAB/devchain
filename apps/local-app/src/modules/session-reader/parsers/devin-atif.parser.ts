@@ -1,3 +1,5 @@
+import { addUsage, count, failedUsage, usageTime } from '../usage/jsonl-usage';
+import type { ModelUsage, UsageExtract } from '../usage/usage-extract.types';
 import { readFile } from 'node:fs/promises';
 import { createLogger } from '../../../common/logging/logger';
 import type {
@@ -66,9 +68,65 @@ interface AtifExport {
 /** System message prefix that marks a compaction/continuation point. */
 const COMPACTION_MARKER = 'You are continuing work from a previous conversation thread';
 
-/** Return the value when it is a finite number, else undefined. */
-function numOr(v: unknown): number | undefined {
-  return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+function stepUsage(step: AtifStep) {
+  const model =
+    nonEmptyString(step.model_name) ?? nonEmptyString(step.extra?.generation_model) ?? '';
+  const metrics = step.metrics;
+  const prompt = count(metrics?.prompt_tokens);
+  const cached = count(metrics?.cached_tokens);
+  const cacheCreation = count(metrics?.extra?.cache_creation_input_tokens);
+  const completion = count(metrics?.completion_tokens);
+  return {
+    signature: {
+      // ATIF may distinguish steps below millisecond precision.
+      timestamp: usageTime(step.timestamp) ? (step.timestamp ?? null) : null,
+      model,
+      prompt,
+      completion,
+      cached,
+      cacheCreation,
+    },
+    counts: {
+      input: prompt === null ? null : Math.max(0, prompt - (cached ?? 0)),
+      output: completion,
+      cacheRead: cached,
+      cacheWrite: cacheCreation,
+    },
+  };
+}
+
+export type DevinStepSignature = ReturnType<typeof stepUsage>['signature'];
+
+function parseExport(raw: string): AtifExport {
+  const doc: AtifExport = JSON.parse(raw);
+  if (!Array.isArray(doc?.steps)) throw new Error('Invalid ATIF steps');
+  return doc;
+}
+
+export function extractDevinUsage(raw: string): UsageExtract {
+  let doc: AtifExport;
+  try {
+    doc = parseExport(raw);
+  } catch {
+    return failedUsage();
+  }
+  const models = new Map<string, ModelUsage>();
+  const continuity: DevinStepSignature[] = [];
+  for (const step of doc.steps ?? []) {
+    if (step?.source !== 'agent' || !step.metrics) continue;
+    const { signature, counts } = stepUsage(step);
+    continuity.push(signature);
+    addUsage(models, signature.model, 'request', counts, usageTime(signature.timestamp), true);
+  }
+  return { ok: true, models: [...models.values()], limitations: [], continuity };
+}
+
+export async function readDevinUsage(filePath: string): Promise<UsageExtract> {
+  try {
+    return extractDevinUsage(await readFile(filePath, 'utf8'));
+  } catch {
+    return failedUsage();
+  }
 }
 
 /**
@@ -218,7 +276,7 @@ export async function parseDevinAtif(
 
   let doc: AtifExport;
   try {
-    doc = JSON.parse(raw) as AtifExport;
+    doc = parseExport(raw);
   } catch {
     // A malformed export (Devin writes through temp file + rename, so not a
     // half-written one). Never throw: report an empty result; the watcher reads
@@ -228,7 +286,6 @@ export async function parseDevinAtif(
       messages: [],
       metrics: emptyMetrics(),
       bytesRead,
-      // JSON.parse(raw) just failed, so only the text scan can find the id.
       sessionId: scanAtifSessionId(raw),
       warnings: ['Devin transcript is mid-rewrite or malformed — metrics deferred to next pass'],
     };
@@ -302,7 +359,7 @@ export async function parseDevinAtif(
   }
 
   for (const step of doc.steps ?? []) {
-    const source = step.source;
+    const source = step?.source;
     if (source !== 'system' && source !== 'user' && source !== 'agent') continue;
 
     const ts = step.timestamp ? new Date(step.timestamp) : new Date();
@@ -339,8 +396,8 @@ export async function parseDevinAtif(
 
     // source === 'agent' — one model call.
     lastConversationalSource = 'agent';
-    const model =
-      nonEmptyString(step.model_name) ?? nonEmptyString(step.extra?.generation_model) ?? '';
+    const { signature, counts } = stepUsage(step);
+    const { model } = signature;
     if (model) {
       primaryModel = model;
       modelsSet.add(model);
@@ -387,15 +444,12 @@ export async function parseDevinAtif(
       }
     }
 
-    // Per-step usage. `prompt_tokens` INCLUDES cached + cache-creation tokens,
-    // so the fresh-input share is the remainder (never negative).
-    const metrics = step.metrics;
-    if (metrics) {
-      const prompt = numOr(metrics.prompt_tokens) ?? 0;
-      const cacheRead = numOr(metrics.cached_tokens) ?? 0;
-      const cacheCreation = numOr(metrics.extra?.cache_creation_input_tokens) ?? 0;
-      const input = Math.max(0, prompt - cacheRead - cacheCreation);
-      const output = numOr(metrics.completion_tokens) ?? 0;
+    if (step.metrics) {
+      const prompt = signature.prompt ?? 0;
+      const cacheRead = counts.cacheRead ?? 0;
+      const cacheCreation = counts.cacheWrite ?? 0;
+      const input = counts.input ?? 0;
+      const output = counts.output ?? 0;
       buf.usage.input += input;
       buf.usage.output += output;
       buf.usage.cacheRead += cacheRead;

@@ -20,6 +20,7 @@ import {
   type TunnelOperatorSealedRequestFrame,
 } from '@devchain/shared';
 import { SealedClient } from '../../../packages/operator-helper/src/sealed-client';
+import { nothingHeld } from '../src/common/test/operator-held.fixture';
 import { startTwoInstances } from '../src/common/test/two-instance.fixture';
 import { fixtureTls } from '../src/common/test/tls-fixture';
 import { certificateFingerprint } from '../src/common/tls/certificate';
@@ -185,11 +186,16 @@ function peer(tunnel: TunnelOperatorService, role: 'home' | 'host') {
           | TunnelOperatorRequestFrame
           | TunnelOperatorSealedRequestFrame;
         if (request.type === TUNNEL_OPERATOR_FRAME_TYPE) {
-          const answer = await tunnel.handle(request);
+          const answer = await tunnel.handle(request, () => true, nothingHeld);
           if (request.fallback?.tokenChecked && answer.status === 200) delivered.push('token');
           ws.send(JSON.stringify(answer));
         } else if (request.type === TUNNEL_OPERATOR_SEALED_FRAME_TYPE) {
-          const answer = await tunnel.handleSealed(request, ready.instanceId);
+          const answer = await tunnel.handleSealed(
+            request,
+            ready.instanceId,
+            () => false,
+            nothingHeld,
+          );
           if (
             request.fallback &&
             isE2eeEnvelope(request.frame.envelope) &&

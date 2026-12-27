@@ -1,4 +1,5 @@
 import type {
+  ReviewDelivery,
   AssignmentIdentity,
   MessageDeliveryMode,
 } from '../../sessions/services/message-pool.types';
@@ -10,7 +11,7 @@ export type {
 
 export type DeliveryKind = 'mcp.direct' | 'mcp.project' | 'pooled';
 
-export interface DeliveryMessage {
+export interface DeliveryMessage extends ReviewDelivery {
   readonly assignment?: AssignmentIdentity;
   readonly kind: DeliveryKind;
   readonly body: string;
@@ -49,15 +50,6 @@ export interface DeliveryPolicy {
   readonly immediate?: boolean;
   readonly submitKeys?: readonly string[];
   readonly skipConfirmation?: boolean;
-  /**
-   * Keys sent to the tmux session BEFORE the paste (e.g. `['Escape']` to dismiss
-   * an open AskUserQuestion picker so the pasted text lands as a normal user turn
-   * instead of selecting the highlighted option). Paired with `preDelayMs` to let
-   * the TUI settle before the paste. Only honored on the immediate delivery path.
-   */
-  readonly preKeys?: readonly string[];
-  /** Delay (ms) after `preKeys` and before the paste. Ignored without `preKeys`. */
-  readonly preDelayMs?: number;
   /**
    * When true, delivery requires an already-active session and will NOT
    * auto-launch one. If the recipient has no active session the delivery fails

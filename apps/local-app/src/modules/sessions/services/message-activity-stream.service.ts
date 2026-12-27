@@ -1,4 +1,9 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import {
+  STORAGE_SERVICE,
+  type ProjectStorage,
+  type GateEventStorage,
+} from '../../storage/interfaces/storage.interface';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import {
   REALTIME_BROADCASTER,
   type RealtimeBroadcaster,
@@ -15,6 +20,9 @@ import type { MessageLogEntry, PoolDetails } from './message-pool.types';
  * Topics:
  * - messages/activity: enqueued, delivered, failed
  * - messages/pools: updated
+ *
+ * It also writes facts: for a message of a review request, `recordOutcome` appends the pool
+ * outcome of the recipient (`delivered` or `failed`) to `gate_events`.
  */
 @Injectable()
 export class MessageActivityStreamService {
@@ -23,6 +31,10 @@ export class MessageActivityStreamService {
   constructor(
     @Inject(REALTIME_BROADCASTER)
     private readonly broadcaster: RealtimeBroadcaster,
+    @Optional()
+    @Inject(STORAGE_SERVICE)
+    private readonly storage?: Pick<ProjectStorage, 'runInSyncTransaction'> &
+      Pick<GateEventStorage, 'appendGateDeliveryInTransaction'>,
   ) {}
 
   /**
@@ -36,6 +48,7 @@ export class MessageActivityStreamService {
    * Broadcast when messages are successfully delivered as a batch.
    */
   broadcastDelivered(batchId: string, entries: MessageLogEntry[]): void {
+    for (const entry of entries) void this.recordOutcome(entry, 'delivered');
     this.broadcast('messages/activity', 'delivered', { batchId, entries });
   }
 
@@ -43,6 +56,7 @@ export class MessageActivityStreamService {
    * Broadcast when message delivery is unconfirmed (paste may have worked but can't verify).
    */
   broadcastUnconfirmed(batchId: string, entries: MessageLogEntry[]): void {
+    for (const entry of entries) void this.recordOutcome(entry, 'delivered');
     this.broadcast('messages/activity', 'unconfirmed', { batchId, entries });
   }
 
@@ -50,6 +64,7 @@ export class MessageActivityStreamService {
    * Broadcast when a message delivery fails.
    */
   broadcastFailed(entry: MessageLogEntry): void {
+    void this.recordOutcome(entry, 'failed');
     this.broadcast('messages/activity', 'failed', entry);
   }
 
@@ -58,6 +73,29 @@ export class MessageActivityStreamService {
    */
   broadcastPoolsUpdated(pools: PoolDetails[]): void {
     this.broadcast('messages/pools', 'updated', pools);
+  }
+
+  private async recordOutcome(
+    entry: MessageLogEntry,
+    outcome: 'failed' | 'delivered',
+  ): Promise<void> {
+    const { projectId, requestId, attemptId, agentId } = entry;
+    const storage = this.storage;
+    if (!storage || !requestId || !attemptId) return;
+    try {
+      await storage.runInSyncTransaction(() =>
+        storage.appendGateDeliveryInTransaction({
+          projectId,
+          requestId,
+          attemptId,
+          agentId,
+          outcome,
+        }),
+      );
+    } catch {
+      // Handover can freeze the project while a queued message is flushing.
+      this.logger.warn({ requestId, attemptId, agentId }, 'Could not record review delivery');
+    }
   }
 
   private broadcast(topic: string, type: string, payload: unknown): void {

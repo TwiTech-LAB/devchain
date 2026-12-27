@@ -17,6 +17,7 @@ import { OperatorMcpService } from './operator-mcp.service';
 import { OperatorPublicLinkModule } from './operator-public-link.module';
 import { OperatorResultStore } from './operator-result.store';
 import { OperatorTargetResolver } from './operator-target-resolver';
+import { OperatorWaitPermits } from './operator-wait-permits';
 
 @Module({
   imports: [
@@ -39,6 +40,7 @@ import { OperatorTargetResolver } from './operator-target-resolver';
     OperatorScopedProxy,
     OperatorResultStore,
     OperatorTargetResolver,
+    OperatorWaitPermits,
   ],
   exports: [OperatorHelperService, OperatorMcpAccessService, OperatorMcpRequestHandler],
 })

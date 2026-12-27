@@ -159,6 +159,28 @@ describe('SessionStorageDelegate (integration)', () => {
   // parkSessionsFromAgents
   // ==========================================
 
+  function seedPending(projectId: string, sessionId: string) {
+    sqlite
+      .prepare(
+        "INSERT INTO usage_runs(id,project_id,session_id,ordinal,kind,started_at,updated_at,capture_state) VALUES (?,?,?,0,'launch','0','0','final_pending')",
+      )
+      .run(sessionId, projectId, sessionId);
+    sqlite
+      .prepare(
+        "INSERT INTO usage_run_models(run_id,observed_model,model_evidence,input) VALUES (?,'model','request',30)",
+      )
+      .run(sessionId);
+  }
+  function expectSealed(sessionId: string) {
+    expect(
+      sqlite
+        .prepare(
+          'SELECT capture_state,limitations,input FROM usage_runs JOIN usage_run_models ON run_id=id WHERE session_id=?',
+        )
+        .get(sessionId),
+    ).toEqual({ capture_state: 'partial', limitations: '["source_gone_at_cleanup"]', input: 30 });
+  }
+
   describe('parkSessionsFromAgents', () => {
     it('returns empty map for empty agentIds (no-op)', async () => {
       const result = await service.parkSessionsFromAgents([]);
@@ -173,7 +195,9 @@ describe('SessionStorageDelegate (integration)', () => {
       const failedId = insertSession(agent.id, 'failed');
       const runningId = insertSession(agent.id, 'running');
 
+      seedPending(project.id, stoppedId);
       const result = await service.parkSessionsFromAgents([agent.id]);
+      expectSealed(stoppedId);
 
       const parkedIds = result.get(agent.id) ?? [];
       expect(parkedIds).toHaveLength(2);
@@ -248,6 +272,7 @@ describe('SessionStorageDelegate (integration)', () => {
 
       // Park first (set agent_id = NULL)
       await service.parkSessionsFromAgents([oldAgent.id]);
+      for (const id of [keepId, familyId, deleteId]) seedPending(project.id, id);
 
       await expect(
         service.applySessionPlan(
@@ -257,6 +282,7 @@ describe('SessionStorageDelegate (integration)', () => {
         ),
       ).resolves.toEqual({ byName: 1, byFamily: 1, deleted: 1 });
 
+      for (const id of [keepId, familyId, deleteId]) expectSealed(id);
       // Reassigned session points to new agent
       const keptRow = getSessionRow(keepId);
       expect(keptRow?.agent_id).toBe(newAgent.id);

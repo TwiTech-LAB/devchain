@@ -275,6 +275,8 @@ interface OperatorLinkAnnounceFields {
   resume?: string;
   /** The authenticated home instance binds its logical VM IDs to tunnel instance IDs. */
   members?: OperatorLinkMember[];
+  /** Key IDs of the approved helpers. Absent: an older client that sends no list. */
+  helperKids?: string[];
 }
 
 export interface TunnelOperatorLinkSetFrame extends OperatorLinkAnnounceFields {
@@ -296,6 +298,8 @@ export interface TunnelOperatorLinkResultFrame {
   permissionReceipt?: OperatorPermissionReceipt;
   progressReceipt?: OperatorProgressReceipt;
   accepted: boolean;
+  /** The bridge has no fresh proof of Identity for this update. The last accepted state stays. */
+  waiting?: 'identity';
   acceptedVersion?: string | null;
   stoppedAt?: string;
 }
@@ -574,7 +578,9 @@ function hasValidOperatorLinkAnnounceFields(value: unknown): boolean {
       (typeof value.linkHash === 'string' && isOperatorLinkHash(value.tokenSha256))) &&
     (isOperatorLinkHash(value.version) || (!value.publicEnabled && !('version' in value))) &&
     (!('resume' in value) || isOperatorLinkTimestamp(value.resume)) &&
-    (!('members' in value) || isOperatorLinkMembers(value.members))
+    (!('members' in value) || isOperatorLinkMembers(value.members)) &&
+    (!('helperKids' in value) ||
+      (Array.isArray(value.helperKids) && value.helperKids.every(isOperatorHelperKid)))
   );
 }
 
@@ -1017,6 +1023,8 @@ interface TunnelOperatorSealedFrame {
 export interface TunnelOperatorSealedRequestFrame extends TunnelOperatorSealedFrame {
   clientIp: string | null;
   frame: OperatorSealedRequest;
+  /** The key ID is not in the accepted list. Answer it like a helper that waits for approval. */
+  helperPending?: true;
   fallback?: OperatorFallbackContext;
 }
 
@@ -1048,6 +1056,7 @@ export function isTunnelOperatorSealedRequestFrame(
     (value.clientIp === null ||
       (typeof value.clientIp === 'string' && value.clientIp.length > 0)) &&
     isOperatorSealedRequest(value.frame) &&
+    (!('helperPending' in value) || value.helperPending === true) &&
     (!('fallback' in value) || isOperatorFallbackContext(value.fallback))
   );
 }

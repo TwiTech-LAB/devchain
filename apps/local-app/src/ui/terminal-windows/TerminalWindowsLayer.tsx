@@ -10,7 +10,7 @@ import { MoreVertical } from 'lucide-react';
 import { Rnd } from 'react-rnd';
 import { cn } from '@/ui/lib/utils';
 import { useTerminalWindows, type TerminalWindowState } from './TerminalWindowsContext';
-import { SessionSwitcher } from './SessionSwitcher';
+import { SessionSwitcher, type SessionSwitcherProps } from './SessionSwitcher';
 import { useTerminalWindowManager } from './TerminalSessionWindow';
 import { type ActiveSession } from '@/ui/lib/sessions';
 import { useTerminalAttachRevision } from '@/ui/lib/terminal-attach-revision';
@@ -47,7 +47,7 @@ interface FloatingWindowProps {
   onToggleMaximize: () => void;
   onClose: () => void;
   onUpdateBounds: (bounds: { width: number; height: number; x: number; y: number }) => void;
-  onSessionSwitch?: (session: ActiveSession) => void;
+  onSessionSwitch?: SessionSwitcherProps['onSessionSwitch'];
 }
 
 function FloatingWindow({
@@ -331,9 +331,13 @@ export function TerminalWindowsLayer() {
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);
 
   const openSession = useTerminalWindowManager();
-  const handleSessionSwitch = (windowId: string, session: ActiveSession) => {
+  const handleSessionSwitch = (
+    windowId: string,
+    session: ActiveSession,
+    projectId: string | null,
+  ) => {
     markWindowUsed(windowId);
-    if (!activateInline(session.id, 'input')) openSession(session);
+    if (!activateInline(session.id, 'input')) openSession(session, projectId);
   };
 
   useEffect(() => {
@@ -399,7 +403,7 @@ export function TerminalWindowsLayer() {
               if (window.attention) markWindowUsed(window.id);
               updateWindowBounds(window.id, bounds);
             }}
-            onSessionSwitch={(session) => handleSessionSwitch(window.id, session)}
+            onSessionSwitch={(...args) => handleSessionSwitch(window.id, ...args)}
           />
         );
       })}

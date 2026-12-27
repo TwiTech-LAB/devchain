@@ -7,6 +7,8 @@ import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../storage/db/schema';
 import { PAIRED_DEVICE_WORKSPACE_ACCESS_REVOKED_EVENT } from '../events/paired-device-workspace-access.events';
 import { E2eeDeviceStoreService } from './e2ee-device-store.service';
+import { E2eeVmLinksStore } from './e2ee-vm-links.store';
+import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { PairedDeviceWorkspaceAccessService } from './paired-device-workspace-access.service';
 
 const SECOND_WORKSPACE_ID = '11111111-1111-4111-8111-111111111111';
@@ -47,6 +49,8 @@ describe('PairedDeviceWorkspaceAccessService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         E2eeDeviceStoreService,
+        E2eeVmLinksStore,
+        { provide: STORAGE_SERVICE, useValue: { listRemoteOperatorLinkRegistrations: () => [] } },
         PairedDeviceWorkspaceAccessService,
         { provide: DB_CONNECTION, useValue: drizzle(sqlite) },
         { provide: EventEmitter2, useValue: emitter },
@@ -120,10 +124,12 @@ describe('PairedDeviceWorkspaceAccessService', () => {
       await service.updateAccess(KID_ONE, MULTI);
       devices.setLocalAlias(KID_ONE, 'My Pixel');
 
-      const reAdded = devices.add(
-        { kid: KID_ONE, publicKeyB64: 'public-one', trust: 'verified', verifiedVia: 'qr' },
-        { evictVerified: true },
-      );
+      const reAdded = devices.add({
+        kid: KID_ONE,
+        publicKeyB64: 'public-one',
+        trust: 'verified',
+        verifiedVia: 'qr',
+      });
 
       expect(reAdded).toMatchObject({
         trust: 'verified',
@@ -159,10 +165,12 @@ describe('PairedDeviceWorkspaceAccessService', () => {
       devices.revoke(KID_ONE);
       expect(() => service.getAccess(KID_ONE)).toThrow(NotFoundError);
 
-      devices.add(
-        { kid: KID_ONE, publicKeyB64: 'public-one', trust: 'verified', verifiedVia: 'qr' },
-        { evictVerified: true },
-      );
+      devices.add({
+        kid: KID_ONE,
+        publicKeyB64: 'public-one',
+        trust: 'verified',
+        verifiedVia: 'qr',
+      });
 
       expect(devices.get(KID_ONE)).toMatchObject({ trust: 'verified' });
       expect(devices.get(KID_ONE)?.localAlias).toBeUndefined();

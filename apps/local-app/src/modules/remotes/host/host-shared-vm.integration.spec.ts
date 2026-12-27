@@ -13,6 +13,7 @@ import { createReplicaDb, replicaSeeder } from '../replica/__fixtures__/replica-
 import { HostSharedVmController } from './host-shared-vm.controller';
 import { HostSharedVmService } from './host-shared-vm.service';
 import { HostSharedVmStore } from './host-shared-vm.store';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { HostHelperService } from './host-helper.service';
 import { ProcessExecutor } from '../../terminal/services/process-executor/process-executor.port';
 import { HostApiKeyModule } from './host-api-key.module';
@@ -63,6 +64,7 @@ describe('Shared VM host API', () => {
       providers: [
         HostSharedVmService,
         HostSharedVmStore,
+        ProjectChangeJournal,
         HostHelperService,
         { provide: DB_CONNECTION, useValue: db.db },
         { provide: ProcessExecutor, useValue: { run } },
@@ -263,7 +265,7 @@ describe('Shared VM host API', () => {
     ).toBe(204);
     const notices = (await app.inject({ url: `${BASE}/notices`, headers: AUTH })).json().notices;
     expect(notices).toEqual([{ ...notice, id: expect.any(String) }]);
-    expect(new HostSharedVmStore(db.db).notices()).toEqual(notices);
+    expect(new HostSharedVmStore(db.db, new ProjectChangeJournal()).notices()).toEqual(notices);
     for (let i = 0; i < 2; i++) {
       expect(
         (

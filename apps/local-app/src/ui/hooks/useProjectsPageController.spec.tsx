@@ -435,7 +435,10 @@ describe('useProjectsPageController semantic presentation', () => {
     const api = new InMemoryProjectsPageApi({
       projects: { items: [project('one')] },
       workspaces: [workspace('default', 0, { projectCount: 1 })],
-      pairedDevices: [{ kid: 'kid-1', label: 'Pixel' }],
+      pairedDevices: [
+        { kid: 'kid-1', label: 'Pixel' },
+        { kid: 'kid-0', label: 'Pixel', olderEntry: true },
+      ],
     });
     const { result } = renderController(api);
     await readyRows(result);
@@ -524,7 +527,10 @@ describe('useProjectsPageController semantic presentation', () => {
     const api = new InMemoryProjectsPageApi({
       projects: { items: [project('one')] },
       workspaces: [workspace('default', 0, { projectCount: 1 }), labs],
-      pairedDevices: [{ kid: 'kid-1', label: 'Pixel' }],
+      pairedDevices: [
+        { kid: 'kid-1', label: 'Pixel' },
+        { kid: 'kid-0', label: 'Pixel', olderEntry: true },
+      ],
       overrides: { updateProject: () => pendingMove },
     });
     const { result, queryClient } = renderController(api);

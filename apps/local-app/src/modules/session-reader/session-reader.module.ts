@@ -1,3 +1,4 @@
+import { SessionUsageModule } from '../session-usage/session-usage.module';
 import { SessionRowsModule } from '../storage/sessions/session-rows.module';
 import { Module, OnModuleInit } from '@nestjs/common';
 import { StorageModule } from '../storage/storage.module';
@@ -34,6 +35,7 @@ import { RuntimeContextCaptureModule } from '../runtime-context-capture/runtime-
 
 @Module({
   imports: [
+    SessionUsageModule,
     SessionRowsModule,
     StorageModule,
     EventsCoreModule,

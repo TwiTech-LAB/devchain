@@ -69,6 +69,13 @@ export function operatorResultProjects(
     const current = resources.requireWorkspace(id);
     if (decision.filter && !decision.filter.workspaceIds.includes(current)) denyWorkspace();
   };
+  // History rows can name deleted epics, agents and tracks, so they have no owner to look up.
+  // The service reads only the requested project's rows.
+  if (decision.operation.domain === 'analytics' || operation === 'projects.get-changes') {
+    if (decision.projectIds.length !== 1) denyWorkspace();
+    project(decision.projectIds[0]);
+    return [...returned].sort();
+  }
   if (operation === 'events.list' && isRecord(data) && Array.isArray(data.items)) {
     const projects = eventHistoryProjects(resources, decision);
     for (const event of data.items) {

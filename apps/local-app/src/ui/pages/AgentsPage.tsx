@@ -34,6 +34,9 @@ import { AgentFormDialog } from '@/ui/components/agent/AgentFormDialog';
 import type { AgentFormSubmitData } from '@/ui/components/agent/AgentFormDialog';
 import { AgentCard } from '@/ui/components/agent/AgentCard';
 import type { FetchFn } from '@/ui/lib/api-transport';
+import { fetchJsonOrThrow } from '@/ui/lib/http-json';
+import { fetchProviderConfigs } from '@/ui/lib/provider-configs';
+import { fetchProviderEfforts, launchModelOf } from '@/ui/lib/provider-efforts';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 
 // ============================================
@@ -72,18 +75,96 @@ async function deleteAgent(fetchFn: FetchFn, id: string) {
   }
 }
 
+/** Only the fields that the user changed. The server keeps every omitted field. */
+type AgentChanges = Partial<AgentFormSubmitData>;
+
+/**
+ * Compares the submitted form with the agent it was filled from. Sending an
+ * unchanged field would undo a change that another view saved meanwhile.
+ */
+function changedAgentFields(opened: AgentOrGuestItem, data: AgentFormSubmitData): AgentChanges {
+  const changes: AgentChanges = {};
+  if (data.name !== opened.name.trim()) changes.name = data.name;
+  if (data.description !== (opened.description?.trim() || null)) {
+    changes.description = data.description;
+  }
+  const isProjectOwner = data.isProjectOwner === true;
+  if (isProjectOwner !== opened.isProjectOwner) changes.isProjectOwner = isProjectOwner;
+
+  const { profileId, providerConfigId, modelOverride, effortOverride } = data;
+  if (
+    profileId !== (opened.profileId ?? '') ||
+    providerConfigId !== (opened.providerConfigId || null)
+  ) {
+    // A config belongs to one profile, and the overrides belong to the provider of the config.
+    return { ...changes, profileId, providerConfigId, modelOverride, effortOverride };
+  }
+  if (modelOverride !== (opened.modelOverride || null)) changes.modelOverride = modelOverride;
+  if (effortOverride !== (opened.effortOverride || null)) changes.effortOverride = effortOverride;
+  return changes;
+}
+
+const CONFIG_CHANGED_MESSAGE =
+  "This agent's configuration changed while you were editing. Nothing was saved. Close and reopen Edit Agent to see the current values, then make your change again.";
+const CONFIG_CHECK_FAILED_MESSAGE =
+  "Could not check the agent's current configuration. Nothing was saved. Try again.";
+
+const readForCheck = <T,>(read: Promise<T>): Promise<T> =>
+  read.catch(() => {
+    throw new Error(CONFIG_CHECK_FAILED_MESSAGE);
+  });
+
+/**
+ * Throws when a config, model or effort change no longer fits what another view saved since the
+ * form opened. Not atomic: the agent API has no conditional write, so a change between this read
+ * and the PATCH can still be overwritten or give a wrong pair.
+ */
+async function assertChangesStillFit(
+  fetchFn: FetchFn,
+  opened: AgentOrGuestItem,
+  changes: AgentChanges,
+): Promise<void> {
+  // A profile change always carries the config, so these three cover all four fields.
+  const configPicked = changes.providerConfigId !== undefined;
+  if (!configPicked && !('modelOverride' in changes) && !('effortOverride' in changes)) return;
+
+  const current = await readForCheck(
+    fetchJsonOrThrow<Agent>(`/api/agents/${opened.id}`, {}, CONFIG_CHECK_FAILED_MESSAGE, fetchFn),
+  );
+  const configChanged =
+    current.profileId !== opened.profileId ||
+    (current.providerConfigId || null) !== (opened.providerConfigId || null);
+  if (configPicked) {
+    if (configChanged) throw new Error(CONFIG_CHANGED_MESSAGE);
+    return;
+  }
+  const overridesChanged =
+    (current.modelOverride || null) !== (opened.modelOverride || null) ||
+    (current.effortOverride || null) !== (opened.effortOverride || null);
+  const changedElsewhere = configChanged || overridesChanged;
+  if (!changedElsewhere && !current.providerConfigId) return;
+
+  // Read also when the agent is unchanged: the same config can move to another provider.
+  const configs = await readForCheck(fetchProviderConfigs(fetchFn, current.profileId));
+  const config = configs.find(({ id }) => id === current.providerConfigId);
+  if (!config || config.providerId !== opened.providerConfig?.providerId) {
+    throw new Error(CONFIG_CHANGED_MESSAGE);
+  }
+  if (!changedElsewhere) return;
+
+  // The pair that the server would then store must still launch.
+  const model = changes.modelOverride !== undefined ? changes.modelOverride : current.modelOverride;
+  const effort =
+    changes.effortOverride !== undefined ? changes.effortOverride : current.effortOverride;
+  if (!(effort || config.effort) || launchModelOf(model, config)) return;
+  const catalog = await readForCheck(fetchProviderEfforts(fetchFn, config.providerId));
+  if (catalog.requiresModelForEffort) throw new Error(CONFIG_CHANGED_MESSAGE);
+}
+
 async function updateAgentRequest(
   fetchFn: FetchFn,
   id: string,
-  data: {
-    name?: string;
-    profileId?: string;
-    providerConfigId?: string | null;
-    modelOverride?: string | null;
-    effortOverride?: string | null;
-    isProjectOwner: boolean;
-    description?: string | null;
-  },
+  data: AgentChanges,
 ): Promise<Agent> {
   const res = await fetchFn(`/api/agents/${id}`, {
     method: 'PATCH',
@@ -293,50 +374,25 @@ export function AgentsPage() {
   });
 
   // ---- Update mutation ----
-  type UpdateAgentVars = {
-    id: string;
-    name: string;
-    profileId: string;
-    providerConfigId: string | null;
-    modelOverride: string | null;
-    effortOverride: string | null;
-    isProjectOwner: boolean;
-    description: string | null;
-  };
-
-  const updateMutation = useCrudMutation<Agent, UpdateAgentVars, void>({
-    mutationFn: (vars) =>
-      updateAgentRequest(fetchFn, vars.id, {
-        name: vars.name,
-        profileId: vars.profileId,
-        providerConfigId: vars.providerConfigId,
-        modelOverride: vars.modelOverride,
-        effortOverride: vars.effortOverride,
-        isProjectOwner: vars.isProjectOwner,
-        description: vars.description,
-      }),
+  const updateMutation = useCrudMutation<
+    Agent,
+    { id: string; opened: AgentOrGuestItem; changes: AgentChanges },
+    void
+  >({
+    mutationFn: async ({ id, opened, changes }) => {
+      await assertChangesStillFit(fetchFn, opened, changes);
+      return updateAgentRequest(fetchFn, id, changes);
+    },
     optimistic: {
       queryKey: agentsKey,
-      project: (previous, vars) => {
+      project: (previous, { id, changes }) => {
         const list = previous as AgentsList | undefined;
         if (!list) return previous;
         return {
           ...list,
           items: list.items.map((agent) => {
-            if (vars.isProjectOwner) {
-              if (agent.id !== vars.id) return { ...agent, isProjectOwner: false };
-            }
-            if (agent.id !== vars.id) return agent;
-            return {
-              ...agent,
-              name: vars.name,
-              profileId: vars.profileId,
-              providerConfigId: vars.providerConfigId,
-              modelOverride: vars.modelOverride,
-              effortOverride: vars.effortOverride,
-              description: vars.description,
-              isProjectOwner: vars.isProjectOwner,
-            } satisfies AgentOrGuestItem;
+            if (agent.id === id) return { ...agent, ...changes } satisfies AgentOrGuestItem;
+            return changes.isProjectOwner ? { ...agent, isProjectOwner: false } : agent;
           }),
         };
       },
@@ -378,13 +434,8 @@ export function AgentsPage() {
     setUpdatingAgentId(editAgent.id);
     updateMutation.mutate({
       id: editAgent.id,
-      name: data.name,
-      profileId: data.profileId,
-      providerConfigId: data.providerConfigId,
-      modelOverride: data.modelOverride,
-      effortOverride: data.effortOverride,
-      isProjectOwner: data.isProjectOwner === true,
-      description: data.description,
+      opened: editAgent,
+      changes: changedAgentFields(editAgent, data),
     });
   };
 

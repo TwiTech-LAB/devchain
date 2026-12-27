@@ -145,13 +145,7 @@ function build(overrides: {
     activeSessions,
     sessionReader,
     transcriptWatcher,
-    new UserAgentMessagingService(
-      storage,
-      activeSessions,
-      agentMessageDelivery,
-      pendingAskUserQuestion,
-      messageLogRead,
-    ),
+    new UserAgentMessagingService(storage, activeSessions, agentMessageDelivery, messageLogRead),
     messageLogRead,
     sessionLifecycle,
     operationTracker,
@@ -1255,61 +1249,17 @@ describe('MobileChatRpcService.sendMessage', () => {
     status: 'pending' as const,
   };
 
-  describe('picker dismissal (preKeys)', () => {
-    it('sends ESC before the answer paste when a question is pending for the session', async () => {
-      const { service, agentMessageDelivery } = buildSend({ pending: [pendingEntry] });
-
-      await service.sendMessage({ agentId: AGENT_A, projectId: PROJECT_ID, text: 'Red' });
-
-      const [, , policy] = (agentMessageDelivery.deliver as jest.Mock).mock.calls[0];
-      expect(policy).toMatchObject({
-        immediate: true,
-        requireActiveSession: true,
-        preKeys: ['Escape'],
-      });
-      expect(policy.preDelayMs).toBeGreaterThan(0);
+  it('sends no Escape and closes no question when a question is open', async () => {
+    const { service, agentMessageDelivery, pendingAskUserQuestion } = buildSend({
+      pending: [pendingEntry],
+      deliver: { status: 'delivered', results: [{ agentId: AGENT_A, status: 'delivered' }] },
     });
 
-    it('does NOT send preKeys when no question is pending (plain chat)', async () => {
-      const { service, agentMessageDelivery } = buildSend({ pending: [] });
+    await service.sendMessage({ agentId: AGENT_A, projectId: PROJECT_ID, text: 'just chatting' });
 
-      await service.sendMessage({ agentId: AGENT_A, projectId: PROJECT_ID, text: 'just chatting' });
-
-      const [, , policy] = (agentMessageDelivery.deliver as jest.Mock).mock.calls[0];
-      expect(policy.preKeys).toBeUndefined();
-      expect(policy).toEqual({ immediate: true, requireActiveSession: true });
-    });
-  });
-
-  describe('clear-on-send (pending AskUserQuestion)', () => {
-    it('clears the observed tool-use ID after a successful delivery', async () => {
-      const { service, pendingAskUserQuestion } = buildSend({
-        pending: [pendingEntry],
-        deliver: { status: 'delivered', results: [{ agentId: AGENT_A, status: 'delivered' }] },
-      });
-
-      await service.sendMessage({ agentId: AGENT_A, projectId: PROJECT_ID, text: 'answer' });
-
-      expect(pendingAskUserQuestion.clearByToolUseId).toHaveBeenCalledWith(
-        SESSION_A,
-        pendingEntry.toolUseId,
-      );
-    });
-
-    it('does NOT clear when delivery failed (SESSION_NOT_RUNNING race)', async () => {
-      const { service, pendingAskUserQuestion } = buildSend({
-        pending: [pendingEntry],
-        deliver: {
-          status: 'failed',
-          results: [{ agentId: AGENT_A, status: 'failed', error: 'SESSION_NOT_RUNNING' }],
-        },
-      });
-
-      await expect(
-        service.sendMessage({ agentId: AGENT_A, projectId: PROJECT_ID, text: 'answer' }),
-      ).rejects.toBeInstanceOf(AppError);
-      expect(pendingAskUserQuestion.clearByToolUseId).not.toHaveBeenCalled();
-    });
+    const [, , policy] = (agentMessageDelivery.deliver as jest.Mock).mock.calls[0];
+    expect(policy).toEqual({ immediate: true, requireActiveSession: true });
+    expect(pendingAskUserQuestion.clearByToolUseId).not.toHaveBeenCalled();
   });
 
   describe('clientMessageId / messageId threading', () => {

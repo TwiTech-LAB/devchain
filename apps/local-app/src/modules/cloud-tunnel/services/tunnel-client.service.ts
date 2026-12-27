@@ -18,12 +18,15 @@ import {
   TUNNEL_OPERATOR_PROGRESS_FRAME_TYPE,
   TUNNEL_PROGRESS_READ,
   OPERATOR_PERMISSION_CAPABILITY,
+  OPERATOR_ROUTINE_ANSWERS_CAPABILITY,
   isOperatorPermissionCapability,
+  isOperatorRoutineAnswersCapability,
   operatorPermissionProof,
   TUNNEL_OPERATOR_SCOPED_REQUEST,
   TUNNEL_OPERATOR_SCOPED_ANSWER,
   OperatorScopedRequestSchema,
   type OperatorScopedAnswer,
+  type OperatorScopedRequest,
   type OperatorPermissionPolicy,
   TUNNEL_PROGRESS_ANSWER,
   ProgressReadSchema,
@@ -33,6 +36,7 @@ import {
   type OperatorProgressPolicy,
   type AcceptedOperatorProgress,
   isOperatorProgressCapability,
+  isRepeatSafeOperatorMessage,
   isTunnelOperatorProgressRequestFrame,
   TUNNEL_OPERATOR_SEALED_FRAME_TYPE,
   TUNNEL_OPERATOR_SEALED_FRAME_VERSION,
@@ -72,8 +76,10 @@ import { HostOperatorPublicSettingsService } from '../../remotes/host/host-opera
 import { OperatorMcpAccessService } from '../../operator-mcp/operator-mcp-access.service';
 import {
   OperatorMcpTunnelStatus,
+  type AcceptedVmProgress,
   type OperatorMcpLinkConnectionStatus,
   type OperatorMcpPublicLinkStatus,
+  type OperatorMcpRelayStatus,
 } from '../../operator-mcp/operator-mcp-tunnel-status';
 import {
   OPERATOR_LINK_ACCEPTED_EVENT,
@@ -87,11 +93,14 @@ import {
   type OperatorPermissionHead,
 } from '../../settings/local/delegates/operator-mcp-settings.delegate';
 import { HOST_OPERATOR_PUBLIC_SETTINGS_CHANGED_EVENT } from '../../settings/local/delegates/operator-public-settings.delegate';
+import { codeReadingFromWire } from '../../settings/operator-public-settings';
 import {
   OPERATOR_DIRECTORY_CHANGED_EVENT,
   REMOTE_REGISTRATIONS_CHANGED_EVENT,
 } from '../../storage/remote-registration-events';
 import { TunnelKeypairService } from './tunnel-keypair.service';
+import { ConfirmedAccess, vmKey, type AccessSettings } from './confirmed-access';
+import { RelayExchange } from './relay-exchange';
 import { TunnelHandlerService } from './tunnel-handler.service';
 import { TunnelProgressReadService } from './tunnel-progress-read.service';
 import { operatorLinkNotFound, TunnelOperatorService } from './tunnel-operator.service';
@@ -113,11 +122,27 @@ const WORKSPACE_MODE_RECONCILE_CLOSE_REASON = 'workspace_mode_reconcile_failed';
 // How long to wait for the bridge's liveness reply before failing the query. Kept
 // short: the AUQ gate treats an unanswered query as "not live" and delivers native.
 const CONTROL_QUERY_TIMEOUT_MS = 5_000;
+// The bridge asks for a proof of Identity first (15 s), so a link result can need longer.
+const OPERATOR_LINK_TIMEOUT_MS = 20_000;
+/** In an outage of Identity, the bridge ends a tunnel this long after its last relay token. */
+const RELAY_OUTAGE_LIMIT_MS = 2 * 60 * 60 * 1000;
 
 /** Result of an SSE-liveness control query against the bridge. */
 export interface SseLivenessResult {
   live: boolean;
   lastSeenAt: number | null;
+}
+
+/** The result of a `code` operation, or a next part of it. An app cannot send a batch. */
+function readsCodeOperation({ params }: OperatorScopedRequest['body']): boolean {
+  const args = params?.arguments;
+  return (
+    !!args &&
+    typeof args === 'object' &&
+    'operation' in args &&
+    typeof args.operation === 'string' &&
+    args.operation.startsWith('code.')
+  );
 }
 
 @Injectable()
@@ -133,6 +158,17 @@ export class TunnelClientService
   private readyTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingChallenge: { nonce: string; ts: string } | null = null;
   private destroyed = false;
+  private connecting = false;
+  private readonly relay: RelayExchange;
+  /** The bridge sent a challenge that asks for a relay token on this socket. */
+  private relayChallenged = false;
+  private serverTooOld = false;
+  /** The relay token that this PC sent last, until the bridge says yes to it. */
+  private sentProof?: { nonce: string; endsAt: number };
+  /** The end of the last relay token that the bridge accepted on this socket. */
+  private provenUntil?: number;
+  /** An update that the bridge did not accept for lack of a proof. The tunnel stays open. */
+  private operatorLinkHeld = false;
   // True only between receiving `ready` and the socket being torn down. Gates push
   // sends so a frame is never written before the handshake completes or after close.
   private tunnelReady = false;
@@ -161,9 +197,19 @@ export class TunnelClientService
   private workspaceModeFlushPromise: Promise<void> | null = null;
   private operatorLinkSupported = false;
   private socketAccountId?: string;
+  private operatorRoutineAnswers: 'off' | 'offered' | 'enabled' = 'off';
   private operatorPermissions: 'off' | 'offered' | 'enabled' = 'off';
   private acceptedPermission?: OperatorPermissionPolicy;
-  private publicAccessEpoch = 0;
+  /** What the bridge accepted on this socket. Access goes on with it while a change waits. */
+  private confirmedAccess?: ConfirmedAccess;
+  /**
+   * What the bridge accepted last and each update after it, because an answer can get lost. It
+   * stays after the end of the connection. It opens no call. It only shows which versions must
+   * not come back.
+   */
+  private readonly knownAccess = new Map<string, ConfirmedAccess>();
+  /** By ID: updates that a newer one replaced. The bridge may have accepted them before that. */
+  private readonly replacedAccess = new Map<string, ConfirmedAccess>();
   private preparingPermissions = false;
   private operatorProgress: 'off' | 'offered' | 'enabled' = 'off';
   private bridgeSupportsVmFallback = false;
@@ -173,6 +219,8 @@ export class TunnelClientService
     progressRevision?: string;
     permissionRevision?: string;
     resume?: string;
+    vms: string;
+    access?: ConfirmedAccess;
   } | null = null;
   private acceptedProgress?: AcceptedOperatorProgress;
   private acceptedOperatorLinkVersion: string | null = null;
@@ -181,10 +229,13 @@ export class TunnelClientService
     publicEnabled: boolean;
     isHost: boolean;
     policy?: OperatorProgressPolicy;
-    permission?: OperatorPermissionPolicy;
+    access?: ConfirmedAccess;
     permissionsOnly: boolean;
+    helperKids: string[];
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
+  /** The newest update, if its answer did not come in time. The bridge can still accept it. */
+  private lateOperatorLink: typeof this.pendingOperatorLink = null;
   private pendingOperatorLinkStatus: {
     id: string;
     timer: ReturnType<typeof setTimeout>;
@@ -219,7 +270,9 @@ export class TunnelClientService
     // PC-side E2EE-required policy (Phase 2, Task:2): advertised in the attest capability
     // descriptor so the mobile negotiates consistently, AND enforced by TunnelRpcCryptoService.
     @Optional() @Inject(E2EE_REQUIRED_POLICY) private readonly e2eeRequired: boolean = false,
-  ) {}
+  ) {
+    this.relay = new RelayExchange(cloudSession, refreshGate);
+  }
 
   onModuleInit() {
     this.operatorStatus.bind(
@@ -233,6 +286,8 @@ export class TunnelClientService
       () => this.getAcceptedPermission(),
       () => this.permissionIdentity(),
     );
+    // The bridge can have accepted these settings before this start.
+    this.rememberAccess(this.accessOf(this.currentOperatorLink()));
     if (this.cloudSession.getStatus().connected) {
       this.connect();
     }
@@ -268,7 +323,6 @@ export class TunnelClientService
 
   @OnEvent(OPERATOR_MCP_PUBLIC_ACCESS_CHANGED_EVENT)
   handleOperatorSettingsChanged(): void {
-    this.publicAccessEpoch++;
     this.flushOperatorLink();
   }
 
@@ -286,19 +340,29 @@ export class TunnelClientService
   }
 
   private async connect(): Promise<void> {
-    if (this.destroyed || this.ws) return;
+    if (this.destroyed || this.ws || this.connecting) return;
 
     // Every new socket starts not-ready; push sends stay gated until its own `ready`.
     this.tunnelReady = false;
 
-    const token = this.cloudSession.getAccessToken();
-    if (!token) return;
+    if (!this.cloudSession.getAccessToken()) return;
+    if (this.relay.loginEndsWithin()) {
+      this.connecting = true;
+      await this.relay.refreshLogin();
+      this.connecting = false;
+      if (this.destroyed || !this.cloudSession.getAccessToken()) return;
+      if (this.relay.loginEndsWithin(0)) return this.scheduleReconnect();
+    }
+    this.relayChallenged = false;
+    this.sentProof = undefined;
+    this.provenUntil = undefined;
 
     const wsUrl = this.bridgeUrl().replace(/^http/, 'ws') + '/v1/tunnel';
 
     try {
       const socket = new WebSocket(wsUrl, {
-        headers: { Authorization: `Bearer ${token}` },
+        // The bridge never gets the account token.
+        headers: { 'x-devchain-relay-auth': '1' },
       });
       this.ws = socket;
       this.socketAccountId = this.cloudSession.getStatus().userId;
@@ -308,9 +372,9 @@ export class TunnelClientService
           logger.error({ err }, 'Failed to handle tunnel message');
         });
       });
-      socket.on('close', (code) => {
+      socket.on('close', (code, reason) => {
         if (this.ws !== socket) return;
-        void this.handleClose(code).catch((err: unknown) => {
+        void this.handleClose(code, String(reason)).catch((err: unknown) => {
           logger.error({ err, code }, 'Failed to handle tunnel close');
         });
       });
@@ -342,13 +406,45 @@ export class TunnelClientService
       const nonce = msg.nonce as string;
       const ts = msg.ts as string;
       this.pendingChallenge = { nonce, ts };
-      await this.respondToChallenge(socket, nonce, ts);
+      this.relayChallenged = msg.relayAuth !== undefined;
+      if (!this.relayChallenged) {
+        this.reportOldServer();
+        return socket.close();
+      }
+      this.serverTooOld = false;
+      const proof = await this.relay.exchange(nonce);
+      if (this.ws !== socket) return;
+      if (!proof) return socket.close();
+      this.sentProof = { nonce, endsAt: proof.endsAt };
+      await this.respondToChallenge(socket, nonce, ts, proof.token);
+      return;
+    }
+
+    if (msg.type === 'relay_auth') {
+      if (msg.kind === 'challenge' && typeof msg.nonce === 'string') {
+        await this.relay.answer(msg.nonce, (nonce, proof) => {
+          if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+          if (proof) this.sentProof = { nonce, endsAt: proof.endsAt };
+          socket.send(JSON.stringify({ type: 'relay_auth', v: 1, nonce, token: proof?.token }));
+        });
+      }
+      if (msg.kind === 'result' && msg.ok === true) {
+        if (msg.nonce === this.sentProof?.nonce) this.provenUntil = this.sentProof?.endsAt;
+        // Identity works again: send the newest state now. An update that already waits for
+        // its answer does the same after it.
+        if (this.operatorLinkHeld) {
+          this.operatorLinkHeld = false;
+          if (!this.pendingOperatorLink) this.lastAnnouncedOperatorLink = null;
+          this.flushOperatorLink();
+        }
+      }
       return;
     }
 
     if (msg.type === 'ready') {
       this.stopReadyTimeout();
       this.reconnectDelay = BASE_RECONNECT_DELAY;
+      this.provenUntil = this.sentProof?.endsAt;
       const instanceId = msg.instanceId as string;
       this.instanceId = instanceId;
       const operatorLink = isOperatorLinkReady(msg.operatorLink) ? msg.operatorLink : null;
@@ -363,6 +459,13 @@ export class TunnelClientService
         this.operatorPermissions === 'offered' &&
         this.operatorLinkSupported &&
         isOperatorPermissionCapability(msg.operatorPermissions)
+          ? 'enabled'
+          : 'off';
+      this.operatorRoutineAnswers =
+        this.operatorRoutineAnswers === 'offered' &&
+        this.operatorPermissions === 'enabled' &&
+        !this.hostHelper.isClaimedHost() &&
+        isOperatorRoutineAnswersCapability(msg.operatorRoutineAnswers)
           ? 'enabled'
           : 'off';
       this.bridgeSupportsVmFallback = this.operatorLinkSupported && operatorLink?.fallback === true;
@@ -414,8 +517,18 @@ export class TunnelClientService
       const parsed = OperatorScopedRequestSchema.safeParse(msg);
       if (!parsed.success) return;
       const frame = parsed.data;
-      const admission = frame.fallback ? undefined : this.getAcceptedPermission();
-      const accessEpoch = this.publicAccessEpoch;
+      if (this.operatorRoutineAnswers !== 'enabled') delete frame.context.routineAnswers;
+      const signedIn = !frame.fallback && !!this.permissionIdentity();
+      const access = signedIn ? this.confirmedAccess : undefined;
+      const start = access && this.narrowAccess();
+      const held = start && access.held(start);
+      // Only a write can make a project itself, and its result contains this project.
+      const older = [access?.policy, start?.announce.permissionPolicy];
+      const known = new Set(older.flatMap((p) => p?.projects ?? []).map((p) => p.projectId));
+      const isOwn = (id: string) => !isRepeatSafeOperatorMessage(frame.body) && !known.has(id);
+      const readsCode = access?.readsCode;
+      // No other answer has code, so the switch must not end other calls.
+      const isCodeCall = readsCodeOperation(frame.body);
       const current = () => {
         const identity = this.permissionIdentity();
         if (
@@ -437,34 +550,29 @@ export class TunnelClientService
           const snapshot = this.hostOperatorSettings.getSnapshot();
           const policy = this.hostOperatorSettings.getPermission(snapshot);
           if (snapshot && policy)
-            return { policy, confirmDestructive: snapshot.settings.confirmDestructive };
+            return {
+              policy,
+              confirmDestructive: snapshot.settings.confirmDestructive,
+              codeReadingEnabled: codeReadingFromWire(snapshot.settings),
+            };
           return;
         }
-        // A permitted move changes the directory itself. Bind this call to its accepted
-        // admission, while the handler checks live ownership before writes and release.
+        // The bridge checks the accepted settings only. This PC took away what is not in the
+        // newest ones, and the handler checks the live owner of each project.
+        const live = this.narrowAccess();
         if (
-          !admission ||
+          !access?.policy ||
           this.hostHelper.isClaimedHost() ||
           frame.context.homeInstanceId !== this.instanceId ||
-          this.publicAccessEpoch !== accessEpoch ||
-          this.acceptedOperatorLinkVersion !== admission.baseVersion
+          !access.allowsApp(frame.context, frame.clientIp) ||
+          (isCodeCall && access.readsCode !== readsCode)
         )
           return;
-        const live = this.currentOperatorLink().announce.permissionPolicy;
-        if (
-          !live ||
-          live.baseVersion !== admission.baseVersion ||
-          live.controlEnabled !== admission.controlEnabled
-        )
-          return;
-        const selection = frame.context.policy.effective;
-        if (selection.kind === 'selected') {
-          const known = new Set(live.workspaces.map(({ workspaceId }) => workspaceId));
-          if (!selection.workspaceIds.every((id) => known.has(id))) return;
-        }
         return {
-          policy: admission,
+          policy: access.policy,
+          held: (this.confirmedAccess ?? access).held(live, held, isOwn),
           confirmDestructive: this.operatorAccess.shouldConfirmDestructive(),
+          codeReadingEnabled: this.operatorAccess.isCodeReadingEnabled(),
         };
       };
       this.sendOperatorAnswer(socket, await this.operator.handleScoped(frame, current));
@@ -480,10 +588,14 @@ export class TunnelClientService
         this.ws === socket &&
         this.canPush() &&
         this.operatorProgress === 'enabled' &&
-        (!this.pendingOperatorLink || this.pendingOperatorLink.permissionsOnly) &&
         (read.op === 'home-page'
-          ? !this.hostHelper.isClaimedHost() && this.instanceId === read.homeInstanceId
-          : this.hostHelper.isClaimedHost() &&
+          ? !this.hostHelper.isClaimedHost() &&
+            this.instanceId === read.homeInstanceId &&
+            // The reader has an own answer for an address that the newest settings refuse.
+            (!!this.confirmedAccess?.allowsAddress(read.clientIp) ||
+              this.operatorAccess.checkProgress(read.clientIp) !== 'admitted')
+          : (!this.pendingOperatorLink || this.pendingOperatorLink.permissionsOnly) &&
+            this.hostHelper.isClaimedHost() &&
             this.instanceId === read.instanceId &&
             this.lastAnnouncedOperatorLink?.progressRevision === read.digest);
       this.sendOperatorAnswer(socket, await this.progressReads.handle(read, current));
@@ -501,10 +613,13 @@ export class TunnelClientService
     if (msg.type === TUNNEL_OPERATOR_SEALED_FRAME_TYPE) {
       if (isTunnelOperatorSealedRequestFrame(msg)) {
         const instanceId = this.getSealedInstanceId(msg.fallback !== undefined);
+        const { helperKid, op } = msg.frame;
+        const waits = () =>
+          op === 'call' && !msg.fallback && !this.confirmedAccess?.allowsHelper(helperKid);
         this.sendOperatorAnswer(
           socket,
           instanceId
-            ? await this.operator.handleSealed(msg, instanceId)
+            ? await this.operator.handleSealed(msg, instanceId, waits, () => this.heldAccess())
             : {
                 type: TUNNEL_OPERATOR_SEALED_FRAME_TYPE,
                 v: TUNNEL_OPERATOR_SEALED_FRAME_VERSION,
@@ -526,7 +641,9 @@ export class TunnelClientService
         ) {
           this.sendOperatorAnswer(socket, operatorLinkNotFound(msg.id));
         } else {
-          this.sendOperatorAnswer(socket, await this.operator.handle(msg));
+          const confirmed = () => !!this.confirmedAccess?.allowsLink(msg.clientIp);
+          const held = () => this.heldAccess();
+          this.sendOperatorAnswer(socket, await this.operator.handle(msg, confirmed, held));
         }
       } else if ('fallback' in msg) {
         const { fallback: _fallback, ...envelope } = msg;
@@ -674,6 +791,8 @@ export class TunnelClientService
     const publicUrlBase = this.instanceId
       ? `${this.bridgeUrl()}${OPERATOR_LINK_PATH_PREFIX}${encodeURIComponent(this.instanceId)}`
       : null;
+    // The given settings can be a preview, so they take nothing away.
+    this.narrowAccess();
     const { announce, revision, isHost } = this.currentOperatorLink(settings);
     const published =
       this.canPush() &&
@@ -683,6 +802,7 @@ export class TunnelClientService
         : this.lastAnnouncedOperatorLink?.publicEnabled === false &&
           this.lastAnnouncedOperatorLink.revision === revision &&
           this.pendingOperatorLink === null &&
+          !this.operatorLinkHeld &&
           this.acceptedOperatorLinkVersion === null);
     const identity = this.permissionIdentity();
     const publicPermissionsSupported = isHost
@@ -742,6 +862,7 @@ export class TunnelClientService
         }),
       publicFallbackSupported: this.canPush() ? this.bridgeSupportsVmFallback : null,
       publicPublishState: published ? 'accepted' : 'pending',
+      publicRelay: this.relayStatus(),
       boundVmIds: new Set(announce.members?.map(({ remoteId }) => remoteId)),
       vmEligibility: enabled && published ? this.operatorVmEligibility : undefined,
     };
@@ -900,7 +1021,7 @@ export class TunnelClientService
     prepare?: { identity: OperatorPermissionIdentity; head: OperatorPermissionHead };
     revision: string | null;
     isHost: boolean;
-  } {
+  } & Omit<AccessSettings, 'announce'> {
     if (this.hostHelper.isClaimedHost()) {
       const snapshot = this.hostOperatorSettings.getSnapshot();
       const settings = snapshot?.settings;
@@ -929,12 +1050,15 @@ export class TunnelClientService
               digest: progress.digest,
             },
           }),
+        helperKids: settings?.approvedHelpers?.map(({ kid }) => kid) ?? [],
         publicEnabled: settings?.publicEnabled ?? false,
         linkHash: settings?.publicEnabled && settings.tokenAccessEnabled ? settings.linkHash : null,
         tokenSha256: null,
         ...(settings?.publicEnabled ? { version: settings.version } : {}),
       };
-      return { announce, revision: snapshot?.revision ?? null, isHost: true };
+      const revision = snapshot?.revision ?? null;
+      const none = { allowlist: [], codeReading: false, confirmDestructive: true };
+      return { announce, revision, isHost: true, ...none, assignments: [], vms: [] };
     }
     const link = this.operatorPublicLink.read(homeSettings);
     const { publicEnabled, linkHash, tokenSha256, version, members, publicResumeOf } = link;
@@ -977,6 +1101,7 @@ export class TunnelClientService
             version,
             tokenSha256,
             members,
+            helperKids: link.approvedHelpers.map(({ kid }) => kid),
             ...(progressPolicy && { progressPolicy }),
             ...(publication.policy && { permissionPolicy: publication.policy }),
             ...(publicResumeOf ? { resume: publicResumeOf } : {}),
@@ -984,6 +1109,11 @@ export class TunnelClientService
         : { publicEnabled: false, linkHash: null, tokenSha256: null },
       revision: version,
       isHost: false,
+      allowlist: link.allowlist,
+      codeReading: codeReadingFromWire(link),
+      confirmDestructive: link.confirmDestructive,
+      assignments: publicEnabled ? this.operatorPublicLink.assignments(link) : [],
+      vms: link.remotes,
     };
   }
 
@@ -1000,12 +1130,61 @@ export class TunnelClientService
       return accepted;
   }
 
-  private getAcceptedProgress(): AcceptedOperatorProgress | undefined {
-    const accepted = this.acceptedProgress;
-    if (!accepted || !this.operatorStatus.isVersionAccepted(accepted.policy.baseVersion)) return;
-    if (this.currentOperatorLink().announce.progressPolicy?.revision === accepted.policy.revision) {
-      return accepted;
+  private getAcceptedProgress(): AcceptedVmProgress | undefined {
+    // The readers compare the revision or check the address, so a change that waits is no reason.
+    const newest = this.narrowAccess().announce.progressPolicy;
+    const accepted = newest && this.acceptedProgress;
+    if (!accepted || newest.revision === accepted.policy.revision) return accepted;
+    // Not the same policy: a replaced update was accepted late, and its memory is newer.
+    const onlyAdds = this.confirmedAccess?.unreducedProgress === accepted.policy;
+    return { ...accepted, onlyAdds, apps: this.confirmedAccess?.policy };
+  }
+
+  /** For what the bridge can accept. "Off" and a VM have nothing that can come back. */
+  private accessOf(
+    link: ReturnType<TunnelClientService['currentOperatorLink']>,
+  ): ConfirmedAccess | undefined {
+    return !link.isHost && link.announce.publicEnabled ? new ConfirmedAccess(link) : undefined;
+  }
+
+  /** The same settings again count from now on, so they move to the end. */
+  private rememberAccess(access?: ConfirmedAccess): void {
+    if (!access) return;
+    this.knownAccess.delete(access.key);
+    this.knownAccess.set(access.key, access);
+  }
+
+  /**
+   * A right that this PC takes away ends now, and also in the settings that still wait. A version
+   * never comes back after one of its rights was away. So equal versions always mean that these
+   * rights were there the whole time: here, at the bridge and on a VM.
+   */
+  private narrowAccess() {
+    const link = this.currentOperatorLink();
+    const newest = this.lastAnnouncedOperatorLink?.access;
+    const known = [...this.knownAccess.values()];
+    this.confirmedAccess?.narrow(link);
+    newest?.narrow(link);
+    for (const access of [...known, ...this.replacedAccess.values()]) access.narrow(link);
+    // At the loss, because then the version changes anyway. If it does not, the public link and
+    // helpers go on with it until the right comes back.
+    const isRenewed = known.some((access) =>
+      access.version === link.revision ? access.wasAway(link) === 'all' : access.isReduced,
+    );
+    if (isRenewed) {
+      this.knownAccess.clear();
+      this.operatorPublicLink.renewVersions();
+      return this.currentOperatorLink();
     }
+    // The rights of apps have an own revision, so they need no new version.
+    if ([this.confirmedAccess, newest].some((access) => access?.wasAway(link) === 'apps'))
+      this.acceptedPermission = undefined;
+    return link;
+  }
+
+  /** What the public link and a helper cannot use yet. */
+  private heldAccess() {
+    return ConfirmedAccess.heldFromAll(this.narrowAccess(), this.confirmedAccess);
   }
 
   private notifyOperatorLinkAccepted(): void {
@@ -1017,14 +1196,27 @@ export class TunnelClientService
     }
   }
 
+  /** "Off" and a removed helper need no proof, so they never wait for an update that does. */
+  private takesAccessAway(
+    pending: { publicEnabled: boolean; helperKids: string[] },
+    { announce }: ReturnType<TunnelClientService['currentOperatorLink']>,
+  ): boolean {
+    if (!announce.publicEnabled) return pending.publicEnabled;
+    return pending.helperKids.some((kid) => !announce.helperKids?.includes(kid));
+  }
+
   private flushOperatorLink(retryRejectedVersion = false): void {
+    // First, because a change without a connection takes rights away too.
+    const link = this.narrowAccess();
     const socket = this.ws;
-    if (!socket || !this.canPush() || !this.operatorLinkSupported || this.pendingOperatorLink) {
-      return;
+    if (!socket || !this.canPush() || !this.operatorLinkSupported) return;
+    if (this.pendingOperatorLink) {
+      if (!this.takesAccessAway(this.pendingOperatorLink, link)) return;
+      this.replacePendingLink();
     }
 
     if (this.preparingPermissions) return;
-    const { announce, revision, isHost, prepare } = this.currentOperatorLink();
+    const { announce, revision, isHost, prepare } = link;
     if (prepare) {
       // The generation must survive a restart even if the socket drops before the receipt.
       this.preparingPermissions = true;
@@ -1050,8 +1242,15 @@ export class TunnelClientService
       resume !== this.lastAnnouncedOperatorLink?.resume ||
       revision !== this.lastAnnouncedOperatorLink?.revision ||
       progressRevision !== this.lastAnnouncedOperatorLink?.progressRevision;
+    // The bridge gets no list of all VMs. But a new one needs a proof like any other new right.
+    const vms = publicEnabled ? link.vms.map(vmKey).join() : '';
     const changed =
-      baseChanged || permissionRevision !== this.lastAnnouncedOperatorLink?.permissionRevision;
+      baseChanged ||
+      permissionRevision !== this.lastAnnouncedOperatorLink?.permissionRevision ||
+      vms !== this.lastAnnouncedOperatorLink?.vms ||
+      // A right of apps that was away for a moment is sent again, also with unchanged settings.
+      // The new update knows no loss, so this happens once.
+      this.lastAnnouncedOperatorLink?.access?.wasAway(link) === 'apps';
     const needsRetry =
       !isHost &&
       ((version ?? null) !== this.acceptedOperatorLinkVersion ||
@@ -1060,27 +1259,37 @@ export class TunnelClientService
     if (!changed && !(retryRejectedVersion && needsRetry)) return;
 
     if (!isHost) this.resetOperatorVmEligibility();
+    // Without a progress policy the bridge does not know the projects of a VM.
+    const access = this.accessOf(progressPolicy ? link : { ...link, assignments: [] });
+    this.rememberAccess(access);
     this.lastAnnouncedOperatorLink = {
       publicEnabled,
       revision,
       resume,
       progressRevision,
       permissionRevision,
+      vms,
+      access,
     };
     const id = `operator-link-${++this.controlSeq}`;
-    const timer = setTimeout(
-      () => this.failOperatorLinkUpdate(socket, id),
-      CONTROL_QUERY_TIMEOUT_MS,
-    );
+    const timer = setTimeout(() => {
+      const late = this.pendingOperatorLink;
+      if (late?.id !== id) return;
+      this.replacePendingLink();
+      this.lateOperatorLink = late;
+      this.waitForProof();
+    }, OPERATOR_LINK_TIMEOUT_MS);
     timer.unref?.();
+    this.lateOperatorLink = null;
     this.pendingOperatorLink = {
       id,
       publicEnabled,
       isHost,
       timer,
       policy: progressPolicy,
-      permission: announce.permissionPolicy,
+      access,
       permissionsOnly: !baseChanged,
+      helperKids: announce.helperKids ?? [],
     };
     const frame: TunnelOperatorLinkSetFrame = {
       type: TUNNEL_CONTROL_FRAME_TYPE,
@@ -1102,8 +1311,33 @@ export class TunnelClientService
     socket: WebSocket,
     frame: TunnelOperatorLinkResultFrame,
   ): Promise<void> {
+    if (this.lateOperatorLink?.id === frame.id && frame.waiting !== 'identity') {
+      this.pendingOperatorLink = this.lateOperatorLink;
+      this.lateOperatorLink = null;
+      this.replacedAccess.delete(frame.id);
+    }
     const pending = this.pendingOperatorLink;
-    if (!pending || pending.id !== frame.id) return;
+    if (!pending || pending.id !== frame.id) {
+      const access = this.replacedAccess.get(frame.id);
+      this.replacedAccess.delete(frame.id);
+      if (frame.accepted && access) {
+        // The bridge now has older settings than the version that this PC knows as accepted.
+        this.acceptedOperatorLinkVersion = null;
+        this.confirmAccess(access, frame);
+      }
+      return;
+    }
+    if (frame.waiting === 'identity') {
+      // The bridge still has other settings. Without a version, it does not know what it has.
+      if (
+        pending.access &&
+        frame.acceptedVersion &&
+        frame.acceptedVersion !== pending.access.version
+      )
+        this.knownAccess.delete(pending.access.key);
+      return this.holdOperatorLink(frame.id);
+    }
+    this.operatorLinkHeld = false;
     if (pending.isHost && pending.publicEnabled && !frame.accepted) {
       this.failOperatorLinkUpdate(socket, frame.id);
       return;
@@ -1121,16 +1355,10 @@ export class TunnelClientService
       ) {
         // The Bridge retained the unchanged base and progress publication.
         this.acceptedPermission = undefined;
+        this.confirmedAccess?.stopApps();
       } else {
         this.acceptedOperatorLinkVersion = frame.accepted ? (frame.acceptedVersion ?? null) : null;
-        this.acceptedPermission =
-          pending.permission &&
-          this.acceptedOperatorLinkVersion === pending.permission.baseVersion &&
-          frame.permissionReceipt?.revision === pending.permission.revision &&
-          this.currentOperatorLink().announce.permissionPolicy?.revision ===
-            pending.permission.revision
-            ? pending.permission
-            : undefined;
+        this.acceptedPermission = undefined;
         const receipt = OperatorProgressReceiptSchema.safeParse(frame.progressReceipt);
         this.acceptedProgress =
           pending.policy &&
@@ -1139,6 +1367,8 @@ export class TunnelClientService
           receipt.data.revision === pending.policy.revision
             ? { policy: pending.policy, confirmedAt: receipt.data.confirmedAt }
             : undefined;
+        if (frame.accepted && pending.access) this.confirmAccess(pending.access, frame);
+        else this.confirmedAccess?.stopApps();
         const resume = this.lastAnnouncedOperatorLink?.resume;
         if (frame.accepted && resume) await this.acknowledgeOperatorLinkResume(socket, resume);
       }
@@ -1151,11 +1381,39 @@ export class TunnelClientService
     if (homeResult && frame.accepted) this.queryOperatorVmEligibility();
   }
 
+  /** The bridge now checks each call against these settings, so this PC must do the same. */
+  private confirmAccess(access: ConfirmedAccess, frame: TunnelOperatorLinkResultFrame): void {
+    const { policy } = access;
+    this.acceptedPermission =
+      policy &&
+      frame.acceptedVersion === policy.baseVersion &&
+      frame.permissionReceipt?.revision === policy.revision
+        ? policy
+        : undefined;
+    if (!this.acceptedPermission) access.stopApps();
+    // A call that still runs must pass both.
+    if (this.confirmedAccess) this.confirmedAccess.next = access;
+    this.confirmedAccess = access;
+    const known = [...this.knownAccess.values()];
+    for (const { key } of known.slice(0, Math.max(known.indexOf(access), 0)))
+      this.knownAccess.delete(key);
+    this.narrowAccess();
+  }
+
+  /** The answer of the bridge for this update can still be on its way. */
+  private replacePendingLink(): void {
+    const { id, timer, access } = this.pendingOperatorLink!;
+    clearTimeout(timer);
+    if (access) this.replacedAccess.set(id, access);
+    this.pendingOperatorLink = null;
+  }
+
   private async applyOperatorLinkStop(socket: WebSocket, stoppedAt: string): Promise<void> {
     // Drop the accepted state while the stop waits for its settings transaction.
     this.acceptedOperatorLinkVersion = null;
     this.acceptedProgress = undefined;
     this.acceptedPermission = undefined;
+    this.confirmedAccess?.stopApps();
     this.resetOperatorVmEligibility();
     await this.writeOperatorLinkSettings(
       socket,
@@ -1235,6 +1493,20 @@ export class TunnelClientService
     this.operatorVmEligibility = undefined;
   }
 
+  /** No proof or no answer. The bridge keeps its last accepted state, and so do we. */
+  private holdOperatorLink(id: string): void {
+    if (this.pendingOperatorLink?.id !== id) return;
+    clearTimeout(this.pendingOperatorLink.timer);
+    this.pendingOperatorLink = null;
+    this.waitForProof();
+  }
+
+  private waitForProof(): void {
+    this.operatorLinkHeld = true;
+    // Something can have changed while this update waited. It is sent once, not in a loop.
+    this.flushOperatorLink();
+  }
+
   private failOperatorLinkUpdate(socket: WebSocket, id: string): void {
     if (this.pendingOperatorLink?.id !== id) return;
     this.failOperatorLinkReconciliation(socket);
@@ -1251,8 +1523,11 @@ export class TunnelClientService
   private resetOperatorLink(): void {
     if (this.pendingOperatorLink) clearTimeout(this.pendingOperatorLink.timer);
     this.pendingOperatorLink = null;
+    this.lateOperatorLink = null;
+    this.operatorLinkHeld = false;
     this.operatorLinkSupported = false;
     this.operatorProgress = 'off';
+    this.operatorRoutineAnswers = 'off';
     this.operatorPermissions = 'off';
     this.bridgeSupportsVmFallback = false;
     this.resetOperatorVmEligibility();
@@ -1260,6 +1535,8 @@ export class TunnelClientService
     this.acceptedOperatorLinkVersion = null;
     this.acceptedProgress = undefined;
     this.acceptedPermission = undefined;
+    this.confirmedAccess = undefined;
+    this.replacedAccess.clear();
   }
 
   private resolveControlQuery(id: string, result: SseLivenessResult): void {
@@ -1307,7 +1584,12 @@ export class TunnelClientService
     this.pendingWorkspaceModeControl.clear();
   }
 
-  private async respondToChallenge(socket: WebSocket, nonce: string, ts: string): Promise<void> {
+  private async respondToChallenge(
+    socket: WebSocket,
+    nonce: string,
+    ts: string,
+    relayToken: string,
+  ): Promise<void> {
     try {
       const kp = await this.keypair.getOrCreate();
       const signPayload = nonce + (kp.instanceId ?? '') + ts;
@@ -1319,11 +1601,13 @@ export class TunnelClientService
 
       this.operatorProgress = 'offered';
       this.operatorPermissions = 'offered';
+      this.operatorRoutineAnswers = isHost ? 'off' : 'offered';
 
       // Operator link publication starts after the bridge advertises its capabilities in ready.
       socket.send(
         JSON.stringify({
           type: 'attest',
+          relayToken,
           publicKey: kp.publicKey,
           signature,
           // The user-set instance name when configured (usually the name home
@@ -1340,6 +1624,7 @@ export class TunnelClientService
           ...(e2ee ? { e2ee } : {}),
           operatorProgress: OPERATOR_PROGRESS_CAPABILITY,
           operatorPermissions: OPERATOR_PERMISSION_CAPABILITY,
+          ...(!isHost && { operatorRoutineAnswers: OPERATOR_ROUTINE_ANSWERS_CAPABILITY }),
           workspaceSupport: buildWorkspaceSupportCapability(),
           multiWorkspaceMode: workspaceMode.multiWorkspaceMode,
           workspaceModePending: workspaceMode.failClosedPending,
@@ -1373,7 +1658,7 @@ export class TunnelClientService
     }
   }
 
-  private async handleClose(code: number): Promise<void> {
+  private async handleClose(code: number, reason: string): Promise<void> {
     this.stopReadyTimeout();
     this.stopHeartbeat();
     this.ws = null;
@@ -1385,19 +1670,9 @@ export class TunnelClientService
 
     logger.info({ code }, 'Tunnel closed');
 
-    if (code === 4001) {
-      const outcome = await this.refreshGate.attemptRefresh();
-      if (outcome === 'success') {
-        this.scheduleReconnect();
-        return;
-      }
-      if (outcome === 'transient_failure') {
-        this.scheduleReconnect();
-        return;
-      }
-      logger.error({ code, outcome }, 'Tunnel auth permanently failed');
-      return;
-    }
+    // Only Identity can end the login. The bridge cannot make this PC refresh or sign out.
+    if (code === 4001 && !this.relayChallenged) this.reportOldServer();
+    if (reason === 'identity_unavailable') this.relay.report(true);
 
     if (code === 4002) {
       logger.warn('Instance revoked; not reconnecting');
@@ -1409,7 +1684,28 @@ export class TunnelClientService
       return;
     }
 
+    if (reason === 'busy') return this.scheduleReconnect(3000 + Math.random() * 7000);
     this.scheduleReconnect();
+  }
+
+  private reportOldServer(): void {
+    this.serverTooOld = true;
+    logger.warn('The relay server is too old for this version of DevChain');
+  }
+
+  /** For the settings page. Undefined while everything works. */
+  private relayStatus(): OperatorMcpRelayStatus | undefined {
+    if (!this.cloudSession.getStatus().connected) return;
+    const changeWaits = this.operatorLinkHeld;
+    if (this.serverTooOld) return { problem: 'server-too-old', endsAt: null, changeWaits };
+    if (!this.relay.unanswered)
+      return changeWaits ? { problem: null, endsAt: null, changeWaits } : undefined;
+    const end = this.canPush() ? this.provenUntil : undefined;
+    return {
+      problem: 'sign-in-unreachable',
+      endsAt: end ? new Date(end + RELAY_OUTAGE_LIMIT_MS).toISOString() : null,
+      changeWaits,
+    };
   }
 
   private handleSocketError(): void {
@@ -1461,14 +1757,15 @@ export class TunnelClientService
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(fixedDelay?: number): void {
     if (this.destroyed || this.reconnectTimer) return;
     const jitter = Math.random() * 1000;
-    const delay = this.reconnectDelay + jitter;
+    const delay = fixedDelay ?? this.reconnectDelay + jitter;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
     }, delay);
+    if (fixedDelay !== undefined) return;
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, MAX_RECONNECT_DELAY);
   }
 
@@ -1545,6 +1842,8 @@ export class TunnelClientService
   }
 
   private disconnect(): void {
+    this.relay.report(false);
+    this.serverTooOld = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

@@ -20,7 +20,7 @@ const section = (
 ): Parameters<typeof scheduledEpicsCodec.apply>[0] =>
   schedules as unknown as Parameters<typeof scheduledEpicsCodec.apply>[0];
 
-function makeStorage(existingEpics: Array<{ id: string; title: string }>) {
+function makeStorage(existingEpics: Array<{ id: string; title: string; trackId: string | null }>) {
   return {
     listEpics: jest.fn().mockResolvedValue({ items: existingEpics }),
     createScheduledEpic: jest.fn().mockResolvedValue(undefined),
@@ -29,7 +29,7 @@ function makeStorage(existingEpics: Array<{ id: string; title: string }>) {
 
 describe('scheduledEpics codec — apply', () => {
   it('resolves agent/status/parent-epic refs and seeds nextRunAt + refresh', async () => {
-    const storage = makeStorage([{ id: 'epic-1', title: 'Standup Parent' }]);
+    const storage = makeStorage([{ id: 'epic-1', title: 'Standup Parent', trackId: null }]);
     const computeNextRunAt = jest.fn(() => new Date('2026-07-04T09:00:00Z'));
     const refresh = jest.fn();
     const rt = {
@@ -71,6 +71,49 @@ describe('scheduledEpics codec — apply', () => {
     );
     expect(computeNextRunAt).toHaveBeenCalledWith('0 9 * * *', 'UTC');
     expect(refresh).toHaveBeenCalled();
+  });
+
+  // A schedule must have a Main parent; a track epic with the same title must not win.
+  it.each([
+    { name: 'a title only in a track', epics: [['track-epic', 'track-1']], expected: null },
+    {
+      name: 'a title in Main and in a track',
+      epics: [
+        ['main-epic', null],
+        ['track-epic', 'track-1'],
+      ],
+      expected: 'main-epic',
+    },
+  ] as const)('resolves the parent of $name to a Main epic', async ({ epics, expected }) => {
+    const storage = makeStorage(
+      epics.map(([id, trackId]) => ({ id, title: 'Standup Parent', trackId })),
+    );
+    await scheduledEpicsCodec.apply(
+      section([
+        {
+          name: 'daily-standup',
+          cronExpression: '0 9 * * *',
+          timezone: 'UTC',
+          enabled: true,
+          titleTemplate: 'Standup {date}',
+          templateParentEpicTitle: 'Standup Parent',
+          templateTags: [],
+          allowOverlap: false,
+          missedRunPolicy: 'skip',
+        },
+      ]),
+      seedCtx(),
+      'replace',
+      {
+        projectId: 'project-1',
+        storage,
+        computeNextRunAt: () => new Date('2026-07-04T09:00:00Z'),
+      } as unknown as CodecApplyRuntime,
+    );
+
+    expect(storage.createScheduledEpic).toHaveBeenCalledWith(
+      expect.objectContaining({ templateParentEpicId: expected }),
+    );
   });
 
   it('short-circuits on an empty section without querying epics', async () => {

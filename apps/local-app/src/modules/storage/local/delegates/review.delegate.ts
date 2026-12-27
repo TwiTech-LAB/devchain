@@ -5,7 +5,14 @@ import type {
   ListReviewsOptions,
 } from '../../interfaces/storage.interface';
 import type { SQL } from 'drizzle-orm';
-import { and as andSync, count as countSync, eq as eqSync, isNull, sql } from 'drizzle-orm';
+import {
+  and as andSync,
+  count as countSync,
+  eq as eqSync,
+  isNull,
+  notInArray as notInArraySync,
+  sql,
+} from 'drizzle-orm';
 import type {
   CreateReview,
   CreateReviewComment,
@@ -162,13 +169,14 @@ export class ReviewStorageDelegate extends BaseStorageDelegate implements Review
     return result;
   }
 
-  async deleteReview(id: string): Promise<void> {
+  async deleteReview(id: string): Promise<boolean> {
     const { reviews } = await import('../../db/schema');
     const { eq } = await import('drizzle-orm');
 
     // Cascade delete of comments handled by FK constraint
-    await this.db.delete(reviews).where(eq(reviews.id, id));
+    const { changes } = await this.db.delete(reviews).where(eq(reviews.id, id));
     logger.info({ reviewId: id }, 'Deleted review');
+    return changes > 0;
   }
 
   async listReviews(
@@ -502,20 +510,20 @@ export class ReviewStorageDelegate extends BaseStorageDelegate implements Review
   }
 
   async deleteNonResolvedComments(reviewId: string): Promise<number> {
-    const { reviewComments } = await import('../../db/schema');
-    const { eq, and, notInArray } = await import('drizzle-orm');
-
-    // Delete all comments that are not resolved or wont_fix (keep those with conversation value)
-    const result = await this.db
-      .delete(reviewComments)
-      .where(
-        and(
-          eq(reviewComments.reviewId, reviewId),
-          notInArray(reviewComments.status, ['resolved', 'wont_fix']),
-        ),
-      );
-
-    // Drizzle returns { changes: number } for SQLite
-    return (result as unknown as { changes: number }).changes ?? 0;
+    const ofReview = eqSync(reviewCommentsTable.reviewId, reviewId);
+    // SQLite does not report the replies that a deleted comment takes along, so count the rows.
+    const countComments = () =>
+      this.db.select({ count: countSync() }).from(reviewCommentsTable).where(ofReview).get()!.count;
+    return this.txRunner.runImmediateQueued(() => {
+      const before = countComments();
+      // Resolved and wont_fix comments have conversation value.
+      this.db
+        .delete(reviewCommentsTable)
+        .where(
+          andSync(ofReview, notInArraySync(reviewCommentsTable.status, ['resolved', 'wont_fix'])),
+        )
+        .run();
+      return before - countComments();
+    });
   }
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { OperatorPermission } from '@devchain/shared';
+import { OPERATOR_PROGRESS_SCOPE, type OperatorPermission } from '@devchain/shared';
 import { createApiTestApp, type ApiTestApp } from '../../common/test/api-test-app';
+import { fixtureTls } from '../../common/test/tls-fixture';
 import {
   seedRemoteProject,
   type SeededRemoteProject,
@@ -10,6 +11,7 @@ import { QuestionsService } from '../questions/questions.service';
 import { TerminalSessionRegistry } from '../terminal/services/terminal-session/terminal-session-registry';
 import { MessageLogService } from '../sessions/services/message-log.service';
 import { OperationCatalog } from './operation-catalog';
+import { OperatorWorkspaceReader } from './operator-workspace-resources';
 import { operatorWorkspaceRules } from './operator-workspace-rules';
 import {
   OperatorWorkspacePolicy,
@@ -78,6 +80,42 @@ describe('Operator workspace authority', () => {
       denied,
     );
     await expect(authorize('remotes.list-ssh-keys', {}, full)).rejects.toMatchObject(denied);
+  });
+
+  it('holds back what DevChain Cloud has not accepted, here and on a VM', async () => {
+    const remote = await api.storage.createRemote({
+      name: 'VM',
+      baseUrl: 'https://vm.invalid',
+      kind: 'address',
+      tlsCertificate: fixtureTls.cert,
+    });
+    await api.storage.createRemoteProjectBinding({ remoteId: remote.id, projectId: b.projectId });
+    await api.storage.updateRemoteProjectBinding(b.projectId, { state: 'remote' });
+    const reader = api.app.get(OperatorWorkspaceReader);
+    const held = (workspaces: string[], ids: string[] | 'entire', remotes: string[] = []) => ({
+      ...authority('operator.read', ids),
+      owner: {
+        kind: 'home' as const,
+        held: {
+          projects: new Map([[b.projectId, workspaces]]),
+          remoteIds: new Set(remotes),
+          code: false,
+        },
+      },
+    });
+    const seen = (actor: OperatorWorkspaceAuthority) => ({
+      home: reader.snapshot(actor).projects.has(b.projectId),
+      vm: reader.remoteOwner(actor, remote.id).projects.length,
+    });
+    const moved = [a.workspaceId, b.workspaceId];
+    expect(seen(held(moved, moved))).toEqual({ home: true, vm: 1 });
+    expect(seen(held(moved, 'entire'))).toEqual({ home: true, vm: 1 });
+    expect(seen(held([], 'entire'))).toEqual({ home: false, vm: 0 });
+    expect(reader.snapshot(held(moved, [b.workspaceId])).projects.size).toBe(0);
+    expect(() => reader.remoteOwner(held(moved, [b.workspaceId]), remote.id)).toThrow();
+    expect(() => reader.remoteOwner(held(moved, 'entire', [remote.id]), remote.id)).toThrow();
+    await api.storage.deleteRemoteProjectBinding(b.projectId);
+    await api.storage.deleteRemote(remote.id);
   });
 
   it('requires explicit Entire for both global reads and writes', async () => {
@@ -415,6 +453,67 @@ describe('Operator workspace authority', () => {
         owner: { ...vm.owner, projects: vm.owner.projects.slice(0, 1) },
       }),
     ).rejects.toMatchObject(denied);
+  });
+
+  it.each([
+    'analytics.get-gates',
+    'analytics.list-open-reviews',
+    'analytics.get-spend',
+    'analytics.get-work',
+    'analytics.get-usage',
+    'analytics.get-work-usage',
+  ])('scopes %s by project after historical records are removed', async (operation) => {
+    const epicId = randomUUID();
+    const run = { runId: randomUUID(), linkedRootIds: [epicId], agentName: 'Former coder' };
+    const result =
+      operation === 'analytics.get-work'
+        ? {
+            header: { rootId: epicId, trackId: randomUUID(), removedTrack: true },
+            evidence: [{ epicId, actorAgentId: randomUUID() }],
+            tasks: [{ taskId: randomUUID(), attempts: [{ submitterId: randomUUID() }] }],
+          }
+        : operation === 'analytics.get-gates'
+          ? {
+              items: [
+                { requestId: randomUUID(), phaseIds: [epicId], sender: { agentId: randomUUID() } },
+              ],
+            }
+          : operation === 'analytics.list-open-reviews'
+            ? { items: [{ requestId: randomUUID(), senderAgentId: randomUUID() }] }
+            : operation === 'analytics.get-spend'
+              ? { epics: [{ rootId: epicId, trackId: randomUUID(), removedTrack: true }] }
+              : operation === 'analytics.get-usage'
+                ? { items: [run] }
+                : { phaseOnly: [run], shared: [] };
+    const input = (projectId: string) => ({
+      ...(operation.startsWith('analytics.get-work') ? { params: { epicId } } : {}),
+      query: { projectId, track: 'all' },
+    });
+    const decision = await authorize(operation, input(a.projectId));
+    expect(policy.assertResult(decision, result, authority())).toEqual([a.projectId]);
+    await expect(authorize(operation, input(b.projectId))).rejects.toMatchObject(denied);
+  });
+
+  it('refuses the list of open reviews to a Progress-only grant', async () => {
+    const progressOnly = authority(OPERATOR_PROGRESS_SCOPE as OperatorPermission);
+    await expect(
+      authorize('analytics.list-open-reviews', { query: { projectId: a.projectId } }, progressOnly),
+    ).rejects.toMatchObject(denied);
+  });
+
+  it('scopes projects.get-changes by project, also for removed records and a removed track', async () => {
+    const page = {
+      groups: [{ kind: 'epic', ref: randomUUID(), steps: [{ agentId: randomUUID() }] }],
+    };
+    const input = ({ projectId }: { projectId: string }) => ({
+      params: { id: projectId },
+      query: { track: randomUUID() },
+    });
+    const read = authority('operator.read');
+    const decision = await authorize('projects.get-changes', input(a), read);
+    expect(decision.projectIds).toEqual([a.projectId]);
+    expect(policy.assertResult(decision, page, read)).toEqual([a.projectId]);
+    await expect(authorize('projects.get-changes', input(b), read)).rejects.toMatchObject(denied);
   });
 
   it('derives returned project IDs from real session rows and keyed presence results', async () => {

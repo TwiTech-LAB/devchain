@@ -47,6 +47,11 @@ export class TerminalSessionRegistry {
       humanPromptState: this.humanPromptState,
     });
 
+    const input = this.humanPromptState?.captureTerminalInput(tmuxSessionName);
+    if (input) {
+      input.lifetimeId = session.lifetimeId;
+      input.stream = session.stream;
+    }
     this.sessions.set(sessionId, session);
     return session;
   }

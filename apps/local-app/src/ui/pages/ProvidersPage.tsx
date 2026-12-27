@@ -52,6 +52,7 @@ import { EnvEditor, type EnvEditorHandle } from '@/ui/components/EnvEditor';
 import { ProviderEnvScopePopover } from '@/ui/components/ProviderEnvScopePopover';
 import { fetchPreflightChecks } from '@/ui/lib/preflight';
 import { providerModelQueryKeys } from '@/ui/lib/provider-model-query-keys';
+import { providerModelQueries, type ProviderModelOption } from '@/ui/lib/provider-models';
 import {
   providerEffortQueries,
   providerEffortQueryKeys,
@@ -222,15 +223,6 @@ async function ensureProviderMcp(fetchFn: FetchFn, id: string, projectPath?: str
   return res.json() as Promise<Awaited<ReturnType<ProvidersController['ensureMcp']>>>;
 }
 
-async function fetchProviderModels(fetchFn: FetchFn, providerId: string): Promise<ProviderModel[]> {
-  const res = await fetchFn(`/api/providers/${providerId}/models`);
-  if (!res.ok) {
-    const error = await res.json().catch(() => ({ message: 'Failed to fetch provider models' }));
-    throw new Error(error.message || 'Failed to fetch provider models');
-  }
-  return res.json() as Promise<ProviderModel[]>;
-}
-
 async function addProviderModel(
   fetchFn: FetchFn,
   providerId: string,
@@ -347,8 +339,7 @@ function ProviderModelsSection({ provider }: { provider: Provider }) {
   const { toast, showSuccess, showError } = useToastHelpers();
   const [isOpen, setIsOpen] = useState(false);
   const [newModelName, setNewModelName] = useState('');
-  const [modelDeleteConfirm, setModelDeleteConfirm] = useState<ProviderModel | null>(null);
-  const modelsQueryKey = providerModelQueryKeys.main(provider.id, backend);
+  const [modelDeleteConfirm, setModelDeleteConfirm] = useState<ProviderModelOption | null>(null);
 
   const {
     data: models = [],
@@ -357,8 +348,7 @@ function ProviderModelsSection({ provider }: { provider: Provider }) {
     isError,
     error,
   } = useQuery({
-    queryKey: modelsQueryKey,
-    queryFn: () => fetchProviderModels(fetchFn, provider.id),
+    ...providerModelQueries.list(fetchFn, provider.id, backend),
     enabled: true,
   });
 

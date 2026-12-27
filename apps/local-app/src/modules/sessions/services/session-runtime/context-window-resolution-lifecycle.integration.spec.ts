@@ -417,6 +417,7 @@ function createRuntimeHarness(sqlite: Database.Database, transcriptPath: string)
     {} as never,
     capture,
     { emit: jest.fn() } as never,
+    {} as never,
   );
   return {
     capture,

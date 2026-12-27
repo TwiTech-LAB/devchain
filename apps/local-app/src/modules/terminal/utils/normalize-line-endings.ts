@@ -3,9 +3,10 @@
 const BARE_LF_RE = /(?<!\r)\n/g;
 
 /**
- * Insert CR before any bare LF in the data, leaving existing CRLF unchanged.
- * Used for non-Claude PTY output before broadcasting to xterm.js (which runs
- * with `convertEol:false` because Claude needs raw LF semantics).
+ * Insert CR before any bare LF, leaving existing CRLF unchanged.
+ * Only for the text of a tmux capture, which separates its rows with a bare LF. In live output
+ * a bare LF is a cursor move of tmux: one row down, same column. xterm.js runs with
+ * `convertEol: false`, so it reads each LF in that way.
  */
 export function normalizeLineEndings(data: string): string {
   return data.replace(BARE_LF_RE, '\r\n');

@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, exists, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, exists, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
 import {
   ConflictError,
   NotFoundError,
   ValidationError,
 } from '../../../../common/errors/error-types';
-import { agents, epics, sessions, teams, tracks, worktrees } from '../../db/schema';
+import { agents, epics, reviews, sessions, teams, tracks, worktrees } from '../../db/schema';
 import type { TrackStorage } from '../../interfaces/storage.interface';
 import type {
   ActivateTrack,
@@ -197,12 +197,22 @@ export class TrackStorageDelegate extends BaseStorageDelegate implements TrackSt
       }
       forkCopiedAgentId = copy.id;
     }
-    return this.db
+    const written = this.db
       .update(tracks)
       .set({ ...data, forkCopiedAgentId, updatedAt: new Date().toISOString() })
       .where(eq(tracks.id, id))
       .returning(publicTrack)
       .get();
+    if (written.ownerAgentId !== current.ownerAgentId) {
+      this.recordChange(current.projectId, {
+        kind: 'owner',
+        code: 'changed',
+        ref: id,
+        trackId: id,
+        changes: { owner: { before: current.ownerAgentId, after: written.ownerAgentId } },
+      });
+    }
+    return written;
   }
 
   activateTrackInTransaction(id: string, data: ActivateTrack): Track {
@@ -296,8 +306,10 @@ export class TrackStorageDelegate extends BaseStorageDelegate implements TrackSt
       throw new ConflictError('The track still has a running session.');
     }
 
+    const sessionIds = this.db.select({ id: sessions.id }).from(sessions).where(sessionScope).all();
+    this.sessionUsage.sealSessionsSync(sessionIds.map((row) => row.id));
     this.db.delete(sessions).where(sessionScope).run();
-    this.db
+    const movedEpics = this.db
       .update(epics)
       .set({
         trackId: sql`case when ${epics.trackId} = ${id} then null else ${epics.trackId} end`,
@@ -316,12 +328,29 @@ export class TrackStorageDelegate extends BaseStorageDelegate implements TrackSt
       .delete(teams)
       .where(and(eq(teams.trackId, id), eq(teams.projectId, projectId)))
       .run();
-    this.db.delete(agents).where(agentScope).run();
+    const removedAgents = this.db.delete(agents).where(agentScope).run();
     this.db
       .delete(worktrees)
       .where(and(eq(worktrees.trackId, id), eq(worktrees.projectId, projectId)))
       .run();
+    const openReviews = this.db
+      .select({ id: reviews.id })
+      .from(reviews)
+      .where(and(eq(reviews.trackId, id), ne(reviews.status, 'closed')))
+      .all();
     this.deleteTrackInTransaction(id);
+    this.recordChange(projectId, {
+      kind: 'track',
+      code: 'board_and_roster_invalidated',
+      ref: id,
+      // The epics of the track are in Main now.
+      trackId: null,
+      counters: {
+        epics: movedEpics.changes,
+        agents: removedAgents.changes,
+        reviews: openReviews.length,
+      },
+    });
   }
 
   async deleteTrack(id: string): Promise<void> {

@@ -386,18 +386,18 @@ function SessionNameChip({
     if (newName === sessionName) return;
 
     const cacheKey = chatQueryKeys.activeSessions(projectId);
-    const previous = queryClient.getQueryData<ActiveSession[]>(cacheKey);
-
-    queryClient.setQueryData<ActiveSession[]>(cacheKey, (old) =>
-      old?.map((s) => (s.id === sessionId ? { ...s, name: newName } : s)),
-    );
+    const showName = (name: string | null) =>
+      queryClient.setQueryData<ActiveSession[]>(cacheKey, (old) =>
+        old?.map((s) => (s.id === sessionId ? { ...s, name } : s)),
+      );
+    showName(newName);
 
     try {
       await renameSession(sessionId, projectId, newName, apiFetch);
       // The session switcher reads the name from the tree cache, not from active sessions.
       void queryClient.invalidateQueries({ queryKey: agentSessionTreeKeyPrefix });
     } catch {
-      queryClient.setQueryData(cacheKey, previous);
+      showName(sessionName);
       toast({ variant: 'destructive', description: 'Failed to rename session.' });
     }
   }, [projectId, editValue, sessionName, queryClient, sessionId, apiFetch, toast]);

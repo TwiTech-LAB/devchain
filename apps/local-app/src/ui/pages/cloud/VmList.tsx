@@ -102,7 +102,8 @@ export interface VmMenuItem {
 /**
  * The menu items that apply to a VM. Items that start a host operation hide
  * while one is open, and items that change or remove the VM also hide while a
- * shared folder operation is open, because the server refuses them then.
+ * shared folder operation is open, because the server refuses them then. Remove
+ * hides only while a host operation runs: it can be the only way out of a failed one.
  */
 export function vmMenuItems(
   remote: RemoteListItemDto,
@@ -119,7 +120,7 @@ export function vmMenuItems(
   const proxmox = remote.kind === 'proxmox';
   const reachable = vmReachable(remote);
 
-  if (remote.apiKeyRejected) add('enter-api-key', 'Enter API key');
+  if (remote.apiKeyRejected || remote.apiKeyUnreadable) add('enter-api-key', 'Enter API key');
   if (hostFree && reachable && !removed) add('reset-api-key', 'Reset API key');
   if (status.state === 'ready') add('connect-project', 'Connect a project');
   if (hostFree && !removed && projectCount > 0) add('disconnect-all', 'Disconnect all');
@@ -152,7 +153,7 @@ export function vmMenuItems(
   }
   if (hostFree && lifecycleFree && proxmox && remote.vmIdentity && remote.vmSpec)
     add('reset', 'Reset VM', true);
-  if (lifecycleFree) add('remove', 'Remove', true);
+  if (lifecycleFree && status.state !== 'busy') add('remove', 'Remove', true);
   if (
     lifecycleFree &&
     !removed &&

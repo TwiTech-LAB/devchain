@@ -371,6 +371,10 @@ export function readArgsForFixture(
   const { label, color, position } = status;
   const bodies: Record<string, object> = {
     'epics.count-children-by-status-batch': { projectId: ids.projectId, parentIds: [ids.epicId] },
+    'code.get-tree': { projectId: ids.projectId },
+    'code.list-files': { projectId: ids.projectId },
+    'code.read-file': { projectId: ids.projectId, path: 'README.md' },
+    'code.search': { projectId: ids.projectId, text: 'README' },
     'templates.preview': { templatePath },
     'projects.preview-setup': { templatePath },
     'projects.preview-template-upgrade': { targetVersion: templateVersion },

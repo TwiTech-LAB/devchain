@@ -1,17 +1,19 @@
 import { Test, type TestingModule } from '@nestjs/testing';
 import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter';
 import type Database from 'better-sqlite3';
 import type { ProviderUsageResponse } from '@devchain/shared';
 import { createTestDatabase } from '../../common/test/test-database.helper';
 import { AllExceptionsFilter } from '../../common/filters/http-exception.filter';
 import { EventsService } from '../events/services/events.service';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import { SettingsService } from '../settings/services/settings.service';
 import { STORAGE_SERVICE } from '../storage/interfaces/storage.interface';
 import { LocalStorageService } from '../storage/local/local-storage.service';
 import { SessionRowStore } from '../storage/sessions/session-row.store';
 import { ProviderUsageController } from './controllers/provider-usage.controller';
-import { PROVIDER_USAGE_CHECKERS } from './provider-usage.types';
+import { PROVIDER_USAGE_CHECKERS, type ProviderUsageChecker } from './provider-usage.types';
+import { ProviderLimitAnnouncer } from './services/provider-limit-announcer';
 import { ProviderUsageAccountsService } from './services/provider-usage-accounts.service';
 import { ProviderUsageService } from './services/provider-usage.service';
 
@@ -37,6 +39,7 @@ const ACCOUNT_ENV_KEYS = [
 ];
 
 describe('Provider usage API', () => {
+  let database: ReturnType<typeof createTestDatabase>;
   let sqlite: Database.Database;
   let storage: LocalStorageService;
   let moduleRef: TestingModule;
@@ -50,29 +53,37 @@ describe('Provider usage API', () => {
     }
     process.env.HOME = HOME;
 
-    const database = createTestDatabase();
+    database = createTestDatabase();
     sqlite = database.sqlite;
     storage = new LocalStorageService(database.db);
+    await startApp([]);
+  });
+
+  async function startApp(checkers: ProviderUsageChecker[]) {
+    const { db } = database;
     moduleRef = await Test.createTestingModule({
+      imports: [EventEmitterModule.forRoot(), ProjectChangesModule],
       controllers: [ProviderUsageController],
       providers: [
         ProviderUsageService,
         ProviderUsageAccountsService,
+        ProviderLimitAnnouncer,
         { provide: STORAGE_SERVICE, useValue: storage },
         {
           provide: SettingsService,
-          useValue: new SettingsService(database.db, new EventEmitter2()),
+          useFactory: (emitter: EventEmitter2) => new SettingsService(db, emitter),
+          inject: [EventEmitter2],
         },
-        { provide: SessionRowStore, useValue: new SessionRowStore(database.db) },
+        { provide: SessionRowStore, useValue: new SessionRowStore(db) },
         { provide: EventsService, useValue: { publish: jest.fn().mockResolvedValue(null) } },
-        { provide: PROVIDER_USAGE_CHECKERS, useValue: [] },
+        { provide: PROVIDER_USAGE_CHECKERS, useValue: checkers },
       ],
     }).compile();
     app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
     app.useGlobalFilters(new AllExceptionsFilter());
     await app.init();
     await app.getHttpAdapter().getInstance().ready();
-  });
+  }
 
   afterEach(async () => {
     await app.close();
@@ -165,6 +176,36 @@ describe('Provider usage API', () => {
       expect.stringMatching(/^claude:token:[0-9a-f]{12}$/),
     ]);
     expect(response.body).not.toContain(FAKE_TOKEN);
+  });
+
+  it('forgets the limit warnings when the checks are switched off, also after they are on again', async () => {
+    const { projectA } = await seed();
+    await app.close();
+    await startApp([
+      {
+        kind: 'agy',
+        check: async () => ({
+          kind: 'ok',
+          windows: [],
+          extras: [{ id: 'w', label: 'Pro', kind: 'weekly', usedPercent: 100, resetsAt: null }],
+          plan: null,
+          source: 'cli',
+        }),
+      },
+    ]);
+    const usage = moduleRef.get(ProviderUsageService);
+    const settings = moduleRef.get(SettingsService);
+    await usage.requestCheck({
+      account: { key: `agy:${HOME}`, provider: 'agy', kind: 'agy', label: 'agy' },
+      env: {},
+      binPath: '/usr/bin/agy',
+    });
+    await settings.updateSettings({ providerUsage: { runningMaxAgeMin: 6 } });
+    expect(await usage.getProjectLimits(projectA.id)).not.toBeNull();
+
+    await settings.updateSettings({ providerUsage: { enabled: false } });
+    await settings.updateSettings({ providerUsage: { enabled: true } });
+    expect(await usage.getProjectLimits(projectA.id)).toBeNull();
   });
 
   it.each([

@@ -4,7 +4,7 @@ import { ensureProvider, replicaSeeder } from '../../remotes/replica/__fixtures_
 import { randomUUID } from 'crypto';
 import Database from 'better-sqlite3';
 import { type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
-import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { CloudEgressBridgeService } from './cloud-egress-bridge.service';
 import { CloudSessionManagerService } from './cloud-session-manager.service';
@@ -19,6 +19,8 @@ import { DB_CONNECTION } from '../../storage/db/db.provider';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import { LocalStorageService } from '../../storage/local/local-storage.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { EventsInfraModule } from '../../events/events-infra.module';
+import { StorageModule } from '../../storage/storage.module';
 import { SessionRowsModule } from '../../storage/sessions/session-rows.module';
 import { WorkspaceModeCoordinatorService } from '../../workspaces/services/workspace-mode-coordinator.service';
 
@@ -79,12 +81,10 @@ describe('CloudEgressBridgeService', () => {
     };
 
     module = await Test.createTestingModule({
-      imports: [EventEmitterModule.forRoot(), SessionRowsModule],
+      imports: [EventsInfraModule, StorageModule, SessionRowsModule],
       providers: [
-        ProjectWriteGate,
         CloudEgressBridgeService,
         EventMapperService,
-        { provide: STORAGE_SERVICE, useValue: new LocalStorageService(db) },
         EventsService,
         {
           provide: EventLogService,
@@ -100,7 +100,6 @@ describe('CloudEgressBridgeService', () => {
       .overrideProvider(DB_CONNECTION)
       .useValue(db)
       .compile();
-    module.get(ProjectWriteGate).bindStorage(module.get<LocalStorageService>(STORAGE_SERVICE));
     await module.init();
     bridge = module.get(CloudEgressBridgeService);
     events = module.get(EventsService);

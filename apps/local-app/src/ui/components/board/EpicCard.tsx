@@ -8,6 +8,8 @@ import {
 import { Link2 } from 'lucide-react';
 import type { ExternalTaskSourceSummary } from '@/modules/external-integrations/models/external-provider.models';
 import { Card, CardContent, CardHeader, CardTitle } from '@/ui/components/ui/card';
+import { kindLabels } from './EpicKindSelect';
+import { Badge } from '@/ui/components/ui/badge';
 import { Button } from '@/ui/components/ui/button';
 import { EpicTooltipWrapper } from '@/ui/components/shared/EpicTooltipWrapper';
 import { EpicExternalSourceNote } from '@/ui/components/board/EpicExternalSourceNote';
@@ -110,6 +112,11 @@ export const EpicCard = forwardRef<HTMLDivElement, EpicCardProps>(function EpicC
   const totalSubEpicCount = subEpicSummary.reduce((sum, entry) => sum + entry.count, 0);
   const showTimeBadge =
     epic.parentId === null && timeTotalMinutes !== undefined && timeTotalMinutes > 0;
+  const typeBadge = !epic.parentId && epic.kind && (
+    <Badge variant="secondary" className="px-2 py-0 text-xs font-medium">
+      {kindLabels[epic.kind]}
+    </Badge>
+  );
   const trackButton = trackName && <EpicTrackButton epic={epic} name={trackName} />;
   const hasRelationBadges =
     relationCounts !== undefined &&
@@ -288,6 +295,7 @@ export const EpicCard = forwardRef<HTMLDivElement, EpicCardProps>(function EpicC
               ))}
             </div>
             <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
+              {typeBadge}
               {trackButton}
               {hasRelationBadges && relationCounts ? (
                 <EpicRelationBadges
@@ -303,8 +311,9 @@ export const EpicCard = forwardRef<HTMLDivElement, EpicCardProps>(function EpicC
               {showTimeBadge ? <EpicTimeBadge minutes={timeTotalMinutes} /> : null}
             </div>
           </div>
-        ) : trackButton || hasRelationBadges ? (
+        ) : typeBadge || trackButton || hasRelationBadges ? (
           <div className="flex flex-wrap items-center gap-1 pt-1">
+            {typeBadge}
             {trackButton}
             {hasRelationBadges && relationCounts && (
               <EpicRelationBadges

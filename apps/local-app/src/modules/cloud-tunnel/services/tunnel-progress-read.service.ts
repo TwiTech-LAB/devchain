@@ -8,9 +8,9 @@ import {
   type ProgressReadResult,
 } from '@devchain/shared';
 import { Inject, Injectable } from '@nestjs/common';
-import { PendingAskUserQuestionService } from '../../hooks/services/pending-ask-user-question.service';
 import { OperatorMcpAccessService } from '../../operator-mcp/operator-mcp-access.service';
 import { OperatorMcpTunnelStatus } from '../../operator-mcp/operator-mcp-tunnel-status';
+import { QuestionsService } from '../../questions/questions.service';
 import { HostOperatorPublicSettingsService } from '../../remotes/host/host-operator-public-settings.service';
 import { ActiveSessionLookup } from '../../sessions/services/active-session-lookup.service';
 import {
@@ -30,7 +30,7 @@ export class TunnelProgressReadService {
     private readonly storage: Pick<ProjectStorage, 'listProgressProjects'> &
       Pick<RemoteStorage, 'listOperatorProgressBindings'>,
     private readonly sessions: ActiveSessionLookup,
-    private readonly questions: PendingAskUserQuestionService,
+    private readonly questions: QuestionsService,
     private readonly access: OperatorMcpAccessService,
     private readonly tunnel: OperatorMcpTunnelStatus,
     private readonly host: HostOperatorPublicSettingsService,
@@ -119,12 +119,12 @@ export class TunnelProgressReadService {
         owners.set(binding.projectId, binding.remoteId);
     }
     const local = items.map((row) => row.id).filter((id) => !owners.has(id));
-    const active = new Map<string, { projectId: string; sessionId: string }>();
-    for (const row of this.sessions.listRunningMainSessions(local)) active.set(row.agentId, row);
+    const mainAgents = new Set(
+      this.sessions.listRunningMainSessions(local).map(({ agentId }) => agentId),
+    );
     const counts = new Map(local.map((id) => [id, 0]));
-    for (const { projectId, sessionId } of active.values()) {
-      if (this.questions.hasPendingQuestion(sessionId))
-        counts.set(projectId, counts.get(projectId)! + 1);
+    for (const { projectId, agentId } of this.questions.waiting(new Set(local))) {
+      if (mainAgents.has(agentId)) counts.set(projectId, counts.get(projectId)! + 1);
     }
     const asOf = new Date().toISOString();
     if (read.op === 'vm-counts')

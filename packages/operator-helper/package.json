@@ -1,6 +1,6 @@
 {
   "name": "devchain-operator-helper",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Stdio and loopback HTTP MCP helper for DevChain Operator access",
   "license": "Elastic-2.0",
   "type": "module",

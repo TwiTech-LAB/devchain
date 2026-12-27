@@ -7,6 +7,7 @@ import {
   SessionContext,
   type SendMessageParams,
 } from '../../dtos/mcp.dto';
+import type { Status } from '../../../storage/models/domain.models';
 import type { ChatToolContext } from './chat-context';
 import {
   getActorFromContext,
@@ -14,6 +15,16 @@ import {
   getSessionTrackScope,
   resolveSessionContext,
 } from '../utils/session-context-helpers';
+import {
+  answerReview,
+  dispatchReview,
+  moveReviewedEpics,
+  requestReview,
+  reviewRequestLine,
+  ReviewRefusal,
+  type PreparedReview,
+} from '../review-message.service';
+import { findStatusInProject } from '../utils/find-status';
 import { redactParams } from '../utils/redact';
 import { toProjectAdmissionErrorResponse } from '../utils/project-admission-error';
 import {
@@ -63,6 +74,12 @@ export async function handleSendMessage(
     if (!sessionCtxResult.success) return sessionCtxResult;
     const sessionCtx = sessionCtxResult.data as SessionContext;
 
+    if (validated.review) {
+      if (sessionCtx.type !== 'agent' || !sessionCtx.agent)
+        throw new ReviewRefusal('REVIEW_AGENT_ONLY', 'Only an agent can send review messages');
+      if (validated.recipientProjectId)
+        throw new ReviewRefusal('REVIEW_PROJECT_ROUTE', 'Reviews cannot use recipientProjectId');
+    }
     if (validated.recipientProjectId) {
       const outcome = await ctx.projectCommunicationService.sendToProject({
         callerAgentId: sessionCtx.type === 'agent' ? (sessionCtx.agent?.id ?? null) : null,
@@ -291,32 +308,68 @@ export async function handleSendMessage(
       }));
     const guestRecipients = resolvedRecipients.filter((recipient) => recipient.type === 'guest');
 
+    let review: PreparedReview | undefined;
+    let movedTo: Status | undefined;
+    let body = validated.message;
+    if (validated.review && sessionCtx.type === 'agent') {
+      const { request, reply } = validated.review;
+      const actor = { projectId: project.id, agentId: senderId, sessionId: sessionCtx.session.id };
+      if (request) {
+        const requested = await requestReview(
+          ctx.storage,
+          sessionCtx,
+          actor,
+          request.epicIds,
+          agentDescriptors.map((r) => r.agentId),
+        );
+        body += `\n${reviewRequestLine(requested)}`;
+        review = requested;
+      } else if (reply) {
+        // An unknown status refuses the whole answer, before the decision is recorded.
+        const target =
+          reply.statusName &&
+          (await findStatusInProject(ctx.storage, project.id, reply.statusName));
+        if (target && !('status' in target)) return target;
+        review = await answerReview(ctx.storage, actor, reply);
+        if (target) {
+          movedTo = target.status;
+          await moveReviewedEpics(ctx, sessionCtx, project.id, review.epicIds, movedTo);
+        }
+      }
+    }
     if (agentDescriptors.length > 0) {
       const message = {
         kind: 'mcp.direct' as const,
-        body: validated.message,
+        body,
         source: 'mcp.send_message',
         projectId: project.id,
         senderName,
         senderType: senderType as 'agent' | 'guest',
         senderAgentId: senderId,
+        ...(review?.attempt && {
+          requestId: review.attempt.requestId,
+          attemptId: review.attempt.attemptId,
+        }),
       };
       const policy = { submitKeys: ['Enter'] as const };
 
-      const outcome =
+      const dispatch = () =>
         senderType === 'agent'
-          ? await ctx.agentMessageDelivery.deliverAgentMessage(
+          ? ctx.agentMessageDelivery.deliverAgentMessage(
               agentDescriptors,
               resolveAgentMessageRouting(resolvedRecipients.length, teamRouting),
               message,
               policy,
             )
-          : await ctx.agentMessageDelivery.deliver(
+          : ctx.agentMessageDelivery.deliver(
               agentDescriptors.map((descriptor) => descriptor.agentId),
               message,
               policy,
             );
 
+      const outcome = review?.attempt
+        ? await dispatchReview(ctx.storage, review.attempt, dispatch)
+        : await dispatch();
       for (const result of outcome.results) {
         const recipient = agentDescriptors.find(
           (descriptor) => descriptor.agentId === result.agentId,
@@ -344,7 +397,7 @@ export async function handleSendMessage(
       try {
         const guestText = ctx.agentMessageDelivery.formatMessage({
           kind: 'mcp.direct',
-          body: validated.message,
+          body,
           source: 'mcp.send_message',
           projectId: project.id,
           senderName,
@@ -384,11 +437,20 @@ export async function handleSendMessage(
       queuedCount: queued.length,
       queued,
       estimatedDeliveryMs,
+      ...(review && {
+        review: {
+          ref: review.ref,
+          epicIds: review.epicIds,
+          ...(movedTo && { statusName: movedTo.label }),
+        },
+      }),
       ...(teamDelivery ? { teamDelivery } : {}),
     };
 
     return { success: true, data: response };
   } catch (error) {
+    if (error instanceof ReviewRefusal)
+      return { success: false, error: { code: error.code, message: error.message } };
     if (error instanceof ServiceUnavailableError) {
       return { success: false, error: { code: 'SERVICE_UNAVAILABLE', message: error.message } };
     }

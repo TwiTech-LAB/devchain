@@ -64,6 +64,7 @@ function buildService() {
   };
   const storage = {
     isAgentDisabled: jest.fn().mockReturnValue(false),
+    getAgentSync: jest.fn(),
   };
   const service = new AgentMessageDeliveryService(
     resolver,

@@ -1,5 +1,9 @@
-import { execFileSync, type ExecFileSyncOptions } from 'child_process';
-import { mkdtemp, readFile, rm, stat } from 'fs/promises';
+import { execFile, execFileSync, type ExecFileSyncOptions } from 'child_process';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { promisify } from 'node:util';
+import { HooksConfigService } from './hooks-config.service';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { CopilotHooksConfigService } from './copilot-hooks-config.service';
@@ -16,7 +20,6 @@ jest.mock('../../../common/logging/logger', () => ({
 }));
 
 // Redirect os.homedir() to an isolated temp dir — NEVER touch the real ~/.copilot.
-// os.homedir() ignores $HOME on this platform (getpwuid), so the module is mocked.
 // A Proxy keeps every real os property/getter intact and overrides only homedir.
 let mockHome = '';
 jest.mock('os', () => {
@@ -102,9 +105,18 @@ describe('CopilotHooksConfigService', () => {
       expect(config.hooks.Stop[0].bash).toBe(`${quoted} Stop`);
     });
 
-    it('is idempotent — calling twice yields a single config + relay (overwrite)', async () => {
+    it('replaces older files and keeps both files byte-stable on subsequent launches', async () => {
+      await mkdir(hooksDir(), { recursive: true });
+      await writeFile(relayPath(), '#!/bin/bash\nexit 0\n');
+      await writeFile(configPath(), '{}');
+      const files = () =>
+        Promise.all([readFile(relayPath(), 'utf8'), readFile(configPath(), 'utf8')]);
       await service.ensureHooksConfig('/p');
+      const first = await files();
+      expect(first[0]).toContain('DEVCHAIN_HOOK_PROVIDER');
       await service.ensureHooksConfig('/p');
+      expect(await files()).toEqual(first);
+      expect((await readdir(hooksDir())).sort()).toEqual(['devchain-relay.sh', 'devchain.json']);
 
       const config = JSON.parse(await readFile(configPath(), 'utf-8'));
       expect(config.hooks.SessionStart).toHaveLength(1);
@@ -117,6 +129,91 @@ describe('CopilotHooksConfigService', () => {
       await expect(service.ensureHooksConfig('/p')).resolves.toBeUndefined();
     });
   });
+
+  const DEVCHAIN_ENV = {
+    DEVCHAIN_HOOK_PROVIDER: 'copilot',
+    DEVCHAIN_API_URL: 'http://localhost:9999',
+    DEVCHAIN_TMUX_SESSION_NAME: 'devchain-test',
+    DEVCHAIN_PROJECT_ID: '11111111-1111-1111-1111-111111111111',
+    DEVCHAIN_AGENT_ID: '22222222-2222-2222-2222-222222222222',
+    DEVCHAIN_SESSION_ID: '33333333-3333-3333-3333-333333333333',
+  };
+
+  // The installed scripts and a loopback listener exercise the actual HTTP boundary.
+  it.each(['SessionStart', 'Stop'])(
+    'only posts the main Copilot %s to the hook API',
+    async (event) => {
+      await service.ensureHooksConfig(fakeHome);
+      await new HooksConfigService(join(fakeHome, 'claude-hooks')).ensureHooksConfig(fakeHome);
+      const received: string[] = [];
+      const server = createServer((req, res) => {
+        let body = '';
+        req.setEncoding('utf8');
+        req.on('data', (chunk) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          received.push(body);
+          res.end('{}');
+        });
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      try {
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Missing local port');
+        const env = {
+          ...DEVCHAIN_ENV,
+          HOME: fakeHome,
+          PATH: process.env.PATH,
+          DEVCHAIN_API_URL: `http://127.0.0.1:${address.port}`,
+        };
+        // Copilot CLI 1.0.129 lifecycle fields, with sanitized IDs and paths.
+        const payload = {
+          hook_event_name: event,
+          session_id: 'cp-main',
+          cwd: '/work',
+          timestamp: '2026-12-25T23:08:06.248Z',
+          ...(event === 'Stop'
+            ? {
+                transcript_path: '/work/events.jsonl',
+                stop_reason: 'end_turn',
+                stop_hook_active: false,
+              }
+            : { source: 'new', initial_prompt: 'FORM_1' }),
+        };
+        async function run(script: string, provider: string | undefined, input: object) {
+          const output = await promisify(execFile)(
+            'bash',
+            ['-c', 'exec "$1" "$2" <<< "$3"', 'relay', script, event, JSON.stringify(input)],
+            { env: { ...env, DEVCHAIN_HOOK_PROVIDER: provider } },
+          );
+          expect(output).toMatchObject({ stdout: '', stderr: '' });
+        }
+        await run(relayPath(), 'copilot', {
+          ...payload,
+          agent_id: 'child',
+          session_id: 'cp-child',
+        });
+        await run(relayPath(), undefined, payload);
+        await run(relayPath(), 'claude', payload);
+        await run(join(fakeHome, '.claude', 'hooks', 'devchain-relay.sh'), 'copilot', payload);
+        expect(received).toEqual([]);
+        await run(relayPath(), 'copilot', payload);
+        await run(relayPath(), 'copilot', { ...payload, agent_id: '' });
+        expect(received.map((body) => HookEventSchema.parse(JSON.parse(body)))).toMatchObject(
+          Array(2).fill({
+            hookEventName: event,
+            providerName: 'copilot',
+            providerSessionId: 'cp-main',
+          }),
+        );
+      } finally {
+        server.close();
+        await once(server, 'close');
+      }
+    },
+  );
 
   describe('relay script — blast-radius guard + snake_case→DTO normalization', () => {
     /**
@@ -183,20 +280,15 @@ exit 0
       return JSON.parse(raw) as Record<string, unknown>;
     }
 
-    const DEVCHAIN_ENV = {
-      DEVCHAIN_API_URL: 'http://localhost:9999',
-      DEVCHAIN_TMUX_SESSION_NAME: 'devchain-test',
-      DEVCHAIN_PROJECT_ID: '11111111-1111-1111-1111-111111111111',
-      DEVCHAIN_AGENT_ID: '22222222-2222-2222-2222-222222222222',
-      DEVCHAIN_SESSION_ID: '33333333-3333-3333-3333-333333333333',
-    };
-
     it('NO-OPS (no POST) when DEVCHAIN_API_URL is absent — blast-radius guard', async () => {
       await service.ensureHooksConfig('/p');
       const result = runRelay(
         'SessionStart',
         { session_id: 'cp-1', source: 'new' },
-        { DEVCHAIN_SESSION_ID: '33333333-3333-3333-3333-333333333333' }, // no API URL
+        {
+          DEVCHAIN_HOOK_PROVIDER: 'copilot',
+          DEVCHAIN_SESSION_ID: '33333333-3333-3333-3333-333333333333',
+        }, // no API URL
       );
       if (result === null) return; // jq/bash unavailable
       expect(result).toBeUndefined();
@@ -207,7 +299,11 @@ exit 0
       const result = runRelay(
         'SessionStart',
         { session_id: 'cp-1', source: 'new' },
-        { DEVCHAIN_API_URL: 'http://localhost:9999', DEVCHAIN_TMUX_SESSION_NAME: 'x' }, // no SESSION_ID
+        {
+          DEVCHAIN_HOOK_PROVIDER: 'copilot',
+          DEVCHAIN_API_URL: 'http://localhost:9999',
+          DEVCHAIN_TMUX_SESSION_NAME: 'x',
+        }, // no SESSION_ID
       );
       if (result === null) return;
       expect(result).toBeUndefined();
@@ -291,14 +387,6 @@ exit 0
   });
 
   describe('relay script — fail-open hardening (Code Review)', () => {
-    const DEVCHAIN_ENV = {
-      DEVCHAIN_API_URL: 'http://localhost:9999',
-      DEVCHAIN_TMUX_SESSION_NAME: 'devchain-test',
-      DEVCHAIN_PROJECT_ID: '11111111-1111-1111-1111-111111111111',
-      DEVCHAIN_AGENT_ID: '22222222-2222-2222-2222-222222222222',
-      DEVCHAIN_SESSION_ID: '33333333-3333-3333-3333-333333333333',
-    };
-
     // Host must have jq+bash for these to be meaningful (the relay strips jq via a
     // restricted PATH, so the HOST needs jq to prove the contrast). Skip otherwise.
     function hostHasTools(): boolean {

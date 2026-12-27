@@ -1,29 +1,32 @@
 /** @jest-environment jsdom */
 
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { SignInMobileDeviceDialog } from './SignInMobileDeviceDialog';
+import { QrDisplayPanel } from './QrDisplayPanel';
 import { useQrAuth } from '../../hooks/useQrAuth';
 import { useCloudConnection } from '@/ui/hooks/useCloudConnection';
 
 jest.mock('../../hooks/useQrAuth');
 jest.mock('./QrDisplayPanel', () => ({
-  QrDisplayPanel: ({
-    status,
-    onCancel,
-    onRetry,
-  }: {
-    status: string;
-    onCancel: () => void;
-    onRetry: () => void;
-  }) => (
-    <div data-testid="qr-display-panel" data-status={status}>
-      <button data-testid="qr-cancel" onClick={onCancel}>
-        Cancel
-      </button>
-      <button data-testid="qr-retry" onClick={onRetry}>
-        Retry
-      </button>
-    </div>
+  QrDisplayPanel: jest.fn(
+    ({
+      status,
+      onCancel,
+      onRetry,
+    }: {
+      status: string;
+      onCancel: () => void;
+      onRetry: () => void;
+    }) => (
+      <div data-testid="qr-display-panel" data-status={status}>
+        <button data-testid="qr-cancel" onClick={onCancel}>
+          Cancel
+        </button>
+        <button data-testid="qr-retry" onClick={onRetry}>
+          Retry
+        </button>
+      </div>
+    ),
   ),
 }));
 
@@ -130,6 +133,35 @@ describe('SignInMobileDeviceDialog', () => {
     const btn = screen.getByTestId('sign-in-mobile-device-button');
     expect(btn).toHaveClass('w-full');
     expect(btn).toHaveClass('custom-class');
+  });
+
+  it('stays open without a confirmation, and offers to close or to try a new code', () => {
+    const { QrDisplayPanel: RealPanel } =
+      jest.requireActual<typeof import('./QrDisplayPanel')>('./QrDisplayPanel');
+    const stub = jest.mocked(QrDisplayPanel).getMockImplementation();
+    jest.mocked(QrDisplayPanel).mockImplementation(RealPanel);
+    jest.useFakeTimers();
+    const retry = jest.fn();
+    mockUseQrAuth.mockReturnValue({
+      ...mockUseQrAuth('', 'provision'),
+      status: 'unconfirmed',
+      retry,
+    });
+    render(<SignInMobileDeviceDialog identityServiceUrl="http://localhost:3002" />);
+    fireEvent.click(screen.getByTestId('sign-in-mobile-device-button'));
+    act(() => void jest.advanceTimersByTime(60_000));
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent(
+      'Your phone is signed in, but DevChain did not confirm the pairing. You can close this window. If the phone does not work here, try again with a new code.',
+    );
+    expect(dialog).not.toHaveTextContent('Connected!');
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0]);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    jest.useRealTimers();
+    jest.mocked(QrDisplayPanel).mockImplementation(stub);
   });
 
   it('calls cancel and closes dialog on Cancel click', () => {

@@ -7,6 +7,7 @@ import { NotFoundError } from '../../../common/errors/error-types';
 import { LocalStorageService } from './local-storage.service';
 import { importProjectWithHelper } from '../../projects/helpers/project-import';
 import { TeamsStore } from '../../teams/storage/teams.store';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 /**
  * Integration tests verifying that destructive flows (deleteAgent, deleteProject,
@@ -252,14 +253,29 @@ describe('Teams Regression – Destructive Flows', () => {
       expect(sqlite.prepare('SELECT * FROM teams').all()).toHaveLength(1);
       expect(sqlite.prepare('SELECT * FROM team_members').all()).toHaveLength(2);
 
-      const teamsStore = new TeamsStore(db);
+      const journal = new ProjectChangeJournal();
+      const none = undefined;
+      const teamsStore = new TeamsStore(db, none, journal);
+      const storage = new LocalStorageService(db, none, none, none, none, none, none, journal);
+      const { id: statusId } = await storage.createStatus({
+        projectId,
+        label: 'New',
+        color: '#000000',
+        position: 99,
+      });
+      await storage.createEpicForProject(projectId, {
+        title: 'Assigned',
+        statusId,
+        agentId: agentA,
+      });
+      const { generation, head: seeded } = journal.readAfter(projectId, null, 0);
 
       // Call importProjectWithHelper with an empty payload (replace flow)
       // This exercises the clearExistingProjectData path which must clean up teams first
       const result = await importProjectWithHelper(
         { vaultAccess: 'apply', projectId, payload: {} },
         {
-          storage: service,
+          storage,
           settings: {
             setProjectSettingsInTransaction: jest.fn(),
             readTemplatePlanSettings: jest.fn().mockReturnValue({}),
@@ -274,17 +290,19 @@ describe('Teams Regression – Destructive Flows', () => {
             deleteWatcherInTransaction: jest.fn(),
           },
           sessions: { getActiveSessionsForProject: () => [] },
+          journal,
           teamsService: {
             listTeams: async (pid) => ({ ...(await teamsStore.listTeams(pid, 'main')), items: [] }),
             getTeam: teamsStore.getTeam.bind(teamsStore),
             listTeamsSync: teamsStore.listTeamsSync.bind(teamsStore),
             getTeamSync: teamsStore.getTeamSync.bind(teamsStore),
-            deleteTeamsByProjectInTransaction:
-              teamsStore.deleteTeamsByProjectInTransaction.bind(teamsStore),
+            deleteTeamsByIdsInTransaction:
+              teamsStore.deleteTeamsByIdsInTransaction.bind(teamsStore),
             createTeamInTransaction: teamsStore.createTeamInTransaction.bind(teamsStore),
             createTeam: teamsStore.createTeam.bind(teamsStore),
             deleteTeamsByIds: teamsStore.deleteTeamsByIds.bind(teamsStore),
             applyPresetTeamSelectionsInTransaction: jest.fn(),
+            replaceTeamProfileLinksInTransaction: jest.fn(),
           },
           unifiedTemplateService: {
             hasVersion: () => false,
@@ -303,6 +321,18 @@ describe('Teams Regression – Destructive Flows', () => {
 
       // Import should succeed without FK constraint errors
       expect(result).toHaveProperty('success', true);
+
+      // The deleted teams and agents have no entries of their own.
+      const entries = journal.readAfter(projectId, generation, seeded).entries;
+      expect(entries).toEqual([
+        expect.objectContaining({
+          kind: 'track',
+          code: 'board_and_roster_invalidated',
+          ref: projectId,
+          trackId: null,
+          counters: { epics: 1, agents: 0, teams: 0 },
+        }),
+      ]);
 
       // Verify teams and team_members are cleaned up
       expect(sqlite.prepare('SELECT * FROM teams').all()).toHaveLength(0);

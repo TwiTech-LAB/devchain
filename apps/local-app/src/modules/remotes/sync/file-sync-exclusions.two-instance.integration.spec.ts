@@ -145,7 +145,6 @@ real('suggested and fixed exclusions across two Syncthing instances', () => {
         codeFolder: (project) => join(dirname(dir), 'shared-home', side, project.id),
       }),
     });
-    // Jest's process.env is isolated from the native environment read by os.homedir().
     jest.spyOn(os, 'homedir').mockReturnValue(join(pair.rootDir, 'shared-home'));
     const seed = seedRemoteProject(pair.home.sqlite);
     projectId = seed.projectId;

@@ -17,6 +17,8 @@ import type { UnifiedMetrics, UnifiedSession } from '../dtos/unified-session.typ
 import type { TranscriptTurnState } from '../../events/signals/session-turn-signals';
 import { parseClaudeJsonl } from '../parsers/claude-jsonl.parser';
 import {
+  ClaudeQuestions,
+  claudeMainFoldFromMessages,
   claudeTurnFromMessages,
   readClaudeContinuation,
   type ClaudeContinuationState,
@@ -25,6 +27,26 @@ import { PRICING_SERVICE, type PricingServiceInterface } from '../services/prici
 import { PROVIDER_TRANSCRIPT_SOURCE_KINDS } from '../services/transcript-path-validator.service';
 import { isSyncthingMarker } from '../../../common/constants/syncthing-markers';
 import { isRecord } from '../../providers/adapters/plugin-catalog.utils';
+
+function continuation({
+  questions,
+  turn,
+  lastUsage,
+  inlineRequests,
+  mainFold,
+}: ClaudeContinuationState): ClaudeContinuationState {
+  return {
+    questions,
+    turn,
+    lastUsage,
+    ...(inlineRequests && { inlineRequests }),
+    ...(mainFold && { mainFold }),
+  };
+}
+
+// Holds the continuation state of each fully parsed session: the folded session does not
+// expose the last individual request's usage, so the next incremental parse reads it here.
+const fullContinuations = new WeakMap<UnifiedSession, ClaudeContinuationState>();
 
 const CLAUDE_ROOT = '.claude/projects/';
 
@@ -167,6 +189,7 @@ export class ClaudeSessionReaderAdapter implements SessionReaderAdapter {
       entries: result.messages,
       metrics: result.metrics,
       warnings: result.warnings,
+      continuationState: continuation(result),
     };
   }
 
@@ -187,17 +210,22 @@ export class ClaudeSessionReaderAdapter implements SessionReaderAdapter {
       };
     }
 
+    const baseline = readClaudeContinuation(options.continuationState);
     const result = await parseClaudeJsonl(filePath, {
       maxMessages: options.maxMessages,
       byteOffset,
       endByteOffset: options.endByteOffset,
       includeToolCalls: options.includeToolCalls ?? true,
       pricingService: this.pricingService,
-      turnBaseline: readClaudeContinuation(options.continuationState)?.turn,
+      turnBaseline: baseline?.turn,
+      questionsBaseline: baseline?.questions,
+      usageBaseline: baseline?.lastUsage,
+      inlineBaseline: baseline?.inlineRequests,
+      mainFoldBaseline: baseline?.mainFold,
     });
 
     const hasMore = result.bytesRead < fileSize;
-    const continuationState: ClaudeContinuationState = { turn: result.turn };
+    const continuationState = continuation(result);
 
     return {
       hasMore,
@@ -212,7 +240,21 @@ export class ClaudeSessionReaderAdapter implements SessionReaderAdapter {
 
   /** The turn evidence of a full parse, so the next incremental parse resumes from it. */
   continuationFromSession(session: UnifiedSession): ClaudeContinuationState {
-    return { turn: claudeTurnFromMessages(session.messages) };
+    const fallback = (): ClaudeContinuationState => {
+      const mainFold = claudeMainFoldFromMessages(session.messages);
+      const questions = new ClaudeQuestions();
+      for (const message of session.messages) questions.observe(message);
+      return {
+        questions,
+        turn: claudeTurnFromMessages(session.messages),
+        ...(mainFold && { mainFold }),
+      };
+    };
+    return fullContinuations.get(session) ?? fallback();
+  }
+
+  questionResult(continuationState: unknown) {
+    return readClaudeContinuation(continuationState)?.questions?.last;
   }
 
   turnState(_metrics: UnifiedMetrics, continuationState: unknown): TranscriptTurnState | null {
@@ -260,7 +302,7 @@ export class ClaudeSessionReaderAdapter implements SessionReaderAdapter {
     // Extract session ID from filename
     const baseName = path.basename(filePath, '.jsonl');
 
-    return {
+    const session: UnifiedSession = {
       id: baseName,
       providerName: this.providerName,
       filePath,
@@ -269,6 +311,8 @@ export class ClaudeSessionReaderAdapter implements SessionReaderAdapter {
       isOngoing: result.metrics.isOngoing,
       warnings: result.warnings,
     };
+    fullContinuations.set(session, continuation(result));
+    return session;
   }
 
   async getSummary(sourceRef: import('./session-reader-adapter.interface').SessionSourceRef) {
@@ -289,7 +333,7 @@ export class ClaudeSessionReaderAdapter implements SessionReaderAdapter {
         visibleContextTokens: result.visibleContextTokensMerge,
         messageCount: result.metrics.messageCount,
         recentSteps: result.recentSteps,
-        continuationState: { turn: result.turn } satisfies ClaudeContinuationState,
+        continuationState: continuation(result),
       },
     };
   }

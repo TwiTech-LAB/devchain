@@ -21,6 +21,7 @@ import { toNodeHandler } from '@modelcontextprotocol/node';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { ApiExcluded } from '../../common/http/api-contract';
 import { assertLocalPeer, browserRefusal, isLocalPeer } from '../../common/http/local-peer';
+import { RoutineAnswersChangeSchema } from '../settings/local/delegates/operator-routine-answers.delegate';
 import { OperatorHelperApprovalSchema } from '../settings/operator-helper-settings';
 import { OperatorHelperService } from './operator-helper.service';
 import {
@@ -138,6 +139,23 @@ export class OperatorMcpConfigController {
         'Use booleans for access and confirmation switches and an array of strings for publicAllowlist.',
       );
     return this.access.updateConfig(parsed.data);
+  }
+
+  @Get('routine-answers')
+  @Header('Cache-Control', 'no-store')
+  routineAnswers(@Req() request: FastifyRequest) {
+    assertLocalPeer(request, LOCAL_SETTINGS_MESSAGE);
+    return this.access.getRoutineAnswers();
+  }
+
+  @Put('routine-answers')
+  @Header('Cache-Control', 'no-store')
+  updateRoutineAnswers(@Req() request: FastifyRequest, @Body() body: unknown) {
+    assertLocalPeer(request, LOCAL_SETTINGS_MESSAGE);
+    const parsed = RoutineAnswersChangeSchema.safeParse(body);
+    if (!parsed.success)
+      throw new BadRequestException('Provide a project switch or confirm repair.');
+    return this.access.updateRoutineAnswers(parsed.data);
   }
 
   @Put('permissions')

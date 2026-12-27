@@ -22,6 +22,7 @@ import {
 } from '../sessions/external-edit-session.store';
 import { ProviderOperationGate } from '../sessions/provider-operation-gate';
 import { adfToRichDocument } from '../adapters/rich/jira-adf-converter';
+import { richDocumentToClickUpCommentDelta } from '../adapters/rich/clickup-comment-converter';
 
 // Module-unit layer: the service orchestration contract (gate, sessions,
 // outcomes, races) runs against fake storage/provider adapters; vendor HTTP
@@ -130,6 +131,7 @@ class FakeAdapter {
   deleteImpl: (() => Promise<void>) | null = null;
   commentUpdateCalls: Array<{ document: unknown; metadata: unknown }> = [];
   commentUpdateImpl: (() => Promise<void>) | null = null;
+  holdsComment: (document: ExternalRichDocumentV1) => boolean = () => true;
   ownerRemoteId = 'owner-1';
   snapshot: ExternalOwnedCommentSnapshot | null = {
     remoteId: 'comment-1',
@@ -168,6 +170,7 @@ class FakeAdapter {
         await this.deleteImpl();
       }
     },
+    canHoldComment: (document) => this.holdsComment(document),
     updateOwnedComment: async (_credentials, _context, _taskId, _commentId, document, metadata) => {
       this.commentUpdateCalls.push({ document, metadata });
       if (this.commentUpdateImpl) {
@@ -1190,6 +1193,50 @@ describe('ExternalEditSessionService', () => {
         groupAssignee: null,
       });
     });
+
+    it.each<[string, ExternalRichDocumentV1['blocks']]>([
+      ['two paragraphs', [...documentWithText('a').blocks, ...documentWithText('b').blocks]],
+      [
+        'a line break',
+        [
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: 'a', marks: [] },
+              { type: 'hardBreak' },
+              { type: 'text', text: 'b', marks: [] },
+            ],
+          },
+        ],
+      ],
+      ['a list', [{ type: 'bulletList', items: [[{ type: 'text', text: 'a', marks: [] }]] }]],
+    ])(
+      'refuses a ClickUp comment with %s before the write, then saves the corrected text',
+      async (_name, blocks) => {
+        const { service, adapter } = setup('clickup');
+        adapter.holdsComment = (document) => richDocumentToClickUpCommentDelta(document).ok;
+        const { sessionId } = await service.createCommentEditSession(
+          PROJECT_ID,
+          'clickup',
+          'task-1',
+          'comment-1',
+          null,
+        );
+
+        await expect(
+          service.saveSession(PROJECT_ID, sessionId, { version: 1, blocks }, 0),
+        ).resolves.toMatchObject({
+          outcome: 'pre_dispatch_rejected',
+          reason: 'unsupported_content',
+          session: { state: 'editable', revision: 0 },
+        });
+        expect(adapter.commentUpdateCalls).toHaveLength(0);
+
+        await expect(
+          service.saveSession(PROJECT_ID, sessionId, documentWithText('corrected'), 0),
+        ).resolves.toMatchObject({ outcome: 'saved', revision: 1 });
+      },
+    );
 
     it('comment save rejects with target_gone when the comment disappears', async () => {
       const { service, adapter } = setup('clickup');

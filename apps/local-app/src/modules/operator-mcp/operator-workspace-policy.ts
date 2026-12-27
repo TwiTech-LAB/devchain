@@ -16,6 +16,7 @@ import { operatorResultProjects } from './operator-workspace-results';
 import { eventHistoryProjects } from './operator-event-history';
 import { resolveOperatorInput, type OperatorWorkspaceDecision } from './operator-workspace-input';
 import {
+  appOperator,
   denyWorkspace,
   OperatorWorkspaceReader,
   type OperatorWorkspaceResources,
@@ -134,7 +135,11 @@ export class OperatorWorkspacePolicy {
         // Do not load question details before verifying access. Refresh after the async lookup.
         const initial = this.reader.snapshot(authority);
         initial.requireLocal(initial.requireProject(params.projectId));
-        const question = await this.questions.get(params.projectId, params.requestId, 'Operator');
+        const question = await this.questions.get(
+          params.projectId,
+          params.requestId,
+          appOperator(authority),
+        );
         if (
           operation.id === 'questions.apply-action' &&
           (body.action !== 'answer' ||

@@ -1,4 +1,5 @@
 import { scripts, callerOptions } from "./test-args.mjs";
+import { testInputs } from "./test-inputs.mjs";
 import { buildArgv } from "jest";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -320,8 +321,19 @@ export async function runQueuedJest(
     process.env.DEVCHAIN_ALLOW_LOW_WORKERS === "1";
   // pnpm changes cwd to the package before the wrapper sees a relative override.
   const root = process.env.DEVCHAIN_QUEUE_DIR;
+  // Only the two unfiltered default suites can share. A full fallback from
+  // test:affected has an empty selection and the same defaults as test.
+  const share =
+    plan.mode === "shared" &&
+    !plan.options.length &&
+    !selection.length &&
+    plan.explicitWorkers === undefined &&
+    !plan.args.some((arg) => arg.startsWith("--config="));
   return await runners.runScheduled({
     ...launch,
+    fingerprint: share
+      ? (locks) => testInputs(launch.env, [...prefix, ...plan.defaults], locks)
+      : undefined,
     lockRoot: root && resolve(process.env.INIT_CWD || process.cwd(), root),
     mode: plan.mode,
     fileCount: plan.fileCount,

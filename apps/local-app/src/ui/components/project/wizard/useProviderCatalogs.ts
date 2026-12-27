@@ -6,43 +6,18 @@ import {
   selectProviderEffortNames,
   type ProviderEffortNamesCatalog,
 } from '@/ui/lib/provider-efforts';
-import { providerModelQueryKeys } from '@/ui/lib/provider-model-query-keys';
+import { providerModelQueries } from '@/ui/lib/provider-models';
 import { useBackendFetch } from '@/ui/hooks/useFetchFactory';
 import type { BackendId } from '@/ui/lib/api-transport';
 import type { SetupPreviewResponse } from '@/ui/pages/projects/lib/project-contracts';
 import type { AgentRow, TemplateAgent, TemplateProviderConfig } from './agentPlan';
 import { installedReferencedProviders } from './providerSelection';
 
-interface ProviderModelCatalogOption {
-  id: string;
-  name: string;
-}
-
 const EMPTY_EFFORTS: ProviderEffortNamesCatalog = {
   efforts: [],
   supportsEffort: false,
   requiresModelForEffort: false,
 };
-
-/** Normalize the shared provider-model query to one object shape. */
-function parseModelOptions(payload: unknown, providerId: string): ProviderModelCatalogOption[] {
-  if (!Array.isArray(payload)) return [];
-  return payload
-    .map((raw, index) => {
-      if (typeof raw === 'string') {
-        const name = raw.trim();
-        return name ? { id: `${providerId}:${name}:${index}`, name } : null;
-      }
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-      const item = raw as { id?: unknown; name?: unknown };
-      if (typeof item.name !== 'string' || !item.name.trim()) return null;
-      const name = item.name.trim();
-      const id =
-        typeof item.id === 'string' && item.id.trim() ? item.id : `${providerId}:${name}:${index}`;
-      return { id, name };
-    })
-    .filter((item): item is ProviderModelCatalogOption => item !== null);
-}
 
 /** Dedupe while preserving first-seen order (case-insensitive). */
 function uniqueNames(values: Array<string | null | undefined>): string[] {
@@ -64,6 +39,8 @@ export interface ProviderCatalogs {
   localEfforts: Map<string, ProviderEffortNamesCatalog>;
   templateModels: Map<string, string[]>;
   templateEfforts: Map<string, string[]>;
+  /** A local model list could not be read; the choices then lack that provider's models. */
+  modelListFailed: boolean;
 }
 
 /**
@@ -100,16 +77,13 @@ export function useProviderCatalogs(
   // of the wizard reads the catalogs again.
   const modelQueries = useQueries({
     queries: catalogProviders.map(({ id }) => ({
-      queryKey: providerModelQueryKeys.main(id, backend),
-      queryFn: async () => {
-        const res = await fetchFn(`/api/providers/${id}/models`);
-        if (!res.ok) return [] as ProviderModelCatalogOption[];
-        return parseModelOptions((await res.json().catch(() => [])) as unknown, id);
-      },
+      ...providerModelQueries.list(fetchFn, id, backend),
       staleTime: 5 * 60 * 1000,
+      retry: false,
       refetchOnMount: 'always' as const,
     })),
   });
+  const modelListFailed = modelQueries.some((query) => query.isError);
 
   const effortQueries = useQueries({
     queries: catalogProviders.map(({ id }) => ({
@@ -122,11 +96,8 @@ export function useProviderCatalogs(
 
   const localModels = useMemo(() => {
     const map = new Map<string, string[]>();
-    catalogProviders.forEach(({ id, name }, index) => {
-      map.set(
-        name,
-        parseModelOptions(modelQueries[index]?.data, id).map((option) => option.name),
-      );
+    catalogProviders.forEach(({ name }, index) => {
+      map.set(name, modelQueries[index]?.data?.map((option) => option.name) ?? []);
     });
     return map;
   }, [catalogProviders, modelQueries]);
@@ -156,8 +127,8 @@ export function useProviderCatalogs(
   }, [payload.providerEfforts]);
 
   return useMemo(
-    () => ({ localModels, localEfforts, templateModels, templateEfforts }),
-    [localModels, localEfforts, templateModels, templateEfforts],
+    () => ({ localModels, localEfforts, templateModels, templateEfforts, modelListFailed }),
+    [localModels, localEfforts, templateModels, templateEfforts, modelListFailed],
   );
 }
 

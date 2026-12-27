@@ -22,6 +22,9 @@ export class ProjectHostStorageDelegate extends BaseStorageDelegate implements P
       () => {
         const requestedAt =
           frozenAt === null ? null : (this.writeGate?.getFrozenAt(projectId) ?? frozenAt);
+        const before = this.rawClient
+          .prepare('SELECT frozen_at FROM projects WHERE id = ?')
+          .get(projectId) as { frozen_at: string | null } | undefined;
         const row = this.rawClient
           .prepare(
             `UPDATE projects
@@ -32,6 +35,14 @@ export class ProjectHostStorageDelegate extends BaseStorageDelegate implements P
           )
           .get({ projectId, requestedAt }) as { frozen_at: string | null } | undefined;
         if (!row) throw new NotFoundError('Project', projectId);
+        if ((before?.frozen_at == null) !== (row.frozen_at == null)) {
+          this.recordChange(projectId, {
+            kind: 'ownership',
+            code: row.frozen_at == null ? 'thawed' : 'frozen',
+            ref: projectId,
+            trackId: null,
+          });
+        }
         return row.frozen_at;
       },
       (committedAt) => {
@@ -122,6 +133,10 @@ export class ProjectHostStorageDelegate extends BaseStorageDelegate implements P
       if (!workspaceInUse && project.workspace_id !== DEFAULT_PROJECT_WORKSPACE_ID) {
         run('DELETE FROM project_workspaces WHERE id = ?', project.workspace_id);
       }
+      this.txRunner.afterCommit(() => {
+        this.journal.replaceGeneration(projectId, 'owner_changed');
+        return undefined;
+      });
       logger.info({ projectId, sessions, events }, 'Released project');
     });
   }

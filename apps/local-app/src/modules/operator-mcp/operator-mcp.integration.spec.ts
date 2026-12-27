@@ -17,6 +17,7 @@ import {
   generateOperatorRequestId,
   isTunnelOperatorAnswerFrame,
   OPERATOR_BRIEFING,
+  OPERATOR_READ_SCOPE,
   operatorAnswerContext,
   operatorRequestContext,
   parseOperatorHelperOffer,
@@ -57,6 +58,7 @@ import { AllExceptionsFilter } from '../../common/filters/http-exception.filter'
 import { IntegrationAdmissionGuard } from '../../common/guards/integration-admission.guard';
 import { ApiContract, ApiExcluded } from '../../common/http/api-contract';
 import { isOperatorRequest } from '../../common/http/operator-request';
+import { nothingHeld } from '../../common/test/operator-held.fixture';
 import { createTestDatabase } from '../../common/test/test-database.helper';
 import { fixtureTls } from '../../common/test/tls-fixture';
 import { certificateFingerprint } from '../../common/tls/certificate';
@@ -99,6 +101,7 @@ import {
   type OperatorMcpConfigPatch,
 } from './operator-mcp-access.service';
 import { OperatorMcpRequestHandler } from './operator-mcp-request-handler';
+import { operatorBriefing, type ScopedOperatorCaller } from './operator-scoped-caller';
 import * as helperInstallPins from './operator-helper-install-pins';
 import { OPERATOR_RESULT_PART_BYTES } from './operator-mcp-results';
 import { OPERATOR_SECRET_MARKER } from './operator-mcp-secrets';
@@ -125,6 +128,7 @@ let previewCalls = 0;
 let writes = 0;
 let projectReads = 0;
 let reportReads = 0;
+let codeReads = 0;
 let proxyResult: { status: number; body: Record<string, unknown> };
 const proxyCalls: Array<{ url: string; identity: string | undefined }> = [];
 const getRemoteProjectBinding = jest.fn();
@@ -320,6 +324,21 @@ class FixtureController {
 }
 
 @UseGuards(IntegrationAdmissionGuard)
+@Controller('operator-code-fixture')
+class CodeFixtureController {
+  @Get(':projectId')
+  @ApiContract({
+    id: 'code.fixture',
+    summary: 'Read the project code.',
+    effect: 'read',
+    routing: 'project',
+  })
+  read(@Param('projectId') projectId: string) {
+    codeReads++;
+    return projectId === 'large-report' ? report : { projectId };
+  }
+}
+
 @Controller('operator-integration-fixture')
 class FixtureIntegrationController {
   @Get()
@@ -371,7 +390,9 @@ async function createApp(
     imports: [EventEmitterModule.forRoot(), OperatorMcpModule],
     providers: [TunnelOperatorService],
     controllers:
-      controller === FixtureController ? [controller, FixtureIntegrationController] : [controller],
+      controller === FixtureController
+        ? [controller, FixtureIntegrationController, CodeFixtureController]
+        : [controller],
   })
     .overrideModule(OperatorWorkspaceModule)
     .useModule(LegacyCatalogModule)
@@ -435,6 +456,7 @@ describe('Operator MCP', () => {
     writes = 0;
     projectReads = 0;
     reportReads = 0;
+    codeReads = 0;
     proxyCalls.length = 0;
     proxyResult = { status: 200, body: { backend: 'vm', privateField: 'fixture-only' } };
     getRemoteProjectBinding.mockReset().mockResolvedValue(null);
@@ -704,7 +726,68 @@ describe('Operator MCP', () => {
     expect(JSON.parse(excluded.content[0].text)).toMatchObject({ code: 'UNKNOWN_OPERATION' });
   });
 
+  it('hides and refuses code operations for a local caller while code reading is off', async () => {
+    const find = async (args: object) =>
+      JSON.parse((await tool('devchain_operations_find', args)).content[0].text);
+    const failure = (result: ToolResult) => {
+      expect(result.isError).toBe(true);
+      return JSON.parse(result.content[0].text);
+    };
+    const large = { operation: 'code.fixture', params: { projectId: 'large-report' } };
+    const [, trailer] = (await tool('devchain_operations_read', large)).content[0].text.split(
+      '\n===== result part =====\n',
+    );
+    const { resultId, nextOffset } = JSON.parse(trailer) as {
+      resultId: string;
+      nextOffset: number;
+    };
+    expect(await find({ domain: 'code' })).toMatchObject({ total: 1 });
+
+    const off = await patchConfig({ codeReadingEnabled: false });
+    expect(off.json()).toMatchObject({ codeReadingEnabled: false });
+
+    expect((await find({})).domains).not.toContainEqual(
+      expect.objectContaining({ domain: 'code' }),
+    );
+    expect(await find({ domain: 'code' })).toMatchObject({ operations: [], total: 0 });
+    expect(
+      failure(await tool('devchain_operations_read', { operation: 'code.fixtur' })),
+    ).toMatchObject({
+      code: 'UNKNOWN_OPERATION',
+      details: { suggestions: expect.not.arrayContaining(['code.fixture']) },
+    });
+    const disabled = {
+      status: 403,
+      code: 'CODE_READING_DISABLED',
+      message: 'Code reading is turned off in Settings → Operator MCP → Advanced.',
+    };
+    for (const refused of [
+      await tool('devchain_operations_describe', { ids: ['code.fixture'] }),
+      await tool('devchain_operations_read', {
+        operation: 'code.fixture',
+        params: { projectId: 'p' },
+      }),
+      await tool('devchain_operations_read', {
+        operation: 'code.fixture',
+        resultId,
+        resultOffset: nextOffset,
+      }),
+    ]) {
+      expect(failure(refused)).toMatchObject(disabled);
+    }
+    expect(codeReads).toBe(1);
+    const other = await tool('devchain_operations_read', {
+      operation: 'fixtures.project',
+      params: { projectId: 'project-1' },
+    });
+    expect(JSON.parse(other.content[0].text)).toMatchObject({ projectId: 'project-1' });
+  });
+
   // Read the wire result to catch pagination and moved-text formatting together.
+  it('keeps the briefing short, because every operator connection carries it', () => {
+    expect(briefingInstructions.length).toBeLessThanOrEqual(6700);
+  });
+
   it('returns the briefing as JSON only on the first page of the domain list', async () => {
     const find = async (args: object) =>
       JSON.parse((await tool('devchain_operations_find', args)).content[0].text);
@@ -721,6 +804,57 @@ describe('Operator MCP', () => {
       expect(Buffer.byteLength(JSON.stringify(field), 'utf8')).toBeLessThanOrEqual(
         MOVED_TEXT_THRESHOLD_BYTES,
       );
+    }
+  });
+
+  // Measured: Codex 0.180.0 passes on about 245 characters, Claude Code 2.1.281 2,048 and 2.1.358 4,096.
+  it.each([
+    ['local and token callers', null],
+    ['a selected-workspace app', { permission: 'operator.write', scope: 'selected' }],
+    ['a read-only app', { permission: OPERATOR_READ_SCOPE, scope: 'selected' }],
+  ])('keeps the essential rules inside the instruction cut of each client for %s', (_name, app) => {
+    const caller = app
+      ? ({
+          kind: 'oauth',
+          authority: {
+            context: { permission: app.permission, policy: { effective: { kind: app.scope } } },
+          },
+        } as unknown as ScopedOperatorCaller)
+      : { kind: 'token' };
+    const instructions = Object.values(operatorBriefing(caller)).join('\n\n');
+    const head = instructions.slice(0, 4_096);
+
+    expect(instructions.slice(0, 240)).toContain(
+      'call devchain_operations_find once with no arguments, not for each status',
+    );
+    expect(instructions.slice(0, 2_000)).toContain(OPERATOR_BRIEFING.rules);
+    for (const rule of [
+      'Never answer or approve a permission prompt, not even with keys',
+      'Answer only routine questions when questions.get, read immediately before, lists answer in actions',
+      'If in doubt, tell the user',
+      'Never answer critical, irreversible, personal, security, purchase or credential decisions, or an item marked uncertain',
+      'After OUTCOME_UNKNOWN, a lost reply or an unconfirmed answer, read questions.get and tell the user',
+      'Never replay it',
+      'No item does not mean that nothing waits',
+      'Type text only when the user asks',
+    ]) {
+      expect(OPERATOR_BRIEFING.rules).toContain(rule);
+    }
+
+    for (const rule of [
+      '"operation":"projects.get-changes"',
+      'only if you can send another call while one is open',
+      'is never "unchanged"',
+      'A quiet entry means only',
+      'no authority to restart, answer or reassign',
+    ]) {
+      expect(head).toContain(rule);
+    }
+    // A longer block before it must not push its end past the cut.
+    expect(head).toContain(OPERATOR_BRIEFING.changes);
+    if (app?.permission === OPERATOR_READ_SCOPE) {
+      expect(instructions).not.toContain('devchain_operations_write {');
+      expect(instructions).not.toMatch(/^Write \{/m);
     }
   });
 
@@ -784,6 +918,8 @@ describe('Operator MCP', () => {
             { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
             peers,
           ),
+          () => true,
+          nothingHeld,
         );
       expect(answer.status).toBe(200);
       return (JSON.parse(answer.body!) as { result: ToolResult }).result;
@@ -795,6 +931,26 @@ describe('Operator MCP', () => {
       request.body = { jsonrpc: '2.0', id: request.id, method: 'tools/call', params: { name } };
       return request;
     }
+
+    it('serves code operations to a fallback caller only while the pushed settings allow them', async () => {
+      const code = { operation: 'code.fixture', params: { projectId: 'project-1' } };
+      // A snapshot without the field is one that home pushed while code reading was on.
+      const served = await vmTool('devchain_operations_read', code);
+      expect(JSON.parse(served.content[0].text)).toEqual({ projectId: 'project-1' });
+
+      await applySettings({ codeReadingEnabled: false });
+      const refused = await vmTool('devchain_operations_read', code);
+      expect(refused.isError).toBe(true);
+      expect(JSON.parse(refused.content[0].text)).toMatchObject({ code: 'CODE_READING_DISABLED' });
+      expect((await vmTool('devchain_operations_read', projectCall)).isError).toBeUndefined();
+
+      sqlite.prepare("DELETE FROM settings WHERE key = 'hostOperatorPublicSettings'").run();
+      const unpublished = await app
+        .get(TunnelOperatorService)
+        .handle(frame(readOperation(code)), () => true, nothingHeld);
+      expect(unpublished.status).toBe(404);
+      expect(codeReads).toBe(1);
+    });
 
     // Both wire formats must accept the argument-free frame and return the normal tool error.
     it.each(['legacy', 'modern'] as const)(
@@ -810,7 +966,9 @@ describe('Operator MCP', () => {
         const dispatch = jest.spyOn(app.get(OperatorHttpDispatcher), 'dispatch');
         const save = jest.spyOn(app.get(OperatorResultStore), 'save');
         try {
-          const answer = await app.get(TunnelOperatorService).handle(request);
+          const answer = await app
+            .get(TunnelOperatorService)
+            .handle(request, () => true, nothingHeld);
           expect(answer).toMatchObject({ status: 200, id: request.id });
           const reply = JSON.parse(answer.body!) as { id: string; result: ToolResult };
           expect(reply).toMatchObject({
@@ -847,6 +1005,7 @@ describe('Operator MCP', () => {
           fallback: {
             remoteId: vm.remoteId,
             confirmDestructive: false,
+            codeReadingEnabled: true,
             peers: [vm, peer],
             peerListOnly: true,
           },
@@ -875,7 +1034,7 @@ describe('Operator MCP', () => {
       if (reason === 'missing token confirmation')
         Reflect.deleteProperty(request.fallback!, 'tokenChecked');
 
-      const answer = await app.get(TunnelOperatorService).handle(request);
+      const answer = await app.get(TunnelOperatorService).handle(request, () => true, nothingHeld);
       expect(answer).toMatchObject({
         status,
         body:
@@ -899,7 +1058,7 @@ describe('Operator MCP', () => {
         params: { name: 'devchain_operations_write', arguments: { operation: 'fixtures.save' } },
       });
       request.fallback = peerListFrame().fallback;
-      const answer = await app.get(TunnelOperatorService).handle(request);
+      const answer = await app.get(TunnelOperatorService).handle(request, () => true, nothingHeld);
       expect(answer.status).toBe(200);
       expect(JSON.parse(answer.body!)).toMatchObject({
         id: 1,
@@ -924,7 +1083,7 @@ describe('Operator MCP', () => {
       if (reason === 'wrong version') request.fallback!.version = 'd'.repeat(64);
       if (reason === 'unclaimed instance') claimed.mockReturnValue(false);
 
-      const answer = await app.get(TunnelOperatorService).handle(request);
+      const answer = await app.get(TunnelOperatorService).handle(request, () => true, nothingHeld);
       expect(answer).toMatchObject({ status: 404, body: null });
       expect(projectReads).toBe(0);
       expect(app.get(SettingsService).getHostOperatorPublicSettings()?.lastConnection).toBeNull();
@@ -936,23 +1095,33 @@ describe('Operator MCP', () => {
       const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
       const last = () => app.get(SettingsService).getHostOperatorPublicSettings()?.lastConnection;
       try {
-        const refused = await tunnel.handle({ ...frame(), clientIp: '198.51.100.10' });
+        const refused = await tunnel.handle(
+          { ...frame(), clientIp: '198.51.100.10' },
+          () => true,
+          nothingHeld,
+        );
         expect(refused.status).toBe(403);
         expect(JSON.parse(refused.body!)).toMatchObject({ code: 'OPERATOR_IP_NOT_ALLOWED' });
         expect(projectReads).toBe(0);
         expect(last()).toBeNull();
 
-        expect((await tunnel.handle({ ...frame(), clientIp: '::ffff:192.0.2.10' })).status).toBe(
-          200,
-        );
+        expect(
+          (
+            await tunnel.handle(
+              { ...frame(), clientIp: '::ffff:192.0.2.10' },
+              () => true,
+              nothingHeld,
+            )
+          ).status,
+        ).toBe(200);
         expect(last()).toEqual({ at: new Date(now).toISOString(), ip: '192.0.2.10' });
         clock.mockReturnValue(now + 59_000);
-        await tunnel.handle(frame());
+        await tunnel.handle(frame(), () => true, nothingHeld);
         expect(last()?.at).toBe(new Date(now).toISOString());
         clock.mockReturnValue(now + 61_000);
-        await tunnel.handle(frame());
+        await tunnel.handle(frame(), () => true, nothingHeld);
         expect(last()?.at).toBe(new Date(now + 61_000).toISOString());
-        await tunnel.handle({ ...frame(), clientIp: '192.0.2.11' });
+        await tunnel.handle({ ...frame(), clientIp: '192.0.2.11' }, () => true, nothingHeld);
         expect(last()?.ip).toBe('192.0.2.11');
       } finally {
         clock.mockRestore();
@@ -964,7 +1133,7 @@ describe('Operator MCP', () => {
       expect(app.get(SettingsService).getHostOperatorPublicSettings()?.settings.version).toBe(
         vmSettings.version,
       );
-      const answer = app.get(TunnelOperatorService).handle(frame());
+      const answer = app.get(TunnelOperatorService).handle(frame(), () => true, nothingHeld);
       await changed;
       expect(await answer).toMatchObject({ status: 404, body: null });
       expect(app.get(SettingsService).getHostOperatorPublicSettings()?.lastConnection).toBeNull();
@@ -1112,7 +1281,9 @@ describe('Operator MCP', () => {
         }
         const handle = jest.spyOn(app.get(OperatorMcpRequestHandler), 'handle');
         try {
-          const answer = await app.get(TunnelOperatorService).handle(request);
+          const answer = await app
+            .get(TunnelOperatorService)
+            .handle(request, () => true, nothingHeld);
           expect(answer.status).toBe(200);
           const { result } = JSON.parse(answer.body!) as { result: { tools: Tool[] } };
           expect(
@@ -1122,7 +1293,12 @@ describe('Operator MCP', () => {
           expect(handle.mock.calls[0][0].headers.has('authorization')).toBe(false);
           expect(handle.mock.calls[0][2]).toEqual({
             kind: 'token',
-            fallback: { remoteId: vm.remoteId, confirmDestructive: false, peers: [vm] },
+            fallback: {
+              remoteId: vm.remoteId,
+              confirmDestructive: false,
+              codeReadingEnabled: true,
+              peers: [vm],
+            },
           });
         } finally {
           handle.mockRestore();
@@ -1714,6 +1890,7 @@ describe('Operator MCP', () => {
         localEnabled: true,
         remoteEnabled: true,
         confirmDestructive: confirmDestructive ?? true,
+        codeReadingEnabled: true,
         hasToken: true,
         tokenCreatedAt,
         claimedHost: false,
@@ -1789,6 +1966,8 @@ describe('Operator MCP', () => {
   });
 
   it.each([
+    ['GET', '/api/operator-mcp/routine-answers'],
+    ['PUT', '/api/operator-mcp/routine-answers'],
     ['GET', configUrl],
     ['PUT', configUrl],
     ['POST', enablePublicUrl],
@@ -1865,6 +2044,7 @@ describe('Operator MCP', () => {
       localEnabled: true,
       remoteEnabled: true,
       confirmDestructive: true,
+      codeReadingEnabled: true,
       tokenSha256,
       tokenCreatedAt: expect.any(String),
       publicEnabled: false,
@@ -1882,6 +2062,7 @@ describe('Operator MCP', () => {
       localEnabled: true,
       remoteEnabled: true,
       confirmDestructive: true,
+      codeReadingEnabled: true,
       hasToken: true,
       tokenCreatedAt: expect.any(String),
       claimedHost: false,
@@ -2046,7 +2227,7 @@ describe('Operator MCP', () => {
       }
       const handle = jest.spyOn(app.get(OperatorMcpRequestHandler), 'handle');
       try {
-        const answer = await app.get(TunnelOperatorService).handle(frame);
+        const answer = await app.get(TunnelOperatorService).handle(frame, () => true, nothingHeld);
         expect(isTunnelOperatorAnswerFrame(answer)).toBe(true);
         expect(answer).toMatchObject({ type: 'operator', id: frame.id, status: 200 });
         expect(JSON.parse(answer.body!)).toMatchObject({
@@ -2059,7 +2240,11 @@ describe('Operator MCP', () => {
         expect(request.headers.has('authorization')).toBe(false);
         expect(request.headers.has('cookie')).toBe(false);
         expect(parsedBody).toEqual(body);
-        expect(caller).toEqual({ kind: 'token' });
+        expect(caller).toEqual({
+          kind: 'token',
+          held: expect.any(Function),
+          isAdmitted: expect.any(Function),
+        });
         expect((await app.inject(configUrl)).json()).toMatchObject({
           publicLastConnection: { ip: frame.clientIp, at: expect.any(String) },
           publicStatus: 'not-signed-in',
@@ -2074,17 +2259,18 @@ describe('Operator MCP', () => {
   it('runs real reads and enforces local-only operations on token calls through the tunnel', async () => {
     const frame = await operatorFrame(readOperation(projectCall));
     const tunnel = app.get(TunnelOperatorService);
-    const answer = await tunnel.handle(frame);
+    const answer = await tunnel.handle(frame, () => true, nothingHeld);
     const content = (JSON.parse(answer.body!) as { result: { content: { text: string }[] } }).result
       .content;
     expect(answer.status).toBe(200);
     expect(JSON.parse(content[0].text)).toEqual({ projectId: 'project-1' });
     expect(projectReads).toBe(1);
 
-    const refused = await tunnel.handle({
-      ...frame,
-      body: readOperation(operation),
-    });
+    const refused = await tunnel.handle(
+      { ...frame, body: readOperation(operation) },
+      () => true,
+      nothingHeld,
+    );
     expect(refused.status).toBe(200);
     const result = (
       JSON.parse(refused.body!) as { result: { isError: boolean; content: { text: string }[] } }
@@ -2117,7 +2303,7 @@ describe('Operator MCP', () => {
         : undefined;
     const handle = jest.spyOn(app.get(OperatorMcpRequestHandler), 'handle');
     try {
-      const answer = await app.get(TunnelOperatorService).handle(frame);
+      const answer = await app.get(TunnelOperatorService).handle(frame, () => true, nothingHeld);
       expect(answer).toMatchObject({ status, id: frame.id });
       if (status === 404) expect(answer.body).toBeNull();
       if (status === 403)
@@ -2371,6 +2557,8 @@ describe('Operator MCP', () => {
       await access.updateConfig({ tokenAccessEnabled: false });
       await access.updateConfig({ tokenAccessEnabled: true });
       await access.updateConfig({ confirmDestructive: false });
+      await access.updateConfig({ codeReadingEnabled: false });
+      await access.updateConfig({ codeReadingEnabled: false });
       await createToken();
       await access.replacePublicLink();
       await access.removeToken();
@@ -2385,11 +2573,24 @@ describe('Operator MCP', () => {
         true,
         true,
         true,
+        true,
         false,
         false,
       ]);
     } finally {
       emitter.off(OPERATOR_MCP_PUBLIC_ACCESS_CHANGED_EVENT, listener);
+    }
+  });
+
+  it('refuses a code reading change on a claimed VM without changing the stored row', async () => {
+    const claimed = jest.spyOn(hostApiKey, 'isClaimedHost').mockReturnValue(true);
+    try {
+      const refused = await patchConfig({ codeReadingEnabled: false });
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json()).toMatchObject({ code: 'OPERATOR_CODE_READING_HOME_ONLY' });
+      expect(readSettingValue(sqlite, 'operatorMcp')).toBeUndefined();
+    } finally {
+      claimed.mockRestore();
     }
   });
 
@@ -2897,7 +3098,9 @@ describe('Sealed Operator helpers', () => {
     open,
     receiverInstanceId,
   }: Awaited<ReturnType<typeof prepareExchange>>) {
-    const response = await app.get(TunnelOperatorService).handleSealed(request, receiverInstanceId);
+    const response = await app
+      .get(TunnelOperatorService)
+      .handleSealed(request, receiverInstanceId, () => false, nothingHeld);
     expect(response).toMatchObject({ type: 'operator_sealed', v: 1, id: 'relay-id' });
     return {
       status: response.status,
@@ -3863,6 +4066,28 @@ describe('Sealed Operator helpers', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
+  it('answers an approved helper like a waiting one while the bridge has not accepted it', async () => {
+    await approvePeer();
+    const handler = jest.spyOn(app.get(OperatorMcpRequestHandler), 'handle');
+    const call = mcpCall('tools/call', {
+      name: 'devchain_operations_read',
+      arguments: { operation: 'fixtures.report' },
+    });
+    const marked = async (input: object) => {
+      const prepared = await prepareExchange('call', input);
+      return exchange({
+        ...prepared,
+        request: { ...prepared.request, helperPending: true },
+      });
+    };
+    expect(await marked(call)).toMatchObject({
+      body: { code: 'HELPER_PENDING_APPROVAL', serverTime: expect.any(Number) },
+    });
+    expect(handler).not.toHaveBeenCalled();
+    expect(await marked(mcpCall('tools/list'))).toMatchObject({ body: { status: 200 } });
+    expect(await send('call', call)).toMatchObject({ body: { status: 200 } });
+  });
+
   it('allows the local caller through the local-only gate and rejects the helper and token', async () => {
     await approvePeer();
     const toolName = 'devchain_operations_read';
@@ -3960,7 +4185,9 @@ describe('Sealed Operator helpers', () => {
         ),
       );
       const previousWrites = writes;
-      const response = await app.get(TunnelOperatorService).handleSealed(frame.request, instanceId);
+      const response = await app
+        .get(TunnelOperatorService)
+        .handleSealed(frame.request, instanceId, () => false, nothingHeld);
       expect(response.status).toBe(200);
       expect(await frame.open(response.body)).toMatchObject({ status: 200 });
       await expect(

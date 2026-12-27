@@ -1,8 +1,5 @@
 import { TerminalGateway } from './terminal.gateway';
-import {
-  PROMPT_PASTE_MAX_REQUESTS_PER_SESSION,
-  PROMPT_PASTE_RETRY_WINDOW_MS,
-} from './terminal.gateway';
+import { PROMPT_PASTE_MAX_REQUESTS_PER_SESSION } from './terminal.gateway';
 import { WsException } from '@nestjs/websockets';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 
@@ -18,8 +15,10 @@ import {
   type TerminalSeedDeliveryDecision,
 } from '../services/terminal-seed.service';
 import { TerminalIOService } from '../services/terminal-io/terminal-io.service';
+import type { SessionPresence } from '../services/terminal-io/types';
+import { checkSession } from '../services/terminal-io/lifecycle';
 import { TerminalSessionRegistry } from '../services/terminal-session/terminal-session-registry';
-import { createEnvelope } from '../dtos/ws-envelope.dto';
+import { createEnvelope, PROMPT_PASTE_RETRY_WINDOW_MS } from '../dtos/ws-envelope.dto';
 import type { SessionTerminalRuntimeService } from '../../session-terminal-runtime/session-terminal-runtime.service';
 import type { Socket } from 'socket.io';
 
@@ -27,7 +26,6 @@ function runtimeDescriptor(sessionId: string, usesAlternateScreen = false) {
   return {
     sessionId,
     tmuxSessionName: `tmux_${sessionId}`,
-    normalizeLf: true,
     usesAlternateScreen,
   };
 }
@@ -49,7 +47,11 @@ import { TerminalSocketDrainAdapter } from '../services/terminal-socket-drain.ad
 import { HumanPromptStateService } from '../services/human-prompt-state.service';
 import { HumanPromptInputService } from '../services/human-prompt-input.service';
 import { TerminalImageInputService } from '../services/terminal-image-input.service';
-import { CliForegroundExecutor } from '../services/process-executor/fake-process-executor';
+import {
+  CliForegroundExecutor,
+  FakeProcessExecutor,
+  UNCLEAR_TMUX_REPLIES,
+} from '../services/process-executor/fake-process-executor';
 import { randomUUID } from 'node:crypto';
 import { sessionHumanPromptStateChangedEvent } from '../../events/catalog/session.human-prompt-state-changed';
 
@@ -174,8 +176,8 @@ function deferred<T>() {
 /** Holds the next tmux capture open. `started` resolves when the gateway begins that capture. */
 function holdNextCapture(terminalIO: Partial<TerminalIOService>) {
   const started = deferred<void>();
-  const capture = deferred<Awaited<ReturnType<TerminalIOService['captureHistory']>>>();
-  jest.mocked(terminalIO.captureHistory!).mockImplementationOnce(() => {
+  const capture = deferred<Awaited<ReturnType<TerminalIOService['captureScreen']>>>();
+  jest.mocked(terminalIO.captureScreen!).mockImplementationOnce(() => {
     started.resolve();
     return capture.promise;
   });
@@ -189,6 +191,9 @@ afterEach(() => {
     for (const sessionId of registry.list()) registry.dispose(sessionId);
   }
 });
+
+const screen = (output: string) => ({ output, cursor: { x: 0, y: 0 }, clients: new Map() });
+const capture = (output: string) => ({ output, cursor: { x: 0, y: 0 }, sequence: 7 });
 
 const createGateway = (options?: {
   seedMaxBytes?: number;
@@ -291,6 +296,7 @@ const createGateway = (options?: {
   const currentPtySizes = new Map<string, { cols: number; rows: number }>();
   const ptyService = {
     setOutputHandler: jest.fn(),
+    setExitHandler: jest.fn(),
     resize: jest.fn((sessionId: string, cols: number, rows: number) => {
       currentPtySizes.set(sessionId, { cols, rows });
     }),
@@ -306,6 +312,10 @@ const createGateway = (options?: {
     stopStreaming: jest.fn(),
     triggerRedraw: jest.fn().mockResolvedValue(undefined),
     cancelRedraw: jest.fn(),
+    getReceivedOutput: jest.fn().mockReturnValue({ bytes: 0, pid: 1 }),
+    findCaptureSequence: jest.fn(
+      (_sessionId: string, _clients: unknown, start: { sequence: number }) => start.sequence,
+    ),
   };
 
   const seedService: Partial<TerminalSeedService> = {
@@ -326,8 +336,8 @@ const createGateway = (options?: {
           };
         },
       ),
-    invalidateCache: jest.fn(),
     hasCaptureSource: jest.fn().mockReturnValue(true),
+    captureWithSequence: jest.fn().mockResolvedValue(capture('')),
     truncateToMaxBytes: jest.fn().mockImplementation((text: string, maxBytes: number) => ({
       truncated: text.slice(0, maxBytes),
       wasTruncated: Buffer.byteLength(text, 'utf-8') > maxBytes,
@@ -335,12 +345,13 @@ const createGateway = (options?: {
   };
 
   const terminalIO: Partial<TerminalIOService> = {
-    captureHistory: jest.fn().mockResolvedValue({ ok: true, output: '' }),
-    getCursorPosition: jest.fn().mockResolvedValue(null),
+    captureScreen: jest.fn().mockResolvedValue(screen('')),
+    getClientOutputs: jest.fn().mockResolvedValue(new Map()),
+    getWindowSize: jest.fn().mockResolvedValue(null),
     sendControl: jest.fn().mockResolvedValue(undefined),
     sendLiteralText: jest.fn().mockResolvedValue(undefined),
     deliverImmediate: jest.fn().mockResolvedValue({ confirmed: true }),
-    sessionExists: jest.fn().mockResolvedValue(true),
+    checkSession: jest.fn().mockResolvedValue('alive'),
     ttySessionExists: jest.fn().mockResolvedValue(true),
     applyWindowTheme: jest.fn().mockResolvedValue(undefined),
   };
@@ -491,7 +502,7 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
   ])(
     'captures requested=$requested within scrollback=$scrollback',
     async ({ requested, scrollback, expected }) => {
-      const { gateway, settingsService, terminalIO } = createGateway();
+      const { gateway, settingsService, seedService } = createGateway();
       const client = createMockSocket('history-client');
       (settingsService.getScrollbackLines as jest.Mock).mockReturnValue(scrollback);
       gateway.handleConnection(client);
@@ -500,11 +511,11 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
         sessionId: 'history-session',
         maxLines: requested as number,
       });
-      expect(terminalIO.captureHistory).toHaveBeenCalledWith(
-        { name: 'tmux_history-session' },
+      expect(seedService.captureWithSequence).toHaveBeenCalledWith(
+        'history-session',
+        'tmux_history-session',
         expected,
-        true,
-        { joinWrappedLines: true },
+        expect.any(Function),
       );
       expect(client.emit).toHaveBeenCalledWith(
         'message',
@@ -518,7 +529,7 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
     { maxLines: 'abc', correlationId: undefined },
     { maxLines: 1000, correlationId: 123 },
   ])('rejects history payload %j', async ({ maxLines, correlationId }) => {
-    const { gateway, terminalIO } = createGateway();
+    const { gateway, seedService } = createGateway();
     const client = createMockSocket('bad-history-client');
     gateway.handleConnection(client);
     await gateway.handleSubscribe(client, { sessionId: 'history-session', rows: 24, cols: 80 });
@@ -529,17 +540,14 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
         correlationId: correlationId as unknown as string,
       }),
     ).rejects.toThrow(WsException);
-    expect(terminalIO.captureHistory).not.toHaveBeenCalled();
+    expect(seedService.captureWithSequence).not.toHaveBeenCalled();
   });
 
-  it('preserves real trailing blank rows in full history', async () => {
-    const { gateway, terminalIO } = createGateway();
+  it('gives the rows of full history CR+LF and preserves real trailing blank rows', async () => {
+    const { gateway, seedService } = createGateway();
     const client = createMockSocket('client-history-blank-row');
 
-    (terminalIO.captureHistory as jest.Mock).mockResolvedValue({
-      ok: true,
-      output: 'line 1\r\nline 2\r\n\r\n',
-    });
+    jest.mocked(seedService.captureWithSequence!).mockResolvedValue(capture('line 1\nline 2\n\n'));
 
     gateway.handleConnection(client as unknown as Socket);
 
@@ -564,9 +572,11 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
   });
 
   it('includes captured cursor coordinates in full_history payload', async () => {
-    const { gateway, terminalIO } = createGateway();
+    const { gateway, seedService } = createGateway();
     const client = createMockSocket('client-cursor');
-    (terminalIO.getCursorPosition as jest.Mock).mockResolvedValue({ x: 7, y: 8 });
+    jest
+      .mocked(seedService.captureWithSequence!)
+      .mockResolvedValue({ output: 'text', cursor: { x: 7, y: 8 }, sequence: 7 });
 
     gateway.handleConnection(client as unknown as Socket);
 
@@ -645,7 +655,7 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
   });
 
   it('captures freshly on every accepted history request', async () => {
-    const { gateway, settingsService, terminalIO } = createGateway();
+    const { gateway, settingsService, seedService } = createGateway();
     const client = createMockSocket('client-fresh');
 
     (settingsService.getScrollbackLines as jest.Mock).mockReturnValue(10000);
@@ -659,10 +669,10 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
     // Distinct output per capture proves the response is not a cached first snapshot: a stale
     // cache would echo 'fresh-capture-1' on the second request. Each accepted request must
     // re-run capture-pane and emit whatever the terminal holds at that moment.
-    (terminalIO.captureHistory as jest.Mock).mockClear();
-    (terminalIO.captureHistory as jest.Mock)
-      .mockResolvedValueOnce({ ok: true, output: 'fresh-capture-1\r\n' })
-      .mockResolvedValueOnce({ ok: true, output: 'fresh-capture-2\r\n' });
+    jest
+      .mocked(seedService.captureWithSequence!)
+      .mockResolvedValueOnce(capture('fresh-capture-1\r\n'))
+      .mockResolvedValueOnce(capture('fresh-capture-2\r\n'));
 
     await gateway.handleRequestFullHistory(client as unknown as Socket, {
       sessionId: 'session-fresh',
@@ -673,21 +683,7 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
       maxLines: 1000,
     });
 
-    expect(terminalIO.captureHistory).toHaveBeenCalledTimes(2);
-    expect(terminalIO.captureHistory).toHaveBeenNthCalledWith(
-      1,
-      { name: 'tmux_session-fresh' },
-      1000,
-      true,
-      { joinWrappedLines: true },
-    );
-    expect(terminalIO.captureHistory).toHaveBeenNthCalledWith(
-      2,
-      { name: 'tmux_session-fresh' },
-      1000,
-      true,
-      { joinWrappedLines: true },
-    );
+    expect(seedService.captureWithSequence).toHaveBeenCalledTimes(2);
 
     const histories = (client.emit as jest.Mock).mock.calls
       .filter(
@@ -703,44 +699,44 @@ describe('TerminalGateway.handleRequestFullHistory', () => {
     expect(histories[1]).not.toContain('fresh-capture-1');
   });
 
-  it('samples capturedSequence after the tmux capture completes (tail-duplication race)', async () => {
-    const { gateway, streamService, settingsService, terminalIO } = createGateway();
+  it('gives the sequence of the capture, and not the newest one, as capturedSequence', async () => {
+    const { gateway, streamService, seedService } = createGateway();
     const client = createMockSocket('client-race');
+    // Output 13 to 15 came after the picture, so the browser must still write it.
+    (streamService.getCurrentSequence as jest.Mock).mockReturnValue(15);
+    jest
+      .mocked(seedService.captureWithSequence!)
+      .mockResolvedValue({ output: 'line', cursor: { x: 0, y: 0 }, sequence: 12 });
+    gateway.handleConnection(client);
+    await gateway.handleSubscribe(client, { sessionId: 'session-race', rows: 24, cols: 80 });
 
-    (settingsService.getScrollbackLines as jest.Mock).mockReturnValue(10000);
+    await gateway.handleRequestFullHistory(client, { sessionId: 'session-race', maxLines: 1000 });
 
-    // Simulate frames being stamped WHILE capture-pane runs: the live counter sits at 7
-    // when the request arrives and advances to 12 during the pending capture. Those
-    // frames' content is inside the returned snapshot, so the emitted capturedSequence
-    // must cover them or the client replays them on top of the snapshot.
-    let liveSequence = 7;
-    (streamService.getCurrentSequence as jest.Mock).mockImplementation(() => liveSequence);
-    (terminalIO.captureHistory as jest.Mock).mockImplementation(async () => {
-      liveSequence = 12;
-      return { ok: true, output: 'line-1\nline-2\nline-3' };
-    });
-
-    gateway.handleConnection(client as unknown as Socket);
-
-    await gateway.handleSubscribe(client as unknown as Socket, {
-      sessionId: 'session-race',
-      rows: 24,
-      cols: 80,
-    });
-
-    await gateway.handleRequestFullHistory(client as unknown as Socket, {
-      sessionId: 'session-race',
-      maxLines: 1000,
-    });
-
-    const historyCall = (client.emit as jest.Mock).mock.calls.find(
-      ([event, envelope]) =>
-        event === 'message' && (envelope as { type?: string }).type === 'full_history',
+    expect(client.emit).toHaveBeenCalledWith(
+      'message',
+      expect.objectContaining({
+        type: 'full_history',
+        payload: expect.objectContaining({ capturedSequence: 12 }),
+      }),
     );
-    expect(historyCall).toBeTruthy();
-    expect(
-      (historyCall![1] as { payload: { capturedSequence?: number } }).payload.capturedSequence,
-    ).toBe(12);
+  });
+
+  it('answers a failed capture with an empty history', async () => {
+    const { gateway, seedService } = createGateway();
+    const client = createMockSocket('client-failed');
+    jest.mocked(seedService.captureWithSequence!).mockResolvedValue(null);
+    gateway.handleConnection(client);
+    await gateway.handleSubscribe(client, { sessionId: 'session-failed', rows: 24, cols: 80 });
+
+    await gateway.handleRequestFullHistory(client, { sessionId: 'session-failed', maxLines: 10 });
+
+    expect(client.emit).toHaveBeenCalledWith(
+      'message',
+      expect.objectContaining({
+        type: 'full_history',
+        payload: expect.objectContaining({ history: '', hasHistory: false }),
+      }),
+    );
   });
 });
 
@@ -855,6 +851,7 @@ describe('TerminalGateway.handleSubscribe', () => {
       cols: 120,
       rows: 30,
       allowEmpty: true,
+      onCapturedSequence: expect.any(Function),
       getCurrentSequence: expect.any(Function),
     });
     expect(ptyService.resize).toHaveBeenCalledWith('session-1', 120, 30);
@@ -887,14 +884,14 @@ describe('TerminalGateway.handleSubscribe', () => {
     const sessionId = 'capture-retry-session';
     drain.setWritable(client, true);
     gateway.handleConnection(client);
-    (terminalIO.captureHistory as jest.Mock)
-      .mockResolvedValueOnce({ ok: false })
-      .mockResolvedValueOnce({ ok: true, output: 'recovered snapshot\n' });
+    (terminalIO.captureScreen as jest.Mock)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(screen('recovered snapshot\n'));
 
     await gateway.handleSubscribe(client, { sessionId });
 
     expect(findSubscribed(client)?.payload).toMatchObject({ replayStatus: 'seed' });
-    expect(terminalIO.captureHistory).toHaveBeenCalledTimes(2);
+    expect(terminalIO.captureScreen).toHaveBeenCalledTimes(2);
     const emitted = jest.mocked(client.emit).mock;
     const ackIndex = emitted.calls.findIndex(
       ([event, envelope]) => event === 'message' && envelope.type === 'subscribed',
@@ -977,7 +974,7 @@ describe('TerminalGateway.handleSubscribe', () => {
           lastSequence: 7,
         });
       }
-      capture.resolve({ ok: false, output: '' });
+      capture.resolve(null);
       await subscribe;
 
       expect(sendScheduler.beginRecovery).not.toHaveBeenCalled();
@@ -1001,12 +998,12 @@ describe('TerminalGateway.handleSubscribe', () => {
       reason: 'client_write_overflow',
     });
     await recoveryStarted.promise;
-    ordinaryCapture.resolve({ ok: false, output: '' });
+    ordinaryCapture.resolve(null);
     await subscribe;
-    recoveryCapture.resolve({ ok: true, output: 'recovery seed' });
+    recoveryCapture.resolve(screen('recovery seed'));
     await resync;
 
-    expect(terminalIO.captureHistory).toHaveBeenCalledTimes(2);
+    expect(terminalIO.captureScreen).toHaveBeenCalledTimes(2);
     expect(sendScheduler.beginRecovery).toHaveBeenCalledTimes(1);
     expect(sendScheduler.enqueueRecovery).toHaveBeenCalledWith(
       client,
@@ -1066,7 +1063,7 @@ describe('TerminalGateway.handleSubscribe', () => {
         expect(client.conn.close).not.toHaveBeenCalled();
       }
 
-      expect(terminalIO.captureHistory).not.toHaveBeenCalled();
+      expect(terminalIO.captureScreen).not.toHaveBeenCalled();
       expect(sendScheduler.beginRecovery).not.toHaveBeenCalled();
     },
   );
@@ -1079,12 +1076,12 @@ describe('TerminalGateway.handleSubscribe', () => {
     });
     const client = createMockSocket('capture-fails-twice');
     const sessionId = 'capture-fails-twice-session';
-    jest.mocked(terminalIO.captureHistory!).mockResolvedValue({ ok: false, output: '' });
+    jest.mocked(terminalIO.captureScreen!).mockResolvedValue(null);
     gateway.handleConnection(client);
 
     await gateway.handleSubscribe(client, { sessionId });
 
-    expect(terminalIO.captureHistory).toHaveBeenCalledTimes(2);
+    expect(terminalIO.captureScreen).toHaveBeenCalledTimes(2);
     expect(sendScheduler.beginRecovery).toHaveBeenCalledTimes(1);
     expect(client.conn.close).toHaveBeenCalledTimes(1);
   });
@@ -1500,7 +1497,6 @@ describe('TerminalGateway.handleSubscribe', () => {
     });
     expect(seedService.emitSeedToClient).toHaveBeenCalledTimes(1);
     expect(subscribeSpy).toHaveBeenCalledWith('client-gap');
-    expect(seedService.invalidateCache).toHaveBeenCalledWith('session-gap');
     expect(seedService.emitSeedToClient).toHaveBeenCalledWith({
       deliver: expect.any(Function),
       sessionId: 'session-gap',
@@ -2450,8 +2446,28 @@ describe('TerminalGateway initial-geometry authority latch', () => {
     expect(resizeCalls).toHaveLength(1);
   });
 
-  it('first-attach latch loser neither resizes nor invalidates the seed cache', async () => {
-    const { gateway, ptyService, seedService, registry } = createGateway();
+  it('a view that opens while the stream still starts waits for it', async () => {
+    const { gateway, ptyService } = createGateway();
+    const started = deferred<void>();
+    ptyService.getDimensions.mockReturnValue(undefined as never);
+    ptyService.startStreaming.mockImplementation(() => started.promise);
+    const client = createMockSocket('early-view');
+    gateway.handleConnection(client);
+
+    const subscribed = gateway.handleSubscribe(client, { sessionId: 's', rows: 30, cols: 120 });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(ptyService.startStreaming).toHaveBeenCalledTimes(1);
+    expect(client.join).not.toHaveBeenCalledWith('terminal:s');
+
+    ptyService.getDimensions.mockReturnValue({ cols: 80, rows: 24 });
+    started.resolve();
+    await subscribed;
+    expect(client.join).toHaveBeenCalledWith('terminal:s');
+    expect(ptyService.resize).toHaveBeenCalledWith('s', 120, 30);
+  });
+
+  it('first-attach latch loser does not resize', async () => {
+    const { gateway, ptyService, registry } = createGateway();
     const winner = createMockSocket('client-fa-win');
     const loser = createMockSocket('client-fa-lose');
 
@@ -2465,9 +2481,8 @@ describe('TerminalGateway initial-geometry authority latch', () => {
       cols: 120,
     });
     (ptyService.resize as jest.Mock).mockClear();
-    (seedService.invalidateCache as jest.Mock).mockClear();
 
-    // Loser is ALSO a first attach but the latch is already held → no resize, no invalidation,
+    // Loser is ALSO a first attach but the latch is already held → no resize,
     // no 50ms settle; it seeds at the winner's width.
     await gateway.handleSubscribe(loser as unknown as Socket, {
       sessionId: 'fa-sess',
@@ -2476,7 +2491,6 @@ describe('TerminalGateway initial-geometry authority latch', () => {
     });
 
     expect(ptyService.resize).not.toHaveBeenCalled();
-    expect(seedService.invalidateCache).not.toHaveBeenCalled();
     expect(registry.get('fa-sess')!.getAuthority()).toBe('client-fa-win');
   });
 
@@ -2489,13 +2503,13 @@ describe('TerminalGateway initial-geometry authority latch', () => {
       const client = createMockSocket('stale-viewer');
       gateway.handleConnection(client);
 
-      const alive = deferred<boolean>();
+      const alive = deferred<SessionPresence>();
       const starting = deferred<void>();
       if (interruption === 'PTY setup') {
         ptyService.isStreaming.mockReturnValueOnce(false);
         ptyService.startStreaming.mockReturnValueOnce(starting.promise);
       } else {
-        (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
+        (terminalIO.checkSession as jest.Mock).mockReturnValueOnce(alive.promise);
       }
       const pending = gateway.handleSubscribe(client, { sessionId, cols: 120, rows: 40 });
       const session = registry.get(sessionId)!;
@@ -2510,7 +2524,7 @@ describe('TerminalGateway initial-geometry authority latch', () => {
         gateway.handleDisconnect(client);
       }
       starting.resolve();
-      alive.resolve(true);
+      alive.resolve('alive');
       await pending;
 
       expect(registry.get(sessionId)!.getAuthority()).toBeNull();
@@ -2608,9 +2622,9 @@ describe('TerminalGateway initial-geometry authority latch', () => {
         const client = createMockSocket('reused-socket');
         const sessionId = 'reused-attach';
         gateway.handleConnection(client);
-        const alive = deferred<boolean>();
+        const alive = deferred<SessionPresence>();
         if (interruption === 'tmux check') {
-          (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
+          (terminalIO.checkSession as jest.Mock).mockReturnValueOnce(alive.promise);
         }
         const first = gateway.handleSubscribe(client, { sessionId, cols: 141, rows: 48 });
         await jest.advanceTimersByTimeAsync(0);
@@ -2632,7 +2646,7 @@ describe('TerminalGateway initial-geometry authority latch', () => {
           cols: 89,
           rows: 28,
         });
-        alive.resolve(true);
+        alive.resolve('alive');
         await jest.advanceTimersByTimeAsync(50);
         await first;
 
@@ -2661,7 +2675,7 @@ describe('TerminalGateway initial-geometry authority latch', () => {
     const { gateway, terminalIO, sendScheduler } = createGateway({ realSeed: true });
     const client = createMockSocket('latch-seed');
     gateway.handleConnection(client);
-    (terminalIO.captureHistory as jest.Mock).mockResolvedValue({ ok: true, output: 'hello\n' });
+    (terminalIO.captureScreen as jest.Mock).mockResolvedValue(screen('hello\n'));
 
     await gateway.handleSubscribe(client, { sessionId: 'seed-size', cols: 120, rows: 40 });
 
@@ -3113,7 +3127,7 @@ describe('TerminalGateway dead-tmux detection', () => {
         await gateway.handleSubscribe(client, { sessionId: 'dead-session', rows: 24, cols: 80 });
         gateway.handleFocus(client, { sessionId: 'dead-session' });
       }
-      (terminalIO.sessionExists as jest.Mock).mockResolvedValue(false);
+      (terminalIO.checkSession as jest.Mock).mockResolvedValue('gone');
       if (entry === 'subscribe')
         await gateway.handleSubscribe(client, { sessionId: 'dead-session' });
       else if (entry === 'resize')
@@ -3122,6 +3136,7 @@ describe('TerminalGateway dead-tmux detection', () => {
       expect(sessionTerminalRuntime.retireConfirmedLoss).toHaveBeenCalledWith(
         'dead-session',
         expect.any(String),
+        'crashed',
       );
       if (entry === 'subscribe')
         expect(ptyService.stopStreaming).toHaveBeenCalledWith('dead-session');
@@ -3135,9 +3150,103 @@ describe('TerminalGateway dead-tmux detection', () => {
     },
   );
 
+  describe.each(UNCLEAR_TMUX_REPLIES)('when tmux gives %s', (_name, reply) => {
+    const sessionId = 'unclear';
+    const types = (emit: jest.Mock) =>
+      emit.mock.calls
+        .map(([, envelope]) => envelope)
+        .filter(({ topic }) => topic !== 'system')
+        .map(({ type }) => type);
+
+    /** The real check over canned tmux replies. An attached client owns the size and the input. */
+    async function setup(attached: boolean) {
+      const setup = createGateway();
+      const executor = new FakeProcessExecutor();
+      jest
+        .mocked(setup.terminalIO.checkSession!)
+        .mockImplementation((target, signal) => checkSession(executor, target, signal));
+      const client = createMockSocket('unclear-client');
+      setup.gateway.handleConnection(client);
+      if (attached) {
+        await setup.gateway.handleSubscribe(client, { sessionId, rows: 24, cols: 80 });
+        setup.gateway.handleFocus(client, { sessionId });
+        setup.ptyService.resize.mockClear();
+      }
+      executor.setDefaultResponse(reply);
+      return { ...setup, client, emit: client.emit as jest.Mock, executor };
+    }
+
+    afterEach(() => jest.useRealTimers());
+
+    it.each(['success', 'loss'] as const)(
+      'a waiting subscribe ends by itself on a clear answer: %s',
+      async (answer) => {
+        jest.useFakeTimers();
+        const { gateway, client, emit, executor, sessionTerminalRuntime } = await setup(false);
+        const pending = gateway.handleSubscribe(client, { sessionId, rows: 24, cols: 80 });
+        await jest.advanceTimersByTimeAsync(5000);
+        expect(executor.calls).toHaveLength(3);
+        expect(types(emit)).toEqual([]);
+        expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+
+        executor.setDefaultResponse(
+          answer === 'success'
+            ? { type: 'success' }
+            : { type: 'failure', stderr: `can't find session: tmux_${sessionId}` },
+        );
+        await jest.advanceTimersByTimeAsync(2000);
+        await pending;
+        expect(types(emit)).toContain(answer === 'success' ? 'subscribed' : 'state_change');
+        expect(sessionTerminalRuntime.retireConfirmedLoss).toHaveBeenCalledTimes(
+          answer === 'success' ? 0 : 1,
+        );
+      },
+    );
+
+    it('a disconnect ends the wait of a subscribe', async () => {
+      jest.useFakeTimers();
+      const { gateway, client, emit, executor, sessionTerminalRuntime } = await setup(false);
+      const pending = gateway.handleSubscribe(client, { sessionId, rows: 24, cols: 80 });
+      await jest.advanceTimersByTimeAsync(3000);
+      gateway.handleDisconnect(client);
+      executor.setDefaultResponse({ type: 'success' });
+      await jest.advanceTimersByTimeAsync(10_000);
+      await pending;
+      expect(executor.calls).toHaveLength(2);
+      expect(types(emit)).toEqual([]);
+      expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+    });
+
+    it('resize applies the size and keeps the session', async () => {
+      const { gateway, client, ptyService, sessionTerminalRuntime } = await setup(true);
+      await gateway.handleResize(client, { sessionId, rows: 40, cols: 120 });
+      expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 120, rows: 40 });
+      expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+    });
+
+    it('input sends nothing and keeps the session', async () => {
+      const { gateway, client, terminalIO, sessionTerminalRuntime } = await setup(true);
+      await gateway.handleInput(client, { sessionId, data: 'x' });
+      await gateway.handleInput(client, { sessionId, data: '\r' });
+      expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
+      expect(terminalIO.sendControl).not.toHaveBeenCalled();
+      expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+    });
+
+    it('a prompt paste answers TMUX_UNAVAILABLE and keeps the session', async () => {
+      const { gateway, client, terminalIO, sessionTerminalRuntime } = await setup(true);
+      const requestId = randomUUID();
+      await expect(
+        gateway.handleInput(client, { kind: 'prompt-paste', sessionId, requestId, data: 'text' }),
+      ).resolves.toEqual({ ok: false, code: 'TMUX_UNAVAILABLE', requestId });
+      expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
+      expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
+    });
+  });
+
   it('subscribe: does not mark failed when tmux is alive', async () => {
     const { gateway, terminalIO, sessionTerminalRuntime } = createGateway();
-    (terminalIO.sessionExists as jest.Mock).mockResolvedValue(true);
+    (terminalIO.checkSession as jest.Mock).mockResolvedValue('alive');
 
     const client = createMockSocket('client-alive-subscribe');
     gateway.handleConnection(client);
@@ -3148,15 +3257,171 @@ describe('TerminalGateway dead-tmux detection', () => {
   });
 });
 
+describe('TerminalGateway stream restart after an unexpected PTY end', () => {
+  const sessionId = 'detached';
+  const tmuxName = 'tmux_detached';
+  const windowSize = { cols: 180, rows: 50 };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+  afterEach(() => jest.useRealTimers());
+
+  /** A streaming session with `viewers` open web terminals. `endPty` ends its PTY by itself. */
+  async function setup(viewers = 0) {
+    const setup = createGateway({ autoCreateRegistrySessions: false });
+    const { gateway, ptyService, registry, terminalIO, seedService } = setup;
+    let streaming = true;
+    ptyService.isStreaming.mockImplementation(() => streaming);
+    ptyService.startStreaming.mockImplementation(async () => {
+      streaming = true;
+    });
+    jest.mocked(terminalIO.getWindowSize!).mockResolvedValue(windowSize);
+    gateway.onModuleInit();
+    const session = registry.create(sessionId, tmuxName);
+    const clients = Array.from({ length: viewers }, (_, index) => createMockSocket(`v${index}`));
+    for (const client of clients) {
+      gateway.handleConnection(client);
+      const attached = gateway.handleSubscribe(client, { sessionId, rows: 40, cols: 120 });
+      await jest.advanceTimersByTimeAsync(0);
+      await attached;
+    }
+    jest.mocked(seedService.emitSeedToClient!).mockClear();
+    const recoveries = () =>
+      jest.mocked(seedService.emitSeedToClient!).mock.calls.filter(([seed]) => seed.recovery);
+    const endPty = (id = sessionId) => {
+      streaming = false;
+      // Without a registered handler nothing follows the end of the PTY.
+      ptyService.setExitHandler.mock.calls[0]?.[0](id);
+    };
+    const setStreaming = (value: boolean) => {
+      streaming = value;
+    };
+    return { ...setup, session, clients, recoveries, endPty, setStreaming };
+  }
+
+  it('starts the stream once at the size of the owner and recovers each open viewer', async () => {
+    const { gateway, ptyService, recoveries, endPty, sendScheduler } = await setup(2);
+    const listener = createMockSocket('events-only');
+    gateway.handleConnection(listener);
+    gateway.handleEventsSubscribe(listener);
+
+    endPty();
+    await jest.advanceTimersByTimeAsync(999);
+    expect(ptyService.startStreaming).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(10_000);
+
+    expect(ptyService.startStreaming.mock.calls).toEqual([
+      [sessionId, tmuxName, { cols: 120, rows: 40 }],
+    ]);
+    expect(recoveries()).toHaveLength(2);
+    expect(sendScheduler.beginRecovery.mock.calls.map(([client]) => client.id)).toEqual([
+      'v0',
+      'v1',
+    ]);
+  });
+
+  it('starts at the window size when no terminal is open', async () => {
+    const { ptyService, recoveries, endPty } = await setup();
+    endPty();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(ptyService.startStreaming.mock.calls).toEqual([[sessionId, tmuxName, windowSize]]);
+    expect(recoveries()).toHaveLength(0);
+  });
+
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  const duringCheck = ({ terminalIO }: Setup, change: () => void) =>
+    jest.mocked(terminalIO.checkSession!).mockImplementation(async () => {
+      change();
+      return 'alive';
+    });
+  const duringSizeRead = ({ terminalIO }: Setup, change: () => void) =>
+    jest.mocked(terminalIO.getWindowSize!).mockImplementation(async () => {
+      change();
+      return windowSize;
+    });
+  const replace = ({ registry }: Setup) => {
+    registry.dispose(sessionId);
+    registry.create(sessionId, tmuxName);
+  };
+
+  it.each<[string, (setup: Setup) => void]>([
+    [
+      'tmux lost the session',
+      (s) => jest.mocked(s.terminalIO.checkSession!).mockResolvedValue('gone'),
+    ],
+    [
+      'tmux gives no clear answer',
+      (s) => jest.mocked(s.terminalIO.checkSession!).mockResolvedValue('unknown'),
+    ],
+    [
+      'tmux gives no window size',
+      (s) => jest.mocked(s.terminalIO.getWindowSize!).mockResolvedValue(null),
+    ],
+    ['the session was disposed', (s) => s.registry.dispose(sessionId)],
+    ['the session was replaced', replace],
+    ['the session was replaced during the check', (s) => duringCheck(s, () => replace(s))],
+    ['the session was replaced during the size read', (s) => duringSizeRead(s, () => replace(s))],
+    ['a subscribe started the stream', (s) => s.setStreaming(true)],
+    [
+      'a subscribe started the stream during the check',
+      (s) => duringCheck(s, () => s.setStreaming(true)),
+    ],
+    ['the gateway was destroyed', (s) => s.gateway.onModuleDestroy()],
+    [
+      'the gateway was destroyed during the check',
+      (s) => duringCheck(s, () => s.gateway.onModuleDestroy()),
+    ],
+  ])('starts nothing when %s', async (_case, arrange) => {
+    const s = await setup();
+    s.endPty();
+    arrange(s);
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(s.ptyService.startStreaming).not.toHaveBeenCalled();
+  });
+
+  it('starts nothing for a PTY that ends during shutdown', async () => {
+    const { gateway, ptyService, endPty } = await setup();
+    gateway.onModuleDestroy();
+    endPty();
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(ptyService.startStreaming).not.toHaveBeenCalled();
+  });
+
+  it('starts at most three times in 60 seconds, and again after that time', async () => {
+    const { ptyService, endPty } = await setup();
+    for (let end = 0; end < 4; end += 1) {
+      endPty();
+      await jest.advanceTimersByTimeAsync(1000);
+    }
+    expect(ptyService.startStreaming).toHaveBeenCalledTimes(3);
+
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(ptyService.startStreaming).toHaveBeenCalledTimes(3);
+    endPty();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(ptyService.startStreaming).toHaveBeenCalledTimes(4);
+  });
+
+  it('recovers no viewer when the start fails', async () => {
+    const { ptyService, recoveries, endPty } = await setup(1);
+    ptyService.startStreaming.mockRejectedValueOnce(new Error('spawn failed'));
+    endPty();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(ptyService.startStreaming).toHaveBeenCalledTimes(1);
+    expect(recoveries()).toHaveLength(0);
+  });
+});
+
 describe('TerminalGateway lifecycle cleanup parity', () => {
   afterEach(() => {
     jest.useRealTimers();
   });
 
   it.each(['crashed', 'dead-tmux'] as const)(
-    '%s immediately frees replay, seed cache, sequence state, and terminal state',
+    '%s immediately frees replay, sequence state, and terminal state',
     async (event) => {
-      const { gateway, streamService, seedService, ptyService, registry } = createGateway({
+      const { gateway, streamService, ptyService, registry } = createGateway({
         autoCreateRegistrySessions: false,
       });
       const sessionId = `cleanup-${event}`;
@@ -3174,14 +3439,13 @@ describe('TerminalGateway lifecycle cleanup parity', () => {
       }
 
       expect(streamService.clearBuffer).toHaveBeenCalledWith(sessionId);
-      expect(seedService.invalidateCache).toHaveBeenCalledWith(sessionId);
       expect(ptyService.stopStreaming).toHaveBeenCalledWith(sessionId);
       expect(registry.get(sessionId)).toBeUndefined();
     },
   );
 
   it('a standalone terminal end frees terminal state at once and tells attached views', () => {
-    const { gateway, streamService, seedService, ptyService, registry, roomEmit } = createGateway({
+    const { gateway, streamService, ptyService, registry, roomEmit } = createGateway({
       autoCreateRegistrySessions: false,
     });
     registry.create('standalone-1', 'devchain-aux_1_standalone-1');
@@ -3189,7 +3453,6 @@ describe('TerminalGateway lifecycle cleanup parity', () => {
     gateway.endStandaloneTerminal('standalone-1', 'Login stored.');
 
     expect(streamService.clearBuffer).toHaveBeenCalledWith('standalone-1');
-    expect(seedService.invalidateCache).toHaveBeenCalledWith('standalone-1');
     expect(ptyService.stopStreaming).toHaveBeenCalledWith('standalone-1');
     expect(registry.get('standalone-1')).toBeUndefined();
     expect(gateway.server.to).toHaveBeenCalledWith('session:standalone-1');
@@ -3203,9 +3466,9 @@ describe('TerminalGateway lifecycle cleanup parity', () => {
     );
   });
 
-  it('stopped invalidates capture immediately but retains replay for exactly 60 seconds', () => {
+  it('stopped retains replay for exactly 60 seconds', () => {
     jest.useFakeTimers();
-    const { gateway, streamService, seedService, ptyService } = createGateway();
+    const { gateway, streamService, ptyService } = createGateway();
 
     gateway.handleSessionStopped({
       sessionId: 'cleanup-stopped',
@@ -3213,7 +3476,6 @@ describe('TerminalGateway lifecycle cleanup parity', () => {
       reason: 'user-requested',
     });
 
-    expect(seedService.invalidateCache).toHaveBeenCalledWith('cleanup-stopped');
     expect(streamService.clearBuffer).not.toHaveBeenCalled();
     expect(ptyService.stopStreaming).not.toHaveBeenCalled();
 
@@ -3438,7 +3700,12 @@ describe('TerminalGateway.handleInput authority guard', () => {
     expect(terminalIO.deliverImmediate).toHaveBeenCalledWith(
       { name: 'tmux_auth-session-nc' },
       'hello',
-      { bracketed: true, requireForegroundProgram: false, humanPrompt: true },
+      {
+        bracketed: true,
+        requireForegroundProgram: false,
+        humanPrompt: true,
+        refuseOpenPrompt: true,
+      },
     );
   });
 
@@ -3770,28 +4037,77 @@ describe('TerminalGateway prompt-paste acknowledgement and idempotency', () => {
     expect(result).not.toHaveProperty('event');
   });
 
+  it('pastes a form text and presses Enter once, also when the same request comes again', async () => {
+    const { gateway, client, terminalIO, humanPromptState } =
+      await createAuthorizedPromptClient('form-text');
+    const payload = { ...promptPastePayload('form-text'), kind: 'form-text' as const };
+
+    const first = await gateway.handleInput(client, payload);
+    const replay = await gateway.handleInput(client, payload);
+
+    expect(first).toEqual({ ok: true, code: 'OK', requestId: payload.requestId });
+    expect(replay).toEqual(first);
+    // Without submitKeys, the delivery presses Enter.
+    expect(jest.mocked(terminalIO.deliverImmediate!).mock.calls).toEqual([
+      [
+        { name: 'tmux_form-text' },
+        'selected prompt',
+        {
+          bracketed: true,
+          requireForegroundProgram: false,
+          humanPrompt: true,
+          refuseOpenPrompt: true,
+        },
+      ],
+    ]);
+    expect(humanPromptState.getState('tmux_form-text').phase).toBe('awaiting_stable_idle');
+  });
+
+  it('never answers a form text with the result of a prompt paste', async () => {
+    const { gateway, client, terminalIO } = await createAuthorizedPromptClient('kinds');
+    const paste = promptPastePayload('kinds');
+    await gateway.handleInput(client, paste);
+    await expect(gateway.handleInput(client, { ...paste, kind: 'form-text' })).resolves.toEqual({
+      ok: false,
+      code: 'REQUEST_CONFLICT',
+      requestId: paste.requestId,
+    });
+    expect(terminalIO.deliverImmediate).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a form text with an extra field', async () => {
+    const { gateway, client, terminalIO } = await createAuthorizedPromptClient('strict');
+    const payload = { ...promptPastePayload('strict'), kind: 'form-text' as const, ttyMode: true };
+    await expect(gateway.handleInput(client, payload)).resolves.toEqual({
+      ok: false,
+      code: 'INVALID_REQUEST',
+      requestId: payload.requestId,
+    });
+    expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
+  });
+
   it('shares one pending operation for concurrent same-ID attempts', async () => {
     const { gateway, client, terminalIO } = await createAuthorizedPromptClient('prompt-concurrent');
-    let releaseExists!: (alive: boolean) => void;
-    (terminalIO.sessionExists as jest.Mock).mockReturnValue(
-      new Promise<boolean>((resolve) => {
+    let releaseExists!: (presence: SessionPresence) => void;
+    (terminalIO.checkSession as jest.Mock).mockReturnValue(
+      new Promise<SessionPresence>((resolve) => {
         releaseExists = resolve;
       }),
     );
-    (terminalIO.sessionExists as jest.Mock).mockClear();
+    (terminalIO.checkSession as jest.Mock).mockClear();
     const payload = promptPastePayload('prompt-concurrent');
 
     const first = gateway.handleInput(client, payload);
     const second = gateway.handleInput(client, payload);
     for (
       let turn = 0;
-      turn < 10 && !(terminalIO.sessionExists as jest.Mock).mock.calls.length;
+      turn < 10 && !(terminalIO.checkSession as jest.Mock).mock.calls.length;
       turn += 1
     ) {
       await Promise.resolve();
     }
-    expect(terminalIO.sessionExists).toHaveBeenCalledTimes(1);
-    releaseExists(true);
+    expect(terminalIO.checkSession).toHaveBeenCalledTimes(1);
+    releaseExists('alive');
 
     await expect(Promise.all([first, second])).resolves.toEqual([
       { ok: true, code: 'OK', requestId: payload.requestId },
@@ -3841,7 +4157,7 @@ describe('TerminalGateway prompt-paste acknowledgement and idempotency', () => {
     const { gateway, client, terminalIO, humanPromptState, eventEmitter } =
       await createAuthorizedPromptClient('prompt-barrier');
     const payload = promptPastePayload('prompt-barrier');
-    (terminalIO.sessionExists as jest.Mock).mockClear().mockResolvedValue(false);
+    (terminalIO.checkSession as jest.Mock).mockClear().mockResolvedValue('gone');
     const publish = jest.fn();
     eventEmitter.on(sessionHumanPromptStateChangedEvent.name, publish);
 
@@ -3860,7 +4176,7 @@ describe('TerminalGateway prompt-paste acknowledgement and idempotency', () => {
     const { gateway, client, terminalIO, humanPromptState, eventEmitter } =
       await createAuthorizedPromptClient('prompt-barrier');
     const payload = promptPastePayload('prompt-barrier');
-    (terminalIO.sessionExists as jest.Mock).mockClear().mockResolvedValue(true);
+    (terminalIO.checkSession as jest.Mock).mockClear().mockResolvedValue('alive');
     let release!: () => void;
     let activated!: () => void;
     const started = new Promise<void>((resolve) => {
@@ -3876,7 +4192,7 @@ describe('TerminalGateway prompt-paste acknowledgement and idempotency', () => {
 
     const result = gateway.handleInput(client, payload);
     await started;
-    expect(terminalIO.sessionExists).toHaveBeenCalledTimes(1);
+    expect(terminalIO.checkSession).toHaveBeenCalledTimes(1);
     expect(humanPromptState.getState('tmux_prompt-barrier').phase).toBe('draft_active');
     expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
     release();
@@ -3930,7 +4246,7 @@ describe('TerminalGateway prompt-paste acknowledgement and idempotency', () => {
     });
 
     const deadSetup = await createAuthorizedPromptClient('prompt-dead');
-    (deadSetup.terminalIO.sessionExists as jest.Mock).mockResolvedValue(false);
+    (deadSetup.terminalIO.checkSession as jest.Mock).mockResolvedValue('gone');
     const deadPayload = promptPastePayload('prompt-dead', 3);
     await expect(deadSetup.gateway.handleInput(deadSetup.client, deadPayload)).resolves.toEqual({
       ok: false,
@@ -3942,11 +4258,11 @@ describe('TerminalGateway prompt-paste acknowledgement and idempotency', () => {
 
   it('rejects queued new IDs at capacity without evicting completed outcomes', async () => {
     const { gateway, client, terminalIO } = await createAuthorizedPromptClient('prompt-capacity');
-    let releaseExists!: (alive: boolean) => void;
-    const exists = new Promise<boolean>((resolve) => {
+    let releaseExists!: (presence: SessionPresence) => void;
+    const exists = new Promise<SessionPresence>((resolve) => {
       releaseExists = resolve;
     });
-    (terminalIO.sessionExists as jest.Mock).mockReturnValue(exists);
+    (terminalIO.checkSession as jest.Mock).mockReturnValue(exists);
 
     const pending = Array.from({ length: PROMPT_PASTE_MAX_REQUESTS_PER_SESSION }, (_, index) =>
       gateway.handleInput(client, promptPastePayload('prompt-capacity', index + 1)),
@@ -3958,7 +4274,7 @@ describe('TerminalGateway prompt-paste acknowledgement and idempotency', () => {
 
     const overflowResult = gateway.handleInput(client, overflow);
     expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
-    releaseExists(true);
+    releaseExists('alive');
     await expect(overflowResult).resolves.toEqual({
       ok: false,
       code: 'BUSY',
@@ -4096,18 +4412,18 @@ describe('TerminalGateway owner resize order', () => {
     gateway.handleConnection(owner);
     await gateway.handleSubscribe(owner, { sessionId, cols: 141, rows: 48 });
     ptyService.resize.mockClear();
-    const older = deferred<boolean>();
-    const newer = deferred<boolean>();
-    (terminalIO.sessionExists as jest.Mock)
+    const older = deferred<SessionPresence>();
+    const newer = deferred<SessionPresence>();
+    (terminalIO.checkSession as jest.Mock)
       .mockReturnValueOnce(older.promise)
       .mockReturnValueOnce(newer.promise);
 
     const first = gateway.handleResize(owner, { sessionId, cols: 100, rows: 30 });
     const second = gateway.handleResize(owner, { sessionId, cols: 89, rows: 28 });
-    older.resolve(true);
+    older.resolve('alive');
     await first;
     expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 89, rows: 28 });
-    newer.resolve(true);
+    newer.resolve('alive');
     await second;
 
     expect(ptyService.resize).toHaveBeenCalledTimes(1);
@@ -4117,33 +4433,33 @@ describe('TerminalGateway owner resize order', () => {
     );
   });
 
-  it.each([true, false])(
+  it.each(['alive', 'gone', 'unknown'] as const)(
     'ignores a replaced subscription’s resize probe with tmux liveness %s',
-    async (oldTmuxAlive) => {
+    async (oldPresence) => {
       const { gateway, registry, terminalIO, ptyService, sessionTerminalRuntime } = createGateway();
       const owner = createMockSocket('reused-resize-socket');
       const sessionId = 'reused-resize';
       gateway.handleConnection(owner);
       await gateway.handleSubscribe(owner, { sessionId, cols: 141, rows: 48 });
       const session = registry.get(sessionId)!;
-      const older = deferred<boolean>();
-      (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(older.promise);
+      const older = deferred<SessionPresence>();
+      (terminalIO.checkSession as jest.Mock).mockReturnValueOnce(older.promise);
       const oldResize = gateway.handleResize(owner, { sessionId, cols: 100, rows: 30 });
 
       gateway.handleUnsubscribe(owner, { sessionId });
       await gateway.handleSubscribe(owner, { sessionId, cols: 89, rows: 28 });
-      const newer = deferred<boolean>();
-      (terminalIO.sessionExists as jest.Mock).mockReturnValueOnce(newer.promise);
+      const newer = deferred<SessionPresence>();
+      (terminalIO.checkSession as jest.Mock).mockReturnValueOnce(newer.promise);
       const newResize = gateway.handleResize(owner, { sessionId, cols: 96, rows: 32 });
 
-      older.resolve(oldTmuxAlive);
+      older.resolve(oldPresence);
       await oldResize;
       expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 89, rows: 28 });
       expect(sessionTerminalRuntime.retireConfirmedLoss).not.toHaveBeenCalled();
       expect(registry.get(sessionId)).toBe(session);
       expect(session.getAuthority()).toBe(owner.id);
 
-      newer.resolve(true);
+      newer.resolve('alive');
       await newResize;
       expect(ptyService.getDimensions(sessionId)).toEqual({ cols: 96, rows: 32 });
     },
@@ -4323,6 +4639,7 @@ describe('TerminalGateway.handleTheme', () => {
     expect(sessionTerminalRuntime.retireConfirmedLoss).toHaveBeenCalledWith(
       'crashed-sess',
       expect.any(String),
+      'crashed',
     );
     expect(ptyService.stopStreaming).toHaveBeenCalledWith('crashed-sess');
     expect(registry.get('crashed-sess')).toBeUndefined();
@@ -4542,7 +4859,7 @@ describe('TerminalGateway input arrival order', () => {
     await Promise.resolve();
     expect(terminalIO.ttySessionExists).toHaveBeenCalledTimes(1);
     expect(terminalIO.ttySessionExists).toHaveBeenCalledWith({ name: 'tmux_ordered' }, signal);
-    expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    expect(terminalIO.checkSession).not.toHaveBeenCalled();
     expect(terminalIO.sendLiteralText).not.toHaveBeenCalled();
     firstAlive.resolve(true);
     await Promise.all([first, second]);
@@ -4917,6 +5234,10 @@ describe('TerminalGateway input arrival order', () => {
     (terminalIO.ttySessionExists as jest.Mock).mockReturnValueOnce(alive.promise);
     const first = gateway.handleInput(client, { sessionId: 'ordered', data: 'a', ttyMode: true });
     const queued = gateway.handleInput(client, promptPastePayload('ordered'));
+    const queuedForm = gateway.handleInput(client, {
+      ...promptPastePayload('ordered', 2),
+      kind: 'form-text',
+    });
     gateway.endStandaloneTerminal('ordered', 'Ended');
     const queues = (gateway as unknown as { inputQueues: Map<string, unknown> }).inputQueues;
     expect(queues.size).toBe(0);
@@ -4926,6 +5247,7 @@ describe('TerminalGateway input arrival order', () => {
     alive.resolve(true);
     await first;
     await expect(queued).resolves.toMatchObject({ ok: false, code: 'UNKNOWN_SESSION' });
+    await expect(queuedForm).resolves.toMatchObject({ ok: false, code: 'UNKNOWN_SESSION' });
     expect(terminalIO.deliverImmediate).not.toHaveBeenCalled();
     await gateway.handleInput(client, { sessionId: 'ordered', data: 'b', ttyMode: true });
     expect(queues.size).toBe(0);

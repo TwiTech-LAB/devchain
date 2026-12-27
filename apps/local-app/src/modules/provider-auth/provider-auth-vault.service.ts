@@ -1,7 +1,13 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Inject, Injectable } from '@nestjs/common';
-import { AppError, NotFoundError, ValidationError } from '../../common/errors/error-types';
+import {
+  AppError,
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+  VaultUnavailableError,
+} from '../../common/errors/error-types';
 import { createLogger } from '../../common/logging/logger';
 import { ProviderAdapterFactory } from '../providers/adapters/provider-adapter.factory';
 import {
@@ -23,17 +29,49 @@ import {
 } from './provider-auth-adapters';
 import {
   isOpencodeProviderId,
+  PROVIDER_AUTH_LABEL_MAX_LENGTH,
   ProviderAuthEnvValueSchema,
   type CreateProviderAuthStaticData,
+  type LoginCopy,
   type OpencodeLoginDto,
   type PerProviderIdImportResult,
   type ProviderAuthEntryDto,
+  type ProviderAuthListItem,
+  type UnsavedLogin,
 } from './provider-auth.dto';
+import { ambiguousProviders, ProviderAuthNotSavedError } from './provider-auth-not-saved.error';
 import type { ProviderAuthFamilyReport } from './provider-auth-watcher.service';
+import {
+  loginFingerprint,
+  loginsInFile,
+  loginsInPayload,
+  providerOfLogin,
+  sameGrant,
+  sameLogin,
+  type KeptLogin,
+  type NamedLogin,
+} from './vm-logins';
 import { OpencodePcLoginsReader } from './opencode-pc-logins.service';
 import { DEVIN_PC_LOGIN_PATH_RULE, readDevinPcLogin } from './devin-pc-login';
 
 const logger = createLogger('ProviderAuthVaultService');
+
+/** The logins that a person chose to store as new entries, for one read of a VM. */
+export interface LoginCopies {
+  /** Only a login with this `name` and `id` is stored. */
+  chosen: readonly UnsavedLogin[];
+  /** What this operation stored before. */
+  existing: readonly LoginCopy[];
+  /** Must be durable: a later read makes no second copy only of what it finds in `existing`. */
+  record(copy: LoginCopy): Promise<void>;
+}
+
+/** One read of the login files of a VM. */
+interface VmLoginRead {
+  remoteId: string;
+  operationId: string;
+  copies?: LoginCopies;
+}
 
 @Injectable()
 export class ProviderAuthVaultService {
@@ -45,8 +83,33 @@ export class ProviderAuthVaultService {
   ) {}
 
   /** Metadata only: the ciphertext column never crosses this method. */
-  async list(): Promise<ProviderAuthEntryDto[]> {
-    return (await this.storage.listProviderAuthEntries()).map(this.toDto);
+  async list(): Promise<ProviderAuthListItem[]> {
+    const entries = await this.storage.listProviderAuthEntries();
+    const sources = await this.copySources();
+    return entries.map((entry) => ({
+      ...this.toDto(entry),
+      savedFrom: sources.get(entry.id) ?? null,
+    }));
+  }
+
+  /**
+   * The VM of each saved copy, by entry id. Only a finished operation took the login from the VM.
+   * The operations go with the row of their VM, so a removed VM is no source.
+   */
+  private async copySources(): Promise<Map<string, { remoteId: string; name: string }>> {
+    const operations = await this.storage.listRemoteOperations({
+      states: ['running', 'failed', 'cancelled'],
+    });
+    const { items: remotes } = await this.storage.listRemotes({ limit: 500 });
+    const names = new Map(remotes.map(({ id, name }) => [id, name]));
+    const sources = new Map<string, { remoteId: string; name: string }>();
+    for (const { remoteId, details } of operations) {
+      const name = names.get(remoteId);
+      if (name === undefined) continue;
+      const { savedLogins = [] } = details as { savedLogins?: LoginCopy[] };
+      for (const { entryId } of savedLogins) sources.set(entryId, { remoteId, name });
+    }
+    return sources;
   }
 
   async get(id: string): Promise<ProviderAuthEntryDto> {
@@ -273,87 +336,234 @@ export class ProviderAuthVaultService {
   }
 
   /**
-   * Applies a host's families report to the entries checked out to that remote.
-   * Only content that actually differs is re-encrypted, so a home restart's
-   * first full pull (since=0) is a no-op. OpenCode touches just the `oauth`
-   * entries checked out to the remote — imported `api` entries are static and
-   * stay exactly as stored. Never logs content: providers and entry ids only.
+   * Refreshes the entries checked out to that remote from a host's families report. An entry only
+   * takes a proven refresh of its own login (`refreshProviderAuthLogin`), so a login that the user
+   * made on the VM never replaces a stored one. Never logs content: names and entry ids only.
+   *
+   * With several held entries for one login file, the file can belong to any of them, so none is
+   * written, even if one already has this content. Throws `ProviderAuthNotSavedError` after the
+   * other providers are saved. `unsavedLogins` is what only the VM has, with ids for `operationId`;
+   * `copies` stores the chosen ones of them as new entries. `keptLogins` counts a provider without
+   * a report as `no-login`, so it is only valid for a full report.
    */
   async writeBackFamilies(
     remoteId: string,
     reports: ProviderAuthFamilyReport[],
-  ): Promise<ProviderAuthEntryDto[]> {
+    operationId: string,
+    copies?: LoginCopies,
+  ): Promise<{ unsavedLogins: UnsavedLogin[]; keptLogins: KeptLogin[] }> {
     const checkedOut = await this.checkedOutFamilies(remoteId);
-    const updated: ProviderAuthEntry[] = [];
+    const severalHeld = ambiguousProviders(checkedOut);
+    const updated: string[] = [];
+    const ambiguous: string[] = [];
+    const failed: string[] = [];
+    const unsavedLogins: UnsavedLogin[] = [];
+    const keptLogins: KeptLogin[] = [];
+    for (const entry of checkedOut) {
+      if (reports.some((report) => report.provider === entry.provider)) continue;
+      const name = await this.storedLoginName(entry);
+      keptLogins.push({ entryId: entry.id, name, reason: 'no-login' });
+    }
 
-    for (const report of reports) {
-      const spec = PROVIDER_AUTH_ADAPTERS[report.provider];
-      if (!spec) continue;
-      const file = report.files[0];
-      if (!file) continue;
-
-      if (spec.payloadKind === 'files') {
-        const entry = checkedOut.find((candidate) => candidate.provider === report.provider);
-        if (!entry) continue;
-        const payload = await this.storage.readProviderAuthPayload(entry.id);
-        if (payload.payloadKind !== 'files') continue;
-        const content = Buffer.from(file.contentBase64, 'base64').toString('utf8');
-        if (payload.content === content) continue;
-        updated.push(
-          await this.storage.updateProviderAuthPayload(entry.id, {
-            payloadKind: 'files',
-            content,
-          }),
-        );
+    for (const { provider, files } of reports) {
+      if (!PROVIDER_AUTH_ADAPTERS[provider] || !files[0]) continue;
+      if (severalHeld.includes(provider)) {
+        ambiguous.push(provider);
         continue;
       }
-
-      if (spec.payloadKind === 'opencode-entry') {
-        let authFile: Record<string, unknown>;
-        try {
-          authFile = JSON.parse(
-            Buffer.from(file.contentBase64, 'base64').toString('utf8'),
-          ) as Record<string, unknown>;
-        } catch {
-          logger.warn(
-            { provider: report.provider },
-            'Family write-back file was not JSON; skipped',
-          );
-          continue;
+      try {
+        const onVm = reportedLogins({ provider, files });
+        const held = checkedOut.filter((entry) => entry.provider === provider);
+        for (const entry of held) {
+          const result = await this.writeBackEntry(remoteId, entry, onVm);
+          if (result === 'updated') updated.push(entry.id);
+          else if (result !== 'unchanged') keptLogins.push(result);
         }
-        for (const entry of checkedOut.filter(
-          (candidate) => candidate.provider === report.provider,
-        )) {
-          const payload = await this.storage.readProviderAuthPayload(entry.id);
-          if (payload.payloadKind !== 'opencode-entry') continue;
-          const fresh = authFile[payload.providerId];
-          // `api`/`wellknown` entries are static; only a rotating `oauth` entry counts.
-          if (
-            !fresh ||
-            typeof fresh !== 'object' ||
-            (fresh as { type?: unknown }).type !== 'oauth'
-          ) {
-            continue;
-          }
-          if (JSON.stringify(payload.entry) === JSON.stringify(fresh)) continue;
-          updated.push(
-            await this.storage.updateProviderAuthPayload(entry.id, {
-              payloadKind: 'opencode-entry',
-              providerId: payload.providerId,
-              entry: fresh as Record<string, unknown>,
-            }),
-          );
+        if (held.length > 0 && isUnreadableOpencodeFile(provider, onVm)) {
+          throw new ConflictError('The login file has another shape.');
         }
+        const read = { remoteId, operationId, copies };
+        unsavedLogins.push(...(await this.notStored(provider, onVm, read)));
+      } catch (error) {
+        if (error instanceof VaultUnavailableError) throw error;
+        // Only the code: a parse error can quote the login.
+        const code = error instanceof AppError ? error.code : undefined;
+        logger.warn({ remoteId, provider, code }, 'A login from the VM could not be stored');
+        failed.push(provider);
       }
     }
 
     if (updated.length > 0) {
-      logger.info(
-        { remoteId, entryIds: updated.map((entry) => entry.id) },
-        'Wrote back refreshed login families',
-      );
+      logger.info({ remoteId, entryIds: updated }, 'Wrote back refreshed login families');
     }
-    return updated.map((entry) => this.toDto(entry));
+    if (unsavedLogins.length > 0) {
+      const logins = unsavedLogins.map(({ name }) => name);
+      logger.warn({ remoteId, logins }, 'The VM has logins that are not stored');
+    }
+    if (ambiguous.length > 0 || failed.length > 0) {
+      throw new ProviderAuthNotSavedError(ambiguous, failed, unsavedLogins, keptLogins);
+    }
+    return { unsavedLogins, keptLogins };
+  }
+
+  /**
+   * The reported logins that are lost when the VM's file goes; writes only `copies`. A login
+   * that only renewed its access token is not lost, because the stored refresh token still works.
+   */
+  async loginsOnlyOnVm(
+    remoteId: string,
+    reports: ProviderAuthFamilyReport[],
+    operationId: string,
+    copies?: LoginCopies,
+  ): Promise<UnsavedLogin[]> {
+    const read = { remoteId, operationId, copies };
+    const lost: UnsavedLogin[] = [];
+    for (const report of reports) {
+      const { provider, files } = report;
+      if (!PROVIDER_AUTH_ADAPTERS[provider] || !files[0]) continue;
+      lost.push(...(await this.notStored(provider, reportedLogins(report), read, sameGrant)));
+    }
+    return lost;
+  }
+
+  /**
+   * The logins that no stored entry has, after the chosen ones are stored as new entries;
+   * `alsoStored` accepts more than equal content.
+   */
+  private async notStored(
+    provider: string,
+    onVm: NamedLogin[],
+    { remoteId, operationId, copies }: VmLoginRead,
+    alsoStored: typeof sameGrant = () => false,
+  ): Promise<UnsavedLogin[]> {
+    if (onVm.length === 0) return [];
+    const stored: Array<NamedLogin & { entry: ProviderAuthEntry }> = [];
+    for (const entry of await this.storage.listProviderAuthEntries()) {
+      if (entry.provider !== provider) continue;
+      const payload = await this.storage.readProviderAuthPayload(entry.id);
+      stored.push(...loginsInPayload(provider, payload).map((login) => ({ ...login, entry })));
+    }
+    const unsaved: UnsavedLogin[] = [];
+    for (const login of onVm) {
+      const { name, content } = login;
+      const sameName = stored.filter((candidate) => candidate.name === name);
+      if (
+        sameName.some(
+          (candidate) =>
+            candidate.content === content || alsoStored(name, candidate.content, content),
+        )
+      ) {
+        continue;
+      }
+      const id = loginFingerprint(operationId, login);
+      const isThis = (other: UnsavedLogin) => other.name === name && other.id === id;
+      const copy = copies?.existing.find(isThis);
+      const copied = copy && sameName.find(({ entry }) => entry.id === copy.entryId);
+      if (copies && copy && copied) {
+        // Never a second copy of this login, so no `savable`: a new choice would change nothing.
+        if (!(await this.refreshCopy(copies, copy, copied, content))) unsaved.push({ name, id });
+        continue;
+      }
+      const payload = payloadOfLogin(provider, login);
+      if (payload && copies?.chosen.some(isThis)) {
+        await this.storeCopy(remoteId, copies, { name, id }, provider, payload);
+        continue;
+      }
+      unsaved.push({ name, id, ...(payload && { savable: true as const }) });
+    }
+    return unsaved;
+  }
+
+  /**
+   * Whether a full report proves that the VM still has the login of a copy. False when it cannot be
+   * told, because the copy can then be the only one.
+   */
+  async isCopyOnVm(copy: LoginCopy, reports: ProviderAuthFamilyReport[]): Promise<boolean> {
+    const provider = providerOfLogin(copy.name);
+    const report = reports.find((candidate) => candidate.provider === provider);
+    const onVm = report?.files[0] ? reportedLogins(report) : [];
+    const login = onVm.find(({ name }) => name === copy.name);
+    if (!login) return false;
+    const payload = await this.storage.readProviderAuthPayload(copy.entryId);
+    const stored = loginsInPayload(provider, payload).find(({ name }) => name === copy.name);
+    return (
+      stored !== undefined &&
+      (stored.content === login.content ||
+        sameLogin(copy.name, stored.content, login.content) === 'same')
+    );
+  }
+
+  private async storeCopy(
+    remoteId: string,
+    copies: LoginCopies,
+    { name, id }: UnsavedLogin,
+    provider: string,
+    payload: ProviderAuthPayload,
+  ): Promise<void> {
+    const { name: vmName } = await this.storage.getRemote(remoteId);
+    const entry = await this.storage.createProviderAuthEntry({
+      provider,
+      kind: 'family',
+      label: copyLabel(name, vmName, new Date()),
+      payload,
+    });
+    logger.info({ remoteId, entryId: entry.id, login: name }, 'Stored a VM login as a new entry');
+    await copies.record({ name, id, entryId: entry.id, updatedAt: entry.updatedAt });
+  }
+
+  /** Brings a copy up to date while no VM holds it. False when it does not save `content`. */
+  private async refreshCopy(
+    copies: LoginCopies,
+    copy: LoginCopy,
+    { entry, content: seen }: NamedLogin & { entry: ProviderAuthEntry },
+    content: string,
+  ): Promise<boolean> {
+    const outcome = await this.storage.refreshProviderAuthLogin(entry.id, {
+      remoteId: null,
+      login: copy.name,
+      seen,
+      content,
+    });
+    if (outcome === 'kept') return sameGrant(copy.name, seen, content);
+    // After a change by the user, the old time stays and marks the entry as changed.
+    if (outcome === 'updated' && entry.updatedAt === copy.updatedAt) {
+      const { updatedAt } = await this.storage.getProviderAuthEntry(entry.id);
+      await copies.record({ ...copy, updatedAt });
+    }
+    return true;
+  }
+
+  private async storedLoginName({ id, provider, payloadKind }: ProviderAuthEntry): Promise<string> {
+    if (payloadKind === 'files') return provider;
+    try {
+      const payload = await this.storage.readProviderAuthPayload(id);
+      return loginsInPayload(provider, payload)[0]?.name ?? provider;
+    } catch {
+      // Only a name for a text: an entry that cannot be read must not stop the save.
+      return provider;
+    }
+  }
+
+  private async writeBackEntry(
+    remoteId: string,
+    entry: ProviderAuthEntry,
+    onVm: NamedLogin[],
+  ): Promise<'updated' | 'unchanged' | KeptLogin> {
+    const payload = await this.storage.readProviderAuthPayload(entry.id);
+    const [stored] = loginsInPayload(entry.provider, payload);
+    const name = stored?.name ?? entry.provider;
+    const login = onVm.find((candidate) => candidate.name === name);
+    if (stored && login) {
+      const outcome = await this.storage.refreshProviderAuthLogin(entry.id, {
+        remoteId,
+        login: name,
+        seen: stored.content,
+        content: login.content,
+      });
+      if (outcome !== 'kept') return outcome;
+    }
+    const other = login || isUnreadableOpencodeFile(entry.provider, onVm);
+    return { entryId: entry.id, name, reason: other ? 'other-login' : 'no-login' };
   }
 
   private async checkedOutFamilies(remoteId: string): Promise<ProviderAuthEntry[]> {
@@ -517,6 +727,47 @@ export class ProviderAuthVaultService {
     const { payloadCiphertext: _payloadCiphertext, ...metadata } = entry;
     return metadata;
   }
+}
+
+/** `loginsInFile` names such a file by the provider alone; any OpenCode login can be in it. */
+function isUnreadableOpencodeFile(provider: string, onVm: NamedLogin[]): boolean {
+  return provider === 'opencode' && onVm.some(({ name }) => name === provider);
+}
+
+/** The payload of a new entry for a login of a VM; null when its content is not readable. */
+function payloadOfLogin(
+  provider: string,
+  { name, content }: NamedLogin,
+): ProviderAuthPayload | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(content);
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(value)) return null;
+  if (PROVIDER_AUTH_ADAPTERS[provider]?.payloadKind === 'files') {
+    return { payloadKind: 'files', content };
+  }
+  const providerId = name.slice(provider.length + 1);
+  return isOpencodeProviderId(providerId)
+    ? { payloadKind: 'opencode-entry', providerId, entry: value }
+    : null;
+}
+
+/** Cuts the text before the time, because the time tells two copies of one login apart. */
+function copyLabel(login: string, vmName: string, at: Date): string {
+  const time = ` · ${at.toISOString().slice(0, 19).replace('T', ' ')}`;
+  return (
+    `${login.replace(':', ' ')} · saved from ${vmName}`.slice(
+      0,
+      PROVIDER_AUTH_LABEL_MAX_LENGTH - time.length,
+    ) + time
+  );
+}
+
+function reportedLogins({ provider, files }: ProviderAuthFamilyReport): NamedLogin[] {
+  return loginsInFile(provider, Buffer.from(files[0].contentBase64, 'base64').toString('utf8'));
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

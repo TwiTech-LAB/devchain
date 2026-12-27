@@ -14,6 +14,8 @@ export interface CloudTarget {
   backend: BackendId;
   /** The remote's name at home, or null for This PC. */
   remoteName: string | null;
+  /** Every VM of this PC, or null until the list is loaded. */
+  remotes: RemoteListItemDto[] | null;
   /** Online, version-matching remotes — the only ones the selector offers. */
   eligible: RemoteListItemDto[];
   /** Hidden entirely when no usable remote exists, leaving This PC implicit. */
@@ -27,7 +29,7 @@ export interface CloudTarget {
  * back to This PC until it returns (the proxy would 503/409 its requests).
  */
 export function useCloudTarget(): CloudTarget {
-  const { remotes } = useRemotes();
+  const { remotes, remotesLoaded } = useRemotes();
   const [persisted, setPersisted] = useState<PersistedCloudTarget>(readPersistedCloudTarget);
 
   useEffect(() => {
@@ -63,6 +65,7 @@ export function useCloudTarget(): CloudTarget {
   return {
     backend,
     remoteName,
+    remotes: remotesLoaded ? remotes : null,
     eligible,
     selectorVisible: eligible.length > 0,
     selectTarget,

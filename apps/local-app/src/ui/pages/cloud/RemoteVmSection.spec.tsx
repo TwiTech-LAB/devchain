@@ -685,6 +685,75 @@ describe('RemoteVmSection', () => {
         });
         expect(fx.calls.updateLogins.map(([remoteId]) => remoteId)).toContain('r1');
       });
+
+      async function releaseCodexLogin(button: string) {
+        fx.remotesData = [
+          {
+            ...REMOTE,
+            online: true,
+            versionMatches: true,
+            homePathMatches: true,
+            logins: { ...LOGINS, codex: { choice: 'reuse', entryIds: ['c1'] } },
+          },
+        ];
+        fx.loginEntries = [
+          {
+            id: 'c1',
+            provider: 'codex',
+            kind: 'family',
+            label: 'Lab family',
+            payloadKind: 'files',
+            checkedOutRemoteId: 'r1',
+            createdAt: '2026-09-24T00:00:00.000Z',
+            updatedAt: '2026-09-24T00:00:00.000Z',
+            lastVerifiedAt: null,
+            lastWritebackAt: null,
+          },
+        ];
+        renderSection('/?tab=logins');
+        await userEvent.click(await screen.findByRole('button', { name: 'Release Lab family' }));
+        await userEvent.click(await screen.findByRole('button', { name: button }));
+      }
+
+      it('opens Change logins with None from Release on the Logins tab', async () => {
+        await releaseCodexLogin('Open Change logins');
+
+        const dialog = await screen.findByRole('dialog', { name: 'Change logins for lab-vm' });
+        const choice = (provider: string) =>
+          within(dialog).getByRole('combobox', { name: `${provider} login choice` });
+        expect(choice('codex')).toHaveTextContent('None');
+        expect(choice('claude')).toHaveTextContent('Keep current');
+        expect(choice('opencode')).toHaveTextContent('Keep current');
+        await userEvent.click(within(dialog).getByTestId('change-logins-submit'));
+
+        await waitFor(() => expect(fx.loginsBody).not.toBeNull());
+        expect(fx.loginsBody?.providerAuth).toEqual({ codex: 'skip' });
+        expect(fx.calls.releaseProviderAuthEntry).toHaveLength(0);
+      });
+
+      it.each([
+        [false, 'Open Activity', /stopped|logins/i],
+        [true, 'Open Change logins', 'Change logins for lab-vm'],
+      ])(
+        'with a stopped login change that is cancellable=%s, Release offers %s',
+        async (cancellable, button, opened) => {
+          fx.operationsData = [
+            {
+              ...makeOperation(),
+              kind: 'update_logins',
+              projectId: null,
+              state: 'failed',
+              cancellable,
+            },
+          ];
+          await releaseCodexLogin(button);
+
+          expect(await screen.findByRole('dialog', { name: opened })).toBeInTheDocument();
+          // Only Activity puts an operation in the URL.
+          expect(fx.search.includes(makeOperation().id)).toBe(!cancellable);
+          expect(fx.calls.cancelOperation).toHaveLength(0);
+        },
+      );
     });
   });
 
@@ -1238,7 +1307,7 @@ describe('RemoteVmSection.shell', () => {
         fx.remotesData = [MANAGED];
         fx.operationsData = [hostOperation('update_host', 'running')];
         renderSection();
-        expect(await openVmMenu('lab-vm')).toEqual(['Rename', 'View details', 'Remove']);
+        expect(await openVmMenu('lab-vm')).toEqual(['Rename', 'View details']);
       });
 
       it.each([

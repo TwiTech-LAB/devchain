@@ -40,6 +40,7 @@ import { createMockProject, createMockSessionPlanCounts } from '../../../../test
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 import { mockReplaceStorage } from '../testing/mock-replace-storage';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 describe('ProjectsService', () => {
   let service: ProjectsService;
@@ -213,6 +214,7 @@ describe('ProjectsService', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        ProjectChangeJournal,
         { provide: WorktreesService, useValue: {} },
         { provide: SessionRemovalService, useValue: {} },
         {
@@ -246,7 +248,7 @@ describe('ProjectsService', () => {
         {
           provide: TeamsService,
           useValue: {
-            deleteTeamsByProjectInTransaction: jest.fn(),
+            deleteTeamsByIdsInTransaction: jest.fn(),
             listTeams: jest.fn().mockResolvedValue({ items: [] }),
             listTeamsSync: jest.fn().mockReturnValue({ items: [] }),
             createTeamInTransaction: jest.fn(),

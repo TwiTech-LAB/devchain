@@ -1,7 +1,11 @@
 import type { EventsService } from '../../../events/services/events.service';
 import type { SettingsService } from '../../../settings/services/settings.service';
-import { CliForegroundExecutor } from '../process-executor/fake-process-executor';
+import {
+  CliForegroundExecutor,
+  UNCLEAR_TMUX_REPLIES,
+} from '../process-executor/fake-process-executor';
 import { TerminalIOService } from './terminal-io.service';
+import type { SessionPresence } from './types';
 import { HumanPromptStateService } from '../human-prompt-state.service';
 import type { ExecutorResult } from '../process-executor/process-executor.port';
 
@@ -95,8 +99,8 @@ describe('TerminalIOService lifecycle monitoring', () => {
   });
 
   it('suppresses a deferred dead callback after expected teardown wins', async () => {
-    const probe = deferred<{ alive: boolean }>();
-    jest.spyOn(service, 'healthCheck').mockReturnValueOnce(probe.promise);
+    const probe = deferred<SessionPresence>();
+    jest.spyOn(service, 'checkSession').mockReturnValueOnce(probe.promise);
     executor.enqueueResponse({ type: 'success' });
     service.startHealthCheck('tmux-a', 'session-a', 10);
 
@@ -109,18 +113,18 @@ describe('TerminalIOService lifecycle monitoring', () => {
       ),
     ).resolves.toEqual({ outcome: 'destroyed' });
 
-    probe.resolve({ alive: false });
+    probe.resolve('gone');
     await settle();
     jest.advanceTimersByTime(100);
     await settle();
 
     expect(events.publish).not.toHaveBeenCalled();
-    expect(service.healthCheck).toHaveBeenCalledTimes(1);
+    expect(service.checkSession).toHaveBeenCalledTimes(1);
   });
 
   it('finishes crash publication before an already-requested destroy runs', async () => {
     const publication = deferred<string>();
-    jest.spyOn(service, 'healthCheck').mockResolvedValue({ alive: false });
+    jest.spyOn(service, 'checkSession').mockResolvedValue('gone');
     events.publish.mockReturnValueOnce(publication.promise);
     executor.enqueueResponse({ type: 'success' });
     service.startHealthCheck('tmux-b', 'session-b', 10);
@@ -142,17 +146,17 @@ describe('TerminalIOService lifecycle monitoring', () => {
   });
 
   it('does not let a replaced monitor callback retire or publish for its newer owner', async () => {
-    const oldProbe = deferred<{ alive: boolean }>();
+    const oldProbe = deferred<SessionPresence>();
     jest
-      .spyOn(service, 'healthCheck')
+      .spyOn(service, 'checkSession')
       .mockReturnValueOnce(oldProbe.promise)
-      .mockResolvedValueOnce({ alive: false });
+      .mockResolvedValueOnce('gone');
     service.startHealthCheck('tmux-c', 'old-session', 10);
     jest.advanceTimersByTime(10);
     await settle();
 
     service.startHealthCheck('tmux-c', 'new-session', 10);
-    oldProbe.resolve({ alive: false });
+    oldProbe.resolve('gone');
     await settle();
     expect(events.publish).not.toHaveBeenCalled();
 
@@ -166,7 +170,7 @@ describe('TerminalIOService lifecycle monitoring', () => {
   });
 
   it('rearms with a fresh identity after publication failure and retires after retry success', async () => {
-    jest.spyOn(service, 'healthCheck').mockResolvedValue({ alive: false });
+    jest.spyOn(service, 'checkSession').mockResolvedValue('gone');
     events.publish
       .mockRejectedValueOnce(new Error('event store unavailable'))
       .mockResolvedValueOnce('event-id');
@@ -186,7 +190,7 @@ describe('TerminalIOService lifecycle monitoring', () => {
   });
 
   it('rearms only the running-session policy after an unknown kill result', async () => {
-    jest.spyOn(service, 'healthCheck').mockResolvedValue({ alive: true });
+    jest.spyOn(service, 'checkSession').mockResolvedValue('alive');
     service.startHealthCheck('tmux-e', 'session-e', 10);
     humanPromptState.recordPromptText('tmux-e');
     executor.enqueueResponse({ type: 'failure', stderr: 'permission denied' });
@@ -200,11 +204,11 @@ describe('TerminalIOService lifecycle monitoring', () => {
 
     jest.advanceTimersByTime(10);
     await settle();
-    expect(service.healthCheck).toHaveBeenCalledTimes(1);
+    expect(service.checkSession).toHaveBeenCalledTimes(1);
   });
 
   it('never rearms rollback cleanup after an unknown kill result', async () => {
-    jest.spyOn(service, 'healthCheck').mockResolvedValue({ alive: true });
+    jest.spyOn(service, 'checkSession').mockResolvedValue('alive');
     service.startHealthCheck('tmux-f', 'session-f', 10);
     humanPromptState.recordPromptText('tmux-f');
     executor.enqueueResponse({ type: 'failure', stderr: 'permission denied' });
@@ -218,8 +222,26 @@ describe('TerminalIOService lifecycle monitoring', () => {
 
     jest.advanceTimersByTime(100);
     await settle();
-    expect(service.healthCheck).not.toHaveBeenCalled();
+    expect(service.checkSession).not.toHaveBeenCalled();
   });
+
+  it.each(UNCLEAR_TMUX_REPLIES)(
+    'keeps a session on %s and publishes one crash when tmux confirms the loss',
+    async (_name, reply) => {
+      const draft = humanPromptState.recordPromptText('tmux-g');
+      executor.setDefaultResponse(reply);
+      service.startHealthCheck('tmux-g', 'session-g', 10);
+      await jest.advanceTimersByTimeAsync(50);
+      expect(events.publish).not.toHaveBeenCalled();
+      expect(humanPromptState.getState('tmux-g')).toEqual(draft);
+
+      executor.setDefaultResponse({ type: 'failure', stderr: `can't find session: tmux-g` });
+      await jest.advanceTimersByTimeAsync(50);
+      expect(events.publish.mock.calls).toEqual([
+        ['session.crashed', { sessionId: 'session-g', sessionName: 'tmux-g' }],
+      ]);
+    },
+  );
 
   // Fake timers and argv-routed process results exercise monitor races without a tmux daemon.
   describe('CLI exit detection', () => {
@@ -290,6 +312,17 @@ describe('TerminalIOService lifecycle monitoring', () => {
       executor.processStates = '1 S\n';
       await tick(2);
       expect(kills()).toHaveLength(0);
+      await tick();
+      expect(events.publish).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(UNCLEAR_TMUX_REPLIES)('resets shell ticks on %s', async (_name, reply) => {
+      await observeCli();
+      await tick(2);
+      executor.enqueueResponse(reply);
+      await tick(3);
+      expect(kills()).toHaveLength(0);
+      expect(events.publish).not.toHaveBeenCalled();
       await tick();
       expect(events.publish).toHaveBeenCalledTimes(1);
     });

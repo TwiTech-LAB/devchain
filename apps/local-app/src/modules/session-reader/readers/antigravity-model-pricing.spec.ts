@@ -1,4 +1,5 @@
-import { mapAgyModelToPricing } from './antigravity-model-pricing';
+import { PricingService } from '../services/pricing.service';
+import { mapAgyModelToPricing, resolveAgyPricing } from './antigravity-model-pricing';
 
 describe('mapAgyModelToPricing', () => {
   // Representative display-name families map to their paid pricing keys.
@@ -44,5 +45,17 @@ describe('mapAgyModelToPricing', () => {
     expect(m).not.toBeNull();
     expect(m!.isFree).toBe(free);
     expect(m!.pricingKey).toBe(expectedKey);
+  });
+
+  const catalog = new PricingService();
+
+  it.each<[modelId: string, expectedKey: string | null]>([
+    ['gemini-4-neon', 'gemini/gemini-4-neon'],
+    ['gemini-4-neon-xhigh', 'gemini/gemini-4-neon'],
+    ['Gemini 4 Neon (XHigh)', 'gemini/gemini-4-neon'],
+    ['gemini-4-neon-ultra', null],
+    ['gemini-3.5-flash-low', 'gemini-3.5-flash'],
+  ])('finds the catalog entry of "%s" → %s', (modelId, expectedKey) => {
+    expect(resolveAgyPricing({ modelId }, catalog)?.key ?? null).toBe(expectedKey);
   });
 });

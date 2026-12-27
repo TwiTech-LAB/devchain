@@ -459,6 +459,10 @@ export class ExternalEditSessionService {
         throw error;
       }
     } else {
+      if (!adapter.ownedMutations!.canHoldComment(canonical)) {
+        this.store.revertDispatch(sessionId);
+        return { phase: 'rejected', reason: 'unsupported_content' };
+      }
       try {
         await adapter.ownedMutations!.updateOwnedComment(
           (await this.storage.getIntegrationConnectionCredentials({ projectId, provider }))!,

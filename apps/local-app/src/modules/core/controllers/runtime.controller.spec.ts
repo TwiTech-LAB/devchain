@@ -138,6 +138,7 @@ describe('RuntimeController', () => {
 
     expect(result).toEqual({
       version: expect.any(String),
+      operatorRoutineAnswers: { v: 1 },
       homePath: homedir(),
       uid: process.getuid?.(),
       gid: process.getgid?.(),

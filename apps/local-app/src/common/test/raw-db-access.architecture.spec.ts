@@ -26,6 +26,7 @@ const RETAINED_ACCESS: readonly AccessEntry[] = [
   { path: 'modules/core/services/normal-readiness-checker.service.ts', category: 'main-db-reader' },
   { path: 'modules/e2ee/services/e2ee-device-store.service.ts', category: 'feature-store' },
   { path: 'modules/e2ee/services/e2ee-keypair.service.ts', category: 'feature-store' },
+  { path: 'modules/e2ee/services/e2ee-vm-links.store.ts', category: 'feature-store' },
   {
     path: 'modules/e2ee/services/paired-device-workspace-access.service.ts',
     category: 'feature-store',

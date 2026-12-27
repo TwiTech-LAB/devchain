@@ -65,6 +65,8 @@ test('Board header keeps the last track and project search reachable on a short 
   await page.route('**/r/*/api/tracks*', (route) =>
     route.fulfill({ json: { items, total: items.length } }),
   );
+  // The expanded sidebar leaves the header the least room.
+  await page.addInitScript(() => localStorage.setItem('devchain:sidebarExpanded', 'true'));
   await page.setViewportSize({ width: 812, height: 375 });
   await page.goto('/board');
   const header = page.getByRole('banner');

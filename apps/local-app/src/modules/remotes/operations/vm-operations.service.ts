@@ -1,6 +1,11 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { assertNoOpenShareOperation } from './share-operation-lock';
 import { ConflictError, NotFoundError } from '../../../common/errors/error-types';
+import {
+  ambiguousLoginMessage,
+  ambiguousProviders,
+  PROVIDER_AUTH_LOGIN_AMBIGUOUS,
+} from '../../provider-auth/provider-auth-not-saved.error';
 import { ProviderAuthVaultService } from '../../provider-auth/provider-auth-vault.service';
 import { STORAGE_SERVICE, type RemoteStorage } from '../../storage/interfaces/storage.interface';
 import type { RemoteOperation } from '../../storage/models/domain.models';
@@ -24,6 +29,7 @@ import { createLogger } from '../../../common/logging/logger';
 import { RemoteSharedVmService } from '../services/remote-shared-vm.service';
 
 const logger = createLogger('VmOperationsService');
+import { VM_SIGN_INS_LOST_TEXT } from '../dtos/shared-vm.dto';
 
 @Injectable()
 export class VmOperationsService {
@@ -122,6 +128,17 @@ export class VmOperationsService {
         limit: 1,
       }),
     ]);
+    // Without a choice, Reset would send every held login, and the new VM takes only one file of
+    // each provider. Refuse here, while the VM with the newest login still exists.
+    const ambiguous = ambiguousProviders(families).filter(
+      (provider) => input.providerAuth[provider] === undefined,
+    );
+    if (ambiguous.length > 0) {
+      throw new ConflictError(ambiguousLoginMessage(ambiguous), {
+        code: PROVIDER_AUTH_LOGIN_AMBIGUOUS,
+        providers: ambiguous,
+      });
+    }
     const attached = bindings.filter((binding) => binding.remoteId === remoteId);
     if (attached.some((binding) => binding.state !== 'remote')) {
       throw new ConflictError('All projects must finish connecting or disconnecting before reset.');
@@ -176,6 +193,7 @@ export class VmOperationsService {
       force: input.force,
       forceOccupied: input.forceOccupied,
       confirmedOccupancy,
+      signInWarning: VM_SIGN_INS_LOST_TEXT,
     };
     return this.runner.start({
       kind: 'reset_vm',
@@ -256,6 +274,7 @@ export class VmOperationsService {
       targetVmid,
       targetVmName,
       supersededOperationId: superseded?.id,
+      ...((vmIdentity || targetVmid !== undefined) && { signInWarning: VM_SIGN_INS_LOST_TEXT }),
       force: input.force,
       forceOccupied: input.forceOccupied,
       confirmedOccupancy:

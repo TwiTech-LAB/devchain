@@ -59,10 +59,12 @@ function literalReplacesDraft(data: string): boolean {
   return false;
 }
 
+// The same rule for tmux key names. Alt+B, Alt+D and Alt+F only edit words.
+const DRAFT_KEY_NAME =
+  /^(?:Enter|Escape|B?Tab|C-[cdlnpruz]|C-M-[a-z]|M-[aceg-z]|(?:[CMS]-)*(?:Up|Down|PageUp|PageDown|F\d+))$/;
+
 /** Classifies incoming pane keys that can submit, clear or recall a different draft. */
 export function replacesDraft(keys: readonly string[]): boolean {
   if (keys[0] === '-l') return literalReplacesDraft(keys.at(-1) ?? '');
-  return keys.some((key) =>
-    ['Enter', 'Escape', 'C-c', 'C-d', 'C-z', 'C-l', 'Tab', 'Up', 'Down'].includes(key),
-  );
+  return keys.some((key) => DRAFT_KEY_NAME.test(key));
 }

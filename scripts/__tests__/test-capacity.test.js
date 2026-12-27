@@ -78,6 +78,65 @@ describe("full-tests admission", () => {
     });
   });
 
+  it("joins an active run from a full queue and delivers only to existing followers", () => {
+    const key = "a".repeat(64);
+    const leader = shared({ shareKey: key, ci: true });
+    const first = shared({ shareKey: key });
+    const second = shared({ shareKey: key });
+    const unrelated = shared({ shareKey: "b".repeat(64) });
+    const active = queue.admit(leader, host);
+    expect(active.workers).toBe(13);
+    expect(queue.admit(unrelated, host).status).toBe("wait");
+    for (const request of [first, second]) {
+      expect(queue.admit(request, host)).toEqual({
+        status: "joined",
+        leader: active.runId,
+      });
+    }
+    expect(queue.release(first.owner)).toBe(true);
+    expect(queue.release(leader.owner, 7)).toBe(true);
+    expect(queue.admit(unrelated, host).workers).toBe(7);
+    const fresh = queue.admit(first, host);
+    expect(fresh.workers).toBe(6);
+    expect(fresh.runId).not.toBe(active.runId);
+    queue.close();
+    queue = openTestCapacity(root);
+    expect(queue.admit(second, host)).toEqual({
+      status: "finished",
+      leader: active.runId,
+      code: 7,
+    });
+    expect(queue.release(second.owner)).toBe(true);
+  });
+
+  it("removes a waiting job when it joins and refuses a missing result", () => {
+    const blocker = shared({ mode: "exclusive" });
+    const leader = shared({ shareKey: "a".repeat(64) });
+    const follower = shared({ shareKey: leader.shareKey });
+    queue.admit(blocker, host);
+    expect(queue.admit(leader, host).status).toBe("wait");
+    expect(queue.admit(follower, host).status).toBe("wait");
+    queue.release(blocker.owner);
+    expect(queue.admit(leader, host).workers).toBe(7);
+    expect(queue.admit(follower, host).status).toBe("joined");
+    expect(queue.admit(shared(), host).workers).toBe(6);
+    queue.release(leader.owner);
+    expect(queue.admit(follower, host).status).toBe("lost");
+  });
+
+  it("never joins a nested or exclusive request to its parent", async () => {
+    const shareKey = "f".repeat(64);
+    const parent = shared({ shareKey, ci: true });
+    queue.admit(parent, host);
+    await withPublishedGroup(parent.owner, () => {
+      const nested = shared({ shareKey, parentToken: parent.owner.token });
+      expect(queue.admit(nested, host).status).toBe("nested");
+      expect(
+        queue.admit(shared({ shareKey, mode: "exclusive" }), host).status,
+      ).toBe("wait");
+    });
+  });
+
   it("limits both manual and automatic counts by the idle pool and the selected files", () => {
     const first = shared({ explicitWorkers: 50, fileCount: 4 });
     expect(queue.admit(first, host)).toMatchObject({

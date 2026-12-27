@@ -1,5 +1,5 @@
 import { ApiContract } from '../../../common/http/api-contract';
-import { PROVIDER_CLI_NAMES } from '@devchain/shared';
+import { OPERATOR_ROUTINE_ANSWERS_CAPABILITY, PROVIDER_CLI_NAMES } from '@devchain/shared';
 import { ProviderCliInstallStateService } from '../../providers/services/provider-cli-install-state.service';
 import { readDockerRuntime } from './docker-runtime';
 import { Controller, Get, Inject } from '@nestjs/common';
@@ -63,6 +63,7 @@ export class RuntimeController {
 
     return {
       version: getAppVersion(),
+      operatorRoutineAnswers: OPERATOR_ROUTINE_ANSWERS_CAPABILITY,
       // Claimed VMs must report the same home as this PC; read from the
       // running process, never from claim.json.
       homePath: homedir(),

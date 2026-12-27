@@ -26,6 +26,10 @@ const MAX_RETRY_WINDOW_MS = 10 * 60 * 1000;
 
 interface QueueEntry {
   payload: IngestPayload;
+  stillRelevant?: () => boolean;
+  onUnsent?: () => void;
+  /** An attempt reached the service, or its reply was lost. */
+  mayHaveArrived: boolean;
   attempts: number;
   nextAttemptAt: number;
   /** Wall-clock start of this entry's first delivery attempt (retry-window anchor). */
@@ -64,12 +68,21 @@ export class EgressQueueService implements OnModuleDestroy {
     }
   }
 
-  enqueue(payload: IngestPayload): void {
+  /** `onUnsent` runs once if the entry leaves the queue and certainly did not arrive. */
+  enqueue(payload: IngestPayload, stillRelevant?: () => boolean, onUnsent?: () => void): void {
     if (this.queue.length >= MAX_QUEUE_SIZE) {
-      this.queue.shift();
+      this.drop(this.queue[0]);
       logger.warn('Queue overflow — dropped oldest entry');
     }
-    this.queue.push({ payload, attempts: 0, nextAttemptAt: Date.now(), firstAttemptAt: 0 });
+    this.queue.push({
+      payload,
+      stillRelevant,
+      onUnsent,
+      mayHaveArrived: false,
+      attempts: 0,
+      nextAttemptAt: Date.now(),
+      firstAttemptAt: 0,
+    });
   }
 
   get length(): number {
@@ -90,7 +103,7 @@ export class EgressQueueService implements OnModuleDestroy {
     // reads the signed-in account with the token; after an account switch, the intake
     // would attribute this entry (its Home and recipients) to the other account.
     if (this.cloudSession.getStatus().userId !== entry.payload.forwardingUserId) {
-      this.remove(entry);
+      this.drop(entry);
       logger.info(
         { sourceEventId: entry.payload.sourceEventId },
         'Dropped an event queued under another cloud account',
@@ -98,6 +111,11 @@ export class EgressQueueService implements OnModuleDestroy {
       return;
     }
 
+    // A prompt can end while queued, during token refresh or in retry backoff.
+    if (entry.stillRelevant && !entry.stillRelevant()) {
+      this.drop(entry);
+      return;
+    }
     if (entry.firstAttemptAt === 0) entry.firstAttemptAt = now;
 
     this.draining = true;
@@ -109,6 +127,8 @@ export class EgressQueueService implements OnModuleDestroy {
   }
 
   private async deliver(entry: QueueEntry, token: string): Promise<void> {
+    const { mayHaveArrived } = entry;
+    entry.mayHaveArrived = true;
     try {
       // Read at call-time (consistent with devices-proxy / preferences-proxy /
       // project-activity-reporter), so an env override is honored without a module reload.
@@ -129,6 +149,9 @@ export class EgressQueueService implements OnModuleDestroy {
         this.remove(entry);
         return;
       }
+
+      // A refusal proves that this attempt left no event. A 5xx or a lost reply does not.
+      if (response.status < 500) entry.mayHaveArrived = mayHaveArrived;
 
       if (response.status === 401) {
         await this.handle401();
@@ -183,7 +206,7 @@ export class EgressQueueService implements OnModuleDestroy {
    * emitted. This is a producer failure, never a delivery.
    */
   private failEntry(entry: QueueEntry, reason: string): void {
-    this.remove(entry);
+    this.drop(entry);
     logger.warn(
       { sourceEventId: entry.payload.sourceEventId, reason },
       'Event delivery failed terminally',
@@ -201,6 +224,11 @@ export class EgressQueueService implements OnModuleDestroy {
   private remove(entry: QueueEntry): void {
     const index = this.queue.indexOf(entry);
     if (index !== -1) this.queue.splice(index, 1);
+  }
+
+  private drop(entry: QueueEntry): void {
+    this.remove(entry);
+    if (!entry.mayHaveArrived) entry.onUnsent?.();
   }
 
   private async handle401(): Promise<void> {
@@ -229,7 +257,7 @@ export class EgressQueueService implements OnModuleDestroy {
 
       case 'permanent_failure':
         logger.warn('Permanent refresh failure — draining queue');
-        this.queue = [];
+        for (const entry of [...this.queue]) this.drop(entry);
         this.paused = false;
         this.broadcaster.broadcastEvent('cloud', 'egress_disconnected', {
           reason: 'refresh_failed',

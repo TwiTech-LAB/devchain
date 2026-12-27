@@ -21,6 +21,7 @@ import { ResetVmOperation } from '../operations/reset-vm.operation';
 import { RemoteOperationRunner } from '../operations/remote-operation.runner';
 import { RemoteOperationsService } from '../operations/remote-operations.service';
 import { RemoteOperationsController } from '../operations/remote-operations.controller';
+import { RemotePhoneListService } from './remote-phone-list.service';
 import { RemoteSharedVmService } from './remote-shared-vm.service';
 import { RemoteSharedVmStore } from './remote-shared-vm.store';
 
@@ -186,6 +187,7 @@ describe('Home shared VM destructive-operation guard', () => {
         { provide: VmOperationsService, useValue: vm },
         { provide: RemoteSharedVmService, useValue: service },
         { provide: RemoteOperationsService, useValue: remoteOperations },
+        { provide: RemotePhoneListService, useValue: {} },
       ],
     }).compile();
     app = module.createNestApplication<NestFastifyApplication>(new FastifyAdapter(), {
@@ -377,6 +379,7 @@ describe('Home shared VM destructive-operation guard', () => {
       {} as never,
       {} as never,
       service,
+      {} as never,
     );
     others(['new-project']);
     const preflight = reset.stepsFor(details).find((step) => step.id === 'preflight')!;
@@ -462,6 +465,23 @@ describe('Home shared VM destructive-operation guard', () => {
     expect(deletes).toBe(0);
   });
 
+  // Force accepts the missing fence of a VM that rejects the key, never users that it did not confirm.
+  it.each([
+    ['without force', false, 'REMOTE_HOST_REQUEST_FAILED'],
+    ['with force for known users', true, 'VM_SHARED_PROJECTS_CONNECTED'],
+  ])('refuses a fence with a rejected API key %s', async (_name, forceOccupied, code) => {
+    unavailable = true;
+    fenceFailure = new RemoteHostRequestError('key rejected', {
+      remoteId,
+      path: '/api/host/shared-vm/fence',
+      status: 401,
+      hostCode: 'HOST_API_KEY_REJECTED',
+    });
+    const op = await operation({ forceOccupied, confirmedOccupancy: occupancy(['b1']) });
+    await expect(destroy(op)).rejects.toMatchObject({ code });
+    expect(deletes).toBe(0);
+  });
+
   it.each([false, true])(
     'retains an uncertain fence and clears only a proved idle failure (%s)',
     async (idle) => {
@@ -528,6 +548,20 @@ describe('Home shared VM destructive-operation guard', () => {
       }),
     ).rejects.toThrow('Not owned');
     expect(fence).toBeNull();
+  });
+
+  it('keeps the fence for an ownership refusal after a saved attempt', async () => {
+    const op = await operation({ confirmedOccupancy: occupancy([]) });
+    await expect(
+      destroy(op, {
+        previouslyAttempted: true,
+        confirmedGone: async () => false,
+        destroy: async () => {
+          throw new ConflictError('Not owned');
+        },
+      }),
+    ).rejects.toThrow('Not owned');
+    expect(fence).toBe(op.id);
   });
 
   it('renews the same fence on retry and completes a confirmed-gone retry without contacting the deleted host', async () => {

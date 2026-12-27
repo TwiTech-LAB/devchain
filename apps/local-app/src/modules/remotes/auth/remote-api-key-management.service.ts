@@ -83,33 +83,83 @@ export class RemoteApiKeyManagementService {
         throw new ConflictError('The VM must be online with an accepted API key.');
       }
       const { baseUrl, certificate } = requireRemoteTls(remote);
-      const key = generateHostApiKey();
+      const current = await this.keys.get(remoteId);
+      const key = await this.storePendingKey(remoteId, current);
       const response = await this.request(
         `${baseUrl}/api/host/api-key`,
         {
           method: 'POST',
-          headers: { ...(await this.keys.headers(remoteId)), 'content-type': 'application/json' },
+          headers: { ...remoteAuthorization(current), 'content-type': 'application/json' },
           body: JSON.stringify({ sha256: hashHostApiKey(key) }),
         },
         certificate,
-      );
-      await response.body?.cancel();
-      if (response.status !== 204) {
-        if (response.status === 401) this.health.rejectApiKey(remoteId);
-        throw new AppError('The VM could not reset its API key.', 'HOST_API_KEY_RESET_FAILED', 502);
+      ).catch(() => null);
+      if (response === null) {
+        // The VM writes the new hash before it answers, so a lost answer says nothing.
+        await this.assertNewKeyApplied(baseUrl, certificate, key, current);
+      } else {
+        await response.body?.cancel();
+        if (response.status !== 204) {
+          if (response.status === 401) this.health.rejectApiKey(remoteId);
+          throw new AppError(
+            'The VM could not reset its API key.',
+            'HOST_API_KEY_RESET_FAILED',
+            502,
+          );
+        }
       }
       try {
         await this.keys.save(remoteId, key);
       } catch {
         this.health.rejectApiKey(remoteId);
         throw new AppError(
-          'The VM changed its key, but this PC could not save it. Run devchain host api-key reset on the VM, then use Enter API key.',
+          'The VM has the new key, but DevChain could not store it. DevChain tries again at the next health checks.',
           'HOST_API_KEY_SAVE_FAILED',
           500,
         );
       }
       await this.health.refresh(remoteId);
     });
+  }
+
+  /**
+   * The key to send, on disk before the VM can apply it. A pending key is used again, so that a
+   * late request and this one carry the same hash.
+   */
+  private async storePendingKey(remoteId: string, current: string | null): Promise<string> {
+    try {
+      const pending = await this.keys.getPending(remoteId);
+      const key = pending !== null && pending !== current ? pending : generateHostApiKey();
+      await this.keys.savePending(remoteId, key);
+      return key;
+    } catch {
+      throw new AppError(
+        'Could not store the new VM API key, so DevChain did not change the key of the VM.',
+        'HOST_API_KEY_SAVE_FAILED',
+        500,
+      );
+    }
+  }
+
+  private async assertNewKeyApplied(
+    baseUrl: string,
+    certificate: string,
+    key: string,
+    current: string | null,
+  ): Promise<void> {
+    const accepts = (candidate: string) =>
+      this.verify(baseUrl, certificate, candidate).then(
+        () => true,
+        () => false,
+      );
+    if (await accepts(key)) return;
+    throw new AppError(
+      current !== null && (await accepts(current))
+        ? 'The VM did not answer in time. It still uses the old key. If it applies the new key later, DevChain switches to it.'
+        : 'The VM did not answer. It can have the new key. DevChain checks this at the next health checks.',
+      'HOST_API_KEY_REQUEST_FAILED',
+      502,
+    );
   }
 
   /** Runs one API key change per remote at a time. */

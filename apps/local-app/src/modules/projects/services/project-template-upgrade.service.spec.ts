@@ -57,7 +57,6 @@ describe('ProjectTemplateUpgradeService', () => {
     } as unknown as jest.Mocked<SettingsService>;
 
     mockProjectsService = {
-      hasTracks: jest.fn().mockReturnValue(false),
       exportProject: jest.fn(),
       captureSnapshotEpicAssignments: jest.fn().mockResolvedValue(new Map()),
       importProject: jest.fn().mockResolvedValue(createMockImportResult()),
@@ -282,19 +281,6 @@ describe('ProjectTemplateUpgradeService', () => {
   });
 
   describe('upgradeProject', () => {
-    it('refuses before reading the upgrade target or creating a backup when tracks exist', async () => {
-      mockProjectsService.hasTracks.mockReturnValue(true);
-      await expect(
-        service.upgradeProject({
-          vaultAccess: 'apply',
-          projectId: 'project-123',
-          targetVersion: '2.0.0',
-        }),
-      ).resolves.toMatchObject({ success: false, code: 'TRACKS_EXIST', mutationStarted: false });
-      expect(mockSettingsService.getProjectTemplateMetadata).not.toHaveBeenCalled();
-      expect(mockProjectsService.exportProject).not.toHaveBeenCalled();
-      expect(mockProjectsService.importProject).not.toHaveBeenCalled();
-    });
     it('returns non-mutating failure results for validation before backup creation', async () => {
       const metadata = {
         templateSlug: 'test-template',

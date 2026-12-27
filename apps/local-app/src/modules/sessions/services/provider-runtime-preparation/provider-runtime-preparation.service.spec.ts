@@ -28,6 +28,8 @@ import { ClaudeAdapter } from '../../../providers/adapters/claude.adapter';
 import { DevinAdapter } from '../../../providers/adapters/devin.adapter';
 import { McpRegistrationPort } from '../../../providers/services/mcp-registration/mcp-registration.port';
 import { CopilotAdapter } from '../../../providers/adapters/copilot.adapter';
+import { PROVIDER_CLI_INSTALL_ROOT } from '../../../providers/services/provider-cli-install-state.service';
+import { questionPluginPath } from './opencode-question-plugin';
 import { OpencodeAdapter } from '../../../providers/adapters/opencode.adapter';
 import type { ProviderAdapter } from '../../../providers/adapters/provider-adapter.interface';
 import { ProviderCliVersionProbe } from '../../../providers/services/provider-cli-version-probe.service';
@@ -52,6 +54,7 @@ import {
   type ProcessExecutorOptions,
 } from '../../../terminal/services/process-executor/process-executor.port';
 import { killFixturePid } from '../../../../../test/helpers/fixture-pid';
+import { LaunchedProviderCliStore } from '../../../runtime-context-capture/launched-provider-cli.store';
 import { ProviderRuntimePreparationService } from './provider-runtime-preparation.service';
 import type {
   NewProviderRuntimePlanInput,
@@ -313,7 +316,7 @@ describe('ProviderRuntimePreparationService', () => {
       };
       policy.resolveAll.mockResolvedValue([{ pluginId: 'plugin-a', enabled: true }]);
 
-      await service.createPlan(
+      const plan = await service.createPlan(
         makeNewInput(adapter, {
           provider: { ...provider, name: 'claude' },
           agentModelOverride: 'agent-model',
@@ -327,6 +330,8 @@ describe('ProviderRuntimePreparationService', () => {
         }),
       );
 
+      expect(plan.configuredModel).toBe('agent-model');
+      expect(plan.configuredEffort).toBe('agent-effort');
       expect(storage.getProviderEnvForProject).not.toHaveBeenCalled();
       expect(policy.resolveAll).toHaveBeenCalledWith('project-1', 'provider-1');
       expect(buildHookEnv).toHaveBeenCalledWith({
@@ -521,6 +526,7 @@ describe('ProviderRuntimePreparationService', () => {
         };
         const probedModule = await compileModule([
           { provide: ProviderCliVersionProbe, useValue: probe },
+          { provide: PROVIDER_CLI_INSTALL_ROOT, useValue: join(tempRoot, 'provider-clis') },
         ]);
         probedService = probedModule.get(ProviderRuntimePreparationService);
       });
@@ -548,7 +554,13 @@ describe('ProviderRuntimePreparationService', () => {
         );
         expect(probe.probe).not.toHaveBeenCalled();
         expect(config.argv).toEqual(['--session', 'ses_abc', '--standalone']);
-        expect(JSON.parse(config.env!.OPENCODE_CONFIG_CONTENT)).toEqual({ model: 'a/b' });
+        expect(JSON.parse(config.env!.OPENCODE_CONFIG_CONTENT)).toEqual({
+          model: 'a/b',
+          plugins: [questionPluginPath(tempRoot)],
+        });
+        expect(readFileSync(join(questionPluginPath(tempRoot), 'index.js'), 'utf8')).toContain(
+          'form.created',
+        );
       });
 
       it.each([
@@ -591,6 +603,7 @@ describe('ProviderRuntimePreparationService', () => {
         try {
           expect(probe.probeInContext).toHaveBeenCalledTimes(probeCount);
           expect(prepared.config.argv.includes('--standalone')).toBe(standalone);
+          expect(existsSync(questionPluginPath(tempRoot))).toBe(standalone);
         } finally {
           await prepared.rollback();
         }
@@ -602,7 +615,9 @@ describe('ProviderRuntimePreparationService', () => {
         const adapter = {
           providerName: opencode.providerName,
           requiresCliVersion: opencode.requiresCliVersion,
+          supportsQuestionPlugin: opencode.supportsQuestionPlugin,
           buildLaunchArgs: opencode.buildLaunchArgs.bind(opencode),
+          buildForkResumeArgs: opencode.buildForkResumeArgs.bind(opencode),
           applyEffort: opencode.applyEffort.bind(opencode),
           defaultEffortValues: opencode.defaultEffortValues,
           hooksEnabled: true,
@@ -658,9 +673,95 @@ describe('ProviderRuntimePreparationService', () => {
         });
         expect(JSON.parse(config.env!.OPENCODE_CONFIG_CONTENT)).toEqual({
           model: 'openai/o3',
+          plugins: [questionPluginPath(tempRoot)],
           provider: { openai: { models: { o3: { options: { reasoningEffort: 'high' } } } } },
         });
       });
+
+      // Runtime composition owns the order of profile, model, plugins and track MCP merges.
+      it.each([true, false])(
+        'keeps plugins and MCP entries on an OpenCode track (user config: %s)',
+        async (hasUserConfig) => {
+          const input = {
+            ...opencodeRestoreInput(),
+            forkTrackId: 'track-1',
+            configModel: null,
+            configEnv: hasUserConfig
+              ? {
+                  OPENCODE_CONFIG_CONTENT: JSON.stringify({
+                    plugins: ['mine'],
+                    mcp: { mine: { enabled: false } },
+                  }),
+                }
+              : null,
+          };
+          const { config } = await probedService.materialize(await probedService.createPlan(input));
+          expect(JSON.parse(config.env!.OPENCODE_CONFIG_CONTENT)).toEqual({
+            plugins: [...(hasUserConfig ? ['mine'] : []), questionPluginPath(tempRoot)],
+            mcp: {
+              ...(hasUserConfig && { mine: { enabled: false } }),
+              devchain: expect.objectContaining({
+                url: expect.stringMatching(/mcp\/track\/track-1$/),
+              }),
+            },
+          });
+        },
+      );
+
+      // The materializer must keep the original command intact on each optional failure.
+      it.each([
+        '',
+        '{bad',
+        '[]',
+        JSON.stringify({ large: 'x'.repeat(32700) }),
+        '{"plugins":"not an array"}',
+      ])(
+        'keeps user configuration when an OpenCode plugin cannot be merged (case %#)',
+        async (value) => {
+          const input = makeNewInput(new OpencodeAdapter(), {
+            provider: opencodeProvider,
+            providerBinPath: '/bin/opencode',
+            configEnv: { OPENCODE_CONFIG_CONTENT: value },
+          });
+          mockLogger.warn.mockClear();
+          const { config } = await probedService.materialize(await probedService.createPlan(input));
+          expect(config.env!.OPENCODE_CONFIG_CONTENT).toBe(value);
+          expect(config.defaultOpencodeConfig).toBeUndefined();
+          expect(mockLogger.warn).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it('preserves a model when the plugin directory cannot be created', async () => {
+        const plan = await probedService.createPlan(opencodeRestoreInput());
+        writeFileSync(questionPluginPath(tempRoot), 'blocked');
+        mockLogger.warn.mockClear();
+        const { config } = await probedService.materialize(plan);
+        expect(config.env!.OPENCODE_CONFIG_CONTENT).toBe('{"model":"a/b"}');
+        expect(mockLogger.warn).toHaveBeenCalledTimes(1);
+      });
+
+      // Only a shell running the materialized script can verify the pane's inherited config.
+      it.each([undefined, '{"plugins":["mine"]}', ''])(
+        'defaults the OpenCode 2 overlay only for an unset pane (case %#)',
+        async (value) => {
+          const binary = join(tempRoot, 'opencode');
+          writeFileSync(binary, '#!/bin/sh\nprintf %s "$OPENCODE_CONFIG_CONTENT"\n', {
+            mode: 0o700,
+          });
+          const input = makeNewInput(new OpencodeAdapter(), {
+            provider: opencodeProvider,
+            providerBinPath: binary,
+          });
+          const { typedArgs } = await probedService.materialize(
+            await probedService.createPlan(input),
+          );
+          const actual = execFileSync(typedArgs[0], typedArgs.slice(1), {
+            encoding: 'utf8',
+            env: { PATH: process.env.PATH, OPENCODE_CONFIG_CONTENT: value },
+          });
+          expect(actual).toBe(value ?? JSON.stringify({ plugins: [questionPluginPath(tempRoot)] }));
+        },
+      );
 
       it('rejects an unsupported version before materialization', async () => {
         probe.probeInContext.mockResolvedValue('opencode v3.0.0');
@@ -1035,6 +1136,51 @@ describe('ProviderRuntimePreparationService', () => {
       rmSync(second.typedArgs[1]);
       await expect(second.rollback()).resolves.toBeUndefined();
       expect(capture.clear).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      {
+        name: 'a configured path',
+        input: {
+          providerBinPath: '/usr/bin/other',
+          providerEnv: { CLAUDE_CONFIG_DIR: '/provider', FROM_PROVIDER: 'yes' },
+          configEnv: { CLAUDE_CONFIG_DIR: '/config' },
+        },
+        cli: {
+          binPath: '/usr/bin/other',
+          env: { CLAUDE_CONFIG_DIR: '/config', FROM_PROVIDER: 'yes', PATH: process.env.PATH },
+        },
+      },
+      {
+        name: 'a bare name that was found in the pane',
+        input: {
+          provider: { ...provider, binPath: '/pane/bin/other' },
+          providerBinPath: 'other',
+          panePath: '/pane/bin',
+        },
+        cli: { binPath: '/pane/bin/other', env: { PATH: '/pane/bin' } },
+      },
+    ])('keeps the binary and environment of $name until rollback', async ({ input, cli }) => {
+      const store = new LaunchedProviderCliStore();
+      const recording = await compileModule([
+        { provide: LaunchedProviderCliStore, useValue: store },
+      ]);
+      try {
+        const preparation = recording.get(ProviderRuntimePreparationService);
+        const inputs = [
+          makeNewInput(makeAdapter(), { ...input, sessionId: 'launched' }),
+          makeRestoreInput(makeAdapter(), { ...input, sessionId: 'restored' }),
+        ];
+        for (const planInput of inputs) {
+          const plan = await preparation.createPlan(planInput);
+          const prepared = await preparation.materialize(plan);
+          expect(store.get(planInput.sessionId)).toMatchObject(cli);
+          await prepared.rollback();
+          expect(store.get(planInput.sessionId)).toBeUndefined();
+        }
+      } finally {
+        await recording.close();
+      }
     });
 
     it('restores the exact prior capture snapshot on restore rollback', async () => {

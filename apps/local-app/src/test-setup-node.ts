@@ -2,6 +2,10 @@
  * Lightweight test setup for backend (node environment) tests.
  * Does NOT import @testing-library/jest-dom to reduce memory overhead.
  */
+import { randomUUID } from 'node:crypto';
+import { rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Logger } from '@nestjs/common';
 import { resetEnvConfig } from './common/config/env.config';
 
@@ -15,6 +19,11 @@ afterEach(() => {
   loggerErrorSpy.mockRestore();
 });
 
+// An app that opens a database also migrates it. A folder of its own for each spec file keeps
+// test apps off this machine's live database. Only an app that uses the folder creates it.
+const testDataFolder = join(tmpdir(), `devchain-test-${randomUUID()}`);
+afterAll(() => rmSync(testDataFolder, { recursive: true, force: true }));
+
 // On a claimed VM the real claim file would make every test app a host, and a host
 // installs provider CLIs into the test's data folder. Checks off also keeps test apps
 // off the npm registry, including tests that write their own claim file. Blank TLS
@@ -22,6 +31,7 @@ afterEach(() => {
 // Startup skill sync off keeps test apps off GitHub and out of this machine's temp folder.
 // Vault keystore off keeps test apps out of this machine's OS credential store.
 const BACKEND_TEST_ENV = {
+  DB_PATH: testDataFolder,
   DEVCHAIN_HOST_ETC_DIR: '/nonexistent/devchain-host',
   PROVIDER_CLI_CHECKS_ENABLED: 'false',
   SKILLS_STARTUP_SYNC_ENABLED: 'false',

@@ -26,6 +26,8 @@ export type ExpectedSessionDestroyPolicy =
 export interface CreateSessionOptions {
   readonly cwd: string;
   readonly env?: Readonly<Record<string, string>>;
+  /** The pane keeps at least this many lines. A larger tmux value of the user stays in use. */
+  readonly historyLimit?: number;
 }
 
 export interface CaptureResult {
@@ -34,14 +36,39 @@ export interface CaptureResult {
   readonly error?: string;
 }
 
+export interface WindowSize {
+  readonly cols: number;
+  readonly rows: number;
+}
+
 export interface CursorPosition {
   readonly x: number;
   readonly y: number;
 }
 
-export interface HealthResult {
-  readonly alive: boolean;
+/** The output that tmux counted for one attached client. */
+export interface ClientOutput {
+  /** Bytes that tmux queued for this client. */
+  readonly written: number;
+  /** Bytes that tmux dropped because the client read too slowly. */
+  readonly discarded: number;
 }
+
+/** By process ID. Empty when tmux does not know these counters. */
+export type ClientOutputs = ReadonlyMap<number, ClientOutput>;
+
+/** tmux reads all parts in one step, so no pane output comes between them. */
+export interface ScreenCapture {
+  readonly output: string;
+  readonly cursor: CursorPosition;
+  readonly clients: ClientOutputs;
+}
+
+/**
+ * Only `gone` proves that tmux lost the session. `unknown` means that tmux gave no clear answer:
+ * never retire a session, stop its row or remove its launch files on it.
+ */
+export type SessionPresence = 'alive' | 'gone' | 'unknown';
 
 export interface WaitForOutputOptions {
   readonly pollIntervalMs?: number;
@@ -55,6 +82,20 @@ export interface DeliveryOptions {
   readonly requireForegroundProgram?: boolean;
   /** Set only by internal human input paths. Guests also bypass the foreground check. */
   readonly humanPrompt?: boolean;
+  /** The reply of a person to the open question of the provider. It never waits. */
+  readonly directReply?: boolean;
+  /** Refuse at once after a guarded key. The caller gives the text to a queue that can wait. */
+  readonly refuseDuringHold?: boolean;
+  /**
+   * A message of a person: refuse while the provider waits for an answer. It never waits, and it is
+   * never an answer.
+   */
+  readonly refuseOpenPrompt?: boolean;
+  /**
+   * Refuse after a guarded key or a stopped delivery, but only when the screen clearly shows text or
+   * a menu in the prompt.
+   */
+  readonly refuseVisibleInput?: boolean;
   /** Opts a protected send into one pre-input recovery. The check must never release a draft. */
   readonly protectedDelivery?: {
     readonly signal: AbortSignal;

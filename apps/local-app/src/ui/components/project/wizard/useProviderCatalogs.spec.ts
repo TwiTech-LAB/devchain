@@ -18,6 +18,7 @@ const OPENCODE_CATALOGS: ProviderCatalogs = {
   ]),
   templateModels: new Map(),
   templateEfforts: new Map(),
+  modelListFailed: false,
 };
 
 const AGENT = { name: 'Coder' } as TemplateAgent;
@@ -119,7 +120,7 @@ describe('useProviderCatalogs backend', () => {
     { backend: 'remote-1', prefix: '/r/remote-1' },
   ])('reads both catalogs from $backend', async ({ backend, prefix }) => {
     const catalogs: Record<string, unknown> = {
-      [`${prefix}/api/providers/oc-id/models`]: [`${backend}-only/model`],
+      [`${prefix}/api/providers/oc-id/models`]: [{ id: 'm1', name: `${backend}-only/model` }],
       [`${prefix}/api/providers/oc-id/efforts`]: {
         efforts: [{ name: 'high' }],
         supportsEffort: true,
@@ -153,6 +154,29 @@ describe('useProviderCatalogs backend', () => {
     client.clear();
   });
 
+  it('reports a failed model list read and still offers the other models', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => ({
+      ok: !String(input).endsWith('/models'),
+      status: 500,
+      json: async () => ({ efforts: [], supportsEffort: false, requiresModelForEffort: false }),
+    })) as unknown as typeof fetch;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children);
+
+    const { result } = renderHook(() => useProviderCatalogs(preview, 'home'), { wrapper });
+
+    await waitFor(() => expect(result.current.modelListFailed).toBe(true));
+    const choices = agentModelChoices(
+      result.current,
+      { ...AGENT, modelOverride: 'template/model' },
+      row({ modelOverride: 'current/model' }),
+      config({ model: 'default/model' }),
+    );
+    expect(choices.modelOptions).toEqual(['default/model', 'template/model', 'current/model']);
+    client.clear();
+  });
+
   // The Projects page renders the wizard under `HomeQueryScope` (the home client). The VM's
   // Providers page renders under `BackendBoundary`, which gives the VM its own client. A catalog
   // edit there invalidates only that client.
@@ -161,7 +185,7 @@ describe('useProviderCatalogs backend', () => {
     let efforts = [{ name: 'high' }];
     const fetchMock = jest.fn(async (input: RequestInfo | URL) => {
       const body = String(input).endsWith('/models')
-        ? models
+        ? models.map((name) => ({ id: name, name }))
         : { efforts, supportsEffort: true, requiresModelForEffort: true };
       return { ok: true, status: 200, json: async () => body };
     });

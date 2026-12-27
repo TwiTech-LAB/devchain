@@ -153,10 +153,18 @@ export class InstallHostOperation implements RemoteOperationDefinition {
   async rollback(operation: RemoteOperation): Promise<void> {
     const details = operation.details as unknown as InstallHostDetails;
     if (details.installStopRequired) {
+      if (!this.hasCredentials(operation.id))
+        throw new RemoteOperationStepRefusedError(
+          'SSH_CREDENTIALS_REQUIRED',
+          'The installer can still run on the VM. Enter the SSH credentials in Activity to stop it and cancel. If the VM is gone, remove it from the list.',
+        );
       const credentials = this.requireCredentials(operation.id);
       await this.ssh.withSession(
         { host: details.address, credentials, expectedFingerprint: requireFingerprint(details) },
-        (session) => this.stopInstall(session, credentials, details, operation.id),
+        async (session) => {
+          await this.probeSudo(session, credentials);
+          await this.stopInstall(session, credentials, details, operation.id);
+        },
       );
     }
     if (details.mode === 'join' && details.joinRequestId && details.joinInstallStarted) {
@@ -164,6 +172,7 @@ export class InstallHostOperation implements RemoteOperationDefinition {
       await this.ssh.withSession(
         { host: details.address, credentials, expectedFingerprint: requireFingerprint(details) },
         async (session) => {
+          await this.probeSudo(session, credentials);
           const ownClaim = await session.exec(
             privilegedCommand(
               credentials,
@@ -317,7 +326,7 @@ export class InstallHostOperation implements RemoteOperationDefinition {
   private async probeSudo(
     session: SshSession,
     credentials: SshCredentials,
-    signal: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (credentials.user === 'root') return;
     // LC_ALL=C keeps sudo's messages in English, so SUDO_PASSWORD_FAILURE matches on any VM locale.
@@ -364,6 +373,7 @@ export class InstallHostOperation implements RemoteOperationDefinition {
       },
       async (session) => {
         try {
+          await this.probeSudo(session, credentials, signal);
           const status = await this.installStatus(
             session,
             credentials,
@@ -371,15 +381,19 @@ export class InstallHostOperation implements RemoteOperationDefinition {
             signal,
             operation.id,
           );
+          if (status === 'active') await markInstaller(progress, true);
           if (status === 'absent') {
             const path = await session.uploadTemp(block, { deadlineAt: deadline, signal });
             signal.throwIfAborted();
+            // Saved first: once the command is sent, only this marker makes Cancel stop the unit.
+            await markInstaller(progress, true);
             const start = await session.exec(
               privilegedCommand(credentials, detachedInstallCommand(path, operation.id)),
               sudoInput(credentials),
               { deadlineAt: deadline, timeoutMs: 5_000 },
             );
             if (start.code !== 0) {
+              await markInstaller(progress, false);
               throw new RemoteOperationStepRefusedError(
                 'HOST_INSTALL_START_FAILED',
                 tail(start.stderr || start.stdout, 2_000) ||
@@ -417,6 +431,7 @@ export class InstallHostOperation implements RemoteOperationDefinition {
       { host: details.address, credentials, expectedFingerprint: requireFingerprint(details) },
       async (session) => {
         try {
+          await this.probeSudo(session, credentials, signal);
           if (stepStarted(operation, 'claim_claim')) {
             const claimFile = joinedInstancePaths(details.userName).claim;
             for (;;) {
@@ -495,21 +510,25 @@ export class InstallHostOperation implements RemoteOperationDefinition {
             signal,
             operation.id,
           );
+          if (status === 'active') await markInstaller(progress, true);
           if (status === 'absent') {
             const file = await session.uploadTemp(await this.renderBlock(details, false), {
               signal,
               deadlineAt: deadline,
             });
+            await markInstaller(progress, true);
             const result = await session.exec(
               privilegedCommand(credentials, detachedInstallCommand(file, operation.id)),
               sudoInput(credentials),
               { deadlineAt: deadline, timeoutMs: 5_000 },
             );
-            if (result.code !== 0)
+            if (result.code !== 0) {
+              await markInstaller(progress, false);
               throw new RemoteOperationStepRefusedError(
                 'HOST_JOIN_START_FAILED',
                 'Could not start the detached VM join.',
               );
+            }
           }
           await this.waitForInstall(
             session,
@@ -616,7 +635,7 @@ export class InstallHostOperation implements RemoteOperationDefinition {
     const cleanup = `test ! -f ${shellQuote(own.claim)} && test ! -f ${shellQuote(own.join)} || exit 3; rm -rf ${shellQuote(own.prefix)}`;
     const command =
       mode === '--cancel-join'
-        ? `if test -x ${shellQuote(helper)}; then ${shellQuote(helper)} ${mode} <${shellQuote(file)} || exit $?; else printf '{"cancelled":true}\\n'; fi; flock --exclusive /etc/devchain-host/registry.lock sh -c ${shellQuote(cleanup)}`
+        ? `if test -x ${shellQuote(helper)} && test -f ${shellQuote(own.join)}; then ${shellQuote(helper)} ${mode} <${shellQuote(file)} || exit $?; else printf '{"cancelled":true}\\n'; fi; flock --exclusive /etc/devchain-host/registry.lock sh -c ${shellQuote(cleanup)}`
         : `${shellQuote(helper)} ${mode} <${shellQuote(file)}`;
     try {
       return await session.exec(
@@ -707,6 +726,7 @@ export class InstallHostOperation implements RemoteOperationDefinition {
       signal.throwIfAborted();
       const exitCode = /^\d+$/.test(exitText.trim()) ? Number(exitText.trim()) : null;
       if (exitCode !== null) {
+        await markInstaller(progress, false);
         if (exitCode !== 0) {
           await session.exec(
             privilegedCommand(credentials, `rm -f ${shellQuote(job.exit)}`),
@@ -846,6 +866,14 @@ export class InstallHostOperation implements RemoteOperationDefinition {
       checkOnly,
     });
   }
+}
+
+/** `installStopRequired` says that the detached installer may still run on the VM. */
+function markInstaller(
+  progress: RemoteOperationStepRun['progress'],
+  running: boolean,
+): Promise<void> {
+  return progress({ installStopRequired: running }, { durable: true });
 }
 
 const ACCOUNT_HOME_MISMATCH_EXIT = 10;

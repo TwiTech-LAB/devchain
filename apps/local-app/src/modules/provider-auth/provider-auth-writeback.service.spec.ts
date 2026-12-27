@@ -59,7 +59,7 @@ describe('ProviderAuthWritebackService', () => {
       listRemoteOperations: jest.fn().mockResolvedValue([]),
     };
     vault = {
-      writeBackFamilies: jest.fn().mockResolvedValue([]),
+      writeBackFamilies: jest.fn().mockResolvedValue({ unsavedLogins: [], keptLogins: [] }),
       familiesOfRemote: jest
         .fn()
         .mockResolvedValue([{ provider: 'codex', entryId: 'e1', lastWritebackAt: '2026-01-01' }]),
@@ -225,7 +225,12 @@ describe('ProviderAuthWritebackService', () => {
       pulled: true,
       families: [{ provider: 'codex', entryId: 'e1' }],
     });
-    expect(vault.writeBackFamilies).toHaveBeenCalledWith('remote-1', expect.anything());
+    expect(vault.writeBackFamilies).toHaveBeenCalledWith(
+      'remote-1',
+      expect.anything(),
+      expect.any(String),
+      undefined,
+    );
   });
   it('drains an in-flight poll and blocks further pulls until resumed', async () => {
     let finish!: () => void;
@@ -298,8 +303,9 @@ describe('ProviderAuthWritebackService', () => {
     expect(
       vault.writeBackFamilies.mock.calls.map(([, reports]) => reports[0].files[0].mtime),
     ).toEqual([1000, 2000]);
+    // The manual pull asks for every file, not only for those newer than the poll's.
     expect(fetchMock).toHaveBeenLastCalledWith(
-      'https://127.0.0.1:9/api/host/provider-auth/families?since=1000',
+      'https://127.0.0.1:9/api/host/provider-auth/families?since=0',
       expect.anything(),
     );
   });

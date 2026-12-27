@@ -1,7 +1,14 @@
+import type { UsageHandoff } from '../write-gate/project-write-gate';
+import type { StopCapture } from '../../session-usage/session-usage-coordinator';
+import { createLogger } from '../../../common/logging/logger';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
+import type { ProjectChangeInput } from '../../project-changes/project-change-entry';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
+import { recordProjectChange } from '../db/record-project-change';
 import { TransactionRunner } from '../db/transaction-runner';
 import type {
+  DiscoveredTranscriptInput,
   SessionTranscriptMetadata,
   SessionTranscriptRow,
   TranscriptBindInput,
@@ -9,7 +16,13 @@ import type {
   TranscriptBackfillInput,
   TranscriptBackfillOutcome,
 } from './session-transcript.types';
-import { Inject, Injectable } from '@nestjs/common';
+import {
+  SessionRunLifecycle,
+  type LaunchUsage,
+  type ReplacedBinding,
+  type UsageBindInput,
+} from './session-run-lifecycle';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import type Database from 'better-sqlite3';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { DB_CONNECTION } from '../db/db.provider';
@@ -17,6 +30,8 @@ import { getRawSqliteClient } from '../db/sqlite-raw';
 import type { Agent } from '../models/domain.models';
 import type { SessionDto } from '../../sessions/dtos/sessions.dto';
 import type { ActiveSessionInfo } from '../../session-terminal-runtime/dtos/active-session-info.dto';
+
+const logger = createLogger('SessionRowStore');
 
 interface SessionRow {
   id: string;
@@ -67,6 +82,12 @@ interface ActiveSessionRow {
   provider_name_at_launch: string | null;
 }
 
+export interface RunningTerminalSession {
+  sessionId: string;
+  agentId: string | null;
+  providerNameAtLaunch: string | null;
+}
+
 export interface AgentReportOwner {
   projectId: string;
   trackId: string | null;
@@ -76,6 +97,38 @@ export interface AgentReportOwner {
   parentSessionId: string | null;
   providerSessionId: string | null;
   transcriptPath: string | null;
+}
+
+export interface SessionProjectScope {
+  sessionId: string;
+  agentId: string | null;
+  projectId: string;
+  trackId: string | null;
+}
+
+type EndReason = Extract<ProjectChangeInput, { kind: 'session'; code: 'ended' }>['reason'];
+/** Why a lost terminal ended its run: a live check found it, or a later recovery did. */
+export type TerminalLossReason = Extract<EndReason, 'crashed' | 'retired'>;
+
+interface ScopedChange {
+  projectId: string;
+  change: ProjectChangeInput;
+}
+
+function sessionChange(
+  { projectId, trackId, agentId, sessionId }: SessionProjectScope,
+  step: { code: 'starting' | 'started' | 'restored' } | { code: 'ended'; reason: EndReason },
+): ScopedChange {
+  return {
+    projectId,
+    change: {
+      kind: 'session',
+      ...step,
+      ref: sessionId,
+      trackId,
+      ...(agentId !== null && { related: { agentId } }),
+    },
+  };
 }
 
 export interface RunningSessionIdentity {
@@ -349,7 +402,11 @@ export class SessionRowStore {
   private readonly txRunner: TransactionRunner;
   private reportOwnerQuery?: Database.Statement<[string], AgentReportOwner>;
 
-  constructor(@Inject(DB_CONNECTION) db: BetterSQLite3Database) {
+  constructor(
+    @Inject(DB_CONNECTION) db: BetterSQLite3Database,
+    @Optional() readonly usage?: SessionRunLifecycle,
+    @Optional() private readonly journal: ProjectChangeJournal = new ProjectChangeJournal(),
+  ) {
     this.sqlite = getRawSqliteClient(db);
     this.txRunner = new TransactionRunner(this.sqlite);
   }
@@ -540,6 +597,18 @@ export class SessionRowStore {
     return row ? this.toSessionSummary(row) : null;
   }
 
+  getRunningTerminalSession(tmuxSessionName: string): RunningTerminalSession | null {
+    return (
+      this.sqlite
+        .prepare<[string], RunningTerminalSession>(
+          `SELECT id AS sessionId, agent_id AS agentId,
+                  provider_name_at_launch AS providerNameAtLaunch
+           FROM sessions WHERE status = 'running' AND tmux_session_id = ?`,
+        )
+        .get(tmuxSessionName) ?? null
+    );
+  }
+
   getActiveSessionsForProject(projectId: string): SessionDto[] {
     const rows = this.sqlite
       .prepare(
@@ -593,12 +662,7 @@ export class SessionRowStore {
     return this.reportOwnerQuery.get(sessionId) ?? null;
   }
 
-  getSessionProjectScope(sessionId: string): {
-    sessionId: string;
-    agentId: string | null;
-    projectId: string;
-    trackId: string | null;
-  } | null {
+  getSessionProjectScope(sessionId: string): SessionProjectScope | null {
     const row = this.sqlite
       .prepare(
         `
@@ -701,16 +765,88 @@ export class SessionRowStore {
     };
   }
 
-  stopSession(sessionId: string, stoppedAt: string, sizeBytes: number | null): void {
-    this.sqlite
-      .prepare(
-        `
+  /** Appends the claim of a run that this transaction just set to `running`. */
+  private recordClaim(sessionId: string): void {
+    const scope = this.getSessionProjectScope(sessionId);
+    if (scope) this.recordOnCommit(sessionChange(scope, { code: 'starting' }));
+  }
+
+  private recordOnCommit({ projectId, change }: ScopedChange): void {
+    recordProjectChange(this.txRunner, this.journal, projectId, change, this.sqlite);
+  }
+
+  /**
+   * Call it before the write that ends the run, because that write can change the owner. Null when
+   * no run ends: the row is not running or no longer exists.
+   */
+  private endOfRun(sessionId: string, reason: EndReason): ScopedChange | null {
+    if (!this.isRunning(sessionId)) return null;
+    const scope = this.getSessionProjectScope(sessionId);
+    return scope && sessionChange(scope, { code: 'ended', reason });
+  }
+
+  private isRunning(sessionId: string): boolean {
+    return (
+      this.sqlite
+        .prepare("SELECT 1 FROM sessions WHERE id = ? AND status = 'running'")
+        .get(sessionId) !== undefined
+    );
+  }
+
+  /** Commits the write, alone or with the transaction of the caller, then appends its change. */
+  private writeAndRecord(write: () => ScopedChange | null): void {
+    if (this.sqlite.inTransaction) {
+      const ended = write();
+      if (ended) this.recordOnCommit(ended);
+      return;
+    }
+    const ended = this.txRunner.runImmediate(write);
+    if (ended) this.journal.append(ended.projectId, ended.change);
+  }
+
+  /** Appends a completed start or restore, unless its run ended before the pipeline finished. */
+  recordStarted(sessionId: string, code: 'started' | 'restored'): void {
+    const scope = this.isRunning(sessionId) ? this.getSessionProjectScope(sessionId) : null;
+    if (!scope) return;
+    const { projectId, change } = sessionChange(scope, { code });
+    this.journal.append(projectId, change);
+  }
+
+  /** Appends a launch that failed before it claimed a row, so the entry refers to the agent. */
+  recordUnclaimedLaunchFailure(agent: Pick<Agent, 'id' | 'projectId' | 'trackId'>): void {
+    if (this.usage && !this.usage.isWritable(agent.projectId)) return;
+    this.journal.append(agent.projectId, {
+      kind: 'session',
+      code: 'ended',
+      reason: 'launch_failed',
+      ref: agent.id,
+      trackId: agent.trackId ?? null,
+      related: { agentId: agent.id },
+    });
+  }
+
+  /** Leaves a row that is no longer running as it is. The usage run has its own state check. */
+  stopSession(
+    sessionId: string,
+    stoppedAt: string,
+    sizeBytes: number | null,
+    final?: StopCapture,
+    handoff?: UsageHandoff,
+  ): void {
+    this.writeAndRecord(() => {
+      const ended = this.endOfRun(sessionId, 'stopped');
+      this.sqlite
+        .prepare(
+          `
         UPDATE sessions
         SET status = ?, ended_at = ?, size_bytes = ?, updated_at = ?
-        WHERE id = ?
+        WHERE id = ? AND status = 'running'
       `,
-      )
-      .run('stopped', stoppedAt, sizeBytes, stoppedAt, sessionId);
+        )
+        .run('stopped', stoppedAt, sizeBytes, stoppedAt, sessionId);
+      this.usage?.stop(sessionId, stoppedAt, final, handoff);
+      return ended;
+    });
   }
 
   updateName(sessionId: string, name: string | null, now: string): number {
@@ -720,6 +856,7 @@ export class SessionRowStore {
   }
 
   deleteRecord(sessionId: string): boolean {
+    this.usage?.sealRecord(sessionId);
     this.sqlite
       .prepare('DELETE FROM chat_thread_session_invites WHERE session_id = ?')
       .run(sessionId);
@@ -727,15 +864,17 @@ export class SessionRowStore {
     return result.changes > 0;
   }
 
-  insertSession(input: {
-    sessionId: string;
-    epicId: string | null;
-    agentId: string;
-    tmuxSessionName: string;
-    providerName: string;
-    now: string;
-    admit: () => void;
-  }): Promise<void> {
+  insertSession(
+    input: LaunchUsage & {
+      sessionId: string;
+      epicId: string | null;
+      agentId: string;
+      tmuxSessionName: string;
+      providerName: string;
+      now: string;
+      admit: () => void;
+    },
+  ): Promise<void> {
     return this.txRunner.runImmediateQueued(() => {
       input.admit();
       this.sqlite
@@ -754,6 +893,8 @@ export class SessionRowStore {
           input.now,
           input.now,
         );
+      this.usage?.open(input.sessionId, 'launch', input.now, input);
+      this.recordClaim(input.sessionId);
     });
   }
 
@@ -793,11 +934,15 @@ export class SessionRowStore {
           input.now,
           input.parentSessionId,
         );
+      this.usage?.open(input.sessionId, 'fork', input.now);
+      this.recordClaim(input.sessionId);
       return { outcome: 'inserted' };
     });
   }
 
-  async bindForkTranscript(input: TranscriptBindInput & { admit: () => void }): Promise<number> {
+  async bindForkTranscript(
+    input: TranscriptBindInput & LaunchUsage & { admit: () => void },
+  ): Promise<number> {
     return this.txRunner.runImmediateQueued(() => {
       input.admit();
       return this.writeTranscriptBinding(input);
@@ -805,22 +950,24 @@ export class SessionRowStore {
   }
 
   /** The parent is only a tree link. An independent track never inherits Main's caller IDs. */
-  startTrackForkInTransaction(input: {
-    projectId: string;
-    trackId: string;
-    checkoutPath: string;
-    requestId: string;
-    sourceSessionId: string;
-    expectedAgentId: string;
-    agentId: string;
-    sessionId: string;
-    providerName: string;
-    providerSessionId: string;
-    transcriptPath: string;
-    tmuxSessionName: string;
-    now: string;
-    retry: boolean;
-  }): boolean {
+  startTrackForkInTransaction(
+    input: LaunchUsage & {
+      projectId: string;
+      trackId: string;
+      checkoutPath: string;
+      requestId: string;
+      sourceSessionId: string;
+      expectedAgentId: string;
+      agentId: string;
+      sessionId: string;
+      providerName: string;
+      providerSessionId: string;
+      transcriptPath: string;
+      tmuxSessionName: string;
+      now: string;
+      retry: boolean;
+    },
+  ): boolean {
     this.txRunner.assertActiveOwnership();
     const destination = this.sqlite
       .prepare(
@@ -842,9 +989,10 @@ export class SessionRowStore {
         input.retry ? input.sessionId : null,
       );
     if (!destination || this.getActiveSessionForAgent(input.agentId)) return false;
+    let changed: boolean;
     if (input.retry) {
       if (this.findRunningLineage(input.sessionId)) return false;
-      return (
+      changed =
         this.sqlite
           .prepare(
             `UPDATE sessions SET status = 'running', tmux_session_id = ?, ended_at = NULL, updated_at = ?
@@ -859,30 +1007,34 @@ export class SessionRowStore {
             input.providerSessionId,
             input.transcriptPath,
             input.providerName.toLowerCase(),
-          ).changes === 1
-      );
-    }
-    return (
-      this.sqlite
-        .prepare(
-          `INSERT INTO sessions (id, parent_session_id, kind, epic_id, agent_id, tmux_session_id,
+          ).changes === 1;
+    } else {
+      changed =
+        this.sqlite
+          .prepare(
+            `INSERT INTO sessions (id, parent_session_id, kind, epic_id, agent_id, tmux_session_id,
                              status, provider_name_at_launch, provider_session_id, transcript_path,
                              started_at, created_at, updated_at, inherited_session_ids)
        VALUES (?, ?, 'session', NULL, ?, ?, 'running', ?, ?, ?, ?, ?, ?, NULL)`,
-        )
-        .run(
-          input.sessionId,
-          input.sourceSessionId,
-          input.agentId,
-          input.tmuxSessionName,
-          input.providerName.toLowerCase(),
-          input.providerSessionId,
-          input.transcriptPath,
-          input.now,
-          input.now,
-          input.now,
-        ).changes === 1
-    );
+          )
+          .run(
+            input.sessionId,
+            input.sourceSessionId,
+            input.agentId,
+            input.tmuxSessionName,
+            input.providerName.toLowerCase(),
+            input.providerSessionId,
+            input.transcriptPath,
+            input.now,
+            input.now,
+            input.now,
+          ).changes === 1;
+    }
+    if (changed) {
+      this.usage?.open(input.sessionId, 'fork', input.now, input);
+      this.recordClaim(input.sessionId);
+    }
+    return changed;
   }
 
   /**
@@ -939,16 +1091,18 @@ export class SessionRowStore {
    * a running row shares an id of the session's identity set, or the session is no longer stopped
    * or failed or no longer owned by `ownerId`.
    */
-  commitRollback(input: {
-    sessionId: string;
-    ownerId: string;
-    providerSessionId: string;
-    transcriptPath: string;
-    tmuxSessionName: string;
-    now: string;
-    record: RollbackRecordCopy | null;
-    admit: () => void;
-  }): Promise<RollbackCommit> {
+  commitRollback(
+    input: LaunchUsage & {
+      sessionId: string;
+      ownerId: string;
+      providerSessionId: string;
+      transcriptPath: string;
+      tmuxSessionName: string;
+      now: string;
+      record: RollbackRecordCopy | null;
+      admit: () => void;
+    },
+  ): Promise<RollbackCommit> {
     return this.txRunner.runImmediateQueued((): RollbackCommit => {
       input.admit();
       const running = this.findRunningLineage(input.sessionId);
@@ -1005,6 +1159,10 @@ export class SessionRowStore {
           input.sessionId,
           input.ownerId,
         ).changes;
+      if (bound) {
+        this.usage?.open(input.sessionId, 'rollback', now, input);
+        this.recordClaim(input.sessionId);
+      }
       return bound > 0 ? { outcome: 'committed' } : { outcome: 'invalidState' };
     });
   }
@@ -1016,15 +1174,17 @@ export class SessionRowStore {
    * config with no overrides, only while the config still exists, belongs to the agent's profile
    * and has that provider. Writes nothing unless the claim wins.
    */
-  claimRestore(input: {
-    sessionId: string;
-    ownerId: string;
-    targetId: string;
-    tmuxSessionName: string;
-    now: string;
-    admit: () => void;
-    agentSwitch?: RestoreAgentSwitch;
-  }): Promise<RestoreClaim> {
+  claimRestore(
+    input: LaunchUsage & {
+      sessionId: string;
+      ownerId: string;
+      targetId: string;
+      tmuxSessionName: string;
+      now: string;
+      admit: () => void;
+      agentSwitch?: RestoreAgentSwitch;
+    },
+  ): Promise<RestoreClaim> {
     return this.txRunner.runImmediateQueued((): RestoreClaim => {
       input.admit();
       const running = this.findRunningLineage(input.sessionId);
@@ -1063,6 +1223,8 @@ export class SessionRowStore {
             prior: this.switchAgentConfig(input.targetId, agentSwitch.providerConfigId, input.now),
           }
         : null;
+      this.usage?.open(input.sessionId, 'restore', input.now, input);
+      this.recordClaim(input.sessionId);
       if (input.ownerId === input.targetId) {
         return { outcome: 'claimed', movedSavePointIds: [], agentRevert };
       }
@@ -1214,6 +1376,7 @@ export class SessionRowStore {
             agentId: agentRevert.agentId,
             switchConfigId: agentRevert.switchConfigId,
           }).changes > 0;
+      const ended = this.endOfRun(prior.id, 'restore_rolled_back');
       this.sqlite
         .prepare(
           `UPDATE sessions SET agent_id = ${owner}, status = @status, ended_at = @endedAt,
@@ -1237,30 +1400,68 @@ export class SessionRowStore {
           )
           .run({ owner: prior.agent_id, now, ids: JSON.stringify(movedSavePointIds) });
       }
+      this.usage?.end(prior.id, now, 'failed_launch');
+      if (ended) this.recordOnCommit(ended);
       return { agentReverted };
     });
   }
 
-  retireConfirmedLoss(sessionId: string, now: string): void {
-    this.sqlite
-      .prepare(
-        `UPDATE sessions
-         SET status = 'failed', ended_at = ?, updated_at = ?
-         WHERE id = ? AND status = 'running'`,
-      )
-      .run(now, now, sessionId);
+  /**
+   * Only a writable owner retires a lost terminal. A mirror keeps the row for
+   * its owner; a frozen project keeps it until the recovery that runs when the
+   * project becomes writable here. Without the run lifecycle there is no gate.
+   */
+  canRetire(sessionId: string): boolean {
+    if (!this.usage) return true;
+    const projectId = this.getSessionProjectScope(sessionId)?.projectId;
+    return !projectId || this.usage.isWritable(projectId);
+  }
+
+  retireConfirmedLoss(
+    sessionId: string,
+    now: string,
+    reason: TerminalLossReason = 'retired',
+  ): void {
+    this.writeAndRecord(() => {
+      if (!this.canRetire(sessionId)) return null;
+      const ended = this.endOfRun(sessionId, reason);
+      const changed = this.sqlite
+        .prepare(
+          `UPDATE sessions SET status = 'failed', ended_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'running'`,
+        )
+        .run(now, now, sessionId).changes;
+      if (changed) this.usage?.end(sessionId, now, 'terminal_lost');
+      return ended;
+    });
   }
 
   markLaunchFailed(sessionId: string, now: string): void {
-    this.sqlite
-      .prepare('UPDATE sessions SET status = ?, ended_at = ?, updated_at = ? WHERE id = ?')
-      .run('failed', now, now, sessionId);
+    this.writeAndRecord(() => {
+      const ended = this.endOfRun(sessionId, 'launch_failed');
+      this.sqlite
+        .prepare(
+          `UPDATE sessions SET status = ?, ended_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'running'`,
+        )
+        .run('failed', now, now, sessionId);
+      this.usage?.end(sessionId, now, 'failed_launch');
+      return ended;
+    });
   }
 
   stopOrphan(sessionId: string, now: string): void {
-    this.sqlite
-      .prepare(`UPDATE sessions SET status = 'stopped', ended_at = ?, updated_at = ? WHERE id = ?`)
-      .run(now, now, sessionId);
+    this.writeAndRecord(() => {
+      const ended = this.endOfRun(sessionId, 'retired');
+      this.sqlite
+        .prepare(
+          `UPDATE sessions SET status = 'stopped', ended_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'running'`,
+        )
+        .run(now, now, sessionId);
+      this.usage?.end(sessionId, now, 'orphan');
+      return ended;
+    });
   }
 
   markBusy(sessionId: string, now: string): void {
@@ -1299,17 +1500,47 @@ export class SessionRowStore {
       .get(sessionId) as SessionTranscriptMetadata | undefined;
   }
 
-  bindTranscriptFromHook(input: TranscriptBindInput): number {
-    return this.writeTranscriptBinding(input);
+  bindTranscriptFromHook(input: UsageBindInput): number {
+    let old: ReplacedBinding | undefined;
+    const changed = this.txRunner.runImmediate(() =>
+      this.writeTranscriptBinding(input, (binding) => {
+        old = binding;
+      }),
+    );
+    if (old) this.finalizeAfterCommit(old);
+    return changed;
   }
 
-  async bindDiscoveredTranscript(input: TranscriptBindInput): Promise<TranscriptBindOutcome> {
-    const { sessionId, transcriptPath: normalizedPath, providerSessionId } = input;
+  private finalizeAfterCommit(old: ReplacedBinding): void {
+    // A write failure leaves the pending run for the startup drain.
+    void this.usage?.finalizeRebind(old).catch(() => {
+      logger.warn({ runId: old.id }, 'Usage finalization deferred after transcript rebind');
+    });
+  }
+
+  /**
+   * The attempt token to pass as `expectedRunId` when a transcript discovery starts.
+   * A session with no run yet has no token: its later adoption is the same attempt.
+   */
+  usageAttempt(sessionId: string): string | undefined {
+    return this.usage?.currentRunId(sessionId) ?? undefined;
+  }
+
+  async bindDiscoveredTranscript(input: DiscoveredTranscriptInput): Promise<TranscriptBindOutcome> {
+    const { sessionId, transcriptPath: normalizedPath, providerSessionId, expectedRunId } = input;
     return this.txRunner.runImmediateQueued((): TranscriptBindOutcome => {
       const row = this.readTranscriptRow(sessionId);
 
       if (!row) {
         return { kind: 'sessionNotFound' };
+      }
+
+      if (
+        this.usage &&
+        expectedRunId !== undefined &&
+        this.usage.currentRunId(sessionId) !== expectedRunId
+      ) {
+        return { kind: 'staleAttempt' };
       }
 
       if (!row.transcript_path) {
@@ -1413,6 +1644,7 @@ export class SessionRowStore {
         return { kind: 'alreadyComplete', sessionId: input.sessionId };
       }
 
+      this.bindUsage({ ...input, transcriptPath: incomingPath }, row);
       return { kind: 'backfilledId', sessionId: input.sessionId };
     });
   }
@@ -1427,13 +1659,31 @@ export class SessionRowStore {
       .get(sessionId) as SessionTranscriptRow | undefined;
   }
 
-  private writeTranscriptBinding(input: TranscriptBindInput): number {
-    return this.sqlite
+  private writeTranscriptBinding(
+    input: UsageBindInput,
+    onRebind?: (old: ReplacedBinding) => void,
+  ): number {
+    const previous = this.getTranscriptMetadata(input.sessionId);
+    const changed = this.sqlite
       .prepare(
-        `UPDATE sessions
-         SET transcript_path = ?, provider_session_id = ?, updated_at = ?
-         WHERE id = ?`,
+        `UPDATE sessions SET transcript_path = ?, provider_session_id = ?, updated_at = ? WHERE id = ?`,
       )
       .run(input.transcriptPath, input.providerSessionId, input.updatedAt, input.sessionId).changes;
+    if (changed && previous) this.bindUsage(input, previous, onRebind);
+    return changed;
+  }
+
+  private bindUsage(
+    input: UsageBindInput,
+    previous: SessionTranscriptMetadata,
+    onRebind?: (old: ReplacedBinding) => void,
+  ): void {
+    const old = this.usage?.bind(input, previous);
+    if (!old) return;
+    if (onRebind) onRebind(old);
+    else
+      this.txRunner.afterCommit(() => {
+        this.finalizeAfterCommit(old);
+      });
   }
 }

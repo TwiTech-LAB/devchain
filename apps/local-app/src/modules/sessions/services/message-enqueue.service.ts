@@ -1,4 +1,9 @@
-import type { AssignmentIdentity } from './message-pool.types';
+import {
+  reviewDelivery,
+  type ReviewDelivery,
+  type AssignmentIdentity,
+  type MessageOrigin,
+} from './message-pool.types';
 import { Injectable } from '@nestjs/common';
 import {
   SessionsMessagePoolService,
@@ -7,16 +12,14 @@ import {
   type MessageDeliveryMode,
 } from './sessions-message-pool.service';
 
-export interface PoolMessage {
+export interface PoolMessage extends ReviewDelivery {
+  /** See `EnqueueOptions.origin`. */
+  readonly origin?: MessageOrigin;
   readonly assignment?: AssignmentIdentity;
   readonly agentId: string;
   readonly text: string;
   readonly source: string;
   readonly submitKeys?: readonly string[];
-  /** Keys sent before the paste (e.g. `['Escape']`). Immediate path only. */
-  readonly preKeys?: readonly string[];
-  /** Delay (ms) after `preKeys`, before the paste. Ignored without `preKeys`. */
-  readonly preDelayMs?: number;
   readonly senderAgentId?: string;
   readonly deliveryMode?: MessageDeliveryMode;
   readonly immediate?: boolean;
@@ -67,9 +70,9 @@ export class MessageEnqueueService {
       const result = await this.pool.enqueue(message.agentId, message.text, {
         source: message.source,
         submitKeys: message.submitKeys ? [...message.submitKeys] : undefined,
-        preKeys: message.preKeys ? [...message.preKeys] : undefined,
-        preDelayMs: message.preDelayMs,
         senderAgentId: message.senderAgentId,
+        ...reviewDelivery(message),
+        origin: message.origin,
         assignment: message.assignment,
         deliveryMode: message.deliveryMode,
         immediate: message.immediate,

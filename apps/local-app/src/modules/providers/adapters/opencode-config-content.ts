@@ -46,7 +46,7 @@ export function mergeOpencodeConfigContent(
 ): Record<string, string> {
   const existing = env[OPENCODE_CONFIG_CONTENT_ENV];
   let base: Record<string, unknown> = {};
-  if (existing != null && existing !== '') {
+  if (existing != null && (existing !== '' || overlay.plugins !== undefined)) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(existing);
@@ -61,6 +61,14 @@ export function mergeOpencodeConfigContent(
       );
     }
     base = parsed;
+  }
+
+  if (Array.isArray(overlay.plugins) && base.plugins !== undefined) {
+    if (!Array.isArray(base.plugins))
+      throw new EnvBuilderError('OpenCode plugins must be an array');
+    const plugins = [...base.plugins];
+    for (const item of overlay.plugins) if (!plugins.includes(item)) plugins.push(item);
+    overlay = { ...overlay, plugins };
   }
 
   // Compact serialization only — env-builder rejects newlines/control chars.

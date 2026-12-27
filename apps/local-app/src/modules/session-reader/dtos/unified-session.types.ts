@@ -46,7 +46,22 @@ export interface PhaseTokenBreakdown {
   compactionMessageId?: string;
 }
 
+export interface NativeChildrenUsage {
+  count: number;
+  state: 'complete' | 'partial';
+  limitations: string[];
+  models: Array<{
+    model: string;
+    input: number | null;
+    output: number | null;
+    cacheRead: number | null;
+    cacheWrite: number | null;
+    costUsd: number;
+  }>;
+}
+
 export interface UnifiedMetrics {
+  nativeChildren?: NativeChildrenUsage;
   // Per-category token totals (aggregated across all messages)
   inputTokens: number;
   outputTokens: number;
@@ -100,7 +115,15 @@ export interface UnifiedMetrics {
   // Session metadata
   durationMs: number;
   messageCount: number;
+  /** Display count when structural messages include inline sidechains. */
+  mainThreadMessageCount?: number;
   isOngoing: boolean;
+}
+
+export function displayMessageCount(
+  metrics: Pick<UnifiedMetrics, 'messageCount' | 'mainThreadMessageCount'>,
+): number {
+  return metrics.mainThreadMessageCount ?? metrics.messageCount;
 }
 
 // ---------------------------------------------------------------------------

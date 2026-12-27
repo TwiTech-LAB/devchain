@@ -190,13 +190,13 @@ function createProcessExecutorMock(): jest.Mocked<ProcessExecutor> {
   };
 }
 
-function createTerminalIOMock(): Record<string, jest.Mock> {
+export function createTerminalIOMock(): Record<string, jest.Mock> {
   return {
     createSession: jest.fn().mockResolvedValue({ name: 'test-session' }),
     destroySession: jest.fn().mockResolvedValue(undefined),
     destroyExpectedSession: jest.fn().mockResolvedValue({ outcome: 'destroyed' }),
     listSessions: jest.fn().mockResolvedValue([]),
-    sessionExists: jest.fn().mockResolvedValue(false),
+    checkSession: jest.fn().mockResolvedValue('gone'),
     createEmptySession: jest.fn().mockResolvedValue({ name: 'test-session' }),
     setAlternateScreen: jest.fn().mockResolvedValue(undefined),
     typeCommand: jest.fn().mockResolvedValue(undefined),
@@ -205,9 +205,11 @@ function createTerminalIOMock(): Record<string, jest.Mock> {
     deliverImmediate: jest.fn().mockResolvedValue({ confirmed: true, nonce: 'test' }),
     sendControl: jest.fn().mockResolvedValue(undefined),
     capture: jest.fn().mockResolvedValue({ output: '', truncated: false }),
-    getCursorPosition: jest.fn().mockResolvedValue(null),
+    captureScreen: jest.fn().mockResolvedValue(null),
+    readTokenScreen: jest.fn().mockResolvedValue(null),
+    getClientOutputs: jest.fn().mockResolvedValue(new Map()),
+    getWindowSize: jest.fn().mockResolvedValue(null),
     waitForOutput: jest.fn().mockResolvedValue({ matched: false, output: '' }),
-    healthCheck: jest.fn().mockResolvedValue({ ok: true }),
     beforeApplicationShutdown: jest.fn(),
   };
 }

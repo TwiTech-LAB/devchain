@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { skipToken, useQuery } from '@tanstack/react-query';
 import { useLocation, useNavigate } from 'react-router-dom';
-import type { EpicFormData } from '@/ui/components/board/EpicFormDialog';
+import { epicCreateFields, type EpicFormData } from '@/ui/components/board/EpicFormDialog';
 import { useToast } from '@/ui/hooks/use-toast';
 import { boardCacheKeys } from '@/ui/lib/board-cache';
 import { isBoardDeleted, type BoardMembership } from '@/ui/lib/board-membership';
@@ -46,6 +46,7 @@ function eligibleTargets(rows: Epic[], membership: BoardMembership, inFlight?: E
 }
 
 interface CreateDraft {
+  error?: string;
   id: number;
   initialParentId?: string;
   // Undefined uses the URL default. Null is an explicit No parent selection.
@@ -275,27 +276,26 @@ export function useBoardPageController(): BoardPagePresentation {
   const handleSubmit = (formData: EpicFormData) => {
     if (!canAct() || !writableDraft || dialogs.current.writableDraft !== writableDraft) return;
 
-    const tags = formData.tags
-      .split(',')
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0);
-
-    setDraft({ ...writableDraft, submitting: true });
+    setDraft({ ...writableDraft, submitting: true, error: undefined });
     createMutation.mutate(
       {
         projectId: writableDraft.projectId,
         statusId: writableDraft.statusId,
-        title: formData.title,
-        description: formData.description || null,
-        tags,
+        ...epicCreateFields(formData),
         parentId: parentId === 'none' ? null : parentId,
         trackId: writableDraft.trackId,
       },
       {
         onSuccess: () => setDraft((current) => (current?.id === writableDraft.id ? null : current)),
-        onError: () =>
+        onError: (error) =>
           setDraft((current) =>
-            current?.id === writableDraft.id ? { ...current, submitting: false } : current,
+            current?.id === writableDraft.id
+              ? {
+                  ...current,
+                  submitting: false,
+                  error: error instanceof Error ? error.message : 'Failed to create epic',
+                }
+              : current,
           ),
       },
     );
@@ -537,6 +537,7 @@ export function useBoardPageController(): BoardPagePresentation {
                   ...draft,
                   initialParentId,
                   choice: undefined,
+                  error: undefined,
                   pending: false,
                   trackId: createTrackId,
                   trackName: createTrackName,
@@ -641,6 +642,7 @@ export function useBoardPageController(): BoardPagePresentation {
       editEpic: handleEdit,
       deleteEpic: handleDelete,
       deleteEpics: handleBulkDelete,
+      confirmingDelete: currentDelete?.targets,
       openEpicDetails,
       openBulkEdit,
       toggleParentFilter: handleToggleParentFilter,
@@ -704,6 +706,10 @@ export function useBoardPageController(): BoardPagePresentation {
     dialogs: {
       create: {
         draftId: draft?.id ?? null,
+        projectId: draft?.projectId,
+        trackId: draft?.trackId,
+        trackName: draft?.trackName,
+        error: draft?.error,
         destinationNotice,
         activeProjectName: projectName,
         parentId,

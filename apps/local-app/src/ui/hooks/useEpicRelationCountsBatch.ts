@@ -3,6 +3,7 @@ import { replaceEqualDeep, useQuery } from '@tanstack/react-query';
 import { boardBatchOptions, useBoardBadges, type BoardBatchOptions } from './board/useBoardBadges';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { epicRelationQueryKeys } from '@/ui/lib/epic-relations';
+import { readEpicBatches } from '@/ui/lib/epics';
 
 export interface EpicRelationCounts {
   related: number;
@@ -92,16 +93,18 @@ export function useEpicRelationCountsBatch(
   const query = useQuery({
     ...boardBatchOptions(epicRelationQueryKeys.batch(sortedIds, scope), board),
     queryFn: async ({ signal }): Promise<EpicRelationCountsMap> => {
-      const response = await apiFetch('/api/epics/relations/batch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ epicIds: sortedIds }),
-        signal,
+      const items = await readEpicBatches(sortedIds, async (epicIds) => {
+        const response = await apiFetch('/api/epics/relations/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ epicIds }),
+          signal,
+        });
+        if (!response.ok) throw new Error('Epic relation counts could not be loaded.');
+        return ((await response.json()) as BatchRelationCountsPayload).items ?? [];
       });
-      if (!response.ok) throw new Error('Epic relation counts could not be loaded.');
-      const payload = (await response.json()) as BatchRelationCountsPayload;
       const counts = new Map<string, EpicRelationCounts>();
-      for (const item of payload.items ?? []) {
+      for (const item of items) {
         if (
           typeof item?.epicId === 'string' &&
           typeof item?.related === 'number' &&

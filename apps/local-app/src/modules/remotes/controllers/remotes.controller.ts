@@ -241,6 +241,7 @@ export class RemotesController {
       ...remote,
       online: health.online,
       apiKeyRejected: health.apiKeyRejected ?? false,
+      apiKeyUnreadable: health.apiKeyUnreadable ?? false,
       sharedVmRoster: health.sharedVmRoster,
       version: health.version,
       versionMatches: health.versionMatches,

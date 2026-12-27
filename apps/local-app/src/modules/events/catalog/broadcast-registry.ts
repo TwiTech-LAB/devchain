@@ -131,7 +131,10 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
         agentId: p.agentId ?? null,
         parentId: p.parentId ?? null,
       }),
-      clientReaction: { kind: 'invalidate', owner: 'useBoardSync, useChatSocket' },
+      clientReaction: {
+        kind: 'invalidate',
+        owner: 'useBoardSync, useEpicDetailSync, useChatSocket',
+      },
     },
   ],
   'epic.deleted': [
@@ -144,7 +147,10 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
         title: p.title,
         parentId: p.parentId ?? null,
       }),
-      clientReaction: { kind: 'invalidate', owner: 'useBoardSync, useChatSocket' },
+      clientReaction: {
+        kind: 'invalidate',
+        owner: 'useBoardSync, useEpicDetailSync, useChatSocket',
+      },
     },
   ],
   'epic.updated': [
@@ -219,7 +225,7 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
       topic: (p) => `project/${p.projectId}/epics`,
       type: (p) => String(p.type),
       payloadProjection: (p) => p.data,
-      clientReaction: { kind: 'invalidate', owner: 'useBoardSync' },
+      clientReaction: { kind: 'invalidate', owner: 'useBoardSync, useEpicDetailSync' },
     },
   ],
   'scheduled_epic.executed': [
@@ -337,7 +343,10 @@ export const broadcastRegistry: Record<string, BroadcastRegistryTopicEntry<P>[]>
         teamId: p.teamId ?? null,
         teamName: p.teamName ?? null,
       }),
-      clientReaction: { kind: 'invalidate', owner: 'useChatSocket, useBoardSync' },
+      clientReaction: {
+        kind: 'invalidate',
+        owner: 'useChatSocket, useBoardSync, useEpicDetailSync',
+      },
       // Carries agent/team NAMES — real content, withheld on a plaintext push.
       contentBearing: true,
     },

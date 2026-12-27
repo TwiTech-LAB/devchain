@@ -5,12 +5,16 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { stringify } from 'node:querystring';
 import { API_ROUTE_DECLARATION, type ApiRouteDeclaration } from '../../common/http/api-contract';
 import {
+  type OperatorRequestCaller,
+  grantWaitPermit,
   markOperatorRequest,
   operatorExecution,
   isOperatorRequest,
 } from '../../common/http/operator-request';
+import { HostApiKeyService } from '../remotes/host/host-api-key.service';
 import {
   OPERATOR_ROUTE_HEADER,
+  OPERATOR_WAIT_HEADER,
   REMOTE_PROXY_PATH_PREFIX,
   REMOTE_PROXY_ROUTE_TEMPLATES,
 } from '../remotes/services/remote-proxy.service';
@@ -25,6 +29,8 @@ interface DispatchCheck {
   operation: OperationRouteIdentity;
   destination: OperatorDestination;
   identity: string;
+  waitPermit: boolean;
+  caller: OperatorRequestCaller;
 }
 
 @Injectable()
@@ -36,6 +42,7 @@ export class OperatorHttpDispatcher {
   constructor(
     private readonly adapterHost: HttpAdapterHost,
     private readonly reflector: Reflector,
+    private readonly hostKeys: HostApiKeyService,
   ) {}
 
   registerRouteGuard(): void {
@@ -78,8 +85,9 @@ export class OperatorHttpDispatcher {
         this.routeCheck.exit(() => replyRouteMismatch(reply));
         return;
       } else {
-        markOperatorRequest(request);
+        markOperatorRequest(request, expected.caller);
       }
+      if (expected.waitPermit) grantWaitPermit(request);
       // Requests started inside the REST handler have their own routing context.
       this.routeCheck.exit(done);
     });
@@ -93,7 +101,14 @@ export class OperatorHttpDispatcher {
           replyRouteMismatch(reply);
           return;
         }
-        markOperatorRequest(request);
+        markOperatorRequest(request, { kind: 'proxy' });
+        // Any admitted caller can send these headers. Only home also has the host API key.
+        if (
+          request.headers[OPERATOR_WAIT_HEADER] !== undefined &&
+          this.hostKeys.allows(request.raw, 'http', true) === null
+        ) {
+          grantWaitPermit(request);
+        }
       }
       done(null, payload);
     });
@@ -114,6 +129,8 @@ export class OperatorHttpDispatcher {
     operation: OperationRouteIdentity,
     input: OperationCallArgs,
     destination: OperatorDestination,
+    waitPermit = false,
+    caller: OperatorRequestCaller = { kind: 'proxy' },
   ): Promise<{ status: number; data: unknown }> {
     const fastify = this.fastify;
     if (!fastify) throw new Error('Operator route guard is unavailable.');
@@ -141,7 +158,7 @@ export class OperatorHttpDispatcher {
     await fastify.ready();
     // Await the injection inside the context because Fastify can return a lazy thenable.
     const response = await this.routeCheck.run(
-      { operation, destination, identity },
+      { operation, destination, identity, waitPermit, caller },
       async () =>
         await fastify.inject({
           method: operation.method,

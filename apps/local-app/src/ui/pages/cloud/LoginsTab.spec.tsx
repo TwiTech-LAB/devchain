@@ -43,6 +43,7 @@ let opencodeLogins: Array<Record<string, unknown>>;
 // While set, the login list stays pending until the promise resolves.
 let loginsGate: Promise<void> | null;
 let loginsFail: boolean;
+let releasePullStatus: string;
 
 beforeEach(() => {
   mockToast.mockClear();
@@ -59,6 +60,7 @@ beforeEach(() => {
   opencodeLogins = OPENCODE_LOGINS.map((login) => ({ ...login }));
   loginsGate = null;
   loginsFail = false;
+  releasePullStatus = 'pulled';
   mockUseSelectedProject.mockReset().mockReturnValue({ projects: [], projectsLoading: false });
   global.fetch = jest.fn(async (url: string | undefined, init?: RequestInit) => {
     const target = String(url);
@@ -143,7 +145,7 @@ beforeEach(() => {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ entry: releasedEntry, pullStatus: 'pulled' }),
+        json: async () => ({ entry: releasedEntry, pullStatus: releasePullStatus }),
       } as Response;
     }
     if (target === '/api/provider-auth/generate' && method === 'POST') {
@@ -545,7 +547,15 @@ describe('LoginsTab', () => {
   });
 
   // The component layer is the cheapest place to verify confirmation, mutation, and list refresh together.
-  it('releases a login on a VM after confirmation and shows it as free', async () => {
+  it.each([
+    ['pulled', null],
+    [
+      'not-saved',
+      'The VM uses another login, or a newer one that DevChain could not match. The stored login was kept. It may no longer work.',
+    ],
+    ['no-login', 'The VM does not have this login. The stored login was kept.'],
+  ])('releases a login on a VM after confirmation: %s', async (pullStatus, description) => {
+    releasePullStatus = pullStatus;
     entries = [
       {
         id: 'e4',
@@ -569,6 +579,11 @@ describe('LoginsTab', () => {
     await waitFor(() =>
       expect(screen.getByRole('listitem', { name: 'Codex login' })).toHaveTextContent('Free'),
     );
+    if (description) {
+      expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ description }));
+    } else {
+      expect(mockToast).not.toHaveBeenCalled();
+    }
     expect(providerAuthListRequests).toBeGreaterThanOrEqual(2);
   });
 });
@@ -666,6 +681,14 @@ describe('LoginsTab sections', () => {
         payloadKind: 'files',
         label: 'Spare family',
       }),
+      entry({
+        id: 'e5',
+        provider: 'codex',
+        kind: 'family',
+        payloadKind: 'files',
+        label: 'Copy',
+        savedFrom: { remoteId: 'r1', name: 'lab-vm' },
+      }),
     ];
     remotes = [
       { id: 'r1', name: 'lab-vm', logins: { claude: { choice: 'reuse', entryIds: ['e1'] } } },
@@ -692,6 +715,10 @@ describe('LoginsTab sections', () => {
     expect(spare).toHaveTextContent('Free');
     expect(within(spare).queryByRole('button', { name: /Release/ })).not.toBeInTheDocument();
     expect(family).toHaveTextContent('Not checked yet');
+    expect(spare).not.toHaveTextContent('may still be in use');
+    expect(screen.getByRole('listitem', { name: 'Copy' })).toHaveTextContent(
+      'Free · may still be in use on lab-vm',
+    );
   });
 
   it('assigns a free login or a token only to the VMs that can take it', async () => {
@@ -741,6 +768,134 @@ describe('LoginsTab sections', () => {
         }),
       ).not.toBeInTheDocument();
     }
+  });
+
+  describe('Release of a login on a VM', () => {
+    const held = (id: string, partial: Record<string, unknown> = {}) =>
+      entry({
+        id,
+        provider: 'codex',
+        kind: 'family',
+        payloadKind: 'files',
+        label: id,
+        checkedOutRemoteId: 'r1',
+        ...partial,
+      });
+    const vm = (partial: Record<string, unknown> = {}) =>
+      ({
+        id: 'r1',
+        name: 'lab-vm',
+        homePathMatches: true,
+        logins: { codex: { choice: 'reuse', entryIds: ['held'] } },
+        ...partial,
+      }) as unknown as RemoteListItemDto;
+    const releaseRequests = () =>
+      jest.mocked(global.fetch).mock.calls.filter(([url]) => String(url).endsWith('/release'));
+
+    async function releaseDialog(
+      props: Omit<Partial<ComponentProps<typeof LoginsTab>>, 'remotes'> = {},
+    ) {
+      const onRemoveFromVm = jest.fn();
+      renderPanel({ assignTargets: remotes, onRemoveFromVm, ...props });
+      await userEvent.click(await screen.findByRole('button', { name: 'Release held' }));
+      return { dialog: await screen.findByRole('dialog'), onRemoveFromVm };
+    }
+
+    it('offers Change logins first, and sends no release request', async () => {
+      entries = [held('held')];
+      remotes = [vm()];
+      const { dialog, onRemoveFromVm } = await releaseDialog();
+
+      expect(dialog).toHaveTextContent(
+        'DevChain put this login on lab-vm, and the VM can still use it. Change logins with None for Codex removes it from the VM and frees it here.',
+      );
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Open Change logins' }));
+
+      expect(onRemoveFromVm).toHaveBeenCalledWith(
+        remotes[0],
+        expect.objectContaining({ id: 'held' }),
+      );
+      expect(releaseRequests()).toHaveLength(0);
+    });
+
+    it('releases here only on the second choice, and does nothing when closed', async () => {
+      entries = [held('held')];
+      remotes = [vm()];
+      const { dialog, onRemoveFromVm } = await releaseDialog();
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+      expect(releaseRequests()).toHaveLength(0);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Release held' }));
+      const again = await screen.findByRole('dialog');
+      expect(again).toHaveTextContent('two VMs with one login sign each other out');
+      await userEvent.click(within(again).getByRole('button', { name: 'Release here only' }));
+
+      await waitFor(() => expect(releaseRequests()).toHaveLength(1));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(onRemoveFromVm).not.toHaveBeenCalled();
+    });
+
+    it('opens the stopped login change of the VM', async () => {
+      entries = [held('held')];
+      remotes = [vm()];
+      const { dialog, onRemoveFromVm } = await releaseDialog({
+        stoppedLoginChanges: new Set(['r1']),
+      });
+
+      expect(dialog).toHaveTextContent(
+        'A login change of this VM stopped. Finish it there with Retry.',
+      );
+      expect(within(dialog).getByRole('button', { name: 'Release here only' })).toBeInTheDocument();
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Open Activity' }));
+
+      expect(onRemoveFromVm).toHaveBeenCalled();
+      expect(releaseRequests()).toHaveLength(0);
+    });
+
+    it.each<[string, () => { assignTargets?: RemoteListItemDto[] }]>([
+      ['the VM does not offer Change logins', () => ({ assignTargets: [] })],
+      [
+        'the VM has another home folder',
+        () => {
+          remotes = [vm({ homePathMatches: false })];
+          return {};
+        },
+      ],
+      [
+        'the VM records no login',
+        () => {
+          remotes = [vm({ logins: {} })];
+          return {};
+        },
+      ],
+      [
+        'the VM holds a second Codex login',
+        () => {
+          entries = [held('held'), held('other')];
+          return {};
+        },
+      ],
+      [
+        'the VM records two OpenCode logins',
+        () => {
+          entries = [held('held', { provider: 'opencode' })];
+          remotes = [vm({ logins: { opencode: { choice: 'reuse', entryIds: ['held', 'b'] } } })];
+          return {};
+        },
+      ],
+    ])('releases as before when %s', async (_case, arrange) => {
+      entries = [held('held')];
+      remotes = [vm()];
+      const { dialog, onRemoveFromVm } = await releaseDialog(arrange());
+
+      expect(dialog).toHaveTextContent(
+        'If the VM has a copy, it can still use this login. Do not assign the login to another VM while this VM uses it.',
+      );
+      await userEvent.click(within(dialog).getByRole('button', { name: 'Release' }));
+
+      await waitFor(() => expect(releaseRequests()).toHaveLength(1));
+      expect(onRemoveFromVm).not.toHaveBeenCalled();
+    });
   });
 });
 

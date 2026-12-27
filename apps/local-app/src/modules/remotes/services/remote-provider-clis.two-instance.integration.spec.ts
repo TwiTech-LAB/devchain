@@ -205,6 +205,7 @@ describe('provider CLI policy across home and VM', () => {
         useHealth: () => undefined,
         pushIfChanged: async () => undefined,
       } as never,
+      { exchange: async () => undefined, useHealth: () => undefined } as never,
     );
     const module = await Test.createTestingModule({
       controllers: [

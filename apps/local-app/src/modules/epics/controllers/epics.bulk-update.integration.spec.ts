@@ -20,6 +20,9 @@ import { TeamsStore } from '../../teams/storage/teams.store';
 import { EpicRelationsService } from '../services/epic-relations.service';
 import { EpicsService } from '../services/epics.service';
 import { EpicsController } from './epics.controller';
+import { API_ROUTE_DECLARATION, type ApiRouteDeclaration } from '../../../common/http/api-contract';
+import type { AnyZodObject } from 'zod';
+import { fetchEpics } from '@/ui/pages/board/lib/board-api';
 import { createTrackInput } from '../../../../test/factories/track';
 
 type BulkRow = { id: string; version?: number; statusId?: string; agentId?: string | null };
@@ -175,7 +178,14 @@ describe('Epic routes backed by SQLite', () => {
 
       const result = await batch([parent.id]);
       expect(result.statusCode).toBe(200);
-      expect(result.json()).toEqual({ items: [{ parentId: parent.id, counts: single }] });
+      const item = { parentId: parent.id, counts: single };
+      expect(result.json()).toEqual({ items: [{ ...item, archivedCount: 1 }] });
+
+      // The label decides at each read, so a rename moves the children without a write to them.
+      await storage.updateStatus(child.statusId, { label: 'Old, ARCHIVED' });
+      expect((await batch([parent.id])).json()).toEqual({ items: [{ ...item, archivedCount: 3 }] });
+      await storage.updateStatus(archived.id, { label: 'Kept' });
+      expect((await batch([parent.id])).json()).toEqual({ items: [{ ...item, archivedCount: 2 }] });
     });
 
     it('keeps empty roots and omits deleted, missing, foreign and non-root IDs', async () => {
@@ -196,8 +206,8 @@ describe('Epic routes backed by SQLite', () => {
       expect(result.json().items).toHaveLength(2);
       expect(result.json().items).toEqual(
         expect.arrayContaining([
-          { parentId: empty.id, counts: {} },
-          { parentId: parent.id, counts: { [child.statusId]: 2 } },
+          { parentId: empty.id, counts: {}, archivedCount: 0 },
+          { parentId: parent.id, counts: { [child.statusId]: 2 }, archivedCount: 0 },
         ]),
       );
     });
@@ -706,6 +716,280 @@ describe('Epic routes backed by SQLite', () => {
     },
   );
 
+  it('creates typed roots, stores import keys and reads remediation state in one batch', async () => {
+    const { projectId } = parent;
+    const create = (payload: Record<string, unknown>) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/epics',
+        payload: { projectId, title: 'Delivery', ...payload },
+      });
+    const phaseResponse = await create({
+      kind: 'phase',
+      data: { idempotencyKey: 'k' },
+      tags: ['release'],
+      createdBy: 'Spoofed Creator',
+      skillsRequired: [' OpenAI/Review ', 'openai/review', 'anthropic/pdf'],
+    });
+    expect(phaseResponse.statusCode).toBe(201);
+    const phase = phaseResponse.json<Epic>();
+    expect(phase).toMatchObject({
+      kind: 'phase',
+      statusId: parent.statusId,
+      remediatesEpicId: null,
+      remediatesTaskId: null,
+      tags: ['release'],
+      createdBy: null,
+      skillsRequired: ['openai/review', 'anthropic/pdf'],
+    });
+    expect(await storage.findEpicIdByIdempotencyKey(projectId, 'k')).toBe(phase.id);
+
+    const relation = { relation: 'related', relatedEpicId: phase.id };
+    const fixResponse = await create({
+      title: 'Fix',
+      kind: 'remediation',
+      relation,
+      data: { idempotencyKey: 'linked' },
+    });
+    expect(fixResponse.statusCode).toBe(201);
+    const fix = fixResponse.json<Epic>();
+    expect(fix).toMatchObject({
+      kind: 'remediation',
+      remediatesEpicId: phase.id,
+      remediatesTaskId: null,
+    });
+    expect(await storage.findEpicIdByIdempotencyKey(projectId, 'linked')).toBe(fix.id);
+    const remediates = { epicId: phase.id, taskId: null, state: 'linked' };
+    const detail = await app.inject({ method: 'GET', url: `/api/epics/${fix.id}` });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json()).toMatchObject({ id: fix.id, remediates });
+
+    const second = await create({ title: 'Second fix', kind: 'remediation', relation });
+    expect(second.statusCode).toBe(201);
+    const other = second.json<Epic>();
+    await storage.deleteEpicRelation(other.id, phase.id, { trustedLocalHuman: true });
+    const states = jest.spyOn(storage, 'getRemediationStates');
+    const page = await app.inject({
+      method: 'GET',
+      url: `/api/epics?projectId=${projectId}&type=all`,
+    });
+    expect(page.statusCode).toBe(200);
+    expect(page.json().items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: fix.id, remediates }),
+        expect.objectContaining({ id: other.id, remediates: { ...remediates, state: 'detached' } }),
+      ]),
+    );
+    expect(states).toHaveBeenCalledTimes(1);
+  });
+
+  const tableCounts = () =>
+    Object.fromEntries(
+      ['epics', 'epic_tags', 'epic_relations', 'events', 'work_events'].map((table) => [
+        table,
+        (sqlite.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count,
+      ]),
+    );
+
+  it('rejects invalid remediation creates without writes and returns the code with the relation index', async () => {
+    const projectId = parent.projectId;
+    const invalid = (relation?: { relatedEpicId: string; relation: string }) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/epics',
+        payload: { projectId, title: 'Rejected', tags: ['t'], kind: 'remediation', relation },
+      });
+    const backlog = await storage.createEpicForProject(projectId, {
+      title: 'Backlog',
+      kind: 'backlog',
+    });
+    const before = tableCounts();
+    expect((await invalid()).statusCode).toBe(400);
+    const response = await invalid({ relatedEpicId: backlog.id, relation: 'related' });
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({
+      details: { code: 'REMEDIATION_SOURCE_NOT_DELIVERY', relationIndex: 0 },
+    });
+    expect(tableCounts()).toEqual(before);
+  });
+
+  it.each([
+    ['a phase root on the plain branch', false],
+    ['a remediation on the transactional branch', true],
+  ])(
+    'clears the assignee of %s created in a default auto-clean status',
+    async (_case, remediation) => {
+      const { projectId } = parent;
+      const { items: statuses } = await storage.listStatuses(projectId);
+      getAutoCleanStatusIds.mockReturnValue([statuses[0].id]);
+      const source = await storage.createEpicForProject(projectId, {
+        title: 'Source',
+        kind: 'phase',
+      });
+
+      const response = await app.inject({
+        method: 'POST',
+        url: '/api/epics',
+        payload: {
+          projectId,
+          title: 'Defaulted',
+          agentId: parent.agentId,
+          ...(remediation
+            ? { kind: 'remediation', relation: { relatedEpicId: source.id, relation: 'related' } }
+            : { kind: 'phase' }),
+        },
+      });
+
+      expect(response.statusCode).toBe(201);
+      const created = response.json<Epic>();
+      expect(created).toMatchObject({ statusId: statuses[0].id, agentId: null });
+      expect(
+        sqlite
+          .prepare('SELECT fact, to_agent_id FROM work_events WHERE epic_id = ?')
+          .all(created.id),
+      ).toEqual([{ fact: 'epic_created', to_agent_id: null }]);
+    },
+  );
+
+  it('promotes and classifies a child in one PUT with clearParent', async () => {
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/api/epics/${child.id}`,
+      payload: { version: child.version, clearParent: true, kind: 'general' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json<Epic>()).toMatchObject({
+      parentId: null,
+      kind: 'general',
+      version: child.version + 1,
+    });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT parent_epic_id, root_epic_id, root_kind FROM work_events WHERE epic_id = ? AND fact = 'epic_updated'",
+        )
+        .all(child.id),
+    ).toEqual([{ parent_epic_id: null, root_epic_id: child.id, root_kind: 'general' }]);
+  });
+
+  it('refuses clearParent with a parentId and keeps parentId null as a promotion', async () => {
+    const put = (id: string, payload: Record<string, unknown>) =>
+      app.inject({ method: 'PUT', url: `/api/epics/${id}`, payload });
+    const otherRoot = await storage.createEpicForProject(parent.projectId, { title: 'Other root' });
+    const before = tableCounts();
+
+    const both = await put(child.id, {
+      version: child.version,
+      clearParent: true,
+      parentId: otherRoot.id,
+    });
+    expect(both.statusCode).toBe(400);
+    expect(tableCounts()).toEqual(before);
+    expect(await storage.getEpic(child.id)).toMatchObject({ parentId: parent.id });
+
+    const promoted = await put(secondChild.id, {
+      version: secondChild.version,
+      parentId: null,
+      kind: 'general',
+    });
+    expect(promoted.statusCode).toBe(200);
+    expect(promoted.json<Epic>()).toMatchObject({ parentId: null, kind: 'general' });
+  });
+
+  it('lists clearParent in the epics.update operator contract', () => {
+    const declaration = Reflect.getMetadata(
+      API_ROUTE_DECLARATION,
+      EpicsController.prototype.updateEpic,
+    ) as ApiRouteDeclaration;
+    if (declaration.classification !== 'contract') throw new Error('epics.update is excluded');
+    expect(declaration.contract.id).toBe('epics.update');
+    expect(Object.keys((declaration.contract.body as AnyZodObject).shape)).toContain('clearParent');
+  });
+
+  it('classifies a root through PUT and rejects conversion to remediation', async () => {
+    const update = (kind: string, version: number) =>
+      app.inject({
+        method: 'PUT',
+        url: `/api/epics/${parent.id}`,
+        payload: { kind, version, createdBy: 'Spoofed Creator' },
+      });
+    const response = await update('general', parent.version);
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      kind: 'general',
+      createdBy: null,
+      remediatesEpicId: null,
+      remediatesTaskId: null,
+    });
+    const updated = response.json<Epic>();
+    expect((await update('remediation', updated.version)).statusCode).toBe(400);
+    expect(await storage.getEpic(parent.id)).toEqual(updated);
+  });
+
+  describe('DELETE /api/epics/:id with expectedParentId', () => {
+    const remove = (id: string, expectedParentId?: string) =>
+      app.inject({
+        method: 'DELETE',
+        url: `/api/epics/${id}${expectedParentId ? `?expectedParentId=${expectedParentId}` : ''}`,
+      });
+    const stored = () =>
+      ['epics', 'events', 'work_events'].map((table) =>
+        sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+      );
+
+    it('writes nothing for another parent or a root, and deletes otherwise', async () => {
+      const other = await storage.createEpicForProject(parent.projectId, { title: 'Other' });
+      const promoted = await storage.updateEpic(
+        secondChild.id,
+        { parentId: null },
+        secondChild.version,
+      );
+      const before = stored();
+
+      for (const id of [child.id, promoted.id]) {
+        const refused = await remove(id, id === child.id ? other.id : parent.id);
+        expect(refused.statusCode).toBe(409);
+        expect(refused.json().message).toBe('The epic was moved. Refresh and try again.');
+      }
+      expect(stored()).toEqual(before);
+
+      expect((await remove(child.id, parent.id)).statusCode).toBe(200);
+      expect((await remove(promoted.id)).statusCode).toBe(200);
+      await expect(storage.getEpic(child.id)).rejects.toThrow('not found');
+      await expect(storage.getEpic(promoted.id)).rejects.toThrow('not found');
+    });
+
+    it('refuses a delete that waits behind a move of the sub-epic', async () => {
+      const other = await storage.createEpicForProject(parent.projectId, { title: 'Other' });
+      const { held, release } = holdTransactionAdmission(sqlite);
+      // Resolves when the write has taken its place in the queue.
+      const queued = (method: 'updateEpic' | 'deleteEpic') =>
+        new Promise<void>((resolve) => {
+          const write = storage[method].bind(storage) as (...args: unknown[]) => Promise<never>;
+          jest.spyOn(storage, method).mockImplementationOnce((...args: unknown[]) => {
+            const result = write(...args);
+            resolve();
+            return result;
+          });
+        });
+
+      const moveQueued = queued('updateEpic');
+      const move = put(child, { parentId: other.id }).then((response) => response);
+      await moveQueued;
+      const deleteQueued = queued('deleteEpic');
+      const removal = remove(child.id, parent.id).then((response) => response);
+      await deleteQueued;
+      expect((await storage.getEpic(child.id)).parentId).toBe(parent.id);
+      release();
+      await held;
+
+      expect((await move).statusCode).toBe(200);
+      expect((await removal).statusCode).toBe(409);
+      expect((await storage.getEpic(child.id)).parentId).toBe(other.id);
+    });
+  });
+
   it('creates track epics and filters every list mode with REST track scope', async () => {
     const { projectId } = parent;
     const track = await createTrack(projectId, 'feature');
@@ -747,6 +1031,74 @@ describe('Epic routes backed by SQLite', () => {
       expect.arrayContaining([parent.id, child.id, secondChild.id]),
     );
     expect(await list(`parentId=${tracked.id}&track=main`)).toMatchObject({ total: 0, items: [] });
+  });
+
+  it('lists every root of a large project with parentOnly, also roots older than 1,000 sub-epics', async () => {
+    const { projectId } = parent;
+    const old = await storage.createEpicForProject(projectId, { title: 'Old, no kind' });
+    const backlog = await storage.createEpicForProject(projectId, {
+      title: 'Old backlog',
+      kind: 'backlog',
+    });
+    sqlite
+      .prepare('UPDATE epics SET updated_at=? WHERE id IN (?,?)')
+      .run('2020-01-01T00:00:00.000Z', old.id, backlog.id);
+    sqlite
+      .prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1001)
+         INSERT INTO epics(id,project_id,title,status_id,parent_id,created_at,updated_at)
+         SELECT 'sub-'||i, ?, 'Sub', ?, ?, '2099-01-01', '2099-01-01' FROM n`,
+      )
+      .run(projectId, parent.statusId, parent.id);
+    const list = async (query = '') => {
+      const url = `/api/epics?projectId=${projectId}&limit=1000&type=active${query}`;
+      const response = await app.inject({ method: 'GET', url });
+      expect(response.statusCode).toBe(200);
+      return response.json<{ items: Epic[]; total: number }>();
+    };
+
+    const roots = await list('&parentOnly=true');
+    expect(roots.items.map(({ id }) => id).sort()).toEqual([parent.id, old.id, backlog.id].sort());
+    expect(roots.total).toBe(3);
+    expect(roots.items.find(({ id }) => id === old.id)?.kind).toBeNull();
+    for (const query of ['', '&parentOnly=false']) {
+      const all = await list(query);
+      expect(all.total).toBe(3 + 2 + 1001);
+      expect(all.items).toHaveLength(1000);
+      expect(all.items.some(({ id }) => id === old.id)).toBe(false);
+    }
+  });
+
+  it('gives the Board every root of a project with more than 1,000, also an old draft with no kind', async () => {
+    const { projectId } = parent;
+    const draft = await storage.createStatus({
+      projectId,
+      label: 'Draft',
+      color: '#000000',
+      position: 100,
+    });
+    const old = await storage.createEpicForProject(projectId, {
+      title: 'Old draft',
+      statusId: draft.id,
+    });
+    sqlite.prepare("UPDATE epics SET updated_at='2020-01-01' WHERE id=?").run(old.id);
+    sqlite
+      .prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1200)
+         INSERT INTO epics(id,project_id,title,status_id,created_at,updated_at)
+         SELECT 'root-'||i, ?, 'Root', ?, '2099-01-01', '2099-01-01' FROM n`,
+      )
+      .run(projectId, parent.statusId);
+    const urls: string[] = [];
+    const board = await fetchEpics(projectId, 'active', async (input) => {
+      urls.push(String(input));
+      const response = await app.inject({ method: 'GET', url: String(input) });
+      return { ok: response.statusCode === 200, json: async () => response.json() } as Response;
+    });
+    expect(urls).toHaveLength(2);
+    expect(board.total).toBe(1202);
+    expect(new Set(board.items.map(({ id }) => id)).size).toBe(1202);
+    expect(board.items.at(-1)).toMatchObject({ id: old.id, kind: null, statusId: draft.id });
   });
 
   it('inherits the parent track and rejects cross-track parent and assignee changes in SQLite', async () => {

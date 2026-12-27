@@ -17,6 +17,11 @@ import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
 import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import { SessionCoordinatorService } from './session-coordinator.service';
+import { checkSession } from '../../terminal/services/terminal-io/lifecycle';
+import {
+  FakeProcessExecutor,
+  UNCLEAR_TMUX_REPLIES,
+} from '../../terminal/services/process-executor/fake-process-executor';
 import { SessionsService } from './sessions.service';
 import { SessionImageUploadService } from './session-image-upload.service';
 
@@ -52,7 +57,7 @@ describe('SessionImageUploadService', () => {
         { provide: TerminalSessionRegistry, useFactory: () => new TerminalSessionRegistry() },
         {
           provide: TerminalIOService,
-          useValue: { sessionExists: jest.fn().mockResolvedValue(true) },
+          useValue: { checkSession: jest.fn().mockResolvedValue('alive') },
         },
         {
           provide: SessionsService,
@@ -116,19 +121,35 @@ describe('SessionImageUploadService', () => {
     expect(await readdir(scratch)).toEqual([]);
   });
 
+  it.each(UNCLEAR_TMUX_REPLIES)(
+    'refuses and stores nothing when tmux gives %s',
+    async (_n, reply) => {
+      const executor = new FakeProcessExecutor();
+      executor.setDefaultResponse(reply);
+      jest
+        .spyOn(terminal, 'checkSession')
+        .mockImplementation((target, signal) => checkSession(executor, target, signal));
+      await expect(upload(Readable.from([png]))).rejects.toMatchObject({
+        statusCode: 409,
+        code: 'TERMINAL_CHECK_FAILED',
+      });
+      expect(await readdir(scratch)).toEqual([]);
+    },
+  );
+
   it('counts simultaneous uploads across the backend and releases capacity on cancellation', async () => {
     const controller = new AbortController();
     let probesStarted!: () => void;
     const allChecking = new Promise<void>((resolve) => (probesStarted = resolve));
     const stopped = jest.fn();
-    const probe = jest.spyOn(terminal, 'sessionExists').mockImplementation((_target, signal) => {
+    const probe = jest.spyOn(terminal, 'checkSession').mockImplementation((_target, signal) => {
       if (probe.mock.calls.length === SESSION_IMAGE_LIMITS.concurrentUploads) probesStarted();
-      return new Promise<boolean>((resolve) =>
+      return new Promise<'gone'>((resolve) =>
         signal!.addEventListener(
           'abort',
           () => {
             stopped();
-            resolve(false);
+            resolve('gone');
           },
           { once: true },
         ),
@@ -161,7 +182,7 @@ describe('SessionImageUploadService', () => {
     await Promise.all(pending);
     expect(stopped).toHaveBeenCalledTimes(streams.length);
     streams.forEach((s) => s.destroy());
-    probe.mockResolvedValue(true);
+    probe.mockResolvedValue('alive');
 
     let unlock!: () => void;
     const locked = coordinator.withAgentLock(

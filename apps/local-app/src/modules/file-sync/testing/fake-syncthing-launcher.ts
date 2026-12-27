@@ -78,6 +78,9 @@ export class FakeSyncthingLauncher extends SyncthingLauncher {
   lookup: SyncthingBinaryLookup = { found: true, path: '/fake/syncthing', version: 'v2.1.5' };
   /** What POST /rest/system/shutdown does. */
   onShutdown: 'exit' | 'ignore' = 'exit';
+  /** When the API of the next runs opens after the spawn; null: never. */
+  apiOpensAfterMs: number | null = 0;
+  onTerminate: 'exit' | 'ignore' = 'exit';
   /** Answers to successive GET /rest/config/restart-required; false once exhausted. */
   restartRequired: boolean[] = [];
   privileged = false;
@@ -88,6 +91,7 @@ export class FakeSyncthingLauncher extends SyncthingLauncher {
     rescanIntervalS?: number;
   }> = [];
   readonly runs: FakeSyncthingRun[] = [];
+  readonly terminations: number[] = [];
   readonly kills: number[] = [];
   private nextPid = 40_000;
 
@@ -151,7 +155,11 @@ export class FakeSyncthingLauncher extends SyncthingLauncher {
     });
     // A taken port makes the real binary exit at startup.
     server.once('error', () => run.crashChild());
-    server.listen(run.apiPort, '127.0.0.1');
+    const listen = () => {
+      if (run.childAlive) server.listen(run.apiPort, '127.0.0.1');
+    };
+    if (this.apiOpensAfterMs === 0) listen();
+    else if (this.apiOpensAfterMs !== null) setTimeout(listen, this.apiOpensAfterMs);
     this.runs.push(run);
     return run;
   }
@@ -169,6 +177,12 @@ export class FakeSyncthingLauncher extends SyncthingLauncher {
     return this.runs.some(
       (r) => (r.pid === pid && r.parentAlive) || (r.childPid === pid && r.childAlive),
     );
+  }
+
+  terminate(pid: number): void {
+    this.terminations.push(pid);
+    if (this.onTerminate === 'ignore') return;
+    this.runs.find((run) => run.pid === pid || run.childPid === pid)?.crashChild();
   }
 
   kill(pid: number): void {

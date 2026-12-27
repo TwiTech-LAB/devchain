@@ -95,6 +95,7 @@ export function generateHostInstallBlock(options: HostInstallBlockOptions): stri
 DEVCHAIN_NODE_VERSION=${shellQuote(pins.nodeVersion)}
 DEVCHAIN_SYNCTHING_VERSION=${shellQuote(pins.syncthingVersion)}
 DEVCHAIN_NPM_REGISTRY=${shellQuote(pins.npmRegistry)}
+DEVCHAIN_NPM_REGISTRY_ORIGIN=${shellQuote(new URL(pins.npmRegistry).origin)}
 DEVCHAIN_BOOTSTRAP_PACKAGE=${shellQuote(pins.bootstrap.package)}
 DEVCHAIN_BOOTSTRAP_VERSION=${shellQuote(pins.bootstrap.version)}
 DEVCHAIN_BOOTSTRAP_SHA256=${shellQuote(pins.bootstrap.sha256)}
@@ -294,6 +295,7 @@ devchain_host_install() {
       "$DEVCHAIN_NPM_REGISTRY" \
       'https://antigravity.google/'; do
       if ! curl -fsSI --max-time 10 "$url" >/dev/null; then
+        if [ "$url" = "$DEVCHAIN_NPM_REGISTRY" ]; then url="$DEVCHAIN_NPM_REGISTRY_ORIGIN"; fi
         devchain_fail "Cannot reach $url"
       fi
     done
@@ -303,8 +305,8 @@ devchain_host_install() {
     status="\${status:-000}"
     case "$status" in
       200) ;;
-      404) devchain_fail "The npm registry $DEVCHAIN_NPM_REGISTRY has no devchain-cli $DEVCHAIN_VERSION. Publish it there, or start DevChain on this PC with HOST_NPM_REGISTRY set to a registry that has it." ;;
-      *) devchain_fail "Could not verify devchain-cli $DEVCHAIN_VERSION at $DEVCHAIN_NPM_REGISTRY (answered $status)." ;;
+      404) devchain_fail "The npm registry $DEVCHAIN_NPM_REGISTRY_ORIGIN has no devchain-cli $DEVCHAIN_VERSION. Publish it there, or start DevChain on this PC with HOST_NPM_REGISTRY set to a registry that has it." ;;
+      *) devchain_fail "Could not verify devchain-cli $DEVCHAIN_VERSION at $DEVCHAIN_NPM_REGISTRY_ORIGIN (answered $status)." ;;
     esac
   fi
 

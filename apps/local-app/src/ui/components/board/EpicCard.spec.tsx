@@ -109,6 +109,20 @@ function renderCard(epic = createEpic(), isActiveParent = false) {
   return props;
 }
 
+it.each([
+  [null, 'phase', 'Phase'],
+  [null, null, null],
+  ['root', 'phase', null],
+] as const)(
+  'shows a type badge only for classified roots (parent %s, type %s)',
+  (parentId, kind, label) => {
+    renderCard(createEpic({ parentId, kind }));
+    if (label) expect(screen.getByText(label)).toBeVisible();
+    else
+      expect(screen.queryByText(/^(Phase|Backlog|General|Remediation|Unclassified)$/)).toBeNull();
+  },
+);
+
 const externalSource: ExternalTaskSourceSummary = {
   id: 'link-1',
   managed: false,

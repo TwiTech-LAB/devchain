@@ -3,8 +3,9 @@ import { ReviewsService } from './reviews.service';
 import { STORAGE_SERVICE, type StorageService } from '../../storage/interfaces/storage.interface';
 import { EventsService } from '../../events/services/events.service';
 import { GitService } from '../../git/services/git.service';
-import type { Review, ReviewComment } from '../../storage/models/domain.models';
+import type { Agent, Review, ReviewComment } from '../../storage/models/domain.models';
 import { ValidationError, NotFoundError, ForbiddenError } from '../../../common/errors/error-types';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 
@@ -38,7 +39,7 @@ describe('ReviewsService', () => {
   beforeEach(async () => {
     storage = {
       getProject: jest.fn(),
-      getAgent: jest.fn(),
+      getAgent: jest.fn(async (id: string) => ({ id, projectId }) as Agent),
       createReview: jest.fn(),
       getReview: jest.fn(),
       updateReview: jest.fn(),
@@ -65,6 +66,7 @@ describe('ReviewsService', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ReviewsService,
+        ProjectChangeJournal,
         { provide: STORAGE_SERVICE, useValue: storage },
         { provide: EventsService, useValue: eventsService },
         { provide: GitService, useValue: gitService },
@@ -480,7 +482,11 @@ describe('ReviewsService', () => {
           makeComment({ authorType: 'agent', authorAgentId: 'agent-1' }),
         );
         storage.getProject.mockResolvedValue({ id: projectId, name: 'Test Project' } as never);
-        storage.getAgent.mockResolvedValue({ id: 'agent-1', name: 'Agent One' } as never);
+        storage.getAgent.mockResolvedValue({
+          id: 'agent-1',
+          projectId,
+          name: 'Agent One',
+        } as never);
 
         await service.createComment(reviewId, {
           content: 'Targeted review comment',

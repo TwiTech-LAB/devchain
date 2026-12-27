@@ -1,5 +1,6 @@
 import { RemoteApiKeyService } from '../remotes/auth/remote-api-key.service';
 import { remoteFetch, requireRemoteTls } from '../remotes/transport/remote-tls';
+import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import { VaultUnavailableError } from '../../common/errors/error-types';
@@ -9,8 +10,11 @@ import {
   type ProviderAuthStorage,
   type RemoteStorage,
 } from '../storage/interfaces/storage.interface';
+import { ambiguousProviders, ProviderAuthNotSavedError } from './provider-auth-not-saved.error';
+import type { KeptLoginCopy, LoginCopy, UnsavedLogin } from './provider-auth.dto';
 import type { ProviderAuthFamilyReport } from './provider-auth-watcher.service';
-import { ProviderAuthVaultService } from './provider-auth-vault.service';
+import { ProviderAuthVaultService, type LoginCopies } from './provider-auth-vault.service';
+import type { KeptLogin } from './vm-logins';
 
 const logger = createLogger('ProviderAuthWriteback');
 
@@ -41,8 +45,16 @@ export interface PulledFamilyStatus {
 }
 
 export interface PullFamiliesResult {
-  /** True when the host answered; false means the report is the last stored one. */
+  /** True when the host answered and home stored its content; else the report is the last stored one. */
   pulled: boolean;
+  /** Providers with several held logins for one login file: only a Release can settle them. */
+  ambiguous?: string[];
+  /** Providers whose content arrived but could not be stored. */
+  notStored?: string[];
+  /** The logins that only the VM has, with names such as `codex` or `opencode:<provider id>`. */
+  unsavedLogins?: UnsavedLogin[];
+  /** Held entries that this pull did not refresh, because the VM has another login or none. */
+  keptLogins?: KeptLogin[];
   families: PulledFamilyStatus[];
 }
 
@@ -113,7 +125,7 @@ export class ProviderAuthWritebackService {
         // Write-back only updates families checked out to this remote; with none
         // there is nothing to pull, so the poll skips the host request.
         if ((await this.vault.familiesOfRemote(remoteId)).length === 0) return;
-        await this.pull(remoteId, baseUrl, certificate);
+        await this.pull(remoteId, baseUrl, certificate, randomUUID());
       } catch (error) {
         logger.debug({ err: error, remoteId }, 'Family write-back pull skipped');
       }
@@ -123,48 +135,173 @@ export class ProviderAuthWritebackService {
   /**
    * The synchronous pull before a reset or delete: newest content when the
    * host answers; with the host down the vault keeps the last stored payload
-   * and the result carries its `lastWritebackAt`.
+   * and the result carries its `lastWritebackAt`. The ids in `unsavedLogins` are valid for
+   * `operationId`; without one, no confirmation can match them. Only `copies` stores a login as a
+   * new entry.
    */
-  pullFamiliesNow(remoteId: string): Promise<PullFamiliesResult> {
-    return this.track(remoteId, () => this.pullFamiliesUnpaused(remoteId));
+  pullFamiliesNow(
+    remoteId: string,
+    operationId: string = randomUUID(),
+    copies?: LoginCopies,
+  ): Promise<PullFamiliesResult> {
+    return this.track(remoteId, () => this.pullFamiliesUnpaused(remoteId, operationId, copies));
   }
 
-  private async pullFamiliesUnpaused(remoteId: string): Promise<PullFamiliesResult> {
+  private async pullFamiliesUnpaused(
+    remoteId: string,
+    operationId: string,
+    copies?: LoginCopies,
+  ): Promise<PullFamiliesResult> {
     if (await this.isPaused(remoteId)) {
       return { pulled: false, families: await this.vault.familiesOfRemote(remoteId) };
     }
     const remote = await this.storage.getRemote(remoteId);
     let pulled = false;
+    let unsavedLogins: UnsavedLogin[] = [];
+    let keptLogins: KeptLogin[] = [];
+    let notSaved: Pick<PullFamiliesResult, 'ambiguous' | 'notStored'> = {};
     try {
       if (remote.baseUrl) {
         const { baseUrl, certificate } = requireRemoteTls(remote);
-        await this.pull(remoteId, baseUrl, certificate);
+        // The caller may destroy the VM next, so ask for every file and not only for changes.
+        this.lastSeenMtimes.delete(remoteId);
+        ({ unsavedLogins, keptLogins } = await this.pull(
+          remoteId,
+          baseUrl,
+          certificate,
+          operationId,
+          copies,
+        ));
         pulled = true;
       }
     } catch (error) {
       // The host answered but home cannot store its content: going on with the
       // last report would release or destroy the VM's newer logins.
       if (error instanceof VaultUnavailableError) throw error;
+      if (error instanceof ProviderAuthNotSavedError) {
+        const { ambiguous, failed } = error;
+        ({ unsavedLogins, keptLogins } = error);
+        notSaved = {
+          ...(ambiguous.length > 0 && { ambiguous }),
+          ...(failed.length > 0 && { notStored: failed }),
+        };
+      }
       logger.warn(
         { err: error, remoteId },
         'Families pull before reset/delete used the last report',
       );
     }
-    return { pulled, families: await this.vault.familiesOfRemote(remoteId) };
+    return {
+      pulled,
+      ...notSaved,
+      ...(unsavedLogins.length > 0 && { unsavedLogins }),
+      ...(keptLogins.length > 0 && { keptLogins }),
+      families: await this.vault.familiesOfRemote(remoteId),
+    };
   }
 
-  private async pull(remoteId: string, baseUrl: string, certificate: string): Promise<void> {
+  /**
+   * The logins of `providers` that are lost when their files on the VM go. Writes only `copies`, so
+   * it also works while the write-back is paused. Null when the VM cannot be read.
+   */
+  async loginsOnlyOnVm(
+    remoteId: string,
+    providers: string[],
+    operationId: string,
+    copies?: LoginCopies,
+  ): Promise<UnsavedLogin[] | null> {
+    const reports = await this.readAllFamilies(remoteId);
+    if (!reports) return null;
+    return this.vault.loginsOnlyOnVm(
+      remoteId,
+      reports.filter(({ provider }) => providers.includes(provider)),
+      operationId,
+      copies,
+    );
+  }
+
+  /** Every login file of the VM; null when it cannot be read. */
+  private async readAllFamilies(remoteId: string): Promise<ProviderAuthFamilyReport[] | null> {
+    try {
+      const { baseUrl, certificate } = requireRemoteTls(await this.storage.getRemote(remoteId));
+      return await this.fetchFamilies(remoteId, baseUrl, certificate, 0);
+    } catch (error) {
+      logger.warn({ err: error, remoteId }, 'The logins on the VM could not be read');
+      return null;
+    }
+  }
+
+  /**
+   * Deletes the copies of a cancelled operation that the VM provably still has, because it renews
+   * the login and a free copy then goes out of date. A copy stays without this proof, when it was
+   * changed, or when a VM or another open operation uses it. Never throws.
+   */
+  async removeCopies(
+    remoteId: string,
+    operationId: string,
+    copies: readonly LoginCopy[],
+  ): Promise<{ removed: LoginCopy[]; kept: KeptLoginCopy[] }> {
+    const removed: LoginCopy[] = [];
+    const kept: KeptLoginCopy[] = [];
+    const reports = await this.readAllFamilies(remoteId);
+    for (const copy of copies) {
+      if (!reports || !(await this.isCopyOnVm(copy, reports))) {
+        kept.push({ ...copy, reason: 'unproven' });
+        continue;
+      }
+      try {
+        const used = (
+          await this.storage.listRemoteOperations({ states: ['running', 'failed'] })
+        ).some(
+          ({ id, details }) => id !== operationId && JSON.stringify(details).includes(copy.entryId),
+        );
+        const gone =
+          !used &&
+          (await this.storage.deleteUnchangedProviderAuthEntry(copy.entryId, copy.updatedAt));
+        (gone ? removed : kept).push(copy);
+      } catch (error) {
+        logger.warn({ err: error, entryId: copy.entryId }, 'A saved login copy was not removed');
+        kept.push({ ...copy, reason: 'delete-failed' });
+      }
+    }
+    return { removed, kept };
+  }
+
+  /** A failed check is no proof, for example while the Vault is locked. */
+  private async isCopyOnVm(copy: LoginCopy, reports: ProviderAuthFamilyReport[]): Promise<boolean> {
+    try {
+      return await this.vault.isCopyOnVm(copy, reports);
+    } catch (error) {
+      logger.warn({ err: error, entryId: copy.entryId }, 'A saved login copy was not compared');
+      return false;
+    }
+  }
+
+  private async pull(
+    remoteId: string,
+    baseUrl: string,
+    certificate: string,
+    operationId: string,
+    copies?: LoginCopies,
+  ): Promise<{ unsavedLogins: UnsavedLogin[]; keptLogins: KeptLogin[] }> {
+    // The time seen so far belongs to one of several entries. Ask for everything until a
+    // Release leaves one entry, which then gets the content of the VM.
+    if (ambiguousProviders(await this.vault.familiesOfRemote(remoteId)).length > 0) {
+      this.lastSeenMtimes.delete(remoteId);
+    }
     const since = this.lastSeenMtimes.get(remoteId) ?? 0;
     const families = await this.fetchFamilies(remoteId, baseUrl, certificate, since);
-    if (families.length === 0) return;
+    // An empty answer to a full request means that the VM has no login file at all.
+    if (families.length === 0 && since > 0) return { unsavedLogins: [], keptLogins: [] };
     let newest = since;
     for (const family of families) {
       for (const file of family.files) {
         newest = Math.max(newest, file.mtime);
       }
     }
-    await this.vault.writeBackFamilies(remoteId, families);
+    const result = await this.vault.writeBackFamilies(remoteId, families, operationId, copies);
     this.lastSeenMtimes.set(remoteId, newest);
+    return result;
   }
 
   /**

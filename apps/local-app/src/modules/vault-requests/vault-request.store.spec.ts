@@ -9,6 +9,8 @@ jest.mock('../../common/logging/logger', () => ({
 }));
 
 import { eventCatalog, type EventName } from '../events/catalog';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
+import type { SessionRowStore } from '../storage/sessions/session-row.store';
 import type { EventsService } from '../events/services/events.service';
 import {
   VAULT_REQUEST_TTL_MS,
@@ -19,6 +21,7 @@ import {
 describe('VaultRequestStore', () => {
   let published: Array<{ name: EventName; payload: Record<string, unknown> }>;
   let store: VaultRequestStore;
+  let journal: ProjectChangeJournal;
 
   const ask = (overrides: Partial<NewVaultRequest> = {}): NewVaultRequest => ({
     projectId: 'A',
@@ -48,7 +51,16 @@ describe('VaultRequestStore', () => {
         return 'event-id';
       }),
     } as unknown as EventsService;
-    store = new VaultRequestStore(events);
+    journal = new ProjectChangeJournal();
+    const rows: Pick<SessionRowStore, 'getSessionProjectScope'> = {
+      getSessionProjectScope: (sessionId) => ({
+        sessionId,
+        agentId: 'agent-1',
+        projectId: 'A',
+        trackId: 'track-1',
+      }),
+    };
+    store = new VaultRequestStore(events, rows as SessionRowStore, journal);
   });
 
   afterEach(() => {
@@ -74,6 +86,50 @@ describe('VaultRequestStore', () => {
       'OTHER_KEY',
     ]);
     expect(published.filter((event) => event.name === 'vault.request.pending')).toHaveLength(3);
+  });
+
+  const changes = () => {
+    const { generation } = journal.readAfter('A', null, 0);
+    return journal
+      .readAfter('A', generation, 0)
+      .entries.map(({ seq: _seq, at: _at, ...entry }) => entry);
+  };
+
+  it.each(['fulfilled', 'denied', 'expired'] as const)(
+    'records a request and that it was %s, without its name and description',
+    async (outcome) => {
+      const { request } = await store.add(ask());
+      await store.add(ask());
+      if (outcome === 'expired') await jest.advanceTimersByTimeAsync(VAULT_REQUEST_TTL_MS);
+      else await store.resolve(request.requestId, outcome, { reason: 'A reason' });
+
+      const common = {
+        kind: 'vault_request',
+        ref: request.requestId,
+        trackId: 'track-1',
+        related: { agentId: 'agent-1', sessionId: 'session-1' },
+      };
+      expect(changes()).toEqual([
+        { ...common, code: 'pending' },
+        { ...common, code: 'resolved', reason: outcome },
+      ]);
+    },
+  );
+
+  it('records nothing for a request that a VM owns', async () => {
+    const { request } = await store.add(ask());
+    const mirrored = { ...request, requestId: '55555555-5555-4555-8555-555555555555' };
+    const before = changes();
+    await store.syncRemote('vm', [mirrored], 1_000);
+    await store.resolve(mirrored.requestId, 'fulfilled');
+    await store.syncRemote('vm', [], 1_000);
+    await store.syncRemote('vm', [mirrored], 1_000);
+    await store.dropRemote('vm');
+    expect(resolvedStatuses()).toEqual([
+      ['API_TOKEN', 'fulfilled'],
+      ['API_TOKEN', 'expired'],
+    ]);
+    expect(changes()).toEqual(before);
   });
 
   it('ends a request once when two surfaces answer it at the same time', async () => {

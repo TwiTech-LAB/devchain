@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import {
   ConflictError,
   NotFoundError,
+  RemoteApiKeyUnreadableError,
   ValidationError,
 } from '../../../../common/errors/error-types';
 import { certificateFingerprint, normalizeCertificate } from '../../../../common/tls/certificate';
@@ -26,6 +27,7 @@ import type {
 } from '../../models/domain.models';
 import { isSqliteUniqueConstraint, normalizeListOptions } from '../helpers/storage-helpers';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
+import { writeSetting } from '../helpers/external-link-receipts';
 import { forgetLinkReleases } from '../helpers/pending-link-releases';
 import { forgetVmLinkOwner, markVmLinkOwner, readVmLinkOwner } from '../helpers/vm-link-owners';
 import type { IntegrationCredentialCipher } from '../integration-credential-cipher';
@@ -74,6 +76,7 @@ interface VmProviderConnectionRow {
 }
 
 const REMOTE_API_KEY_CONTEXT = 'devchain-remote-api-key-v1';
+const pendingApiKeySetting = (remoteId: string) => `remotes.home.pendingApiKey.${remoteId}`;
 const VM_PROVIDER_SECRET_CONTEXT = 'devchain-vm-provider-token-v1';
 
 function tokenSecretBinding(id: string): StoredSecretBinding {
@@ -138,9 +141,12 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
 
   async readRemoteApiKey(id: string): Promise<string | null> {
     const ciphertext = this.readRemoteApiKeyCiphertext(id);
-    return ciphertext === null
-      ? null
-      : this.cipher.decryptValue(ciphertext, REMOTE_API_KEY_CONTEXT);
+    if (ciphertext === null) return null;
+    try {
+      return this.cipher.decryptValue(ciphertext, REMOTE_API_KEY_CONTEXT);
+    } catch {
+      throw new RemoteApiKeyUnreadableError();
+    }
   }
 
   private readRemoteApiKeyCiphertext(id: string): string | null {
@@ -168,10 +174,36 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
       this.rawClient
         .prepare('UPDATE remotes SET credential_ciphertext = ?, updated_at = ? WHERE id = ?')
         .run(ciphertext, new Date().toISOString(), id);
+      this.deletePendingRemoteApiKeySync(id);
       if (previous === null || !this.matchesRemoteApiKey(previous, key)) {
         this.invalidateOperatorVmBinding(id);
       }
     });
+  }
+
+  async readPendingRemoteApiKey(id: string): Promise<string | null> {
+    const row = this.rawClient
+      .prepare('SELECT value FROM settings WHERE key = ?')
+      .get(pendingApiKeySetting(id)) as { value: string } | undefined;
+    if (!row) return null;
+    try {
+      return this.cipher.decryptValue(row.value, REMOTE_API_KEY_CONTEXT);
+    } catch {
+      logger.warn({ remoteId: id }, 'The pending VM API key could not be decrypted');
+      return null;
+    }
+  }
+
+  async savePendingRemoteApiKey(id: string, key: string): Promise<void> {
+    const ciphertext = this.cipher.encryptValue(key, REMOTE_API_KEY_CONTEXT);
+    await this.txRunner.runImmediateQueuedOrJoin(() => {
+      this.getRemoteSync(id);
+      writeSetting(this.rawClient, pendingApiKeySetting(id), ciphertext, new Date().toISOString());
+    });
+  }
+
+  private deletePendingRemoteApiKeySync(id: string): void {
+    this.rawClient.prepare('DELETE FROM settings WHERE key = ?').run(pendingApiKeySetting(id));
   }
 
   async createRemote(data: CreateRemote): Promise<Remote> {
@@ -283,7 +315,7 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
   async updateRemoteName(id: string, rawName: string): Promise<Remote> {
     const name = this.normalizeAndValidateName(rawName);
     return this.txRunner.runImmediateQueuedOrJoin(() => {
-      this.getRemoteSync(id);
+      const { name: previousName } = this.getRemoteSync(id);
 
       try {
         this.rawClient
@@ -293,6 +325,8 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
         this.rethrowNameConflict(error, name);
       }
 
+      // The version of the public settings contains the name of each VM.
+      if (name !== previousName) this.txRunner.afterCommit(this.notifyDirectory);
       logger.info({ remoteId: id }, 'Renamed remote');
       return this.getRemoteSync(id);
     });
@@ -429,6 +463,7 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
       }
 
       this.rawClient.prepare('DELETE FROM remotes WHERE id = ?').run(id);
+      this.deletePendingRemoteApiKeySync(id);
       this.invalidateOperatorVmBinding(id);
       logger.info({ remoteId: id }, 'Deleted remote');
     });
@@ -540,13 +575,17 @@ export class RemoteStorageDelegate extends BaseStorageDelegate implements Remote
     return binding ? readVmLinkOwner(this.rawClient, projectId, binding) : null;
   }
 
-  async deleteRemoteProjectBinding(projectId: string): Promise<RemoteProjectBinding | null> {
+  async deleteRemoteProjectBinding(
+    projectId: string,
+    options?: { ownerLost: boolean },
+  ): Promise<RemoteProjectBinding | null> {
     return this.txRunner.runImmediateQueuedOrJoin(() => {
       const current = this.getBindingSync(projectId);
       if (current) {
         this.rawClient
           .prepare('DELETE FROM remote_project_bindings WHERE project_id = ?')
           .run(projectId);
+        if (options?.ownerLost) this.sessionUsage.sealOwnerLostSync(projectId);
         // Home owns the project again: no VM can send these receipts any more.
         this.rawClient
           .prepare('DELETE FROM external_link_receipts WHERE project_id = ?')

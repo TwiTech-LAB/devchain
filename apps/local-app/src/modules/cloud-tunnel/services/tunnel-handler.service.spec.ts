@@ -43,8 +43,11 @@ describe('TunnelHandlerService', () => {
   const cloudSessionStub = {
     verifyE2eeEnrollment: async () => ({ enrollment: 'unsigned', reason: 'missing' }),
   } as unknown as CloudSessionManagerService;
-  const deviceStoreStub = { get: () => null } as unknown as E2eeDeviceStoreService;
-  const pairingStub = {} as E2eePairingService;
+  const deviceStoreStub = {
+    get: () => null,
+    isUnpaired: () => false,
+  } as unknown as E2eeDeviceStoreService;
+  const pairingStub = { waitForScan: async () => {} } as unknown as E2eePairingService;
   const broadcasterStub = { broadcastEvent: jest.fn() };
   const buildHandler = (
     storage: object = {},
@@ -1858,7 +1861,7 @@ describe('TunnelHandlerService', () => {
       ).resolves.toMatchObject({
         result: { kid: SENDER_KID, routingKid: ROUTING_KID, bound: true },
       });
-      expect(bind).toHaveBeenCalledWith(SENDER_KID, ROUTING_KID);
+      expect(bind).toHaveBeenCalledWith(SENDER_KID, ROUTING_KID, false);
       expect(bind).toHaveBeenCalledTimes(1);
     });
 

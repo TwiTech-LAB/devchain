@@ -13,6 +13,7 @@ import { RemoteOperationRunner } from '../../modules/remotes/operations/remote-o
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { HostSharedVmStore } from '../../modules/remotes/host/host-shared-vm.store';
+import { ProjectChangeJournal } from '../../modules/project-changes/project-change-journal';
 import { RemoteHealthService } from '../../modules/remotes/services/remote-health.service';
 
 const KEY = `dck_${'s'.repeat(43)}`;
@@ -56,7 +57,7 @@ export class SharedVmGuardFixture {
         this.countDb = new Database(join(dataDir, 'devchain.db'));
         return builder
           .overrideProvider(HostSharedVmStore)
-          .useValue(new HostSharedVmStore(drizzle(this.countDb)));
+          .useValue(new HostSharedVmStore(drizzle(this.countDb), new ProjectChangeJournal()));
       },
     });
     // Both pairs share env, as documented by the base fixture. Only the owner
@@ -250,6 +251,8 @@ export class SharedVmGuardFixture {
     };
     if (order !== 'fence-first') {
       this.onPull = async () => {
+        // The operation saves the logins again right before the delete.
+        this.onPull = undefined;
         start();
         if (!(await admitted)) throw new Error(JSON.stringify(await report()));
       };

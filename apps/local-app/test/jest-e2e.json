@@ -2,7 +2,7 @@
   "displayName": "e2e",
   "moduleFileExtensions": ["js", "json", "ts"],
   "rootDir": ".",
-  "testEnvironment": "node",
+  "testEnvironment": "<rootDir>/jest-node-environment.cjs",
   "testRegex": ".e2e-spec.ts$",
   "setupFilesAfterEnv": ["<rootDir>/../src/test-setup-node.ts", "<rootDir>/jest-e2e.setup.ts"],
   "moduleNameMapper": {

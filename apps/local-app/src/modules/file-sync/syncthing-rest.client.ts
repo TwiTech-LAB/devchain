@@ -83,8 +83,8 @@ export class SyncthingRestClient {
       .requiresRestart;
   }
 
-  async shutdown(): Promise<void> {
-    await this.request('POST', '/rest/system/shutdown');
+  async shutdown(timeoutMs?: number): Promise<void> {
+    await this.request('POST', '/rest/system/shutdown', undefined, timeoutMs);
   }
 
   async request(

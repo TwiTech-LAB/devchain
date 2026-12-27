@@ -4,6 +4,7 @@ import { Injectable } from '@nestjs/common';
 import { AppError } from '../../../../common/errors/error-types';
 import { TerminalSessionRegistry } from '../terminal-session/terminal-session-registry';
 import { TerminalIOService } from '../terminal-io/terminal-io.service';
+import { TerminalCheckFailedError } from '../terminal-io/terminal-check-failed.error';
 import { HumanPromptInputService } from '../human-prompt-input.service';
 
 /**
@@ -23,6 +24,11 @@ const NAMED_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 const DIGIT_PATTERN = /^[0-9]$/;
+
+/** The keys that `sendKey` accepts. */
+export function isKeyPadKey(key: string): boolean {
+  return NAMED_KEYS.has(key) || DIGIT_PATTERN.test(key);
+}
 
 /**
  * Minimum spacing between two accepted keys to the SAME session. Bounded input only — the
@@ -47,9 +53,10 @@ const lastAcceptedAtBySession = new Map<string, number>();
  * choice without submitting. Throws `INVALID_KEY` for anything outside the whitelist.
  */
 function toSendControlArgs(key: string): string[] {
-  if (NAMED_KEYS.has(key)) return [key];
-  if (DIGIT_PATTERN.test(key)) return ['-l', '--', key];
-  throw new AppError('Key rejected by the mobile input whitelist.', 'INVALID_KEY', 400, { key });
+  if (!isKeyPadKey(key)) {
+    throw new AppError('Key rejected by the mobile input whitelist.', 'INVALID_KEY', 400, { key });
+  }
+  return DIGIT_PATTERN.test(key) ? ['-l', '--', key] : [key];
 }
 
 /**
@@ -88,10 +95,17 @@ export class TerminalKeyInputFacade {
    * `signalInput` runs after liveness passes (aligning the mobile press with the same
    * presence/activity tracking the desktop path uses). A per-session min-gap blunts bursts.
    *
-   * Throws {@link AppError} with codes `RATE_LIMITED`, `INVALID_KEY`, or
-   * `SESSION_NOT_RUNNING`; `toJsonRpcError` preserves each under `error.data.code`.
+   * `fromOperator`: the pane refuses the key with `PromptNotClearError` while the provider waits for
+   * an answer that only the user may give.
+   *
+   * Throws {@link AppError} with codes `RATE_LIMITED`, `INVALID_KEY`,
+   * `SESSION_NOT_RUNNING`, or `TERMINAL_CHECK_FAILED`; `toJsonRpcError` preserves each under `error.data.code`.
    */
-  async sendKey(sessionId: string, key: string): Promise<{ ok: true }> {
+  async sendKey(
+    sessionId: string,
+    key: string,
+    { fromOperator = false }: { fromOperator?: boolean } = {},
+  ): Promise<{ ok: true }> {
     if (isWithinGap(sessionId)) {
       throw new AppError(
         'Too many keys sent to this session in quick succession.',
@@ -117,8 +131,9 @@ export class TerminalKeyInputFacade {
 
     const expectedGeneration = this.humanPromptInput.observe(target.name);
 
-    const alive = await this.terminalIO.sessionExists(target);
-    if (!alive) {
+    const presence = await this.terminalIO.checkSession(target);
+    if (presence === 'unknown') throw new TerminalCheckFailedError();
+    if (presence === 'gone') {
       throw new AppError(
         'The tmux session backing this session is no longer running.',
         'SESSION_NOT_RUNNING',
@@ -132,7 +147,10 @@ export class TerminalKeyInputFacade {
       DIGIT_PATTERN.test(key)
         ? { kind: 'text', characterCount: 1 }
         : { kind: 'control', tmuxKey: keys[0]!, expectedGeneration },
-      () => this.terminalIO.sendControl(target, keys),
+      () =>
+        fromOperator
+          ? this.terminalIO.sendControl(target, keys, undefined, { fromOperator })
+          : this.terminalIO.sendControl(target, keys),
     );
 
     // Only an accepted key resets the gap window, so a rejected attempt cannot extend it.

@@ -132,8 +132,8 @@ export function ChangeLoginsDialog({
         {blocked && (
           <p role="alert" className="text-sm text-destructive" data-testid="family-block">
             {count} agent {sessionsAre} running on this VM. Stop them first. On its next token
-            refresh, a running session writes its old login over the new one, so new sessions and
-            the stored login get the old account.
+            refresh, a running session writes its old login over the new one, so new sessions get
+            the old account and DevChain no longer saves the new login.
           </p>
         )}
         {!blocked && changed.length > 0 && sessionsRun && (

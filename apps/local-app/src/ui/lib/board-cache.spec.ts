@@ -76,6 +76,12 @@ describe('Board cache ownership', () => {
     f.expectInvalidated(list, archived, first, second, batch);
   });
 
+  it('refreshes the agent lists and the epics, whose assignee and version change, on agent delete', () => {
+    const f = fixture();
+    f.dispatch('agent.deleted', { agentId: 'agent' }, 'project/project/state');
+    f.expectInvalidated(list, archived, first, second, batch, roster[1]);
+  });
+
   it('includes the roster on track removal', () => {
     const f = fixture();
     f.dispatch('track.removed', { trackId: 'track' }, 'project/project/state');

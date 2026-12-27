@@ -20,6 +20,7 @@ import {
   agentProfiles,
   profileProviderConfigs,
 } from '../../storage/db/schema';
+import { recordProjectChange } from '../../storage/db/record-project-change';
 import { getRawSqliteClient } from '../../storage/db/sqlite-raw';
 import {
   TransactionRunner,
@@ -36,6 +37,7 @@ import type {
   UpdateTeam,
 } from '../../storage/models/domain.models';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import {
   removeTeamFromProjectPresets,
   renameTeamInProjectPresets,
@@ -75,6 +77,8 @@ export class TeamsStore {
   constructor(
     @Inject(DB_CONNECTION) private readonly db: BetterSQLite3Database,
     @Optional() private readonly gate?: ProjectWriteGate,
+    // Not @Optional: a module that does not import the shared journal must fail at start.
+    private readonly journal: ProjectChangeJournal = new ProjectChangeJournal(),
   ) {
     const sqlite = getRawSqliteClient(this.db);
     if (!sqlite || typeof sqlite.exec !== 'function') {
@@ -151,6 +155,10 @@ export class TeamsStore {
         this.writeTeamProfileConfigs(id, data.profileConfigSelections);
       }
 
+      this.recordTeamChange(
+        { id, projectId: data.projectId, trackId: data.trackId ?? null },
+        'created',
+      );
       return {
         id,
         projectId: data.projectId,
@@ -399,6 +407,12 @@ export class TeamsStore {
       }
 
       if (data.memberAgentIds !== undefined) {
+        const previousMembers = this.db
+          .select({ agentId: teamMembers.agentId, projectId: agents.projectId })
+          .from(teamMembers)
+          .innerJoin(agents, eq(agents.id, teamMembers.agentId))
+          .where(eq(teamMembers.teamId, id))
+          .all();
         this.db.delete(teamMembers).where(eq(teamMembers.teamId, id)).run();
 
         if (data.memberAgentIds.length > 0) {
@@ -413,6 +427,7 @@ export class TeamsStore {
             )
             .run();
         }
+        this.recordMembership(current, previousMembers, data.memberAgentIds);
       }
 
       if (data.profileIds !== undefined) {
@@ -486,7 +501,9 @@ export class TeamsStore {
       this.gate?.assertWritable(current.projectId);
 
       const result = this.db.delete(teams).where(eq(teams.id, id)).run();
-      if (result.changes > 0 && current.trackId === null) {
+      if (result.changes === 0) return;
+      this.recordTeamChange(current, 'deleted');
+      if (current.trackId === null) {
         removeTeamFromProjectPresets(this.sqlite, current.projectId, current.name);
       }
     });
@@ -548,7 +565,39 @@ export class TeamsStore {
     this.db.delete(teamProfileConfigs).where(inArray(teamProfileConfigs.teamId, ids)).run();
     this.db.delete(teamProfiles).where(inArray(teamProfiles.teamId, ids)).run();
     this.db.delete(teamMembers).where(inArray(teamMembers.teamId, ids)).run();
-    this.db.delete(teams).where(inArray(teams.id, ids)).run();
+    const deleted = this.db.delete(teams).where(inArray(teams.id, ids)).returning().all();
+    for (const team of deleted) this.recordTeamChange(team, 'deleted');
+  }
+
+  private recordMembership(
+    team: typeof teams.$inferSelect,
+    previous: Array<{ agentId: string; projectId: string }>,
+    next: string[],
+  ): void {
+    const previousIds = new Set(previous.map((member) => member.agentId));
+    for (const agentId of next) {
+      if (!previousIds.has(agentId)) this.recordTeamChange(team, 'member_added', agentId);
+    }
+    for (const { agentId, projectId } of previous) {
+      if (next.includes(agentId)) continue;
+      // Old data can hold a member of another project, whose ID this project may not see.
+      const visibleId = projectId === team.projectId ? agentId : undefined;
+      this.recordTeamChange(team, 'member_removed', visibleId);
+    }
+  }
+
+  private recordTeamChange(
+    { id, projectId, trackId }: Pick<typeof teams.$inferSelect, 'id' | 'projectId' | 'trackId'>,
+    code: 'created' | 'deleted' | 'member_added' | 'member_removed',
+    agentId?: string,
+  ): void {
+    recordProjectChange(
+      this.txRunner,
+      this.journal,
+      projectId,
+      { kind: 'team', code, ref: id, trackId, ...(agentId && { related: { agentId } }) },
+      this.sqlite,
+    );
   }
 
   async getTeamLeadTeams(agentId: string): Promise<Team[]> {
@@ -659,7 +708,7 @@ export class TeamsStore {
     return this.txRunner.runImmediateQueued(() => {
       this.assertTeamWritable(opts.teamId);
       const team = this.db
-        .select({ trackId: teams.trackId })
+        .select({ id: teams.id, projectId: teams.projectId, trackId: teams.trackId })
         .from(teams)
         .where(eq(teams.id, opts.teamId))
         .get();
@@ -687,6 +736,7 @@ export class TeamsStore {
           createdAt: now,
         })
         .run();
+      this.recordTeamChange(team, 'member_added', agent.id);
 
       return agent;
     });

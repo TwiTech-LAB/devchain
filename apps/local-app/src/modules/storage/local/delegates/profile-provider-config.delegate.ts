@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import type {
   CreateIfMissingInput,
   CreateIfMissingResult,
@@ -10,11 +10,15 @@ import {
   type ProfileProviderConfig,
   type UpdateProfileProviderConfig,
 } from '../../models/domain.models';
-import { NotFoundError, ValidationError } from '../../../../common/errors/error-types';
+import {
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from '../../../../common/errors/error-types';
 import { createLogger } from '../../../../common/logging/logger';
 import { isSqliteUniqueConstraint, parseProviderConfigEnv } from '../helpers/storage-helpers';
 import { planProviderConfigPresetRename } from '../../../settings/local/project-preset-references';
-import { agentProfiles, agents, profileProviderConfigs, providers } from '../../db/schema';
+import { agentProfiles, agents, profileProviderConfigs, providers, tracks } from '../../db/schema';
 import { BaseStorageDelegate, type StorageDelegateContext } from './base-storage.delegate';
 
 const logger = createLogger('ProfileProviderConfigStorageDelegate');
@@ -330,6 +334,10 @@ export class ProfileProviderConfigStorageDelegate
         });
       }
 
+      if (data.providerId !== undefined && data.providerId !== current.config.providerId) {
+        this.assertNoValueOfOldProvider(current.config, data);
+      }
+
       const plan =
         newName !== undefined && newName !== current.config.name.trim()
           ? this.planPresetConfigRename(current, newName)
@@ -357,6 +365,59 @@ export class ProfileProviderConfigStorageDelegate
 
     logger.info({ configId: id }, 'Updated profile provider config');
     return updated;
+  }
+
+  /**
+   * A stored model or effort belongs to one provider. The launch passes it on without a check, so
+   * the config and its agents must not keep one when the provider changes.
+   */
+  private assertNoValueOfOldProvider(
+    config: typeof profileProviderConfigs.$inferSelect,
+    data: UpdateProfileProviderConfig,
+  ): void {
+    const fields = (['model', 'effort'] as const).filter(
+      (field) => config[field] !== null && data[field] === undefined,
+    );
+    const overriding = this.db
+      .select({
+        id: agents.id,
+        name: agents.name,
+        trackId: agents.trackId,
+        trackName: tracks.name,
+      })
+      .from(agents)
+      .leftJoin(tracks, eq(tracks.id, agents.trackId))
+      .where(
+        and(
+          eq(agents.providerConfigId, config.id),
+          or(isNotNull(agents.modelOverride), isNotNull(agents.effortOverride)),
+        ),
+      )
+      .orderBy(asc(agents.name), asc(tracks.name))
+      .all();
+    if (!fields.length && !overriding.length) return;
+
+    const steps: string[] = [];
+    if (fields.length) {
+      steps.push(`Set ${fields.join(' and ')} in this request, to a new value or to null.`);
+    }
+    if (overriding.length) {
+      const names = overriding.map(({ name, trackName }) =>
+        trackName === null ? name : `${name} (track ${trackName})`,
+      );
+      steps.push(
+        `First clear the model and effort overrides of these agents, or move the agents to another config: ${names.join(', ')}.`,
+      );
+    }
+    throw new ConflictError(
+      `The provider of config "${config.name}" cannot change while a model or effort of the old provider stays. ${steps.join(' ')}`,
+      {
+        code: 'PROVIDER_CHANGE_KEEPS_MODEL',
+        configId: config.id,
+        fields,
+        agents: overriding.map(({ id, name, trackId }) => ({ id, name, trackId })),
+      },
+    );
   }
 
   private planPresetConfigRename(

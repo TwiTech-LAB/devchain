@@ -130,6 +130,7 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
 
   const terminalRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const sendButtonRef = useRef<HTMLButtonElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const isAuthorityRef = useRef<boolean>(false);
   const isLoadingHistoryRef = useRef<boolean>(false);
@@ -772,17 +773,16 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
       return;
     }
     const input = form.draft.text;
-    if (!input.trim() || !socket.connected) return;
-    claimForInput();
-    socket.emit('terminal:input', { sessionId, data: input });
-    form.clear();
+    if (form.sendingText || !input.trim() || !socket.connected) return;
+    void form.sendText(claimForInput);
     inputRef.current?.focus();
   };
 
   const handleInputKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key !== 'Enter' || event.shiftKey) return;
     event.preventDefault();
-    event.currentTarget.form?.requestSubmit();
+    if (form.enterSends()) event.currentTarget.form?.requestSubmit();
+    else sendButtonRef.current?.focus();
   };
 
   return (
@@ -888,6 +888,17 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
               </button>
             </div>
           )}
+          {form.unconfirmed && (
+            <div role="alert" className="mb-1 flex flex-wrap items-center gap-2 text-xs">
+              <span>
+                Could not confirm this message. It may have arrived. Check the terminal before you
+                send it again.
+              </span>
+              <button type="button" className="underline" onClick={() => xtermRef.current?.focus()}>
+                Inspect terminal
+              </button>
+            </div>
+          )}
           <form onSubmit={handleSubmit} className="flex items-center gap-1.5">
             <Textarea
               ref={inputRef}
@@ -902,10 +913,16 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
               className="min-h-7 max-h-32 resize-y py-1.5 font-mono text-xs"
             />
             <Button
+              ref={sendButtonRef}
               type="submit"
+              onKeyDown={(event) => {
+                // Enter that is still held after it moved the focus here must not press the button.
+                if (event.key === 'Enter' && event.repeat) event.preventDefault();
+              }}
               disabled={
                 !socket.connected ||
                 form.waiting ||
+                form.sendingText ||
                 !form.draft.text.trim() ||
                 (form.draft.images.length > 0 && (!formProject || !isSubscribedRef.current)) ||
                 form.draft.images.some((image) => image.stage !== 'ready') ||
@@ -917,9 +934,11 @@ export const ChatTerminal = forwardRef<ChatTerminalHandle, ChatTerminalProps>(fu
             >
               {form.attempt?.state === 'retryable'
                 ? 'Retry send'
-                : form.attempt?.state === 'sending'
+                : form.attempt?.state === 'sending' || form.sendingText
                   ? 'Sending…'
-                  : 'Send'}
+                  : form.unconfirmed && !form.unconfirmed.edited
+                    ? 'Send again'
+                    : 'Send'}
             </Button>
           </form>
         </div>

@@ -102,7 +102,7 @@ const mockTerminalIO = {
   destroyExpectedSession: jest.fn().mockResolvedValue({ outcome: 'destroyed' }),
   typeCommand: jest.fn().mockResolvedValue(undefined),
   waitForOutput: jest.fn().mockResolvedValue(true),
-  sessionExists: jest.fn().mockResolvedValue(false),
+  checkSession: jest.fn().mockResolvedValue('gone'),
   listAllSessionNames: jest.fn().mockResolvedValue(new Set()),
   startHealthCheck: jest.fn(),
   deliver: jest.fn().mockResolvedValue({ confirmed: true, method: 'bracketed-paste' }),
@@ -111,6 +111,7 @@ const mockTerminalIO = {
 };
 const mockPty = {
   setOutputHandler: jest.fn(),
+  setExitHandler: jest.fn(),
   startStreaming: jest.fn().mockResolvedValue(undefined),
   stopStreaming: jest.fn(),
   isStreaming: jest.fn().mockReturnValue(false),
@@ -791,7 +792,9 @@ describe('session save points and tree API', () => {
       );
       await writeFile(
         rc,
-        'if [ -n "$TMUX_PANE" ]; then\n' +
+        // With a history file this shell would cut the developer's ~/.bash_history to 500 lines.
+        'unset HISTFILE\n' +
+          'if [ -n "$TMUX_PANE" ]; then\n' +
           '  printf "%s\\n" ' +
           paneOutput +
           '\n' +
@@ -823,11 +826,11 @@ describe('session save points and tree API', () => {
       const probeInvocations: { argv: string[]; scriptMode: number; directoryMode: number }[] = [];
       const probeResults: (string | null)[] = [];
       const capturedOutput: string[] = [];
-      const { createEmptySession, destroyExpectedSession, sessionExists, typeCommand } =
+      const { createEmptySession, destroyExpectedSession, checkSession, typeCommand } =
         mockTerminalIO;
       const createFallback = createEmptySession.getMockImplementation()!;
       const destroyFallback = destroyExpectedSession.getMockImplementation()!;
-      const existsFallback = sessionExists.getMockImplementation()!;
+      const existsFallback = checkSession.getMockImplementation()!;
       const typeFallback = typeCommand.getMockImplementation()!;
       createEmptySession.mockImplementation((name: string, options) => {
         if (name.startsWith('devchain-probe-')) probes.push(name);
@@ -848,7 +851,7 @@ describe('session save points and tree API', () => {
           return terminal.destroyExpectedSession(target, policy);
         },
       );
-      sessionExists.mockImplementation(terminal.sessionExists.bind(terminal));
+      checkSession.mockImplementation(terminal.checkSession.bind(terminal));
       typeCommand.mockImplementation(async (target: { name: string }, argv: string[]) => {
         if (!probes.includes(target.name)) return typeFallback(target, argv);
         const [, scriptPath, , resultPath] = argv;
@@ -874,7 +877,7 @@ describe('session save points and tree API', () => {
       });
       try {
         await test({ project, terminal, probeResults });
-        for (const name of probes) expect(await terminal.sessionExists({ name })).toBe(false);
+        for (const name of probes) expect(await terminal.checkSession({ name })).toBe('gone');
         for (const path of resultPaths.values()) {
           await expect(stat(dirname(path))).rejects.toMatchObject({ code: 'ENOENT' });
         }
@@ -899,7 +902,7 @@ describe('session save points and tree API', () => {
       } finally {
         createEmptySession.mockImplementation(createFallback);
         destroyExpectedSession.mockImplementation(destroyFallback);
-        sessionExists.mockImplementation(existsFallback);
+        checkSession.mockImplementation(existsFallback);
         typeCommand.mockImplementation(typeFallback);
         await terminal.beforeApplicationShutdown();
         await executor.run({ argv: ['tmux', 'kill-server'], mode: 'pipe' });
@@ -920,7 +923,7 @@ describe('session save points and tree API', () => {
     async function expectReplacementRunning(terminal: TerminalIOService) {
       expect(sessionStatus(replacementId)).toBe('running');
       expect(sessionStatus(sourceId)).toBe('stopped');
-      expect(await terminal.sessionExists(replacement)).toBe(true);
+      expect(await terminal.checkSession(replacement)).toBe('alive');
       expect(mockTerminalIO.destroyExpectedSession).not.toHaveBeenCalledWith(
         replacement,
         expect.anything(),
@@ -1369,7 +1372,7 @@ describe('session save points and tree API', () => {
                 session: { status: 'running' },
               });
               expect(sessionStatus(replacementId)).toBe('stopped');
-              expect(await terminal.sessionExists(replacement)).toBe(false);
+              expect(await terminal.checkSession(replacement)).toBe('gone');
               expect(await readFile(mcpConfig, 'utf8')).toContain('devchain');
               expect(probeResults).toHaveLength(2);
               expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(3);
@@ -1442,7 +1445,7 @@ describe('session save points and tree API', () => {
             expect(response.statusCode).toBe(201);
             expect(sessionStatus(sourceId)).toBe('running');
             expect(sessionStatus(replacementId)).toBe('stopped');
-            expect(await terminal.sessionExists(replacement)).toBe(false);
+            expect(await terminal.checkSession(replacement)).toBe('gone');
             expect(await readFile(callsPath, 'utf8')).toBe(entry + '\n');
             expect(await launchScript()).toContain("'" + (startup ? binPath : entry) + "'");
             expect(mockTerminalIO.createEmptySession).toHaveBeenCalledTimes(startup ? 2 : 1);
@@ -2036,6 +2039,28 @@ describe('session save points and tree API', () => {
             expect.objectContaining(source),
             ...(operation === 'fork during planning' ? [expect.objectContaining(child)] : []),
           ]);
+          const childRuns = sqlite
+            .prepare(
+              `
+            SELECT r.kind,r.capture_state,r.end_reason,r.source_key,r.ended_at=s.ended_at AS ended_together
+            FROM usage_runs r JOIN sessions s ON s.id=r.session_id
+            WHERE s.parent_session_id=?`,
+            )
+            .all(savePointId);
+          expect(childRuns).toEqual(
+            operation === 'fork during planning'
+              ? [
+                  {
+                    kind: 'fork',
+                    capture_state: 'unavailable',
+                    end_reason: 'failed_launch',
+                    source_key: null,
+                    ended_together: 1,
+                  },
+                ]
+              : [],
+          );
+          expect(gate.isWritable(projectId)).toBe(false);
           expect(mockTerminalIO.createEmptySession).not.toHaveBeenCalled();
           expect((await readdir(dirname(savePath))).sort()).toEqual(filesBefore);
         } finally {

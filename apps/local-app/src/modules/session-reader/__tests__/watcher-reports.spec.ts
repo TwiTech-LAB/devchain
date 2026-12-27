@@ -1,3 +1,4 @@
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import { Test, type TestingModule } from '@nestjs/testing';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -125,6 +126,7 @@ describe('owner report capture on transcript watcher passes', () => {
         TranscriptWatcherService,
         TranscriptReportCapture,
         AgentReportStore,
+        ProjectChangeJournal,
         TranscriptPathValidator,
         ClaudeSessionReaderAdapter,
         CodexSessionReaderAdapter,

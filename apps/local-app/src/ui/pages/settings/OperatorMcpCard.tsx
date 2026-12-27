@@ -196,6 +196,7 @@ export function OperatorMcpCard({
         )}
         <div hidden={method !== 'oauth'}>
           <AppSetup
+            active={method === 'oauth'}
             settings={settings}
             actions={actions}
             state={oauthState}
@@ -231,6 +232,8 @@ function AdvancedSettings({
 }) {
   const safetySwitchId = useId();
   const safetyHelpId = useId();
+  const codeSwitchId = useId();
+  const codeHelpId = useId();
   const [confirmOff, setConfirmOff] = useState(false);
   const { trigger, heading, onCloseAutoFocus } = useConfirmationFocus(() => setConfirmOff(false));
   return (
@@ -305,6 +308,26 @@ function AdvancedSettings({
           onCheckedChange={(confirmDestructive) => actions.patch({ confirmDestructive })}
         />
       </div>
+      {!settings.claimedHost && (
+        <div className="flex items-start justify-between gap-4 rounded-lg border bg-card p-4">
+          <div className="space-y-1">
+            <Label htmlFor={codeSwitchId}>Allow code reading</Label>
+            <p id={codeHelpId} className="text-sm text-muted-foreground">
+              Operators can list, read and search the files of your projects that Git tracks, and
+              new files that Git does not ignore. Secret files are left out, but masking of secrets
+              inside files is best-effort. A change reaches an offline VM only after DevChain Cloud
+              accepts it; until then, Stop from phone ends access at once.
+            </p>
+          </div>
+          <Switch
+            id={codeSwitchId}
+            checked={settings.codeReadingEnabled}
+            disabled={busy}
+            aria-describedby={codeHelpId}
+            onCheckedChange={(codeReadingEnabled) => actions.patch({ codeReadingEnabled })}
+          />
+        </div>
+      )}
     </section>
   );
 }

@@ -1,3 +1,5 @@
+import { NativeChildUsageReader } from '../../session-usage/native-child-usage.reader';
+import { composeSessionUsage, readChildUsage, type ChildUsage } from './compose-session-usage';
 import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { SessionReaderAdapterFactory } from '../adapters/session-reader-adapter.factory';
@@ -18,11 +20,12 @@ import {
 import { checkAppendProof, type AppendProofOutcome } from './bounded-anchor-proof';
 import { truncateMessages, truncateChunks } from './transcript-truncation';
 import type { SessionSourceRef } from '../adapters/session-reader-adapter.interface';
-import type {
-  UnifiedSession,
-  UnifiedMetrics,
-  UnifiedMessage,
-  UnifiedToolResult,
+import {
+  displayMessageCount,
+  type UnifiedSession,
+  type UnifiedMetrics,
+  type UnifiedMessage,
+  type UnifiedToolResult,
 } from '../dtos/unified-session.types';
 import type { UnifiedChunk } from '../dtos/unified-chunk.types';
 import type { CacheStats } from '../../metrics/types/metrics.types';
@@ -105,6 +108,9 @@ export interface GetTranscriptOptions {
 }
 
 export interface TranscriptTimingData {
+  childRevision?: string;
+  /** See ParseTimingData.generation. */
+  generation: number;
   resolveMs: number;
   parseOrCacheHitMs: number;
   buildChunksMs: number;
@@ -197,6 +203,8 @@ function assertNever(value: never): never {
 }
 
 interface ParseTimingData {
+  /** Generation of the cache entry this parse produced; derived responses are bound to it. */
+  generation: number;
   resolveMs: number;
   parseOrCacheHitMs: number;
   buildChunksMs: number;
@@ -222,6 +230,8 @@ interface ParsedSource {
 }
 
 interface ParsedSessionResult {
+  sourceRef?: SessionSourceRef;
+  continuationState?: unknown;
   session: UnifiedSession;
   parseTiming: ParseTimingData;
   source: ParsedSource;
@@ -278,6 +288,7 @@ export class SessionReaderService implements OnModuleDestroy {
     private readonly runtimeContextCapture?: RuntimeContextCaptureService,
     @Optional()
     private readonly events?: EventsService,
+    @Optional() private readonly childReader?: NativeChildUsageReader,
   ) {}
 
   async onModuleDestroy(): Promise<void> {
@@ -317,8 +328,7 @@ export class SessionReaderService implements OnModuleDestroy {
    * Resolution chain: session's historical provider → adapter → parse
    */
   async getTranscript(sessionId: string, options?: GetTranscriptOptions): Promise<UnifiedSession> {
-    const { session: parsedSession } = await this.getParsedSession(sessionId);
-    const session = this.withResolvedContextWindow(sessionId, parsedSession);
+    const { session } = await this.getDisplayedSession(sessionId);
     const maxToolResultLength = options?.maxToolResultLength;
     if (maxToolResultLength === undefined) {
       return session;
@@ -330,8 +340,11 @@ export class SessionReaderService implements OnModuleDestroy {
     sessionId: string,
     options?: GetTranscriptOptions,
   ): Promise<{ session: UnifiedSession; timing: TranscriptTimingData }> {
-    const { session: unadornedSession, parseTiming } = await this.getParsedSession(sessionId);
-    const parsedSession = this.withResolvedContextWindow(sessionId, unadornedSession);
+    const {
+      session: parsedSession,
+      parseTiming,
+      childRevision,
+    } = await this.getDisplayedSession(sessionId);
 
     const maxToolResultLength = options?.maxToolResultLength;
     const tTrunc = performance.now();
@@ -345,6 +358,7 @@ export class SessionReaderService implements OnModuleDestroy {
       session,
       timing: {
         ...parseTiming,
+        ...(childRevision && { childRevision }),
         applyToolResultTruncationMs,
       },
     };
@@ -362,41 +376,49 @@ export class SessionReaderService implements OnModuleDestroy {
       );
     }
     const { adapter, sourceRef, providerName } = resolution;
-    if (this.sessionCacheService.getEntry(sessionId)) {
+    const entry = this.sessionCacheService.getEntry(sessionId);
+    if (entry) {
       const cachedSession = await this.sessionCacheService.getFreshSession(
         sessionId,
         sourceRef,
         adapter,
       );
       if (cachedSession) {
-        return this.toTranscriptSummary(sessionId, cachedSession);
+        const watched = this.transcriptWatcherService?.getLastKnownSummaryMetrics(
+          sessionId,
+          sourceRef,
+          entry,
+        );
+        if (watched) return this.toTranscriptSummary(sessionId, { providerName, metrics: watched });
+        return this.toTranscriptSummary(
+          sessionId,
+          cachedSession,
+          await readChildUsage(this.childReader, sourceRef, entry.continuationState),
+        );
       }
     }
 
-    const watcherMetrics = this.transcriptWatcherService?.getLastKnownSummaryMetrics(sessionId);
-    if (watcherMetrics) {
-      const metrics = this.resolveMetricsContextWindow(sessionId, watcherMetrics);
-      return {
-        sessionId,
-        providerName,
-        metrics,
-        messageCount: metrics.messageCount,
-        isOngoing: metrics.isOngoing,
-      };
-    }
+    const watcherMetrics = this.transcriptWatcherService?.getLastKnownSummaryMetrics(
+      sessionId,
+      sourceRef,
+    );
+    if (watcherMetrics)
+      return this.toTranscriptSummary(sessionId, { providerName, metrics: watcherMetrics });
 
     if (adapter.getSummary) {
       try {
         const summary = await adapter.getSummary(sourceRef);
         if (summary) {
-          const metrics = this.resolveMetricsContextWindow(sessionId, summary.metrics);
-          return {
+          const children = await readChildUsage(
+            this.childReader,
+            sourceRef,
+            summary.laneSeed?.continuationState,
+          );
+          return this.toTranscriptSummary(
             sessionId,
-            providerName,
-            metrics,
-            messageCount: metrics.messageCount,
-            isOngoing: metrics.isOngoing,
-          };
+            { providerName, metrics: summary.metrics },
+            children,
+          );
         }
       } catch (error) {
         this.logger.warn(
@@ -406,8 +428,13 @@ export class SessionReaderService implements OnModuleDestroy {
       }
     }
 
-    const { session } = await this.getParsedSession(sessionId);
-    return this.toTranscriptSummary(sessionId, session);
+    const parsed = await this.getParsedSession(sessionId);
+    const children = await readChildUsage(
+      this.childReader,
+      parsed.sourceRef,
+      parsed.continuationState,
+    );
+    return this.toTranscriptSummary(sessionId, parsed.session, children);
   }
 
   /**
@@ -417,8 +444,8 @@ export class SessionReaderService implements OnModuleDestroy {
    * the summary on session-open and immediately begin cursor-tail polling.
    */
   async getTranscriptSummaryWithCursor(sessionId: string): Promise<TranscriptSummaryWithCursor> {
-    const { session, parseTiming } = await this.getParsedSession(sessionId);
-    const metrics = this.resolveMetricsContextWindow(sessionId, session.metrics);
+    const { session, parseTiming } = await this.getDisplayedSession(sessionId);
+    const metrics = session.metrics;
     const chunks = session.chunks ?? buildChunks(session.messages);
     const cursor = encodeParseCursor(parseTiming, session.messages.length, chunks.length);
 
@@ -426,7 +453,7 @@ export class SessionReaderService implements OnModuleDestroy {
       sessionId,
       providerName: session.providerName,
       metrics,
-      messageCount: metrics.messageCount,
+      messageCount: displayMessageCount(metrics),
       isOngoing: metrics.isOngoing,
       cursor,
     };
@@ -733,7 +760,7 @@ export class SessionReaderService implements OnModuleDestroy {
       throw new ValidationError('Invalid cursor format');
     }
 
-    const { session, parseTiming, source } = await this.getParsedSession(sessionId);
+    const { session, parseTiming, source } = await this.getDisplayedSession(sessionId);
 
     const revisionChanged = cursorData.fileSize !== parseTiming.sourceVersion;
     const unsafeChangeKind = await this.unsafeCursorChange(
@@ -761,7 +788,7 @@ export class SessionReaderService implements OnModuleDestroy {
     // return a TRUE-empty delta with the cursor untouched (preserves the client's
     // adaptive backoff). Otherwise fall through to emit a delta.
     if (messageCountUnchanged && !revisionChanged) {
-      const metrics = this.resolveMetricsContextWindow(sessionId, session.metrics);
+      const metrics = session.metrics;
       return {
         kind: 'delta',
         cursor: sinceCursor,
@@ -784,7 +811,7 @@ export class SessionReaderService implements OnModuleDestroy {
 
     // The cursor describes the same parse as the delta: its revision, counts and proof.
     const cursor = encodeParseCursor(parseTiming, session.messages.length, chunks.length);
-    const metrics = this.resolveMetricsContextWindow(sessionId, session.metrics);
+    const metrics = session.metrics;
 
     return {
       kind: 'delta',
@@ -930,6 +957,8 @@ export class SessionReaderService implements OnModuleDestroy {
     const tParse = performance.now();
     const {
       session,
+      generation,
+      continuationState,
       cacheHit,
       sourceChangeKind,
       lastOffset,
@@ -941,7 +970,7 @@ export class SessionReaderService implements OnModuleDestroy {
     } = await this.sessionCacheService.getOrParseWithMeta(sessionId, sourceRef, adapter);
     const parseOrCacheHitMs = performance.now() - tParse;
 
-    const cachedChunks = this.sessionCacheService.getChunks(sessionId, sourceVersion);
+    const cachedChunks = this.sessionCacheService.getChunks(sessionId, generation);
     let buildChunksMs = 0;
     let chunks: UnifiedChunk[];
     if (cachedChunks) {
@@ -950,7 +979,7 @@ export class SessionReaderService implements OnModuleDestroy {
       const tBuild = performance.now();
       chunks = await buildChunksCooperatively(session.messages);
       buildChunksMs = performance.now() - tBuild;
-      this.sessionCacheService.setChunks(sessionId, sourceVersion, chunks);
+      this.sessionCacheService.setChunks(sessionId, generation, chunks);
     }
 
     // The parsed cache owns the unadorned UnifiedSession. Consumers receive a sibling
@@ -961,7 +990,10 @@ export class SessionReaderService implements OnModuleDestroy {
 
     return {
       session: sessionWithChunks,
+      sourceRef,
+      continuationState,
       parseTiming: {
+        generation,
         resolveMs,
         parseOrCacheHitMs,
         buildChunksMs,
@@ -1019,6 +1051,8 @@ export class SessionReaderService implements OnModuleDestroy {
         warnings: ['Transcript is waiting for the provider to write its first entry'],
       },
       parseTiming: {
+        // Never cached, so no derived response can be stored for it.
+        generation: 0,
         resolveMs,
         parseOrCacheHitMs: 0,
         buildChunksMs: 0,
@@ -1033,20 +1067,37 @@ export class SessionReaderService implements OnModuleDestroy {
     };
   }
 
-  private toTranscriptSummary(sessionId: string, session: UnifiedSession): TranscriptSummary {
-    const metrics = this.resolveMetricsContextWindow(sessionId, session.metrics);
+  private toTranscriptSummary(
+    sessionId: string,
+    session: Pick<UnifiedSession, 'providerName' | 'metrics'>,
+    children?: ChildUsage,
+  ): TranscriptSummary {
+    const metrics = composeSessionUsage(
+      this.resolveMetricsContextWindow(sessionId, session.metrics),
+      children,
+    );
     return {
       sessionId,
       providerName: session.providerName,
       metrics,
-      messageCount: metrics.messageCount,
+      messageCount: displayMessageCount(metrics),
       isOngoing: metrics.isOngoing,
     };
   }
 
-  private withResolvedContextWindow(sessionId: string, session: UnifiedSession): UnifiedSession {
-    const metrics = this.resolveMetricsContextWindow(sessionId, session.metrics);
-    return metrics === session.metrics ? session : { ...session, metrics };
+  private async getDisplayedSession(sessionId: string) {
+    const parsed = await this.getParsedSession(sessionId);
+    const { session, sourceRef, continuationState } = parsed;
+    const children = await readChildUsage(this.childReader, sourceRef, continuationState);
+    const metrics = composeSessionUsage(
+      this.resolveMetricsContextWindow(sessionId, session.metrics),
+      children,
+    );
+    return {
+      ...parsed,
+      session: metrics === session.metrics ? session : { ...session, metrics },
+      childRevision: children?.revision,
+    };
   }
 
   private resolveMetricsContextWindow(sessionId: string, metrics: UnifiedMetrics): UnifiedMetrics {

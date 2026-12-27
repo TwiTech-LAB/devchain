@@ -34,6 +34,7 @@ async function mockHome(page: Page) {
     localEnabled: true,
     remoteEnabled: false,
     confirmDestructive: true,
+    codeReadingEnabled: true,
     claimedHost: false,
     hasToken: false,
     tokenCreatedAt: null,
@@ -60,6 +61,7 @@ async function mockHome(page: Page) {
     workspaces: [{ id: 'home', name: 'Home', isDefault: true }],
     'auth/cloud/status': { connected: true },
     settings: {},
+    'operator-mcp/routine-answers': { unreadable: false, projects: [] },
     preflight: { overall: 'pass', checks: [], timestamp: device.lastSeenAt },
     sessions: [],
     'vault/requests': [],
@@ -313,6 +315,36 @@ for (const width of [1280, 320]) {
     expect(home.writes).toEqual(['POST operator-mcp/enable-public']);
   });
 }
+
+// A browser checks the native keyboard gesture and wrapping of a long project name.
+test('routine answers fit a narrow OAuth card and toggle with Space', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await mockHome(page);
+  const project = {
+    id: 'remote-project',
+    name: 'Release' + 'x'.repeat(80),
+    workspace: 'Team',
+    remote: 'VM 1',
+    enabled: true,
+  };
+  const changes: unknown[] = [];
+  await page.route('**/api/operator-mcp/routine-answers', (route) => {
+    if (route.request().method() === 'PUT') {
+      const change = route.request().postDataJSON();
+      changes.push(change);
+      project.enabled = change.enabled;
+    }
+    return route.fulfill({ json: { unreadable: false, projects: [project] } });
+  });
+  await page.goto(operatorPath + '&mcp=oauth');
+  const section = page.getByRole('region', { name: 'Routine questions' });
+  const toggle = section.getByRole('switch', { name: /Release/ });
+  await expect(toggle).toBeChecked();
+  await new OperatorSettings(page).checkWidth(section);
+  await toggle.press('Space');
+  await expect(toggle).not.toBeChecked();
+  expect(changes).toEqual([{ projectId: project.id, enabled: false }]);
+});
 
 // Confirm a user can review or cancel the opt-in without disturbing an active manual link.
 test('OAuth workspace access and Full use Home permissions independently of the public link', async ({

@@ -189,6 +189,51 @@ function proxmoxErrorFieldNames(body: unknown): string[] {
 }
 
 /**
+ * What Proxmox can answer with a 500 before it starts the task of a request. It
+ * can also start the task and then fail to add it to its task list: that is a
+ * 500 with a message too, but the task runs and the list may never show it.
+ */
+const ERRORS_BEFORE_TASK_START = [
+  /^unable to fork worker - /,
+  /^got no worker upid - start worker failed/,
+  /^starting worker failed: /,
+  /^VM \d+ is running - destroy failed/,
+  /^can't remove VM \d+ - protection mode enabled/,
+  /^unable to remove VM \d+ - used in HA resources/,
+  /^unable to destroy VM \d+ - /,
+  /^Configuration file '[^']*' does not exist/,
+  /^VM is locked \(/,
+  /^VM is paused - cannot shutdown/,
+  /^unable to create VM \d+: config file already exists/,
+  /^(?:Linked|Full) clone feature is not supported for /,
+  /^cluster not ready - no quorum\?/,
+  /^There is a replication job '[^']*' for guest '\d+'/,
+];
+
+/**
+ * Whether this answer proves that Proxmox did not accept the request: any 4xx,
+ * or a 500 with an error from before the task start. Proxmox 8 sends the message
+ * in the body, and each version sends it as the status text.
+ */
+function isApiRefusal(
+  statusCode: number,
+  statusText: string | undefined,
+  body: unknown,
+): boolean {
+  if (statusCode >= 400 && statusCode < 500) return true;
+  if (statusCode !== 500 || typeof body !== "object" || body === null)
+    return false;
+  const { message } = body as { message?: unknown };
+  const text =
+    typeof message === "string" && message.trim() !== ""
+      ? message
+      : "data" in body
+        ? (statusText ?? "")
+        : "";
+  return ERRORS_BEFORE_TASK_START.some((error) => error.test(text));
+}
+
+/**
  * Maps a remote rejection caused by a conditional-write digest mismatch to
  * the dedicated error code so callers can stop for reconfirmation instead
  * of treating it as a generic API failure. Proxmox rejects a stale digest
@@ -206,6 +251,7 @@ function mapDigestConflict(error: unknown): unknown {
       "proxmox_digest_conflict",
       "The remote config changed since it was read; the conditional write was rejected",
       409,
+      { refused: true },
     );
   }
   return error;
@@ -643,8 +689,8 @@ export class ProxmoxClient {
 
   /**
    * Destroys the VM. Callers must have verified it is stopped and positively
-   * identified; a synchronous null response is still treated as submitted
-   * (the executor verifies absence afterwards).
+   * identified. Null means: accepted, but without a task, so only the absence
+   * of the VM can prove the end. An answer that cannot be read is an error.
    */
   async deleteVm(
     target: ProxmoxTarget,
@@ -754,6 +800,7 @@ export class ProxmoxClient {
       : undefined;
 
     return new Promise((resolve, reject) => {
+      let connected = false;
       const req = https.request(
         {
           hostname: resolved.hostname,
@@ -872,6 +919,11 @@ export class ProxmoxClient {
                 new ProxmoxRemoteError(
                   "proxmox_response",
                   `Proxmox returned a non-JSON body for ${options.method} ${options.path}`,
+                  502,
+                  {
+                    httpStatus: statusCode,
+                    refused: isApiRefusal(statusCode, undefined, null),
+                  },
                 ),
               );
               return;
@@ -883,6 +935,7 @@ export class ProxmoxClient {
                   "proxmox_denied",
                   `Proxmox returned ${statusCode} for ${options.method} ${options.path}; the token was not accepted`,
                   502,
+                  { httpStatus: statusCode, refused: true },
                 ),
               );
               return;
@@ -903,7 +956,10 @@ export class ProxmoxClient {
                   "proxmox_api",
                   `Proxmox returned ${statusCode} for ${options.method} ${options.path}${cause}${fieldSuffix}`,
                   502,
-                  { httpStatus: statusCode },
+                  {
+                    httpStatus: statusCode,
+                    refused: isApiRefusal(statusCode, res.statusMessage, body),
+                  },
                 ),
               );
               return;
@@ -925,12 +981,23 @@ export class ProxmoxClient {
         );
       });
 
+      req.on("socket", (socket) => {
+        // The agent can reuse a connection that is already up.
+        if (
+          !(socket as tls.TLSSocket & { secureConnecting?: boolean })
+            .secureConnecting
+        )
+          connected = true;
+        else socket.once("secureConnect", () => (connected = true));
+      });
+
       req.on("error", (err) => {
         reject(
           ProxmoxRemoteError.fromTransportError(
             err,
             options.method,
             options.path,
+            connected,
           ),
         );
       });

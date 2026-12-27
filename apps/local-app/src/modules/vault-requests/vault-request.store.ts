@@ -1,10 +1,12 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { ConflictError } from '../../common/errors/error-types';
 import { createLogger } from '../../common/logging/logger';
 import type { EventPayload } from '../events/catalog';
 import { OnCatalogEvent } from '../events/catalog/on-catalog-event';
 import { EventsService } from '../events/services/events.service';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
+import { SessionRowStore } from '../storage/sessions/session-row.store';
 import type { VaultRequestPendingEventPayload } from '../events/catalog/vault.request.pending';
 import type { VaultRequestResolvedEventPayload } from '../events/catalog/vault.request.resolved';
 
@@ -73,7 +75,17 @@ export class VaultRequestStore implements OnModuleDestroy {
    */
   private readonly origins = new Map<string, string>();
 
-  constructor(private readonly events: EventsService) {}
+  /**
+   * The track of each pending request raised on this instance. A mirrored request has none:
+   * the VM that owns it records its changes.
+   */
+  private readonly ownTracks = new Map<string, string | null>();
+
+  constructor(
+    private readonly events: EventsService,
+    @Optional() private readonly sessionRows?: SessionRowStore,
+    @Optional() private readonly journal: ProjectChangeJournal = new ProjectChangeJournal(),
+  ) {}
 
   onModuleDestroy(): void {
     for (const timer of this.timers.values()) clearTimeout(timer);
@@ -109,7 +121,28 @@ export class VaultRequestStore implements OnModuleDestroy {
     const timer = setTimeout(() => void this.expire(request.requestId), delayMs);
     timer.unref?.();
     this.timers.set(request.requestId, timer);
+    if (!this.origins.has(request.requestId)) {
+      const scope = this.sessionRows?.getSessionProjectScope(request.sessionId);
+      this.ownTracks.set(request.requestId, scope?.trackId ?? null);
+      this.record(request, { kind: 'vault_request', code: 'pending' });
+    }
     await this.events.publish('vault.request.pending', { ...request });
+  }
+
+  private record(
+    { requestId, projectId, agentId, sessionId }: VaultRequest,
+    fact:
+      | { kind: 'vault_request'; code: 'pending' }
+      | { kind: 'vault_request'; code: 'resolved'; reason: VaultRequestOutcome },
+  ): void {
+    const trackId = this.ownTracks.get(requestId);
+    if (trackId === undefined) return;
+    this.journal.append(projectId, {
+      ...fact,
+      ref: requestId,
+      trackId,
+      related: { agentId, sessionId },
+    });
   }
 
   /** The remote a mirrored request came from; null for a request raised on this instance. */
@@ -227,6 +260,8 @@ export class VaultRequestStore implements OnModuleDestroy {
     this.pending.delete(requestId);
     clearTimeout(this.timers.get(requestId));
     this.timers.delete(requestId);
+    this.record(request, { kind: 'vault_request', code: 'resolved', reason: outcome });
+    this.ownTracks.delete(requestId);
     if (outcome === 'expired') this.origins.delete(requestId);
     logger.info({ requestId, outcome }, 'Vault request ended');
     await this.events.publish('vault.request.resolved', {

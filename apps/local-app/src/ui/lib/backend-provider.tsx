@@ -80,14 +80,17 @@ function selectRoutingFields(rows: RemoteProjectBindingRow[]): RemoteProjectBind
 }
 
 function selectContextFields(items: ActiveRemote[]): ActiveRemote[] {
-  return items.map(({ id, name, online, apiKeyRejected, version, versionMatches }) => ({
-    id,
-    name,
-    online,
-    apiKeyRejected,
-    version,
-    versionMatches,
-  }));
+  return items.map(
+    ({ id, name, online, apiKeyRejected, apiKeyUnreadable, version, versionMatches }) => ({
+      id,
+      name,
+      online,
+      apiKeyRejected,
+      apiKeyUnreadable,
+      version,
+      versionMatches,
+    }),
+  );
 }
 
 async function fetchHomeJson<T>(path: string, signal: AbortSignal): Promise<T> {
@@ -139,6 +142,7 @@ export function BackendProvider({ children }: { children: ReactNode }) {
       name: remote?.name ?? activeRemoteId,
       online: remote?.online ?? false,
       apiKeyRejected: remote?.apiKeyRejected ?? false,
+      apiKeyUnreadable: remote?.apiKeyUnreadable ?? false,
       version: remote?.version ?? null,
       versionMatches: remote?.versionMatches ?? false,
     };

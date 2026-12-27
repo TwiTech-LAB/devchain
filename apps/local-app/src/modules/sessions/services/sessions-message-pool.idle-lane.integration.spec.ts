@@ -31,7 +31,13 @@ describe('SessionsMessagePoolService idle lifecycle integration', () => {
   let coordinator: SessionCoordinatorService;
   let currentSession: SessionDto;
   let emitIdleDuringConfigRead: boolean;
-  let terminalIO: { deliver: jest.Mock; deliverImmediate: jest.Mock; deliverGuarded: jest.Mock };
+  let terminalIO: {
+    deliver: jest.Mock;
+    deliverImmediate: jest.Mock;
+    deliverGuarded: jest.Mock;
+    releaseHolds: jest.Mock;
+    settleHoldWithoutDelivery: jest.Mock;
+  };
 
   const config = {
     enabled: true,
@@ -63,6 +69,8 @@ describe('SessionsMessagePoolService idle lifecycle integration', () => {
     };
     emitIdleDuringConfigRead = false;
     terminalIO = {
+      releaseHolds: jest.fn().mockResolvedValue(true),
+      settleHoldWithoutDelivery: jest.fn(),
       deliver: jest.fn().mockResolvedValue({ confirmed: true, nonce: 'nonce-1', retryCount: 0 }),
       deliverImmediate: jest
         .fn()

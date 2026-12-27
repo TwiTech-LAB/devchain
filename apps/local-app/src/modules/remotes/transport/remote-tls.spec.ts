@@ -3,10 +3,11 @@ import { createServer as createTlsServer, type Server as TlsServer } from 'node:
 import type { AddressInfo } from 'node:net';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, type Duplex } from 'node:stream';
 import { fixtureTls, otherTls } from '../../../common/test/tls-fixture';
 import { certificateFingerprint } from '../../../common/tls/certificate';
 import { DockerEngineClient } from '../../core/controllers/docker-engine.client';
+import { hostRoutes } from '../contract/host-routes';
 import {
   pinnedTlsOptions,
   remoteFetch,
@@ -141,6 +142,94 @@ describe('remoteFetch', () => {
     await expect((await remoteFetch(second, {}, otherTls.cert)).text()).resolves.toBe('second');
     // The first pin still refuses the second VM after both were reached.
     await expect(remoteFetch(second, {}, fixtureTls.cert)).rejects.toThrow();
+  });
+});
+
+// Only the real client on a real connection shows its own header limit.
+describe('a VM that sends no headers', () => {
+  let server: Server;
+  let origin: string;
+  const sockets = new Set<Duplex>();
+  let transport: typeof import('./host-transport');
+  let tls: typeof import('./remote-tls');
+
+  beforeEach(async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] });
+    // The client keeps one timer for the whole process, so it must load after the fake clock.
+    await jest.isolateModulesAsync(async () => {
+      transport = await import('./host-transport');
+      tls = await import('./remote-tls');
+    });
+    const created = await listen(
+      createHttpsServer({ key: fixtureTls.key, cert: fixtureTls.cert }, () => undefined),
+    );
+    server = created.server;
+    server.on('connection', (socket) => sockets.add(socket));
+    origin = `https://127.0.0.1:${created.port}`;
+  });
+  afterEach(async () => {
+    jest.useRealTimers();
+    // After an abort the client connects again; `closeAllConnections` misses an open handshake.
+    const closed = close(server);
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+    await closed;
+  });
+
+  /** Starts a call and advances the clock; `ended` is null while the call still waits. */
+  const start = async (call: () => Promise<unknown>) => {
+    const received = new Promise<void>((resolve) => server.once('request', () => resolve()));
+    let ended: unknown = null;
+    void call().then(
+      () => (ended = 'answered'),
+      (error: unknown) => (ended = error),
+    );
+    await received;
+    return async (ms: number) => {
+      await jest.advanceTimersByTimeAsync(ms);
+      return ended;
+    };
+  };
+
+  const target = () => ({
+    baseUrl: origin,
+    certificate: fixtureTls.cert,
+    apiKey: null,
+    label: 'The VM',
+  });
+  const scan = (fullTimeout?: boolean) =>
+    transport.send(target(), hostRoutes.syncScan, { folderId: 'git:p1' }, { fullTimeout });
+
+  it('a call with the full timeout waits until the limit of its route', async () => {
+    const after = await start(() => scan(true));
+
+    expect(await after(hostRoutes.syncScan.timeoutMs - 1_000)).toBeNull();
+    expect(await after(1_000)).toMatchObject({
+      message: expect.stringContaining('This operation was aborted'),
+    });
+  });
+
+  // The Claim operation expects this drop, and a forced Disconnect waits for an upkeep scan.
+  it.each([
+    ['a claim', () => transport.send(target(), hostRoutes.claim, {})],
+    ['a folder scan', () => scan()],
+  ])('%s without the full timeout ends after 300 s', async (_, call) => {
+    const after = await start(call);
+
+    expect(await after(299_000)).toBeNull();
+    expect(await after(3_000)).toMatchObject({ message: 'The VM is unreachable: fetch failed' });
+  });
+
+  it('the next call on the same connection ends after 300 s again', async () => {
+    server.once('request', (_req, res) => res.writeHead(204).end());
+    await scan(true);
+    // The client uses a connection again only in the next turn of the event loop.
+    await new Promise(setImmediate);
+    const after = await start(() => tls.remoteFetch(`${origin}/`, {}, fixtureTls.cert));
+    expect(sockets.size).toBe(1);
+
+    expect(await after(299_000)).toBeNull();
+    expect(await after(3_000)).toMatchObject({ cause: { code: 'UND_ERR_HEADERS_TIMEOUT' } });
   });
 });
 

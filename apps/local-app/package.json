@@ -20,9 +20,9 @@
     "predev:debug": "pnpm predev:api",
     "dev:debug": "nest start --debug --watch",
     "preview:ui": "vite preview --host 127.0.0.1 --port 5176",
-    "lint": "eslint \"{src,test}/**/*.{ts,tsx}\" --max-warnings=0",
-    "lint:fix": "eslint \"{src,test}/**/*.{ts,tsx}\" --fix",
-    "typecheck:test": "cross-env NODE_OPTIONS=--max-old-space-size=4096 tsc --noEmit --incremental false -p tsconfig.eslint.json",
+    "lint": "cross-env NODE_OPTIONS=--max-old-space-size=5120 eslint \"{src,test}/**/*.{ts,tsx}\" --max-warnings=0",
+    "lint:fix": "cross-env NODE_OPTIONS=--max-old-space-size=5120 eslint \"{src,test}/**/*.{ts,tsx}\" --fix",
+    "typecheck:test": "cross-env NODE_OPTIONS=--max-old-space-size=6144 tsc --noEmit --incremental false -p tsconfig.eslint.json",
     "test": "node scripts/test-queue.mjs test",
     "test:affected": "node scripts/test-queue.mjs test:affected",
     "test:watch": "cross-env NODE_ENV=test jest --watch --maxWorkers=75%",
@@ -32,6 +32,7 @@
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "test:ui": "playwright test",
     "test:ui:headed": "playwright test --headed",
+    "test:ui:offline": "playwright test --config playwright.offline.config.ts",
     "test:ui:ci": "playwright test --reporter=github",
     "smoke:xterm6": "node scripts/xterm6-browser-smoke.mjs",
     "test:external": "cross-env NODE_ENV=test jest --selectProjects external-integration --runInBand",
@@ -306,7 +307,7 @@
         "testMatch": [
           "<rootDir>/__tests__/**/*.test.js"
         ],
-        "testEnvironment": "node",
+        "testEnvironment": "<rootDir>/../apps/local-app/test/jest-node-environment.cjs",
         "transform": {}
       },
       "<rootDir>/../test/jest-e2e.json",
@@ -317,7 +318,7 @@
           "<rootDir>/modules/**/*.external.spec.ts",
           "<rootDir>/common/**/*.external.spec.ts"
         ],
-        "testEnvironment": "node",
+        "testEnvironment": "<rootDir>/../test/jest-node-environment.cjs",
         "setupFilesAfterEnv": [
           "<rootDir>/test-setup-node.ts"
         ],

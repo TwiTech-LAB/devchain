@@ -3,6 +3,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
 import { getEventMetadata } from '../../events/services/events.service';
 import { EventLogService } from '../../events/services/event-log.service';
+import { recordDeliveryOutcome } from '../../agent-message-delivery/record-delivery-outcome';
 import {
   STORAGE_SERVICE,
   type StorageService,
@@ -13,10 +14,10 @@ import type { EpicCreatedEventPayload } from '../../events/catalog/epic.created'
 
 @Injectable()
 export class SubEpicCreatedNotifierSubscriber {
-  private readonly logger = new Logger(SubEpicCreatedNotifierSubscriber.name);
+  readonly logger = new Logger(SubEpicCreatedNotifierSubscriber.name);
 
   constructor(
-    private readonly eventLogService: EventLogService,
+    readonly eventLogService: EventLogService,
     private readonly messageDelivery: AgentMessageDeliveryService,
     @Inject(STORAGE_SERVICE)
     private readonly storage: AgentStorage & GuestStorage & Pick<StorageService, 'getEpic'>,
@@ -77,20 +78,15 @@ export class SubEpicCreatedNotifierSubscriber {
         { submitKeys: ['Enter'] },
       );
 
-      this.logger.log(
-        { eventId, parentAgentId: parentContext.agentId, recipientIds, poolStatus: result.status },
-        'Notified parent agent about sub-epic creation',
-      );
-
-      if (eventId) {
-        await this.eventLogService.recordHandledOk({
-          eventId,
-          handler,
-          detail: { poolStatus: result.status },
-          startedAt,
-          endedAt: new Date().toISOString(),
-        });
-      }
+      await recordDeliveryOutcome(this, {
+        eventId,
+        handler,
+        startedAt,
+        result,
+        logContext: { eventId, parentAgentId: parentContext.agentId, recipientIds },
+        successMessage: 'Notified parent agent about sub-epic creation',
+        failureMessage: 'Failed to notify parent agent about sub-epic creation',
+      });
     } catch (error) {
       this.logger.error(
         { error, payload },

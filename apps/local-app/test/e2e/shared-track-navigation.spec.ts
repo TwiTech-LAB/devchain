@@ -1797,12 +1797,25 @@ test.describe('Board track membership', () => {
     const { pending, release: unblock } = deferResponse();
     let delay = false;
     await page.route('**/api/epics?*', async (route) => {
-      const parent = new URL(route.request().url()).searchParams.get('parentId');
+      const query = new URL(route.request().url()).searchParams;
+      const parent = query.get('parentId');
       if (!parent && delay) await pending;
       if (parent && !rows.some((row) => row.id === parent))
         return route.fulfill({ status: 404, json: { message: 'Parent not found' } });
-      const items = parent ? rows.filter((row) => row.parentId === parent) : rows;
+      const listed =
+        query.get('parentOnly') === 'true' ? rows.filter((row) => !row.parentId) : rows;
+      const items = parent ? rows.filter((row) => row.parentId === parent) : listed;
       await route.fulfill({ json: { items, total: items.length } });
+    });
+    await page.route('**/api/epics/sub-epics/counts/batch', (route) => {
+      const { parentIds } = route.request().postDataJSON() as { parentIds: string[] };
+      const items = parentIds.map((parentId) => {
+        const counts: Record<string, number> = {};
+        for (const row of rows)
+          if (row.parentId === parentId) counts[row.statusId] = (counts[row.statusId] ?? 0) + 1;
+        return { parentId, counts, archivedCount: 0 };
+      });
+      return route.fulfill({ json: { items } });
     });
     const move = (id = 'e0') => {
       rows = rows.map((row) => (row.id === id ? { ...row, trackId: 'alpha', version: 2 } : row));

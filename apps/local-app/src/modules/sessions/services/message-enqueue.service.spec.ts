@@ -81,8 +81,6 @@ describe('MessageEnqueueService', () => {
     expect(pool.enqueue).toHaveBeenNthCalledWith(1, 'agent-1', 'hello', {
       source: 'test',
       submitKeys: ['Enter', 'C-m'],
-      preKeys: undefined,
-      preDelayMs: undefined,
       senderAgentId: 'sender-1',
       deliveryMode: 'on_idle',
       immediate: false,
@@ -96,8 +94,6 @@ describe('MessageEnqueueService', () => {
     expect(pool.enqueue).toHaveBeenNthCalledWith(2, 'agent-2', '/compact', {
       source: 'test',
       submitKeys: undefined,
-      preKeys: undefined,
-      preDelayMs: undefined,
       senderAgentId: undefined,
       deliveryMode: undefined,
       immediate: true,

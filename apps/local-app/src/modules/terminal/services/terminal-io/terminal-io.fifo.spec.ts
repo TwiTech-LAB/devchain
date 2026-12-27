@@ -333,6 +333,7 @@ describe('TerminalIOService pane FIFO', () => {
       ['prefix', true],
       ['   /compact', false],
       ['\t!git status', false],
+      ['\x1b/compact', false],
     ] as const)(
       'keeps follow-note eligibility specific to the pinned pane and lifetime (%#)',
       async (prefix, outside) => {

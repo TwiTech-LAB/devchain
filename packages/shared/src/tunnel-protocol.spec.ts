@@ -453,6 +453,10 @@ describe('sealed operator relay frames', () => {
     ).toBe(true);
   });
 
+  it('accepts the mark of a call whose helper is not in the list', () => {
+    expect(isTunnelOperatorSealedRequestFrame({ ...request, helperPending: true })).toBe(true);
+  });
+
   it('accepts a refusal with an empty HTTP body', () => {
     expect(isTunnelOperatorSealedAnswerFrame({ ...answer, status: 404, body: null })).toBe(true);
   });
@@ -464,6 +468,7 @@ describe('sealed operator relay frames', () => {
     { clientIp: false },
     { frame: { ...call, v: 2 } },
     { body: {} },
+    { helperPending: false },
     { fallback: null },
     { fallback: { ...fallback, version: 1 } },
     { fallback: { ...fallback, peers: [{ remoteId: 'remote-1' }] } },
@@ -773,6 +778,12 @@ describe('operator link protocol', () => {
     ]) {
       expect(guard({ ...home, members })).toBe(false);
     }
+
+    const kid = '0123456789abcdef'.repeat(2);
+    for (const helperKids of [[], [kid], [kid, 'f'.repeat(32)]])
+      expect(guard({ ...home, helperKids })).toBe(true);
+    for (const helperKids of [null, undefined, kid, [1], [''], [kid.toUpperCase()], [`${kid}0`]])
+      expect(guard({ ...home, helperKids })).toBe(false);
 
     expect(guard({ ...value, version: linkHash, remoteId: member.remoteId })).toBe(false);
     expect(guard({ ...value, version: linkHash, name: member.name })).toBe(false);

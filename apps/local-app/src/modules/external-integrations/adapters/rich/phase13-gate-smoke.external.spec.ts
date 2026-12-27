@@ -1,4 +1,7 @@
 /**
+ * Reads the developer's real DevChain store, so it needs the real home folder.
+ * @jest-environment node
+ *
  * Phase-13 gate cross-provider live smoke. Exercises the real production
  * stack — provider adapters, SafeVendorHttpClient, canonical converters,
  * ExternalEditSessionService, the shared operation gate — against the

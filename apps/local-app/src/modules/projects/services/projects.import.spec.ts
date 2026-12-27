@@ -22,6 +22,7 @@ jest.mock('../../../common/logging/logger', () => ({
 import { createMockProject, createMockSessionPlanCounts } from '../../../../test/factories';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 type ParsedExport = ReturnType<typeof devchainShared.ExportSchema.parse>;
 
@@ -228,6 +229,7 @@ describe('ProjectsService', () => {
       providers: [
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         ProjectsService,
+        ProjectChangeJournal,
         { provide: WorktreesService, useValue: {} },
         { provide: SessionRemovalService, useValue: {} },
         {
@@ -263,7 +265,7 @@ describe('ProjectsService', () => {
         {
           provide: TeamsService,
           useValue: {
-            deleteTeamsByProjectInTransaction: jest.fn(),
+            deleteTeamsByIdsInTransaction: jest.fn(),
             listTeams: jest.fn().mockReturnValue({ items: [] }),
             listTeamsSync: jest.fn().mockReturnValue({ items: [] }),
             getTeam: jest.fn().mockReturnValue(null),

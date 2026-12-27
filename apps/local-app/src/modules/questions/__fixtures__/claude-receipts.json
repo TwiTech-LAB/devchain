@@ -1,0 +1,210 @@
+[
+  {
+    "version": "2.1.281",
+    "kind": "hook",
+    "receipt": {
+      "tool_use_id": "toolu_0347ac713677aa86",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Which color?",
+            "header": "Color",
+            "options": [
+              {
+                "label": "Red",
+                "description": "d Red"
+              },
+              {
+                "label": "Blue",
+                "description": "d Blue"
+              }
+            ],
+            "multiSelect": false
+          }
+        ],
+        "answers": {
+          "Which color?": "Blue"
+        }
+      },
+      "tool_response": {
+        "answers": {
+          "Which color?": "Blue"
+        }
+      }
+    }
+  },
+  {
+    "version": "2.1.281",
+    "kind": "terminal-fast",
+    "receipt": {
+      "tool_use_id": "toolu_7ef99d45d650d152",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Which color?",
+            "header": "Color",
+            "options": [
+              {
+                "label": "Red",
+                "description": "d Red"
+              },
+              {
+                "label": "Blue",
+                "description": "d Blue"
+              }
+            ],
+            "multiSelect": false
+          }
+        ],
+        "answers": {
+          "Which color?": "Blue"
+        },
+        "annotations": {}
+      },
+      "tool_response": {
+        "answers": {
+          "Which color?": "Blue"
+        }
+      }
+    }
+  },
+  {
+    "version": "2.1.281",
+    "kind": "terminal-late",
+    "receipt": {
+      "tool_use_id": "toolu_361a08c5a043dc76",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Which color?",
+            "header": "Color",
+            "options": [
+              {
+                "label": "Red",
+                "description": "d Red"
+              },
+              {
+                "label": "Blue",
+                "description": "d Blue"
+              }
+            ],
+            "multiSelect": false
+          }
+        ],
+        "answers": {
+          "Which color?": "Blue"
+        },
+        "annotations": {}
+      },
+      "tool_response": {
+        "answers": {
+          "Which color?": "Blue"
+        }
+      }
+    }
+  },
+  {
+    "version": "2.1.358",
+    "kind": "hook",
+    "receipt": {
+      "tool_use_id": "toolu_024d3beb27fd48e3",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Which color?",
+            "header": "Color",
+            "options": [
+              {
+                "label": "Red",
+                "description": "d Red"
+              },
+              {
+                "label": "Blue",
+                "description": "d Blue"
+              }
+            ],
+            "multiSelect": false
+          }
+        ],
+        "answers": {
+          "Which color?": "Blue"
+        }
+      },
+      "tool_response": {
+        "answers": {
+          "Which color?": "Blue"
+        }
+      }
+    }
+  },
+  {
+    "version": "2.1.358",
+    "kind": "terminal-fast",
+    "receipt": {
+      "tool_use_id": "toolu_6ea07c974489a826",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Which color?",
+            "header": "Color",
+            "options": [
+              {
+                "label": "Red",
+                "description": "d Red"
+              },
+              {
+                "label": "Blue",
+                "description": "d Blue"
+              }
+            ],
+            "multiSelect": false
+          }
+        ],
+        "answers": {
+          "Which color?": "Blue"
+        },
+        "annotations": {}
+      },
+      "tool_response": {
+        "answers": {
+          "Which color?": "Blue"
+        }
+      }
+    }
+  },
+  {
+    "version": "2.1.358",
+    "kind": "terminal-late",
+    "receipt": {
+      "tool_use_id": "toolu_809795ba61080c16",
+      "tool_input": {
+        "questions": [
+          {
+            "question": "Which color?",
+            "header": "Color",
+            "options": [
+              {
+                "label": "Red",
+                "description": "d Red"
+              },
+              {
+                "label": "Blue",
+                "description": "d Blue"
+              }
+            ],
+            "multiSelect": false
+          }
+        ],
+        "answers": {
+          "Which color?": "Blue"
+        },
+        "annotations": {}
+      },
+      "tool_response": {
+        "answers": {
+          "Which color?": "Blue"
+        }
+      }
+    }
+  }
+]

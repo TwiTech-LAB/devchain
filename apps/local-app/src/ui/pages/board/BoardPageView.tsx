@@ -188,6 +188,7 @@ function BoardContent({ content }: { content: BoardContentModel }) {
           onEditEpic={content.editEpic}
           onDeleteEpic={content.deleteEpic}
           onBulkDelete={content.deleteEpics}
+          confirmingDelete={content.confirmingDelete}
           onViewDetails={content.openEpicDetails}
           onBulkEditEpic={content.openBulkEdit}
           onBulkEdit={content.openBulkEdit}
@@ -285,6 +286,10 @@ function BoardView({ sourceNav, presentation }: BoardPageViewProps) {
         open={dialogs.create.draftId !== null}
         onOpenChange={dialogs.create.changeOpen}
         activeProjectName={dialogs.create.activeProjectName}
+        projectId={dialogs.create.projectId}
+        trackId={dialogs.create.trackId}
+        trackName={dialogs.create.trackName}
+        error={dialogs.create.error}
         parentId={dialogs.create.parentId}
         onParentChange={dialogs.create.changeParent}
         parentCandidates={dialogs.create.parentCandidates}

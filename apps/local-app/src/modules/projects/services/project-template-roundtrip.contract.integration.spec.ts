@@ -45,7 +45,11 @@ import {
   importProjectWithHelper,
   remapEpicAgentAssignmentsInTransaction,
 } from '../helpers/project-import';
-import { captureSnapshotEpicAssignments } from '../helpers/snapshot-epic-assignments';
+import {
+  captureSnapshotEpicAssignments,
+  restoreSnapshotEpicAssignmentsInTransaction,
+} from '../helpers/snapshot-epic-assignments';
+import { agentNameKey } from '../../storage/models/agent-name-key';
 import { exportProjectWithHelper } from '../helpers/project-export';
 import { createFromTemplateWithHelper } from '../helpers/template-loader';
 import { computeFamilyAlternativesFromStorage } from '../helpers/profile-mapping.helpers';
@@ -63,6 +67,8 @@ import { ProjectTemplateUpgradeService } from './project-template-upgrade.servic
 import type { ProjectsService } from './projects.service';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
 import { createTrackInput } from '../../../../test/factories/track';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
+import { ProjectChangesReadService } from '../../project-changes/project-changes-read.service';
 
 // ---------------------------------------------------------------------------
 // Test harness: real :memory: SQLite + real storage-backed services.
@@ -74,6 +80,7 @@ interface Harness {
   snapshotPromptWriter: SnapshotPromptWriter;
   settings: SettingsService;
   teamsStore: TeamsStore;
+  journal: ProjectChangeJournal;
 }
 
 function createHarness(): Harness {
@@ -83,11 +90,13 @@ function createHarness(): Harness {
   sqlite.pragma('foreign_keys = OFF');
   sqlite.pragma('foreign_keys = ON');
 
-  const localStorage = new LocalStorageService(db);
+  const journal = new ProjectChangeJournal();
+  const none = undefined;
+  const localStorage = new LocalStorageService(db, none, none, none, none, none, none, journal);
   const storage: StorageService = localStorage;
   const settings = new SettingsService(db, new EventEmitter2());
-  const teamsStore = new TeamsStore(db);
-  return { sqlite, storage, snapshotPromptWriter: localStorage, settings, teamsStore };
+  const teamsStore = new TeamsStore(db, none, journal);
+  return { sqlite, storage, snapshotPromptWriter: localStorage, settings, teamsStore, journal };
 }
 
 /** Thin, real, storage-backed adapter matching the teamsService deps shape. */
@@ -117,8 +126,13 @@ function teamsAdapter(teamsStore: TeamsStore) {
       teamsStore.updateTeam(id, data),
     createTeam: (data: Parameters<TeamsStore['createTeam']>[0]) => teamsStore.createTeam(data),
     deleteTeamsByProject: (projectId: string) => teamsStore.deleteTeamsByProject(projectId),
-    deleteTeamsByProjectInTransaction:
-      teamsStore.deleteTeamsByProjectInTransaction.bind(teamsStore),
+    deleteTeamsByIdsInTransaction: teamsStore.deleteTeamsByIdsInTransaction.bind(teamsStore),
+    replaceTeamProfileLinksInTransaction: (
+      id: string,
+      links: Required<
+        Pick<Parameters<TeamsStore['updateTeam']>[1], 'profileIds' | 'profileConfigSelections'>
+      >,
+    ) => teamsStore.updateTeamInTransaction(id, links),
     deleteTeamsByIds: (ids: string[]) => teamsStore.deleteTeamsByIds(ids),
   };
 }
@@ -156,6 +170,7 @@ function importDeps(h: Harness) {
       computeFamilyAlternativesFromStorage(h.storage, profiles, agents, undefined, selected),
     getImportErrorMessage,
     teamsService,
+    journal: h.journal,
     scheduledEpicsRefresh: { refreshScheduleWindow: () => {} },
     computeNextRunAt: getNextRunAt,
   };
@@ -794,7 +809,6 @@ function createRealStorageUpgradeService(
   let importCalls = 0;
   let lastUpgradeImportResult: unknown;
   const projectsFacade = {
-    hasTracks: (id: string) => h.storage.listTracksSync(id).length > 0,
     captureSnapshotEpicAssignments: captureSnapshotAssignments(h),
     exportProject: (id: string, exportOptions?: Parameters<typeof exportProjectWithHelper>[1]) =>
       exportProjectWithHelper(id, exportOptions, exportDeps(h)),
@@ -961,6 +975,22 @@ function planningTemplates() {
   };
 }
 
+/** An epic in a track, assigned to an agent of that track. */
+async function createTrackEpic(h: Harness, projectId: string, trackId: string, agentId: string) {
+  const [status] = (await h.storage.listStatuses(projectId)).items;
+  return h.storage.createEpic({
+    projectId,
+    trackId,
+    title: 'Track work',
+    statusId: status.id,
+    agentId,
+    description: null,
+    data: null,
+    tags: [],
+    skillsRequired: null,
+  });
+}
+
 async function seedPlanningProject(h: Harness) {
   const { source, target } = planningTemplates();
   await seedConfiguredUpgradeProviders(h);
@@ -1044,31 +1074,6 @@ describe('template round-trip contract safety net (real storage)', () => {
 
   afterEach(() => {
     h.sqlite.close();
-  });
-
-  it('refuses replace import with an active track before changing any project records', async () => {
-    const projectId = await freshProject(h, 'Track project');
-    const track = await h.storage.createTrack(
-      createTrackInput(projectId, 'feature', { name: 'Feature' }),
-    );
-    const before = await h.storage.listStatuses(projectId);
-
-    await expect(
-      importProjectWithHelper(
-        {
-          projectId,
-          vaultAccess: 'apply',
-          payload: allSectionsTemplate(),
-        },
-        importDeps(h) as never,
-      ),
-    ).resolves.toMatchObject({
-      success: false,
-      code: 'TRACKS_EXIST',
-      mutationStarted: false,
-    });
-    expect(await h.storage.getTrack(track.id)).toEqual(track);
-    expect(await h.storage.listStatuses(projectId)).toEqual(before);
   });
 
   it('refuses replace import before changing project data when the auto-clean map is unreadable', async () => {
@@ -1483,7 +1488,6 @@ describe('template round-trip contract safety net (real storage)', () => {
         statuses: [],
       };
       const projectsFacade = {
-        hasTracks: (id: string) => h.storage.listTracksSync(id).length > 0,
         captureSnapshotEpicAssignments: captureSnapshotAssignments(h),
         exportProject: (id: string, options?: Parameters<typeof exportProjectWithHelper>[1]) =>
           exportProjectWithHelper(id, options, exportDeps(h)),
@@ -1854,6 +1858,59 @@ describe('template round-trip contract safety net (real storage)', () => {
         expect(normalizeExport(after)).toEqual(normalizeExport(before));
       },
     );
+
+    it('tells every reader of the change feed once when a replace moves a track epic', async () => {
+      const { projectId, legacyStatusId } = await seedConfiguredUpgradeSource(
+        h,
+        'Replace Seen By Tracks',
+        null,
+      );
+      const track = await h.storage.createTrack(createTrackInput(projectId));
+      await h.storage.createEpicForProject(projectId, {
+        title: 'Track Epic',
+        statusId: legacyStatusId,
+        trackId: track.id,
+      });
+      const feed = new ProjectChangesReadService(h.journal, {
+        statusLabels: async () => new Map(),
+        epicTitles: async () => new Map(),
+        agentNames: async () => new Map(),
+        hasTrack: async () => true,
+        foreignIds: async () => new Set(),
+      });
+      const readers = await Promise.all(
+        [track.id, 'main', 'all'].map(async (filter) => {
+          const bootstrap = (await feed.read(projectId, { track: filter })) as { cursor: string };
+          return { track: filter, after: bootstrap.cursor };
+        }),
+      );
+
+      const result = await importProjectWithHelper(
+        {
+          vaultAccess: 'apply',
+          projectId,
+          statusMappings: { [legacyStatusId]: 'Done' },
+          payload: {
+            ...configuredUpgradeSourceTemplate(),
+            statuses: [{ label: 'Done', color: '#333333', position: 0 }],
+          },
+        },
+        importDeps(h) as never,
+      );
+
+      expect(result).toMatchObject({ success: true });
+      for (const reader of readers) {
+        expect(await feed.read(projectId, reader)).toMatchObject({
+          outcome: 'changes',
+          groups: [
+            {
+              kind: 'track',
+              steps: [{ code: 'board_and_roster_invalidated', reason: 'replaced' }],
+            },
+          ],
+        });
+      }
+    });
 
     it('reattaches an epic to its retained worker after deleting the old agent and mapping its status', async () => {
       // SQLite clears the assignment on agent deletion, and status mapping changes the
@@ -2320,7 +2377,6 @@ describe('template round-trip contract safety net (real storage)', () => {
       }
 
       const projectsFacade = {
-        hasTracks: (id: string) => h.storage.listTracksSync(id).length > 0,
         captureSnapshotEpicAssignments: captureSnapshotAssignments(h),
         exportProject: (id: string, options?: Parameters<typeof exportProjectWithHelper>[1]) =>
           exportProjectWithHelper(id, options, exportDeps(h)),
@@ -2383,7 +2439,6 @@ describe('template round-trip contract safety net (real storage)', () => {
       );
 
       const projectsFacade = {
-        hasTracks: (id: string) => h.storage.listTracksSync(id).length > 0,
         captureSnapshotEpicAssignments: captureSnapshotAssignments(h),
         exportProject: (id: string, options?: Parameters<typeof exportProjectWithHelper>[1]) =>
           exportProjectWithHelper(id, options, exportDeps(h)),
@@ -3289,6 +3344,403 @@ describe('template round-trip contract safety net (real storage)', () => {
       agentId,
       statusId: newStatus.id,
       version: before.version + 3,
+    });
+  });
+
+  // Layer: real SQLite, because the track-agent guard (`ensureValidAgentSync`) lives in storage.
+  describe('Main-only assignment steps on a project with a track', () => {
+    async function seedTrackProject() {
+      const seeded = await seedPlanningProject(h);
+      const { projectId, worker } = seeded;
+      const track = await h.storage.createTrack(createTrackInput(projectId, 'feature'));
+      const trackAgent = await h.storage.createAgent({
+        projectId,
+        trackId: track.id,
+        profileId: worker.profileId,
+        providerConfigId: worker.providerConfigId,
+        name: 'Track Worker',
+      });
+      const trackEpic = await createTrackEpic(h, projectId, track.id, trackAgent.id);
+      return { ...seeded, track, trackAgent, trackEpic };
+    }
+
+    it('remaps Main epics and keeps the assignee of a track epic', async () => {
+      const { projectId, worker, epic, trackAgent, trackEpic } = await seedTrackProject();
+      const replacement = await h.storage.createAgent({
+        projectId,
+        profileId: worker.profileId,
+        providerConfigId: worker.providerConfigId,
+        name: 'Replacement',
+      });
+
+      const result = h.storage.runInSyncTransaction(() =>
+        remapEpicAgentAssignmentsInTransaction(
+          projectId,
+          new Map([[worker.id, 'worker']]),
+          new Map([['worker', replacement.id]]),
+          h.storage,
+        ),
+      );
+
+      expect(await result).toEqual({ epicsTotal: 1, epicsRemapped: 1, epicsCleared: 0 });
+      expect((await h.storage.getEpic(epic.id)).agentId).toBe(replacement.id);
+      expect((await h.storage.getEpic(trackEpic.id)).agentId).toBe(trackAgent.id);
+    });
+
+    it('backs up Main epic assignments when a track epic has a track agent', async () => {
+      const { projectId, worker, epic } = await seedTrackProject();
+
+      const assignments = await captureSnapshotEpicAssignments(projectId, [worker], h.storage);
+
+      expect([...assignments]).toEqual([[epic.id, worker.name]]);
+    });
+
+    it('does not restore a Main agent onto an epic that moved into a track', async () => {
+      const { projectId, worker, epic, track, trackAgent } = await seedTrackProject();
+      const assignments = await captureSnapshotEpicAssignments(projectId, [worker], h.storage);
+      h.sqlite
+        .prepare('UPDATE epics SET track_id = ?, agent_id = ? WHERE id = ?')
+        .run(track.id, trackAgent.id, epic.id);
+
+      const result = await h.storage.runInSyncTransaction(() =>
+        restoreSnapshotEpicAssignmentsInTransaction(
+          projectId,
+          assignments,
+          new Map([[agentNameKey(worker.name), worker.id]]),
+          h.storage,
+        ),
+      );
+
+      expect(result).toEqual({ epicsTotal: 0, epicsRemapped: 0, epicsCleared: 0 });
+      expect((await h.storage.getEpic(epic.id)).agentId).toBe(trackAgent.id);
+    });
+  });
+
+  // Layer: real SQLite, because the rebind relies on the RESTRICT and unique indexes of storage.
+  describe('replace import on a project with a track', () => {
+    const CODER_PROFILE_ID = '77777777-7777-4777-8777-777777777777';
+    const REVIEWER_PROFILE_ID = '88888888-8888-4888-8888-888888888888';
+
+    function trackTemplate(version: '1.0.0' | '2.0.0'): Record<string, unknown> {
+      const target = version === '2.0.0';
+      return {
+        _manifest: { slug: 'track-upgrade', name: 'Track Upgrade', version },
+        version: 1,
+        statuses: [{ label: 'Ready', color: '#111111', position: 0 }],
+        profiles: [
+          {
+            id: CODER_PROFILE_ID,
+            name: 'Coder',
+            provider: { name: 'claude' },
+            familySlug: 'coder',
+            providerConfigs: [
+              { name: 'opus', providerName: 'claude', position: 0 },
+              { name: target ? 'haiku' : 'sonnet', providerName: 'claude', position: 1 },
+            ],
+          },
+          {
+            id: REVIEWER_PROFILE_ID,
+            name: target ? 'Code Review' : 'Reviewer',
+            provider: { name: 'claude' },
+            familySlug: 'reviewer',
+            providerConfigs: [
+              { name: target ? 'review' : 'default', providerName: 'claude', position: 0 },
+            ],
+          },
+        ],
+        agents: [
+          { name: 'Coder', profileId: CODER_PROFILE_ID, providerConfigName: 'opus' },
+          { name: 'Reviewer', profileId: REVIEWER_PROFILE_ID },
+        ],
+        teams: [
+          { name: 'Builders', teamLeadAgentName: 'Coder', memberAgentNames: ['Coder', 'Reviewer'] },
+        ],
+      };
+    }
+
+    async function seedProject(name: string) {
+      const projectId = await freshProject(h, name);
+      const imported = await importProjectWithHelper(
+        { vaultAccess: 'apply', projectId, payload: trackTemplate('1.0.0') },
+        importDeps(h) as never,
+      );
+      expect(imported).toMatchObject({ success: true });
+      // A user preset survives the upgrade, so a rename of its profile would stay visible.
+      await h.settings.setProjectPresets(projectId, [
+        {
+          name: 'Mine',
+          origin: 'user',
+          agentConfigs: [{ agentName: 'Coder', providerConfigName: 'opus' }],
+          teamConfigs: [
+            {
+              teamName: 'Builders',
+              profileSelections: [{ profileName: 'Coder', configNames: ['opus'] }],
+            },
+          ],
+        },
+      ]);
+      return projectId;
+    }
+
+    async function configsOf(profileId: string) {
+      const configs = await h.storage.listProfileProviderConfigsByProfile(profileId);
+      return new Map(configs.map(({ name, id }) => [name, id]));
+    }
+
+    /** A track whose agents and team share Main's profile and config rows, as cloneMain makes it. */
+    async function seedTrackProject(name: string) {
+      const projectId = await seedProject(name);
+      const coder = await h.storage.getAgentByName(projectId, 'Coder', 'main');
+      const reviewer = await h.storage.getAgentByName(projectId, 'Reviewer', 'main');
+      const sonnet = (await configsOf(coder.profileId)).get('sonnet')!;
+      const track = await h.storage.createTrack(createTrackInput(projectId, 'feature'));
+      const trackCoder = await h.storage.createAgent({
+        projectId,
+        trackId: track.id,
+        name: 'Coder',
+        profileId: coder.profileId,
+        providerConfigId: coder.providerConfigId,
+        modelOverride: 'coder-model',
+        effortOverride: 'high',
+      });
+      const trackReviewer = await h.storage.createAgent({
+        projectId,
+        trackId: track.id,
+        name: 'Reviewer',
+        profileId: reviewer.profileId,
+        providerConfigId: reviewer.providerConfigId,
+        modelOverride: 'reviewer-model',
+      });
+      const trackTeam = await h.teamsStore.createTeam({
+        projectId,
+        trackId: track.id,
+        name: 'Builders',
+        teamLeadAgentId: trackCoder.id,
+        memberAgentIds: [trackCoder.id, trackReviewer.id],
+        profileIds: [coder.profileId, reviewer.profileId],
+        profileConfigSelections: [
+          { profileId: coder.profileId, configIds: [coder.providerConfigId, sonnet] },
+        ],
+      });
+      const trackEpic = await createTrackEpic(h, projectId, track.id, trackCoder.id);
+      return { projectId, track, trackCoder, trackReviewer, trackTeam, trackEpic };
+    }
+
+    async function expectTrackRebound(
+      projectId: string,
+      seeded: Awaited<ReturnType<typeof seedTrackProject>>,
+      expected: {
+        coderConfig: string;
+        reviewerProfile: string;
+        reviewerConfig: string;
+        reviewerModel: string | null;
+      },
+    ) {
+      const profiles = (await h.storage.listAgentProfiles({ projectId })).items;
+      const profileId = new Map(profiles.map(({ name, id }) => [name, id]));
+      const coderProfile = profileId.get('Coder')!;
+      const reviewerProfile = profileId.get(expected.reviewerProfile)!;
+      const coderConfigs = await configsOf(coderProfile);
+      const reviewerConfigs = await configsOf(reviewerProfile);
+      expect(await h.storage.getAgent(seeded.trackCoder.id)).toMatchObject({
+        trackId: seeded.track.id,
+        profileId: coderProfile,
+        providerConfigId: coderConfigs.get(expected.coderConfig),
+        modelOverride: 'coder-model',
+        effortOverride: 'high',
+      });
+      expect(await h.storage.getAgent(seeded.trackReviewer.id)).toMatchObject({
+        trackId: seeded.track.id,
+        profileId: reviewerProfile,
+        providerConfigId: reviewerConfigs.get(expected.reviewerConfig),
+        modelOverride: expected.reviewerModel,
+        effortOverride: null,
+      });
+      const team = h.teamsStore.getTeamSync(seeded.trackTeam.id)!;
+      expect(team).toMatchObject({
+        trackId: seeded.track.id,
+        teamLeadAgentId: seeded.trackCoder.id,
+        members: expect.arrayContaining([
+          expect.objectContaining({ agentId: seeded.trackCoder.id }),
+          expect.objectContaining({ agentId: seeded.trackReviewer.id }),
+        ]),
+        profileConfigSelections: [
+          { profileId: coderProfile, configIds: [coderConfigs.get(expected.coderConfig)] },
+        ],
+      });
+      expect([...team.profileIds].sort()).toEqual([coderProfile, reviewerProfile].sort());
+      expect(await h.storage.getEpic(seeded.trackEpic.id)).toMatchObject({
+        agentId: seeded.trackCoder.id,
+      });
+      return profiles;
+    }
+
+    function upgrade(projectId: string, options?: { failAfterFirstMutation?: boolean }) {
+      return createRealStorageUpgradeService(
+        h,
+        trackTemplate('2.0.0'),
+        options,
+      ).service.upgradeProject({ vaultAccess: 'apply', projectId, targetVersion: '2.0.0' });
+    }
+
+    it('re-points track agents and team links to the upgraded profiles and leaves Main as without a track', async () => {
+      await seedClaudeProvider(h);
+      const plainId = await seedProject('Plain');
+      const seeded = await seedTrackProject('With track');
+      const { projectId } = seeded;
+
+      expect(await upgrade(plainId)).toMatchObject({ success: true });
+      expect(await upgrade(projectId)).toMatchObject({ success: true, newVersion: '2.0.0' });
+
+      const profiles = await expectTrackRebound(projectId, seeded, {
+        coderConfig: 'opus',
+        reviewerProfile: 'Code Review',
+        reviewerConfig: 'review',
+        reviewerModel: null,
+      });
+      expect(profiles.map(({ name }) => name).sort()).toEqual(['Code Review', 'Coder']);
+      const presets = h.settings.readStoredProjectPresets(projectId);
+      expect(presets).toMatchObject([
+        { teamConfigs: [{ profileSelections: [{ profileName: 'Coder' }] }] },
+      ]);
+      expect(presets).toEqual(h.settings.readStoredProjectPresets(plainId));
+      const exportMain = async (id: string) =>
+        normalizeExport((await exportProjectWithHelper(id, undefined, exportDeps(h))) as AnyRec);
+      expect(await exportMain(projectId)).toEqual(await exportMain(plainId));
+    });
+
+    it('re-points track agents to the restored profiles when an upgrade is rolled back', async () => {
+      await seedClaudeProvider(h);
+      const seeded = await seedTrackProject('Restore');
+
+      const result = await upgrade(seeded.projectId, { failAfterFirstMutation: true });
+
+      expect(result).toMatchObject({ success: false, restored: true });
+      const profiles = await expectTrackRebound(seeded.projectId, seeded, {
+        coderConfig: 'opus',
+        reviewerProfile: 'Reviewer',
+        reviewerConfig: 'default',
+        reviewerModel: null,
+      });
+      expect(profiles.map(({ name }) => name).sort()).toEqual(['Coder', 'Reviewer']);
+    });
+
+    it('keeps each family-matched profile when two template profiles share a name key', async () => {
+      await seedClaudeProvider(h);
+      const seeded = await seedTrackProject('Twin names');
+      const { projectId } = seeded;
+      const template = trackTemplate('2.0.0');
+      const [coder, reviewer] = template.profiles as AnyRec[];
+      // Neither name matches a live profile, so each track row finds its target by family.
+      const payload = {
+        ...template,
+        profiles: [
+          { ...coder, name: 'Developer' },
+          {
+            ...reviewer,
+            name: 'developer',
+            providerConfigs: [{ name: 'opus', providerName: 'claude', position: 0 }],
+          },
+        ],
+      };
+
+      const result = await importProjectWithHelper(
+        { vaultAccess: 'apply', projectId, payload },
+        importDeps(h) as never,
+      );
+
+      expect(result).toMatchObject({ success: true });
+      const profiles = (await h.storage.listAgentProfiles({ projectId })).items;
+      const byFamily = new Map(profiles.map(({ familySlug, id }) => [familySlug, id]));
+      const coderProfile = byFamily.get('coder')!;
+      const reviewerProfile = byFamily.get('reviewer')!;
+      const coderOpus = (await configsOf(coderProfile)).get('opus');
+      expect(await h.storage.getAgent(seeded.trackCoder.id)).toMatchObject({
+        profileId: coderProfile,
+        providerConfigId: coderOpus,
+      });
+      expect(await h.storage.getAgent(seeded.trackReviewer.id)).toMatchObject({
+        profileId: reviewerProfile,
+        providerConfigId: (await configsOf(reviewerProfile)).get('opus'),
+      });
+      const team = h.teamsStore.getTeamSync(seeded.trackTeam.id)!;
+      expect([...team.profileIds].sort()).toEqual([coderProfile, reviewerProfile].sort());
+      expect(team.profileConfigSelections).toEqual([
+        { profileId: coderProfile, configIds: [coderOpus] },
+      ]);
+    });
+
+    describe('when a track agent has no profile in the template', () => {
+      const unmatchedIssue = {
+        code: 'track_agents_unmatched',
+        message: expect.stringContaining('"Reviewer" in track "feature" (profile "Reviewer")'),
+        details: [{ trackName: 'feature', agentName: 'Reviewer', profileName: 'Reviewer' }],
+      };
+      const coderOnly = () => {
+        const template = trackTemplate('2.0.0');
+        return {
+          ...template,
+          profiles: (template.profiles as AnyRec[]).slice(0, 1),
+          agents: (template.agents as AnyRec[]).slice(0, 1),
+          teams: [],
+        };
+      };
+
+      it('reports the agent in the dry-run', async () => {
+        await seedClaudeProvider(h);
+        const { projectId } = await seedTrackProject('Unmatched dry-run');
+
+        const result = await importProjectWithHelper(
+          { vaultAccess: 'apply', projectId, payload: coderOnly(), dryRun: true },
+          importDeps(h) as never,
+        );
+
+        expect(result).toMatchObject({
+          success: false,
+          readiness: { ready: false, issues: [unmatchedIssue] },
+        });
+      });
+
+      it('refuses without a write when the track agent appears after the dry-run', async () => {
+        await seedClaudeProvider(h);
+        const projectId = await seedProject('Unmatched commit');
+        const reviewer = await h.storage.getAgentByName(projectId, 'Reviewer', 'main');
+        const deps = importDeps(h);
+        const snapshot = () =>
+          ['agent_profiles', 'profile_provider_configs', 'agents', 'teams', 'team_profiles'].map(
+            (table) => h.sqlite.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+          );
+        let before: unknown[] = [];
+
+        const result = await importProjectWithHelper(
+          { vaultAccess: 'apply', projectId, payload: coderOnly() },
+          {
+            ...deps,
+            storage: {
+              ...deps.storage,
+              runInSyncTransaction: async (write: () => unknown) => {
+                const track = await h.storage.createTrack(createTrackInput(projectId, 'feature'));
+                await h.storage.createAgent({
+                  projectId,
+                  trackId: track.id,
+                  name: 'Reviewer',
+                  profileId: reviewer.profileId,
+                  providerConfigId: reviewer.providerConfigId,
+                });
+                before = snapshot();
+                return h.storage.runInSyncTransaction(write as never);
+              },
+            },
+          } as never,
+        );
+
+        expect(result).toMatchObject({
+          success: false,
+          mutationStarted: false,
+          readiness: { ready: false, issues: [unmatchedIssue] },
+        });
+        expect(snapshot()).toEqual(before);
+      });
     });
   });
 

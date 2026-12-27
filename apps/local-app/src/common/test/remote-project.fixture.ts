@@ -221,6 +221,23 @@ export function seedRemoteProject(sqlite: Database.Database): SeededRemoteProjec
     ...stamps,
   });
 
+  insert('gate_events', {
+    id: `gate-${ids.rootEpicId}`,
+    project_id: ids.projectId,
+    recorded_at: stamps.created_at,
+    fact: 'triage',
+    phase_root_id: ids.rootEpicId,
+  });
+  insert('work_events', {
+    id: `work-${ids.rootEpicId}`,
+    project_id: ids.projectId,
+    source_event_id: `created-${ids.rootEpicId}`,
+    recorded_at: stamps.created_at,
+    occurred_at: stamps.created_at,
+    fact: 'epic_created',
+    epic_id: ids.rootEpicId,
+    root_epic_id: ids.rootEpicId,
+  });
   insert('sessions', {
     id: ids.sessionId,
     agent_id: ids.leadAgentId,
@@ -283,6 +300,8 @@ export const LIVE_REPLICA_TABLES = [
   'epic_comments',
   'epic_relations',
   'epic_time_segments',
+  'work_events',
+  'gate_events',
 ] as const;
 
 /** Tables that also travel on connect and disconnect. */
@@ -336,6 +355,8 @@ const KEY_QUERIES: Record<ReplicaTableName, string> = {
     WHERE e.project_id = @p`,
   epic_relations: `SELECT r.id AS k FROM epic_relations r JOIN epics e ON e.id = r.left_epic_id
     WHERE e.project_id = @p`,
+  work_events: 'SELECT id AS k FROM work_events WHERE project_id = @p',
+  gate_events: 'SELECT id AS k FROM gate_events WHERE project_id = @p',
   epic_time_segments: `SELECT id AS k FROM epic_time_segments
     WHERE project_id = @p AND closed_at IS NOT NULL AND team_batch_id IS NULL`,
   prompts: 'SELECT id AS k FROM prompts WHERE project_id = @p',
@@ -406,7 +427,14 @@ export function diffProjectRowKeys(
 /** Full rows by id for the project, for content comparison of id-keyed tables. */
 export function readProjectRows(
   sqlite: Database.Database,
-  table: 'statuses' | 'agents' | 'epics' | 'epic_relations' | 'epic_time_segments',
+  table:
+    | 'statuses'
+    | 'agents'
+    | 'epics'
+    | 'epic_relations'
+    | 'epic_time_segments'
+    | 'work_events'
+    | 'gate_events',
   projectId: string,
 ): Record<string, Record<string, unknown>> {
   const sql =

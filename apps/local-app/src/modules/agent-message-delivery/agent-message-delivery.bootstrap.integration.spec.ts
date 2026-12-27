@@ -18,6 +18,7 @@ import { MessageEnqueueService } from '../sessions/services/message-enqueue.serv
 import { SessionLauncherFacade } from '../sessions/services/session-launcher-facade.service';
 import { GuestDeliveryService } from '../terminal/services/guest-delivery.service';
 import { EventsCoreModule } from '../events/events-core.module';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import { StorageModule } from '../storage/storage.module';
 import { SettingsModule } from '../settings/settings.module';
 import { SessionsReadModule } from '../sessions/sessions-read.module';
@@ -72,6 +73,7 @@ describe('AgentMessageDeliveryModule bootstrap', () => {
 
     expect(imports).toEqual([
       EventsCoreModule,
+      ProjectChangesModule,
       StorageModule,
       SettingsModule,
       SessionsReadModule,

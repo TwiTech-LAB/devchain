@@ -60,6 +60,39 @@ describe('RegisterGuestParamsSchema - uses secure tmuxSessionId validation', () 
 });
 
 describe('MCP chat DTO schemas', () => {
+  const request = { epicIds: ['1234abcd'] };
+  const approved = { to: 'rv-1234abcd', decision: 'approved' };
+  const changes = { to: 'rv-1234abcd', decision: 'changes_requested' };
+  it.each([
+    {},
+    { request, reply: approved },
+    { request, extra: true },
+    // A project on an older template still sends the fields that are gone.
+    { request: { ...request, kind: 'code_review', key: 'phase-1' } },
+    { request: { epicIds: [] } },
+    { request: { epicIds: Array(21).fill('1234abcd') } },
+    { reply: { to: 'rv-1234abcd' } },
+    { reply: { ...approved, findings: ['D1'] } },
+    { reply: { ...changes, findings: ['rv-1234abcd#D1'] } },
+    { reply: { ...changes, findings: Array(31).fill('D1') } },
+    { reply: { ...approved, statusName: '' } },
+  ])('refuses invalid review input %j', (review) => {
+    expect(
+      SendMessageParamsSchema.safeParse({ sessionId: 'abcd1234', message: 'hello', review })
+        .success,
+    ).toBe(false);
+  });
+  it.each([
+    { request: { epicIds: ['1234abcd', '11111111-1111-4111-8111-111111111111'] } },
+    { reply: { ...approved, findings: [], statusName: 'Done' } },
+    { reply: { ...changes, findings: ['C1', 'D12'] } },
+    { reply: changes },
+  ])('accepts review input %j', (review) => {
+    expect(
+      SendMessageParamsSchema.parse({ sessionId: 'abcd1234', message: 'hello', review }).review,
+    ).toEqual(review);
+  });
+
   it.each([
     'aaaaaaaa',
     'aaaaaaaa-b',

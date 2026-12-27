@@ -15,6 +15,7 @@ import {
 } from '../../runtime-directory/session-image-store.service';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { TerminalIOService } from '../../terminal/services/terminal-io/terminal-io.service';
+import { TerminalCheckFailedError } from '../../terminal/services/terminal-io/terminal-check-failed.error';
 import { TerminalSessionRegistry } from '../../terminal/services/terminal-session/terminal-session-registry';
 import { SessionCoordinatorService } from './session-coordinator.service';
 import { SessionsService } from './sessions.service';
@@ -76,12 +77,13 @@ export class SessionImageUploadService {
       }
       const checkPane = async () => {
         assertLive();
-        const exists = await this.terminal.sessionExists(
+        const presence = await this.terminal.checkSession(
           { name: instance.tmuxSessionName },
           signal,
         );
         assertLive();
-        if (!exists) throw new ConflictError('Agent session is not live');
+        if (presence === 'unknown') throw new TerminalCheckFailedError();
+        if (presence === 'gone') throw new ConflictError('Agent session is not live');
       };
       await checkPane();
       const bytes = await readUpload(body, declaredSize, signal, assertLive);

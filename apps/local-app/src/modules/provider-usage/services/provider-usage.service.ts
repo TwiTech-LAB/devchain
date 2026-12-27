@@ -1,5 +1,7 @@
 import { Inject, Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { OnEvent } from '@nestjs/event-emitter';
 import type {
+  ProviderUsageProvider,
   ProviderUsageResponse,
   ProviderUsageSettings,
   UsageSnapshot,
@@ -8,6 +10,7 @@ import type {
 } from '@devchain/shared';
 import { createLogger } from '../../../common/logging/logger';
 import { EventsService } from '../../events/services/events.service';
+import { PROVIDER_USAGE_SETTINGS_CHANGED_EVENT } from '../../settings/local/delegates/core-settings.delegate';
 import { SettingsService } from '../../settings/services/settings.service';
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
 import {
@@ -17,6 +20,18 @@ import {
   type ProviderUsageCheckerKind,
   type ProviderUsageCheckResult,
 } from '../provider-usage.types';
+import { ProviderLimitAnnouncer } from './provider-limit-announcer';
+import {
+  accountRef,
+  describeWindow,
+  isForgotten,
+  isResetDue,
+  nextLimitStates,
+  type ProviderLimitLevel,
+  type ProviderLimitState,
+  type ProviderLimitStates,
+  type ProviderLimitWarning,
+} from './provider-limit-state';
 import {
   createMemo,
   ProviderUsageAccountsService,
@@ -30,8 +45,39 @@ export const PROVIDER_USAGE_TICK_MS = 60_000;
 export const PROVIDER_USAGE_MAX_PARALLEL_CHECKS = 2;
 export const PROVIDER_USAGE_CHECK_TIMEOUT_MS = 60_000;
 const MAX_ERROR_LENGTH = 300;
+const MAX_LIMIT_AGENT_IDS = 20;
 /** Shorter env values (flags, ports) would redact ordinary words in an error. */
 const MIN_REDACTED_VALUE_LENGTH = 8;
+
+export interface ProviderLimitWindow {
+  windowRef: string;
+  window: UsageWindow['kind'];
+  scope: ProviderLimitState['scope'];
+  /** Only for a model window. */
+  label?: string;
+  state: ProviderLimitLevel;
+  remainingPercent: number;
+  resetsAt: string | null;
+  observedAt: string;
+  resetDue?: true;
+  unverified?: true;
+}
+
+export interface ProviderLimitAccount {
+  ref: string;
+  provider: ProviderUsageProvider;
+  account: string;
+  /** At most 20; `agentCount` has the total. */
+  agentIds: string[];
+  agentCount: number;
+  windows: ProviderLimitWindow[];
+}
+
+export interface ProjectProviderLimits {
+  accounts: ProviderLimitAccount[];
+  /** The operation that reads the full usage. */
+  details: 'provider-usage.get';
+}
 
 type UsageData = Pick<UsageSnapshot, 'windows' | 'extras' | 'plan' | 'source' | 'fetchedAt'>;
 
@@ -51,6 +97,8 @@ interface CacheEntry extends UsageData {
 @Injectable()
 export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
   private readonly entries = new Map<string, CacheEntry>();
+  /** Keyed by account; `runCheck` is the only writer of a state. No entry is empty. */
+  private readonly limits = new Map<string, ProviderLimitStates>();
   private readonly checkers: ReadonlyMap<ProviderUsageCheckerKind, ProviderUsageChecker>;
   private readonly waitingForSlot: Array<() => void> = [];
   private activeChecks = 0;
@@ -62,6 +110,7 @@ export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
     private readonly settings: SettingsService,
     private readonly sessionRows: SessionRowStore,
     private readonly events: EventsService,
+    private readonly announcer: ProviderLimitAnnouncer,
     @Inject(PROVIDER_USAGE_CHECKERS) checkers: ProviderUsageChecker[],
   ) {
     this.checkers = new Map(checkers.map((checker) => [checker.kind, checker]));
@@ -100,6 +149,44 @@ export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * The limit warnings that affect enabled agents of the project, or null. Never starts a
+   * check, and reads no storage while this instance has no warning.
+   */
+  async getProjectLimits(projectId: string): Promise<ProjectProviderLimits | null> {
+    if (!this.hasLimits()) return null;
+    const config = this.settings.getProviderUsageConfig();
+    if (!config.enabled) return null;
+
+    const { accounts: used } = await this.accounts.listEnabledAgentAccounts(projectId);
+    const nowMs = Date.now();
+    const maxAgeMs = config.openProjectMaxAgeMin * 60_000;
+    const accounts = used.flatMap(({ account, agents }): ProviderLimitAccount[] => {
+      const windows = [...(this.limits.get(account.key)?.values() ?? [])]
+        .filter((state) => isWarning(state, nowMs))
+        .map((state) => toLimitWindow(account.key, state, nowMs, maxAgeMs));
+      if (windows.length === 0) return [];
+      return [
+        {
+          ref: accountRef(account.key),
+          provider: account.provider,
+          account: account.label,
+          agentIds: agents.slice(0, MAX_LIMIT_AGENT_IDS).map(({ id }) => id),
+          agentCount: agents.length,
+          windows,
+        },
+      ];
+    });
+    return accounts.length > 0 ? { accounts, details: 'provider-usage.get' } : null;
+  }
+
+  @OnEvent(PROVIDER_USAGE_SETTINGS_CHANGED_EVENT)
+  handleSettingsChanged(): void {
+    if (this.settings.getProviderUsageConfig().enabled) return;
+    this.limits.clear();
+    this.announcer.clear();
+  }
+
   /** Checks the accounts of running sessions whose data is older than the configured age. */
   async tick(): Promise<void> {
     if (this.ticking) return;
@@ -116,13 +203,16 @@ export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
       const seen = new Set<string>();
       for (const agentId of agentIds) {
         const resolved = await this.resolveRunningAgent(agentId, memo);
-        if (!resolved || seen.has(resolved.account.key)) continue;
+        if (!resolved) continue;
+        if (!resolved.agent.disabled) this.announcer.addScope(resolved.account, resolved.agent);
+        if (seen.has(resolved.account.key)) continue;
         seen.add(resolved.account.key);
         const maxAgeMs = this.runningMaxAgeMs(resolved.account, config);
         if (maxAgeMs !== null && this.isDue(resolved.account, maxAgeMs)) {
           void this.requestCheck(resolved);
         }
       }
+      for (const accountKey of this.announcer.accountKeys()) await this.announceLimits(accountKey);
     } catch (error) {
       logger.warn({ error: errorName(error) }, 'Provider usage tick failed');
     } finally {
@@ -149,6 +239,7 @@ export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
     { account, env, binPath }: ResolvedUsageAccount,
   ): Promise<void> {
     await this.acquireSlot();
+    let usage: Pick<UsageData, 'windows' | 'extras'> | null = null;
     try {
       const result: ProviderUsageCheckResult = binPath
         ? await withTimeout(checker.check(account, env, binPath), PROVIDER_USAGE_CHECK_TIMEOUT_MS)
@@ -161,6 +252,7 @@ export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
         entry.fetchedAt = new Date().toISOString();
         entry.state = 'ok';
         entry.error = null;
+        usage = result;
       } else {
         Object.assign(entry, emptyUsage());
         entry.state = result.kind;
@@ -180,7 +272,36 @@ export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
       entry.checkedAt = Date.now();
       this.releaseSlot();
     }
+    this.updateLimits(account.key, usage);
+    await this.announceLimits(account.key);
     await this.publishUpdated(account.key);
+  }
+
+  private updateLimits(
+    accountKey: string,
+    usage: Pick<UsageData, 'windows' | 'extras'> | null,
+  ): void {
+    try {
+      // A check that was already running can finish after the checks were switched off.
+      if (!this.settings.getProviderUsageConfig().enabled) return;
+      const states = nextLimitStates(this.limits.get(accountKey) ?? new Map(), usage, Date.now());
+      if (states.size > 0) this.limits.set(accountKey, states);
+      else this.limits.delete(accountKey);
+    } catch (error) {
+      logger.warn({ error: errorName(error) }, 'Failed to update the provider limit state');
+    }
+  }
+
+  private announceLimits(accountKey: string): Promise<void> {
+    return this.announcer.announce(accountKey, () => this.limits.get(accountKey) ?? new Map());
+  }
+
+  private hasLimits(): boolean {
+    const nowMs = Date.now();
+    for (const states of this.limits.values()) {
+      for (const state of states.values()) if (isWarning(state, nowMs)) return true;
+    }
+    return false;
   }
 
   private async acquireSlot(): Promise<void> {
@@ -209,7 +330,7 @@ export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
   private async resolveRunningAgent(
     agentId: string,
     memo: ResolveMemo,
-  ): Promise<ResolvedUsageAccount | null> {
+  ): ReturnType<ProviderUsageAccountsService['resolveForAgent']> {
     try {
       return await this.accounts.resolveForAgent(agentId, memo);
     } catch (error) {
@@ -273,6 +394,27 @@ export class ProviderUsageService implements OnModuleInit, OnModuleDestroy {
 
 function emptyUsage(): UsageData {
   return { windows: [], extras: [], plan: null, source: null, fetchedAt: null };
+}
+
+function isWarning(state: ProviderLimitState, nowMs: number): state is ProviderLimitWarning {
+  return state.level !== null && !isForgotten(state, nowMs);
+}
+
+function toLimitWindow(
+  accountKey: string,
+  state: ProviderLimitWarning,
+  nowMs: number,
+  maxAgeMs: number,
+): ProviderLimitWindow {
+  const { window, scope, level, observedAtMs, confirmed } = state;
+  return {
+    ...describeWindow(accountKey, state),
+    ...(scope === 'model' && { label: window.label }),
+    state: level,
+    observedAt: new Date(observedAtMs).toISOString(),
+    ...(isResetDue(state, nowMs) && { resetDue: true }),
+    ...((!confirmed || nowMs - observedAtMs >= maxAgeMs) && { unverified: true }),
+  };
 }
 
 /** A window whose reset has passed is empty until a check reads the new window. */

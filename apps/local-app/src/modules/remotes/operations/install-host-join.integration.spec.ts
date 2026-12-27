@@ -1,4 +1,8 @@
 import { Test } from '@nestjs/testing';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fixtureTls } from '../../../common/test/tls-fixture';
 import { STORAGE_SERVICE } from '../../storage/interfaces/storage.interface';
 import type {
@@ -27,6 +31,8 @@ import {
   REMOTE_OPERATION_TIMING,
 } from './remote-operation.timing';
 
+// The version that the saved details of these joins hold.
+jest.mock('../../../common/app-version', () => ({ getAppVersion: () => '1.0.0' }));
 jest.mock('node:os', () => ({
   ...jest.requireActual('node:os'),
   homedir: () => '/home/bob',
@@ -66,6 +72,9 @@ describe('SSH join operation', () => {
   let checkError: { code: string; message: string } | null;
   let jobs: Set<string>;
   let ownClaim: Record<string, unknown> | null;
+  let pollFails: boolean;
+  let sudoRefuses: boolean;
+  let reserveFails: boolean;
 
   const result = (stdout = '', code = 0, stderr = ''): SshCommandResult => ({
     stdout,
@@ -84,6 +93,7 @@ describe('SSH join operation', () => {
     checkError = null;
     jobs = new Set();
     ownClaim = null;
+    pollFails = sudoRefuses = reserveFails = false;
     seen = new Promise((resolve) => {
       bootstrapSeen = resolve;
     });
@@ -96,6 +106,9 @@ describe('SSH join operation', () => {
       },
       exec: async (command) => {
         commands.push(command);
+        if (/^(env LC_ALL=C )?sudo /.test(command) && sudoRefuses)
+          return result('', 1, 'sudo: a password is required');
+        if (command.includes('__DEVCHAIN_EXIT__') && pollFails) return result('', 1);
         if (command.includes('__DEVCHAIN_HOST_STATE__'))
           return result('__DEVCHAIN_HOST_STATE__claimed');
         if (command.includes(' --check'))
@@ -124,6 +137,7 @@ describe('SSH join operation', () => {
         if (command.includes('__DEVCHAIN_EXIT__'))
           return result('helper installed\n__DEVCHAIN_EXIT__0');
         if (command.includes('--reserve-join')) {
+          if (reserveFails) return result('', 1);
           const input = uploads.get(command.match(/\/tmp\/devchain-host-install\.\d+/)![0])!;
           const request = JSON.parse(input) as {
             userName: string;
@@ -237,7 +251,10 @@ describe('SSH join operation', () => {
         },
         {
           provide: ProviderAuthVaultService,
-          useValue: { buildClaimBundle: async () => ({ env: {}, files: [] }) },
+          useValue: {
+            buildClaimBundle: async () => ({ env: {}, files: [] }),
+            familiesOfRemote: async () => [],
+          },
         },
         { provide: ProviderAuthGeneratorService, useValue: {} },
         {
@@ -352,6 +369,78 @@ describe('SSH join operation', () => {
     expect(claim.hasJoinNonce('join-bob')).toBe(false);
     expect(requests).toHaveLength(0);
   });
+
+  it('stops the installer of a failed join, and then reports cancelled', async () => {
+    pollFails = true;
+    await start();
+    await runner.whenIdle('join-bob');
+    expect(row.state).toBe('failed');
+
+    expect((await runner.cancel('join-bob')).state).toBe('cancelled');
+
+    expect(commands.filter((command) => command.includes('systemctl stop'))).toEqual([
+      expect.stringContaining(installJobPaths('join-bob').unit),
+    ]);
+  });
+
+  it('asks for the sudo password, not CLAIM_STARTED, for a join whose installer ended', async () => {
+    reserveFails = true;
+    await start();
+    await runner.whenIdle('join-bob');
+    expect(row.state).toBe('failed');
+    expect(row.details.installStopRequired).toBe(false);
+    sudoRefuses = true;
+
+    await expect(runner.cancel('join-bob')).rejects.toMatchObject({
+      code: 'SSH_SUDO_PASSWORD_REQUIRED',
+    });
+    expect(row.state).toBe('failed');
+    expect(commands.filter((command) => command.includes('--cancel-join'))).toEqual([]);
+
+    sudoRefuses = false;
+    expect((await runner.cancel('join-bob')).state).toBe('cancelled');
+  });
+
+  it.each([false, true])(
+    'runs the cancel command in a real shell (reservation: %s)',
+    async (reserved) => {
+      holdBootstrap = true;
+      install.seedCredentials('join-bob', { user: 'root', password: 'ssh-password' });
+      await start();
+      await seen;
+      await runner.cancel('join-bob');
+      const sent = commands.find((command) => command.includes('--cancel-join'))!;
+
+      const root = mkdtempSync(join(tmpdir(), 'join-cancel-'));
+      try {
+        const prefix = join(root, 'opt/instances/bob');
+        const etc = join(root, 'etc/instances/bob');
+        mkdirSync(join(prefix, 'helper/bin'), { recursive: true });
+        mkdirSync(etc, { recursive: true });
+        // A helper whose libraries are gone cannot start.
+        writeFileSync(
+          join(prefix, 'helper/bin/devchain-bootstrap'),
+          reserved
+            ? `#!/bin/sh\nrm ${join(etc, 'join.json')}; echo '{"cancelled":"by-helper"}'\n`
+            : '#!/bin/sh\necho MODULE_NOT_FOUND >&2; exit 1\n',
+          { mode: 0o755 },
+        );
+        if (reserved) writeFileSync(join(etc, 'join.json'), '{}');
+        writeFileSync(join(root, 'input'), '{}');
+        const command = sent
+          .replace(/\/opt\/devchain-host/g, join(root, 'opt'))
+          .replace(/\/etc\/devchain-host/g, join(root, 'etc'))
+          .replace(/\/tmp\/devchain-host-install\.\d+/g, join(root, 'input'));
+
+        const output = execFileSync('sh', ['-c', command], { encoding: 'utf8' });
+
+        expect(output).toContain(reserved ? 'by-helper' : '{"cancelled":true}');
+        expect(existsSync(prefix)).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('recovers an accepted claim through its own record and service without reserving again', async () => {
     claimFails = true;

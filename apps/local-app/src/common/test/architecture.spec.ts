@@ -21,8 +21,11 @@ const UI_ROOT = join(SRC_ROOT, 'ui');
 const OWNED_QUERY_ROOTS = new Map([
   ['providers', join(UI_ROOT, 'lib', 'providers-query-keys.ts')],
   ['agents', join(UI_ROOT, 'lib', 'agents.ts')],
+  ['epic', join(UI_ROOT, 'lib', 'epics.ts')],
+  ['sub-epics', join(UI_ROOT, 'lib', 'epics.ts')],
   ['health', join(UI_ROOT, 'lib', 'health.ts')],
   ['provider-efforts', join(UI_ROOT, 'lib', 'provider-efforts.ts')],
+  ['provider-models', join(UI_ROOT, 'lib', 'provider-model-query-keys.ts')],
   ['provider-configs', join(UI_ROOT, 'lib', 'provider-configs.ts')],
   ['provider-configs-by-profile', join(UI_ROOT, 'lib', 'provider-configs.ts')],
   ['statuses', join(UI_ROOT, 'lib', 'statuses.ts')],

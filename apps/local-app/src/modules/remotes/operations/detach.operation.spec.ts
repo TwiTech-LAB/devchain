@@ -176,6 +176,24 @@ describe('DetachOperation rollback', () => {
   });
 });
 
+describe('DetachOperation cancel', () => {
+  it.each(['host_release', 'unbind'])('refuses a cancel after %s started', (id) => {
+    const { detach } = setup();
+    const started = operation(
+      [
+        { id: 'file_sync_final', state: 'done' },
+        { id, state: 'running' },
+      ],
+      {},
+    );
+    expect(() => detach.assertCancellable(started)).toThrow(
+      expect.objectContaining({
+        details: expect.objectContaining({ code: 'REMOTE_OPERATION_NOT_CANCELLABLE' }),
+      }),
+    );
+  });
+});
+
 describe('DetachOperation Docker copy home', () => {
   const ids = (steps: readonly { id: string }[]) => steps.map((step) => step.id);
 

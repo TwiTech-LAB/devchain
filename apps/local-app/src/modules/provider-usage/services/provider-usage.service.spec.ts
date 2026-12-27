@@ -1,5 +1,10 @@
-import { PROVIDER_USAGE_SETTINGS_DEFAULTS, type ProviderUsageSettings } from '@devchain/shared';
+import {
+  PROVIDER_USAGE_SETTINGS_DEFAULTS,
+  type ProviderUsageSettings,
+  type UsageWindow,
+} from '@devchain/shared';
 import type { EventsService } from '../../events/services/events.service';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 import type { SettingsService } from '../../settings/services/settings.service';
 import type { SessionRowStore } from '../../storage/sessions/session-row.store';
 import type {
@@ -8,6 +13,7 @@ import type {
   ProviderUsageCheckerKind,
   ProviderUsageCheckResult,
 } from '../provider-usage.types';
+import { ProviderLimitAnnouncer } from './provider-limit-announcer';
 import type {
   ProviderUsageAccountsService,
   ResolvedUsageAccount,
@@ -83,8 +89,20 @@ describe('ProviderUsageService', () => {
   function createService(kinds: ProviderUsageCheckerKind[]): ProviderUsageService {
     const accounts = {
       listForProject: jest.fn(async () => projectAccounts),
+      listEnabledAgentAccounts: jest.fn(async () => ({
+        accounts: projectAccounts.map(({ account }) => ({
+          account,
+          agents: [{ id: 'a1', trackId: null }],
+        })),
+        unresolvedTrackIds: new Set(),
+      })),
       resolveForAgent: jest.fn(async (agentId: string) =>
-        runningAgents[agentId] ? resolved(runningAgents[agentId]) : null,
+        runningAgents[agentId]
+          ? {
+              ...resolved(runningAgents[agentId]),
+              agent: { projectId: 'p1', trackId: null, disabled: false },
+            }
+          : null,
       ),
     } as unknown as ProviderUsageAccountsService;
     const settings = { getProviderUsageConfig: () => config } as unknown as SettingsService;
@@ -96,6 +114,11 @@ describe('ProviderUsageService', () => {
       settings,
       sessionRows,
       events as unknown as EventsService,
+      new ProviderLimitAnnouncer(
+        accounts,
+        new ProjectChangeJournal(),
+        {} as ConstructorParameters<typeof ProviderLimitAnnouncer>[2],
+      ),
       kinds.map((kind) => checkers[kind]),
     );
   }
@@ -285,6 +308,186 @@ describe('ProviderUsageService', () => {
       error: 'CLI too old',
       windows: [],
       fetchedAt: null,
+    });
+  });
+
+  describe('limit warnings', () => {
+    const HOUR = 3_600_000;
+    const RESET_MS = NOW + HOUR;
+
+    function usageWindow(usedPercent: number, overrides: Partial<UsageWindow> = {}): UsageWindow {
+      return {
+        id: '5h',
+        label: '5-hour limit',
+        kind: '5h',
+        usedPercent,
+        resetsAt: RESET_MS / 1000,
+        ...overrides,
+      };
+    }
+    const weekly = (usedPercent: number, overrides: Partial<UsageWindow> = {}) =>
+      usageWindow(usedPercent, { id: 'weekly', label: 'Weekly', kind: 'weekly', ...overrides });
+    const usage = (windows: UsageWindow[], extras: UsageWindow[] = []) =>
+      ({ kind: 'ok', windows, extras, plan: null, source: 'cli' }) as const;
+
+    async function check(result: ProviderUsageCheckResult | Error): Promise<void> {
+      void service.requestCheck(resolved(CODEX));
+      await flush();
+      if (result instanceof Error) checkers.codex.fail(result);
+      else checkers.codex.settle(result);
+      await flush();
+    }
+
+    async function warnings() {
+      return (await service.getProjectLimits('p1'))?.accounts[0].windows ?? [];
+    }
+
+    it.each([
+      [
+        '89-90-89 as one warning',
+        [89, 90, 89, 90, 84],
+        [0, 'near_limit', 'near_limit', 'near_limit', 0],
+      ],
+      ['100-95-100 as a change of level', [100, 95, 100], ['exhausted', 'near_limit', 'exhausted']],
+    ])('reports %s', async (_case, percents, expected) => {
+      const seen = [];
+      for (const percent of percents) {
+        await check(usage([usageWindow(percent)]));
+        seen.push((await warnings())[0]?.state ?? 0);
+      }
+      expect(seen).toEqual(expected);
+    });
+
+    it('describes the account and the window without the account key', async () => {
+      await check(usage([usageWindow(93.4)]));
+      const limits = await service.getProjectLimits('p1');
+      expect(limits).toEqual({
+        accounts: [
+          {
+            ref: expect.stringMatching(/^[0-9a-f]{12}$/),
+            provider: 'codex',
+            account: CODEX.label,
+            agentIds: ['a1'],
+            agentCount: 1,
+            windows: [
+              {
+                windowRef: expect.stringMatching(/^[0-9a-f]{12}$/),
+                window: '5h',
+                scope: 'account',
+                state: 'near_limit',
+                remainingPercent: 7,
+                resetsAt: new Date(RESET_MS).toISOString(),
+                observedAt: new Date(NOW).toISOString(),
+              },
+            ],
+          },
+        ],
+        details: 'provider-usage.get',
+      });
+    });
+
+    it.each([
+      ['only the full 5-hour window', 120, 10, ['5h']],
+      ['only the full week', 10, 100, ['weekly']],
+      ['both full windows', 100, 100, ['5h', 'weekly']],
+    ])('shows %s', async (_case, fiveHour, week, expected) => {
+      await check(usage([usageWindow(fiveHour), weekly(week)]));
+      const windows = await warnings();
+      expect(windows.map(({ window }) => window)).toEqual(expected);
+      expect(windows.every(({ remainingPercent }) => remainingPercent === 0)).toBe(true);
+    });
+
+    it('keeps two model windows of one kind apart', async () => {
+      const models = (a: number, b: number) =>
+        usage(
+          [],
+          [
+            weekly(a, { id: 'weekly-a', label: 'Model A' }),
+            weekly(b, { id: 'weekly-b', label: 'Model B' }),
+          ],
+        );
+      await check(models(100, 20));
+      expect(await warnings()).toMatchObject([{ scope: 'model', label: 'Model A' }]);
+
+      await check(models(100, 95));
+      const [a, b] = await warnings();
+      expect(b).toMatchObject({ window: a.window, scope: 'model', label: 'Model B' });
+      expect(a.windowRef).not.toBe(b.windowRef);
+
+      await check(models(5, 95));
+      expect(await warnings()).toEqual([b]);
+    });
+
+    it('waits for a good check after the reset time instead of reporting a recovery', async () => {
+      await check(usage([usageWindow(100)]));
+      const [before] = await warnings();
+      jest.setSystemTime(RESET_MS);
+      const reads = checkers.codex.calls.length;
+      expect(await warnings()).toEqual([{ ...before, resetDue: true, unverified: true }]);
+      expect(checkers.codex.calls).toHaveLength(reads);
+      const { accounts } = await service.getProjectUsage('p1');
+      expect(accounts[1].windows[0]).toMatchObject({ usedPercent: 0, resetsAt: null });
+
+      await check(new Error('offline'));
+      expect(await warnings()).toEqual([{ ...before, resetDue: true, unverified: true }]);
+
+      await check(usage([usageWindow(3, { resetsAt: (RESET_MS + HOUR) / 1000 })]));
+      expect(await service.getProjectLimits('p1')).toBeNull();
+    });
+
+    it('marks a passed reset time alone while the data is still recent', async () => {
+      await check(usage([usageWindow(100, { resetsAt: NOW / 1000 + 60 })]));
+      jest.setSystemTime(NOW + 60_000);
+      const [warning] = await warnings();
+      expect(warning.resetDue).toBe(true);
+      expect(warning).not.toHaveProperty('unverified');
+    });
+
+    it.each<[string, ProviderUsageCheckResult | Error]>([
+      ['a failed check', new Error('offline')],
+      ['a logged-out account', { kind: 'not-available', error: 'Not logged in' }],
+      ['an unsupported CLI', { kind: 'unsupported', error: 'CLI too old' }],
+      ['a good check without the window', usage([weekly(10)])],
+    ])('keeps the last good reading as unverified after %s', async (_case, result) => {
+      await check(usage([usageWindow(100)]));
+      const [before] = await warnings();
+      jest.setSystemTime(NOW + 60_000);
+      await check(result);
+      expect(await warnings()).toEqual([{ ...before, unverified: true }]);
+    });
+
+    it('marks data older than openProjectMaxAgeMin as unverified', async () => {
+      await check(usage([usageWindow(100)]));
+      jest.setSystemTime(NOW + config.openProjectMaxAgeMin * 60_000 - 1);
+      expect((await warnings())[0]).not.toHaveProperty('unverified');
+      jest.setSystemTime(NOW + config.openProjectMaxAgeMin * 60_000);
+      expect((await warnings())[0]).toMatchObject({ unverified: true });
+    });
+
+    it.each([
+      ['its reset time', RESET_MS / 1000, RESET_MS],
+      ['its last good reading when it has no reset time', null, NOW],
+    ])('forgets a warning without good data 24 hours after %s', async (_case, resetsAt, from) => {
+      await check(usage([usageWindow(100, { resetsAt })]));
+      jest.setSystemTime(from + 24 * HOUR - 1);
+      await check(new Error('offline'));
+      expect(await warnings()).toHaveLength(1);
+
+      jest.setSystemTime(from + 24 * HOUR);
+      expect(await service.getProjectLimits('p1')).toBeNull();
+      // A forgotten warning no longer lowers the threshold.
+      await check(usage([usageWindow(87)]));
+      expect(await service.getProjectLimits('p1')).toBeNull();
+    });
+
+    it('drops a result that arrives after the checks were switched off', async () => {
+      void service.requestCheck(resolved(CODEX));
+      await flush();
+      config = { ...config, enabled: false };
+      checkers.codex.settle(usage([usageWindow(100)]));
+      await flush();
+      config = { ...config, enabled: true };
+      expect(await service.getProjectLimits('p1')).toBeNull();
     });
   });
 });

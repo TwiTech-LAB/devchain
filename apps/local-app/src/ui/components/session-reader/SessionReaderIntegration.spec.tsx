@@ -856,6 +856,40 @@ describe('Session Reader Integration', () => {
     expect(chip).toHaveTextContent('$0.04');
   });
 
+  it('shows sub-agent totals and the partial label in the chip and the Session view', async () => {
+    setupSummary(
+      makeSummary({
+        metrics: makeMetrics({
+          totalTokens: 3400,
+          nativeChildren: {
+            count: 3,
+            state: 'partial',
+            limitations: ['child_unreadable'],
+            models: [
+              {
+                model: 'claude-haiku-4-5',
+                input: 900,
+                output: 100,
+                cacheRead: 0,
+                cacheWrite: 0,
+                costUsd: 0.002,
+              },
+            ],
+          },
+        }),
+      }),
+    );
+    renderHarness();
+    const header = await screen.findByTestId('session-metrics-header');
+    expect(within(header).getByTestId('metrics-total-tokens')).toHaveTextContent('3.4k');
+    expect(within(header).getByTestId('native-children-hint')).toHaveTextContent(
+      'incl. 3 sub-agentspartial',
+    );
+    expect(within(header).getByTestId('metrics-model')).toHaveTextContent('claude-sonnet-4-6');
+    const chip = screen.getByRole('button', { name: /incl\. 3 sub-agents, partial/ });
+    expect(chip).toHaveTextContent('3.4k');
+  });
+
   it('fallback renderer: each long block has one toggle that reveals the full text', async () => {
     const layout = installLayoutMock();
     try {

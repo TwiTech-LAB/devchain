@@ -48,6 +48,8 @@ describe('Disconnect all child lifecycle', () => {
   let entered: ReturnType<typeof gate>;
   let release: ReturnType<typeof gate>;
   let childInterrupted: ReturnType<typeof gate>;
+  /** Rejects the final sync of an operation, as the real handoff does on a cancel. */
+  let endFinalSync: Map<string, (reason: Error) => void>;
   let failProject: string | null;
   let failureCode: string;
   let failThaw: string | null;
@@ -124,8 +126,12 @@ describe('Disconnect all child lifecycle', () => {
       { stop: async () => undefined, start: () => undefined } as never,
       {
         prepareGitDisconnect: async () => undefined,
+        interrupt: (id: string, reason: string) => endFinalSync.get(id)?.(new Error(reason)),
         final: async ({ operation }: RemoteOperationStepRun) => {
-          await pause('file_sync_final', operation.projectId!);
+          const interrupted = new Promise<never>((_resolve, reject) =>
+            endFinalSync.set(operation.id, reject),
+          );
+          await Promise.race([pause('file_sync_final', operation.projectId!), interrupted]);
           if (operation.projectId === failProject) {
             failProject = null;
             throw new RemoteOperationStepRefusedError(failureCode, 'copy check failed');
@@ -250,6 +256,7 @@ describe('Disconnect all child lifecycle', () => {
     entered = gate();
     release = gate();
     childInterrupted = gate();
+    endFinalSync = new Map();
     failProject = null;
     failureCode = 'COPY_CHECK_FAILED';
     failThaw = null;
@@ -421,6 +428,25 @@ describe('Disconnect all child lifecycle', () => {
       );
     },
   );
+
+  it('Cancel ends the final sync of the active child instead of waiting for it', async () => {
+    heldProject = projectIds[1];
+    heldStep = 'file_sync_final';
+    const parent = await start();
+    await entered.promise;
+
+    // Nothing releases the held sync: only the interrupt can end it.
+    expect((await operations.cancel(parent.id)).state).toBe('cancelled');
+
+    const active = (await children(parent.id)).find((row) => row.projectId === projectIds[1])!;
+    expect(active.state).toBe('cancelled');
+    expect(active.steps.find((step) => step.id === 'file_sync_final')).toMatchObject({
+      state: 'failed',
+      error: { message: 'The Disconnect was cancelled.' },
+    });
+    for (const id of projectIds.slice(1))
+      expect(await storage.getRemoteProjectBinding(id)).toMatchObject({ state: 'remote' });
+  });
 
   it('persists cancellation during an irreversible child so restart finishes it without starting queued projects', async () => {
     heldProject = projectIds[1];

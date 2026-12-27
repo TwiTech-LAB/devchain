@@ -8,5 +8,6 @@ export function sharedVmGuardStub(): RemoteSharedVmService {
     notify: async () => ({ results: [] }),
     fencedDestroy: async (input: Parameters<RemoteSharedVmService['fencedDestroy']>[0]) =>
       input.destroy(),
+    clearFence: async () => undefined,
   } as unknown as RemoteSharedVmService;
 }

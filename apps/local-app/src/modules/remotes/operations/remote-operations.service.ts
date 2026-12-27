@@ -34,6 +34,7 @@ import {
 } from '../home-identity';
 import type { ClaimDetails, ClaimProviderState } from './claim.operation';
 import type { DetachDetails } from './detach.operation';
+import type { FinalLoginPullDetails } from './final-login-pull';
 import type { DockerCopyBackRequest } from '../docker/docker-copy-back.dto';
 import type {
   UpdateLoginsData,
@@ -43,7 +44,11 @@ import type {
   DisconnectAllData,
 } from './remote-operation.dto';
 import { RemoteOperationRunner } from './remote-operation.runner';
-import { HOST_LIFECYCLE_KINDS, VM_LIFECYCLE_KINDS } from './remote-operation.types';
+import {
+  HOST_LIFECYCLE_KINDS,
+  VM_LIFECYCLE_KINDS,
+  type RemoteOperationView,
+} from './remote-operation.types';
 import { requireRemoteAddress, stripIpv6Brackets } from '../remote-address';
 import type { UpdateLoginsDetails } from './update-logins.operation';
 import { resolveHostUpdateTarget, type UpdateHostDetails } from './update-host.operation';
@@ -214,21 +219,19 @@ export class RemoteOperationsService {
     const source = new URL(input.address);
     source.protocol = 'https:';
     source.port = '3000';
-    const prepared = await this.prepareAddressRemote(
-      source.origin,
-      input.name ?? `${source.hostname} (${identity.user})`,
-      port,
-      null,
-      false,
-    );
-    await this.assertNoOpenHostOperation(prepared.remote.id);
+    // Before the row: a refused login choice must leave no VM behind.
     const claim = await this.claimDetails({
-      bootstrapUrl: prepared.bootstrapUrl,
+      bootstrapUrl: source.origin,
       providerAuth: input.providerAuth,
       installDocker: input.installDocker,
       sshPublicKeys: input.sshPublicKeys,
       port,
     });
+    const remote = await this.prepareInstallRemote(
+      source,
+      input.name ?? `${source.hostname} (${identity.user})`,
+      port,
+    );
     const operationId = randomUUID();
     const details: InstallHostDetails = {
       ...claim,
@@ -244,7 +247,7 @@ export class RemoteOperationsService {
       return await this.runner.start({
         id: operationId,
         kind: 'install_host',
-        remoteId: prepared.remote.id,
+        remoteId: remote.id,
         projectId: null,
         details: details as unknown as Record<string, unknown>,
       });
@@ -539,7 +542,7 @@ export class RemoteOperationsService {
     projectId?: string;
     state?: RemoteOperationState;
     limit?: number;
-  }): Promise<Array<RemoteOperation & { children?: RemoteOperation[] }>> {
+  }): Promise<Array<RemoteOperationView & { children?: RemoteOperationView[] }>> {
     const operations = await this.storage.listRemoteOperations({
       projectId: filter.projectId,
       states: filter.state ? [filter.state] : undefined,
@@ -547,21 +550,23 @@ export class RemoteOperationsService {
     });
     return Promise.all(
       operations.map(async (operation) => {
-        if (operation.kind !== 'disconnect_all') return operation;
+        if (operation.kind !== 'disconnect_all') return this.runner.view(operation);
         const batch = operation.details as unknown as DisconnectAllDetails;
         const children = await Promise.all(
           batch.projects.map(({ operationId }) => findBatchChild(this.storage, operationId)),
         );
         return {
-          ...operation,
-          children: children.filter((child): child is RemoteOperation => child !== null),
+          ...this.runner.view(operation),
+          children: children
+            .filter((child): child is RemoteOperation => child !== null)
+            .map((child) => this.runner.view(child)),
         };
       }),
     );
   }
 
-  get(id: string): Promise<RemoteOperation> {
-    return this.storage.getRemoteOperation(id);
+  async get(id: string): Promise<RemoteOperationView> {
+    return this.runner.view(await this.storage.getRemoteOperation(id));
   }
 
   /**
@@ -583,49 +588,60 @@ export class RemoteOperationsService {
         operationId: id,
       });
     }
-    if (ssh) {
-      if (operation.kind !== 'install_host' || operation.state !== 'failed') {
-        throw new ValidationError('SSH credentials apply only to a failed host installation.', {
-          reason: 'retry_ssh_not_applicable',
-        });
-      }
-      const resolvedSsh = await this.sshKeys.resolve(ssh);
-      const details = { ...operation.details };
-      delete details.sshKeyName;
+    if (ssh) await this.replaceSshCredentials(operation, ssh);
+    if (providerAuth && Object.keys(providerAuth).length > 0) {
+      await this.replaceFailedChoices(id, providerAuth);
+    }
+    if (vm) this.assertConfirmationApplies(operation, vm);
+    if (operation.state === 'failed' && vm) {
+      const { details } = await this.storage.getRemoteOperation(id);
       await this.storage.updateRemoteOperation(id, {
         expectedState: 'failed',
         details: {
           ...details,
-          sshUser: ssh.user,
-          sshAuthKind: resolvedSsh.credentials.privateKey ? 'key' : 'password',
-          ...(resolvedSsh.keyName ? { sshKeyName: resolvedSsh.keyName } : {}),
+          ...(vm &&
+            isSharedVmGuardedKind(operation.kind) && {
+              force: details.force === true || vm.force === true,
+              forceOccupied: vm.forceOccupied ?? details.forceOccupied,
+              confirmedOccupancy: vm.confirmedOccupancy ?? details.confirmedOccupancy,
+            }),
+          ...(vm?.confirmedUnsavedLogins && {
+            confirmedUnsavedLogins: [
+              ...((details as Partial<FinalLoginPullDetails>).confirmedUnsavedLogins ?? []),
+              ...vm.confirmedUnsavedLogins,
+            ],
+          }),
+          ...(vm?.saveAsNewLogins && {
+            saveAsNewLogins: [
+              ...((details as Partial<FinalLoginPullDetails>).saveAsNewLogins ?? []),
+              ...vm.saveAsNewLogins,
+            ],
+          }),
         },
       });
-      this.installHostOperation.seedCredentials(id, resolvedSsh.credentials);
-    }
-    if (providerAuth && Object.keys(providerAuth).length > 0) {
-      await this.replaceFailedChoices(id, providerAuth);
-    }
-    if (vm) {
-      if (!isSharedVmGuardedKind(operation.kind) || operation.state !== 'failed') {
-        throw new ValidationError('VM confirmation applies only to a failed Reset or Destroy.');
-      }
-      const current = await this.storage.getRemoteOperation(id);
-      await this.storage.updateRemoteOperation(id, {
-        expectedState: 'failed',
-        details: {
-          ...current.details,
-          force: current.details.force === true || vm.force === true,
-          forceOccupied: vm.forceOccupied ?? current.details.forceOccupied,
-          confirmedOccupancy: vm.confirmedOccupancy ?? current.details.confirmedOccupancy,
-        },
-      });
-      if (vm.forceOccupied || vm.force)
+      if (vm?.forceOccupied || vm?.force)
         await this.host
           .sharedVmNotify(operation.remoteId, { action: 'forced' })
           .catch(() => undefined);
     }
     return this.runner.retry(id);
+  }
+
+  private assertConfirmationApplies(
+    operation: RemoteOperation,
+    {
+      confirmedUnsavedLogins: _lost,
+      saveAsNewLogins: _saved,
+      ...vmChoices
+    }: SharedVmRetryConfirmation,
+  ): void {
+    if (operation.state === 'failed') {
+      if (isSharedVmGuardedKind(operation.kind)) return;
+      if (operation.kind === 'update_logins' && Object.keys(vmChoices).length === 0) return;
+    }
+    throw new ValidationError(
+      'VM confirmation applies only to a failed Reset or Destroy. A failed login change accepts only the logins to lose or to save as new logins.',
+    );
   }
 
   private async replaceFailedChoices(id: string, selection: ProviderAuthSelection): Promise<void> {
@@ -668,18 +684,15 @@ export class RemoteOperationsService {
     origin: string,
     name: string | undefined,
     port: number,
-    tlsCertificate: string | null = null,
-    reuseExisting = true,
+    tlsCertificate: string,
   ): Promise<{ remote: Remote; bootstrapUrl: string }> {
     const url = new URL(origin);
     const bootstrapUrl = url.origin;
     url.port = String(port);
     const devchainUrl = url.origin;
-    const existing = reuseExisting
-      ? (await this.storage.listRemotes({ limit: 500 })).items.find(
-          (item) => item.baseUrl === devchainUrl,
-        )
-      : undefined;
+    const existing = (await this.storage.listRemotes({ limit: 500 })).items.find(
+      (item) => item.baseUrl === devchainUrl,
+    );
     const remote =
       existing ??
       (await this.storage.createRemote({
@@ -689,6 +702,53 @@ export class RemoteOperationsService {
         tlsCertificate,
       }));
     return { remote, bootstrapUrl };
+  }
+
+  /** The row of an SSH install: that of an earlier try with this name, else a new one. */
+  private async prepareInstallRemote(source: URL, name: string, port: number): Promise<Remote> {
+    const url = new URL(source.origin);
+    url.port = String(port);
+    const baseUrl = url.origin;
+    const existing = (await this.storage.listRemotes({ limit: 500 })).items.find(
+      (item) => indexedName(item.name) === indexedName(name),
+    );
+    if (!existing || !(await this.isUnfinishedInstall(existing, url.hostname))) {
+      return this.storage.createRemote({ name, baseUrl, kind: 'address', tlsCertificate: null });
+    }
+    await this.assertNoOpenHostOperation(existing.id);
+    // A cancelled join leaves the port of the instance that it reserved.
+    return existing.baseUrl === baseUrl
+      ? existing
+      : this.storage.updateRemoteBaseUrl(existing.id, baseUrl);
+  }
+
+  /**
+   * A row at `hostname` whose setup never finished. A finished setup or a saved key means a
+   * DevChain that works, and a row without a setup can be a VM that the user added by hand: an
+   * install must not move their address.
+   */
+  private async isUnfinishedInstall(remote: Remote, hostname: string): Promise<boolean> {
+    if (remote.kind !== 'address' || !remote.baseUrl) return false;
+    if (new URL(remote.baseUrl).hostname !== hostname) return false;
+    const [setups, finished] = await Promise.all([
+      this.storage.listRemoteOperations({
+        remoteId: remote.id,
+        kinds: ['claim', 'install_host'],
+        limit: 1,
+      }),
+      this.storage.listRemoteOperations({
+        remoteId: remote.id,
+        kinds: CLAIM_IDENTITY_KINDS,
+        states: ['done'],
+        limit: 1,
+      }),
+    ]);
+    if (setups.length === 0 || finished.length > 0) return false;
+    // A key that cannot be read is still a key.
+    return this.storage.readRemoteApiKey(remote.id).then(
+      (key) => key === null,
+      () => false,
+    );
   }
 
   private async providerChoices(
@@ -774,10 +834,52 @@ export class RemoteOperationsService {
     if (open) throw inProgress(open, 'A VM lifecycle operation is open for this remote.');
   }
 
-  async cancel(id: string): Promise<RemoteOperation> {
-    await this.assertChildNotOwned(await this.storage.getRemoteOperation(id));
+  /** `ssh` lets the rollback of a failed host installation reach the VM; no step runs. */
+  async cancel(id: string, ssh?: InstallHostData['ssh']): Promise<RemoteOperation> {
+    const operation = await this.storage.getRemoteOperation(id);
+    await this.assertChildNotOwned(operation);
+    if (ssh) {
+      await this.replaceSshCredentials(operation, ssh, (current) =>
+        this.installHostOperation.assertCancellable(current),
+      );
+    }
     return this.runner.cancel(id);
   }
+
+  /** Changes nothing unless the failed installation is idle and `assertAllowed` accepts it. */
+  private async replaceSshCredentials(
+    operation: RemoteOperation,
+    ssh: InstallHostData['ssh'],
+    assertAllowed?: (current: RemoteOperation) => void,
+  ): Promise<void> {
+    if (operation.kind !== 'install_host' || operation.state !== 'failed') {
+      throw new ValidationError('SSH credentials apply only to a failed host installation.', {
+        reason: 'retry_ssh_not_applicable',
+      });
+    }
+    const resolvedSsh = await this.sshKeys.resolve(ssh);
+    const current = await this.storage.getRemoteOperation(operation.id);
+    this.runner.assertIdle(operation.id);
+    assertAllowed?.(current);
+    const { sshKeyName: _keyName, cancelError: _cancelError, ...details } = current.details;
+    await this.storage.updateRemoteOperation(operation.id, {
+      expectedState: 'failed',
+      details: {
+        ...details,
+        sshUser: ssh.user,
+        sshAuthKind: resolvedSsh.credentials.privateKey ? 'key' : 'password',
+        ...(resolvedSsh.keyName ? { sshKeyName: resolvedSsh.keyName } : {}),
+      },
+    });
+    // A rollback may have started during the write; it keeps the credentials that it has.
+    this.runner.assertIdle(operation.id);
+    this.installHostOperation.seedCredentials(operation.id, resolvedSsh.credentials);
+  }
+}
+
+/** The name as `remotes_name_ci_idx` compares it: SQLite's `lower` changes only ASCII letters. */
+function indexedName(name: string): string {
+  return name.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 }
 
 function portOf(baseUrl: string): number {

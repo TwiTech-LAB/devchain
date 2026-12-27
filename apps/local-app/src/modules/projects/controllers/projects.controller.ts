@@ -1,7 +1,12 @@
-import { operatorExecution } from '../../../common/http/operator-request';
+import {
+  hasWaitPermit,
+  isOperatorRequest,
+  operatorExecution,
+} from '../../../common/http/operator-request';
 import {
   Controller,
   Get,
+  Header,
   Post,
   Put,
   Patch,
@@ -19,7 +24,6 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { ApiContract } from '../../../common/http/api-contract';
-import { isOperatorRequest } from '../../../common/http/operator-request';
 import { exportSecretPaths, templateSecretPaths } from '../../../common/http/template-secret-paths';
 import type { VaultAccessPolicy } from '../template-codec/import-context';
 import type { FastifyReply, FastifyRequest } from 'fastify';
@@ -73,6 +77,13 @@ import {
   type ProjectProgressPage,
   type ProjectTemplateMetadata,
 } from '../services/project-progress.service';
+import {
+  MAX_WAIT_MS,
+  ProjectChangesWaitService,
+  type ProjectChangesWaitResult,
+} from '../services/project-changes-wait.service';
+import { MAX_GROUPS } from '../../project-changes/project-changes-read.service';
+import { TrackQuerySchema } from '../../storage/models/track-query';
 import { ProjectTemplateUpgradeService } from '../services/project-template-upgrade.service';
 import type { ProjectPresetsResponse } from '../dtos/project-presets.dto';
 
@@ -96,6 +107,38 @@ const ProjectProgressQuerySchema = z.object({
     'Recent epic limit. Default 20, capped at 50.',
   ),
 });
+
+// Strict, so that a field which is not supported is refused and not ignored.
+const ProjectChangesQuerySchema = z
+  .object({
+    after: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe('Previous cursor for this project and track filter. Omit it to start.'),
+    track: TrackQuerySchema.describe('main, all (default) or a track ID, also of a removed track.'),
+    limit: z
+      .union([z.string().regex(/^\d+$/), z.number().int().min(1).max(MAX_GROUPS)])
+      .transform(Number)
+      .pipe(z.number().int().min(1).max(MAX_GROUPS))
+      .optional()
+      .describe(`Group limit. Default and cap are ${MAX_GROUPS}.`),
+    range: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe('Handle of an epic_bulk group. Returns its epic IDs and ignores the other fields.'),
+    waitMs: z
+      .union([z.string().regex(/^\d+$/), z.number().int().min(0)])
+      .transform((value) => Math.min(Number(value), MAX_WAIT_MS))
+      .optional()
+      .describe(
+        `Hold the read open until a change arrives, at most this many milliseconds. Default 0, limited to ${MAX_WAIT_MS}. A result with waited false was not held: wait retryAfterMs before the next read.`,
+      ),
+  })
+  .strict();
 
 const ProjectProgressListQuerySchema = z.object({
   workspaceId: WorkspaceIdSchema.optional(),
@@ -415,6 +458,7 @@ export class ProjectsController {
     private readonly templateUpgrade: ProjectTemplateUpgradeService,
     private readonly registryImport: ProjectRegistryImportService,
     private readonly progress: ProjectProgressService,
+    private readonly changes: ProjectChangesWaitService,
   ) {}
 
   /**
@@ -711,8 +755,7 @@ export class ProjectsController {
         ? { expectedDeletedScheduleIds: parsed.expectedDeletedScheduleIds }
         : {}),
     });
-    if (result.code === SCHEDULE_DELETIONS_CHANGED || result.code === 'TRACKS_EXIST')
-      reply?.code(HttpStatus.CONFLICT);
+    if (result.code === SCHEDULE_DELETIONS_CHANGED) reply?.code(HttpStatus.CONFLICT);
     return result;
   }
 
@@ -876,6 +919,26 @@ export class ProjectsController {
   ): Promise<ProjectProgress> {
     const { limit, reportsAfter } = ProjectProgressQuerySchema.parse(query);
     return this.progress.getProgress(id, limit, reportsAfter);
+  }
+
+  @Get(':id/changes')
+  @Header('Cache-Control', 'no-store')
+  @ApiContract({
+    id: 'projects.get-changes',
+    summary:
+      'Read what changed in a project after a cursor: epics, tracks, sessions, owner reports and agent questions, grouped. The first read has no cursor and gives one.',
+    effect: 'read',
+    routing: 'project',
+    projectParam: 'id',
+    query: ProjectChangesQuerySchema,
+  })
+  async getProjectChanges(
+    @Param('id') id: string,
+    @Query() query: unknown,
+    @Req() request: FastifyRequest,
+  ): Promise<ProjectChangesWaitResult> {
+    const { waitMs = 0, ...changes } = ProjectChangesQuerySchema.parse(query);
+    return this.changes.readOrWait(id, changes, waitMs, hasWaitPermit(request));
   }
 
   @Get(':id/statuses')
@@ -1237,10 +1300,7 @@ export class ProjectsController {
       ...(preserveTeamSetup ? { preserveTeamSetup } : {}),
       ...(expectedDeletedScheduleIds !== undefined ? { expectedDeletedScheduleIds } : {}),
     });
-    if (
-      'code' in result &&
-      (result.code === SCHEDULE_DELETIONS_CHANGED || result.code === 'TRACKS_EXIST')
-    ) {
+    if ('code' in result && result.code === SCHEDULE_DELETIONS_CHANGED) {
       reply?.code(HttpStatus.CONFLICT);
     } else if (
       (!isDryRun && 'readiness' in result && result.readiness?.ready === false) ||

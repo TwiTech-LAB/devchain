@@ -1,7 +1,8 @@
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
-import { parseProviderModels, useProviderModels } from './useProviderModels';
+import { useProviderModels } from './useProviderModels';
+import { providerModelQueryKeys } from '@/ui/lib/provider-model-query-keys';
 import { useProviderEfforts } from './useProviderEfforts';
 
 function makeWrapper() {
@@ -23,29 +24,9 @@ function mockFetch(map: Record<string, unknown>) {
   return fetchMock;
 }
 
-describe('provider model parser', () => {
-  describe('parseProviderModels', () => {
-    it('parses entries with a name and synthesizes a stable id when missing', () => {
-      const result = parseProviderModels(
-        [{ name: 'claude-sonnet' }, { id: 'x', name: 'opus' }],
-        'p1',
-      );
-      expect(result).toEqual([
-        { id: 'p1:claude-sonnet:0', name: 'claude-sonnet' },
-        { id: 'x', name: 'opus' },
-      ]);
-    });
-
-    it('rejects non-array payloads and entries without a usable name', () => {
-      expect(parseProviderModels(null, 'p1')).toEqual([]);
-      expect(parseProviderModels([{ name: '   ' }, { id: 'x' }, 5, null], 'p1')).toEqual([]);
-    });
-  });
-});
-
 describe('useProviderModels', () => {
   it('fetches and parses the model catalog for a provider', async () => {
-    mockFetch({ '/api/providers/p1/models': [{ name: 'opus' }] });
+    mockFetch({ '/api/providers/p1/models': [{ id: 'm1', name: 'opus' }] });
     const { result } = renderHook(
       () =>
         useProviderModels({
@@ -60,7 +41,7 @@ describe('useProviderModels', () => {
   });
 
   it('clears a stale model-override selection not present in the catalog', async () => {
-    mockFetch({ '/api/providers/p1/models': [{ name: 'opus' }] });
+    mockFetch({ '/api/providers/p1/models': [{ id: 'm1', name: 'opus' }] });
     const onStale = jest.fn();
     renderHook(
       () =>
@@ -75,7 +56,7 @@ describe('useProviderModels', () => {
   });
 
   it('keeps a selection whose catalog row differs only in case', async () => {
-    mockFetch({ '/api/providers/p1/models': [{ name: 'SONNET-4' }] });
+    mockFetch({ '/api/providers/p1/models': [{ id: 'm1', name: 'SONNET-4' }] });
     const onStale = jest.fn();
     const { result } = renderHook(
       () =>
@@ -89,6 +70,44 @@ describe('useProviderModels', () => {
     await waitFor(() => expect(result.current.models).toHaveLength(1));
     await Promise.resolve();
     expect(onStale).not.toHaveBeenCalled();
+  });
+
+  it('does not clear a selection from a failed read', async () => {
+    mockFetch({});
+    const onStale = jest.fn();
+    const { result } = renderHook(
+      () =>
+        useProviderModels({ providerId: 'p1', modelOverride: 'kept', onStaleSelection: onStale }),
+      { wrapper: makeWrapper() },
+    );
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(onStale).not.toHaveBeenCalled();
+  });
+
+  it('waits for the refresh of an old cached list before it clears a selection', async () => {
+    mockFetch({
+      '/api/providers/p1/models': [
+        { id: 'm1', name: 'opus' },
+        { id: 'm2', name: 'added' },
+      ],
+    });
+    const client = new QueryClient();
+    client.setQueryData(providerModelQueryKeys.main('p1', 'home'), [{ id: 'm1', name: 'opus' }], {
+      updatedAt: 0,
+    });
+    const onStale = jest.fn();
+    const { result } = renderHook(
+      () =>
+        useProviderModels({ providerId: 'p1', modelOverride: 'added', onStaleSelection: onStale }),
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => expect(result.current.models).toHaveLength(2));
+    expect(onStale).not.toHaveBeenCalled();
+    client.clear();
   });
 });
 

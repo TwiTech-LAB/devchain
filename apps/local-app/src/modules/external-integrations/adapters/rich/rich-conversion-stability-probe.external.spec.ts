@@ -1,4 +1,7 @@
 /**
+ * Reads the developer's real DevChain store, so it needs the real home folder.
+ * @jest-environment node
+ *
  * Live ClickUp stability probe for the rich conversion model: proves that the
  * markdown emitter's output survives a provider round trip, that the
  * provider's own markdown output re-converts to the same canonical

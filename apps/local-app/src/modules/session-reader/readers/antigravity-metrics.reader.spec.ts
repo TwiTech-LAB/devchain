@@ -88,11 +88,28 @@ describe('AntigravityMetricsReader', () => {
   it('sums input/output across generations and captures model + last context', () => {
     buildDb(dbPathFor(), CONV, [
       { input: 1000, output: 100, modelId: 'gemini-3-flash-a', display: 'Gemini 3.5 Flash (High)' },
-      { input: 2000, output: 250 },
+      { input: 2000, output: 250, modelId: 'other' },
       { input: 3000, output: 300 },
     ]);
 
     const m = reader.decode(dbPathFor(), CONV);
+    expect(reader.readUsage(dbPathFor(), CONV)).toMatchObject({
+      ok: true,
+      limitations: ['cache_not_reported'],
+      models: [
+        {
+          model: 'gemini-3-flash-a',
+          input: 4000,
+          output: 400,
+          requestCount: 2,
+          cacheRead: null,
+          cacheWrite: null,
+          firstSeenAt: null,
+          lastSeenAt: null,
+        },
+        { model: 'other', input: 2000, output: 250, requestCount: 1 },
+      ],
+    });
     expect(m.warnings).toEqual([]);
     expect(m.inputTokens).toBe(6000);
     expect(m.outputTokens).toBe(650);
@@ -104,8 +121,26 @@ describe('AntigravityMetricsReader', () => {
     expect(m.cacheCreationTokens).toBe(0);
   });
 
+  // Two real connections exercise the SQLite lock rather than a simulated exception.
+  it('fails a bounded usage read while the database is locked', () => {
+    buildDb(dbPathFor(), CONV, [{ input: 1, output: 2 }]);
+    const db = new Database(dbPathFor());
+    try {
+      db.exec('BEGIN EXCLUSIVE');
+      expect(
+        new AntigravityMetricsReader({ busyTimeoutMs: 1, openRetries: 0 }).readUsage(
+          dbPathFor(),
+          CONV,
+        ),
+      ).toMatchObject({ ok: false, models: [] });
+    } finally {
+      db.close();
+    }
+  });
+
   it('FAIL LOUD: warns on conversation id mismatch and does not trust tokens', () => {
     buildDb(dbPathFor('other'), 'a-different-cascade-id', [{ input: 999, output: 9 }]);
+    expect(reader.readUsage(dbPathFor('other'), CONV).ok).toBe(false);
     const m = reader.decode(dbPathFor('other'), CONV);
     expect(m.inputTokens).toBe(0);
     expect(m.outputTokens).toBe(0);
@@ -145,6 +180,11 @@ describe('AntigravityMetricsReader', () => {
       { input: 700, output: 70 },
     ]);
     const m = reader.decode(dbPathFor(), CONV);
+    expect(reader.readUsage(dbPathFor(), CONV)).toMatchObject({
+      ok: true,
+      limitations: ['cache_not_reported', 'agy_row_undecodable'],
+      models: [{ input: 1200, output: 120 }],
+    });
     expect(m.inputTokens).toBe(1200);
     expect(m.outputTokens).toBe(120);
     expect(m.generationCount).toBe(2);

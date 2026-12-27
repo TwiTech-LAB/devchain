@@ -19,6 +19,7 @@ jest.mock('../../../common/logging/logger', () => ({
 import { createMockProject } from '../../../../test/factories';
 import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { createProjectWriteGateStub } from '../../storage/write-gate/testing/project-write-gate.stub';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
 
 describe('ProjectsService', () => {
   let service: ProjectsService;
@@ -190,6 +191,7 @@ describe('ProjectsService', () => {
         { provide: ProjectWriteGate, useValue: createProjectWriteGateStub() },
         { provide: EventsService, useValue: eventsService },
         ProjectsService,
+        ProjectChangeJournal,
         { provide: WorktreesService, useValue: {} },
         { provide: SessionRemovalService, useValue: {} },
         {

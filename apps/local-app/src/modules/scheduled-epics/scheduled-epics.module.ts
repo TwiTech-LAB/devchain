@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { StorageModule } from '../storage/storage.module';
 import { EpicsModule } from '../epics/epics.module';
 import { EventsCoreModule } from '../events/events-core.module';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import {
   ScheduledEpicsService,
   SCHEDULED_EPIC_RUNNER_REFRESH,
@@ -10,7 +11,7 @@ import { ScheduledEpicRunnerService } from './services/scheduled-epic-runner.ser
 import { ScheduledEpicsController } from './controllers/scheduled-epics.controller';
 
 @Module({
-  imports: [StorageModule, EpicsModule, EventsCoreModule],
+  imports: [StorageModule, EpicsModule, EventsCoreModule, ProjectChangesModule],
   controllers: [ScheduledEpicsController],
   providers: [
     ScheduledEpicsService,

@@ -3,10 +3,15 @@
  * These types represent API response shapes used across multiple features.
  */
 
+import type { EpicKind } from '@/modules/storage/models/domain.models';
+import type { RemediationSource } from '@/modules/storage/interfaces/storage.interface';
+
 export type { Status } from '@/ui/lib/statuses';
 
 /** Epic entity from the API */
 export interface Epic {
+  kind?: EpicKind | null;
+  remediates?: RemediationSource;
   id: string;
   projectId: string;
   trackId?: string | null;

@@ -110,6 +110,7 @@ export interface RemoteListItemDto extends Remote {
   docker?: DockerRuntime;
   online: boolean;
   apiKeyRejected?: boolean;
+  apiKeyUnreadable?: boolean;
   version: string | null;
   versionMatches: boolean;
   /** The remote process's real account ids, when its runtime reports them. */

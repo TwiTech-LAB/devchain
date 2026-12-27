@@ -1,3 +1,8 @@
+import { checkSession } from '../terminal-io/lifecycle';
+import {
+  FakeProcessExecutor,
+  UNCLEAR_TMUX_REPLIES,
+} from '../process-executor/fake-process-executor';
 import { TerminalKeyInputFacade } from './terminal-key-input.facade';
 import { AppError } from '../../../../common/errors/error-types';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -29,7 +34,7 @@ describe('TerminalKeyInputFacade', () => {
 
   function makeIO() {
     return {
-      sessionExists: jest.fn().mockResolvedValue(true),
+      checkSession: jest.fn().mockResolvedValue('alive'),
       sendControl: jest.fn().mockResolvedValue(undefined),
     };
   }
@@ -91,7 +96,7 @@ describe('TerminalKeyInputFacade', () => {
         statusCode: 400,
       });
       expect(registry.get).not.toHaveBeenCalled();
-      expect(io.sessionExists).not.toHaveBeenCalled();
+      expect(io.checkSession).not.toHaveBeenCalled();
       expect(io.sendControl).not.toHaveBeenCalled();
     });
   });
@@ -105,13 +110,13 @@ describe('TerminalKeyInputFacade', () => {
         code: 'SESSION_NOT_RUNNING',
         statusCode: 409,
       });
-      expect(io.sessionExists).not.toHaveBeenCalled();
+      expect(io.checkSession).not.toHaveBeenCalled();
       expect(io.sendControl).not.toHaveBeenCalled();
     });
 
-    it('throws SESSION_NOT_RUNNING when tmux reports the pane dead (sessionExists false)', async () => {
+    it('throws SESSION_NOT_RUNNING when tmux reports the session gone', async () => {
       const io = makeIO();
-      io.sessionExists.mockResolvedValue(false);
+      io.checkSession.mockResolvedValue('gone');
       const { facade } = makeFacade({ io });
       await expect(
         facade.sendKey('00000000-0000-4000-8000-0000000000b2', 'Up'),
@@ -123,15 +128,29 @@ describe('TerminalKeyInputFacade', () => {
       expect(io.sendControl).not.toHaveBeenCalled();
     });
 
+    it.each(UNCLEAR_TMUX_REPLIES)('refuses and sends nothing on %s', async (name, reply) => {
+      const io = makeIO();
+      const executor = new FakeProcessExecutor();
+      executor.setDefaultResponse(reply);
+      io.checkSession.mockImplementation((target) => checkSession(executor, target));
+      const { facade, session } = makeFacade({ io });
+      await expect(facade.sendKey(`unclear-${name}`, 'Up')).rejects.toMatchObject({
+        code: 'TERMINAL_CHECK_FAILED',
+        statusCode: 409,
+      });
+      expect(session.signalInput).not.toHaveBeenCalled();
+      expect(io.sendControl).not.toHaveBeenCalled();
+    });
+
     it('checks liveness before admitting input', async () => {
       const { facade, io, session } = makeFacade();
       await facade.sendKey('00000000-0000-4000-8000-0000000000d4', 'Up');
 
-      expect(io.sessionExists).toHaveBeenCalledTimes(1);
+      expect(io.checkSession).toHaveBeenCalledTimes(1);
       expect(session.signalInput).toHaveBeenCalledTimes(1);
       expect(io.sendControl).toHaveBeenCalledTimes(1);
 
-      const livenessOrder = io.sessionExists.mock.invocationCallOrder[0];
+      const livenessOrder = io.checkSession.mock.invocationCallOrder[0];
       const signalOrder = session.signalInput.mock.invocationCallOrder[0];
       expect(livenessOrder).toBeLessThan(signalOrder);
     });
@@ -212,10 +231,10 @@ describe('TerminalKeyInputFacade', () => {
       humanPromptState.recordPromptText(TMUX_NAME);
 
       // Delay only Enter's liveness check.
-      let releaseLiveness!: (alive: boolean) => void;
-      io.sessionExists.mockImplementationOnce(
+      let releaseLiveness!: (presence: 'alive') => void;
+      io.checkSession.mockImplementationOnce(
         () =>
-          new Promise<boolean>((resolve) => {
+          new Promise<'alive'>((resolve) => {
             releaseLiveness = resolve;
           }),
       );
@@ -226,7 +245,7 @@ describe('TerminalKeyInputFacade', () => {
       await facade.sendKey(sessionId, '8');
       const newer = humanPromptState.getState(TMUX_NAME);
 
-      releaseLiveness(true);
+      releaseLiveness('alive');
       await enter;
 
       expect(humanPromptState.getState(TMUX_NAME)).toEqual(newer);
@@ -238,7 +257,7 @@ describe('TerminalKeyInputFacade', () => {
       const { facade, io, humanPromptState } = makeFacade();
       const sessionId = 'prompt-enter-dead';
       const draft = humanPromptState.recordPromptText(TMUX_NAME);
-      io.sessionExists.mockResolvedValueOnce(false);
+      io.checkSession.mockResolvedValueOnce('gone');
 
       await expect(facade.sendKey(sessionId, 'Enter')).rejects.toMatchObject({
         code: 'SESSION_NOT_RUNNING',

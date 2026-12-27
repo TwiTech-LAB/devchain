@@ -62,6 +62,8 @@ function setup(count = 200, filters: BoardFilterParams = {}) {
   const state = {
     rows: Array.from({ length: count }, (_, i) => root(i)),
     lists: 0,
+    offsets: [] as number[],
+    afterPage: undefined as (() => void) | undefined,
     singles: 0,
     version: 1,
     read: undefined as Promise<void> | undefined,
@@ -74,6 +76,8 @@ function setup(count = 200, filters: BoardFilterParams = {}) {
     failWrite: false,
     confirmed: undefined as Epic | undefined,
     childRows: [] as Epic[],
+    childCounts: {} as Record<string, number>,
+    archivedCount: 0,
     writes: [] as Partial<Epic>[],
     failList: false,
   };
@@ -85,7 +89,8 @@ function setup(count = 200, filters: BoardFilterParams = {}) {
       requests.push(body);
       const items = body.parentIds.map((parentId) => ({
         parentId,
-        counts: { todo: parentId === 'root-0' ? state.version : 1 },
+        counts: { todo: parentId === 'root-0' ? state.version : 1, ...state.childCounts },
+        archivedCount: state.archivedCount,
       }));
       await (state.countDelay ?? state.read);
       return state.failRead || state.failCounts ? json({}, 503) : json({ items });
@@ -99,9 +104,15 @@ function setup(count = 200, filters: BoardFilterParams = {}) {
     }
     if (path === '/api/epics' && url.searchParams.has('projectId')) {
       state.lists++;
-      const items = state.rows;
+      const parentOnly = url.searchParams.get('parentOnly') === 'true';
+      const rows = state.rows.filter((row) => !parentOnly || !row.parentId);
+      const limit = Number(url.searchParams.get('limit'));
+      const offset = Number(url.searchParams.get('offset'));
+      state.offsets.push(offset);
+      const items = rows.slice(offset, offset + limit);
+      state.afterPage?.();
       await state.read;
-      return state.failList ? json({}, 503) : json({ items });
+      return state.failList ? json({}, 503) : json({ items, total: rows.length, limit, offset });
     }
     if (path === '/api/epics' && url.searchParams.has('parentId')) {
       const items = state.childRows;
@@ -268,10 +279,55 @@ it('rejects duplicate roots before building a batch and preserves the last valid
   expect(h.requests).toHaveLength(1);
 });
 
-it('keeps status counts independent of loaded children and List totals, including archived views', async () => {
+it('counts the sub-epics in the archive scope for List, and all of them by status', async () => {
+  const h = setup(2);
+  h.state.childCounts = { gone: 4 };
+  h.state.archivedCount = 4;
+  await h.ready();
+  const listed = () => h.result.current.subEpicCountsMap;
+  expect(listed()).toEqual({ 'root-0': 1, 'root-1': 1 });
+  h.rerender({ archived: 'archived' });
+  await waitFor(() => expect(listed()).toEqual({ 'root-0': 4, 'root-1': 4 }));
+  h.rerender({ archived: 'all' });
+  await waitFor(() => expect(listed()).toEqual({ 'root-0': 5, 'root-1': 5 }));
+  expect(h.counts()['root-0']).toEqual({ todo: 1, gone: 4 });
+});
+
+it('follows a status that becomes archived elsewhere on the next count read', async () => {
+  const h = setup(1);
+  await h.ready();
+  expect(h.result.current.subEpicCountsMap).toEqual({ 'root-0': 1 });
+  h.state.archivedCount = 1;
+  act(() => h.change());
+  await waitFor(() => expect(h.result.current.subEpicCountsMap).toEqual({ 'root-0': 0 }));
+  expect(h.counts()['root-0']).toEqual({ todo: 1 });
+});
+
+it('tells counts that could not be read from no sub-epics until a read succeeds', async () => {
+  const h = setup(2);
+  h.state.failCounts = true;
+  const listed = () => h.result.current.subEpicCountsMap;
+  await waitFor(() => expect(listed()).toEqual({ 'root-0': null, 'root-1': null }));
+  const read = hold();
+  h.state.read = read.promise;
+  act(() => h.change());
+  await waitFor(() => expect(h.requests).toHaveLength(2));
+  // Also during the next read, and after it failed again.
+  expect(listed()).toEqual({ 'root-0': null, 'root-1': null });
+  read.release();
+  await waitFor(() => expect(h.client.isFetching()).toBe(0));
+  expect(listed()).toEqual({ 'root-0': null, 'root-1': null });
+  h.state.failCounts = false;
+  h.state.archivedCount = 1;
+  act(() => h.change());
+  await waitFor(() => expect(listed()).toEqual({ 'root-0': 0, 'root-1': 0 }));
+});
+
+it('reads counts only for the roots of the project, including archived views', async () => {
   const h = setup(2);
   await h.ready();
   h.state.version = 9;
+  h.state.archivedCount = 9;
   h.state.rows = [
     root(0),
     { ...root(1), parentId: 'root-0' },
@@ -280,7 +336,7 @@ it('keeps status counts independent of loaded children and List totals, includin
   h.rerender({ archived: 'archived', status: ['done'] });
   await waitFor(() => expect(h.counts()['root-0']?.todo).toBe(9));
   expect(h.requests[1].parentIds).toEqual(['root-0']);
-  expect(h.result.current.subEpicCountsMap).toEqual({ 'root-0': 1 });
+  expect(h.result.current.subEpicCountsMap).toEqual({ 'root-0': 9 });
 });
 
 it.each(['backend', 'archive filter'])(
@@ -550,7 +606,7 @@ it('keeps the newest server version when a delayed write and a lower-version rea
   expect(h.result.current.visibleEpics).toEqual([newer]);
 });
 
-it('publishes persisted creates once and keeps the root batch bounded on a full page', async () => {
+it('publishes persisted creates once and keeps every row and each count request bounded on a full page', async () => {
   const h = setup(1000);
   await h.ready();
   h.state.failList = true;
@@ -559,10 +615,72 @@ it('publishes persisted creates once and keeps the root batch bounded on a full 
     await h.result.current.createMutation.mutateAsync({ title: 'Added', projectId: 'one' });
   });
   await waitFor(() => expect(h.result.current.visibleEpics[0]).toEqual(root(1001)));
-  expect(h.result.current.visibleEpics).toHaveLength(1000);
-  expect(h.requests.at(-1)?.parentIds).toContain('root-1001');
-  expect(h.requests.every((r) => r.parentIds.length <= 1000)).toBe(true);
-  expect(h.requests).toHaveLength(2);
+  expect(h.result.current.visibleEpics).toHaveLength(1001);
+  await waitFor(() => expect(h.requests).toHaveLength(3));
+  expect(h.requests.map((r) => r.parentIds.length)).toEqual([1000, 1000, 1]);
+  expect(h.requests.slice(1).flatMap((r) => r.parentIds)).toContain('root-1001');
+});
+
+it('loads and counts every root of a project with more than 1,000, down to the oldest draft', async () => {
+  const h = setup(2001);
+  const oldest = { ...root(2000), statusId: 'draft', kind: null } as Epic;
+  h.state.rows[2000] = oldest;
+  await h.ready();
+  expect(h.state.offsets).toEqual([0, 1000, 2000]);
+  expect(h.result.current.visibleEpics).toEqual(h.state.rows);
+  expect(h.result.current.getEpicsByStatus('draft')).toEqual([oldest]);
+  expect(h.requests.map((r) => r.parentIds.length)).toEqual([1000, 1000, 1]);
+  await waitFor(() => expect(h.counts()['root-2000']).toEqual({ todo: 1 }));
+  expect(Object.keys(h.result.current.subEpicCountsMap)).toHaveLength(2001);
+});
+
+it('takes a root that moves under a parent out of the project list, and back in after a promotion', async () => {
+  const h = setup(2);
+  await h.ready();
+  h.state.failList = true;
+  h.state.confirmed = { ...root(1), parentId: 'root-0', version: 2 };
+  await act(async () => {
+    await h.result.current.updateMutation.mutateAsync({
+      id: 'root-1',
+      data: { parentId: 'root-0', version: 1 },
+    });
+  });
+  await waitFor(() => expect(h.result.current.epicsData?.items).toEqual([root(0)]));
+  expect(h.result.current.rootEpicIds).toEqual(['root-0']);
+
+  h.state.failList = false;
+  h.state.rows = [{ ...root(1), version: 3 }, root(0)];
+  act(() => h.change(null));
+  await waitFor(() => expect(h.result.current.visibleEpics).toEqual(h.state.rows));
+  expect(h.result.current.epicsData).toMatchObject({ total: 2 });
+});
+
+it('sends one list and one count request for 1,000 roots', async () => {
+  const h = setup(1000);
+  await h.ready();
+  expect(h.state.offsets).toEqual([0]);
+  expect(h.requests).toHaveLength(1);
+});
+
+it.each([
+  [
+    'changes',
+    (rows: Epic[]) => [{ ...rows[1100], version: 2 }, ...rows.filter((_, i) => i !== 1100)],
+  ],
+  ['is deleted', (rows: Epic[]) => rows.filter((_, i) => i !== 3)],
+  ['is created', (rows: Epic[]) => [root(9999), ...rows]],
+])('reads the pages once more when a root %s between two pages', async (_, change) => {
+  const h = setup(1200);
+  await h.ready();
+  h.state.offsets = [];
+  h.state.afterPage = () => {
+    h.state.rows = change(h.state.rows);
+    h.state.afterPage = undefined;
+  };
+  act(() => h.change(null));
+  await waitFor(() => expect(h.result.current.visibleEpics).toEqual(h.state.rows));
+  expect(h.state.offsets).toEqual([0, 1000, 0, 1000]);
+  expect(h.result.current.epicsData).toMatchObject({ total: h.state.rows.length });
 });
 
 it('sends the confirmed version after the drag debounce and keeps a concurrent rejected edit isolated', async () => {
@@ -588,7 +706,7 @@ it('sends the confirmed version after the drag debounce and keeps a concurrent r
   expect(h.result.current.visibleEpics).toEqual([saved]);
 });
 
-it('publishes a child change to both its parent-filtered page and the loaded project snapshot', async () => {
+it('publishes a child change to its parent-filtered page and reads the counts of its root again', async () => {
   const h = setup(1);
   await h.ready();
   const child = { ...root(2), parentId: 'root-0' };
@@ -604,14 +722,14 @@ it('publishes a child change to both its parent-filtered page and the loaded pro
     await h.result.current.mutateUpdateEpicAgentAsync(child, 'assigned');
   });
   await waitFor(() => expect(h.result.current.visibleEpics).toEqual([saved]));
-  expect(h.result.current.epicsData?.items).toEqual([root(0), saved]);
+  expect(h.result.current.epicsData?.items).toEqual([root(0)]);
   expect(h.result.current.subEpicsData?.items).toEqual([saved]);
+  h.state.version = 5;
   await act(async () => {
     await h.result.current.deleteMutation.mutateAsync(deleteRequest(child));
   });
   await waitFor(() => expect(h.result.current.visibleEpics).toEqual([]));
   expect(h.result.current.epicsData?.items).toEqual([root(0)]);
-  expect(h.result.current.subEpicCountsMap).toEqual({});
   const created = { ...root(3), parentId: 'root-0' };
   h.state.confirmed = created;
   await act(async () => {
@@ -622,8 +740,10 @@ it('publishes a child change to both its parent-filtered page and the loaded pro
     });
   });
   await waitFor(() => expect(h.result.current.visibleEpics).toEqual([created]));
-  expect(h.result.current.subEpicCountsMap).toEqual({ 'root-0': 1 });
-  expect(h.result.current.epicsData?.items).toEqual([created, root(0)]);
+  // The project list holds roots only, also between a write and the next read.
+  expect(h.result.current.epicsData?.items).toEqual([root(0)]);
+  h.rerender({});
+  await waitFor(() => expect(h.result.current.subEpicCountsMap).toEqual({ 'root-0': 5 }));
 });
 
 it('rejects stale rows after a delete and accepts a later authoritative replacement page', async () => {

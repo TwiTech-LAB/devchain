@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import {
   base64ToBytes,
+  bytesToBase64,
   deriveKid,
   deriveSafetyNumber,
   X25519_PUBLIC_KEY_BYTES,
@@ -16,8 +17,10 @@ import {
   E2eeDeviceStoreService,
   type E2eeEnrollment,
   type E2eePeerDevice,
+  type UnpairedDeviceSummary,
 } from './e2ee-device-store.service';
 import { normalizeDeviceLabel } from './e2ee-device-label';
+import { findOlderEntryKids } from './older-device-entries';
 
 const logger = createLogger('E2eeTrust');
 
@@ -49,6 +52,8 @@ export interface PairedDeviceSummary {
   verifiedAt?: string;
   addedAt: string;
   enrollment?: E2eeEnrollment;
+  /** A newer record of the same app exists; the page shows this one apart. */
+  olderEntry?: true;
 }
 
 /**
@@ -74,10 +79,19 @@ export class E2eeTrustService {
    * computed on demand via {@link getSafetyNumber} only when the user asks to compare.
    */
   listDevices(): PairedDeviceSummary[] {
-    return this.deviceStore
-      .list()
-      .map((d) => this.toSummary(d))
+    const devices = this.deviceStore.list();
+    const older = findOlderEntryKids(devices);
+    return devices
+      .map((d) => ({
+        ...this.toSummary(d),
+        ...(older.has(d.kid) && { olderEntry: true as const }),
+      }))
       .sort((a, b) => b.addedAt.localeCompare(a.addedAt));
+  }
+
+  /** The phones that the user un-paired on this machine and that have no access until a scan. */
+  listUnpairedDevices(): UnpairedDeviceSummary[] {
+    return this.deviceStore.listUnpaired();
   }
 
   /** Resolve current display metadata for a decrypt-authenticated paired-device kid. */
@@ -139,15 +153,14 @@ export class E2eeTrustService {
   }
 
   /**
-   * Un-pair (remove) a device's stored public key — used to clear stale entries from old
-   * app installs (each reinstall/rotation creates a new kid). Idempotent: returns
-   * `removed: false` when the kid is already gone. If the device is still the active one,
-   * E2EE re-establishes on its next message via the plaintext key-delivery bootstrap.
+   * Remove a device's stored public key. Idempotent: returns `removed: false` when the kid is
+   * already gone. The phone comes back with its next key delivery. The un-pair by the user, which
+   * is final until a scan, is `E2eePairingService.unpairByUser`.
    */
   revokeDevice(kid: string): { kid: string; removed: boolean } {
     if (!kid) throw new ValidationError('kid is required');
     const removed = this.deviceStore.revoke(kid);
-    if (removed) logger.info({ kid }, 'E2EE device un-paired from Paired devices');
+    if (removed) logger.info({ kid }, 'E2EE device removed');
     return { kid, removed };
   }
 
@@ -159,18 +172,25 @@ export class E2eeTrustService {
   bindNotificationRoutingIdentity(
     kid: string,
     routingKid: string,
+    native = false,
   ): {
     kid: string;
     routingKid: string;
     bound: boolean;
+    native?: true;
   } {
     if (!kid) throw new ValidationError('kid is required');
     if (!routingKid || !/^[A-Za-z0-9_-]{43}$/.test(routingKid)) {
       throw new ValidationError('routingKid must be a 43-char base64url JWK thumbprint');
     }
-    const record = this.deviceStore.setNotificationRoutingKid(kid, routingKid);
+    const record = this.deviceStore.setNotificationRoutingKid(kid, routingKid, native);
     if (!record) throw new NotFoundError('E2EE device', kid);
-    return { kid: record.kid, routingKid, bound: true };
+    return {
+      kid: record.kid,
+      routingKid,
+      bound: true,
+      ...(record.native === true && { native: true }),
+    };
   }
 
   /**
@@ -210,18 +230,20 @@ export class E2eeTrustService {
     const label = normalizeDeviceLabel(incoming.label);
     const normalizedIncoming: IncomingPeerKey = {
       kid: incoming.kid,
-      publicKeyB64: incoming.publicKeyB64,
+      publicKeyB64: bytesToBase64(pub),
       ...(label !== undefined ? { label } : {}),
     };
     let record: E2eePeerDevice;
     if (opts.requireSignedEnrollment && opts.enrollment !== 'signed') {
       const existing = this.deviceStore.get(incoming.kid);
+      if (!existing && this.deviceStore.isUnpaired(incoming.kid)) {
+        throw this.deviceStore.unpairedError(incoming.kid);
+      }
       if (!existing) throw new ForbiddenError('E2EE enrollment requires a signed attestation');
       record = existing;
     } else {
       record = this.deviceStore.reconcile(normalizedIncoming, undefined, {
         installId,
-        evictVerified: false,
         enrollment: opts.enrollment,
       });
     }

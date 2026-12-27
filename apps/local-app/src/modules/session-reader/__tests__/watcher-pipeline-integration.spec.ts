@@ -1,3 +1,13 @@
+import { Test } from '@nestjs/testing';
+import { createTestDatabase } from '../../../common/test/test-database.helper';
+import { SessionUsageModule } from '../../session-usage/session-usage.module';
+import { SessionUsageCaptureService } from '../../session-usage/session-usage-capture.service';
+import { SessionUsageCoordinator } from '../../session-usage/session-usage-coordinator';
+import { usageSourceKey } from '../../session-usage/usage-extractor.registry';
+import { DB_CONNECTION } from '../../storage/db/db.provider';
+import { SessionUsageStore } from '../../storage/sessions/session-usage.store';
+import { TransactionRunner } from '../../storage/db/transaction-runner';
+import { TranscriptPathValidator } from '../services/transcript-path-validator.service';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -140,6 +150,62 @@ describe('Watcher → Parser → Broadcast pipeline integration', () => {
       await fsp.rm(tmpDir, { recursive: true });
     } catch {
       // ignore cleanup errors
+    }
+  });
+
+  it('persists the seed and a quiet file append without a session stop or a cached body', async () => {
+    const database = createTestDatabase();
+    const module = await Test.createTestingModule({ imports: [SessionUsageModule] })
+      .overrideProvider(DB_CONNECTION)
+      .useValue(database.db)
+      .overrideProvider(TranscriptPathValidator)
+      .useValue(new TranscriptPathValidator({ claude: [tmpDir] }))
+      .compile();
+    try {
+      const store = module.get(SessionUsageStore);
+      database.sqlite.exec(
+        "INSERT INTO projects(id,name,root_path,created_at,updated_at) VALUES ('p','example','/test','0','0')",
+      );
+      const run = module.get(TransactionRunner).runImmediate(() =>
+        store.openRunSync({
+          sessionId: 'test-session',
+          projectId: 'p',
+          providerName: 'claude',
+          kind: 'launch',
+          startedAt: new Date().toISOString(),
+          sourceKey: usageSourceKey({ providerName: 'claude', transcriptPath: filePath }),
+        }),
+      );
+      const captures = jest.spyOn(module.get(SessionUsageCaptureService), 'captureRun');
+      const factory = new SessionReaderAdapterFactory();
+      factory.registerAdapter(adapter);
+      service = new TranscriptWatcherService(
+        cacheService,
+        factory,
+        mockEvents,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        module.get(SessionUsageCoordinator),
+      );
+      await service.startWatching('test-session', filePath, 'claude');
+      await captures.mock.results[0].value;
+      expect(store.modelRowsSync([run.id])).toMatchObject([{ input: 100, output: 50 }]);
+      await fsp.appendFile(
+        filePath,
+        assistantLine('a-002', 'a-001', '2026-01-15T10:00:35.000Z', 'Next') + '\n',
+      );
+      await advancePollCycle(service, 'test-session');
+      expect(captures).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(60_000 - 6400);
+      await captures.mock.results[1].value;
+      expect(store.modelRowsSync([run.id])).toMatchObject([{ input: 200, output: 100 }]);
+      expect(cacheService.size).toBe(0);
+    } finally {
+      service.onModuleDestroy();
+      await module.close();
+      database.sqlite.close();
     }
   });
 

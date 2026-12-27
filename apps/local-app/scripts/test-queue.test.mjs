@@ -1,15 +1,84 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { join } from "node:path";
 import { buildArgv } from "jest";
 import { prepareJest, runQueuedJest } from "./test-queue.mjs";
 import { scripts } from "./test-args.mjs";
+import { testInputs } from "./test-inputs.mjs";
 
 const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const file = "test/helpers/fixture-pid.spec.ts";
 const roomy = { cpus: 100, freeBytes: 300 * 1024 ** 3 };
 const prepare = (args, kind = "test") => prepareJest(kind, args, [], roomy);
+
+test("only ordinary unfiltered full runs request result sharing", async () => {
+  for (const [kind, flags, selection, share] of [
+    ["test", [], [], true],
+    ["test:affected", ["--"], [], true],
+    ["test:affected", [], ["--runTestsByPath", file, "test/app.e2e-spec.ts"], false],
+    ["test", ["-t", "name"], [], false],
+    ["test", ["--json"], [], false],
+    ["test", ["-w5"], [], false],
+    ["test", ["--coverage"], [], false],
+    ["test", ["--runInBand"], [], false],
+    ["test", ["--listTests"], [], false],
+    ["test", ["--runTestsByPath", file], [], false],
+    ["test:full", [], [], false],
+  ]) {
+    const check = ({ fingerprint }) =>
+      assert.equal(Boolean(fingerprint), share, kind + " " + flags);
+    await runQueuedJest(kind, flags, selection, { runScheduled: check, runCommand: check });
+  }
+});
+
+test("full test inputs distinguish worktrees, index, working bytes and test environment", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "queue-inputs-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "first");
+  const second = join(root, "second");
+  const locks = join(repo, "locks");
+  mkdirSync(repo);
+  const git = (...args) => execFileSync("git", args, { cwd: repo });
+  const key = (env = {}, args = ["test"], dir = repo) => testInputs(env, args, locks, dir);
+  assert.equal(key(), null);
+  git("init", "--quiet");
+  writeFileSync(join(repo, ".gitignore"), ".env\n");
+  const source = join(repo, "file with spaces");
+  writeFileSync(source, "original");
+  git("add", ".");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture");
+  git("worktree", "add", "--quiet", "--detach", second);
+  const first = key();
+  assert.match(first, /^[a-f0-9]{64}$/);
+  assert.equal(key({ DEVCHAIN_SESSION_ID: "worker", npm_lifecycle_event: "test" }), first);
+  assert.notEqual(key({ CI: "1" }), first);
+  assert.notEqual(key({}, ["different"]), first);
+  assert.notEqual(key({}, ["test"], second), first);
+  mkdirSync(locks);
+  writeFileSync(join(locks, "full-tests.sqlite"), "");
+  writeFileSync(join(locks, "jest-" + "0".repeat(64) + ".log"), "output");
+  assert.equal(key(), first);
+  let latest = first;
+  for (const change of [
+    () => writeFileSync(source, "edited"),
+    () => writeFileSync(source, "second"),
+    () => git("add", "file with spaces"),
+    () => writeFileSync(join(repo, "new file"), "new"),
+    () => writeFileSync(join(repo, "new file"), "two"),
+    () => rmSync(source),
+    () => writeFileSync(join(repo, ".env"), "test"),
+  ]) {
+    change();
+    const next = key();
+    assert.ok(next && next !== latest, String(change));
+    latest = next;
+  }
+  symlinkSync("new file", source);
+  assert.equal(key(), null);
+});
 
 // Only Jest's parser can tell whether a value was consumed by an option.
 for (const args of [

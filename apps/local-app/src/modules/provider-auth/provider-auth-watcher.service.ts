@@ -7,9 +7,12 @@ import { createLogger } from '../../common/logging/logger';
 import {
   OPENCODE_AUTH_FILE_PATH,
   OPENCODE_DB_FILE_PATH,
-  PROVIDER_AUTH_ADAPTERS,
+  placedLoginFiles,
 } from './provider-auth-adapters';
-import { readOpencodeCredentialFamilyV2 } from './opencode-credential-family.v2';
+import {
+  readOpencodeCredentialFamilyV2,
+  readWaitingOpencodeAuthFile,
+} from './opencode-credential-family.v2';
 
 const logger = createLogger('ProviderAuthWatcher');
 
@@ -26,16 +29,11 @@ export interface ProviderAuthFamilyReport {
   files: ProviderAuthFamilyFile[];
 }
 
-/** The family files of the adapter table: which login file belongs to which provider. */
+/** The login files that a CLI rewrites: which file belongs to which provider. */
 export function familyFilePaths(): Array<{ provider: string; path: string }> {
-  const files: Array<{ provider: string; path: string }> = [];
-  for (const [provider, spec] of Object.entries(PROVIDER_AUTH_ADAPTERS)) {
-    if (spec.payloadKind === 'files') {
-      files.push({ provider, path: spec.filePath });
-    }
-  }
-  files.push({ provider: 'opencode', path: OPENCODE_AUTH_FILE_PATH });
-  return files;
+  return placedLoginFiles()
+    .filter(({ rewritten }) => rewritten)
+    .map(({ provider, path }) => ({ provider, path }));
 }
 
 // Editors and the claim rewrite files by rename, so the containing directory is
@@ -73,7 +71,7 @@ export class ProviderAuthWatcherService implements OnModuleInit, OnModuleDestroy
   /**
    * Only files changed after `sinceMs`, with content; an empty answer is the cheap path.
    * With `opencodeV2`, the OpenCode file is built from DevChain's credentials in
-   * `opencode.db`, because OpenCode 2 keeps no `auth.json`.
+   * `opencode.db`, or from an `auth.json` that still waits for its import.
    */
   async getFamilies(
     sinceMs: number,
@@ -119,12 +117,16 @@ export class ProviderAuthWatcherService implements OnModuleInit, OnModuleDestroy
   }
 
   /**
-   * The mtime is the newest `time_updated` and moves only when the built content
+   * The mtime is the newest `time_updated`, or the time of a waiting `auth.json`, and moves only when the built content
    * changes: the DB directory sees WAL writes on every message, and a label-only
    * update or a removed row must not look like a refreshed login.
    */
   private opencodeV2Family(): { content: string; mtime: number } | null {
-    const built = readOpencodeCredentialFamilyV2(this.absolute(OPENCODE_DB_FILE_PATH));
+    const dbPath = this.absolute(OPENCODE_DB_FILE_PATH);
+    const waiting = readWaitingOpencodeAuthFile(this.absolute(OPENCODE_AUTH_FILE_PATH), dbPath);
+    const built = waiting
+      ? { content: JSON.stringify(waiting.entries), maxTimeUpdated: waiting.changedAtMs }
+      : readOpencodeCredentialFamilyV2(dbPath);
     if (!built) return null;
     const last = this.opencodeV2Reported;
     if (last?.content === built.content) return last;

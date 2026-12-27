@@ -25,7 +25,7 @@ export class SessionLauncherFacade {
 
     if (activeSession) {
       this.logger.warn(
-        `DB shows active session for agent ${agentId} but tmux session is stale; launching replacement`,
+        `DB shows active session for agent ${agentId} but its tmux session is not confirmed alive; requesting a launch`,
       );
     }
 
@@ -55,13 +55,7 @@ export class SessionLauncherFacade {
       return false;
     }
 
-    try {
-      return await this.terminalIO.sessionExists({ name: session.tmuxSessionId });
-    } catch (error) {
-      this.logger.warn(
-        `Unable to verify tmux session ${session.tmuxSessionId}; treating it as stale`,
-      );
-      return false;
-    }
+    // The launch checks again and refuses while tmux gives no clear answer.
+    return (await this.terminalIO.checkSession({ name: session.tmuxSessionId })) === 'alive';
   }
 }

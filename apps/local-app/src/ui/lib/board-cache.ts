@@ -1,9 +1,11 @@
 import type { Query, QueryClient, QueryFilters } from '@tanstack/react-query';
 import { agentQueryKeys } from './agents';
 import { HOME_BACKEND, type BackendId } from './api-transport';
+import { affectedParents } from './epics';
 import type { RealtimeInvalidationRegistry } from './realtime-invalidation-registry';
 import { trackRosterQueryKeys } from './tracks';
-import type { BoardArchivedFilter } from '@/ui/pages/board/lib/board-api';
+
+export type BoardArchivedFilter = 'active' | 'archived' | 'all';
 
 type ProjectId = string | null | undefined;
 const scope = (projectId: ProjectId, backend: BackendId) => ['epics', projectId, backend] as const;
@@ -27,6 +29,8 @@ export const boardCacheKeys = {
     draftId: number | null,
     parentId: string | undefined,
   ) => [...scope(projectId, backend), 'draft-parent', trackId, draftId, parentId] as const,
+  remediationSources: (projectId: ProjectId, backend: BackendId, trackId: string | undefined) =>
+    [...scope(projectId, backend), 'remediation-sources', trackId ?? 'main'] as const,
   childLists: (projectId: ProjectId, backend: BackendId) =>
     [...scope(projectId, backend), 'children'] as const,
   children: (projectId: ProjectId, parentId: string | null, backend = HOME_BACKEND) =>
@@ -49,19 +53,6 @@ interface BoardScope {
   projectId: ProjectId;
   backend?: BackendId;
   parentFilter?: string;
-}
-
-type EpicEventPayload = {
-  epic?: { parentId?: string | null } | null;
-  parentId?: string | null;
-  changes?: { parentId?: { previous?: string | null; current?: string | null } };
-};
-
-function affectedParents(payload: EpicEventPayload): string[] {
-  const change = payload.changes?.parentId;
-  return [payload.epic?.parentId ?? payload.parentId, change?.previous, change?.current].filter(
-    (id): id is string => !!id,
-  );
 }
 
 // An invalidation during a fetch can be lost when that fetch commits. Join the
@@ -172,7 +163,8 @@ export function createBoardInvalidationRegistry(context: BoardScope): RealtimeIn
     {
       match: matchState,
       type: 'agent.deleted',
-      entries: [{ kind: 'invalidate', queryKey: [...agentQueryKeys.project(projectId)] }],
+      // The delete clears assignees and raises epic versions, with no event for each epic.
+      entries: [{ kind: 'invalidate', queryKey: [...agentQueryKeys.project(projectId)] }, ...all],
     },
     ...['track.created', 'track.updated'].map((type) => ({
       match: matchState,

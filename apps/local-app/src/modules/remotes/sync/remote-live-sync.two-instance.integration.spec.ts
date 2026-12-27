@@ -1,3 +1,11 @@
+import { ProjectReplicaBuilder } from '../replica/project-replica.builder';
+import { SessionUsageCaptureService } from '../../session-usage/session-usage-capture.service';
+import { SessionUsageCoordinator } from '../../session-usage/session-usage-coordinator';
+import { SessionUsageDrainService } from '../../session-usage/session-usage-drain.service';
+import {
+  UsageExtractorRegistry,
+  usageSourceKey,
+} from '../../session-usage/usage-extractor.registry';
 /**
  * Live sync between two real DevChain apps: home mirrors a connected project
  * by polling the host's changes feed.
@@ -130,6 +138,149 @@ describe('live sync between two instances', () => {
     await instances?.close();
   }, 30_000);
 
+  it.each(['work_events', 'gate_events'] as const)(
+    'applies %s alone, tolerates overlap and older feeds, and repairs a cursor gap',
+    async (table) => {
+      const prefix = table === 'work_events' ? 'work' : 'gate';
+      const sync = liveSync();
+      await sync.pullNow('A');
+      const client = home.app.get(RemoteHostClient);
+      const snapshot = jest.spyOn(client, 'exportReplica');
+      const rows = () =>
+        home.sqlite
+          .prepare(`SELECT id FROM ${table} WHERE project_id='A' ORDER BY id`)
+          .pluck()
+          .all();
+      expect(rows()).toEqual([`${prefix}-A`]);
+      const recordedAt = new Date().toISOString();
+      replicaSeeder(host.sqlite).insert(
+        table,
+        table === 'gate_events'
+          ? {
+              id: 'gate-new',
+              project_id: 'A',
+              fact: 'finding',
+              request_id: 'req',
+              ref: 'C1',
+              tier: 'critical',
+              agent_id: 'agent',
+              recorded_at: recordedAt,
+            }
+          : {
+              id: `${prefix}-new`,
+              source_event_id: 'source-new',
+              project_id: 'A',
+              fact: 'epic_deleted',
+              epic_id: 'gone',
+              root_epic_id: 'gone',
+              recorded_at: recordedAt,
+              occurred_at: T,
+            },
+      );
+      await sync.pullNow('A');
+      expect(rows()).toEqual([`${prefix}-A`, `${prefix}-new`]);
+      const received = (instance: typeof home) =>
+        instance.sqlite.prepare(`SELECT * FROM ${table} WHERE id=?`).get(`${prefix}-new`);
+      expect(received(home)).toEqual(received(host));
+      await sync.pullNow('A');
+      expect(binding()?.sync_error).toBeNull();
+      expect(rows()).toEqual([`${prefix}-A`, `${prefix}-new`]);
+      const changes = client.changes.bind(client);
+      const older = jest.spyOn(client, 'changes').mockImplementation(async (...args) => {
+        const feed = await changes(...args);
+        delete feed.replica.tables[table];
+        delete feed.gateEventCount;
+        delete feed.workEventCount;
+        return feed;
+      });
+      await sync.pullNow('A');
+      older.mockRestore();
+      expect(rows()).toEqual([`${prefix}-A`, `${prefix}-new`]);
+      expect(snapshot).not.toHaveBeenCalled();
+
+      home.sqlite.prepare(`DELETE FROM ${table} WHERE id=?`).run(`${prefix}-A`);
+      sync.start('A', remote.id, { full: true });
+      await sync.pullNow('A');
+      expect(snapshot).toHaveBeenCalledWith(remote.id, 'A', 'attach');
+      expect(rows()).toEqual([`${prefix}-A`, `${prefix}-new`]);
+      expect(binding()?.sync_error).toBeNull();
+    },
+  );
+
+  it('applies usage-only pulls, skips Home captures and repairs a dropped update at the same count', async () => {
+    const sync = liveSync();
+    await sync.stop('A');
+    const client = home.app.get(RemoteHostClient);
+    const snapshot = jest.spyOn(client, 'exportReplica');
+    const build = jest.spyOn(home.app.get(ProjectReplicaBuilder), 'build');
+    const source = { providerName: 'claude', transcriptPath: '/synthetic/session.jsonl' };
+    const seed = replicaSeeder(host.sqlite);
+    seed.insert('usage_runs', {
+      id: 'usage-live',
+      project_id: 'A',
+      session_id: 'usage-session',
+      ordinal: 0,
+      kind: 'launch',
+      provider_name: 'claude',
+      started_at: T,
+      updated_at: new Date().toISOString(),
+      source_key: usageSourceKey(source),
+    });
+    seed.insert('usage_run_models', {
+      run_id: 'usage-live',
+      observed_model: 'm',
+      model_evidence: 'request',
+      input: 10,
+    });
+    const mirrored = () =>
+      homeRow(
+        "SELECT revision,input FROM usage_runs JOIN usage_run_models ON run_id=id WHERE id='usage-live'",
+      );
+    sync.start('A', remote.id, { full: true });
+    await sync.pullNow('A');
+    expect(mirrored()).toEqual({ revision: 1, input: 10 });
+    expect(build).not.toHaveBeenCalled();
+    const registry = jest.spyOn(home.app.get(UsageExtractorRegistry), 'read');
+    home.app.get(SessionUsageCoordinator).changed('usage-session', source);
+    await home.app.get(SessionUsageDrainService).pass();
+    expect(await home.app.get(SessionUsageCaptureService).captureRun('usage-live', source)).toEqual(
+      { status: 'stale' },
+    );
+    expect(registry).not.toHaveBeenCalled();
+    const update = (revision: number, input: number) => {
+      host.sqlite
+        .prepare("UPDATE usage_runs SET revision=?,updated_at=? WHERE id='usage-live'")
+        .run(revision, new Date().toISOString());
+      host.sqlite
+        .prepare("UPDATE usage_run_models SET input=? WHERE run_id='usage-live'")
+        .run(input);
+    };
+    update(2, 20);
+    await sync.pullNow('A');
+    expect(mirrored()).toEqual({ revision: 2, input: 20 });
+    expect(snapshot).not.toHaveBeenCalled();
+    const changes = client.changes.bind(client);
+    const legacy = jest.spyOn(client, 'changes').mockImplementation(async (...args) => {
+      const feed = await changes(...args);
+      delete feed.replica.tables.usage_runs;
+      delete feed.replica.tables.usage_run_models;
+      delete feed.usageRunCount;
+      delete feed.usageRunDigest;
+      return feed;
+    });
+    update(3, 30);
+    await sync.pullNow('A');
+    expect(mirrored()).toEqual({ revision: 2, input: 20 });
+    legacy.mockImplementation(async (...args) => {
+      const feed = await changes(...args);
+      delete feed.replica.tables.usage_run_models;
+      return feed;
+    });
+    await sync.pullNow('A');
+    expect(snapshot).toHaveBeenCalledWith(remote.id, 'A', 'attach');
+    expect(mirrored()).toEqual({ revision: 3, input: 30 });
+  });
+
   it('mirrors host edits within two intervals and removes host-deleted epics on full reconcile', async () => {
     const broadcast = jest.spyOn(
       home.app.get<RealtimeBroadcaster>(REALTIME_BROADCASTER),
@@ -198,6 +349,12 @@ describe('live sync between two instances', () => {
       epic_id: 'epic-1',
     });
 
+    expect(
+      home.sqlite
+        .prepare('SELECT fact FROM work_events WHERE epic_id = ? ORDER BY fact')
+        .pluck()
+        .all(created.body.id),
+    ).toEqual(['epic_created', 'epic_deleted']);
     const topics = broadcast.mock.calls.map(([topic, type]) => `${topic}::${type}`);
     expect(topics).toContain('project/A/epics::remote-synced');
     expect(topics).toContain(`workspace/${WORKSPACE}/epic-relations::remote-synced`);

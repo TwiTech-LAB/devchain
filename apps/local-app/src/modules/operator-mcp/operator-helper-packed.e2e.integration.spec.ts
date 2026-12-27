@@ -19,8 +19,11 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { startTwoInstances } from '../../common/test/two-instance.fixture';
+import { nothingHeld } from '../../common/test/operator-held.fixture';
+import { startTwoInstances, waitForValue } from '../../common/test/two-instance.fixture';
 import { TunnelOperatorService } from '../cloud-tunnel/services/tunnel-operator.service';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
+import { ProjectChangesWaitService } from '../projects/services/project-changes-wait.service';
 import { OperatorHelperService } from './operator-helper.service';
 import { OperatorMcpTunnelStatus } from './operator-mcp-tunnel-status';
 
@@ -73,6 +76,8 @@ async function startRelay(tunnel: TunnelOperatorService) {
           frame,
         },
         instanceId,
+        () => false,
+        nothingHeld,
       );
       response.writeHead(answer.status, { 'content-type': 'application/json' });
       response.end(JSON.stringify(answer.body));
@@ -241,6 +246,41 @@ describe('Packed operator helper parity with the local Home handler', () => {
     return home;
   }
 
+  /** The HTTP mode serves several calls at a time, so it passes a wait on to Home. */
+  async function proveHttpWaits(client: Client, projectId: string) {
+    clients.push(client);
+    const { app } = instances.home;
+    const parked = () => app.get(ProjectChangesWaitService).stats.parked;
+    const read = async (query: object) => {
+      const startedAt = Date.now();
+      const { content } = (await client.callTool({
+        name: 'devchain_operations_read',
+        arguments: { operation: 'projects.get-changes', params: { id: projectId }, query },
+      })) as ToolResult;
+      const data = JSON.parse(content[0].text ?? '') as { outcome: string; cursor: string };
+      return { data, ms: Date.now() - startedAt };
+    };
+    const { cursor: after } = (await read({})).data;
+    const idle = await read({ after, waitMs: 700 });
+    expect(idle.data).toEqual({ outcome: 'unchanged' });
+    expect(idle.ms).toBeGreaterThanOrEqual(695);
+    expect(idle.ms).toBeLessThan(3_000);
+
+    const waits = [0, 1, 2].map(() => read({ after, waitMs: 20_000 }));
+    await waitForValue(async () => parked() === 3 || null, 5_000);
+    // The helper itself holds at most 3 and sends a further one as an immediate read.
+    const further = await read({ after, waitMs: 20_000 });
+    expect(further.data).toEqual({ outcome: 'unchanged' });
+    expect(further.ms).toBeLessThan(2_000);
+    expect(parked()).toBe(3);
+    const change = { kind: 'epic', code: 'edited', trackId: null, ref: randomUUID() } as const;
+    app.get(ProjectChangeJournal).append(projectId, change);
+    for (const { data } of await Promise.all(waits)) {
+      expect(data).toMatchObject({ outcome: 'changes', groups: [{ ref: change.ref }] });
+    }
+    expect(parked()).toBe(0);
+  }
+
   it('gives the official client the same answers over stdio and HTTP in both MCP revisions, then refuses a revoked helper', async () => {
     const { storage, dataDir, url } = instances.home;
     const project = await storage.createProject({
@@ -306,6 +346,8 @@ describe('Packed operator helper parity with the local Home handler', () => {
       }
       await Promise.all(clients.splice(0).map((client) => client.close()));
     }
+
+    await proveHttpWaits(await connect(helperTransports()[1], 'legacy'), project.id);
 
     const helpers = instances.home.app.get(OperatorHelperService);
     const [approved] = helpers.listApproved();

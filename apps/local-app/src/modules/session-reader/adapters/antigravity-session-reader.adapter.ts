@@ -37,8 +37,15 @@ import { PRICING_SERVICE, type PricingServiceInterface } from '../services/prici
 import { PROVIDER_TRANSCRIPT_SOURCE_KINDS } from '../services/transcript-path-validator.service';
 import { ValidationError } from '../../../common/errors/error-types';
 import { AntigravityTranscriptReader } from '../readers/antigravity-transcript.reader';
-import { AntigravityMetricsReader } from '../readers/antigravity-metrics.reader';
-import { mapAgyModelToPricing } from '../readers/antigravity-model-pricing';
+import {
+  AntigravityMetricsReader,
+  type AgyTokenMetrics,
+} from '../readers/antigravity-metrics.reader';
+import {
+  AGY_FREE_CONTEXT_WINDOW,
+  priceAgyUsage,
+  resolveAgyPricing,
+} from '../readers/antigravity-model-pricing';
 
 /** Root (relative to home) of the agy data dir; must match PROVIDER_ROOTS. */
 const AGY_ROOT = '.gemini/antigravity-cli';
@@ -160,24 +167,9 @@ export class AntigravitySessionReaderAdapter implements SessionReaderAdapter {
     const dbPath = this.resolveDbPath(sourceRef);
     const decoded = this.metricsReader.decode(dbPath, convId);
     const model = decoded.modelId ?? decoded.displayName ?? '';
-    const mapping = mapAgyModelToPricing(decoded.displayName, decoded.modelId);
-    let costUsd = 0;
-    let contextWindowTokens = 200_000;
-    const warnings = [...decoded.warnings];
-    if (mapping?.isFree) {
-      contextWindowTokens = mapping.freeContextWindow ?? contextWindowTokens;
-    } else if (mapping?.pricingKey) {
-      costUsd = this.pricingService.calculateMessageCost(
-        mapping.pricingKey,
-        decoded.inputTokens,
-        decoded.outputTokens,
-        decoded.cacheReadTokens,
-        decoded.cacheCreationTokens,
-      );
-      contextWindowTokens = this.pricingService.getContextWindowSize(mapping.pricingKey);
-    } else if (model) {
-      warnings.push(`agy metrics: no pricing mapping for model "${model}" — cost reported as $0`);
-    }
+    const cost = priceAgyUsage(decoded, this.pricingService);
+    const contextWindowTokens = this.contextWindow(decoded) ?? 200_000;
+    const warnings = [...decoded.warnings, ...cost.warnings];
     const totalTokens =
       decoded.inputTokens +
       decoded.outputTokens +
@@ -201,7 +193,7 @@ export class AntigravitySessionReaderAdapter implements SessionReaderAdapter {
       visibleContextTokens: 0,
       totalContextTokens: decoded.lastContextTokens,
       contextWindowTokens,
-      costUsd,
+      costUsd: cost.costUsd,
       primaryModel: model,
       durationMs: 0,
       messageCount: decoded.generationCount * 2,
@@ -277,15 +269,15 @@ export class AntigravitySessionReaderAdapter implements SessionReaderAdapter {
 
   /**
    * Decode authoritative token usage from `conversations/<convId>.db` and fold it
-   * into the session metrics (the JSONL transcript carries no token data). Cost
-   * and context-window come from `PricingService` via the agy model→pricing-key
-   * map; GPT-OSS 120B is the free open-weight model ($0). On any failure the
+   * into the session metrics (the JSONL transcript carries no token data). The
+   * context window is the one of the last model. On any failure the
    * decode pushes `metrics.warnings[]` (absent/id-mismatched/undecodable `.db`) so
    * a session is NEVER silently reported as token=0/cost=0.
    */
   private applyTokenMetrics(session: UnifiedSession, dbPath: string, convId: string): void {
     const decoded = this.metricsReader.decode(dbPath, convId);
-    const warnings = [...(session.warnings ?? []), ...decoded.warnings];
+    const cost = priceAgyUsage(decoded, this.pricingService);
+    const warnings = [...(session.warnings ?? []), ...decoded.warnings, ...cost.warnings];
 
     const metrics = session.metrics;
     metrics.inputTokens = decoded.inputTokens;
@@ -298,28 +290,12 @@ export class AntigravitySessionReaderAdapter implements SessionReaderAdapter {
       decoded.cacheReadTokens +
       decoded.cacheCreationTokens;
     metrics.totalContextTokens = decoded.lastContextTokens;
+    metrics.costUsd = cost.costUsd;
 
     const model = decoded.modelId ?? decoded.displayName;
     if (model) metrics.primaryModel = model;
 
-    const mapping = mapAgyModelToPricing(decoded.displayName, decoded.modelId);
-    if (mapping?.isFree) {
-      metrics.costUsd = 0;
-      if (mapping.freeContextWindow) metrics.contextWindowTokens = mapping.freeContextWindow;
-    } else if (mapping?.pricingKey) {
-      metrics.costUsd = this.pricingService.calculateMessageCost(
-        mapping.pricingKey,
-        decoded.inputTokens,
-        decoded.outputTokens,
-        decoded.cacheReadTokens,
-        decoded.cacheCreationTokens,
-      );
-      metrics.contextWindowTokens = this.pricingService.getContextWindowSize(mapping.pricingKey);
-    } else if (model) {
-      // Decoded a model but no pricing mapping — loud, not a silent $0.
-      warnings.push(`agy metrics: no pricing mapping for model "${model}" — cost reported as $0`);
-      metrics.costUsd = 0;
-    }
+    metrics.contextWindowTokens = this.contextWindow(decoded) ?? metrics.contextWindowTokens;
 
     if (warnings.length > 0) session.warnings = warnings;
   }
@@ -327,6 +303,13 @@ export class AntigravitySessionReaderAdapter implements SessionReaderAdapter {
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------
+
+  /** The context window of the last model, or undefined when the catalog does not know it. */
+  private contextWindow(decoded: AgyTokenMetrics): number | undefined {
+    const match = resolveAgyPricing(decoded, this.pricingService);
+    if (match?.free) return AGY_FREE_CONTEXT_WINDOW;
+    return match?.key ? this.pricingService.getContextWindowSize(match.key) : undefined;
+  }
 
   private dbPathFor(convId: string): string {
     return path.join(this.root, CONVERSATIONS_DIR, `${convId}.db`);

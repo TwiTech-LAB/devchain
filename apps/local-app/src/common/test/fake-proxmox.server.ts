@@ -28,6 +28,25 @@ export interface ProxmoxCall {
   body: Record<string, string>;
 }
 
+export interface FakeTask {
+  id: string;
+  type: string;
+  vmid: number;
+  owner: string;
+  /** Null while it runs, then `OK` or the error. */
+  exit: string | null;
+  /** A task that Proxmox does not list or answer for yet. */
+  hidden: boolean;
+}
+
+export interface ProxmoxReply {
+  status: number;
+  data: unknown;
+  /** The status text: where Proxmox puts the message of an error. */
+  statusText?: string;
+  errors?: Record<string, string>;
+}
+
 const VM_CERTIFICATE_PATH = '/etc/devchain-host/tls/cert.pem';
 
 const REQUIRED_RIGHTS: Record<string, string[]> = {
@@ -51,7 +70,7 @@ const REQUIRED_RIGHTS: Record<string, string[]> = {
 
 /** HTTPS Proxmox fixture with real TLS verification and a pool-scoped token. */
 export class FakeProxmoxServer {
-  readonly tokenId = 'devchain@pve!agent';
+  tokenId = 'devchain@pve!agent';
   readonly tokenSecret = 'fake-proxmox-secret';
   readonly imageSha256 = 'a'.repeat(64);
   readonly calls: ProxmoxCall[] = [];
@@ -66,6 +85,14 @@ export class FakeProxmoxServer {
   guestCertificate: string | null = fixtureTls.cert;
   outsidePoolAllocate = false;
   onDelete: ((vmid: number) => Promise<void>) | null = null;
+  /** Newest first, as Proxmox lists them. */
+  readonly tasks: FakeTask[] = [];
+  /** Whether a token sees the tasks of other users and tokens. */
+  nodeAudit = false;
+  /** While true, a stop and a delete start a task that runs until `finishTask`. */
+  holdTasks = false;
+  /** Answers a request in place of the server, or drops its connection. */
+  intercept: ((call: ProxmoxCall) => Promise<ProxmoxReply | 'drop' | undefined>) | null = null;
   origin = '';
   imageUrl = '';
   caPem = '';
@@ -110,9 +137,13 @@ export class FakeProxmoxServer {
       },
       (request, response) => {
         void this.handle(request).then(
-          ({ status, data }) => {
-            response.writeHead(status, { 'content-type': 'application/json' });
-            response.end(JSON.stringify({ data }));
+          (reply) => {
+            if (reply === 'drop') return void request.socket.destroy();
+            const { status, statusText, ...body } = reply;
+            const headers = { 'content-type': 'application/json' };
+            if (statusText) response.writeHead(status, statusText, headers);
+            else response.writeHead(status, headers);
+            response.end(JSON.stringify(body));
           },
           () => {
             response.writeHead(500, { 'content-type': 'application/json' });
@@ -182,13 +213,46 @@ export class FakeProxmoxServer {
     this.rights.get(path)?.delete(privilege);
   }
 
-  private async handle(req: IncomingMessage): Promise<{ status: number; data: unknown }> {
+  /** Lists a task as Proxmox does; one of a VM names the VM and who started it. */
+  addTask(type: string, vmid: number, task: Partial<FakeTask> = {}): FakeTask {
+    const hex = (value: number) => value.toString(16).toUpperCase().padStart(8, '0');
+    const owner = task.owner ?? this.tokenId;
+    const added: FakeTask = {
+      id: `UPID:hw:${hex(++this.nextTask)}:${hex(this.nextTask)}:${hex(Math.floor(Date.now() / 1000))}:${type}:${vmid}:${owner}:`,
+      type,
+      vmid,
+      owner,
+      exit: 'OK',
+      hidden: false,
+      ...task,
+    };
+    this.tasks.unshift(added);
+    return added;
+  }
+
+  /** Ends a held task; without an error, the VM is then stopped or deleted. */
+  finishTask(task: FakeTask, exit = 'OK'): void {
+    task.exit = exit;
+    if (exit !== 'OK') return;
+    const vm = this.vms.get(task.vmid);
+    if (vm && task.type === 'qmstop') vm.status = 'stopped';
+    if (task.type === 'qmdestroy') this.vms.delete(task.vmid);
+  }
+
+  private isTaskVisible(task: FakeTask): boolean {
+    return !task.hidden && (this.nodeAudit || task.owner === this.tokenId);
+  }
+
+  private async handle(req: IncomingMessage): Promise<ProxmoxReply | 'drop'> {
     const url = new URL(req.url ?? '/', this.origin);
     const method = req.method ?? 'GET';
     const raw = await readBody(req);
     const body = Object.fromEntries(new URLSearchParams(raw));
     const path = url.pathname.replace(/^\/api2\/json/, '');
-    this.calls.push({ method, path: `${path}${url.search}`, body });
+    const call = { method, path: `${path}${url.search}`, body };
+    this.calls.push(call);
+    const intercepted = await this.intercept?.(call);
+    if (intercepted) return intercepted;
 
     // PVE validates the VMID schema before the create handler checks the token.
     if (method === 'POST' && path === '/nodes/hw/qemu' && Number(body.vmid) < 100) {
@@ -218,6 +282,8 @@ export class FakeProxmoxServer {
           data: { [acl]: this.outsidePoolAllocate ? { 'VM.Allocate': 1 } : {} },
         };
       }
+      if (acl === '/nodes/hw' && this.nodeAudit)
+        return { status: 200, data: { [acl]: { 'Sys.AccessNetwork': 1, 'Sys.Audit': 1 } } };
       return {
         status: 200,
         data: {
@@ -343,8 +409,9 @@ export class FakeProxmoxServer {
         return { status: 200, data: this.task() };
       }
       if (method === 'POST' && action === 'status/stop') {
-        vm.status = 'stopped';
-        return { status: 200, data: this.task() };
+        const task = this.addTask('qmstop', vmid, { exit: null });
+        if (!this.holdTasks) this.finishTask(task);
+        return { status: 200, data: task.id };
       }
       if (method === 'GET' && action === 'status/current') {
         return { status: 200, data: { status: vm.status } };
@@ -384,20 +451,50 @@ export class FakeProxmoxServer {
         ) {
           return { status: 400, data: null };
         }
-        this.vms.delete(vmid);
-        this.destroyed.push(vmid);
-        await this.onDelete?.(vmid);
-        return { status: 200, data: this.task() };
+        const task = this.addTask('qmdestroy', vmid, { exit: null });
+        if (!this.holdTasks) {
+          this.finishTask(task);
+          this.destroyed.push(vmid);
+          await this.onDelete?.(vmid);
+        }
+        return { status: 200, data: task.id };
       }
     }
-    const task = /^\/nodes\/hw\/tasks\/[^/]+\/status$/.exec(path);
-    if (method === 'GET' && task)
-      return { status: 200, data: { status: 'stopped', exitstatus: 'OK' } };
+    if (method === 'GET' && path === '/nodes/hw/tasks') {
+      const { source, vmid, typefilter, limit } = Object.fromEntries(url.searchParams);
+      const listed = this.tasks.filter(
+        (task) =>
+          this.isTaskVisible(task) &&
+          (source === 'all' || (source === 'active') === (task.exit === null)) &&
+          (!vmid || task.vmid === Number(vmid)) &&
+          (!typefilter || task.type === typefilter),
+      );
+      return {
+        status: 200,
+        data: listed.slice(0, Number(limit ?? 50)).map((task) => ({
+          upid: task.id,
+          type: task.type,
+          id: String(task.vmid),
+          status: task.exit ?? 'RUNNING',
+          ...(task.exit !== null && { endtime: 1 }),
+        })),
+      };
+    }
+    const taskRoute = /^\/nodes\/hw\/tasks\/([^/]+)\/status$/.exec(path);
+    if (method === 'GET' && taskRoute) {
+      const task = this.tasks.find(({ id }) => id === decodeURIComponent(taskRoute[1]));
+      if (!task || task.hidden)
+        return { status: 400, data: null, errors: { upid: 'no such task' } };
+      if (!this.isTaskVisible(task)) return { status: 403, data: null };
+      return task.exit === null
+        ? { status: 200, data: { status: 'running' } }
+        : { status: 200, data: { status: 'stopped', exitstatus: task.exit } };
+    }
     return { status: 404, data: null };
   }
 
   private task(): string {
-    return `UPID:fake:${++this.nextTask}`;
+    return this.addTask('fake', 0).id;
   }
 
   private allowed(path: string, privilege: string): boolean {

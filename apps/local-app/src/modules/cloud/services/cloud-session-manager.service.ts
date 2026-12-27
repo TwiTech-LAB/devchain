@@ -13,6 +13,10 @@ const logger = createLogger('CloudSessionManager');
 
 const DEFAULT_REFRESH_BUFFER_MS = 60_000;
 const REFRESH_RETRY_DELAY_MS = 30_000;
+const REFRESH_RETRY_SPREAD_MS = 15_000;
+// An aborted refresh can already have used up its token, so a slow Identity gets time. But
+// the next try must start less than 60 s after this one.
+const REFRESH_TIMEOUT_MS = 50_000;
 const IDENTITY_SERVICE_URL = process.env.IDENTITY_SERVICE_URL || 'https://auth.devchain.cc';
 
 export type UnsignedEnrollmentReason = 'missing' | 'invalid' | 'unverifiable';
@@ -27,6 +31,8 @@ class JwksUnavailableError extends Error {}
 @Injectable()
 export class CloudSessionManagerService implements OnModuleInit, OnModuleDestroy {
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The refresh of the present login. A new login never joins an old one. */
+  private refreshing: Promise<void> | null = null;
   private currentTokens: CloudTokens | null = null;
   private jwksCache: { keys: jose.JSONWebKeySet; expiresAt: number } | null = null;
   private jwksInFlight: Promise<jose.JSONWebKeySet> | null = null;
@@ -76,6 +82,7 @@ export class CloudSessionManagerService implements OnModuleInit, OnModuleDestroy
 
     this.tokenStore.store(tokens);
     this.currentTokens = tokens;
+    this.refreshing = null;
     this.scheduleRefresh();
 
     // Once tokens are persisted and the session is set, the connection is
@@ -192,18 +199,35 @@ export class CloudSessionManagerService implements OnModuleInit, OnModuleDestroy
     logger.info({ userId }, 'Cloud session disconnected');
   }
 
-  async refreshAccessToken(): Promise<void> {
+  /**
+   * One refresh at a time for one login, and every caller joins it. A second one would send
+   * the same refresh token again, perhaps after Identity stops accepting it twice.
+   */
+  refreshAccessToken(): Promise<void> {
+    if (!this.refreshing) {
+      const work = this.refreshOnce().finally(() => {
+        if (this.refreshing === work) this.refreshing = null;
+      });
+      this.refreshing = work;
+    }
+    return this.refreshing;
+  }
+
+  private async refreshOnce(): Promise<void> {
     if (!this.currentTokens) {
       return;
     }
 
-    const { refreshToken } = this.currentTokens;
+    let tokens = this.currentTokens;
+    const { refreshToken } = tokens;
+    const startedAt = performance.now();
 
     try {
       const response = await fetch(`${IDENTITY_SERVICE_URL}/auth/refresh`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh_token: refreshToken }),
+        signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
       });
 
       if (!response.ok) {
@@ -211,6 +235,8 @@ export class CloudSessionManagerService implements OnModuleInit, OnModuleDestroy
         const errorCode = body.error as string | undefined;
 
         if (response.status === 401 || errorCode === 'invalid_refresh_token') {
+          // The answer is about the login that asked. The user can have signed in again.
+          if (this.currentTokens !== tokens) return;
           logger.warn('Refresh token invalid/revoked — disconnecting');
           await this.handleRefreshFailure();
           return;
@@ -224,24 +250,32 @@ export class CloudSessionManagerService implements OnModuleInit, OnModuleDestroy
         refresh_token: string;
       };
 
-      const payload = await this.validateAccessToken(body.access_token);
+      if (this.currentTokens !== tokens) return;
+      if (!body.refresh_token) throw new Error('Refresh answer has no refresh token');
 
-      this.currentTokens = {
-        ...this.currentTokens,
+      // Identity has used up the old token now. Keep the new one before any other step
+      // can fail, or the next refresh sends the old token and Identity ends the session.
+      this.currentTokens = tokens = { ...tokens, refreshToken: body.refresh_token };
+      this.tokenStore.store(tokens);
+
+      const payload = await this.validateAccessToken(body.access_token);
+      if (this.currentTokens !== tokens) return;
+
+      this.currentTokens = tokens = {
+        ...tokens,
         accessToken: body.access_token,
-        refreshToken: body.refresh_token,
         expiresAt: new Date(payload.exp * 1000).toISOString(),
       };
 
-      this.tokenStore.store(this.currentTokens);
+      this.tokenStore.store(tokens);
       this.scheduleRefresh();
 
-      logger.debug({ userId: this.currentTokens.userId }, 'Access token refreshed');
+      logger.debug({ userId: tokens.userId }, 'Access token refreshed');
     } catch (error) {
-      if (!this.currentTokens) return;
+      if (this.currentTokens !== tokens) return;
 
       logger.error({ error }, 'Token refresh transient error');
-      this.scheduleRefreshRetry();
+      this.scheduleRefreshRetry(startedAt);
       throw error;
     }
   }
@@ -321,18 +355,25 @@ export class CloudSessionManagerService implements OnModuleInit, OnModuleDestroy
     }
   }
 
-  private scheduleRefreshRetry(): void {
+  /**
+   * 30 to 45 s after the start of the last try. Identity accepts a used refresh token again
+   * for 60 s only, and it can have used up this one although no answer arrived.
+   */
+  private scheduleRefreshRetry(startedAt: number): void {
     this.clearRefreshTimer();
 
     if (!this.currentTokens) return;
 
+    const spread = Math.random() * REFRESH_RETRY_SPREAD_MS;
+    const next = startedAt + REFRESH_RETRY_DELAY_MS + spread;
+    const delayMs = Math.max(0, next - performance.now());
     this.refreshTimer = setTimeout(() => {
       this.refreshAccessToken().catch((error) => {
         logger.error({ error }, 'Scheduled refresh retry failed');
       });
-    }, REFRESH_RETRY_DELAY_MS);
+    }, delayMs);
 
-    logger.debug({ delayMs: REFRESH_RETRY_DELAY_MS }, 'Scheduled token refresh retry');
+    logger.debug({ delayMs }, 'Scheduled token refresh retry');
   }
 
   private async handleRefreshFailure(): Promise<void> {

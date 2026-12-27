@@ -4,6 +4,7 @@ import type { AgentSessionContext, GuestSessionContext } from '../../dtos/mcp.dt
 import { NotFoundError } from '../../../../common/errors/error-types';
 import { createNullAdapter } from './null-adapter';
 import type { AgentMessageDeliveryService } from '../../../agent-message-delivery/agent-message-delivery.service';
+import type { EpicsService } from '../../../epics/services/epics.service';
 import type { ProjectCommunicationService } from '../../../project-communication/project-communication.service';
 
 jest.mock('../../../../common/logging/logger', () => ({
@@ -85,6 +86,7 @@ function makeCtx(
       listAgents: jest.fn().mockResolvedValue({ items: [], total: 0 }),
       listGuests: jest.fn().mockResolvedValue([]),
     } as never,
+    epicsService: createNullAdapter<EpicsService>('EpicsService'),
     teamsService: {
       listTeamsByAgent: jest.fn().mockResolvedValue([]),
       findTeamByExactName: jest.fn().mockResolvedValue(null),

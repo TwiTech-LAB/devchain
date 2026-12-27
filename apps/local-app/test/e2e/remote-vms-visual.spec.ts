@@ -1,4 +1,5 @@
-import { test, expect, type Locator, type Page } from '@playwright/test';
+import { expect, type Locator, type Page } from '@playwright/test';
+import { test } from '../helpers/offline-page';
 import type {
   FileSyncStatusFolder,
   FileSyncStatusResponse,
@@ -168,6 +169,7 @@ const RUNNING_CONNECT = {
   remoteId: 'r-lab',
   projectId: 'p-web',
   state: 'running',
+  cancellable: true,
   details: {},
   createdAt: '2026-09-28T09:58:00.000Z',
   updatedAt: NOW,
@@ -356,7 +358,7 @@ type ExtraRoutes = (page: Page) => Promise<void>;
 
 const FILE_SYNC_BINDINGS = [
   // Web app stays in its shared Connect: the app selects it, and a selected project on a VM
-  // switches the backend view, which re-applies the stored theme after `openPage` cleared it.
+  // switches the backend view.
   BINDINGS[0],
   {
     projectId: 'p-api',
@@ -502,7 +504,16 @@ async function openPage(
   await page.addInitScript(
     ([stored]) => {
       window.localStorage.setItem('devchain:theme', stored as string);
-      window.localStorage.setItem('devchain:selectedProjectId', 'p-notes');
+      // The pictures show the expanded sidebar.
+      window.localStorage.setItem('devchain:sidebarExpanded', 'true');
+      // The project that the page would pick itself. It reads the choice for each workspace; without
+      // it, it picks one after the load and builds itself again, which closes an open menu.
+      window.localStorage.setItem('devchain:selectedWorkspaceId', 'w-main');
+      window.localStorage.setItem(
+        'devchain:selectedProjectIdsByWorkspace',
+        JSON.stringify({ 'w-main': 'p-web' }),
+      );
+      window.localStorage.setItem('devchain:selectedProjectId', 'p-web');
     },
     // Light has no theme class of its own: it is `:root` with the classes removed.
     [theme === 'light' ? 'ocean' : theme],
@@ -519,7 +530,17 @@ async function openPage(
       .first(),
   ).toBeVisible();
   if (theme === 'light') {
-    await page.evaluate(() => document.documentElement.classList.remove('dark', 'theme-ocean'));
+    // The app applies the stored theme each time its theme selector mounts, which can be after
+    // this point. An observer runs before the next paint, so no picture shows that theme.
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      const clear = () => {
+        // Each `remove` call reports a change, so an unconditional one would run without end.
+        if (root.matches('.dark, .theme-ocean')) root.classList.remove('dark', 'theme-ocean');
+      };
+      new MutationObserver(clear).observe(root, { attributeFilter: ['class'] });
+      clear();
+    });
   }
   await expect(page.locator('html')).toHaveClass(
     theme === 'ocean'

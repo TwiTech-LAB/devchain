@@ -34,23 +34,33 @@ export function TerminalSection() {
   );
   const [idleTimeoutSec, setIdleTimeoutSec] = useState<number | ''>('');
 
-  useEffect(() => {
-    if (!settings) return;
-    const lines = settings.terminal?.scrollbackLines ?? DEFAULT_TERMINAL_SCROLLBACK;
-    setScrollbackLines(lines);
-    const maxBytes = settings.terminal?.seedingMaxBytes ?? DEFAULT_TERMINAL_SEED_MAX_BYTES;
-    setSeedMaxKb(Math.round(maxBytes / 1024));
-    setTerminalInputMode(settings.terminal?.inputMode ?? 'form');
-    setSuppressCtrlCWithSelection(
-      settings.terminal?.suppressCtrlCWithSelection ??
-        DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
-    );
-  }, [settings]);
+  // Each card syncs from its own primitives: a save in one card refetches the settings and must
+  // not wipe the unsaved fields of the other. `loaded` seeds the defaults when nothing is stored.
+  const loaded = !!settings;
+  const storedTerminal = settings?.terminal;
+  const storedIdleTimeoutMs = settings?.activity?.idleTimeoutMs;
 
   useEffect(() => {
-    const ms = settings?.activity?.idleTimeoutMs ?? DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
+    if (!loaded) return;
+    setScrollbackLines(storedTerminal?.scrollbackLines ?? DEFAULT_TERMINAL_SCROLLBACK);
+    const maxBytes = storedTerminal?.seedingMaxBytes ?? DEFAULT_TERMINAL_SEED_MAX_BYTES;
+    setSeedMaxKb(Math.round(maxBytes / 1024));
+    setTerminalInputMode(storedTerminal?.inputMode ?? 'form');
+    setSuppressCtrlCWithSelection(
+      storedTerminal?.suppressCtrlCWithSelection ?? DEFAULT_TERMINAL_SUPPRESS_CTRL_C_WITH_SELECTION,
+    );
+  }, [
+    loaded,
+    storedTerminal?.scrollbackLines,
+    storedTerminal?.seedingMaxBytes,
+    storedTerminal?.inputMode,
+    storedTerminal?.suppressCtrlCWithSelection,
+  ]);
+
+  useEffect(() => {
+    const ms = storedIdleTimeoutMs ?? DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
     setIdleTimeoutSec(Math.floor(ms / 1000));
-  }, [settings]);
+  }, [storedIdleTimeoutMs]);
 
   return (
     <div className="space-y-6">
@@ -175,12 +185,21 @@ export function TerminalSection() {
                       Math.min(Number(seedMaxKb), MAX_TERMINAL_SEED_MAX_BYTES / 1024),
                     ),
                   );
-                  updateTerminalMutation.mutate({
-                    scrollbackLines: coercedLines,
-                    seedingMaxBytes: coercedSeedKb * 1024,
-                    inputMode: terminalInputMode,
-                    suppressCtrlCWithSelection,
-                  });
+                  updateTerminalMutation.mutate(
+                    {
+                      scrollbackLines: coercedLines,
+                      seedingMaxBytes: coercedSeedKb * 1024,
+                      inputMode: terminalInputMode,
+                      suppressCtrlCWithSelection,
+                    },
+                    {
+                      // A clamped value can equal the stored one, which triggers no resync.
+                      onSuccess: () => {
+                        setScrollbackLines(coercedLines);
+                        setSeedMaxKb(coercedSeedKb);
+                      },
+                    },
+                  );
                 }}
               >
                 {updateTerminalMutation.isPending ? (
@@ -229,7 +248,10 @@ export function TerminalSection() {
                 onClick={() => {
                   if (idleTimeoutSec === '') return;
                   const ms = Math.max(1, idleTimeoutSec) * 1000;
-                  updateIdleTimeoutMutation.mutate({ idleTimeoutMs: ms });
+                  updateIdleTimeoutMutation.mutate(
+                    { idleTimeoutMs: ms },
+                    { onSuccess: () => setIdleTimeoutSec(Math.floor(ms / 1000)) },
+                  );
                 }}
               >
                 {updateIdleTimeoutMutation.isPending ? (

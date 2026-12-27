@@ -16,6 +16,8 @@ import { Alert, AlertDescription } from '@/ui/components/ui/alert';
 import { Button } from '@/ui/components/ui/button';
 import { AccessCard, type AccessCardStatus } from './AccessCard';
 import { CopyField, Disclosure } from './ConnectionFields';
+import { RoutineQuestions } from './RoutineQuestions';
+import { RelayNotice } from './RelayNotice';
 import { useConfirmationFocus } from './useConfirmationFocus';
 import type { OperatorActions } from './useOperatorActions';
 
@@ -131,6 +133,8 @@ export function appState(settings: OperatorMcpConfig | undefined, stale: boolean
   )
     return {
       ...base,
+      // Connected apps go on meanwhile, so the owner must be able to stop them.
+      canEdit: hasWorkspace && settings.publicPermissionsEnabled,
       label: 'Pending sync',
       tone: 'running',
       message: 'Waiting for DevChain Cloud to accept Public access on Home.',
@@ -230,12 +234,14 @@ function PermissionRow({
 }
 
 export function AppSetup({
+  active,
   settings,
   actions,
   state,
   busy,
   refresh,
 }: {
+  active: boolean;
   settings?: OperatorMcpConfig;
   actions: OperatorActions;
   state: AppState;
@@ -292,6 +298,7 @@ export function AppSetup({
       status={state}
       description={state.message}
     >
+      {settings && <RelayNotice settings={settings} />}
       {state.check && (
         <Button variant="outline" size="sm" disabled={busy} onClick={refresh}>
           Check again
@@ -477,6 +484,7 @@ export function AppSetup({
           </div>
         </div>
       )}
+      {active && settings && !settings.claimedHost && <RoutineQuestions />}
       <ConfirmDialog
         open={dialog !== null}
         onOpenChange={(open) => {

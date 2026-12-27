@@ -1,6 +1,8 @@
+import { SessionUsageModule } from '../session-usage/session-usage.module';
 import { Module } from '@nestjs/common';
 import { StorageModule } from '../storage/storage.module';
 import { EventsCoreModule } from '../events/events-core.module';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import { AgentMessageDeliveryModule } from '../agent-message-delivery/agent-message-delivery.module';
 import { SessionsLifecycleModule } from '../sessions/sessions-lifecycle.module';
 import { SessionsReadModule } from '../sessions/sessions-read.module';
@@ -15,8 +17,10 @@ import { TeamMembershipChangedNotifierSubscriber } from './subscribers/team-memb
 
 @Module({
   imports: [
+    SessionUsageModule,
     StorageModule,
     EventsCoreModule,
+    ProjectChangesModule,
     AgentMessageDeliveryModule,
     SessionsLifecycleModule,
     SessionsReadModule,

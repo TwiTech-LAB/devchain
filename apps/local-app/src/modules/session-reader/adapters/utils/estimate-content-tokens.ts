@@ -82,7 +82,7 @@ export function estimateStepTokens(type: string, content: StepTokenEstimateConte
 export function estimateVisibleFromMessages(messages: UnifiedMessage[]): number {
   let startIndex = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].isCompactSummary) {
+    if (messages[i].isCompactSummary && !messages[i].isSidechain) {
       startIndex = i + 1;
       break;
     }

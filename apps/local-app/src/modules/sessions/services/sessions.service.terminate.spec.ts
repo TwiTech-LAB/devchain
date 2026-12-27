@@ -102,7 +102,7 @@ describe('SessionsService.terminateSession — size_bytes', () => {
     const preflightService = { runChecks: jest.fn() };
     const mcpEnsureService = { ensureMcp: jest.fn() };
     const terminalIO = {
-      sessionExists: jest.fn().mockResolvedValue(false),
+      checkSession: jest.fn().mockResolvedValue('gone'),
       destroySession: jest.fn().mockResolvedValue(undefined),
       destroyExpectedSession: jest.fn().mockResolvedValue({ outcome: 'destroyed' }),
     } as unknown as TerminalIOService;

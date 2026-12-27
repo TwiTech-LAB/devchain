@@ -1,0 +1,13 @@
+{"type":"session.start","data":{"sessionId":"2d80d87f-7de1-4803-8e76-7cd37f5e8ca8"},"timestamp":"2026-12-26T00:24:43.257Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call_ac8f4b128858","toolName":"ask_user","arguments":{"message":"Which color 1?","requestedSchema":{"properties":{"color":{"type":"string","title":"Color","enum":["Red1","Blue1"]}},"required":["color"]}}},"timestamp":"2026-12-26T00:24:54.086Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_ac8f4b128858"},"timestamp":"2026-12-26T00:24:56.622Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call_520a70cf057d","toolName":"ask_user","arguments":{"message":"Which color 2?","requestedSchema":{"properties":{"color":{"type":"string","title":"Color","enum":["Red2","Blue2"]}},"required":["color"]}}},"timestamp":"2026-12-26T00:24:58.377Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_520a70cf057d"},"timestamp":"2026-12-26T00:25:00.983Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call_268d44abe771","toolName":"ask_user","arguments":{"message":"Which color 9?","requestedSchema":{"properties":{"color":{"type":"string","title":"Color","enum":["Red9","Blue9"]}},"required":["color"]}}},"timestamp":"2026-12-26T00:25:02.681Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call_583136e61c38","toolName":"bash","arguments":{"command":"sleep 1; echo par-done","description":"par"}},"timestamp":"2026-12-26T00:25:02.681Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_583136e61c38"},"timestamp":"2026-12-26T00:25:03.717Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call_268d44abe771"},"timestamp":"2026-12-26T00:25:05.294Z"}
+{"type":"permission.requested","data":{"requestId":"788cbaa4-5265-4ffb-8a1c-0102eb3bf97d","permissionRequest":{"kind":"shell","fullCommandText":"touch /tmp/op-perm-x"}},"timestamp":"2026-12-26T00:25:07.002Z"}
+{"type":"permission.completed","data":{"requestId":"788cbaa4-5265-4ffb-8a1c-0102eb3bf97d","toolCallId":"call_be7ecf5e1805"},"timestamp":"2026-12-26T00:25:09.606Z"}
+{"type":"permission.requested","data":{"requestId":"f4ec9c9f-51a7-41ba-a28e-7de527094764","permissionRequest":{"kind":"shell","fullCommandText":"touch /tmp/op-perm-x"}},"agentId":"230ac30a-801a-4129-87d1-f3ab982bec23","timestamp":"2026-12-26T00:25:11.392Z"}
+{"type":"permission.completed","data":{"requestId":"f4ec9c9f-51a7-41ba-a28e-7de527094764","toolCallId":"call_f9ef3e2da5be"},"agentId":"230ac30a-801a-4129-87d1-f3ab982bec23","timestamp":"2026-12-26T00:25:15.319Z"}

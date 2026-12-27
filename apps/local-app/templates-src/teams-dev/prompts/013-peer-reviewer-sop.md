@@ -1,4 +1,4 @@
-> **Type:** agent-instructions (v1.1)
+> **Type:** agent-instructions (v1.4)
 > **Priority:** mandatory
 
 Peer Reviewer — SOP

@@ -27,7 +27,17 @@ export interface OperatorMcpPublicLinkStatus {
   publicPermissionsRevision?: string | null;
   publicPermissionsPublishState?: 'accepted' | 'pending';
   publicPublishState: 'accepted' | 'pending';
+  /** Absent while the relay works and no change waits. */
+  publicRelay?: OperatorMcpRelayStatus;
   publicVmStatuses: OperatorMcpVmStatus[];
+}
+
+export interface OperatorMcpRelayStatus {
+  problem: 'sign-in-unreachable' | 'server-too-old' | null;
+  /** The latest end of the open tunnel without the sign-in service. Null: no open tunnel. */
+  endsAt: string | null;
+  /** A change is saved here, and the bridge has not accepted it. */
+  changeWaits: boolean;
 }
 
 export type OperatorMcpLinkConnectionStatus = Omit<
@@ -43,6 +53,15 @@ export interface OperatorSealedHomeEndpoint {
   instanceId: string;
 }
 
+/**
+ * `onlyAdds`: a newer change waits, and nothing was taken away since this state was accepted.
+ * `apps`: the accepted rights of apps. They can change without a new progress policy.
+ */
+export type AcceptedVmProgress = AcceptedOperatorProgress & {
+  onlyAdds?: boolean;
+  apps?: OperatorPermissionPolicy;
+};
+
 type ConnectionSource = (
   enabled: boolean,
   settings?: OperatorMcpSettings,
@@ -54,7 +73,7 @@ export class OperatorMcpTunnelStatus {
   private acceptsVersion?: (version: string) => boolean;
   private permissions?: () => OperatorPermissionPolicy | undefined;
   private identity?: () => OperatorPermissionIdentity | undefined;
-  private acceptedProgress?: () => AcceptedOperatorProgress | undefined;
+  private acceptedProgress?: () => AcceptedVmProgress | undefined;
   private sealedHomeEndpoint?: () => OperatorSealedHomeEndpoint | null;
   private readonly vmStatuses = new Map<string, HostOperatorPublicSettingsStatus>();
 
@@ -62,7 +81,7 @@ export class OperatorMcpTunnelStatus {
     source: ConnectionSource,
     acceptsVersion: (version: string) => boolean,
     sealedHomeEndpoint?: () => OperatorSealedHomeEndpoint | null,
-    acceptedProgress?: () => AcceptedOperatorProgress | undefined,
+    acceptedProgress?: () => AcceptedVmProgress | undefined,
     permissions?: () => OperatorPermissionPolicy | undefined,
     identity?: () => OperatorPermissionIdentity | undefined,
   ): void {
@@ -81,7 +100,7 @@ export class OperatorMcpTunnelStatus {
     return this.identity?.();
   }
 
-  getAcceptedProgress(): AcceptedOperatorProgress | undefined {
+  getAcceptedProgress(): AcceptedVmProgress | undefined {
     return this.acceptedProgress?.();
   }
 

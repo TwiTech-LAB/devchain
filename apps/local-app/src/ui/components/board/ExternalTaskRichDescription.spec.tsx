@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import type { ExternalTaskDetail } from '@/modules/external-integrations/models/external-provider.models';
 import type { ExternalRichDocumentV1 } from '@/modules/external-integrations/models/external-rich-document';
 import type { ExternalEditSessionView } from '@/modules/external-integrations/models/external-edit-session.models';
+import { canonicalToTipTapJson, richDraftFromEditor } from '@/ui/lib/rich/tiptap-json';
 import { ExternalTaskRichDescription } from './ExternalTaskRichDescription';
 import type { useExternalRichDescriptionEdit } from '@/ui/hooks/board/useExternalRichDescriptionEdit';
 
@@ -36,6 +37,8 @@ const DOCUMENT: ExternalRichDocumentV1 = {
   version: 1,
   blocks: [{ type: 'paragraph', content: [{ type: 'text', text: 'rich body', marks: [] }] }],
 };
+
+const DRAFT = richDraftFromEditor(canonicalToTipTapJson(DOCUMENT));
 
 function sessionView(overrides: Partial<ExternalEditSessionView> = {}): ExternalEditSessionView {
   return {
@@ -70,10 +73,10 @@ function controllerWith(overrides: Partial<Controller> = {}): Controller {
     state: {
       phase: 'idle',
       session: null,
-      lastOutcome: null,
-      verifyRemoteState: null,
-      revision: 0,
-      error: null,
+      baseline: DOCUMENT,
+      submitted: null,
+      editorInstance: 1,
+      message: null,
     },
     draft: null,
     startEdit: jest.fn(),
@@ -157,14 +160,14 @@ describe('ExternalTaskRichDescription', () => {
 
   it('editing renders the lazy editor (loaded only after Edit) with Save and Cancel', async () => {
     const controller = controllerWith({
-      draft: { document: DOCUMENT },
+      draft: DRAFT,
       state: {
         phase: 'editing',
         session: sessionView(),
-        lastOutcome: null,
-        verifyRemoteState: null,
-        revision: 0,
-        error: null,
+        baseline: DOCUMENT,
+        submitted: null,
+        editorInstance: 1,
+        message: null,
       },
     });
     render(section(controller));
@@ -175,20 +178,20 @@ describe('ExternalTaskRichDescription', () => {
 
   it('Save is disabled while pending, clean, or diverged', () => {
     const base = {
-      lastOutcome: null,
-      verifyRemoteState: null,
-      revision: 0,
-      error: null,
+      baseline: DOCUMENT,
+      submitted: null,
+      editorInstance: 1,
+      message: null,
     };
     const cases: Array<Partial<Controller>> = [
       {
         savePending: true,
-        draft: { document: DOCUMENT },
+        draft: DRAFT,
         state: { phase: 'saving', session: sessionView(), ...base },
       },
       { draft: null, state: { phase: 'editing', session: sessionView(), ...base } },
       {
-        draft: { document: DOCUMENT },
+        draft: DRAFT,
         state: { phase: 'diverged', session: sessionView({ state: 'diverged' }), ...base },
       },
     ];
@@ -202,14 +205,14 @@ describe('ExternalTaskRichDescription', () => {
   it('dirty Cancel asks for confirmation; Keep editing returns without discarding', async () => {
     const user = userEvent.setup();
     const controller = controllerWith({
-      draft: { document: DOCUMENT },
+      draft: DRAFT,
       state: {
         phase: 'editing',
         session: sessionView(),
-        lastOutcome: null,
-        verifyRemoteState: null,
-        revision: 0,
-        error: null,
+        baseline: DOCUMENT,
+        submitted: null,
+        editorInstance: 1,
+        message: null,
       },
     });
     render(section(controller));
@@ -225,14 +228,14 @@ describe('ExternalTaskRichDescription', () => {
   it('confirmed discard cancels the edit session', async () => {
     const user = userEvent.setup();
     const controller = controllerWith({
-      draft: { document: DOCUMENT },
+      draft: DRAFT,
       state: {
         phase: 'editing',
         session: sessionView(),
-        lastOutcome: null,
-        verifyRemoteState: null,
-        revision: 0,
-        error: null,
+        baseline: DOCUMENT,
+        submitted: null,
+        editorInstance: 1,
+        message: null,
       },
     });
     render(section(controller));
@@ -243,36 +246,89 @@ describe('ExternalTaskRichDescription', () => {
 
   it('divergence keeps Save blocked and offers Copy my draft plus Reload remote', () => {
     const controller = controllerWith({
-      draft: { document: DOCUMENT },
+      draft: DRAFT,
       state: {
         phase: 'diverged',
         session: sessionView({ state: 'diverged' }),
-        lastOutcome: null,
-        verifyRemoteState: null,
-        revision: 0,
-        error: null,
+        baseline: DOCUMENT,
+        submitted: null,
+        editorInstance: 1,
+        message: null,
       },
     });
     render(section(controller));
     expect(screen.getByRole('button', { name: /save/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Copy my draft' })).toBeInTheDocument();
-    const reload = screen.getByRole('button', { name: /reload remote/i });
-    expect(reload).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /reload remote/i })).toBeInTheDocument();
+    // The server refuses every save of a diverged session.
+    expect(screen.queryByRole('button', { name: 'Retry same content' })).toBeNull();
+  });
+
+  it.each([
+    { name: 'the changed remote content', text: 'changed remotely', shown: true },
+    {
+      name: 'no remote content while the old content is still loaded',
+      text: 'rich body',
+      shown: false,
+    },
+  ])('divergence shows $name', ({ text, shown }) => {
+    const base = controllerWith();
+    render(
+      section(
+        controllerWith({
+          draft: DRAFT,
+          description: {
+            ...base.description!,
+            document: {
+              version: 1,
+              blocks: [{ type: 'paragraph', content: [{ type: 'text', text, marks: [] }] }],
+            },
+          },
+          state: { ...base.state, phase: 'diverged', session: sessionView({ state: 'diverged' }) },
+        }),
+      ),
+    );
+    expect(screen.queryByText('Current remote description') !== null).toBe(shown);
+    expect(screen.queryByText(text) !== null).toBe(shown);
+  });
+
+  it('starts the editor from the checked baseline, not from a newer loaded description', async () => {
+    const base = controllerWith();
+    const baseline: ExternalRichDocumentV1 = {
+      version: 1,
+      blocks: [{ type: 'paragraph', content: [{ type: 'text', text: 'baseline', marks: [] }] }],
+    };
+    render(
+      section(
+        controllerWith({
+          state: { ...base.state, phase: 'editing', session: sessionView(), baseline },
+        }),
+      ),
+    );
+    await screen.findByTestId('rich-editor-mock');
+    expect(editorMock).toHaveBeenCalledWith(
+      expect.objectContaining({ initialDocument: canonicalToTipTapJson(baseline) }),
+      expect.anything(),
+    );
+  });
+
+  it('shows why an edit did not open', () => {
+    const base = controllerWith();
+    render(section(controllerWith({ state: { ...base.state, message: 'Try again.' } })));
+    expect(screen.getByRole('status')).toHaveTextContent('Try again.');
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
   });
 
   it('outcome_unknown offers Verify and Retry same content plus Open in source', () => {
     const controller = controllerWith({
-      draft: { document: DOCUMENT },
+      draft: DRAFT,
       state: {
         phase: 'unknown',
         session: sessionView({ state: 'outcome_unknown' }),
-        lastOutcome: {
-          outcome: 'outcome_unknown',
-          session: sessionView({ state: 'outcome_unknown' }),
-        },
-        verifyRemoteState: null,
-        revision: 0,
-        error: null,
+        baseline: DOCUMENT,
+        submitted: DOCUMENT,
+        editorInstance: 1,
+        message: null,
       },
     });
     render(section(controller));
@@ -283,17 +339,14 @@ describe('ExternalTaskRichDescription', () => {
 
   it('saved_unverified offers Verify without a retry button', () => {
     const controller = controllerWith({
-      draft: { document: DOCUMENT },
+      draft: DRAFT,
       state: {
-        phase: 'blocked',
+        phase: 'unverified',
         session: sessionView({ state: 'saved_unverified' }),
-        lastOutcome: {
-          outcome: 'saved_unverified',
-          session: sessionView({ state: 'saved_unverified' }),
-        },
-        verifyRemoteState: null,
-        revision: 0,
-        error: null,
+        baseline: DOCUMENT,
+        submitted: DOCUMENT,
+        editorInstance: 1,
+        message: null,
       },
     });
     render(section(controller));
@@ -303,14 +356,14 @@ describe('ExternalTaskRichDescription', () => {
 
   it('session expiry preserves the draft with Copy my draft and Refresh session', () => {
     const controller = controllerWith({
-      draft: { document: DOCUMENT },
+      draft: DRAFT,
       state: {
         phase: 'expired',
         session: null,
-        lastOutcome: null,
-        verifyRemoteState: null,
-        revision: 0,
-        error: null,
+        baseline: DOCUMENT,
+        submitted: null,
+        editorInstance: 1,
+        message: null,
       },
     });
     render(section(controller));
@@ -324,10 +377,10 @@ describe('ExternalTaskRichDescription', () => {
       state: {
         phase: 'saved',
         session: sessionView({ revision: 1 }),
-        lastOutcome: null,
-        verifyRemoteState: null,
-        revision: 1,
-        error: null,
+        baseline: DOCUMENT,
+        submitted: null,
+        editorInstance: 1,
+        message: null,
       },
     });
     render(section(controller));

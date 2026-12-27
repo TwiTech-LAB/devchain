@@ -15,8 +15,11 @@ export interface RemoteHealthState {
   docker?: DockerRuntime;
   online: boolean;
   apiKeyRejected?: boolean;
+  /** DevChain cannot open its stored key, so it sends no request and `online` is false. */
+  apiKeyUnreadable?: boolean;
   version: string | null;
   versionMatches: boolean;
+  operatorRoutineAnswers?: boolean;
   /** The remote's home folder (`/api/runtime`), when it reports one. */
   homePath: string | null;
   /** The remote process's real account ids (`/api/runtime`), when reported. */

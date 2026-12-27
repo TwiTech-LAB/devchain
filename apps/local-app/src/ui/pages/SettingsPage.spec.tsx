@@ -200,6 +200,7 @@ function createBaseFetchMock(overrides?: {
         localEnabled: true,
         remoteEnabled: false,
         confirmDestructive: true,
+        codeReadingEnabled: true,
         hasToken: false,
         tokenCreatedAt: null,
         claimedHost: false,

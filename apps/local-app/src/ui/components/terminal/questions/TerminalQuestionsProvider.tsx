@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query';
+import { hashKey, replaceEqualDeep, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { LiveQuestion } from '@devchain/shared';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { useAppSocket } from '@/ui/hooks/useAppSocket';
@@ -10,6 +10,7 @@ import { useTerminalWindowManager, useTerminalWindows } from '@/ui/terminal-wind
 import { TERMINAL_SESSIONS_QUERY_KEY } from '@/ui/components/terminal-dock';
 import { retiresTerminalRun, terminalBlockedByDialog } from '../terminal-controls';
 import {
+  isProviderQuestion,
   questionKey,
   QuestionsContext,
   reopenQuestion,
@@ -18,6 +19,7 @@ import {
   terminalQuestionsQueryKey,
   type QuestionSelection,
 } from './context';
+import { uncovered } from './useVisibleQuestion';
 import { useQuestionWrites } from './useQuestionWrites';
 
 // Polls and action replies both replace the list in this cache. A read belongs
@@ -62,13 +64,19 @@ export function TerminalQuestionsProvider({
   const { data, refetch, dataUpdatedAt } = useQuery({
     queryKey: terminalQuestionsQueryKey(projectId),
     queryFn: async ({ signal }) => {
-      const result = await fetchJsonOrThrow<{ items: LiveQuestion[] }>(
-        url,
-        { signal },
-        'Unable to load questions',
-        apiFetch,
+      const result = await fetchJsonOrThrow<{
+        items: LiveQuestion[];
+        operatorAnswers?: LiveQuestion[];
+      }>(url, { signal }, 'Unable to load questions', apiFetch);
+      const open = result.items.filter((q) => q.projectId === projectId && q.state === 'open');
+      const receipts = result.operatorAnswers?.filter(
+        (q) =>
+          q.projectId === projectId &&
+          q.state === 'answered' &&
+          q.operatorAnswer &&
+          q.result?.responder === 'Operator',
       );
-      return result.items.filter((q) => q.projectId === projectId && q.state === 'open');
+      return receipts ? [...open, ...receipts] : open;
     },
     enabled: Boolean(projectId),
     structuralSharing: preserveReads,
@@ -78,14 +86,60 @@ export function TerminalQuestionsProvider({
     refetchOnWindowFocus: 'always',
     refetchOnReconnect: 'always',
   });
+  const { items, writes, refused, submit, refreshProviders, forget, forgetSession } =
+    useQuestionWrites(projectId, data, dataUpdatedAt);
+  // Capture visibility before React removes the old card. Background receipts
+  // and a session being retired must never open a card or request a status.
+  useLayoutEffect(() => {
+    const key = terminalQuestionsQueryKey(projectId);
+    const hash = hashKey(key);
+    let previous = client.getQueryData<LiveQuestion[]>(key) ?? [];
+    return client.getQueryCache().subscribe((event) => {
+      if (
+        event.type !== 'updated' ||
+        event.query.queryHash !== hash ||
+        event.action.type !== 'success'
+      )
+        return;
+      const before = previous;
+      previous = event.action.data as LiveQuestion[];
+      if (event.action.manual) return;
+      const visible: LiveQuestion[] = [];
+      const onScreen = (q: LiveQuestion) =>
+        document.visibilityState === 'visible' &&
+        Array.from(document.querySelectorAll<HTMLElement>('[data-question-key]')).some(
+          (card) => card.dataset.questionKey === questionKey(q) && uncovered(card),
+        );
+      if (document.visibilityState === 'visible') {
+        for (const prompt of before) {
+          if (
+            prompt.state !== 'open' ||
+            prompt.source !== 'native' ||
+            !prompt.provider ||
+            (prompt.provider === 'claude' && !isProviderQuestion(prompt)) ||
+            previous.some(
+              (q) =>
+                sameRequest(prompt, q) ||
+                (q.sessionId === prompt.sessionId && q.runId !== prompt.runId),
+            )
+          )
+            continue;
+          if (!onScreen(prompt)) continue;
+          if (isProviderQuestion(prompt)) visible.push(prompt);
+          else
+            toast({
+              title: 'No longer pending. Answer not confirmed.',
+              description: prompt.agentName,
+            });
+        }
+      }
+      refreshProviders(previous, visible, onScreen);
+    });
+  }, [client, projectId, refreshProviders, toast]);
+
   const [dismissed, setDismissed] = useState(new Set<string>());
   const [selected, setSelected] = useState(new Map<string, QuestionSelection>());
   const focusedTerminal = useRef<string | null>(null);
-  const { items, writes, submit, forget, forgetSession } = useQuestionWrites(
-    projectId,
-    data,
-    dataUpdatedAt,
-  );
   const refresh = useCallback(() => {
     if (projectId) void refetch();
   }, [projectId, refetch]);
@@ -160,8 +214,23 @@ export function TerminalQuestionsProvider({
       queue.filter((item) => sameRun(q, item) && item.source === 'native').map(questionKey),
     );
     setSelected((prev) =>
-      new Map(prev).set(q.sessionId, { runId: q.runId, requestId: q.requestId, knownNative }),
+      new Map(prev).set(q.sessionId, {
+        runId: q.runId,
+        requestId: q.requestId,
+        knownNative,
+        receiptKey: q.operatorAnswer ? questionKey(q) : undefined,
+      }),
     );
+    // Discuss hides the refusals too. They return with any card of the session.
+    const refusals = items
+      .filter((item) => item.sessionId === q.sessionId)
+      .map(questionKey)
+      .filter((key) => refused.has(key));
+    setDismissed((prev) => {
+      const next = new Set(prev);
+      for (const key of [questionKey(q), ...refusals]) next.delete(key);
+      return next;
+    });
   };
   // The target may be mounted by the selection itself. Focus after that commit
   // only if the user hasn't moved to a different control during the refresh.
@@ -181,14 +250,8 @@ export function TerminalQuestionsProvider({
   }, [selected]);
 
   const show = (q: LiveQuestion, source = document.activeElement, queue = items) => {
-    const key = questionKey(q);
-    activation.current = { key, source };
+    activation.current = { key: questionKey(q), source };
     remember(q, queue);
-    setDismissed((prev) => {
-      const next = new Set(prev);
-      next.delete(key);
-      return next;
-    });
   };
   const discuss = (q: LiveQuestion) => {
     activation.current = undefined;
@@ -226,12 +289,12 @@ export function TerminalQuestionsProvider({
       );
       const queue = client
         .getQueryData<LiveQuestion[]>(terminalQuestionsQueryKey(projectId))
-        ?.filter((item) => sameRun(item, q));
+        ?.filter((item) => item.state === 'open' && sameRun(item, q));
       const target = queue && reopenQuestion(queue, selected.get(q.sessionId));
       if (!session || !target) return;
       show(target, source, queue);
       if (!latest.current.windows.activateInline(session.id, 'question')) {
-        latest.current.open(session, questionKey(target));
+        latest.current.open(session, q.projectId, questionKey(target));
       }
     } catch {
       if (attempt === activation.current)
@@ -248,6 +311,7 @@ export function TerminalQuestionsProvider({
         focusedTerminal,
         blocked: windows.lowerWindowLayer,
         writes,
+        refused,
         remember,
         markRead,
         discuss,

@@ -166,8 +166,9 @@ describe('TerminalIOService TTY control connection', () => {
       'send-keys -t =tty_A-1: -l -- "' + '\\303\\251'.repeat(2048) + '"\n',
     );
     const run = jest.spyOn(executor, 'run');
-    await service.sendLiteralText(target, text + '!', lifetime.signal);
-    expect(run.mock.calls[0][0].input).toBe(text + '!');
+    const typed = text + '\x01\x7f\u009b\x1b[201~!';
+    await service.sendLiteralText(target, typed, lifetime.signal);
+    expect(run.mock.calls[0][0].input).toBe(typed);
     const buffer = executor.calls[0].argv[3];
     expect(executor.calls.map(({ argv }) => argv)).toEqual([
       ['tmux', 'load-buffer', '-b', buffer, '-'],

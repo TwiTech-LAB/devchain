@@ -1,4 +1,9 @@
 import { holdTransactionAdmission } from '../../../common/test/transaction-admission.helper';
+import {
+  FakeProcessExecutor,
+  UNCLEAR_TMUX_REPLIES,
+} from '../../terminal/services/process-executor/fake-process-executor';
+import { checkSession } from '../../terminal/services/terminal-io/lifecycle';
 import { SessionRowStore } from '../../storage/sessions/session-row.store';
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 // Backend integration: real in-memory SQLite is the cheapest layer that proves
@@ -81,7 +86,7 @@ describe('session lifecycle race serialization', () => {
     waitForOutput: jest.Mock;
     deliver: jest.Mock;
     deliverImmediate: jest.Mock;
-    sessionExists: jest.Mock;
+    checkSession: jest.Mock;
     startHealthCheck: jest.Mock;
   };
   let ptyService: { startStreaming: jest.Mock; stopStreaming: jest.Mock; isStreaming: jest.Mock };
@@ -144,9 +149,11 @@ describe('session lifecycle race serialization', () => {
       }),
       deliver: jest.fn().mockResolvedValue(undefined),
       deliverImmediate: jest.fn().mockResolvedValue(undefined),
-      sessionExists: jest
+      checkSession: jest
         .fn()
-        .mockImplementation(async ({ name }: { name: string }) => liveTmux.has(name)),
+        .mockImplementation(async ({ name }: { name: string }) =>
+          liveTmux.has(name) ? 'alive' : 'gone',
+        ),
       startHealthCheck: jest.fn(),
     };
     ptyService = {
@@ -446,14 +453,14 @@ describe('session lifecycle race serialization', () => {
       await refused;
 
       expect(readRows()).toEqual([orphan]);
-      expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+      expect(terminalIO.checkSession).not.toHaveBeenCalled();
     });
 
     it('leaves the orphan running if the project freezes during the tmux probe', async () => {
       seedOrphan();
-      terminalIO.sessionExists.mockImplementationOnce(async () => {
+      terminalIO.checkSession.mockImplementationOnce(async () => {
         writeGate.markFrozen(PROJECT_ID, NOW);
-        return false;
+        return 'gone';
       });
 
       await expect(launch()).rejects.toMatchObject(frozen);
@@ -461,6 +468,33 @@ describe('session lifecycle race serialization', () => {
       expect(readRows()).toEqual([orphan]);
       expect(preflightChecks).not.toHaveBeenCalled();
     });
+
+    it.each(UNCLEAR_TMUX_REPLIES)(
+      'starts no second CLI and keeps the running row when tmux gives %s',
+      async (_name, reply) => {
+        seedOrphan();
+        const executor = new FakeProcessExecutor();
+        executor.setDefaultResponse(reply);
+        terminalIO.checkSession.mockImplementation((target) => checkSession(executor, target));
+
+        await expect(launch()).rejects.toMatchObject({
+          statusCode: 409,
+          code: 'TERMINAL_CHECK_FAILED',
+        });
+        expect(readRows()).toEqual([orphan]);
+        expect(claudeLaunchSettings.cleanupSessionSync).not.toHaveBeenCalled();
+        expect(terminalIO.createEmptySession).not.toHaveBeenCalled();
+
+        executor.setDefaultResponse({ type: 'failure', stderr: `can't find session: tmux-orphan` });
+        const { id } = await launch();
+        expect(readRows()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ id, status: 'running' }),
+            { ...orphan, status: 'stopped' },
+          ]),
+        );
+      },
+    );
 
     it('limits orphan cleanup to the project admitted for launch', async () => {
       seedOrphan();
@@ -475,7 +509,7 @@ describe('session lifecycle race serialization', () => {
       });
 
       expect(readRows()).toEqual([orphan]);
-      expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+      expect(terminalIO.checkSession).not.toHaveBeenCalled();
     });
 
     // Real SQLite evaluates the agent and project predicates against the same live session.
@@ -553,7 +587,7 @@ describe('session lifecycle race serialization', () => {
         { id: started.id, tmux_session_id: started.tmuxSessionId, status: 'running' },
       ]);
       expect(terminalIO.createEmptySession).toHaveBeenCalledTimes(1);
-      expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+      expect(terminalIO.checkSession).not.toHaveBeenCalled();
     });
   });
 
@@ -575,7 +609,7 @@ describe('session lifecycle race serialization', () => {
         expect.objectContaining({ agentId: AGENT_ID, status: 'running', tmuxSessionId: exactTmux }),
       ]);
     }
-    expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    expect(terminalIO.checkSession).not.toHaveBeenCalled();
     expect(ptyService.stopStreaming).not.toHaveBeenCalled();
     expect(terminalSessionRegistry.dispose).not.toHaveBeenCalled();
     expect(runtimeContextCapture.clear).not.toHaveBeenCalled();
@@ -611,7 +645,7 @@ describe('session lifecycle race serialization', () => {
         }),
       ]);
     }
-    expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    expect(terminalIO.checkSession).not.toHaveBeenCalled();
     expect(runtimeContextCapture.clear).not.toHaveBeenCalled();
 
     gate.resolve();
@@ -632,7 +666,7 @@ describe('session lifecycle race serialization', () => {
 
     const terminate = sessionsService.terminateSession(sessionId, TEST_TERMINATION);
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    expect(terminalIO.checkSession).not.toHaveBeenCalled();
     expect(ptyService.stopStreaming).not.toHaveBeenCalled();
     expect(runtimeContextCapture.clear).not.toHaveBeenCalled();
 
@@ -717,7 +751,7 @@ describe('session lifecycle race serialization', () => {
 
     const terminate = sessionsService.terminateSession(RESTORE_SESSION_ID, TEST_TERMINATION);
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(terminalIO.sessionExists).not.toHaveBeenCalled();
+    expect(terminalIO.checkSession).not.toHaveBeenCalled();
     expect(ptyService.stopStreaming).not.toHaveBeenCalled();
     expect(terminalSessionRegistry.dispose).not.toHaveBeenCalled();
     expect(runtimeContextCapture.clear).not.toHaveBeenCalled();

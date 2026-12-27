@@ -1,3 +1,6 @@
+import { GateEventStorageDelegate } from './delegates/gate-event.delegate';
+import { WorkEventStorageDelegate } from './delegates/work-event.delegate';
+import { SessionUsageStore } from '../sessions/session-usage.store';
 import {
   operatorExecution,
   publishCommittedOperatorDirectory,
@@ -52,7 +55,13 @@ import {
   OPERATOR_DIRECTORY_CHANGED_EVENT,
 } from '../remote-registration-events';
 import { CommittedEventStore } from '../../events/services/committed-event.store';
-import { DurableEventRegistryService } from '../../events/services/durable-event-registry.service';
+import { ProjectChangeJournal } from '../../project-changes/project-change-journal';
+import { WorkEventRecorder } from './work-event-recorder';
+import {
+  DurableEventRegistryService,
+  type PreparedEvent,
+} from '../../events/services/durable-event-registry.service';
+import type { EventChangeDetail } from '../../events/services/event-project-change';
 import { STORAGE_ROUTES } from './storage-routes';
 import type { LocalStorageDelegates } from './storage-routes';
 import { ProjectWriteGate } from '../write-gate/project-write-gate';
@@ -74,10 +83,18 @@ export class LocalStorageService {
     @Optional() gate?: ProjectWriteGate,
     @Optional() vaultStoreKey?: VaultStoreKey,
     @Optional() eventEmitter?: EventEmitter2,
+    @Optional() usage?: SessionUsageStore,
+    @Optional() journal: ProjectChangeJournal = new ProjectChangeJournal(),
   ) {
-    const context = createStorageDelegateContext(db, gate);
+    const context = createStorageDelegateContext(db, gate, usage, journal);
     const eventStore =
-      committedEventStore ?? new CommittedEventStore(db, new DurableEventRegistryService());
+      committedEventStore ??
+      new CommittedEventStore(db, new DurableEventRegistryService(), journal);
+    const recorder = new WorkEventRecorder(context);
+    const appendEvent = (event: PreparedEvent, detail?: EventChangeDetail): void => {
+      eventStore.appendInCurrentTransaction(event, detail);
+      recorder.record(event);
+    };
     const credentialCipher = integrationCredentialCipher ?? new IntegrationCredentialCipher();
     const storedSecrets = new StoredSecretCodec(
       credentialCipher,
@@ -88,7 +105,9 @@ export class LocalStorageService {
       publishCommittedOperatorDirectory(() => eventEmitter?.emit(OPERATOR_DIRECTORY_CHANGED_EVENT));
     };
     const delegates: LocalStorageDelegates = {
-      project: new ProjectStorageDelegate(context, notifyDirectory),
+      project: new ProjectStorageDelegate(context, notifyDirectory, (epicIds) =>
+        delegates.epic.recordRelationsEndingWith(epicIds),
+      ),
       projectWorkspace: new ProjectWorkspaceStorageDelegate(context, notifyDirectory),
       remote: new RemoteStorageDelegate(
         context,
@@ -105,7 +124,7 @@ export class LocalStorageService {
       vaultEntry: new VaultEntryStorageDelegate(context),
       projectReplicaRead: new ProjectReplicaReadStorageDelegate(context),
       projectReplica: new ProjectReplicaStorageDelegate(context, {
-        appendEvent: (event) => eventStore.appendInCurrentTransaction(event),
+        appendEvent,
       }),
       projectHost: new ProjectHostStorageDelegate(context),
       status: new StatusStorageDelegate(context),
@@ -119,7 +138,7 @@ export class LocalStorageService {
         getAgentByName: (projectId, name, scope, options) =>
           delegates.agent.getAgentByName(projectId, name, scope, options),
         getStatus: (id) => delegates.status.getStatus(id),
-        appendEvent: (event) => eventStore.appendInCurrentTransaction(event),
+        appendEvent,
       }),
       provider: new ProviderStorageDelegate(context, {
         updateProvider: (id, data) => delegates.provider.updateProvider(id, data),
@@ -142,21 +161,21 @@ export class LocalStorageService {
       watcher: new WatcherStorageDelegate(context),
       subscriber: new SubscriberStorageDelegate(context),
       guest: new GuestStorageDelegate(context),
+      gateEvent: new GateEventStorageDelegate(context),
+      workEvent: new WorkEventStorageDelegate(context),
       track: new TrackStorageDelegate(context),
       worktree: new WorktreeStorageDelegate(context),
       review: new ReviewStorageDelegate(context),
       scheduledEpic: new ScheduledEpicStorageDelegate(context),
       session: new SessionStorageDelegate(context),
-      externalManagedSubtask: new ExternalManagedSubtaskStorageDelegate(context, (event) =>
-        eventStore.appendInCurrentTransaction(event),
-      ),
+      externalManagedSubtask: new ExternalManagedSubtaskStorageDelegate(context, appendEvent),
       externalEstimateLog: new ExternalEstimateLogStorageDelegate(context),
       integration: new IntegrationStorageDelegate(context, storedSecrets, {
         createEpicInTransaction: (data) => this.createEpicInTransaction(data),
         getEpicSync: (id) => delegates.epic.getEpicSync(id),
         updateEpicInTransaction: (...args) =>
           delegates.epic.updateEpicWithOptionalCascadeInTransaction(...args),
-        appendEvent: (event) => eventStore.appendInCurrentTransaction(event),
+        appendEvent,
         handleConnectionMutation: (connectionId, provider, acknowledgeOrphanRisk) =>
           delegates.externalManagedSubtask.handleConnectionMutationSync(
             connectionId,

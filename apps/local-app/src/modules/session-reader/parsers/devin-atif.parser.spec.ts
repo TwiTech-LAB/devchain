@@ -1,7 +1,12 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseDevinAtif, extractAtifSessionId } from './devin-atif.parser';
+import {
+  parseDevinAtif,
+  extractAtifSessionId,
+  extractDevinUsage,
+  readDevinUsage,
+} from './devin-atif.parser';
 import { readTurnSteps } from '../adapters/utils/turn-steps';
 import type { PricingServiceInterface } from '../services/pricing.interface';
 import { PricingService } from '../services/pricing.service';
@@ -76,6 +81,19 @@ describe('parseDevinAtif', () => {
 
       const r = await parseDevinAtif(path, { pricingService: pricing });
       const m = r.metrics;
+      const extracted = await readDevinUsage(path);
+      expect(extracted.continuity).toHaveLength(agentSteps);
+      expect(
+        extracted.models.reduce(
+          (sum, row) =>
+            sum +
+            (row.input ?? 0) +
+            (row.output ?? 0) +
+            (row.cacheRead ?? 0) +
+            (row.cacheWrite ?? 0),
+          0,
+        ),
+      ).toBe(m.totalTokens);
 
       expect(r.messages).toHaveLength(messages);
       expect(m.visibleContextTokens).toBe(estimateVisibleFromMessages(r.messages));
@@ -175,7 +193,7 @@ describe('parseDevinAtif', () => {
       const r = await parseDevinAtif(p, { pricingService: pricing });
       expect(r.metrics.compactionCount).toBe(1);
       expect(r.messages[1].usage).toEqual({
-        input: 100 + 1100,
+        input: 400 + 1100,
         output: 15,
         cacheRead: 600,
         cacheCreation: 300,
@@ -254,4 +272,47 @@ describe('extract helpers', () => {
     ).toBe('xy');
     expect(extractAtifSessionId('no id here')).toBeUndefined();
   });
+});
+
+// Raw ATIF isolates step evidence and nullable counters from UI coalescing.
+it('keeps only ordered step signatures and attributes missing step models to none', () => {
+  const steps = [
+    {
+      source: 'agent',
+      step_id: 8,
+      model_name: 'one',
+      metrics: { prompt_tokens: 12, completion_tokens: 2, cached_tokens: 0 },
+    },
+    { source: 'agent', extra: { generation_model: 'two' }, metrics: { prompt_tokens: 4 } },
+    { source: 'agent', metrics: { completion_tokens: 0 } },
+  ];
+  const result = extractDevinUsage(JSON.stringify({ agent: { model_name: 'header' }, steps }));
+  expect(result.models).toMatchObject([
+    { model: 'one', input: 12, cacheRead: 0, cacheWrite: null },
+    { model: 'two', evidence: 'request', cacheRead: null, cacheWrite: null },
+    { model: '', evidence: 'none', input: null, output: 0 },
+  ]);
+  expect(result.continuity).toEqual([
+    { timestamp: null, model: 'one', prompt: 12, completion: 2, cached: 0, cacheCreation: null },
+    {
+      timestamp: null,
+      model: 'two',
+      prompt: 4,
+      completion: null,
+      cached: null,
+      cacheCreation: null,
+    },
+    { timestamp: null, model: '', prompt: null, completion: 0, cached: null, cacheCreation: null },
+  ]);
+});
+
+it('fails a missing, malformed or incomplete export without reporting zero usage', async () => {
+  await expect(readDevinUsage(join(FIX, 'missing.json'))).resolves.toMatchObject({
+    ok: false,
+    models: [],
+  });
+  for (const raw of ['{', '{}'])
+    await withAtifFile(raw, async (path) => {
+      await expect(readDevinUsage(path)).resolves.toMatchObject({ ok: false, models: [] });
+    });
 });

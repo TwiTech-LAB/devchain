@@ -52,7 +52,8 @@ set -euo pipefail
 
 # ── Blast-radius guard ───────────────────────────────────────────────────────
 # This config is USER-LEVEL, so copilot runs it for EVERY copilot session. Exit
-# instantly (no read, no POST) unless this is a devchain-launched session.
+# instantly (no read, no POST) unless DevChain launched this session for Copilot.
+if [ "\${DEVCHAIN_HOOK_PROVIDER:-}" != "copilot" ]; then exit 0; fi
 if [ -z "\${DEVCHAIN_API_URL:-}" ]; then exit 0; fi
 if [ -z "\${DEVCHAIN_SESSION_ID:-}" ]; then exit 0; fi
 
@@ -70,6 +71,8 @@ case "$HOOK_EVENT_NAME" in
 esac
 
 INPUT="$(cat)" || exit 0
+# Sub-agents inherit the main session's DevChain identity.
+jq -e '(.agent_id // "") == ""' <<< "$INPUT" >/dev/null 2>&1 || exit 0
 
 # tmux session name (prefer the injected value; fall back to a live query).
 TMUX_SESSION="\${DEVCHAIN_TMUX_SESSION_NAME:-}"

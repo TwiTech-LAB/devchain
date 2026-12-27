@@ -135,6 +135,19 @@ describe('CollapsedColumn estimated-time badge', () => {
     expect(screen.getByTitle('Estimated agent time')).toBeInTheDocument();
   });
 
+  it.each([
+    [0, null],
+    [undefined, null],
+    [3, '↳3'],
+    [null, '↳?'],
+  ])('shows the sub-epic count %s as %s', (count, text) => {
+    renderColumn([createEpic()], undefined, {
+      subEpicCounts: count === undefined ? {} : { 'epic-1': count },
+    });
+    const badge = screen.queryByText('↳')?.parentElement ?? null;
+    expect(badge?.textContent ?? null).toBe(text);
+  });
+
   it('never badges child rows even when a total is mapped', () => {
     renderColumn([createEpic({ id: 'child-1', parentId: 'epic-1' })], new Map([['child-1', 90]]));
 

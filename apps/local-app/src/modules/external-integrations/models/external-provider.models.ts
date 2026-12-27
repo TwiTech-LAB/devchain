@@ -555,6 +555,8 @@ export interface ExternalOwnedMutationsCapability {
     remoteTaskId: string,
     commentId: string,
   ): Promise<void>;
+  /** False when the provider cannot store the document as a comment. Sends nothing. */
+  canHoldComment(document: ExternalRichDocumentV1): boolean;
   /** Updates the comment's rich body with the canonical document, preserving
    * the freshly fetched ClickUp assignee/resolved/group-assignee values. */
   updateOwnedComment(

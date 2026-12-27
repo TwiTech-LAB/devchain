@@ -6,7 +6,9 @@
  * together in two booted apps.
  */
 import type Database from 'better-sqlite3';
-import { existsSync } from 'fs';
+import { existsSync, writeFileSync } from 'fs';
+import { join } from 'node:path';
+import { usageSourceKey } from '../session-usage/usage-extractor.registry';
 import {
   ATTACH_REPLICA_TABLES,
   DETACH_ONLY_TABLES,
@@ -26,8 +28,10 @@ import {
 import { AgentTimeAccountingService } from '../epic-time/services/agent-time-accounting.service';
 import { SessionsService } from '../sessions/services/sessions.service';
 import type { Remote, RemoteOperation } from '../storage/models/domain.models';
+import type { ProjectChangeGroup } from '../project-changes/project-change-groups';
+import type { ProjectChangesResult } from '../project-changes/project-changes-read.service';
 import { RemoteHostClient } from './operations/remote-host.client';
-import { ensureProvider } from './replica/__fixtures__/replica-seed';
+import { ensureProvider, replicaSeeder } from './replica/__fixtures__/replica-seed';
 import { RemoteLiveSyncService } from './sync/remote-live-sync.service';
 import type { ProjectTimeSettlement } from './time/project-time-settler.service';
 
@@ -104,6 +108,106 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
       }
       return operation.state === 'done' ? operation : null;
     }, 20_000);
+  }
+
+  const changes = async (instance: TestInstance, after?: string) =>
+    write<ProjectChangesResult>(
+      instance,
+      'GET',
+      `/api/projects/${seed.projectId}/changes${after ? `?after=${after}` : ''}`,
+    );
+
+  async function changesCursor(instance: TestInstance): Promise<string> {
+    const result = await changes(instance);
+    if (result.outcome !== 'reset') throw new Error('Expected a bootstrap');
+    return result.cursor;
+  }
+
+  /** A cursor of the earlier owner restarts the reader and returns nothing that it recorded. */
+  async function expectOwnerChanged(owner: TestInstance, cursor: string): Promise<void> {
+    const reset = await changes(owner, cursor);
+    expect(reset).toMatchObject({ outcome: 'reset', reason: 'owner_changed' });
+    if (reset.outcome !== 'reset') return;
+    expect(await changes(owner, reset.cursor)).toEqual({ outcome: 'unchanged' });
+  }
+
+  /** The read of an operator, which always asks home. */
+  async function operatorChanges(after?: string): Promise<ProjectChangesResult> {
+    const response = await fetch(`${home().url}/operator/mcp`, {
+      method: 'POST',
+      headers: {
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'devchain_operations_read',
+          arguments: {
+            operation: 'projects.get-changes',
+            params: { id: seed.projectId },
+            query: after ? { after } : {},
+          },
+        },
+      }),
+    });
+    const { result } = (await response.json()) as {
+      result: { isError?: boolean; content: [{ text: string }] };
+    };
+    const { text } = result.content[0];
+    if (result.isError) throw new Error(text);
+    return JSON.parse(text) as ProjectChangesResult;
+  }
+
+  /**
+   * Follows a handoff as an operator does: it reads again and again with its last cursor, and once
+   * more after the end. The reader gets the changes of `owner` and the `locks`, then exactly one
+   * reset, and after that nothing that `owner` recorded.
+   */
+  async function expectHandoffShown(
+    owner: TestInstance,
+    locks: string[],
+    handoff: () => Promise<unknown>,
+  ): Promise<void> {
+    const start = await operatorChanges();
+    if (start.outcome !== 'reset') throw new Error('Expected a bootstrap');
+    const written = await write<{ id: string }>(owner, 'POST', '/api/epics', {
+      projectId: seed.projectId,
+      statusId: seed.statusIds[0],
+      title: 'Written by the owner',
+    });
+    const resets: string[] = [];
+    const before: ProjectChangeGroup[] = [];
+    const after: ProjectChangeGroup[] = [];
+    let { cursor } = start;
+    let running = true;
+    const finished = handoff().finally(() => (running = false));
+    for (let last = false; !last; ) {
+      last = !running;
+      const result = await operatorChanges(cursor).catch((error: Error) => {
+        // The VM releases its copy one step before home takes the project back.
+        expect(JSON.parse(error.message)).toMatchObject({ status: 404 });
+        return null;
+      });
+      if (result?.outcome === 'reset') resets.push(result.reason);
+      if (result?.outcome === 'changes') (resets.length ? after : before).push(...result.groups);
+      if (result && 'cursor' in result) ({ cursor } = result);
+    }
+    await finished;
+
+    expect(resets).toEqual(['owner_changed']);
+    expect(before[0]).toMatchObject({ kind: 'epic', ref: written.id });
+    const facts = before.flatMap((group) => (group.kind === 'ownership' ? group.steps : []));
+    // The last lock can come right before the change of the owner, and then the reset states it.
+    expect(facts.map(({ code, state }) => state?.to ?? code)).toEqual(locks.slice(0, facts.length));
+    expect(after.filter(({ kind }) => kind !== 'ownership')).toEqual([]);
+    // A cursor from before the handoff never reads as current.
+    expect(await operatorChanges(start.cursor)).toMatchObject({
+      outcome: 'reset',
+      reason: 'owner_changed',
+    });
   }
 
   const waitForRemoteOnline = (online: boolean) =>
@@ -184,8 +288,51 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
       .run(row.id, row.agentId, row.epicId, row.busySince, row.at, row.busySince, row.at, row.at);
   }
 
+  function pendingUsage(instance: TestInstance, sessionId: string, input: number) {
+    const transcriptPath = join(instance.dataDir, sessionId + '.jsonl');
+    const source = { providerName: 'copilot', transcriptPath };
+    writeFileSync(
+      transcriptPath,
+      JSON.stringify({
+        type: 'session.shutdown',
+        id: 'end',
+        data: { modelMetrics: { m: { usage: { inputTokens: input } } } },
+      }),
+    );
+    instance.sqlite
+      .prepare('UPDATE sessions SET transcript_path=? WHERE id=?')
+      .run(transcriptPath, sessionId);
+    replicaSeeder(instance.sqlite).insert('usage_runs', {
+      id: sessionId,
+      session_id: sessionId,
+      project_id: seed.projectId,
+      ordinal: 0,
+      kind: 'launch',
+      capture_state: 'final_pending',
+      provider_name: 'copilot',
+      source_key: usageSourceKey(source),
+      started_at: iso(-5000),
+      ended_at: iso(-100),
+      updated_at: iso(0),
+    });
+  }
+
+  function captured(instance: TestInstance, id: string) {
+    return instance.sqlite
+      .prepare(
+        'SELECT revision,capture_state,input FROM usage_runs JOIN usage_run_models ON run_id=id WHERE id=?',
+      )
+      .get(id);
+  }
+
   beforeAll(async () => {
     instances = await startTwoInstances({
+      transcriptRoots: (_name, dir) => ({
+        copilot: [dir],
+        claude: [dir],
+        codex: [dir],
+        devin: [dir],
+      }),
       syncIntervalMs: SYNC_INTERVAL_MS,
       // Only the forced reconcile below may run a full pull.
       reconcileIntervalMs: 600_000,
@@ -207,7 +354,17 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
   }, 30_000);
 
   it('connects: the host holds every replicated row with the same IDs', async () => {
-    await runOperation('attach', { projectId: seed.projectId });
+    pendingUsage(home(), seed.sessionId, 40);
+    const homeCursor = await changesCursor(home());
+    await expectHandoffShown(home(), ['attaching', 'frozen'], () =>
+      runOperation('attach', { projectId: seed.projectId }),
+    );
+    await expectOwnerChanged(host(), homeCursor);
+    expect(captured(host(), seed.sessionId)).toEqual({
+      revision: 2,
+      capture_state: 'complete',
+      input: 40,
+    });
 
     expect(bindingRow()).toEqual({ state: 'remote' });
     const homeKeys = rowKeys(home(), ATTACH_REPLICA_TABLES);
@@ -328,6 +485,8 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
       'epics',
       'epic_relations',
       'epic_time_segments',
+      'work_events',
+      'gate_events',
     ] as const) {
       expect({ table, rows: readProjectRows(homeDb, table, seed.projectId) }).toEqual({
         table,
@@ -386,6 +545,17 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
     await hostAccounting.requestFullSweep();
     expect(unsettled(sqlite).batches).toBe(1);
 
+    // A row behind the live cursor can only arrive with the full disconnect export.
+    replicaSeeder(sqlite).insert('work_events', {
+      id: 'late-history',
+      project_id: seed.projectId,
+      source_event_id: 'late-source',
+      recorded_at: '2000-01-01T00:00:00.000Z',
+      occurred_at: '2000-01-01T00:00:00.000Z',
+      fact: 'epic_updated',
+      epic_id: seed.rootEpicId,
+      root_epic_id: seed.rootEpicId,
+    });
     const tables = [...ATTACH_REPLICA_TABLES, ...DETACH_ONLY_TABLES];
     let atFinalPull: { keys: Record<string, string[]>; totals: TimeTotals } | null = null;
     const client = home().app.get(RemoteHostClient);
@@ -402,7 +572,19 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
         },
       );
 
-    const done = await runOperation('detach', { projectId: seed.projectId });
+    pendingUsage(host(), memberSession, 75);
+    const hostCursor = await changesCursor(host());
+    let done!: RemoteOperation;
+    await expectHandoffShown(host(), ['frozen'], async () => {
+      done = await runOperation('detach', { projectId: seed.projectId });
+    });
+    await expectOwnerChanged(home(), hostCursor);
+    expect((await api(host(), 'GET', `/api/projects/${seed.projectId}/changes`)).status).toBe(404);
+    expect(captured(home(), memberSession)).toEqual({
+      revision: 2,
+      capture_state: 'complete',
+      input: 75,
+    });
 
     expect(done.details.timeSettlement).toEqual<ProjectTimeSettlement>({
       outcome: 'forced',
@@ -415,6 +597,7 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
     expect(final).not.toBeNull();
     // Home's own session travelled out at connect and returns with the copy.
     expect(diffProjectRowKeys(rowKeys(home(), tables), final.keys)).toEqual([]);
+    expect(final.keys.work_events).toContain('late-history');
     expect(final.keys.sessions).toEqual([memberSession, leadSession, seed.sessionId].sort());
     expect(rowKeys(home(), DETACH_ONLY_TABLES)).toEqual({
       sessions: [memberSession, leadSession, seed.sessionId].sort(),
@@ -448,12 +631,43 @@ describe('connect, edit on the host, mirror, and disconnect', () => {
 
   it('a forced disconnect with the host stopped keeps the mirror and lists what may be lost', async () => {
     await waitForRemoteOnline(true);
+    const homeCursor = await changesCursor(home());
     await runOperation('attach', { projectId: seed.projectId });
+    await expectOwnerChanged(host(), homeCursor);
+    const hostCursor = await changesCursor(host());
+    for (const state of ['open', 'final_pending']) {
+      replicaSeeder(host().sqlite).insert('usage_runs', {
+        id: state,
+        session_id: state,
+        project_id: seed.projectId,
+        ordinal: 0,
+        kind: 'launch',
+        capture_state: state,
+        started_at: iso(-1000),
+        updated_at: iso(0),
+      });
+      replicaSeeder(host().sqlite).insert('usage_run_models', {
+        run_id: state,
+        observed_model: 'm',
+        model_evidence: 'request',
+        input: 90,
+      });
+    }
+    await home().app.get(RemoteLiveSyncService).pullNow(seed.projectId);
+    expect(captured(home(), 'open')).toMatchObject({ revision: 1, capture_state: 'open' });
     const mirrorKeys = rowKeys(home(), LIVE_REPLICA_TABLES);
     await host().close();
     await waitForRemoteOnline(false);
 
     const done = await runOperation('detach', { projectId: seed.projectId, force: true });
+    await expectOwnerChanged(home(), homeCursor);
+    await expectOwnerChanged(home(), hostCursor);
+    for (const state of ['open', 'final_pending']) {
+      expect(captured(home(), state)).toEqual({ revision: 2, capture_state: 'partial', input: 90 });
+      expect(
+        home().sqlite.prepare('SELECT limitations FROM usage_runs WHERE id=?').pluck().get(state),
+      ).toBe('["owner_lost"]');
+    }
 
     expect(Object.fromEntries(done.steps.map((step) => [step.id, step.state]))).toEqual({
       preflight: 'done',

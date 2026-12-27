@@ -42,7 +42,12 @@ export class OperatorTargetResolver {
     @Inject(STORAGE_SERVICE)
     private readonly storage: Pick<
       StorageService,
-      'getRemoteProjectBinding' | 'getProject' | 'isProjectAbandoned'
+      | 'getRemoteProjectBinding'
+      | 'listRemoteProjectBindings'
+      | 'listRemoteOperations'
+      | 'getProject'
+      | 'getEpic'
+      | 'isProjectAbandoned'
     >,
   ) {}
 
@@ -119,6 +124,42 @@ export class OperatorTargetResolver {
       throw new OperationError(400, 'TARGET_REQUIRED', OPERATOR_TARGET_RULES.project);
     }
     return { kind: 'home' };
+  }
+
+  /**
+   * Whether a call that runs at home names one of these VMs: by its ID, by an operation on it, by
+   * a project that has it, or by an epic of this project. A project operation reaches its VM only
+   * through its route, so a project that still runs at home is no reason there.
+   */
+  async namesVm(
+    { routing }: RoutingContract,
+    { params, query, body }: RoutingInput,
+    remoteIds: ReadonlySet<string>,
+  ): Promise<boolean> {
+    const ids = new Set(remoteIds);
+    const limit = Number.MAX_SAFE_INTEGER;
+    for (const remoteId of remoteIds)
+      for (const { id } of await this.storage.listRemoteOperations({ remoteId, limit }))
+        ids.add(id);
+    if (routing === 'home')
+      for (const { projectId, remoteId } of await this.storage.listRemoteProjectBindings())
+        if (remoteIds.has(remoteId)) ids.add(projectId);
+    if (routing === 'home')
+      for (const id of Object.values(params ?? {})) if (await this.hasEpicIn(id, ids)) return true;
+    const names = (value: unknown): boolean =>
+      typeof value === 'string'
+        ? ids.has(value)
+        : value !== null && typeof value === 'object' && Object.values(value).some(names);
+    return names([params, query, body]);
+  }
+
+  private async hasEpicIn(epicId: string, projectIds: ReadonlySet<string>): Promise<boolean> {
+    try {
+      return projectIds.has((await this.storage.getEpic(epicId)).projectId);
+    } catch (error) {
+      if (error instanceof NotFoundError) return false;
+      throw error;
+    }
   }
 
   /**

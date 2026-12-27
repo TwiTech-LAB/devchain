@@ -36,7 +36,10 @@ type AllowlistedEvent =
   | { name: 'session.stopped'; payload: SessionStoppedEventPayload }
   | {
       name: 'claude.hooks.ask_user_question.pending';
-      payload: ClaudeHooksAskUserQuestionPendingEventPayload;
+      payload: Pick<
+        ClaudeHooksAskUserQuestionPendingEventPayload,
+        'projectId' | 'agentId' | 'sessionId' | 'toolUseId' | 'createdAt'
+      > & { claudeSessionId?: string };
     }
   | { name: 'vault.request.pending'; payload: VaultRequestPendingEventPayload };
 
@@ -54,12 +57,14 @@ export class EventMapperService {
   mapToGenericAskUserQuestionNotice(
     sourceEventId: string,
     forwardingUserId: string,
+    createdAt = Date.now(),
   ): IngestPayload {
     return this.accountLevelNotice(
       sourceEventId,
       forwardingUserId,
       'claude.hooks.ask_user_question.pending',
       { accountLevel: true },
+      createdAt,
     );
   }
 
@@ -93,6 +98,7 @@ export class EventMapperService {
     forwardingUserId: string,
     sourceEventType: string,
     payload: Record<string, unknown>,
+    createdAt = Date.now(),
   ): IngestPayload {
     return {
       source: 'workflow',
@@ -101,7 +107,7 @@ export class EventMapperService {
       forwardingUserId,
       recipientMode: 'self',
       recipientHints: [],
-      occurredAt: new Date().toISOString(),
+      occurredAt: new Date(createdAt).toISOString(),
       payload,
       projectId: null,
       orgId: null,
@@ -123,7 +129,11 @@ export class EventMapperService {
       forwardingUserId,
       recipientMode: 'self',
       recipientHints: [],
-      occurredAt: new Date().toISOString(),
+      occurredAt: new Date(
+        event.name === 'claude.hooks.ask_user_question.pending'
+          ? event.payload.createdAt
+          : Date.now(),
+      ).toISOString(),
       payload: this.projectPayload(event, options),
       projectId,
       orgId: null,
@@ -149,7 +159,7 @@ export class EventMapperService {
         agentId: p.agentId,
         toolUseId: p.toolUseId,
         projectId: p.projectId,
-        claudeSessionId: p.claudeSessionId,
+        ...(p.claudeSessionId && { claudeSessionId: p.claudeSessionId }),
       };
     } else if (event.name === 'vault.request.pending') {
       // Identifiers only: the entry name and the agent's reason stay off the push pipeline.

@@ -7,6 +7,7 @@ export interface ActiveRemote {
   online: boolean;
   /** The remote answers but refuses this PC's API key. */
   apiKeyRejected?: boolean;
+  apiKeyUnreadable?: boolean;
   version: string | null;
   versionMatches: boolean;
 }

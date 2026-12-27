@@ -3,14 +3,12 @@ import { useMutation, useQueryClient, type InfiniteData } from '@tanstack/react-
 import type {
   ExternalCommentDeleteOutcome,
   ExternalEditSessionView,
-  ExternalSessionVerifyResult,
-  ExternalSessionWriteOutcome,
 } from '@/modules/external-integrations/models/external-edit-session.models';
 import type {
   ExternalTaskComment,
   ExternalTaskCommentPage,
 } from '@/modules/external-integrations/models/external-provider.models';
-import { canonicalizeRichDocument } from '@/modules/external-integrations/models/external-rich-document';
+import type { ExternalRichDocumentV1 } from '@/modules/external-integrations/models/external-rich-document';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import type { ExternalBoardProvider } from '@/ui/lib/external-board';
 import { externalMyWorkQueryKeys } from '@/ui/lib/external-my-work';
@@ -27,22 +25,39 @@ import {
   validIntegrationProjectId,
   type IntegrationPresentationScope,
 } from '@/ui/lib/integration-project-scope';
+import { findBaseline, readBaseline } from '@/ui/lib/rich/rich-edit-baseline';
+import {
+  divergedResolution,
+  draftRefusalMessage,
+  hasNewerDraft,
+  NEWER_DRAFT_MESSAGE,
+  resolveRichEditResult,
+  type RichEditPhase,
+  type RichEditResolution,
+} from '@/ui/lib/rich/rich-edit-outcome';
+import type { RichDraft } from '@/ui/lib/rich/tiptap-json';
 
-export type CommentEditStatus =
-  | 'idle'
-  | 'opening'
-  | 'editing'
-  | 'saving'
-  | 'saved'
-  | 'unknown'
-  | 'refresh_required'
-  | 'error';
+/** `refresh_required` and `error`: the edit session could not be opened. */
+export type CommentEditStatus = RichEditPhase | 'refresh_required' | 'error';
 
 export interface OwnedCommentEditState {
   status: CommentEditStatus;
+  /** The latest session view; kept after expiry so that the editor stays mounted. */
   session: ExternalEditSessionView | null;
-  error: string | null;
+  /** The remote content that the edit started from. The editor starts from it, not from the list. */
+  baseline: ExternalRichDocumentV1 | null;
+  /** The document of an unconfirmed save: the only one that a retry may send. */
+  submitted: ExternalRichDocumentV1 | null;
+  message: string | null;
 }
+
+const IDLE_EDIT_STATE: OwnedCommentEditState = {
+  status: 'idle',
+  session: null,
+  baseline: null,
+  submitted: null,
+  message: null,
+};
 
 export type CommentDeleteStatus =
   | 'idle'
@@ -82,19 +97,6 @@ function patchCommentInPages(
   return touched ? { ...data, pages } : data;
 }
 
-function editRejectionStatus(
-  reason: Extract<ExternalSessionWriteOutcome, { outcome: 'pre_dispatch_rejected' }>['reason'],
-): CommentEditStatus {
-  switch (reason) {
-    case 'session_not_found':
-    case 'session_expired':
-    case 'target_gone':
-      return 'refresh_required';
-    default:
-      return 'error';
-  }
-}
-
 function deleteRejectionStatus(
   reason: Extract<ExternalCommentDeleteOutcome, { outcome: 'rejected' }>['reason'],
 ): CommentDeleteStatus {
@@ -109,6 +111,10 @@ function deleteRejectionMessage(
   return reason === 'not_owned'
     ? 'Only comments you authored can be deleted.'
     : 'The comment could not be deleted.';
+}
+
+function richDocumentOf(comment: ExternalTaskComment | undefined): ExternalRichDocumentV1 | null {
+  return comment?.rich?.supported ? comment.rich.document : null;
 }
 
 /**
@@ -155,39 +161,46 @@ export function useOwnedCommentActions(
 
   // ---- Editing (one comment at a time) ----
   const [editTarget, setEditTarget] = useState<string | null>(null);
-  const [editState, setEditState] = useState<OwnedCommentEditState>({
-    status: 'idle',
-    session: null,
-    error: null,
-  });
-  const [editDraft, setEditDraft] = useState<{ document: unknown } | null>(null);
+  const [editState, setEditState] = useState<OwnedCommentEditState>(IDLE_EDIT_STATE);
+  const [editDraft, setEditDraft] = useState<RichDraft | null>(null);
+  const editDraftRef = useRef(editDraft);
+  editDraftRef.current = editDraft;
 
   const openEditSession = useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       scope,
-      commentId,
-      lookupToken,
+      comment,
     }: {
       scope: IntegrationPresentationScope;
-      commentId: string;
-      lookupToken: string | null;
+      comment: ExternalTaskComment;
     }) => {
-      return createCommentEditSession(
+      const session = await createCommentEditSession(
         apiFetch,
         scope.projectId,
         scope.provider,
         scope.taskId,
-        commentId,
-        lookupToken,
+        comment.remoteId,
+        comment.lookupToken,
       );
+      const baseline = await readBaseline(session, richDocumentOf(comment), async () => {
+        const queryKey = commentsKeyForScope(scope);
+        await queryClient.refetchQueries({ queryKey, exact: true }, { throwOnError: true });
+        return richDocumentOf(
+          queryClient
+            .getQueryData<InfiniteData<ExternalTaskCommentPage>>(queryKey)
+            ?.pages.flatMap((page) => page.comments)
+            .find(({ remoteId }) => remoteId === comment.remoteId),
+        );
+      });
+      return { session, baseline };
     },
     onMutate: (variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      setEditState({ status: 'opening', session: null, error: null });
+      setEditState({ ...IDLE_EDIT_STATE, status: 'opening' });
     },
-    onSuccess: (session, variables) => {
+    onSuccess: ({ session, baseline }, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      setEditState({ status: 'editing', session, error: null });
+      setEditState({ ...IDLE_EDIT_STATE, status: 'editing', session, baseline });
       setEditDraft(null);
     },
     onError: (error: Error, variables) => {
@@ -196,29 +209,46 @@ export function useOwnedCommentActions(
       // the page data is stale: the user must refresh; retry cannot fix it.
       const refreshRequired = /could not be found|not_owned|lookup/i.test(error.message);
       setEditState({
+        ...IDLE_EDIT_STATE,
         status: refreshRequired ? 'refresh_required' : 'error',
-        session: null,
-        error: error.message,
+        message: error.message,
       });
     },
   });
 
-  // A saved comment patches in place: only the matching remoteId changes and
-  // the loaded history position (cursor stack) is untouched.
-  const commitEditToCache = useCallback(
-    (scope: IntegrationPresentationScope, commentId: string, document: unknown) => {
-      if (!isCurrentScope(scope)) return;
+  const applyResolution = (
+    { scope, commentId }: { scope: IntegrationPresentationScope; commentId: string },
+    resolution: RichEditResolution,
+    session: ExternalEditSessionView | null,
+    submitted: ExternalRichDocumentV1 | null,
+  ) => {
+    const saved = resolution.phase === 'saved';
+    const keepEditing = saved && hasNewerDraft(editDraftRef.current, submitted);
+    if (saved && !keepEditing) {
+      setEditDraft(null);
+    }
+    setEditState((previous) => ({
+      status: keepEditing ? 'editing' : resolution.phase,
+      message: keepEditing ? NEWER_DRAFT_MESSAGE : resolution.message,
+      session: session ?? previous.session,
+      baseline: saved ? submitted : previous.baseline,
+      submitted: saved ? null : submitted,
+    }));
+    if (resolution.cache === 'patch' && submitted !== null) {
+      // Only the matching remoteId changes; the loaded history position
+      // (cursor stack) is untouched.
       queryClient.setQueryData<InfiniteData<ExternalTaskCommentPage>>(
         commentsKeyForScope(scope),
         (data) =>
           patchCommentInPages(data, commentId, (existing) => ({
             ...existing,
-            rich: { document: document as never, supported: true },
+            rich: { document: submitted, supported: true },
           })),
       );
-    },
-    [commentsKeyForScope, isCurrentScope, queryClient],
-  );
+    } else if (resolution.cache === 'refetch') {
+      void queryClient.invalidateQueries({ queryKey: commentsKeyForScope(scope), exact: true });
+    }
+  };
 
   const saveEdit = useMutation({
     mutationFn: ({
@@ -230,52 +260,30 @@ export function useOwnedCommentActions(
       scope: IntegrationPresentationScope;
       commentId: string;
       sessionId: string;
-      document: unknown;
+      document: ExternalRichDocumentV1;
       revision: number;
-    }) => {
-      const canonical = canonicalizeRichDocument(document);
-      if (canonical === null) {
-        throw new Error('The edited comment is outside the supported set.');
-      }
-      return saveSession(apiFetch, scope.projectId, sessionId, canonical, revision);
-    },
+    }) => saveSession(apiFetch, scope.projectId, sessionId, document, revision),
     onMutate: (variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      setEditState((previous) => ({ ...previous, status: 'saving', error: null }));
+      setEditState((previous) => ({ ...previous, status: 'saving', message: null }));
     },
-    onSuccess: (outcome: ExternalSessionWriteOutcome, variables) => {
+    onSuccess: (outcome, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      if (outcome.outcome === 'saved') {
-        setEditState((previous) => ({
-          ...previous,
-          status: 'saved',
-          session: outcome.session,
-          error: null,
-        }));
-        // Patch the saved canonical document into the loaded pages in place.
-        commitEditToCache(variables.scope, variables.commentId, variables.document);
-        return;
-      }
-      if (outcome.outcome === 'outcome_unknown' || outcome.outcome === 'saved_unverified') {
-        setEditState((previous) => ({
-          ...previous,
-          status: 'unknown',
-          session: outcome.session,
-          error: null,
-        }));
-        return;
-      }
-      const reason = outcome.reason;
-      setEditState((previous) => ({
-        ...previous,
-        status: editRejectionStatus(reason),
-        session: outcome.session,
-        error: null,
-      }));
+      applyResolution(
+        variables,
+        resolveRichEditResult('comment', outcome),
+        outcome.session,
+        outcome.outcome === 'pre_dispatch_rejected' ? editState.submitted : variables.document,
+      );
     },
     onError: (error: Error, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      setEditState((previous) => ({ ...previous, status: 'error', error: error.message }));
+      setEditState((previous) => ({
+        ...previous,
+        status: 'editing',
+        submitted: variables.document,
+        message: error.message,
+      }));
     },
   });
 
@@ -285,37 +293,40 @@ export function useOwnedCommentActions(
       sessionId,
     }: {
       scope: IntegrationPresentationScope;
+      commentId: string;
       sessionId: string;
     }) => {
       return verifySession(apiFetch, scope.projectId, sessionId);
     },
-    onSuccess: (result: ExternalSessionVerifyResult, variables) => {
+    onSuccess: (result, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      if (result.remoteState === 'new_payload') {
-        setEditState((previous) => ({
-          ...previous,
-          status: 'saved',
-          session: result.session,
-          error: null,
-        }));
-        return;
-      }
-      setEditState((previous) => ({
-        ...previous,
-        status: result.remoteState === 'gone' ? 'refresh_required' : 'unknown',
-        session: result.session,
-      }));
+      applyResolution(
+        variables,
+        resolveRichEditResult('comment', result),
+        result.session,
+        editState.submitted,
+      );
     },
     onError: (error: Error, variables) => {
       if (!isCurrentScope(variables.scope)) return;
-      setEditState((previous) => ({ ...previous, error: error.message }));
+      setEditState((previous) => ({ ...previous, message: error.message }));
     },
   });
+
+  const changeDraft = useCallback((next: RichDraft) => {
+    setEditDraft(next);
+    // A message about the previous content does not describe the new one.
+    setEditState((previous) =>
+      previous.status === 'saved' || (previous.status === 'editing' && previous.message !== null)
+        ? { ...previous, status: 'editing', message: null }
+        : previous,
+    );
+  }, []);
 
   const closeEdit = useCallback(() => {
     setEditTarget(null);
     setEditDraft(null);
-    setEditState({ status: 'idle', session: null, error: null });
+    setEditState(IDLE_EDIT_STATE);
   }, []);
 
   const startEdit = useCallback(
@@ -326,11 +337,7 @@ export function useOwnedCommentActions(
       }
       setEditTarget(comment.remoteId);
       setEditDraft(null);
-      openEditSession.mutate({
-        scope,
-        commentId: comment.remoteId,
-        lookupToken: comment.lookupToken,
-      });
+      openEditSession.mutate({ scope, comment });
     },
     [richEditEnabled, openEditSession],
   );
@@ -343,7 +350,7 @@ export function useOwnedCommentActions(
   useEffect(() => {
     setEditTarget(null);
     setEditDraft(null);
-    setEditState({ status: 'idle', session: null, error: null });
+    setEditState(IDLE_EDIT_STATE);
     setDeleteTarget(null);
     setDeleteStatus('idle');
     setDeleteError(null);
@@ -435,7 +442,7 @@ export function useOwnedCommentActions(
       target: editTarget,
       state: editState,
       draft: editDraft,
-      setDraft: setEditDraft,
+      setDraft: changeDraft,
       start: startEdit,
       close: closeEdit,
       submit: () => {
@@ -444,15 +451,33 @@ export function useOwnedCommentActions(
           scope === null ||
           editTarget === null ||
           editDraft === null ||
-          editState.session === null
+          editState.session === null ||
+          editState.status !== 'editing'
         ) {
+          return;
+        }
+        const { conversion } = editDraft;
+        if (!conversion.ok) {
+          setEditState((previous) => ({
+            ...previous,
+            message: draftRefusalMessage(conversion.refusal),
+          }));
+          return;
+        }
+        if (findBaseline(editState.session, [editState.baseline, editState.submitted]) === null) {
+          applyResolution(
+            { scope, commentId: editTarget },
+            divergedResolution('comment'),
+            null,
+            editState.submitted,
+          );
           return;
         }
         saveEdit.mutate({
           scope,
           commentId: editTarget,
           sessionId: editState.session.sessionId,
-          document: editDraft.document,
+          document: conversion.document,
           revision: editState.session.revision,
         });
       },
@@ -461,7 +486,7 @@ export function useOwnedCommentActions(
         if (
           scope === null ||
           editTarget === null ||
-          editDraft === null ||
+          editState.submitted === null ||
           editState.session === null ||
           editState.status !== 'unknown'
         ) {
@@ -471,14 +496,18 @@ export function useOwnedCommentActions(
           scope,
           commentId: editTarget,
           sessionId: editState.session.sessionId,
-          document: editDraft.document,
+          document: editState.submitted,
           revision: editState.session.revision,
         });
       },
       verify: () => {
         const scope = presentationScopeRef.current;
-        if (scope === null || editState.session === null) return;
-        verifyEdit.mutate({ scope, sessionId: editState.session.sessionId });
+        if (scope === null || editTarget === null || editState.session === null) return;
+        verifyEdit.mutate({
+          scope,
+          commentId: editTarget,
+          sessionId: editState.session.sessionId,
+        });
       },
       pending:
         (openEditSession.isPending &&
@@ -490,11 +519,6 @@ export function useOwnedCommentActions(
         (verifyEdit.isPending &&
           verifyEdit.variables !== undefined &&
           isCurrentScope(verifyEdit.variables.scope)),
-      commitEditToCache: (document: unknown) => {
-        const scope = presentationScopeRef.current;
-        if (scope === null || editTarget === null) return;
-        commitEditToCache(scope, editTarget, document);
-      },
     },
     delete: {
       target: deleteTarget,

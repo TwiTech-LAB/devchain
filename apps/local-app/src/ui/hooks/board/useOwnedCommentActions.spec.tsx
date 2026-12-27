@@ -1,10 +1,15 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useInfiniteQuery } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import type { ExternalTaskCommentPage } from '@/modules/external-integrations/models/external-provider.models';
 import type { ExternalEditSessionView } from '@/modules/external-integrations/models/external-edit-session.models';
 import { useOwnedCommentActions } from './useOwnedCommentActions';
 import * as richApi from '@/ui/lib/external-rich-edit';
+import { richDraftFromEditor } from '@/ui/lib/rich/tiptap-json';
+import {
+  richDocumentFingerprint,
+  type ExternalRichDocumentV1,
+} from '@/modules/external-integrations/models/external-rich-document';
 
 // Hook-level contract with the API boundary mocked: edit page-in-place
 // patching, delete page-one resets for known and unknown outcomes, lookup
@@ -33,10 +38,21 @@ const PROJECT_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_PROJECT_ID = '22222222-2222-4222-8222-222222222222';
 const EPOCH = 'connection-1:1';
 const OTHER_EPOCH = 'connection-2:7';
-const DOCUMENT = {
-  version: 1,
-  blocks: [{ type: 'paragraph', content: [{ type: 'text', text: 'edited', marks: [] }] }],
-};
+function draftOf(text: string) {
+  return richDraftFromEditor({
+    type: 'doc',
+    content: [{ type: 'paragraph', content: text === '' ? [] : [{ type: 'text', text }] }],
+  });
+}
+
+function documentOf(text: string): ExternalRichDocumentV1 {
+  return {
+    version: 1,
+    blocks: [{ type: 'paragraph', content: [{ type: 'text', text, marks: [] }] }],
+  };
+}
+
+const DOCUMENT = documentOf('old');
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -67,6 +83,8 @@ function comment(id: string, overrides: Record<string, unknown> = {}): Record<st
   };
 }
 
+const COMMENTS_KEY = ['external-my-work', 'clickup', EPOCH, 'task-comments', 'task-1'];
+
 const SESSION: ExternalEditSessionView = {
   sessionId: 'session-1',
   kind: 'comment_edit',
@@ -75,7 +93,7 @@ const SESSION: ExternalEditSessionView = {
   remoteCommentId: 'c1',
   state: 'editable',
   revision: 0,
-  baselineFingerprint: 'fp',
+  baselineFingerprint: richDocumentFingerprint(DOCUMENT),
   createdAt: '',
   lastActivityAt: '',
   idleExpiresAt: '',
@@ -167,7 +185,7 @@ describe('useOwnedCommentActions', () => {
     act(() => hook.result.current.edit.start(comment('c1') as never));
     await waitFor(() => expect(hook.result.current.edit.state.status).toBe('editing'));
 
-    act(() => hook.result.current.edit.setDraft({ document: DOCUMENT }));
+    act(() => hook.result.current.edit.setDraft(draftOf('edited')));
     act(() => hook.result.current.edit.submit());
     await waitFor(() => expect(hook.result.current.edit.state.status).toBe('saved'));
 
@@ -175,7 +193,7 @@ describe('useOwnedCommentActions', () => {
       expect.anything(),
       PROJECT_ID,
       'session-1',
-      expect.anything(),
+      documentOf('edited'),
       0,
     );
     // Commit patches the page in place; the comments query is never reset.
@@ -187,6 +205,89 @@ describe('useOwnedCommentActions', () => {
       pageParams: [null],
     }) as { pages: Array<{ comments: Array<{ remoteId: string }> }> };
     expect(patched.pages[0]!.comments.map((c) => c.remoteId)).toEqual(['c2', 'c1']);
+    expect(patched.pages[0]!.comments[1]).toMatchObject({
+      rich: { document: documentOf('edited'), supported: true },
+    });
+    expect(hook.result.current.edit.draft).toBeNull();
+  });
+
+  async function saveEdited(hook: ReturnType<typeof setup>['hook'], settled: string) {
+    act(() => hook.result.current.edit.start(comment('c1') as never));
+    await waitFor(() => expect(hook.result.current.edit.state.status).toBe('editing'));
+    act(() => hook.result.current.edit.setDraft(draftOf('edited')));
+    act(() => hook.result.current.edit.submit());
+    await waitFor(() => expect(hook.result.current.edit.state.status).toBe(settled));
+  }
+
+  it('an empty draft is refused with a message, stays, and sends nothing', async () => {
+    const { hook } = setup();
+    act(() => hook.result.current.edit.start(comment('c1') as never));
+    await waitFor(() => expect(hook.result.current.edit.state.status).toBe('editing'));
+    const empty = draftOf('');
+    act(() => hook.result.current.edit.setDraft(empty));
+    act(() => hook.result.current.edit.submit());
+
+    expect(hook.result.current.edit.state.message).toMatch(/empty/i);
+    expect(hook.result.current.edit.draft).toBe(empty);
+    expect(saveSession).not.toHaveBeenCalled();
+  });
+
+  it('a refused save shows a message, keeps the draft, and refreshes the list', async () => {
+    saveSession.mockResolvedValue({
+      outcome: 'pre_dispatch_rejected',
+      reason: 'diverged',
+      session: { ...SESSION, state: 'diverged' },
+    });
+    const { hook, client } = setup();
+    const invalidateSpy = jest.spyOn(client, 'invalidateQueries');
+    await saveEdited(hook, 'diverged');
+
+    expect(hook.result.current.edit.state.message).toMatch(/changed at the provider/i);
+    expect(hook.result.current.edit.draft).toEqual(draftOf('edited'));
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: COMMENTS_KEY, exact: true });
+  });
+
+  it('refused ClickUp formatting keeps the draft, and the corrected text saves in the session', async () => {
+    saveSession.mockResolvedValueOnce({
+      outcome: 'pre_dispatch_rejected',
+      reason: 'unsupported_content',
+      session: SESSION,
+    });
+    const { hook } = setup();
+    await saveEdited(hook, 'editing');
+    await waitFor(() =>
+      expect(hook.result.current.edit.state.message).toMatch(/only one paragraph/i),
+    );
+    expect(hook.result.current.edit.draft).toEqual(draftOf('edited'));
+
+    act(() => hook.result.current.edit.setDraft(draftOf('corrected')));
+    act(() => hook.result.current.edit.submit());
+    await waitFor(() => expect(hook.result.current.edit.state.status).toBe('saved'));
+    expect(saveSession.mock.calls.map((call) => call.slice(2))).toEqual([
+      ['session-1', documentOf('edited'), 0],
+      ['session-1', documentOf('corrected'), 0],
+    ]);
+  });
+
+  it('a saved_unverified comment never retries; Verify proves the save and refetches', async () => {
+    saveSession.mockResolvedValue({
+      outcome: 'saved_unverified',
+      session: { ...SESSION, state: 'saved_unverified' },
+    });
+    verifySession.mockResolvedValue({
+      session: { ...SESSION, revision: 1 },
+      remoteState: 'new_payload',
+      reason: null,
+    });
+    const { hook, client } = setup();
+    const invalidateSpy = jest.spyOn(client, 'invalidateQueries');
+    await saveEdited(hook, 'unverified');
+
+    act(() => hook.result.current.edit.retrySamePayload());
+    act(() => hook.result.current.edit.verify());
+    await waitFor(() => expect(hook.result.current.edit.state.status).toBe('saved'));
+    expect(saveSession).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: COMMENTS_KEY, exact: true });
   });
 
   it('a lookup miss maps to refresh_required, never a retry loop', async () => {
@@ -222,7 +323,9 @@ describe('useOwnedCommentActions', () => {
     expect(hook.result.current.edit.state).toEqual({
       status: 'idle',
       session: null,
-      error: null,
+      baseline: null,
+      submitted: null,
+      message: null,
     });
   });
 
@@ -233,7 +336,7 @@ describe('useOwnedCommentActions', () => {
 
     act(() => hook.result.current.edit.start(comment('c1') as never));
     await waitFor(() => expect(hook.result.current.edit.state.status).toBe('editing'));
-    act(() => hook.result.current.edit.setDraft({ document: DOCUMENT }));
+    act(() => hook.result.current.edit.setDraft(draftOf('edited')));
     act(() => hook.result.current.edit.submit());
     await waitFor(() => expect(hook.result.current.edit.state.status).toBe('saving'));
     setDataSpy.mockClear();
@@ -276,15 +379,124 @@ describe('useOwnedCommentActions', () => {
     const { hook } = setup();
     act(() => hook.result.current.edit.start(comment('c1') as never));
     await waitFor(() => expect(hook.result.current.edit.state.status).toBe('editing'));
-    act(() => hook.result.current.edit.setDraft({ document: DOCUMENT }));
+    act(() => hook.result.current.edit.setDraft(draftOf('edited')));
     act(() => hook.result.current.edit.submit());
     await waitFor(() => expect(hook.result.current.edit.state.status).toBe('unknown'));
 
+    act(() => hook.result.current.edit.setDraft(draftOf('typed later')));
     act(() => hook.result.current.edit.retrySamePayload());
     await waitFor(() => expect(saveSession).toHaveBeenCalledTimes(2));
+    expect(saveSession.mock.calls[1]![3]).toEqual(documentOf('edited'));
+    await waitFor(() => expect(hook.result.current.edit.state.status).toBe('unknown'));
 
     act(() => hook.result.current.edit.verify());
     await waitFor(() => expect(verifySession).toHaveBeenCalled());
+  });
+
+  describe('when the comment changed after the list loaded', () => {
+    const changed = documentOf('changed remotely');
+    const changedSession = {
+      ...SESSION,
+      baselineFingerprint: richDocumentFingerprint(changed),
+    };
+
+    /** The mounted list query answers each refetch with the next result. */
+    function setupWithList(read: jest.Mock) {
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+      });
+      client.setQueryData(COMMENTS_KEY, { pages: [page([comment('c1')])], pageParams: [null] });
+      const { result } = renderHook(
+        () => {
+          useInfiniteQuery({
+            queryKey: COMMENTS_KEY,
+            queryFn: read,
+            initialPageParam: null,
+            getNextPageParam: () => null,
+          });
+          return useOwnedCommentActions('clickup', EPOCH, 'task-1', {
+            projectId: PROJECT_ID,
+            richEditEnabled: true,
+            ownedDeleteEnabled: true,
+          });
+        },
+        {
+          wrapper: ({ children }: { children: ReactNode }) => (
+            <QueryClientProvider client={client}>{children}</QueryClientProvider>
+          ),
+        },
+      );
+      return result;
+    }
+    const listOf = (document: ExternalRichDocumentV1) =>
+      page([comment('c1', { rich: { document, supported: true } })]);
+
+    it('starts from a fresh read of the list', async () => {
+      createCommentEditSession.mockResolvedValue(changedSession);
+      const result = setupWithList(jest.fn().mockResolvedValue(listOf(changed)));
+      act(() => result.current.edit.start(comment('c1') as never));
+      await waitFor(() => expect(result.current.edit.state.status).toBe('editing'));
+      expect(result.current.edit.state.baseline).toEqual(changed);
+    });
+
+    it.each([
+      ['differs again', () => Promise.resolve(listOf(documentOf('newer')))],
+      ['no longer holds the comment', () => Promise.resolve(page([]))],
+      ['fails', () => Promise.reject(new Error('No answer'))],
+    ])('does not open the editor when the fresh list %s', async (_name, read) => {
+      createCommentEditSession.mockResolvedValue(changedSession);
+      const result = setupWithList(jest.fn().mockImplementation(read));
+      act(() => result.current.edit.start(comment('c1') as never));
+      await waitFor(() => expect(result.current.edit.state.status).toBe('error'));
+      expect(result.current.edit.state).toMatchObject({
+        session: null,
+        baseline: null,
+        message: expect.stringMatching(/\S/),
+      });
+    });
+
+    it('edits the current content when the user starts again after a divergence', async () => {
+      const read = jest.fn().mockReturnValueOnce(new Promise(() => undefined));
+      const result = setupWithList(read);
+      act(() => result.current.edit.start(comment('c1') as never));
+      await waitFor(() => expect(result.current.edit.state.status).toBe('editing'));
+      act(() => result.current.edit.setDraft(draftOf('edited')));
+      saveSession.mockResolvedValue({
+        outcome: 'pre_dispatch_rejected',
+        reason: 'diverged',
+        session: { ...SESSION, state: 'diverged' },
+      });
+      act(() => result.current.edit.submit());
+      await waitFor(() => expect(result.current.edit.state.status).toBe('diverged'));
+      expect(result.current.edit.draft).toEqual(draftOf('edited'));
+
+      // The refresh of the list still runs, so the row shows the old content.
+      createCommentEditSession.mockResolvedValue(changedSession);
+      read.mockResolvedValue(listOf(changed));
+      act(() => result.current.edit.close());
+      act(() => result.current.edit.start(comment('c1') as never));
+      await waitFor(() => expect(result.current.edit.state.status).toBe('editing'));
+      expect(result.current.edit.state.baseline).toEqual(changed);
+    });
+
+    it('refuses Save when the session holds another baseline than the edit', async () => {
+      const result = setupWithList(jest.fn().mockResolvedValue(listOf(changed)));
+      act(() => result.current.edit.start(comment('c1') as never));
+      await waitFor(() => expect(result.current.edit.state.status).toBe('editing'));
+      act(() => result.current.edit.setDraft(draftOf('edited')));
+      saveSession.mockResolvedValue({
+        outcome: 'pre_dispatch_rejected',
+        reason: 'operation_busy',
+        session: changedSession,
+      });
+      act(() => result.current.edit.submit());
+      await waitFor(() => expect(result.current.edit.state.message).toMatch(/in progress/i));
+
+      act(() => result.current.edit.submit());
+      await waitFor(() => expect(result.current.edit.state.status).toBe('diverged'));
+      expect(saveSession).toHaveBeenCalledTimes(1);
+      expect(result.current.edit.draft).toEqual(draftOf('edited'));
+    });
   });
 
   it('a known delete resets the comments query to page one', async () => {

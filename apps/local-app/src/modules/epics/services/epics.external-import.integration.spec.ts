@@ -1,3 +1,8 @@
+import { Logger } from '@nestjs/common';
+import { sql } from 'drizzle-orm';
+import { epicTimeTeamBatches, workEvents } from '../../storage/db/schema';
+import { writeSettingValue } from '../../settings/local/project-settings-slices';
+import { createTrackInput } from '../../../../test/factories/track';
 import {
   createTestDatabase,
   observeIndependentWriteOnEpicInsert,
@@ -24,6 +29,7 @@ describe('EpicsService external task import', () => {
   let sqlite: Database.Database;
   let storage: LocalStorageService;
   let service: EpicsService;
+  let events: EventsService;
   let hintListener: jest.Mock;
   let emitted: jest.SpiedFunction<EventsService['emitCommitted']>;
   let secretDirectory: string;
@@ -46,7 +52,7 @@ describe('EpicsService external task import', () => {
     const emitter = new EventEmitter2();
     hintListener = jest.fn();
     emitter.on('epic.time.scope.invalidated', hintListener);
-    const events = new EventsService(emitter, {
+    events = new EventsService(emitter, {
       announceCommitted: jest.fn(),
     } as unknown as EventLogService);
     const prepareCommitted = events.prepareCommitted.bind(events);
@@ -170,6 +176,366 @@ describe('EpicsService external task import', () => {
     expect(row).toBeDefined();
     return JSON.parse(row!.payload_json) as Record<string, unknown>;
   }
+
+  // Only the real SQLite transaction exercises history rollback and pre-cascade snapshots.
+  describe('committed work history', () => {
+    function history() {
+      return drizzle(sqlite)
+        .select()
+        .from(workEvents)
+        .orderBy(sql`rowid`)
+        .all();
+    }
+
+    async function agents() {
+      const provider = await storage.createProvider({ name: 'Test provider' });
+      const profile = await storage.createAgentProfile({
+        projectId,
+        name: 'Worker',
+        familySlug: 'builder',
+      });
+      const config = await storage.createProfileProviderConfig({
+        profileId: profile.id,
+        providerId: provider.id,
+        name: 'Default',
+        options: null,
+        env: null,
+        model: 'configured',
+      });
+      const common = { projectId, profileId: profile.id, providerConfigId: config.id };
+      const first = await storage.createAgent({
+        ...common,
+        name: 'Acting agent',
+        modelOverride: 'override',
+      });
+      const second = await storage.createAgent({ ...common, name: 'New owner' });
+      return { first, second };
+    }
+
+    it.each(['resolved-session', undefined])(
+      'retains the actor and assignment snapshots after deletion with session %s',
+      async (sessionId) => {
+        const { first, second } = await agents();
+        const context = { actor: { type: 'agent' as const, id: first.id }, sessionId };
+        const next = (await storage.listStatuses(projectId)).items[1];
+        writeSettingValue(sqlite, 'registryTemplates', {
+          [projectId]: {
+            templateSlug: 'delivery',
+            installedVersion: '1.2.3',
+            registryUrl: 'private',
+          },
+        });
+        const root = await service.createEpicForProject(
+          projectId,
+          { title: 'Private root', statusId, agentId: first.id, kind: 'phase' },
+          context,
+        );
+        const child = await service.createEpicForProject(
+          projectId,
+          { title: 'Private child', parentId: root.id, statusId },
+          context,
+        );
+        await service.updateEpic(
+          root.id,
+          { statusId: next.id, agentId: second.id },
+          root.version,
+          context,
+        );
+        await service.deleteEpic(root.id, context);
+        await storage.deleteAgent(first.id, { presets: 'keep' });
+        const rows = history();
+        expect(rows).toMatchObject([
+          {
+            fact: 'epic_created',
+            epicId: root.id,
+            parentEpicId: null,
+            toStatusId: statusId,
+            toStatusLabel: statusName,
+            toAgentId: first.id,
+            toAgentModel: 'override',
+            detailJson: JSON.stringify({ templateSlug: 'delivery', templateVersion: '1.2.3' }),
+          },
+          { fact: 'epic_created', epicId: child.id, parentEpicId: root.id, detailJson: null },
+          {
+            fact: 'epic_updated',
+            epicId: root.id,
+            fromStatusId: statusId,
+            fromStatusLabel: statusName,
+            toStatusId: next.id,
+            toStatusLabel: next.label,
+            fromAgentId: first.id,
+            fromAgentName: first.name,
+            fromAgentRole: 'builder',
+            fromAgentModel: 'override',
+            fromAgentProvider: 'Test provider',
+            toAgentId: second.id,
+            toAgentName: second.name,
+            toAgentRole: 'builder',
+            toAgentProvider: 'Test provider',
+            toAgentModel: 'configured',
+          },
+          { fact: 'epic_deleted', epicId: child.id, parentEpicId: root.id },
+          {
+            fact: 'epic_deleted',
+            epicId: root.id,
+            fromStatusLabel: next.label,
+            fromAgentId: second.id,
+            toAgentId: null,
+            toStatusId: null,
+          },
+        ]);
+        for (const row of rows)
+          expect(row).toMatchObject({
+            projectId,
+            rootEpicId: root.id,
+            rootKind: 'phase',
+            trackId: null,
+            actorType: 'agent',
+            actorAgentId: first.id,
+            actorSessionId: sessionId ?? null,
+            actorRunId: null,
+            actorName: first.name,
+            actorRole: 'builder',
+            actorModel: 'override',
+            actorProvider: 'Test provider',
+          });
+        expect(
+          sqlite
+            .prepare(
+              "SELECT name FROM pragma_table_info('work_events') WHERE name LIKE '%title%' OR name LIKE '%description%' OR name LIKE '%comment%' OR name LIKE '%prompt%'",
+            )
+            .all(),
+        ).toEqual([]);
+        expect(JSON.stringify(rows)).not.toContain('Private');
+      },
+    );
+
+    it('skips text, tag and repeated assignment edits, and retains unchanged state on kind changes', async () => {
+      const { first } = await agents();
+      let epic = await service.createEpicForProject(projectId, {
+        title: 'Initial',
+        agentId: first.id,
+        statusId,
+      });
+      for (const edit of [
+        { title: 'Edited' },
+        { description: 'Edited' },
+        { tags: ['edited'] },
+        { agentId: first.id },
+      ]) {
+        epic = await service.updateEpic(epic.id, edit, epic.version);
+      }
+      await service.updateEpic(epic.id, { kind: 'general', agentId: first.id }, epic.version, {
+        actor: { type: 'guest', id: 'guest' },
+      });
+      expect(history()).toMatchObject([
+        { fact: 'epic_created', actorType: null, actorAgentId: null },
+        {
+          fact: 'epic_updated',
+          rootKind: 'general',
+          fromStatusId: statusId,
+          toStatusId: statusId,
+          fromAgentId: first.id,
+          toAgentId: first.id,
+          actorType: 'guest',
+          actorAgentId: null,
+          actorRole: null,
+        },
+      ]);
+    });
+
+    it('keeps the original source and settled time when a remediation tree is removed', async () => {
+      const original = await service.createEpicForProject(projectId, {
+        title: 'Original',
+        kind: 'general',
+      });
+      const root = await service.createEpicForProject(projectId, {
+        title: 'Fix',
+        kind: 'remediation',
+        relation: { relation: 'related', relatedEpicId: original.id },
+      });
+      const child = await service.createEpicForProject(projectId, {
+        title: 'Child',
+        parentId: root.id,
+      });
+      const now = new Date().toISOString();
+      drizzle(sqlite)
+        .insert(epicTimeTeamBatches)
+        .values({
+          id: 'pending',
+          projectId,
+          teamIdSnapshot: 'team',
+          teamNameSnapshot: 'Team',
+          leadAgentIdSnapshot: 'lead',
+          leadAgentNameSnapshot: 'Lead',
+          startedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+      const insert = sqlite.prepare(`INSERT INTO epic_time_segments
+        (id, project_id, epic_id, session_id_snapshot, agent_id_snapshot, agent_name_snapshot,
+        started_at, last_activity_at, closed_at, duration_ms, created_at, updated_at, team_batch_id)
+        VALUES (?, ?, ?, 'session', 'agent', 'name', ?, ?, ?, ?, ?, ?, ?)`);
+      for (const [id, closed, duration] of [
+        ['one', now, 10],
+        ['two', now, 12],
+        ['open', null, 100],
+        ['team', now, 200],
+      ])
+        insert.run(
+          id,
+          projectId,
+          child.id,
+          now,
+          now,
+          closed,
+          duration,
+          now,
+          now,
+          id === 'team' ? 'pending' : null,
+        );
+      await service.deleteEpic(root.id);
+      const rows = history().filter((row) => row.rootEpicId === root.id);
+      expect(rows.map((row) => row.remediatesEpicId)).toEqual(Array(4).fill(original.id));
+      expect(rows[2]).toMatchObject({
+        fact: 'epic_deleted',
+        epicId: child.id,
+        detailJson: JSON.stringify({
+          settledTimeMs: 22,
+          runs: [{ runId: null, day: now.slice(0, 10), ms: 22 }],
+        }),
+      });
+      await expect(
+        service.createEpicForProject(projectId, { title: 'Invalid', kind: 'remediation' }),
+      ).rejects.toBeInstanceOf(ValidationError);
+      expect(history()).toHaveLength(5);
+    });
+
+    it('matches each committed event once across transfers and both import paths', async () => {
+      const root = await service.createEpicForProject(projectId, { title: 'Root' });
+      const unparented = await service.createEpicForProject(projectId, { title: 'Child' });
+      const child = await service.updateEpic(
+        unparented.id,
+        { parentId: root.id },
+        unparented.version,
+      );
+      const track = await storage.createTrack(createTrackInput(projectId));
+      await service.transferEpicGroup({
+        parentId: root.id,
+        targetTrackId: track.id,
+        updates: [root, child].map(({ id, version }) => ({ id, version, agentId: null })),
+      });
+      await service.deleteEpic(root.id);
+      const linked = await service.createEpicWithExternalTaskLink(importInput());
+      const connection = await connectClickUp(projectId, 'test-token');
+      await storage.runInSyncTransaction(() => markLinkProjectsSeeded(sqlite, [projectId]));
+      const { epic, externalTaskLink } = importInput();
+      const hosted = await storage.importHostedExternalTask(
+        {
+          idempotencyKey: 'hosted',
+          epic,
+          link: {
+            ...externalTaskLink,
+            remoteTaskId: 'hosted',
+            connectionId: connection.id,
+            connectionGeneration: connection.generation,
+          },
+        },
+        (created) =>
+          events.prepareCommitted('epic.created', {
+            epicId: created.id,
+            projectId,
+            title: created.title,
+            statusId: created.statusId,
+          }),
+      );
+      const rows = history();
+      expect(rows.filter((row) => row.fact === 'epic_updated')).toEqual(
+        expect.arrayContaining(
+          [root, child].map((item) =>
+            expect.objectContaining({ epicId: item.id, trackId: track.id }),
+          ),
+        ),
+      );
+      expect(rows.slice(-2)).toMatchObject([
+        { fact: 'epic_created', epicId: linked.epic.id },
+        { fact: 'epic_created', epicId: hosted.epicId },
+      ]);
+      expect(rows[2]).toMatchObject({
+        fact: 'epic_updated',
+        epicId: child.id,
+        rootEpicId: root.id,
+        parentEpicId: root.id,
+      });
+      expect(rows).toHaveLength(9);
+      expect(rows.map(({ sourceEventId, occurredAt }) => ({ sourceEventId, occurredAt }))).toEqual(
+        sqlite
+          .prepare(
+            "SELECT id AS sourceEventId, published_at AS occurredAt FROM events WHERE name IN ('epic.created','epic.updated','epic.deleted') ORDER BY rowid",
+          )
+          .all(),
+      );
+    });
+
+    it.each(['create', 'update', 'delete'])(
+      'rolls back %s and its event if the history insert fails',
+      async (operation) => {
+        const epic = await service.createEpicForProject(projectId, { title: 'Original' });
+        const before = history();
+        const eventIds = () => sqlite.prepare('SELECT id FROM events').all();
+        const ids = eventIds();
+        sqlite.exec(
+          "CREATE TRIGGER reject_history BEFORE INSERT ON work_events BEGIN SELECT RAISE(ABORT, 'history rejected'); END",
+        );
+        const write =
+          operation === 'create'
+            ? service.createEpicForProject(projectId, { title: 'Rejected' })
+            : operation === 'update'
+              ? service.updateEpic(epic.id, { kind: 'phase' }, epic.version)
+              : service.deleteEpic(epic.id);
+        await expect(write).rejects.toThrow('history rejected');
+        expect((await storage.listProjectEpics(projectId, { type: 'all' })).items).toEqual([epic]);
+        expect(eventIds()).toEqual(ids);
+        expect(history()).toEqual(before);
+      },
+    );
+
+    it('logs only the event identity and preserves the fact when agent enrichment fails', async () => {
+      const { first } = await agents();
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const prepare = sqlite.prepare.bind(sqlite);
+      jest.spyOn(sqlite, 'prepare').mockImplementation((query) => {
+        if (query.includes('profile.family_slug AS role'))
+          throw new Error('sensitive lookup details');
+        return prepare(query);
+      });
+      const epic = await service.createEpicForProject(
+        projectId,
+        { title: 'Sensitive title', agentId: first.id, statusId },
+        { actor: { type: 'agent', id: first.id }, sessionId: 'session' },
+      );
+      const rows = history();
+      expect(rows).toMatchObject([
+        {
+          epicId: epic.id,
+          actorSessionId: 'session',
+          actorAgentId: first.id,
+          toAgentId: first.id,
+          toStatusLabel: statusName,
+          actorName: null,
+          actorRole: null,
+          actorModel: null,
+          actorProvider: null,
+          toAgentName: null,
+          toAgentModel: null,
+        },
+      ]);
+      expect(warn.mock.calls).toEqual([
+        [{ eventId: rows[0].sourceEventId, eventName: 'epic.created' }],
+      ]);
+    });
+  });
 
   describe('transactional epic.created status snapshot', () => {
     it('persists statusName through createEpic', async () => {

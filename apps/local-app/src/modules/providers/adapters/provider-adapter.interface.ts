@@ -25,14 +25,6 @@ export interface RuntimePromptBehavior {
 
 export interface TerminalOutputBehavior {
   /**
-   * When true, the adapter emits raw VT-style output: bare LF means
-   * cursor-down-only, cursor positioning is done explicitly via CSI sequences,
-   * and the terminal pipeline must NOT add CR before LF. When undefined or
-   * false, the pipeline normalizes bare LFs to CRLF on the server side
-   * (required because xterm.js runs with convertEol:false for Claude's sake).
-   */
-  rawLineEndings?: boolean;
-  /**
    * When true, the provider runs as a full-screen TUI that legitimately uses the
    * terminal alternate screen. The terminal pipeline then KEEPS alt-screen on
    * (tmux `alternate-screen on`) and does NOT strip the `?1049/?1047/?47` DECSET
@@ -70,6 +62,7 @@ export interface BuildLaunchArgsInput {
   projectId?: string;
   /** Set on every managed launch in a fork-created track, independently of copying. */
   trackCheckoutPath?: string;
+  questionPluginDir?: string;
   profileOptionArgs: string[];
   /**
    * Pre-rendered initial prompt, supplied ONLY for adapters that declare an
@@ -93,6 +86,8 @@ export interface BuildLaunchArgsInput {
 }
 
 export interface BuildLaunchArgsResult {
+  /** Applied by the launch shell only if the pane has no existing value. */
+  defaultOpencodeConfig?: string;
   argv: string[];
   /** When set, replaces the launch env. Leave undefined to keep the input env. */
   env?: Record<string, string>;
@@ -153,6 +148,7 @@ export interface ProviderAdapter {
    * the launch.
    */
   readonly requiresCliVersion?: true;
+  supportsQuestionPlugin?(cliVersion: string): boolean;
   /** Rejects an unsupported version without building launch arguments or writing settings. */
   assertSupportedCliVersion?(cliVersion: string, binPath: string): void;
   /**

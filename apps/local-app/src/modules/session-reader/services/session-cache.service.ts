@@ -87,7 +87,6 @@ export function getTranscriptCacheConfig(): TranscriptCacheConfig {
 
 export interface CachedChunks {
   chunks: UnifiedChunk[];
-  sourceVersion: number;
 }
 
 export interface CachedTranscriptDto {
@@ -105,6 +104,12 @@ export interface CompositeWeights {
 
 export interface SessionCacheEntry {
   sourceIdentity: string;
+  /**
+   * Unique per parsed entry. Chunks and DTOs are derived after awaits, so they are admitted and
+   * served only for the generation that produced them: neither the source revision (two DB
+   * sessions can share one) nor the session ID (rebinds keep it) identifies a parse.
+   */
+  generation: number;
   session: UnifiedSession;
   lastOffset: number;
   lastSize: number;
@@ -164,6 +169,8 @@ export type SourceChangeKind =
 
 export interface GetOrParseResult {
   session: UnifiedSession;
+  /** See {@link SessionCacheEntry.generation}. */
+  generation: number;
   cacheHit: boolean;
   sourceChangeKind: SourceChangeKind;
   lastOffset: number;
@@ -234,6 +241,7 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
   private readonly cache = new Map<string, SessionCacheEntry>();
   private readonly parseFlights = new Map<string, ParseFlight>();
   private flightGeneration = 0;
+  private entryGeneration = 0;
   private hits = 0;
   private misses = 0;
   private chunksHits = 0;
@@ -756,7 +764,7 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
             ? mergeMetrics(
                 cached.session.metrics,
                 acceptedResult.metrics,
-                deriveMergeInputsFromMessages(cached.session.metrics, mergedMessages),
+                deriveMergeInputsFromMessages(cached.session.metrics, mergedMessages, newMessages),
               )
             : cached.session.metrics;
 
@@ -817,6 +825,7 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
     const sourceWeightBytes = this.estimateSourceWeight(ref, session, freshness.size);
     const entry: SessionCacheEntry = {
       sourceIdentity,
+      generation: ++this.entryGeneration,
       session,
       lastOffset,
       lastSize: freshness.size,
@@ -880,9 +889,9 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
     };
   }
 
-  getChunks(sessionId: string, sourceVersion: number): UnifiedChunk[] | undefined {
-    const entry = this.cache.get(sessionId);
-    if (!entry?.chunks || entry.chunks.sourceVersion !== sourceVersion) {
+  getChunks(sessionId: string, generation: number): UnifiedChunk[] | undefined {
+    const entry = this.entryFor(sessionId, generation);
+    if (!entry?.chunks) {
       this.chunksMisses += 1;
       return undefined;
     }
@@ -891,13 +900,13 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
     return entry.chunks.chunks;
   }
 
-  setChunks(sessionId: string, sourceVersion: number, chunks: UnifiedChunk[]): void {
-    const entry = this.cache.get(sessionId);
-    if (!entry || entry.sourceVersion !== sourceVersion) return;
+  setChunks(sessionId: string, generation: number, chunks: UnifiedChunk[]): void {
+    const entry = this.entryFor(sessionId, generation);
+    if (!entry) return;
     if (!this.fitsAlone(entry, { chunks: entry.sourceWeightBytes })) return;
 
     this.budgetUsedBytes -= entry.weights.chunks;
-    entry.chunks = { chunks, sourceVersion };
+    entry.chunks = { chunks };
     entry.weights.chunks = entry.sourceWeightBytes;
     this.budgetUsedBytes += entry.weights.chunks;
     this.touchLru(sessionId, entry, Date.now());
@@ -906,10 +915,11 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
 
   getDto(
     sessionId: string,
+    generation: number,
     maxToolResultLength: number,
     enrichmentFingerprint: string,
   ): CachedTranscriptDto | undefined {
-    const entry = this.cache.get(sessionId);
+    const entry = this.entryFor(sessionId, generation);
     const dto = entry?.dto;
     if (
       !entry ||
@@ -925,8 +935,8 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
     return dto;
   }
 
-  setDto(sessionId: string, dto: CachedTranscriptDto): void {
-    const entry = this.cache.get(sessionId);
+  setDto(sessionId: string, generation: number, dto: CachedTranscriptDto): void {
+    const entry = this.entryFor(sessionId, generation);
     if (!entry) return;
     if (!this.fitsAlone(entry, { dto: dto.responseBytes })) return;
 
@@ -936,6 +946,11 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
     this.budgetUsedBytes += entry.weights.dto;
     this.touchLru(sessionId, entry, Date.now());
     this.enforceBudget();
+  }
+
+  private entryFor(sessionId: string, generation: number): SessionCacheEntry | undefined {
+    const entry = this.cache.get(sessionId);
+    return entry?.generation === generation ? entry : undefined;
   }
 
   invalidateDto(sessionId: string): void {
@@ -1013,6 +1028,7 @@ export class SessionCacheService implements OnModuleDestroy, OnModuleInit {
   ): GetOrParseResult {
     return {
       session,
+      generation: entry.generation,
       cacheHit,
       sourceChangeKind,
       lastOffset: entry.lastOffset,

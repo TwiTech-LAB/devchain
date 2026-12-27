@@ -46,9 +46,16 @@ class CommandError extends Error {
   }
 }
 
+function failureReason(error) {
+  if (typeof error.code === "string") return error.code;
+  if (error.killed) return "timed out";
+  if (typeof error.code === "number") return `exit code ${error.code}`;
+  return `signal ${error.signal}`;
+}
+
 /**
- * Runs a command without a shell. Arguments never carry credentials, so the
- * error keeps the tail of stderr for diagnosis.
+ * Runs a command without a shell. Arguments and stderr can hold a registry URL
+ * with credentials, and users of the VM can read the error text.
  */
 function run(command, args, { timeoutMs = 60_000, env } = {}) {
   return new Promise((resolve, reject) => {
@@ -62,11 +69,13 @@ function run(command, args, { timeoutMs = 60_000, env } = {}) {
       },
       (error, stdout, stderr) => {
         if (error) {
-          const tail = String(stderr || error.message)
+          // `error.message` repeats the whole command line, so it is never used.
+          const tail = String(stderr)
+            .replace(/(https?:\/\/)[^/\s@]+@/g, "$1")
             .trim()
             .split("\n")
             .slice(-5)
-            .join(" | ");
+            .join(" | ") || failureReason(error);
           reject(new CommandError(`${command} ${args[0] ?? ""}`.trim(), tail));
           return;
         }

@@ -20,7 +20,10 @@ import { certificateFingerprint } from '../../../../common/tls/certificate';
 import { fixtureTls, otherTls } from '../../../../common/test/tls-fixture';
 import type { Project } from '../../models/domain.models';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { REMOTE_REGISTRATIONS_CHANGED_EVENT } from '../../remote-registration-events';
+import {
+  OPERATOR_DIRECTORY_CHANGED_EVENT,
+  REMOTE_REGISTRATIONS_CHANGED_EVENT,
+} from '../../remote-registration-events';
 
 describe('RemoteStorageDelegate (integration)', () => {
   let sqlite: Database.Database;
@@ -254,7 +257,15 @@ describe('RemoteStorageDelegate (integration)', () => {
       expect(JSON.stringify(result)).not.toContain(row.credential_ciphertext);
       expect(JSON.stringify(result)).not.toContain('credential');
     }
+    await keys.savePending(remote.id, 'dck_pending');
+    expect(JSON.stringify(sqlite.prepare('SELECT value FROM settings').all())).not.toContain(
+      'dck_pending',
+    );
+    await keys.save(remote.id, 'dck_ignored', true);
+    expect(await new RemoteApiKeyService(service).getPending(remote.id)).toBe('dck_pending');
+    await expect(keys.savePending('missing', 'dck_pending')).rejects.toThrow(NotFoundError);
     await keys.save(remote.id, 'dck_replacement');
+    expect(await keys.getPending(remote.id)).toBeNull();
     expect(await keys.headers(remote.id)).toEqual({ authorization: 'Bearer dck_replacement' });
     await expect(keys.get('missing')).rejects.toThrow(NotFoundError);
     await expect(keys.save('missing', 'secret')).rejects.toThrow(NotFoundError);
@@ -310,6 +321,24 @@ describe('RemoteStorageDelegate (integration)', () => {
   });
 
   describe('updateRemoteName', () => {
+    it('announces a new name after the commit, and no name that is the same or refused', async () => {
+      const add = (name: string) =>
+        service.createRemote({ name, baseUrl: 'https://' + name + '.example', kind: 'address' });
+      const { id } = await add('first');
+      await add('taken');
+      const announced: unknown[] = [];
+      events.on(OPERATOR_DIRECTORY_CHANGED_EVENT, () => {
+        const names = service.listRemoteRegistrationIdentities();
+        announced.push(names.find((remote) => remote.id === id)?.name);
+      });
+
+      await service.updateRemoteName(id, 'second');
+      expect(announced).toEqual(['second']);
+      await service.updateRemoteName(id, 'second');
+      await expect(service.updateRemoteName(id, 'taken')).rejects.toThrow(ConflictError);
+      expect(announced).toEqual(['second']);
+    });
+
     it('renames a remote', async () => {
       const remote = await service.createRemote({
         name: 'home-nas',

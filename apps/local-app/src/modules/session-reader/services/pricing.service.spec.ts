@@ -7,6 +7,11 @@ describe('PricingService', () => {
     service = new PricingService();
   });
 
+  it('serves the snapshot date, which is no model', () => {
+    expect(service.getSnapshotDate()).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(service.hasPricing('_meta')).toBe(false);
+  });
+
   describe('getPricing', () => {
     it('should return null for unknown model', () => {
       expect(service.getPricing('nonexistent-model-xyz')).toBeNull();

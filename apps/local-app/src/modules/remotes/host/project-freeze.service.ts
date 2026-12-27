@@ -1,6 +1,11 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { ProjectFrozenError } from '../../../common/errors/error-types';
 import { createLogger } from '../../../common/logging/logger';
+import {
+  PROJECT_THAWED_SIGNAL,
+  type ProjectThawedSignal,
+} from '../../events/signals/project-thawed-signal';
 import {
   STORAGE_SERVICE,
   type FrozenProject,
@@ -20,6 +25,7 @@ export class ProjectFreezeService {
   constructor(
     @Inject(STORAGE_SERVICE) private readonly storage: ProjectHostStorage,
     private readonly gate: ProjectWriteGate,
+    @Optional() private readonly events?: EventEmitter2,
   ) {}
 
   isFrozen(projectId: string): boolean {
@@ -54,9 +60,12 @@ export class ProjectFreezeService {
     return current;
   }
 
+  /** Resolves after the listeners have recovered the sessions the freeze held back. */
   async thaw(projectId: string): Promise<void> {
     await this.storage.setProjectFrozen(projectId, null);
     logger.info({ projectId }, 'Project thawed');
+    const signal: ProjectThawedSignal = { projectId };
+    await this.events?.emitAsync(PROJECT_THAWED_SIGNAL, signal);
   }
 
   /** Drops the in-memory flag of a project whose row no longer exists. */

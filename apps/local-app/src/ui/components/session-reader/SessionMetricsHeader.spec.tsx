@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { SessionMetricsHeader } from './SessionMetricsHeader';
 import type { UnifiedMetrics } from '@/modules/session-reader/dtos/unified-session.types';
 
@@ -25,6 +25,22 @@ function makeMetrics(overrides: Partial<UnifiedMetrics> = {}): UnifiedMetrics {
     ...overrides,
   };
 }
+
+const CHILDREN = {
+  count: 2,
+  state: 'complete' as const,
+  limitations: [],
+  models: [
+    {
+      model: 'claude-haiku-4-5',
+      input: 400,
+      output: 100,
+      cacheRead: 0,
+      cacheWrite: 0,
+      costUsd: 0.01,
+    },
+  ],
+};
 
 describe('SessionMetricsHeader', () => {
   it('shows +N models badge when multiple models used', () => {
@@ -314,5 +330,81 @@ describe('SessionMetricsHeader', () => {
     // 100k / 1M = 10%
     expect(progressBar).toHaveAttribute('aria-label', 'Context window 10% used');
     expect(progressBar).toHaveAttribute('aria-valuenow', '10');
+  });
+
+  describe('native sub-agents', () => {
+    it('shows composed totals with the sub-agent hint and parent-only model and context', () => {
+      render(
+        <SessionMetricsHeader
+          metrics={makeMetrics({ totalTokens: 14_000, costUsd: 0.25, nativeChildren: CHILDREN })}
+        />,
+      );
+      expect(screen.getByTestId('metrics-total-tokens')).toHaveTextContent('14k');
+      expect(screen.getByTestId('metrics-cost')).toHaveTextContent('$0.25');
+      expect(screen.getByTestId('native-children-hint')).toHaveTextContent('incl. 2 sub-agents');
+      expect(screen.queryByTestId('native-children-partial')).not.toBeInTheDocument();
+      expect(screen.getByTestId('metrics-model')).toHaveTextContent('claude-sonnet-4-6');
+      expect(screen.queryByTestId('model-count-badge')).not.toBeInTheDocument();
+      expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50');
+    });
+
+    it('shows a partial label whose tooltip lists the gap sentences', async () => {
+      render(
+        <SessionMetricsHeader
+          metrics={makeMetrics({
+            nativeChildren: {
+              ...CHILDREN,
+              count: 1,
+              state: 'partial',
+              limitations: ['child_unreadable', 'child_unlocated'],
+            },
+          })}
+        />,
+      );
+      expect(screen.getByTestId('native-children-hint')).toHaveTextContent('incl. 1 sub-agent');
+      fireEvent.focus(screen.getByTestId('native-children-partial'));
+      await waitFor(() =>
+        expect(
+          screen.getAllByText(
+            'A sub-agent transcript could not be read; its usage is not included.',
+          ).length,
+        ).toBeGreaterThan(0),
+      );
+      expect(
+        screen.getAllByText(
+          'A sub-agent transcript was not found, or more than one matched; its usage is not included.',
+        ).length,
+      ).toBeGreaterThan(0);
+    });
+
+    it('shows only the partial label when no child was located', () => {
+      render(
+        <SessionMetricsHeader
+          metrics={makeMetrics({
+            nativeChildren: {
+              count: 0,
+              state: 'partial',
+              limitations: ['child_unlocated'],
+              models: [],
+            },
+          })}
+        />,
+      );
+      expect(screen.getByTestId('native-children-hint')).toHaveTextContent(/^partial$/);
+    });
+
+    it('renders as before without children', () => {
+      const { container } = render(<SessionMetricsHeader metrics={makeMetrics()} />);
+      expect(screen.queryByTestId('native-children-hint')).not.toBeInTheDocument();
+      const bar = container.querySelector('[data-testid="session-metrics-header"] > div')!;
+      expect(bar.textContent).toBe(
+        'claude-sonnet-4-6In: 5.0kCR: 1.2kCW: 800Out: 3.0k10k·$0.15Visible: 40k / 100k (40%)·2m 30s·24 msgs',
+      );
+    });
+
+    it('displays the main-thread message count when present', () => {
+      render(<SessionMetricsHeader metrics={makeMetrics({ mainThreadMessageCount: 20 })} />);
+      expect(screen.getByTestId('metrics-messages')).toHaveTextContent('20 msgs');
+    });
   });
 });

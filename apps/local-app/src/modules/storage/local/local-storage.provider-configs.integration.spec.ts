@@ -1,7 +1,8 @@
 import { createTestDatabase } from '../../../common/test/test-database.helper';
 import { LocalStorageService } from './local-storage.service';
-import { NotFoundError, ValidationError } from '../../../common/errors/error-types';
-import type { CreateProfileProviderConfig } from '../models/domain.models';
+import { ConflictError, NotFoundError, ValidationError } from '../../../common/errors/error-types';
+import type { CreateAgent, CreateProfileProviderConfig } from '../models/domain.models';
+import { createTrackInput } from '../../../../test/factories/track';
 
 // SQLite exercises position allocation, JSON round trips and query filters together.
 describe('LocalStorageService - ProfileProviderConfigs', () => {
@@ -222,5 +223,158 @@ describe('LocalStorageService - provider config updates', () => {
     await expect(
       storage.updateProfileProviderConfig('missing', { options: 'changed' }),
     ).rejects.toThrow(NotFoundError);
+  });
+});
+
+// The refusal reads the config, its agents and their tracks in the transaction of the write.
+describe('LocalStorageService - provider change of a config', () => {
+  let database: ReturnType<typeof createTestDatabase>;
+  let storage: LocalStorageService;
+  let projectId: string;
+  let codexId: string;
+  let config: CreateProfileProviderConfig;
+
+  beforeEach(async () => {
+    database = createTestDatabase();
+    storage = new LocalStorageService(database.db);
+    const project = await storage.createProject({
+      name: 'Project',
+      rootPath: '/tmp/provider-change',
+      description: null,
+      isTemplate: false,
+    });
+    projectId = project.id;
+    const claude = await storage.createProvider({ name: 'claude' });
+    codexId = (await storage.createProvider({ name: 'codex' })).id;
+    const profile = await storage.createAgentProfile({ projectId, name: 'Coder' });
+    config = {
+      profileId: profile.id,
+      providerId: claude.id,
+      name: 'Default',
+      options: '--secret-option',
+      env: { API_KEY: 'secret-value' },
+    };
+  });
+
+  afterEach(() => database.sqlite.close());
+
+  const createAgent = (configId: string, agent: Partial<CreateAgent> = {}) =>
+    storage.createAgent({
+      name: 'Agent',
+      projectId,
+      profileId: config.profileId,
+      providerConfigId: configId,
+      ...agent,
+    });
+  const rows = () => ({
+    configs: database.sqlite.prepare('SELECT * FROM profile_provider_configs ORDER BY id').all(),
+    agents: database.sqlite.prepare('SELECT * FROM agents ORDER BY id').all(),
+  });
+
+  async function expectRefused(change: Promise<unknown>, before: unknown) {
+    const error = await change.then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    expect(error).toBeInstanceOf(ConflictError);
+    expect(rows()).toEqual(before);
+    const { message, details } = error as ConflictError;
+    expect(JSON.stringify([message, details])).not.toMatch(/secret/);
+    return { message, details };
+  }
+
+  it.each([
+    { stored: { model: 'claude-opus' }, request: {}, fields: ['model'] },
+    { stored: { effort: 'high' }, request: {}, fields: ['effort'] },
+    { stored: { model: 'claude-opus', effort: 'high' }, request: {}, fields: ['model', 'effort'] },
+    {
+      stored: { model: 'claude-opus', effort: 'high' },
+      request: { model: 'gpt-5', name: 'Renamed' },
+      fields: ['effort'],
+    },
+  ])('refuses $request while the config keeps $stored', async ({ stored, request, fields }) => {
+    const { id } = await storage.createProfileProviderConfig({ ...config, ...stored });
+
+    const { message, details } = await expectRefused(
+      storage.updateProfileProviderConfig(id, { providerId: codexId, ...request }),
+      rows(),
+    );
+    expect(message).toContain(`Set ${fields.join(' and ')} in this request`);
+    expect(details).toEqual({
+      code: 'PROVIDER_CHANGE_KEEPS_MODEL',
+      configId: id,
+      fields,
+      agents: [],
+    });
+  });
+
+  it('refuses while an agent of any track has an override, also a disabled one', async () => {
+    const { id } = await storage.createProfileProviderConfig(config);
+    const other = await storage.createProfileProviderConfig({ ...config, name: 'Other' });
+    const track = await storage.createTrack(
+      createTrackInput(projectId, 'feature', { name: 'Feature' }),
+    );
+    const main = await createAgent(id, { modelOverride: 'claude-opus' });
+    const copy = await createAgent(id, { trackId: track.id, effortOverride: 'high' });
+    const disabled = await createAgent(id, { name: 'Off', modelOverride: 'claude-haiku' });
+    database.sqlite.prepare('UPDATE agents SET disabled = 1 WHERE id = ?').run(disabled.id);
+    await createAgent(id, { name: 'Clean' });
+    await createAgent(other.id, { name: 'Elsewhere', modelOverride: 'claude-opus' });
+
+    const { message, details } = await expectRefused(
+      storage.updateProfileProviderConfig(id, { providerId: codexId, model: null, effort: null }),
+      rows(),
+    );
+    expect(message).toContain('Agent, Agent (track Feature), Off.');
+    expect(message).not.toMatch(/Clean|Elsewhere|Set model/);
+    expect(details).toMatchObject({
+      fields: [],
+      agents: [
+        { id: main.id, name: 'Agent', trackId: null },
+        { id: copy.id, name: 'Agent', trackId: track.id },
+        { id: disabled.id, name: 'Off', trackId: null },
+      ],
+    });
+  });
+
+  it.each([
+    { stored: {}, request: {} },
+    {
+      stored: { model: 'claude-opus', effort: 'high' },
+      request: { model: 'gpt-5', effort: null },
+    },
+  ])('moves a config with $stored for the request $request', async ({ stored, request }) => {
+    const { id } = await storage.createProfileProviderConfig({ ...config, ...stored });
+    await createAgent(id);
+
+    await expect(
+      storage.updateProfileProviderConfig(id, { providerId: codexId, ...request }),
+    ).resolves.toMatchObject({ providerId: codexId, model: null, effort: null, ...request });
+  });
+
+  it('keeps an omitted model and the overrides when the provider does not change', async () => {
+    const { id } = await storage.createProfileProviderConfig({ ...config, model: 'claude-opus' });
+    const agent = await createAgent(id, { modelOverride: 'claude-haiku' });
+
+    await storage.updateProfileProviderConfig(id, { name: 'Renamed' });
+    await expect(
+      storage.updateProfileProviderConfig(id, { providerId: config.providerId, effort: 'high' }),
+    ).resolves.toMatchObject({ name: 'Renamed', model: 'claude-opus', effort: 'high' });
+    await expect(storage.getAgent(agent.id)).resolves.toEqual(agent);
+  });
+
+  it('sees an override that was queued before the provider change', async () => {
+    const { id } = await storage.createProfileProviderConfig(config);
+    const agent = await createAgent(id);
+
+    const [override, change] = await Promise.allSettled([
+      storage.updateAgent(agent.id, { modelOverride: 'claude-opus' }),
+      storage.updateProfileProviderConfig(id, { providerId: codexId }),
+    ]);
+    expect(override.status).toBe('fulfilled');
+    expect(change).toMatchObject({ status: 'rejected', reason: { statusCode: 409 } });
+    await expect(storage.getProfileProviderConfig(id)).resolves.toMatchObject({
+      providerId: config.providerId,
+    });
   });
 });

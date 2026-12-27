@@ -213,7 +213,7 @@ describe('BoardPage relation count batch read', () => {
         'd',
       ]);
       act(() => {
-        queryClient.setQueryData(counts, { a: { s1: 7 } });
+        queryClient.setQueryData(counts, { a: { counts: { s1: 7 }, archivedCount: 0 } });
       });
       expect(await screen.findByTitle('Sub-epics')).toHaveTextContent('7');
       expect(titles()).toEqual(['Epic a']);
@@ -278,8 +278,10 @@ describe('BoardPage relation count batch read', () => {
       const items = ids
         .filter((id) => id !== 'd' && !(state.clear && id === 'b' && !parentIds))
         .map((epicId) => {
-          if (parentIds)
-            return { parentId: epicId, counts: state.clear && epicId === 'b' ? {} : { s1: 7 } };
+          if (parentIds) {
+            const counts = state.clear && epicId === 'b' ? {} : { s1: 7 };
+            return { parentId: epicId, counts, archivedCount: 0 };
+          }
           if (url.includes('/relations/'))
             return { epicId, related: 2, blocks: 0, blockedBy: 0, total: 2 };
           if (url.includes('/time-summary/')) return { epicId, totalMinutes: 45 };

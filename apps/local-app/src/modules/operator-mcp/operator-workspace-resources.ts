@@ -1,5 +1,10 @@
+import type { OperatorRequestCaller } from '../../common/http/operator-request';
 import { certificateFingerprint } from '../../common/tls/certificate';
-import { ROUTED_BINDING_STATES, type OperatorScopedContext } from '@devchain/shared';
+import {
+  OPERATOR_CONTROL_SCOPE,
+  ROUTED_BINDING_STATES,
+  type OperatorScopedContext,
+} from '@devchain/shared';
 import { Inject, Injectable } from '@nestjs/common';
 import { DB_CONNECTION } from '../storage/db/db.provider';
 import { eq } from 'drizzle-orm';
@@ -15,12 +20,50 @@ export interface OperatorProjectOwner {
   workspaceId: string;
 }
 
+/** What the newest settings of Home allow, and DevChain Cloud has not accepted yet. */
+export interface OperatorHeldAccess {
+  /** New VMs, and VMs with another certificate. */
+  remoteIds: ReadonlySet<string>;
+  /** Code reading was turned on. */
+  code: boolean;
+}
+
+/** The same for an app. Only apps have the limits of workspaces. */
+export interface OperatorHeldReach extends OperatorHeldAccess {
+  /** Each new or moved project, with its accepted workspaces. An empty list: a new project. */
+  projects: ReadonlyMap<string, readonly string[]>;
+}
+
 export interface OperatorWorkspaceAuthority {
   context: OperatorScopedContext;
+  /** Only the authenticated Home proxy supplies this, never a direct VM call. */
+  viaHome?: true;
   // Only authenticated Home routing or a verified fallback assignment supplies the VM map.
   owner:
-    | { kind: 'home' }
+    | { kind: 'home'; held?: OperatorHeldReach }
     | { kind: 'vm'; remoteId: string; peerId: string; projects: readonly OperatorProjectOwner[] };
+}
+
+export function appOperator(
+  authority: OperatorWorkspaceAuthority,
+  current = () => authority,
+): OperatorRequestCaller {
+  return {
+    kind: 'oauth',
+    connectionId: authority.context.connectionTag,
+    access: () => {
+      const live = current();
+      if (live.context.permission !== OPERATOR_CONTROL_SCOPE) return 'read';
+      if (!authority.context.routineAnswers || !live.context.routineAnswers) return 'full';
+      if (live.owner.kind === 'home') return 'routine';
+      return authority.viaHome && live.viaHome ? 'forwarded' : 'full';
+    },
+  };
+}
+
+// A narrowed answer grant does not change ownership of reads or stored result pages.
+function identity({ routineAnswers: _right, ...fields }: OperatorScopedContext) {
+  return fields;
 }
 
 export function denyWorkspace(): never {
@@ -37,7 +80,9 @@ export function requireSameOperatorCaller(
   current: OperatorWorkspaceAuthority,
 ): void {
   if (
-    !isDeepStrictEqual(original.context, current.context, { skipPrototype: true }) ||
+    !isDeepStrictEqual(identity(original.context), identity(current.context), {
+      skipPrototype: true,
+    }) ||
     original.owner.kind !== current.owner.kind ||
     (original.owner.kind === 'vm' &&
       (current.owner.kind !== 'vm' ||
@@ -45,6 +90,17 @@ export function requireSameOperatorCaller(
         original.owner.peerId !== current.owner.peerId))
   )
     denyWorkspace();
+}
+
+/** An app keeps a moved project only if it had each workspace of this project. */
+function isHeld({ context, owner }: OperatorWorkspaceAuthority, projectId: string): boolean {
+  const accepted = owner.kind === 'home' && owner.held?.projects.get(projectId);
+  if (!accepted) return false;
+  const { effective } = context.policy;
+  return (
+    !accepted.length ||
+    (effective.kind === 'selected' && !accepted.every((id) => effective.workspaceIds.includes(id)))
+  );
 }
 
 export function resourceId(value: unknown): string {
@@ -81,7 +137,8 @@ export class OperatorWorkspaceReader {
   constructor(@Inject(DB_CONNECTION) private readonly db: BetterSQLite3Database) {}
 
   remoteOwner(authority: OperatorWorkspaceAuthority, remoteId: string) {
-    if (authority.owner.kind !== 'home') denyWorkspace();
+    const { owner } = authority;
+    if (owner.kind !== 'home' || owner.held?.remoteIds.has(remoteId)) denyWorkspace();
     const { remotes, projects, remoteProjectBindings: bindings } = schema;
     const remote = this.db
       .select({ certificate: remotes.tlsCertificate })
@@ -99,6 +156,7 @@ export class OperatorWorkspaceReader {
       .filter(
         (row) =>
           ROUTED_BINDING_STATES.has(row.state) &&
+          !isHeld(authority, row.projectId) &&
           (selection.kind === 'entire' || selection.workspaceIds.includes(row.workspaceId)),
       )
       .map(({ projectId, workspaceId }) => ({ projectId, workspaceId }));
@@ -131,8 +189,9 @@ export class OperatorWorkspaceResources {
 
   constructor(
     private readonly db: BetterSQLite3Database,
-    { context, owner }: OperatorWorkspaceAuthority,
+    authority: OperatorWorkspaceAuthority,
   ) {
+    const { context, owner } = authority;
     const selection = context.policy.effective;
     this.entire = selection.kind === 'entire';
     const allowed = selection.kind === 'selected' ? new Set(selection.workspaceIds) : null;
@@ -148,7 +207,8 @@ export class OperatorWorkspaceResources {
       }
       for (const row of rows) {
         if (row.state && ROUTED_BINDING_STATES.has(row.state)) this.remote.add(row.projectId);
-        if (this.workspaces.has(row.workspaceId)) this.projects.set(row.projectId, row.workspaceId);
+        if (this.workspaces.has(row.workspaceId) && !isHeld(authority, row.projectId))
+          this.projects.set(row.projectId, row.workspaceId);
       }
     } else {
       resourceId(owner.remoteId);

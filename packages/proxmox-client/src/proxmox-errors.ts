@@ -15,6 +15,11 @@ export type ProxmoxErrorCode =
  * A Proxmox interaction failed. Messages are constructed to be operator-safe:
  * they never contain the API token, the Authorization header, or raw remote
  * bodies — only the method, path, and a safe status/cause summary.
+ *
+ * `details.refused` is true only if Proxmox surely did not accept the request:
+ * no connection was made, or its API refused it before it started a task. A
+ * timeout, a lost connection, a gateway status and any other 500 leave the
+ * outcome open.
  */
 export class ProxmoxRemoteError extends DomainError {
   static readonly TLS_ERROR_CODES = new Set([
@@ -41,15 +46,20 @@ export class ProxmoxRemoteError extends DomainError {
   /**
    * Maps a node transport error to a safe Proxmox error. Node error messages
    * can carry hostnames and TLS reasons but never our Authorization header;
-   * only the stable error code is surfaced.
+   * only the stable error code is surfaced. `connected` tells whether TLS was
+   * up, so that the request can have reached Proxmox.
    */
   static fromTransportError(
     err: Error & { code?: string },
     method: string,
     path: string,
+    connected = true,
   ): ProxmoxRemoteError {
+    const details = connected ? undefined : { refused: true };
     if (
       err.code === "ECONNREFUSED" ||
+      err.code === "EHOSTUNREACH" ||
+      err.code === "ENETUNREACH" ||
       err.code === "ENOTFOUND" ||
       err.code === "EAI_AGAIN"
     ) {
@@ -57,6 +67,7 @@ export class ProxmoxRemoteError extends DomainError {
         "proxmox_transport",
         `Proxmox host could not be reached for ${method} ${path} (${err.code})`,
         502,
+        details,
       );
     }
 
@@ -65,6 +76,7 @@ export class ProxmoxRemoteError extends DomainError {
         "proxmox_tls",
         `Proxmox TLS verification failed for ${method} ${path} (${err.code})`,
         502,
+        details,
       );
     }
 

@@ -16,6 +16,7 @@ import {
   ClaimRemoteSchema,
   DetachProjectSchema,
   DisconnectAllSchema,
+  CancelRemoteOperationSchema,
   RetryRemoteOperationSchema,
   ListRemoteOperationsQuerySchema,
   RemoteOperationIdSchema,
@@ -238,7 +239,8 @@ export class RemoteOperationsController {
       'Inspect the operation with remotes.get-operation before retrying. A retry can resume a reset, destroy, forced disconnect, or file overwrite. If the operation asks for credentials again, a person must supply them in the DevChain UI. Poll remotes.get-operation with the returned operation ID.',
     body: RetryRemoteOperationSchema.nullable(),
     secrets: {
-      request: [...sshCredentialRequestPaths, 'ssh.keyName', 'providerAuth'],
+      // `saveAsNewLogins` can store the login of another person, so a person must read the warning.
+      request: [...sshCredentialRequestPaths, 'ssh.keyName', 'providerAuth', 'vm.saveAsNewLogins'],
       response: remoteOperationSecretPaths,
     },
   })
@@ -259,15 +261,23 @@ export class RemoteOperationsController {
     summary: 'Cancel and roll back a running or failed remote operation by ID.',
     effect: 'destructive',
     routing: 'home',
+    description:
+      'If Cancel of a failed host installation asks for SSH credentials, a person must supply them in the DevChain UI.',
+    body: CancelRemoteOperationSchema.nullable(),
     secrets: {
+      request: [...sshCredentialRequestPaths, 'ssh.keyName'],
       // Cancelling an already-failed operation can surface the original rollback error at the root.
       response: [...remoteOperationSecretPaths, 'details.error.message', 'message'],
     },
   })
   @HttpCode(200)
-  cancel(@Param('operationId') operationId: string): Promise<RemoteOperation> {
+  cancel(
+    @Param('operationId') operationId: string,
+    @Body() body?: unknown,
+  ): Promise<RemoteOperation> {
     const id = RemoteOperationIdSchema.parse(operationId);
+    const { ssh } = CancelRemoteOperationSchema.parse(body ?? {});
     logger.info({ operationId: id }, 'POST /api/remotes/operations/:id/cancel');
-    return this.operations.cancel(id);
+    return this.operations.cancel(id, ssh);
   }
 }

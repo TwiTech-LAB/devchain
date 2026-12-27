@@ -24,8 +24,19 @@ export interface PairedDevice {
   verifiedAt?: string;
   addedAt: string;
   enrollment?: 'signed' | 'unsigned';
+  /** A newer record of the same app exists. */
+  olderEntry?: boolean;
   workspaceIds: string[];
   workspaceAccessExplicit: boolean;
+}
+
+/** A phone that the user un-paired. It has no access until a new scan. */
+export interface UnpairedDevice {
+  kid: string;
+  name?: string;
+  at: string;
+  /** At Home: the VMs on which the user un-paired it too. */
+  vms?: Array<{ remoteId: string; confirmed: boolean }>;
 }
 
 export interface PairedDeviceWorkspace {
@@ -36,6 +47,7 @@ export interface PairedDeviceWorkspace {
 
 export interface UsePairedDevices {
   devices: PairedDevice[];
+  unpairedDevices: UnpairedDevice[];
   workspaces: PairedDeviceWorkspace[];
   loading: boolean;
   error: string | null;
@@ -43,15 +55,30 @@ export interface UsePairedDevices {
   /** Fetch the safety number for one device on demand (computed by the backend per call). */
   fetchSafetyNumber: (kid: string) => Promise<string>;
   verifyDevice: (kid: string) => Promise<void>;
-  /** Un-pair (remove) a device, then refresh the list. */
-  unpairDevice: (kid: string) => Promise<void>;
+  /** Un-pair a device until a new scan, at Home also on these VMs, then refresh the lists. */
+  unpairDevice: (kid: string, remoteIds?: string[]) => Promise<void>;
   updateLocalAlias: (kid: string, localAlias: string | null) => Promise<void>;
   updateWorkspaceAccess: (kid: string, workspaceIds: string[]) => Promise<void>;
   setHelperApproval: (kid: string, canApproveHelpers: boolean) => Promise<void>;
 }
 
+/** How often the page looks whether a VM confirmed an un-pair. */
+const UNPAIRED_POLL_MS = 5_000;
+
+/** This list is only additional information, so its failure must not hide the paired devices. */
+async function fetchUnpairedDevices(backend: BackendId): Promise<UnpairedDevice[] | null> {
+  try {
+    const response = await apiFetch('/api/e2ee/devices/unpaired', undefined, { backend });
+    const rows: unknown = response.ok ? await response.json() : null;
+    return Array.isArray(rows) ? (rows as UnpairedDevice[]) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDevices {
   const [devices, setDevices] = useState<PairedDevice[]>([]);
+  const [unpairedDevices, setUnpairedDevices] = useState<UnpairedDevice[]>([]);
   const [workspaces, setWorkspaces] = useState<PairedDeviceWorkspace[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -60,9 +87,10 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
     setLoading(true);
     setError(null);
     try {
-      const [devicesResponse, workspacesResponse] = await Promise.all([
+      const [devicesResponse, workspacesResponse, unpairedRows] = await Promise.all([
         apiFetch('/api/e2ee/devices', undefined, { backend }),
         apiFetch('/api/workspaces', undefined, { backend }),
+        fetchUnpairedDevices(backend),
       ]);
       if (!devicesResponse.ok) throw new Error(`devices:${devicesResponse.status}`);
       if (!workspacesResponse.ok) throw new Error(`workspaces:${workspacesResponse.status}`);
@@ -93,6 +121,7 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
               explicit: false,
             }));
       setWorkspaces(normalizedWorkspaces);
+      setUnpairedDevices(unpairedRows ?? []);
       setDevices(
         normalizedDevices.map((device, index) => ({
           ...device,
@@ -110,6 +139,21 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  const waitsForVm = unpairedDevices.some(({ vms }) => vms?.some(({ confirmed }) => !confirmed));
+  useEffect(() => {
+    if (!waitsForVm) return;
+    let isPresent = true;
+    const timer = setInterval(() => {
+      void fetchUnpairedDevices(backend).then((rows) => {
+        if (rows && isPresent) setUnpairedDevices(rows);
+      });
+    }, UNPAIRED_POLL_MS);
+    return () => {
+      isPresent = false;
+      clearInterval(timer);
+    };
+  }, [backend, waitsForVm]);
 
   const fetchSafetyNumber = useCallback(
     async (kid: string): Promise<string> => {
@@ -143,11 +187,13 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
   );
 
   const unpairDevice = useCallback(
-    async (kid: string): Promise<void> => {
+    async (kid: string, remoteIds?: string[]): Promise<void> => {
       const res = await apiFetch(
-        `/api/e2ee/devices/${encodeURIComponent(kid)}`,
+        `/api/e2ee/devices/${encodeURIComponent(kid)}/unpair`,
         {
-          method: 'DELETE',
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(remoteIds?.length ? { remoteIds } : {}),
         },
         { backend },
       );
@@ -243,6 +289,7 @@ export function usePairedDevices(backend: BackendId = HOME_BACKEND): UsePairedDe
 
   return {
     devices,
+    unpairedDevices,
     workspaces,
     loading,
     error,

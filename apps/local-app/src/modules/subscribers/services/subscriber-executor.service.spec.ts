@@ -177,7 +177,14 @@ describe('SubscriberExecutorService', () => {
       get: jest.fn().mockReturnValue(mockTeamsService),
     };
 
-    hooks = new HooksService({} as never, {} as never, {} as never, {} as never, {} as never);
+    hooks = new HooksService(
+      {} as never,
+      {} as never,
+      { clearBySession: jest.fn() } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
 
     // Mock getEventMetadata to return null by default (no eventId)
     jest.spyOn(eventsService, 'getEventMetadata').mockReturnValue(null);

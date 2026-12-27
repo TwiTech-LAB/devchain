@@ -17,7 +17,12 @@ import {
 } from '../../sessions/services/active-session-lookup.service';
 import { TerminalKeyInputFacade } from '../../terminal/services/terminal-key-input/terminal-key-input.facade';
 import { DEFAULT_PROJECT_WORKSPACE_ID } from '../../storage/db/schema';
-import { AppError, ValidationError, NotFoundError } from '../../../common/errors/error-types';
+import {
+  AppError,
+  ForbiddenError,
+  ValidationError,
+  NotFoundError,
+} from '../../../common/errors/error-types';
 import { type RpcCryptoContext } from './tunnel-rpc-crypto.service';
 import { toJsonRpcError } from './jsonrpc-error.util';
 import { toEpicDto, toStatusDto, toStatusMap } from './epic-dto.util';
@@ -40,6 +45,9 @@ import { ProjectWriteGate } from '../../storage/write-gate/project-write-gate';
 import { CloudSessionManagerService } from '../../cloud/services/cloud-session-manager.service';
 import { E2eeDeviceStoreService } from '../../e2ee/services/e2ee-device-store.service';
 import { E2eePairingService } from '../../e2ee/services/e2ee-pairing.service';
+import { E2eeVmLinksStore, type NamedVmKeys } from '../../e2ee/services/e2ee-vm-links.store';
+import { getEnvConfig } from '../../../common/config/env.config';
+import { isClaimedHost } from '../../remotes/host-api-key';
 import {
   REALTIME_BROADCASTER,
   type RealtimeBroadcaster,
@@ -123,6 +131,7 @@ export class TunnelHandlerService {
     private readonly requireSignedEnrollment: boolean = false,
     @Optional() private readonly mobileVault?: MobileVaultRpcService,
     private readonly mobileTracks?: MobileTrackRpcService,
+    private readonly vmLinks?: E2eeVmLinksStore,
   ) {
     this.handlers = {
       'board.listWorkspaces': (_p, _cryptoCtx, authorization) => this.listWorkspaces(authorization),
@@ -174,17 +183,24 @@ export class TunnelHandlerService {
       'chat.getOperationStatus': (p) => this.mobileChat.getOperationStatus(p),
       'chat.getAgentStatus': (p) => this.mobileChat.getAgentStatus(p),
       'chat.listPendingAskQuestions': (p, ctx) => this.mobileChat.listPendingAskQuestions(p, ctx),
-      'chat.replyToAskQuestion': (p, ctx) =>
-        this.mobileChat.replyToAskQuestion(p, ctx, () =>
-          this.authorizeQuestionWrite('chat.replyToAskQuestion', p, ctx),
+      'chat.replyToAskQuestion': (p, ctx, auth) =>
+        this.mobileChat.replyToAskQuestion(
+          p,
+          ctx,
+          this.questionWrite(p, ctx, auth, 'chat.replyToAskQuestion'),
         ),
       'chat.listLiveQuestions': (p) => this.mobileChat.listLiveQuestions(p),
       'chat.getLiveQuestion': (p) => this.mobileChat.getLiveQuestion(p),
-      'chat.markQuestionRead': (p, ctx) =>
-        this.mobileChat.markQuestionRead(p, () =>
-          this.authorizeQuestionWrite('chat.markQuestionRead', p, ctx),
+      'chat.markQuestionRead': (p, ctx, auth) =>
+        this.mobileChat.markQuestionRead(
+          p,
+          this.questionWrite(p, ctx, auth, 'chat.markQuestionRead'),
         ),
-      'chat.applyQuestionAction': (p) => this.mobileChat.applyQuestionAction(p),
+      'chat.applyQuestionAction': (p, ctx, auth) =>
+        this.mobileChat.applyQuestionAction(
+          p,
+          this.questionWrite(p, ctx, auth, 'chat.applyQuestionAction').check,
+        ),
       'chat.listSessions': (p) => this.mobileChat.listSessions(p),
       'chat.deleteSessionRecord': (p) => this.mobileChat.deleteSessionRecord(p),
       'chat.renameSession': (p) => this.mobileChat.renameSession(p),
@@ -202,6 +218,8 @@ export class TunnelHandlerService {
       // that crypto-mode decision.
       'e2ee.adoptDeviceKey': async (p) => {
         const kid = p['kid'] as string;
+        await this.e2eePairing.waitForScan(kid);
+        if (this.e2eeDevices.isUnpaired(kid)) throw this.e2eeDevices.unpairedError(kid);
         const outcome = await this.cloudSession.verifyE2eeEnrollment(
           p['attestation'] as string | undefined,
           kid,
@@ -214,8 +232,7 @@ export class TunnelHandlerService {
             publicKeyB64: p['publicKeyB64'] as string,
             ...(p['label'] !== undefined ? { label: p['label'] as string } : {}),
           },
-          // installId supersede metadata — carried beside the trust record, never a trust
-          // signal; the trust/store layer validates + applies it (TOFU: evictVerified=false).
+          // installId only groups the records of one app on the page; never a trust signal.
           p['installId'] as string | undefined,
           { enrollment: outcome.enrollment, requireSignedEnrollment: this.requireSignedEnrollment },
         );
@@ -239,6 +256,7 @@ export class TunnelHandlerService {
       // caller-supplied sender identity is ignored.
       'e2ee.bindNotificationRoutingIdentity': (p, cryptoCtx) =>
         Promise.resolve(this.bindNotificationRoutingIdentity(p, cryptoCtx)),
+      'e2ee.listVmKeys': async (p, cryptoCtx) => this.listVmKeys(p, cryptoCtx),
       // Agent Vault requests. Candidates, fulfill and deny are sealed-only in the contract, so
       // entry names and values never reach this map from the plaintext lane.
       'vault.listRequests': (p, cryptoCtx, authorization) =>
@@ -270,14 +288,28 @@ export class TunnelHandlerService {
     } satisfies MobileRpcHandlerMap;
   }
 
-  private async authorizeQuestionWrite(
-    method: 'chat.replyToAskQuestion' | 'chat.markQuestionRead',
+  private questionWrite(
     params: Record<string, unknown>,
-    ctx?: RpcCryptoContext,
-  ): Promise<void> {
-    if (!ctx?.senderKid || !this.workspaceAccess) throw new Error('Paired device unavailable');
-    await this.workspaceAccess.authorize(method, params, ctx);
-    if (!this.e2eeDevices.get(ctx.senderKid)) throw new Error('Paired device unavailable');
+    ctx: RpcCryptoContext | undefined,
+    authorization: MobileRpcWorkspaceAuthorization | undefined,
+    method: 'chat.replyToAskQuestion' | 'chat.markQuestionRead' | 'chat.applyQuestionAction',
+  ) {
+    const access = this.workspaceAccess;
+    if (!ctx?.senderKid || !access || !authorization)
+      throw new ForbiddenError('Paired device unavailable');
+    let current = authorization;
+    const check = () => {
+      if (!this.e2eeDevices.get(ctx.senderKid))
+        throw new ForbiddenError('Paired device unavailable');
+      access.assertQuestionWrite(ctx.senderKid, current);
+    };
+    return {
+      check,
+      refresh: async () => {
+        current = await access.authorize(method, params, ctx);
+        check();
+      },
+    };
   }
 
   private requireVault(): MobileVaultRpcService {
@@ -380,14 +412,35 @@ export class TunnelHandlerService {
   private bindNotificationRoutingIdentity(
     params: Record<string, unknown>,
     cryptoCtx?: RpcCryptoContext,
-  ): { kid: string; routingKid: string; bound: boolean } {
+  ): { kid: string; routingKid: string; bound: boolean; native?: true } {
     if (!cryptoCtx?.senderKid) {
       throw new ValidationError(
         'e2ee.bindNotificationRoutingIdentity requires a sealed sender context',
       );
     }
     const routingKid = params['routingKid'] as string;
-    return this.e2eeTrust.bindNotificationRoutingIdentity(cryptoCtx.senderKid, routingKid);
+    return this.e2eeTrust.bindNotificationRoutingIdentity(
+      cryptoCtx.senderKid,
+      routingKid,
+      params['native'] === true,
+    );
+  }
+
+  /** The nonce is part of the answer, because the relay could repeat an old sealed answer. */
+  private listVmKeys(
+    params: Record<string, unknown>,
+    cryptoCtx?: RpcCryptoContext,
+  ): NamedVmKeys & { v: 1; nonce: string } {
+    if (!cryptoCtx?.senderKid) {
+      throw new ValidationError('e2ee.listVmKeys requires a sealed sender context');
+    }
+    if (isClaimedHost(getEnvConfig().DEVCHAIN_HOST_ETC_DIR)) {
+      throw new AppError('Only the home computer names VM keys.', 'VM_KEYS_HOME_ONLY', 409);
+    }
+    if (!this.vmLinks) {
+      throw new AppError('VM keys are unavailable here.', 'SERVICE_UNAVAILABLE', 503);
+    }
+    return { v: 1, nonce: params['nonce'] as string, ...this.vmLinks.namedKeys() };
   }
 
   /**

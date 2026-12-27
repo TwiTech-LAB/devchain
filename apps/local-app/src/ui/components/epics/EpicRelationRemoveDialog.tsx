@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { ConfirmDialog } from '@/ui/components/shared/ConfirmDialog';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { useDeleteEpicRelation } from '@/ui/hooks/useEpicRelations';
+import { epicQueryKeys } from '@/ui/lib/epics';
 import {
   RELATION_ROUTE_HISTORY_WARNING,
   relationRouteChangeWarning,
@@ -12,7 +13,7 @@ import {
 export function useRelationTargetFacts(targetId: string | null) {
   const apiFetch = useFetchFactory();
   return useQuery({
-    queryKey: ['epic', 'relation-target', targetId],
+    queryKey: epicQueryKeys.relationTarget(targetId),
     queryFn: async ({ signal }): Promise<{ parentId: string | null; projectId: string }> => {
       const res = await apiFetch(`/api/epics/${encodeURIComponent(targetId!)}`, { signal });
       if (!res.ok) throw new Error('The linked Epic could not be loaded.');

@@ -1,6 +1,8 @@
 import { mkdtemp, readFile, rm, stat, mkdir, writeFile } from 'fs/promises';
 import { execFileSync } from 'child_process';
-import { closeSync, openSync } from 'fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { closeSync, openSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { DevinHooksConfigService } from './devin-hooks-config.service';
@@ -28,9 +30,9 @@ describe('DevinHooksConfigService', () => {
   const configPath = () => join(tempDir, '.devin', 'config.local.json');
 
   beforeEach(async () => {
-    claude = new HooksConfigService();
-    service = new DevinHooksConfigService(claude, new ChildProcessExecutor());
     tempDir = await mkdtemp(join(tmpdir(), 'devin-hooks-'));
+    claude = new HooksConfigService(join(tempDir, 'claude-hooks'));
+    service = new DevinHooksConfigService(claude, new ChildProcessExecutor());
     jest.clearAllMocks();
   });
   afterEach(async () => {
@@ -58,7 +60,10 @@ describe('DevinHooksConfigService', () => {
     ]);
     expect(config.hooks.UserPromptSubmit[0].hooks[0].timeout).toBe(2);
     expect(config.hooks.Stop[0].hooks[0].timeout).toBe(2);
-    expect(config.hooks.PreToolUse).toBeUndefined();
+    const relay = { type: 'command', command: quoted, timeout: 2 };
+    for (const event of ['PreToolUse', 'PostToolUse'])
+      expect(config.hooks[event]).toEqual([{ matcher: '^ask_user_question$', hooks: [relay] }]);
+    expect(config.hooks.PermissionRequest).toEqual([{ hooks: [relay] }]);
     // Outside a git repository the exclude step is skipped without a warning.
     expect(logger.warn).not.toHaveBeenCalled();
     expect(logger.error).not.toHaveBeenCalled();
@@ -89,6 +94,8 @@ describe('DevinHooksConfigService', () => {
   "read_config_from": { "claude": false }, /* local only */
   "hooks": {
     "SessionStart": [{ "hooks": [{ "type": "command", "command": "/u/h.sh" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": ${JSON.stringify('"' + relayPath() + '"')}, "timeout": 2 }] }],
+    "PreToolUse": [{ "matcher": "^exec$", /* custom */ "hooks": [{ "type": "command", "command": "/u/pre.sh" }] }],
   },
 }
 `;
@@ -98,6 +105,9 @@ describe('DevinHooksConfigService', () => {
     await service.ensureHooksConfig(tempDir);
 
     const text = await readFile(configPath(), 'utf-8');
+    await service.ensureHooksConfig(tempDir);
+    expect(await readFile(configPath(), 'utf8')).toBe(text);
+    expect(text).toContain('/* custom */');
     expect(text).toContain('// Team permissions — keep.');
     expect(text).toContain('/* local only */');
     const config = parseJsonc(text) as {
@@ -105,6 +115,11 @@ describe('DevinHooksConfigService', () => {
       read_config_from: unknown;
       hooks: Record<string, Array<{ hooks: Array<{ command?: string }> }>>;
     };
+    expect(config.hooks.Stop).toHaveLength(1);
+    expect(config.hooks.PreToolUse).toMatchObject([
+      { matcher: '^exec$', hooks: [{ command: '/u/pre.sh' }] },
+      { matcher: '^ask_user_question$', hooks: [{ command: `"${relayPath()}"` }] },
+    ]);
     expect(config.permissions).toEqual({ allow: ['Bash(ls)'] });
     expect(config.read_config_from).toEqual({ claude: false });
     expect(config.hooks.SessionStart[0]).toEqual({
@@ -223,7 +238,7 @@ describe('DevinHooksConfigService', () => {
     expect(refreshed).toContain('DEVCHAIN_HOOK_PROVIDER');
   });
 
-  describe('relay execution (stubbed curl)', () => {
+  describe('relay execution', () => {
     let toolsAvailable = false;
     beforeAll(() => {
       try {
@@ -236,11 +251,96 @@ describe('DevinHooksConfigService', () => {
 
     const devchainEnv = (): NodeJS.ProcessEnv => ({
       ...process.env,
+      HOME: tempDir,
+      DEVCHAIN_HOOK_PROVIDER: 'devin',
       DEVCHAIN_API_URL: 'http://localhost:9999',
       DEVCHAIN_TMUX_SESSION_NAME: 'devchain-test',
       DEVCHAIN_PROJECT_ID: '11111111-1111-1111-1111-111111111111',
       DEVCHAIN_AGENT_ID: '22222222-2222-2222-2222-222222222222',
       DEVCHAIN_SESSION_ID: '33333333-3333-3333-3333-333333333333',
+    });
+
+    // A real socket catches accidental forwarding and proves the script returns before the reply.
+    it('sends only prompt identities in the background, and stays silent outside Devin', async () => {
+      if (!toolsAvailable) return;
+      await service.ensureHooksConfig(tempDir);
+      const posts: unknown[] = [];
+      const server = createServer((req, res) => {
+        let body = '';
+        req.setEncoding('utf8').on('data', (chunk) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          posts.push(JSON.parse(body));
+          res.end('ignored');
+          server.emit('posted');
+        });
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing port');
+      const api = 'http://127.0.0.1:' + address.port;
+      const run = (input: string, provider: string | undefined, url = api) => {
+        const env = { ...devchainEnv(), DEVCHAIN_HOOK_PROVIDER: provider, DEVCHAIN_API_URL: url };
+        // The provider guard may exit without reading stdin. A pipe can then fail with EPIPE.
+        const file = join(tempDir, 'prompt-hook.json');
+        writeFileSync(file, input);
+        const fd = openSync(file, 'r');
+        try {
+          expect(
+            execFileSync(relayPath(), { env, stdio: [fd, 'pipe', 'pipe'], encoding: 'utf8' }),
+          ).toBe('');
+        } finally {
+          closeSync(fd);
+        }
+      };
+      const payload = (event: string, toolName = 'ask_user_question') =>
+        JSON.stringify({
+          hook_event_name: event,
+          session_id: 'one-colour',
+          tool_name: toolName,
+          tool_use_id: 'call-1',
+          tool_input: { command: 'private' },
+          tool_response: 'private',
+          prompt: 'private',
+        });
+      try {
+        for (const provider of [undefined, 'claude', 'codex']) {
+          run(payload('PreToolUse'), provider);
+          run(payload('SessionStart'), provider);
+        }
+        run('invalid', 'devin');
+        run(payload('PreToolUse', 'exec'), 'devin');
+        run(payload('PermissionRequest', 'exec'), 'devin', 'http://127.0.0.1:0');
+        for (const [event, toolUseId] of [
+          ['PreToolUse', 'call-1'],
+          ['PostToolUse', 'call-1'],
+          ['PermissionRequest', 'call-1'],
+          ['PermissionRequest', null],
+        ] as const) {
+          const toolName = event === 'PermissionRequest' ? 'exec' : 'ask_user_question';
+          const received = once(server, 'posted', { signal: AbortSignal.timeout(2000) });
+          const input = JSON.parse(payload(event, toolName));
+          if (!toolUseId) delete input.tool_use_id;
+          run(JSON.stringify(input), 'devin');
+          await received;
+          expect(posts).toHaveLength(1);
+          const body = posts.pop();
+          expect(body).toEqual({
+            hookEventName: 'DevinPrompt',
+            event,
+            sessionId: devchainEnv().DEVCHAIN_SESSION_ID,
+            providerSessionId: 'one-colour',
+            toolName,
+            toolUseId,
+            firedAtMs: expect.any(Number),
+          });
+          expect(HookEventSchema.safeParse(body).success).toBe(true);
+        }
+      } finally {
+        server.close();
+      }
     });
 
     /**

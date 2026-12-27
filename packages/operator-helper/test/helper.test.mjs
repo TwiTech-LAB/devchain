@@ -140,6 +140,10 @@ function read(id, fields = {}) {
   });
 }
 
+function changes(id, query, fields = {}) {
+  return read(id, { operation: 'projects.get-changes', query, ...fields });
+}
+
 function toolError(reply) {
   assert.equal(reply.result.isError, true);
   return JSON.parse(reply.result.content[0].text);
@@ -1982,3 +1986,37 @@ test(
     assert.match(result.stdout, /devchain-operator-helper serve/);
   },
 );
+
+test('stdio sends a waiting change read as an immediate one', testOptions, async (t) => {
+  const home = await homeDirectory(t);
+  const relay = await startRelay(t);
+  await enroll(t, home, relay);
+  relay.helpers.values().next().value.state = 'approved';
+  const client = openStdio(t, home);
+  const after = { after: 'c1' };
+  const rewritten = [
+    [changes(1, { ...after, waitMs: 20_000 }), changes(1, { ...after, waitMs: 0 })],
+    [changes(2, { ...after, waitMs: '20000' }), changes(2, { ...after, waitMs: '0' })],
+  ];
+  const untouched = [
+    changes(3, after),
+    read(4, { query: { waitMs: 20_000 } }),
+    rpc(5, 'tools/call', {
+      name: 'devchain_operations_write',
+      arguments: { operation: 'projects.get-changes', query: { waitMs: 20_000 } },
+    }),
+  ];
+  for (const [sent, expected] of [
+    ...rewritten,
+    ...untouched.map((message) => [message, message]),
+  ]) {
+    await client.send(sent, 5_000);
+    assert.deepEqual(relay.received.at(-1).plaintext.body, expected);
+  }
+
+  // The rewrite stays inside the sealed part: the cleartext frame gains no field.
+  const shape = ({ frame }) => [Object.keys(frame), Object.keys(frame.envelope)];
+  const [waited, , plain] = relay.received.filter(({ frame }) => frame.op === 'call');
+  assert.deepEqual(shape(waited), shape(plain));
+  await client.close();
+});

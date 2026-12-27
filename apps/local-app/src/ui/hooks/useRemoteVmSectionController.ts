@@ -64,11 +64,17 @@ import {
   type RemovePurpose,
   type VmMenuKey,
 } from '@/ui/pages/cloud/VmList';
-import type { LoginChoice } from '@/ui/pages/cloud/login-choices';
+import { loginName, type LoginChoice } from '@/ui/pages/cloud/login-choices';
 import type {
   RemoteVmSectionPresentation,
   RemoteVmTab,
 } from '@/ui/pages/cloud/remote-vm-section-presentation';
+import {
+  PROVIDER_AUTH_LOGIN_NOT_STORED,
+  unconfirmedLogins,
+  unsavedLoginsText,
+} from '@/modules/provider-auth/provider-auth.dto';
+import type { FinalLoginPullDetails } from '@/modules/remotes/operations/final-login-pull';
 import { SHARED_VM_GUARD_CODE, isSharedVmGuardedKind } from '@/modules/remotes/dtos/shared-vm.dto';
 
 const TAB_KEYS: RemoteVmTab[] = ['overview', 'projects', 'vms', 'file-sync', 'logins', 'proxmox'];
@@ -270,6 +276,15 @@ export function useRemoteVmSectionController(): RemoteVmSectionPresentation {
   } | null>(null);
   const [resetTarget, setResetTarget] = useState<RemoteListItemDto | null>(null);
   const [resetRetryOperationId, setResetRetryOperationId] = useState<string | null>(null);
+  /**
+   * A stopped operation that would end logins on the VM that DevChain does not store. It keeps the
+   * logins of the opened question: the answer must not cover one that a later refetch brings.
+   */
+  const [unsavedLoginsTarget, setUnsavedLoginsTarget] = useState<{
+    operationId: string;
+    kind: RemoteOperationDto['kind'];
+    logins: ReturnType<typeof unconfirmedLogins>;
+  } | null>(null);
   const [dockerTarget, setDockerTarget] = useState<RemoteListItemDto | null>(null);
   /** The open Add your own VM flow; `address` comes from a VM row that is not set up. */
   const [ownVmTarget, setOwnVmTarget] = useState<{ address?: string } | null>(null);
@@ -452,6 +467,21 @@ export function useRemoteVmSectionController(): RemoteVmSectionPresentation {
               (operation.kind === 'create_vm' || operation.kind === 'reset_vm'),
           )
           .map((operation) => operation.remoteId),
+      ),
+    [operations],
+  );
+  /** VM id to its failed login change that can only be retried. */
+  const stoppedLoginChanges = useMemo(
+    () =>
+      new Map(
+        operations
+          .filter(
+            (operation) =>
+              operation.state === 'failed' &&
+              operation.kind === 'update_logins' &&
+              operation.cancellable === false,
+          )
+          .map((operation) => [operation.remoteId, operation.id]),
       ),
     [operations],
   );
@@ -675,8 +705,40 @@ export function useRemoteVmSectionController(): RemoteVmSectionPresentation {
       force,
     });
   };
+  const savableLogins = unsavedLoginsTarget?.logins.filter(({ savable }) => savable) ?? [];
+  const answerUnsavedLogins = (answer: 'confirmedUnsavedLogins' | 'saveAsNewLogins') => {
+    if (!unsavedLoginsTarget) return;
+    const logins = (answer === 'saveAsNewLogins' ? savableLogins : unsavedLoginsTarget.logins).map(
+      ({ name, id }) => ({ name, id }),
+    );
+    start(
+      {
+        action: 'retry',
+        operationId: unsavedLoginsTarget.operationId,
+        vm:
+          answer === 'saveAsNewLogins'
+            ? { saveAsNewLogins: logins }
+            : { confirmedUnsavedLogins: logins },
+      },
+      () => setUnsavedLoginsTarget(null),
+    );
+  };
   const activityActions: ActivityActions = {
     retry: (operation, ssh) => {
+      const failure = operation.steps.find(({ state }) => state === 'failed')?.error;
+      const { familyPull, confirmedUnsavedLogins } =
+        operation.details as Partial<FinalLoginPullDetails>;
+      const logins = unconfirmedLogins(familyPull?.unsavedLogins, confirmedUnsavedLogins);
+      if (failure?.code === PROVIDER_AUTH_LOGIN_NOT_STORED && logins.length > 0) {
+        activity.close();
+        setStartError(null);
+        setUnsavedLoginsTarget({
+          operationId: operation.id,
+          kind: operation.kind,
+          logins,
+        });
+        return;
+      }
       const remote = remotes.find(({ id }) => id === operation.remoteId);
       const refusal = operation.steps.some(({ error }) =>
         [SHARED_VM_GUARD_CODE, 'REMOTE_OFFLINE', 'REMOTE_HOST_REQUEST_FAILED'].includes(
@@ -707,7 +769,8 @@ export function useRemoteVmSectionController(): RemoteVmSectionPresentation {
           });
       } else runInActivity({ action: 'retry', operationId: operation.id, ...(ssh ? { ssh } : {}) });
     },
-    cancel: (operation) => runInActivity({ action: 'cancel', operationId: operation.id }),
+    cancel: (operation, ssh) =>
+      runInActivity({ action: 'cancel', operationId: operation.id, ...(ssh ? { ssh } : {}) }),
     reauth: (operation, providers) =>
       setReauthTarget({
         operationId: operation.id,
@@ -887,6 +950,12 @@ export function useRemoteVmSectionController(): RemoteVmSectionPresentation {
           remote,
           initialChoices: { [entry.provider]: `reuse:${entry.id}` },
         }),
+      stoppedLoginChanges: new Set(stoppedLoginChanges.keys()),
+      onRemoveFromVm: (remote, entry) => {
+        const stopped = stoppedLoginChanges.get(remote.id);
+        if (stopped) openActivityDetail(stopped);
+        else setChangeLoginsTarget({ remote, initialChoices: { [entry.provider]: 'skip' } });
+      },
     },
     proxmox: {
       connections: providerConnections,
@@ -1149,6 +1218,45 @@ export function useRemoteVmSectionController(): RemoteVmSectionPresentation {
           'Installing Docker restarts DevChain on this VM. Agent sessions that run there stop and must be started again.',
         confirmText: 'Install Docker',
       },
+      unsavedLogins: unsavedLoginsTarget
+        ? {
+            confirm: {
+              open: true,
+              onOpenChange: dismiss(() => setUnsavedLoginsTarget(null)),
+              onConfirm: () => answerUnsavedLogins('confirmedUnsavedLogins'),
+              ...(savableLogins.length > 0 && {
+                secondaryAction: {
+                  text: 'Save as a new login',
+                  onClick: () => answerUnsavedLogins('saveAsNewLogins'),
+                },
+              }),
+              closeOnConfirm: false,
+              loading: action.isPending,
+              variant: 'destructive',
+              title: 'Go on without these logins?',
+              description: unsavedLoginsText(
+                unsavedLoginsTarget.logins.map(({ name, changed }) => ({
+                  name: loginName(name),
+                  changed,
+                })),
+              ),
+              confirmText: `${
+                { reset_vm: 'Reset', update_logins: 'Change' }[
+                  unsavedLoginsTarget.kind as string
+                ] ?? 'Destroy'
+              } without saving them`,
+            },
+            saveText:
+              savableLogins.length > 0
+                ? `Save as a new login keeps a copy on the Logins tab, not assigned to any VM. ${
+                    savableLogins.length < unsavedLoginsTarget.logins.length
+                      ? `It can save only ${savableLogins.map(({ name }) => loginName(name)).join(', ')}. `
+                      : ''
+                  }DevChain cannot show whose login it is. If another person signed in on this VM, do not save it.`
+                : null,
+            error: startError,
+          }
+        : null,
       deleteVm: deleteTarget
         ? {
             remote: deleteTarget.remote,

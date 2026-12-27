@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFileSync,
@@ -9,12 +9,15 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { createOwner, openTestCapacity } from "../../../scripts/lib/test-capacity.js";
@@ -38,7 +41,7 @@ function checkout(t, legacy = false) {
   mkdirSync(join(root, "node_modules"));
   for (const dir of ["node_modules/jest", "node_modules/better-sqlite3", "packages", "scripts"])
     symlinkSync(join(repo, dir), join(root, dir), "dir");
-  for (const file of ["test-args.mjs", "test-queue.mjs", "test-affected.mjs"])
+  for (const file of ["test-args.mjs", "test-queue.mjs", "test-affected.mjs", "test-inputs.mjs"])
     copyFileSync(new URL(file, import.meta.url), join(app, "scripts", file));
   writeFileSync(
     join(root, "pnpm-workspace.yaml"),
@@ -149,6 +152,7 @@ function checkout(t, legacy = false) {
   }
   return {
     run,
+    root,
     app,
     env,
     locks,
@@ -156,6 +160,154 @@ function checkout(t, legacy = false) {
     body,
     read: (suffix = "") => JSON.parse(readFileSync(report + suffix, "utf8")),
   };
+}
+
+// Hold a real Jest test open until a second caller has joined it. Keep fixture
+// outputs outside the set of inputs just as the real queue and test logs are.
+function sharedCheckout(t) {
+  const children = [];
+  t.after(async () => {
+    if (existsSync(locks)) release();
+    await Promise.all(children.map((c) => c.done));
+  });
+  const { root, app, body, env, locks } = checkout(t);
+  const stop = join(locks, "stop");
+  writeFileSync(
+    join(root, ".gitignore"),
+    "/scripts\n/packages\n/node_modules\n/locks\n/ran\n/report.json\n",
+  );
+  writeFileSync(
+    join(app, "case.test.js"),
+    `
+    const fs = require("node:fs");
+    test("shared result", async () => {
+      fs.appendFileSync(process.env.TEST_BODY, "x");
+      while (!fs.existsSync(process.env.DEVCHAIN_QUEUE_DIR + "/stop")) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(process.env.TEST_FAIL).toBeUndefined();
+    }, 20000);
+  `,
+  );
+  const git = (...args) => execFileSync("git", args, { cwd: root });
+  git("init", "--quiet");
+  git("add", ".");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "fixture");
+  // An uncommitted package change forces test:affected to choose all projects.
+  writeFileSync(join(app, "package.json"), "\n", { flag: "a" });
+  const release = () => writeFileSync(stop, "");
+  function launch(command, extra = {}) {
+    const [cmd, ...args] = command ?? [process.execPath, "scripts/test-queue.mjs", "test"];
+    const proc = spawn(cmd, args, {
+      cwd: command ? root : app,
+      env: { ...env, ...extra },
+      timeout: 30000,
+    });
+    const caller = { proc, stderr: "", done: once(proc, "close").then(([code]) => code) };
+    proc.stderr.on("data", (chunk) => (caller.stderr += chunk));
+    proc.stdout.resume();
+    children.push(caller);
+    return caller;
+  }
+  async function until(predicate) {
+    const deadline = Date.now() + 12000;
+    while (!predicate()) {
+      if (Date.now() > deadline) assert.fail(children.map((child) => child.stderr).join("\n"));
+      await delay(20);
+    }
+  }
+  return { launch, until, release, root, body, env, locks };
+}
+
+test("cancelling one follower leaves the leader and other followers running", async (t) => {
+  const { launch, until, body } = sharedCheckout(t);
+  const leader = launch();
+  await until(() => existsSync(body));
+  const a = launch();
+  const b = launch();
+  await until(() => [a, b].every((c) => c.stderr.includes("joined an identical test run")));
+  a.proc.kill("SIGINT");
+  assert.equal(await a.done, 130);
+  assert.equal(leader.proc.exitCode, null);
+  assert.equal(b.proc.exitCode, null);
+  leader.proc.kill("SIGTERM");
+  assert.deepEqual(await Promise.all([leader.done, b.done]), [143, 143]);
+  assert.equal(readFileSync(body, "utf8"), "x");
+});
+
+test("a lost leader cannot leave a follower waiting or publish success", async (t) => {
+  const { launch, until, release, body } = sharedCheckout(t);
+  const leader = launch();
+  await until(() => existsSync(body));
+  const other = launch();
+  await until(() => other.stderr.includes("joined an identical test run"));
+  leader.proc.kill("SIGKILL");
+  release();
+  assert.equal(await other.done, 2);
+  assert.match(other.stderr, /lost the shared run/);
+});
+
+test("a follower checks for edits before accepting a published pass", async (t) => {
+  const { launch, until, release, root, body } = sharedCheckout(t);
+  const leader = launch();
+  await until(() => existsSync(body));
+  const other = launch();
+  await until(() => other.stderr.includes("joined an identical test run"));
+  other.proc.kill("SIGSTOP");
+  try {
+    release();
+    assert.equal(await leader.done, 0);
+    writeFileSync(join(root, "new.js"), "export default 1");
+  } finally {
+    other.proc.kill("SIGCONT");
+  }
+  assert.equal(await other.done, 2);
+  assert.match(other.stderr, /inputs changed/);
+});
+
+for (const [label, expected] of [
+  ["pass", 0],
+  ["fail", 1],
+  ["changed", 2],
+]) {
+  test(`CLI full test and affected fallback share one run (${label})`, async (t) => {
+    const { launch, until, release, root, body, env, locks } = sharedCheckout(t);
+    if (expected === 1) env.TEST_FAIL = "1";
+    const first = launch([...queued, ...pnpm, "test"], { DEVCHAIN_AGENT_ID: "first" });
+    await until(() => existsSync(body));
+    const second = launch([...pnpm, "test:affected"], { DEVCHAIN_AGENT_ID: "second" });
+    await until(
+      () =>
+        second.stderr.includes("joined an identical test run") ||
+        readFileSync(body, "utf8").length > 1,
+    );
+    if (label === "changed") writeFileSync(join(root, "new-source.js"), "export default 1");
+    release();
+    const codes = await Promise.all([first.done, second.done]);
+    assert.match(second.stderr, /Affected tests: full suite:/);
+    assert.match(second.stderr, /joined an identical test run/);
+    assert.deepEqual(codes, [expected, expected], first.stderr + second.stderr);
+    assert.equal(readFileSync(body, "utf8"), "x");
+    const log = first.stderr.match(/Log (.+\.log)/)?.[1];
+    assert.ok(log && second.stderr.includes(`joined an identical test run. Log ${log}`));
+    assert.ok(second.stderr.includes(`finished with exit code ${expected}. Log ${log}`));
+    if (expected === 2) assert.match(second.stderr, /Run the tests again/);
+    assert.equal(statSync(log).mode & 0o777, 0o600);
+    assert.match(readFileSync(log, "utf8"), expected === 1 ? /1 failed/ : /1 passed/);
+    const db = new Database(join(locks, "full-tests.sqlite"), { readonly: true });
+    try {
+      for (const table of ["jobs", "followers"])
+        assert.equal(db.prepare(`SELECT count(*) FROM ${table}`).pluck().get(), 0);
+    } finally {
+      db.close();
+    }
+    if (label === "pass") {
+      utimesSync(log, 1, 1);
+      assert.equal(await launch([...pnpm, "test"]).done, 0);
+      assert.equal(readFileSync(body, "utf8"), "xx");
+      assert.equal(existsSync(log), false);
+    }
+  });
 }
 
 for (const [label, prefix, directory] of [

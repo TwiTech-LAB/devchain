@@ -434,6 +434,7 @@ describe('OpencodeAdapter', () => {
           mode: 'restore',
           providerSessionId: 'ses_abc',
           profileOptionArgs: ['--model', 'gpt-4o'],
+          questionPluginDir: '/plugin',
           cliVersion,
         });
         expect(result).toEqual({ argv: ['--session', 'ses_abc', '--model', 'gpt-4o'] });
@@ -466,6 +467,26 @@ describe('OpencodeAdapter', () => {
         });
         expect(result.env!.FOO).toBe('bar');
         expect(JSON.parse(result.env![OVERLAY])).toEqual({ model: 'a/b', theme: 'dark' });
+      });
+
+      // Reusing the real builder catches replacement or duplication of user entries.
+      it('appends the folder only once when building the same launch twice', () => {
+        const input = {
+          mode: 'new' as const,
+          cliVersion,
+          profileOptionArgs: ['--model', 'a/b'],
+          questionPluginDir: '/plugin',
+        };
+        const first = adapter.buildLaunchArgs({
+          ...input,
+          env: { [OVERLAY]: '{"plugins":["user","other"]}' },
+        });
+        const second = adapter.buildLaunchArgs({ ...input, env: first.env });
+        expect(second).toEqual(first);
+        expect(JSON.parse(second.env![OVERLAY])).toEqual({
+          model: 'a/b',
+          plugins: ['user', 'other', '/plugin'],
+        });
       });
 
       it('restores with --session and leaves the env alone when there is no model', () => {

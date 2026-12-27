@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { MessageLogService } from './message-log.service';
-import type { DeliveryFailureCode, MessageLogEntry } from './message-pool.types';
+import {
+  repeatedRefusal,
+  type DeliveryFailureCode,
+  type MessageLogEntry,
+} from './message-pool.types';
 
 /**
  * One pending mobile message projected for `chat.getPendingMessages` — the wire
@@ -27,9 +31,9 @@ export class SessionsMessageLogReadFacade {
     clientMessageId: string,
     agentId: string,
     source: string,
-  ): { messageId: string; status: MessageLogEntry['status'] } | null {
+  ): { messageId: string; status: MessageLogEntry['status']; error?: string } | null {
     const entry = this.messageLog.findByClientMessageId(clientMessageId, agentId, source);
-    return entry ? { messageId: entry.id, status: entry.status } : null;
+    return entry ? { messageId: entry.id, status: entry.status, ...repeatedRefusal(entry) } : null;
   }
 
   /**

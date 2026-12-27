@@ -1,13 +1,16 @@
 import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
-import { ApiContract } from '../../../common/http/api-contract';
+import { ApiContract, ApiExcluded } from '../../../common/http/api-contract';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import type { RemoteOperation } from '../../storage/models/domain.models';
 import { CreateVmSchema, DestroyVmSchema, ResetVmSchema } from './vm-operations.dto';
 import { VmOperationsService } from './vm-operations.service';
 import { RemoteSharedVmService } from '../services/remote-shared-vm.service';
+import { RemotePhoneListService } from '../services/remote-phone-list.service';
+import type { PhonesBeforeReset } from '../dtos/phones-before-reset.dto';
 import { SharedVmNotifySchema } from '../host/shared-vm.contract';
 import { vmAccessRequestPaths } from './remote-operation-api-contract';
+import { VM_SIGN_INS_LOST_TEXT } from '../dtos/shared-vm.dto';
 
 const IdSchema = z.string().uuid();
 
@@ -17,6 +20,7 @@ export class VmOperationsController {
   constructor(
     private readonly operations: VmOperationsService,
     private readonly sharedVm: RemoteSharedVmService,
+    private readonly phoneList: RemotePhoneListService,
   ) {}
 
   @Get('remotes/:id/shared-vm')
@@ -33,6 +37,17 @@ export class VmOperationsController {
   })
   sharedVmContext(@Param('id') id: string): ReturnType<RemoteSharedVmService['context']> {
     return this.sharedVm.context(IdSchema.parse(id));
+  }
+
+  @Get('remotes/:id/phones-before-reset')
+  @ApiExcluded({
+    reason: 'human-only',
+    note: 'A person sees which phones use only this VM before they reset it.',
+  })
+  @ApiOperation({ summary: 'Read the phones that only this VM knows, for the reset dialog' })
+  @ApiResponse({ status: 200, description: 'The phones; readable is false if the VM cannot say' })
+  phonesBeforeReset(@Param('id') id: string): Promise<PhonesBeforeReset> {
+    return this.phoneList.phonesBeforeReset(IdSchema.parse(id));
   }
 
   @Post('remotes/:id/shared-vm/notify')
@@ -78,13 +93,15 @@ export class VmOperationsController {
     summary: 'Start destroying and recreating a managed VM and return an operation ID.',
     effect: 'destructive',
     routing: 'home',
-    description:
-      'The replacement keeps its configured provider logins and reconnects projects. Poll remotes.get-operation with the returned operation ID.',
+    description: `${VM_SIGN_INS_LOST_TEXT} Tell the user before you start. The replacement keeps its configured provider logins and reconnects projects. Poll remotes.get-operation with the returned operation ID.`,
     body: ResetVmSchema.nullable(),
     secrets: { request: vmAccessRequestPaths },
   })
   @HttpCode(202)
-  @ApiOperation({ summary: 'Reset a managed VM and reconnect its projects' })
+  @ApiOperation({
+    summary: 'Reset a managed VM and reconnect its projects',
+    description: VM_SIGN_INS_LOST_TEXT,
+  })
   @ApiResponse({ status: 202, description: 'Persisted VM reset operation' })
   reset(@Param('id') id: string, @Body() body: unknown): Promise<RemoteOperation> {
     return this.operations.reset(IdSchema.parse(id), ResetVmSchema.parse(body ?? {}));
@@ -111,11 +128,14 @@ export class VmOperationsController {
     summary: 'Start destroying a managed VM and removing its registration. Return an operation ID.',
     effect: 'destructive',
     routing: 'home',
-    description: 'Poll remotes.get-operation with the returned operation ID.',
+    description: `${VM_SIGN_INS_LOST_TEXT} Tell the user before you start. Poll remotes.get-operation with the returned operation ID.`,
     body: DestroyVmSchema.nullable(),
   })
   @HttpCode(202)
-  @ApiOperation({ summary: 'Destroy a managed VM and remove its remote registration' })
+  @ApiOperation({
+    summary: 'Destroy a managed VM and remove its remote registration',
+    description: VM_SIGN_INS_LOST_TEXT,
+  })
   @ApiResponse({ status: 202, description: 'Persisted VM destroy operation' })
   destroy(@Param('id') id: string, @Body() body: unknown): Promise<RemoteOperation> {
     return this.operations.destroy(IdSchema.parse(id), DestroyVmSchema.parse(body ?? {}));

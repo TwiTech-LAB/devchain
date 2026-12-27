@@ -103,6 +103,7 @@ describe('ProjectWriteGate', () => {
     expect(() => gate.assertWritable('project-1')).toThrow(
       new ProjectRemoteError('project-1', 'remote-1', 'Build VM'),
     );
+    expect(() => gate.assertLaunchCompensationAllowed('project-1')).toThrow(ProjectRemoteError);
     expect(gate.isWritable('project-1')).toBe(false);
   });
 

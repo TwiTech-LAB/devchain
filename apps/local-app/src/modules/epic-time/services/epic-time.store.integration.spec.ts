@@ -1329,6 +1329,7 @@ describe('EpicTimeStore', () => {
     await expect(
       store.processTeamBatches(DELIVERY_KEY, new Date('2026-01-01T00:21:00.000Z')),
     ).resolves.toEqual({ sealedBatches: 0, finalizedBatches: 0, cancelledBatches: 0 });
+    expect(store.sumSettledDurations(PROJECT_ID, ['lead-target'])).toEqual(new Map());
     sqlite
       .prepare(`UPDATE event_handlers SET status = 'delivered' WHERE event_id = 'event-wait'`)
       .run();
@@ -1356,6 +1357,9 @@ describe('EpicTimeStore', () => {
         agent_id_snapshot: LEAD_ID,
       }),
     ]);
+    expect(store.sumSettledDurations(PROJECT_ID, ['lead-target'])).toEqual(
+      new Map([['lead-target', 900_000]]),
+    );
   });
 
   it('breaks equal-duration ties by earliest start and then lexical agent ID', async () => {
@@ -1568,6 +1572,11 @@ describe('EpicTimeStore', () => {
       )
       .run(PROJECT_ID, AGENT_ID);
 
+    // Exactly the named epics: no children, no open segment and no other project.
+    expect(store.sumSettledDurations(PROJECT_ID, ['root-summary', 'absent'])).toEqual(
+      new Map([['root-summary', 60_000]]),
+    );
+    expect(store.sumSettledDurations('other-project', ['root-summary'])).toEqual(new Map());
     expect(store.getEpicTimeScope('root-summary')).toEqual({
       id: 'root-summary',
       parentId: null,

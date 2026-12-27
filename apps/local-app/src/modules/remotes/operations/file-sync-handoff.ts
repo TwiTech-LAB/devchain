@@ -159,9 +159,10 @@ function forceErrors(status: FolderSyncStatus) {
 @Injectable()
 export class FileSyncHandoff {
   /**
-   * One controller per cancellable Connect or Git settlement, so cancellation ends
-   * pairing, home rescans and completion waits. A controller leaves the map only while it
-   * is still the current one, so a superseded run cannot drop a newer one.
+   * One controller per cancellable run (Connect, share copy, final sync of a Disconnect), so
+   * cancellation ends pairing, Git settlement, scans (see `waitAll`) and completion waits. A
+   * controller leaves the map only while it is still the current one, so a superseded run cannot
+   * drop a newer one.
    */
   private readonly active = new Map<string, AbortController>();
 
@@ -176,7 +177,7 @@ export class FileSyncHandoff {
     @Inject(FolderPairs) private readonly folderPairs: Pick<FolderPairs, 'for'>,
   ) {}
 
-  /** Stops an in-flight Connect or Git settlement at its next cancellation boundary. */
+  /** Stops a cancellable run at its next cancellation boundary; without one it does nothing. */
   interrupt(operationId: string, reason = 'The Connect was cancelled.'): void {
     this.active.get(operationId)?.abort(new Error(reason));
   }
@@ -250,7 +251,8 @@ export class FileSyncHandoff {
       }
       if (merge) {
         await pair.update('vm', codeId, { paused: false });
-        await pair.scan('vm', codeId);
+        controller.signal.throwIfAborted();
+        await pair.scan('vm', codeId, { waitForSlowScan: true });
         await this.waitVmIdle(pair, codeId, controller.signal);
         if (
           run.details.vmEdits === undefined &&
@@ -520,9 +522,10 @@ export class FileSyncHandoff {
     for (const folder of folders) await copy.create(folder, devices);
     await this.unpauseAll(pair, folders);
     for (const folder of folders) {
+      signal?.throwIfAborted();
       await Promise.all([
-        pair.scan(sender, folder.id, { signal }),
-        pair.scan(receiver, folder.id, { signal }),
+        pair.scan(sender, folder.id, { signal, waitForSlowScan: true }),
+        pair.scan(receiver, folder.id, { signal, waitForSlowScan: true }),
       ]);
     }
     for (const folder of folders) {
@@ -781,8 +784,27 @@ export class FileSyncHandoff {
       );
   }
 
-  /** Disconnect preserves both code copies; only receive-only git changes may be reverted. */
+  /**
+   * Disconnect preserves both code copies; only receive-only git changes may be reverted.
+   * A cancel ends the waits, but each started folder change finishes first: one that lands
+   * after the rollback could pause a folder again. A started scan of the VM Git folder also
+   * finishes first (see `waitAll`). No scan starts after a cancel.
+   */
   async final(run: RemoteOperationStepRun, projectId: string): Promise<void> {
+    const controller = new AbortController();
+    this.active.set(run.operation.id, controller);
+    try {
+      await this.syncFinal(run, projectId, controller.signal);
+    } finally {
+      if (this.active.get(run.operation.id) === controller) this.active.delete(run.operation.id);
+    }
+  }
+
+  private async syncFinal(
+    run: RemoteOperationStepRun,
+    projectId: string,
+    signal: AbortSignal,
+  ): Promise<void> {
     const { remoteId } = run.operation;
     const folders = await this.fileSync.projectFolders(projectId);
     const gitFolder = folders.find((folder) => folder.kind === 'git');
@@ -797,12 +819,16 @@ export class FileSyncHandoff {
       );
     }
     const pair = this.folderPairs.for(remoteId);
-    const owner = gitFolder ? await this.settleVmGit(run, projectId) : this.gitOwner.get(projectId);
+    const owner = gitFolder
+      ? await this.settleVmGit(run, projectId, signal)
+      : this.gitOwner.get(projectId);
     const ignores = this.syncIgnores(projectId);
-    const devices = await this.pair(remoteId);
+    const devices = await this.pair(remoteId, signal);
+    signal.throwIfAborted();
     // Recorded before any folder is paused, so a cancel knows to unpause them.
     await run.progress({ fileSyncPaused: true });
     for (const folder of folders) {
+      signal.throwIfAborted();
       const request = {
         projectId,
         kind: folder.kind,
@@ -831,11 +857,14 @@ export class FileSyncHandoff {
         await ensureHome();
       }
     }
+    signal.throwIfAborted();
     await this.unpauseAll(pair, folders);
     await this.waitAll(run, pair, folders, {
       sender: (folder) => (folder.kind === 'git' ? owner : 'vm'),
       devices,
       symmetricCode: true,
+      signal,
+      leaveCodeScansOnAbort: true,
     });
   }
 
@@ -1031,6 +1060,13 @@ export class FileSyncHandoff {
       symmetricCode?: boolean;
       wait?: WaitLimit;
       signal?: AbortSignal;
+      /**
+       * Ends the wait for the code folder scans on abort. A VM scan can take as long as the sync
+       * limit and cannot be stopped from here, so without this an abort waits for its answer.
+       * An abort always waits for a VM Git folder scan: it holds the project's Git queue on the
+       * VM, and a rollback needs that queue.
+       */
+      leaveCodeScansOnAbort?: boolean;
     },
   ): Promise<void> {
     const progress: Record<string, SyncProgress> = {};
@@ -1039,6 +1075,9 @@ export class FileSyncHandoff {
       progress[folder.id] = { completion: 0, needItems: 0, needBytes: 0 };
     }
     await report();
+    // A cancel can come while the caller unpauses the folders. A VM scan that starts after it
+    // would keep the cancel waiting.
+    options.signal?.throwIfAborted();
     // One failed folder stops the others, and the wait returns only after every folder
     // stopped: a Revert must never run after the caller has failed the step.
     const stop = new AbortController();
@@ -1051,10 +1090,16 @@ export class FileSyncHandoff {
           const receiver = opposite(sender);
           const receiverDevice = options.devices[receiver];
           const symmetric = options.symmetricCode === true && folder.kind === 'code';
-          await Promise.all([
-            pair.scan(sender, folder.id, { signal: options.signal }),
-            ...(symmetric ? [pair.scan(receiver, folder.id)] : []),
-          ]);
+          const leaveScans =
+            options.leaveCodeScansOnAbort && folder.kind === 'code' ? options.signal : undefined;
+          const scans = () =>
+            Promise.all([
+              pair.scan(sender, folder.id, { signal: options.signal, waitForSlowScan: true }),
+              ...(symmetric
+                ? [pair.scan(receiver, folder.id, { signal: leaveScans, waitForSlowScan: true })]
+                : []),
+            ]);
+          await (leaveScans ? untilAborted(scans, leaveScans) : scans());
           progress[folder.id] = await this.fileSync.waitForComplete(folder.id, {
             symmetric,
             requireNoReceiveOnlyChanges: !symmetric,
@@ -1166,11 +1211,17 @@ export class FileSyncHandoff {
    * Disconnect closes VM Git admission, then waits until no home write, transition or VM Git
    * process remains, so the owner it reads can no longer change.
    */
-  private async settleVmGit(run: RemoteOperationStepRun, projectId: string): Promise<GitOwner> {
+  private async settleVmGit(
+    run: RemoteOperationStepRun,
+    projectId: string,
+    signal: AbortSignal,
+  ): Promise<GitOwner> {
     const { remoteId } = run.operation;
+    signal.throwIfAborted();
     let record = await this.closeVmGitAdmission(run, projectId);
     const deadline = Date.now() + GIT_SETTLE_TIMEOUT_MS;
     for (;;) {
+      signal.throwIfAborted();
       const busy = [
         Object.keys(record.homeWrites).length && 'a Git write on this PC is not confirmed',
         record.transition && 'Git is moving between this PC and the VM',
@@ -1188,6 +1239,7 @@ export class FileSyncHandoff {
     }
     if (await this.homeGit.hasPendingRecovery(projectId, remoteId, record))
       throw new AppError(CANCEL_DISCONNECT_FOR_RECOVERY, GIT_RECOVERY_PENDING, 409);
+    signal.throwIfAborted();
     this.gitOwner.commitSettled(projectId, record);
     return record.owner;
   }
@@ -1212,6 +1264,25 @@ export async function reopenVmGitAdmission(
   if (details.gitAdmissionClosed !== true) return;
   await host.gitCoordinatorReopen(operation.remoteId, requireProjectId(operation));
   details.gitAdmissionClosed = false;
+}
+
+/**
+ * Runs `work`, but stops waiting for it when `signal` aborts. The work itself may still finish
+ * later, so use this only for work that changes nothing and holds nothing that the caller's
+ * rollback needs, such as a code folder scan.
+ */
+async function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([work(), aborted]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }
 
 function sleep(ms: number): Promise<void> {

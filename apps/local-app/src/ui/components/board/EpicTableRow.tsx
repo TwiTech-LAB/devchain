@@ -15,9 +15,7 @@ import { EpicTimeBadge } from './EpicTimeBadge';
 import { EpicTrackButton } from './EpicTrackButton';
 import { InlineStatusSelect } from './InlineStatusSelect';
 import { InlineAgentSelect } from './InlineAgentSelect';
-import { shareBoardRows } from '@/ui/lib/board-snapshot';
-import { boardCacheKeys } from '@/ui/lib/board-cache';
-import { fetchSubEpics } from '@/ui/pages/board/lib/board-api';
+import { subEpicsQuery } from '@/ui/pages/board/lib/board-api';
 import { useAmbientBackend, useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import type { Epic, Status, Agent } from './types';
 
@@ -58,8 +56,8 @@ export interface EpicTableRowProps {
   depth?: number;
   /** Whether this is a sub-epic row (for styling) */
   isSubEpic?: boolean;
-  /** Number of sub-epics (for showing expand button only when has children) */
-  subEpicCount?: number;
+  /** Number of sub-epics. 0 hides the expand button. Null, a failed read, keeps it. */
+  subEpicCount?: number | null;
   /**
    * Stored external source for this row. Only main rows receive one; lazily
    * expanded sub-epic rows intentionally render no source note.
@@ -110,7 +108,10 @@ export function EpicTableRow({
   const isSelected = selectedEpics?.has(epic.id) ?? false;
   // Internal expanded state if not controlled
   const [internalExpanded, setInternalExpanded] = useState(false);
-  const expanded = onToggleExpand ? isExpanded : internalExpanded;
+  // Only a parent epic can expand. A row that cannot must not stay open: it has no collapse button.
+  const isParentEpic = epic.parentId === null;
+  const expandable = isParentEpic && subEpicCount !== 0;
+  const expanded = expandable && (onToggleExpand ? isExpanded : internalExpanded);
   // Loading states for inline editing
   const [statusLoading, setStatusLoading] = useState(false);
   const [agentLoading, setAgentLoading] = useState(false);
@@ -134,11 +135,8 @@ export function EpicTableRow({
     return agentMap.get(agentId)?.name ?? null;
   };
 
-  // Only parent epics (parentId === null) can be expanded
-  const isParentEpic = epic.parentId === null;
-
   // Lazy-load sub-epics only when expanded.
-  // Fetch triggers: when isParentEpic && expanded becomes true (user clicks expand chevron).
+  // Fetch triggers: when expanded becomes true (user clicks expand chevron).
   // Caching: React Query caches results for 30s (staleTime),
   // preventing duplicate fetches when collapsing/re-expanding the same row.
   const {
@@ -146,12 +144,8 @@ export function EpicTableRow({
     isLoading: subEpicsLoading,
     isLoadingError: subEpicsError,
   } = useQuery({
-    queryKey: boardCacheKeys.children(epic.projectId, epic.id, backend),
-    queryFn: ({ signal }) => fetchSubEpics(epic.id, apiFetch, undefined, signal),
-    enabled: !verification && isParentEpic && subEpicCount > 0 && expanded,
-    staleTime: 30000,
-    structuralSharing: shareBoardRows,
-    refetchOnReconnect: false,
+    ...subEpicsQuery(epic.projectId, epic.id, backend, apiFetch),
+    enabled: !verification && expanded,
   });
 
   const subEpics = (subEpicsData?.items ?? [])
@@ -249,7 +243,7 @@ export function EpicTableRow({
 
         {/* Expand/collapse toggle - only show for parent epics with sub-epics */}
         <TableCell>
-          {isParentEpic && subEpicCount > 0 && (
+          {expandable && (
             <Button
               variant="ghost"
               size="icon"
@@ -258,6 +252,9 @@ export function EpicTableRow({
               onKeyDown={handleKeyDown}
               aria-expanded={expanded}
               aria-label={expanded ? 'Collapse sub-epics' : 'Expand sub-epics'}
+              title={
+                subEpicCount === null ? 'The number of sub-epics could not be loaded' : undefined
+              }
             >
               {subEpicsLoading ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -411,7 +408,7 @@ export function EpicTableRow({
       </TableRow>
 
       {/* Sub-epic rows (rendered when expanded) */}
-      {expanded && isParentEpic && (
+      {expanded && (
         <>
           {subEpicsLoading && (
             <TableRow className="bg-muted/20">

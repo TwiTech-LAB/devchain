@@ -227,6 +227,19 @@ describe('BackendBoundary', () => {
       text: "rejected this PC's API key",
       version: null,
     },
+    {
+      label: 'the stored API key does not open',
+      remote: {
+        id: REMOTE_ID,
+        name: 'lab-vm',
+        online: false,
+        apiKeyUnreadable: true,
+        version: null,
+        versionMatches: false,
+      },
+      text: 'cannot open the stored API key of remote "lab-vm"',
+      version: null,
+    },
   ] as const)('blocks page query when $label', async ({ remote, text, version }) => {
     remotes = [remote];
     mockSelectedProjectId = BOUND_PROJECT;

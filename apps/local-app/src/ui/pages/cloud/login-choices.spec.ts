@@ -71,6 +71,38 @@ describe('login choices', () => {
     });
   });
 
+  // The VM renews the login, so a second VM with the copy can end the login on both.
+  describe('a saved copy that its VM can still use', () => {
+    const copy = entry({
+      id: 'c1',
+      provider: 'codex',
+      kind: 'family',
+      label: 'Copy',
+      savedFrom: { remoteId: 'r-lab', name: 'vm-lab' },
+    });
+    const free = entry({ id: 'f2', provider: 'codex', kind: 'family' });
+    const other: LoginContext = { targetRemoteId: 'r-other', remoteNames };
+    const lab: LoginContext = { targetRemoteId: 'r-lab', remoteNames };
+
+    it.each([
+      ['a new VM', newVm],
+      ['another VM', other],
+    ])('is no default for %s, but can be chosen', (_name, context) => {
+      expect(defaultLoginChoice('codex', [copy], context)).toBe('skip');
+      expect(defaultLoginChoice('codex', [copy, free], context)).toBe('reuse:f2');
+      expect(loginOptions('codex', [copy], context)[1]).toEqual({
+        value: 'reuse:c1',
+        label: 'Copy · Login · may still be in use on vm-lab',
+        disabledReason: null,
+      });
+    });
+
+    it('is a normal login for its own VM', () => {
+      expect(defaultLoginChoice('codex', [copy], lab)).toBe('reuse:c1');
+      expect(loginOptions('codex', [copy], lab)[1].label).toBe('Copy · Login');
+    });
+  });
+
   it('preselects the only usable entry, a token or a free login', () => {
     const token = entry({ id: 't1', provider: 'claude', label: 'Main token' });
     expect(defaultLoginChoice('claude', [token], newVm)).toBe('reuse:t1');

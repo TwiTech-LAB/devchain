@@ -178,6 +178,26 @@ export function seedReplicaSource(sqlite: Database.Database): { claude: string; 
   seedProject('A');
   seedProject('B');
   seedProject('C');
+  for (const project of ['A', 'B']) {
+    insert('gate_events', {
+      id: `gate-${project}`,
+      project_id: project,
+      recorded_at: T,
+      fact: 'triage',
+      phase_root_id: 'deleted',
+    });
+    insert('work_events', {
+      id: `work-${project}`,
+      project_id: project,
+      source_event_id: `event-${project}`,
+      recorded_at: T,
+      occurred_at: T,
+      fact: 'epic_deleted',
+      epic_id: 'deleted',
+      root_epic_id: 'deleted',
+      root_kind: 'phase',
+    });
+  }
 
   const claude = ensureProvider(sqlite, 'prov-claude', 'claude', {
     API_KEY: 'secret-a',
@@ -297,7 +317,12 @@ export function seedReplicaSource(sqlite: Database.Database): { claude: string; 
     ...stamps,
   });
 
-  seedEpic('epic-1', 'A', { agent_id: 'agent-1' });
+  seedEpic('epic-1', 'A', {
+    agent_id: 'agent-1',
+    kind: 'remediation',
+    remediates_epic_id: 'source-root',
+    remediates_task_id: 'source-task',
+  });
   seedEpic('epic-2', 'A', { parent_id: 'epic-1' });
   seedEpic('epic-b', 'B');
   insert('epic_tags', { epic_id: 'epic-1', tag_id: 'tag-a', created_at: T });

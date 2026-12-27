@@ -1,5 +1,7 @@
+import { SessionUsageModule } from '../session-usage/session-usage.module';
 import { TrackHandoff } from './operations/track-handoff';
 import { WorktreesModule } from '../worktrees/worktrees.module';
+import { ProjectChangesModule } from '../project-changes/project-changes.module';
 import { TeamsStore } from '../teams/storage/teams.store';
 import { RemoteWorktreeGuard } from './operations/remote-worktree-guard';
 import { RemoteApiKeyManagementService } from './auth/remote-api-key-management.service';
@@ -27,6 +29,11 @@ import { OperatorPublicLinkModule } from '../operator-mcp/operator-public-link.m
 import { RemoteOperatorPublicSettingsService } from './services/remote-operator-public-settings.service';
 import { HostSkillSettingsController } from './host/host-skill-settings.controller';
 import { HostVaultController } from './host/host-vault.controller';
+import { HostPhonesController } from './host/host-phones.controller';
+import { RemotePhoneListService } from './services/remote-phone-list.service';
+import { E2eeModule } from '../e2ee/e2ee.module';
+import { CloudModule } from '../cloud/cloud.module';
+import { TunnelKeypairModule } from '../cloud-tunnel/tunnel-keypair.module';
 import { HostIntegrationsController } from './host/host-integrations.controller';
 import { RemoteIntegrationPushService } from './services/remote-integration-push.service';
 import { RemoteLinkWriterService } from './services/remote-link-writer.service';
@@ -178,11 +185,16 @@ import {
     SettingsModule,
     OperatorPublicLinkModule,
     StorageModule,
+    ProjectChangesModule,
+    SessionUsageModule,
     RealtimeBroadcastModule,
     EventsModule,
     ProjectWriteAdmissionModule,
     HostHelperModule,
     HostOperatorPublicSettingsModule,
+    E2eeModule,
+    CloudModule,
+    TunnelKeypairModule,
     SessionsModule,
     EpicTimeStoreModule,
     FileSyncModule,
@@ -210,6 +222,7 @@ import {
     HostSkillSettingsController,
     HostVaultController,
     HostIntegrationsController,
+    HostPhonesController,
     RemotesController,
     RemoteProbeController,
     RemoteOperationsController,
@@ -253,6 +266,7 @@ import {
     HostProviderUsageSettingsService,
     RemoteProviderUsageSettingsService,
     RemoteOperatorPublicSettingsService,
+    RemotePhoneListService,
     HostProviderSettingsService,
     RemoteProviderSettingsService,
     RemoteVaultPushService,

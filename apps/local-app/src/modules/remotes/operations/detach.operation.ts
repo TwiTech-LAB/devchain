@@ -248,6 +248,7 @@ export class DetachOperation implements RemoteOperationDefinition {
     this.transcripts.interrupt(operationId);
     this.docker.interrupt(operationId);
     this.dockerCopyBack.interrupt(operationId);
+    this.fileSync.interrupt(operationId, 'The Disconnect was cancelled.');
   }
 
   async completed(operation: RemoteOperation): Promise<void> {
@@ -530,7 +531,9 @@ export class DetachOperation implements RemoteOperationDefinition {
       );
       if (details.gitAdmissionClosed === true) details.gitAdmissionClosed = false;
     }
-    await this.bindings.delete(projectId);
+    await this.bindings.delete(projectId, {
+      ownerLost: operation.kind === 'detach' && details.force === true,
+    });
     this.gitOwner.clear(projectId);
   }
 

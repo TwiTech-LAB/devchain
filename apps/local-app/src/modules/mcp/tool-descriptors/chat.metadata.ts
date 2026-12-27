@@ -1,4 +1,11 @@
-import { SendMessageParamsSchema, PROJECT_ID_PREFIX_PATTERN } from '../dtos/mcp.dto';
+import {
+  PROJECT_ID_PREFIX_PATTERN,
+  REVIEW_EPIC_LIMIT,
+  REVIEW_FINDING_LIMIT,
+  SendMessageParamsSchema,
+} from '../dtos/mcp.dto';
+import { FINDING_REF_PATTERN } from '../../review-gates/finding-state';
+import { GATE_DECISIONS } from '../../storage/models/domain.models';
 import type { ToolMetadataEntry } from './types';
 
 export const chatMetadata: ToolMetadataEntry[] = [
@@ -30,6 +37,60 @@ export const chatMetadata: ToolMetadataEntry[] = [
           pattern: PROJECT_ID_PREFIX_PATTERN.source,
           description:
             'Reach the Project Owner by full project UUID or a valid 8+ character UUID prefix.',
+        },
+        review: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            'Only to ask for a code review or to answer one. Give exactly one of request and reply. It works between agents of this project.',
+          properties: {
+            request: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['epicIds'],
+              properties: {
+                epicIds: {
+                  type: 'array',
+                  minItems: 1,
+                  maxItems: REVIEW_EPIC_LIMIT,
+                  items: {
+                    type: 'string',
+                    minLength: 8,
+                    maxLength: 36,
+                    pattern: '^[a-f0-9-]+$',
+                  },
+                  description:
+                    'The finished epics. DevChain adds the epics that wait for the same approval: the phase, its other remediations, and the phases that the last review returned together. The delivered text lists them all, with the open findings.',
+                },
+              },
+            },
+            reply: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['to', 'decision'],
+              properties: {
+                to: {
+                  type: 'string',
+                  pattern: '^rv-[0-9a-f]{8}$',
+                  description: 'The ref in the request text.',
+                },
+                decision: { type: 'string', enum: GATE_DECISIONS },
+                findings: {
+                  type: 'array',
+                  maxItems: REVIEW_FINDING_LIMIT,
+                  items: { type: 'string', pattern: FINDING_REF_PATTERN.source },
+                  description:
+                    'Only with changes_requested: the refs that must be fixed, like C1 (critical) or D2 (defect). Repeat the ref of an earlier finding that is not fixed. An open one that you leave out counts as fixed.',
+                },
+                statusName: {
+                  type: 'string',
+                  minLength: 1,
+                  description:
+                    'Moves every epic of the request to this status, for example Done with an approval.',
+                },
+              },
+            },
+          },
         },
         message: {
           type: 'string',

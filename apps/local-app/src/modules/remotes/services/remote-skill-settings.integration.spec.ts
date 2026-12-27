@@ -9,6 +9,7 @@ import { ProviderAuthWritebackService } from '../../provider-auth/provider-auth-
 import { VmProvidersService } from '../../vm-providers/vm-providers.service';
 import { RemoteHealthService } from './remote-health.service';
 import { RemoteOperatorPublicSettingsService } from './remote-operator-public-settings.service';
+import { RemotePhoneListService } from './remote-phone-list.service';
 import { RemoteSharedVmService } from './remote-shared-vm.service';
 import { sharedVmGuardStub } from '../../../common/test/shared-vm.stub';
 import { HomeSharedVmNoticesService } from './home-shared-vm-notices.service';
@@ -131,6 +132,10 @@ describe('home skill settings push', () => {
         RemoteHostClient,
         RemoteSkillSettingsService,
         RemoteHealthService,
+        {
+          provide: RemotePhoneListService,
+          useValue: { exchange: async () => undefined, useHealth: () => undefined },
+        },
         {
           provide: RemoteOperatorPublicSettingsService,
           useValue: {

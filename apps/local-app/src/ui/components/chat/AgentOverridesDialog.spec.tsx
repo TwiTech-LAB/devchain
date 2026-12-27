@@ -4,7 +4,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AgentOverridesDialog, type AgentOverridesSavePayload } from './AgentOverridesDialog';
 import type { ProfileProviderConfig } from '@/ui/lib/provider-configs';
 import type { AgentOrGuest } from '@/ui/hooks/useChatQueries';
-import { providerModelQueryKeys } from '@/ui/lib/provider-model-query-keys';
 
 // Shim the shadcn/Radix Select with a native <select> so tests can drive it
 // deterministically (Radix Select relies on pointer events that jsdom lacks).
@@ -243,17 +242,6 @@ describe('AgentOverridesDialog', () => {
     expect(await screen.findByText('Default (config: high)')).toBeInTheDocument();
   });
 
-  it('normalizes a string model catalog left in the shared cache by the import wizard', async () => {
-    installFetch();
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    queryClient.setQueryData(providerModelQueryKeys.main('provider-1', 'home'), ['anthropic/opus']);
-
-    renderDialog({}, CONFIGS, queryClient);
-
-    expect(await screen.findByRole('option', { name: 'opus' })).toBeInTheDocument();
-    expect(screen.getByLabelText('Model')).toBeInTheDocument();
-  });
-
   it('hides the effort select for providers that do not support effort (agy)', async () => {
     installFetch({
       effortsByProvider: {
@@ -374,6 +362,39 @@ describe('AgentOverridesDialog', () => {
         modelOverride: null,
         effortOverride: null,
       } satisfies AgentOverridesSavePayload),
+    );
+  });
+
+  it('keeps the stored model override on save when the model list read fails', async () => {
+    installFetch({
+      effortsByProvider: {
+        'provider-1': {
+          efforts: [{ id: 'e1', name: 'high' }],
+          supportsEffort: true,
+          requiresModelForEffort: false,
+        },
+      },
+    });
+    const answer = global.fetch;
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).endsWith('/models')
+        ? ({ ok: false, status: 500, json: async () => ({}) } as Response)
+        : answer(input, init),
+    ) as unknown as typeof fetch;
+    const onSave = jest.fn().mockResolvedValue(undefined);
+    renderDialog({ agent: { ...baseAgent, modelOverride: 'zed/sonnet' }, onSave });
+
+    await screen.findByText(/could not load the model list/i);
+    expect(screen.getByLabelText('Model')).toHaveValue('zed/sonnet');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    await screen.findByRole('option', { name: 'high' });
+    fireEvent.change(screen.getByLabelText('Reasoning Effort'), { target: { value: 'high' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() =>
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({ modelOverride: 'zed/sonnet', effortOverride: 'high' }),
+      ),
     );
   });
 

@@ -9,10 +9,21 @@ import {
 } from '@/ui/lib/realtime-invalidation-registry';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 
-export type DeferredHoldReason = 'human_draft' | 'awaiting_quiet' | 'awaiting_idle';
+export type DeferredHoldReason =
+  | 'human_draft'
+  | 'operator_input'
+  | 'provider_prompt'
+  | 'terminal_menu'
+  | 'unsent_text'
+  | 'awaiting_quiet'
+  | 'awaiting_idle';
 
 export const HOLD_REASON_LABELS: Record<DeferredHoldReason, string> = {
   human_draft: 'Waiting for you to finish typing',
+  operator_input: "Text or a menu may be open in the agent's prompt",
+  provider_prompt: 'The agent waits for an answer in the terminal',
+  terminal_menu: 'A menu may be open in the terminal',
+  unsent_text: 'Unsent text may still be in the input box',
   awaiting_quiet: 'Waiting for terminal quiet',
   awaiting_idle: 'Waiting for provider idle',
 };
@@ -26,6 +37,9 @@ export interface PoolDetails {
   humanHeldMessageCount: number;
   humanReleaseEligibleAt?: number;
   holdReason?: DeferredHoldReason;
+  logPromptIds?: string[];
+  hasDraft?: boolean;
+  permissionMarks?: { requestId: string; requests: number }[];
   forceEligibleAt?: number;
   activeSessionId?: string;
   deferredMessageIds?: string[];
@@ -41,8 +55,7 @@ export interface PoolDetails {
 /** Server-derived Send now eligibility; never inferred from waitingMs or held counts. */
 export function isForceEligible(pool: PoolDetails, now: number): boolean {
   return (
-    pool.holdReason !== undefined &&
-    pool.holdReason !== 'human_draft' &&
+    (pool.holdReason === 'awaiting_quiet' || pool.holdReason === 'awaiting_idle') &&
     pool.forceEligibleAt !== undefined &&
     pool.forceEligibleAt <= now &&
     pool.activeSessionId !== undefined &&
@@ -76,6 +89,18 @@ interface PoolsResponse {
 
 type FetchFn = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+interface ConflictBody {
+  message?: string;
+  code?: string;
+}
+
+/** The body of a refusal. Throws its message when the agent waits for an answer in the terminal. */
+async function readConflict(response: Response): Promise<ConflictBody> {
+  const body = (await response.json().catch(() => ({}))) as ConflictBody;
+  if (body.code === 'PROMPT_OPEN') throw new Error(body.message);
+  return body;
+}
+
 async function fetchPools(projectId: string, fetchFn: FetchFn): Promise<PoolDetails[]> {
   const res = await fetchFn(`/api/sessions/pools?projectId=${encodeURIComponent(projectId)}`);
   if (!res.ok) {
@@ -101,9 +126,7 @@ async function forceDeferred(
     },
   );
   if (response.status === 409) {
-    throw new ForceConflictError(
-      (await response.json().catch(() => ({}))).message ?? 'Snapshot changed',
-    );
+    throw new ForceConflictError((await readConflict(response)).message ?? 'Snapshot changed');
   }
   if (!response.ok) {
     throw new Error('Failed to force-send messages.');
@@ -111,9 +134,26 @@ async function forceDeferred(
   return response.json() as Promise<ForceDeliveryResult>;
 }
 
+export interface HumanReleaseRequest {
+  agentId: string;
+  /** The person saw the warning about a menu. Without it the server refuses over a menu. */
+  menuWarningShown?: boolean;
+  draftWarningShown?: boolean;
+  logPromptIds?: string[];
+  permissionMarks?: PoolDetails['permissionMarks'];
+  permissionWarningShown?: boolean;
+}
+
 async function releaseHumanHold(
   projectId: string,
-  agentId: string,
+  {
+    agentId,
+    menuWarningShown,
+    draftWarningShown,
+    logPromptIds,
+    permissionWarningShown,
+    permissionMarks,
+  }: HumanReleaseRequest,
   fetchFn: FetchFn,
 ): Promise<void> {
   const response = await fetchFn(
@@ -121,9 +161,17 @@ async function releaseHumanHold(
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projectId }),
+      body: JSON.stringify({
+        projectId,
+        menuWarningShown,
+        draftWarningShown,
+        logPromptIds,
+        permissionWarningShown,
+        permissionMarks,
+      }),
     },
   );
+  if (response.status === 409) await readConflict(response);
   if (!response.ok) {
     throw new Error(
       response.status === 409
@@ -158,8 +206,9 @@ export function useMessagePools(projectId: string | null) {
   });
 
   const releaseMutation = useMutation({
-    mutationFn: (agentId: string) => releaseHumanHold(projectId!, agentId, apiFetch),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: poolsQueryKey }),
+    mutationFn: (request: HumanReleaseRequest) => releaseHumanHold(projectId!, request, apiFetch),
+    // Also after a refusal: it can have changed the reason why the messages wait.
+    onSettled: () => queryClient.invalidateQueries({ queryKey: poolsQueryKey }),
   });
 
   const forceMutation = useMutation({
@@ -193,7 +242,7 @@ export function useMessagePools(projectId: string | null) {
     isLoading,
     error,
     releaseHumanHeldMessages: releaseMutation.mutateAsync,
-    releasingAgentId: releaseMutation.isPending ? releaseMutation.variables : null,
+    releasingAgentId: releaseMutation.isPending ? releaseMutation.variables.agentId : null,
     forceDeferredDelivery: forceMutation.mutateAsync,
     forcingAgentId: forceMutation.isPending ? (forceMutation.variables?.agentId ?? null) : null,
   };

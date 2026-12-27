@@ -662,22 +662,21 @@ describe('projectRecovery', () => {
     });
   }
 
-  it('offers Retry and Cancel before bind_remote has started', () => {
-    expect(projectRecovery(failedAttach('pending'))).toEqual(['retry', 'cancel']);
-  });
-
-  it.each(['running', 'failed'] as const)('offers only Retry with bind_remote %s', (state) => {
-    expect(projectRecovery(failedAttach(state))).toEqual(['retry']);
-  });
+  it.each(['pending', 'running', 'failed'] as const)(
+    'offers only Retry with bind_remote %s',
+    (state) => {
+      expect(projectRecovery(failedAttach(state))).toEqual(['retry']);
+    },
+  );
 
   it('offers Retry and "Disconnect instead" after bind_remote is done', () => {
     expect(projectRecovery(failedAttach('done'))).toEqual(['retry', 'disconnect-instead']);
   });
 
-  it('offers Retry, Cancel and "Force disconnect" for a failed detach', () => {
+  it('offers Retry and "Force disconnect" for a failed detach', () => {
     expect(
       projectRecovery(operation({ kind: 'detach', projectId: 'p1', state: 'failed' })),
-    ).toEqual(['retry', 'cancel', 'force-disconnect']);
+    ).toEqual(['retry', 'force-disconnect']);
   });
 
   it('has nothing for a running or non-project operation', () => {
@@ -942,6 +941,25 @@ describe('API key rejection status', () => {
     expect(attentionItems(ctx)).toContainEqual(
       expect.objectContaining({
         key: 'api-key:vm1',
+        action: { kind: 'enter-api-key', label: 'Enter API key', remoteId: 'vm1' },
+      }),
+    );
+  });
+
+  it('shows a stored key that does not open instead of offline, with the same recovery', () => {
+    const vm = remote({ online: false, apiKeyUnreadable: true });
+    const ctx = context({ remotes: [vm] });
+    const text = 'DevChain cannot open the stored API key of this VM. Enter it again.';
+    const status = vmStatus(vm, ctx);
+    expect(status).toMatchObject({
+      state: 'api-key-unreadable',
+      note: text,
+      action: { kind: 'enter-api-key' },
+    });
+    expect(vmMenuItems(vm, status, false).map(({ key }) => key)).toContain('enter-api-key');
+    expect(attentionItems(ctx)).toContainEqual(
+      expect.objectContaining({
+        text: `${vm.name}: ${text}`,
         action: { kind: 'enter-api-key', label: 'Enter API key', remoteId: 'vm1' },
       }),
     );

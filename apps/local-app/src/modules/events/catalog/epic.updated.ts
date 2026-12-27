@@ -1,3 +1,4 @@
+import { EPIC_KINDS } from '../../storage/models/domain.models';
 import { z } from 'zod';
 
 // Actor schema: who triggered this event (null if unknown/system)
@@ -5,6 +6,7 @@ const actorSchema = z
   .object({
     type: z.enum(['agent', 'guest']),
     id: z.string().min(1),
+    sessionId: z.string().min(1).optional(),
   })
   .nullable()
   .optional();
@@ -62,6 +64,9 @@ export const epicUpdatedEvent = {
     actor: actorSchema, // Who triggered this event (null if unknown/system)
     recipientIds: z.array(z.string().min(1)).optional(),
     changes: z.object({
+      kind: z
+        .object({ previous: z.enum(EPIC_KINDS).nullable(), current: z.enum(EPIC_KINDS).nullable() })
+        .optional(),
       title: titleChangeSchema.optional(),
       description: descriptionChangeSchema.optional(),
       trackId: z

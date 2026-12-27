@@ -82,6 +82,19 @@ describe('Jira owned mutations and description editing', () => {
     );
   });
 
+  it('canHoldComment accepts content that needs more than one paragraph', () => {
+    const paragraph = {
+      type: 'paragraph' as const,
+      content: [{ type: 'text' as const, text: 'a', marks: [] }, { type: 'hardBreak' as const }],
+    };
+    expect(
+      providerWith(jest.fn()).ownedMutations!.canHoldComment({
+        version: 1,
+        blocks: [paragraph, paragraph],
+      }),
+    ).toBe(true);
+  });
+
   it('updateOwnedComment PUTs the canonical ADF body through the exact-comment endpoint', async () => {
     const requestJson = jest.fn().mockResolvedValue({ id: '10000' });
     const provider = providerWith(requestJson);

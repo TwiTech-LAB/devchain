@@ -26,7 +26,7 @@ export async function captureSnapshotEpicAssignments(
   const assignments = new Map<string, string>();
   for await (const epics of projectEpicPages(projectId, storage)) {
     for (const epic of epics) {
-      if (!epic.agentId) continue;
+      if (!epic.agentId || epic.trackId) continue;
       const name = agentNames.get(epic.agentId);
       if (!name?.trim()) {
         throw new ValidationError(
@@ -67,9 +67,12 @@ export function restoreSnapshotEpicAssignmentsInTransaction(
   storage: Pick<StorageService, 'listEpicsSync' | 'updateEpicInTransaction'>,
 ) {
   const updates: EpicAssignmentUpdate[] = [];
-  const { items } = storage.listEpicsSync(projectId, ALL_PROJECT_ROWS);
-  const epicsTotal = items.length;
-  collectSnapshotUpdates(items, assignments, recreatedAgents, updates);
+  // An epic can move into a track after the capture; a Main agent cannot own it there.
+  const mainEpics = storage
+    .listEpicsSync(projectId, ALL_PROJECT_ROWS)
+    .items.filter(({ trackId }) => !trackId);
+  const epicsTotal = mainEpics.length;
+  collectSnapshotUpdates(mainEpics, assignments, recreatedAgents, updates);
   for (const { epicId, agentId, version } of updates) {
     storage.updateEpicInTransaction(epicId, { agentId }, version);
   }

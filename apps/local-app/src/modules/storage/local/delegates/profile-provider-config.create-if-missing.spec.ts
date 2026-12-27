@@ -1,5 +1,6 @@
 import { ProfileProviderConfigStorageDelegate } from './profile-provider-config.delegate';
 import type { StorageDelegateContext } from './base-storage.delegate';
+import { ProjectChangeJournal } from '../../../project-changes/project-change-journal';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import type Database from 'better-sqlite3';
 
@@ -34,6 +35,7 @@ function createDelegate(overrides?: {
   const context: StorageDelegateContext = {
     db: mockDb,
     rawClient: mockRawClient,
+    journal: new ProjectChangeJournal(),
   };
 
   const delegate = new ProfileProviderConfigStorageDelegate(context);

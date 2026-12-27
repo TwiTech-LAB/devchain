@@ -454,6 +454,16 @@ const cases = {
     fallback: operationFailure,
     serverMessage: true,
   },
+  readPhonesBeforeReset: {
+    invoke: (api, signal) => api.readPhonesBeforeReset('vm', signal),
+    url: '/api/remotes/vm/phones-before-reset',
+    init: (signal) => ({ signal }),
+    backend: HOME_BACKEND,
+    response: { readable: true, phones: [{ kid: 'k', name: 'Pixel' }], notSaved: 0 },
+    result: { readable: true, phones: [{ kid: 'k', name: 'Pixel' }], notSaved: 0 },
+    fallback: operationFailure,
+    serverMessage: true,
+  },
   notifySharedVm: {
     invoke: (api) => api.notifySharedVm('vm', { action: 'reset', message: 'Please disconnect' }),
     url: '/api/remotes/vm/shared-vm/notify',

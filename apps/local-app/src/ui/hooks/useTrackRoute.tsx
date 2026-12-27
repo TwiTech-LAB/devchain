@@ -16,6 +16,7 @@ import {
   type Location,
 } from 'react-router-dom';
 import type { NativeBoardEntry } from '@/ui/lib/external-board';
+import { ANALYTICS_PARAM_KEYS, type AnalyticsExtent } from '@/ui/lib/analytics';
 import { ParamKeyMap } from '@/ui/lib/url-filters';
 
 interface ProjectIntent {
@@ -24,6 +25,8 @@ interface ProjectIntent {
 }
 
 interface TrackEntry {
+  /** The rows loaded into the Analytics lists of this entry. A project change drops them. */
+  analytics?: AnalyticsExtent;
   intent?: ProjectIntent;
   projectId: string | null;
   board?: NativeBoardEntry['board'];
@@ -71,6 +74,9 @@ function withoutProject(
   if (board) {
     for (const key of [ParamKeyMap.parent, 'parent', ParamKeyMap.page, 'page']) params.delete(key);
   }
+  if (matchPath('/analytics', location.pathname)) {
+    for (const key of Object.values(ANALYTICS_PARAM_KEYS)) params.delete(key);
+  }
   return params;
 }
 
@@ -80,7 +86,11 @@ export function useTrackRoutePending() {
 }
 
 function isTrackPage(pathname: string) {
-  return !!(matchPath('/board', pathname) || matchPath('/reviews', pathname));
+  return !!(
+    matchPath('/board', pathname) ||
+    matchPath('/reviews', pathname) ||
+    matchPath('/analytics', pathname)
+  );
 }
 
 function matchesOwner(entry: TrackEntry, project: RouteProject, revisiting: boolean) {
@@ -192,7 +202,11 @@ export function useTrackRoute(projectId: string | null | undefined) {
     [location, switching],
   );
   const setSearch = useCallback(
-    (search: string, replace: boolean, state: Pick<TrackEntry, 'board' | 'implicitMain'>) => {
+    (
+      search: string,
+      replace: boolean,
+      state: Pick<TrackEntry, 'board' | 'implicitMain' | 'analytics'>,
+    ) => {
       if (!projectId || pending || committedSearch.current !== setSearch) return;
       navigate(
         { pathname: location.pathname, search, hash: location.hash },

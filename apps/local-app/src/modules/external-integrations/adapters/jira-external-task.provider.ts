@@ -222,6 +222,7 @@ export class JiraExternalTaskProvider implements ExternalTaskProvider {
       this.findComment(credentials, context, remoteTaskId, commentId),
     deleteComment: (credentials, context, remoteTaskId, commentId) =>
       this.deleteComment(credentials, context, remoteTaskId, commentId),
+    canHoldComment: () => true,
     updateOwnedComment: (credentials, context, remoteTaskId, commentId, document) =>
       this.updateOwnedComment(credentials, context, remoteTaskId, commentId, document),
   };

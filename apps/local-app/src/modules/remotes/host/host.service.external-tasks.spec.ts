@@ -49,6 +49,7 @@ function setup(claimed = true) {
     none,
     { isClaimedHost: () => claimed } as never,
     events as never,
+    none,
   );
   return { service, storage, events };
 }

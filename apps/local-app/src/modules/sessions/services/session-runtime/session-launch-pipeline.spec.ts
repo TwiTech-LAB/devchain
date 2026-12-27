@@ -80,6 +80,7 @@ import { TerminalIOService } from '../../../terminal/services/terminal-io/termin
 import {
   ShellForegroundError,
   InterruptedPasteError,
+  PromptHeldError,
   ForegroundUnavailableError,
 } from '../../../terminal/services/terminal-io/delivery';
 import { vaultInstructionBlock } from '../../../vault/vault-instructions';
@@ -188,7 +189,7 @@ describe('SessionLaunchPipeline', () => {
         status: 'running',
       },
     ]);
-    mocks.terminalIO.sessionExists.mockResolvedValue(true);
+    mocks.terminalIO.checkSession.mockResolvedValue('alive');
 
     await expect(pipeline.launch(launchDto, admit)).resolves.toMatchObject({
       id: 'existing',
@@ -293,7 +294,7 @@ describe('SessionLaunchPipeline', () => {
   // The pipeline's wiring is observable at the terminal and event boundaries.
   it('starts the bound fork without a prompt and publishes the four launch events in order', async () => {
     const { pipeline, mocks, prepared, discard } = setupPreparedFork();
-    const { typeCommand, waitForOutput, deliver, deliverImmediate, sessionExists } =
+    const { typeCommand, waitForOutput, deliver, deliverImmediate, checkSession } =
       mocks.terminalIO;
     const { afterCommand } = mocks.preparedProviderRuntime;
     const { publish } = mocks.eventsService;
@@ -301,7 +302,7 @@ describe('SessionLaunchPipeline', () => {
     const launched: SessionDetailDto = await pipeline.launchPreparedFork(prepared);
 
     expect(launched).toMatchObject({ id: prepared.sessionId, ...binding });
-    expect(sessionExists).not.toHaveBeenCalled();
+    expect(checkSession).not.toHaveBeenCalled();
     expect(mocks.storage.getInitialSessionPrompt).not.toHaveBeenCalled();
     expect(mocks.vaultLaunch.hasAccess).not.toHaveBeenCalled();
     expect(waitForOutput).not.toHaveBeenCalled();
@@ -377,6 +378,7 @@ describe('SessionLaunchPipeline', () => {
             all: jest
               .fn()
               .mockReturnValue([{ id: orphanId, tmux_session_id: 'dead-tmux', status: 'running' }]),
+            get: jest.fn(),
           };
         }
         if (sql.includes("SET status = 'stopped'")) return { run: stopOrphan };
@@ -1004,6 +1006,29 @@ describe('SessionLaunchPipeline', () => {
         );
       },
     );
+
+    it('finishes the launch while the initial prompt waits after a key of the operator', async () => {
+      const { pipeline, mocks } = createLaunchPipelineHarness();
+      mocks.storage.getInitialSessionPrompt.mockResolvedValue({ content: 'Hello agent' });
+      mocks.terminalIO.deliver.mockRejectedValueOnce(new PromptHeldError());
+      const deliverAfterHold = jest.fn(
+        (_target: unknown, _attempt: () => Promise<unknown>) => new Promise(() => undefined),
+      );
+      Object.assign(mocks.terminalIO, { deliverAfterHold });
+
+      const result = await runWithTimers<SessionDetailDto>(() => pipeline.launch(launchDto, admit));
+
+      expect(result.status).toBe('running');
+      expect(deliverAfterHold).toHaveBeenCalledTimes(1);
+      const [, attempt] = deliverAfterHold.mock.calls[0];
+      await attempt();
+      expect(mocks.terminalIO.deliver).toHaveBeenCalledTimes(2);
+      expect(mocks.terminalIO.deliver).toHaveBeenLastCalledWith(
+        deliverAfterHold.mock.calls[0][0],
+        expect.stringContaining('Hello agent'),
+        expect.anything(),
+      );
+    });
 
     it.each([undefined, 'stdin'] as const)(
       'leaves interrupted pane input untouched on %s prompt launch',

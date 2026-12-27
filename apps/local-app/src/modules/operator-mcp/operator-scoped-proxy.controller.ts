@@ -38,7 +38,7 @@ export class OperatorScopedProxyController {
     const parsed = scopedProxyRequest.safeParse(body);
     if (!parsed.success || request.headers[SCOPED_OPERATOR_HEADER] !== parsed.data.owner.peerId)
       throw new ForbiddenException();
-    const { context, owner, id, args, tool, method, path } = parsed.data;
+    const { context, owner, id, args, tool, method, path, waitPermit } = parsed.data;
     const operation = this.catalog.get(args.operation);
     if (
       !operation ||
@@ -47,12 +47,13 @@ export class OperatorScopedProxyController {
       operation.routing === 'home'
     )
       throw new ForbiddenException();
-    const authority = { context, owner };
+    const authority = { context, owner, viaHome: true as const };
     let uncertain = false;
     let projectAccess: OperatorProjectAccess | undefined;
     const result = await this.service.callTool(tool, args, {
       kind: 'oauth',
       authority,
+      waitPermit,
       currentAuthority: () => (this.keys.allows(request.raw, 'http', true) ? null : authority),
       reportUnknownOutcome: () => {
         uncertain = true;

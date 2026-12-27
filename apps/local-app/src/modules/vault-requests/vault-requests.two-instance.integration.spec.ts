@@ -26,6 +26,7 @@ import {
 import { canaryForms, dumpDatabase, expectNoCanaries } from '../../common/test/vault-canary.helper';
 import { AgentMessageDeliveryService } from '../agent-message-delivery/agent-message-delivery.service';
 import { EventsService } from '../events/services/events.service';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
 import { HostApiKeyService } from '../remotes/host/host-api-key.service';
 import { HostHelperService } from '../remotes/host/host-helper.service';
 import { RemoteHostClient } from '../remotes/operations/remote-host.client';
@@ -294,6 +295,19 @@ describe('Vault requests from an agent on a VM, answered at home', () => {
     expect(eventsNamed('host', 'vault.request.resolved')).toEqual([
       expect.objectContaining({ requestId, status: 'fulfilled', agentId: 'agent-1' }),
     ]);
+    // Only the VM, which owns the request, records its changes.
+    const changesOf = ({ app }: TestInstance) => {
+      const journal = app.get(ProjectChangeJournal);
+      const { generation, floor } = journal.readAfter('A', null, 0);
+      return journal
+        .readAfter('A', generation, floor)
+        .entries.flatMap(({ kind, code, ref }) => (kind === 'vault_request' ? [[code, ref]] : []));
+    };
+    expect(changesOf(host())).toEqual([
+      ['pending', requestId],
+      ['resolved', requestId],
+    ]);
+    expect(changesOf(home())).toEqual([]);
     await waitForValue(async () => hostNotices.mock.calls.length === 1, 2_000);
     expect(noticesTo(hostNotices)).toEqual([
       [

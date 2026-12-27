@@ -12,8 +12,12 @@ import { flushSync } from 'react-dom';
 import type { Socket } from 'socket.io-client';
 import {
   FormSendAckSchema,
+  PROMPT_PASTE_RETRY_WINDOW_MS,
+  TerminalPromptPasteAckSchema,
   formSendTimeoutMs,
   type FormSendInput,
+  type TerminalFormTextInput,
+  type TerminalPromptPasteFailureCode,
 } from '@/modules/terminal/dtos/ws-envelope.dto';
 import type { BackendId, FetchFn } from '@/ui/lib/api-transport';
 import { toast } from '@/ui/hooks/use-toast';
@@ -42,6 +46,27 @@ interface Attempt {
   acknowledgedImages: number;
 }
 
+const PROMPT_OPEN =
+  'The agent waits for an answer. Answer it in the terminal, or press Escape to close the prompt. Then send again.';
+
+/** Refusals that prove that this press wrote nothing. Any other failure leaves it unknown. */
+const NOT_SENT: Partial<Record<TerminalPromptPasteFailureCode, string>> = {
+  NOT_AUTHORITY: 'Another window took control of this terminal.',
+  NOT_SUBSCRIBER: 'This page was not connected to the terminal.',
+  UNKNOWN_SESSION: 'This terminal session is not running.',
+  BUSY: 'The terminal has too many recent requests. Wait a minute.',
+  INVALID_REQUEST: 'DevChain did not accept the request.',
+  TMUX_UNAVAILABLE: 'DevChain could not reach the terminal session.',
+  PROMPT_NOT_CLEAR: PROMPT_OPEN,
+};
+/** The server refuses these before it looks up the request ID, so they say nothing about it. */
+const ID_NOT_CHECKED = new Set<string>([
+  'NOT_AUTHORITY',
+  'NOT_SUBSCRIBER',
+  'UNKNOWN_SESSION',
+  'BUSY',
+]);
+
 type DraftRef = { current: FormDraft };
 
 // The terminal view can disappear while validation, upload, or an acknowledged
@@ -56,18 +81,32 @@ function createForm(
 
   const root: DraftRef = { current: emptyFormDraft() };
   let sending: Attempt | null = null;
-  let snapshot: { draft: FormDraft; attempt: Attempt | null } = {
+  let sendingText = false;
+  /**
+   * A text send without a clear result. While the box is not edited (`revision`), the next press
+   * repeats `requestId`; null if the server would only repeat a stored failure. `pressedAt` is the
+   * first press with this ID, because a repeated one does not extend the server's memory.
+   */
+  let unconfirmed: { requestId: string | null; revision: number; pressedAt: number } | null = null;
+  let unconfirmedToast: ReturnType<typeof toast> | null = null;
+  const takeSnapshot = () => ({
     draft: root.current,
-    attempt: null,
-  };
+    attempt: sending,
+    sendingText,
+    unconfirmed: unconfirmed && {
+      edited: unconfirmed.revision !== editRevision,
+    },
+  });
   const listeners = new Set<() => void>();
   const publish = () => {
-    snapshot = { draft: root.current, attempt: sending };
+    snapshot = takeSnapshot();
     for (const listener of listeners) listener();
   };
   const commit = (next: FormDraft, owner: DraftRef = root) => {
     owner.current = next;
-    if (owner === root) publish();
+    if (owner !== root) return;
+    if (!next.text && !next.images.length) unconfirmed = null;
+    publish();
   };
   const updateAttempt = (next: Attempt | null) => {
     sending = next;
@@ -75,6 +114,7 @@ function createForm(
   };
   let counter = 0;
   let editRevision = 0;
+  let snapshot = takeSnapshot();
   const scope = new AbortController();
   const lifetime = scope.signal;
   const uploads = new Map<number, AbortController>();
@@ -267,10 +307,78 @@ function createForm(
     };
     tail = tail.then(stage, stage);
   };
+  const removeSentText = (sent: string) => {
+    const draft = root.current;
+    if (!draft.text.startsWith(sent) || draft.images.some((image) => image.start < sent.length))
+      return;
+    const el = attached?.current;
+    const [start, end] = [el?.selectionStart ?? 0, el?.selectionEnd ?? 0];
+    const direction = el?.selectionDirection;
+    flushSync(() => commit(replaceFormRange(draft, 0, sent.length, '').draft));
+    el?.setSelectionRange(
+      Math.max(0, start - sent.length),
+      Math.max(0, end - sent.length),
+      direction,
+    );
+  };
+  // The result can arrive after the form is gone: then it only shows a toast.
+  const sendText = async (claimFocus: () => void) => {
+    const { text } = root.current;
+    if (sendingText || lifetime.aborted || !socket.connected || !text.trim()) return;
+    const revision = editRevision;
+    const previous = unconfirmed?.revision === revision ? unconfirmed : null;
+    const repeated = Boolean(previous?.requestId);
+    const requestId = previous?.requestId ?? createPasteRequestId();
+    const pressedAt = previous?.requestId ? previous.pressedAt : Date.now();
+    sendingText = true;
+    publish();
+    const raw = await new Promise<unknown>((resolve) => {
+      claimFocus();
+      socket
+        .timeout(formSendTimeoutMs(1))
+        .emit(
+          'terminal:input',
+          { kind: 'form-text', sessionId, requestId, data: text } satisfies TerminalFormTextInput,
+          (error: Error | null, ack: unknown) => resolve(error ? null : ack),
+        );
+    }).catch(() => null);
+    sendingText = false;
+    const parsed = TerminalPromptPasteAckSchema.safeParse(raw);
+    const code = parsed.success && parsed.data.requestId === requestId ? parsed.data.code : null;
+    if (code === 'OK') {
+      if (repeated) unconfirmedToast?.dismiss();
+      unconfirmed = null;
+      publish();
+      if (!lifetime.aborted) removeSentText(text);
+      return;
+    }
+    const stillUnknown = repeated && code !== null && ID_NOT_CHECKED.has(code);
+    const reason = code && NOT_SENT[code];
+    if (reason && !stillUnknown) {
+      if (repeated && unconfirmed) unconfirmed = { ...unconfirmed, requestId: null };
+      publish();
+      toast({ title: 'Message not sent', description: reason, variant: 'destructive' });
+      return;
+    }
+    if (!lifetime.aborted && root.current.text)
+      unconfirmed = {
+        requestId: code === null || stillUnknown ? requestId : null,
+        revision,
+        pressedAt,
+      };
+    publish();
+    unconfirmedToast?.dismiss();
+    unconfirmedToast = toast({
+      title: 'Could not confirm',
+      description: 'Check the terminal before you send again.',
+      variant: 'destructive',
+    });
+  };
   const send = async (subscribed: boolean, writer: boolean) => {
     const source = attached;
     const previous = sending;
     if (
+      sendingText ||
       !projectId ||
       lifetime.aborted ||
       !socket.connected ||
@@ -334,9 +442,12 @@ function createForm(
         source.current.focus();
     } else if (ack.status === 'rejected' && ack.confirmedSegments === 0) {
       updateAttempt(null);
+      const isPromptOpen = ack.code === 'PROMPT_NOT_CLEAR';
       toast({
-        title: 'Draft retained',
-        description: 'The terminal did not accept any segments. Review the draft and send again.',
+        title: isPromptOpen ? 'Message not sent' : 'Draft retained',
+        description: isPromptOpen
+          ? PROMPT_OPEN
+          : 'The terminal did not accept any segments. Review the draft and send again.',
         variant: 'destructive',
       });
     } else {
@@ -369,6 +480,13 @@ function createForm(
     },
     paste,
     send,
+    sendText,
+    /** Whether Enter can send: never when it could deliver an unconfirmed text a second time. */
+    enterSends: () => {
+      if (unconfirmed?.revision !== editRevision) return true;
+      const age = Date.now() - unconfirmed.pressedAt;
+      return unconfirmed.requestId !== null && age >= 0 && age < PROMPT_PASTE_RETRY_WINDOW_MS;
+    },
     remove,
     edit: () => {
       if (sending?.state === 'retryable' && sending.confirmed === 0) updateAttempt(null);
@@ -377,6 +495,7 @@ function createForm(
       if (!lifetime.aborted && !sending) void upload(number);
     },
     clear: () => {
+      editRevision++;
       commit(emptyFormDraft());
       updateAttempt(null);
     },

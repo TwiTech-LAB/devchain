@@ -286,13 +286,38 @@ describe('Proxmox VM lifecycle against a fake API', () => {
     expect(await lifecycle.isOperationClone(connection.id, 150, 'dc-alpha', 'operation-one')).toBe(
       false,
     );
+    const requests = { settle: async () => undefined, save: async () => undefined };
     await expect(
-      lifecycle.destroyCreated(connection.id, 199, 'dc-alpha', 'operation-one'),
+      lifecycle.destroyCreated(connection.id, 199, 'dc-alpha', 'operation-one', requests),
     ).rejects.toThrow('cancellation guard');
-    await lifecycle.destroyCreated(connection.id, 101, 'dc-alpha', 'operation-one');
+    await lifecycle.destroyCreated(connection.id, 101, 'dc-alpha', 'operation-one', requests);
     expect(api.vms.has(101)).toBe(false);
     expect(api.vms.has(199)).toBe(true);
     expect(api.vms.has(100)).toBe(true);
+  });
+
+  it('sends no delete when another VM takes the VMID after the stop', async () => {
+    const image = lifecycle.image('https://images.example/devchain-host-1.4.0.qcow2', SHA);
+    await lifecycle.ensureTemplate(
+      connection.id,
+      image,
+      100,
+      await lifecycle.ensureImage(connection.id, image),
+    );
+    await lifecycle.clone(connection.id, 100, 101, 'dc-alpha', 'operation-one');
+    await lifecycle.start(connection.id, 101);
+    const stop = api.stopVm.bind(api);
+    api.stopVm = async (...args) => {
+      api.vms.get(101)!.description = 'devchain-operation-id=operation-two';
+      return stop(...args);
+    };
+    await expect(
+      lifecycle.destroyCreated(connection.id, 101, 'dc-alpha', 'operation-one', {
+        settle: async () => undefined,
+        save: async () => undefined,
+      }),
+    ).rejects.toThrow('cancellation guard');
+    expect(api.vms.get(101)?.status).toBe('stopped');
   });
 
   it('recovers its own clone after a lost response and refuses a competing VMID', async () => {

@@ -1,3 +1,5 @@
+import { PRIVATE_KEY, TOKEN, URL_AUTH } from '../../../common/secrets/secret-patterns';
+
 export interface FinalAnswer {
   turnId: string;
   completedAt: string;
@@ -23,15 +25,10 @@ export function isReportText(value: unknown): value is string {
   );
 }
 
-const PRIVATE_KEY =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi;
-const URL_AUTH = /\b([a-z][a-z\d+.-]{0,31}:\/\/)[^\s/?#<>"`\\]*@/gi;
 const AUTH_HEADER = /\b((?:proxy-)?authorization["']?\s*[:=]\s*)[^\r\n]+/gi;
 const AUTH_VALUE = /\b(bearer\s+)[a-z\d._~+/=-]+/gi;
 const ASSIGNMENT =
   /\b([\w.-]{0,80}(?:token|key|password|passwd|passphrase|secret|pwd)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|\S+?(?=\s|[,;&][\w.-]{1,80}[:=]|$))/gi;
-const TOKEN =
-  /\b(?:(?:dc[ok]_|sk-|[sr]k_(?:test|live)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|npm_|hf_|AIza|ya29\.)[\w.-]{8,}|(?:AKIA|ASIA)[A-Z\d]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)/g;
 
 export function redactReportText(text: string): string {
   const safe = text

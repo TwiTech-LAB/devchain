@@ -8,6 +8,11 @@ import {
 /** Vault metadata as the routes return it: no ciphertext, no payload. */
 export type ProviderAuthEntryDto = Omit<ProviderAuthEntry, 'payloadCiphertext'>;
 
+export interface ProviderAuthListItem extends ProviderAuthEntryDto {
+  /** The VM that this login was saved from, while that VM can still use it. */
+  savedFrom: { remoteId: string; name: string } | null;
+}
+
 const ENV_KEY_MESSAGE = 'envKey must be an upper-case style environment variable name';
 
 export const ProviderAuthEnvKeySchema = z
@@ -28,6 +33,67 @@ export const ProviderAuthEnvValueSchema = z
   .refine((value) => !/[\0\r\n]/.test(value), {
     message: 'The value must be a single line without control characters.',
   });
+
+/** The VM has a login that no stored entry has, so it is lost when the operation goes on. */
+export const PROVIDER_AUTH_LOGIN_NOT_STORED = 'PROVIDER_AUTH_LOGIN_NOT_STORED';
+
+/** A login that only the VM has. `id` is its fingerprint, which is valid for one operation. */
+export interface UnsavedLogin {
+  name: string;
+  id: string;
+  /** The VM's content is a readable login, so the user can store it as a new entry. */
+  savable?: true;
+}
+
+/** An entry that one operation made from a login of the VM. `id` is the `UnsavedLogin` id. */
+export interface LoginCopy {
+  name: string;
+  id: string;
+  entryId: string;
+  /** `updatedAt` of the entry after this operation wrote it; another time shows a later change. */
+  updatedAt: string;
+}
+
+/** A copy that stays after a Cancel. */
+export interface KeptLoginCopy extends LoginCopy {
+  /** Absent when the user changed the entry or uses it. */
+  reason?: 'unproven' | 'delete-failed';
+}
+
+/**
+ * The logins that the user has not accepted to lose. `changed`: the user accepted a login of this
+ * name, and it is another one now. An entry of another shape counts for nothing.
+ */
+export function unconfirmedLogins(
+  unsaved: readonly UnsavedLogin[] = [],
+  confirmed: readonly UnsavedLogin[] = [],
+): Array<UnsavedLogin & { changed: boolean }> {
+  return unsaved
+    .filter(
+      (login) =>
+        login.id && !confirmed.some(({ name, id }) => name === login.name && id === login.id),
+    )
+    .map((login) => ({ ...login, changed: confirmed.some(({ name }) => name === login.name) }));
+}
+
+/** What the user loses. It also fits Change logins, where the VM itself stays. */
+export function unsavedLoginsText(logins: Array<{ name: string; changed: boolean }>): string {
+  const names = logins.map(({ name }) => name);
+  const changed = logins.filter((login) => login.changed).map(({ name }) => name);
+  const loss =
+    names.length === 1
+      ? `The VM has ${/^[aeiou]/i.test(names[0]) ? 'an' : 'a'} ${names[0]} login that DevChain did not save. ` +
+        'It is another login, or a newer version of the stored one that DevChain could not match. ' +
+        'It will be lost, and the stored login may no longer work.'
+      : `The VM has logins that DevChain did not save: ${names.join(', ')}. ` +
+        'They are other logins, or newer versions of the stored ones that DevChain could not match. ' +
+        'They will be lost, and the stored logins may no longer work.';
+  if (changed.length === 0) return loss;
+  if (names.length === 1) return `${loss} This login changed after you confirmed.`;
+  return changed.length === 1
+    ? `${loss} This login changed after you confirmed: ${changed[0]}.`
+    : `${loss} These logins changed after you confirmed: ${changed.join(', ')}.`;
+}
 
 export const PROVIDER_AUTH_LABEL_MAX_LENGTH = 128;
 

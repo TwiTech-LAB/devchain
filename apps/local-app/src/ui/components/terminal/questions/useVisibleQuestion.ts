@@ -3,7 +3,7 @@ import type { LiveQuestion } from '@devchain/shared';
 import { terminalBlockedByDialog } from '../terminal-controls';
 import { questionKey } from './context';
 
-function uncovered(card: HTMLElement) {
+export function uncovered(card: HTMLElement) {
   if (card.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false)
     return false;
   const { left, top, width, height } = card.getBoundingClientRect();

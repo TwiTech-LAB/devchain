@@ -27,7 +27,7 @@ export interface FrameBufferStats {
 
 export interface SocketStats {
   connectedClients: number;
-  /** Fresh tmux captures performed for terminal seeds (cache hits do not increment). */
+  /** tmux captures performed for terminal seeds. */
   terminalSeedCaptures?: number;
   terminalQueuedBytes?: number;
   terminalInFlightBytes?: number;

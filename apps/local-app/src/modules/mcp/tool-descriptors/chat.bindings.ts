@@ -1,4 +1,5 @@
 import type { AgentMessageDeliveryService } from '../../agent-message-delivery/agent-message-delivery.service';
+import type { EpicsService } from '../../epics/services/epics.service';
 import type { ProjectCommunicationService } from '../../project-communication/project-communication.service';
 import type { SettingsService } from '../../settings/services/settings.service';
 import type { TeamsService } from '../../teams/services/teams.service';
@@ -10,6 +11,7 @@ import { defineToolGroup, type McpBindingRuntime } from './binding-types';
 function createChatContext(runtime: McpBindingRuntime): ChatToolContext {
   return {
     storage: runtime.storage,
+    epicsService: runtime.epicsService ?? createNullAdapter<EpicsService>('EpicsService'),
     teamsService: runtime.teamsService ?? createNullAdapter<TeamsService>('TeamsService'),
     agentMessageDelivery:
       runtime.agentMessageDelivery ??

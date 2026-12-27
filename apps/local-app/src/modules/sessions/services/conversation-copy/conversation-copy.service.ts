@@ -296,7 +296,14 @@ export class ConversationCopyService {
       try {
         if (!plan.fork)
           throw new ValidationError('Provider runtime plan is missing the fork binding');
+        const prefix = await this.sessionRows.usage?.readBaseline({
+          providerName: provider.name,
+          ...plan.fork,
+        });
         const bound = await this.sessionRows.bindForkTranscript({
+          prefix,
+          configuredModel: plan.configuredModel,
+          configuredEffort: plan.configuredEffort,
           ...plan.fork,
           sessionId,
           updatedAt: startedAt,
@@ -483,6 +490,14 @@ export class ConversationCopyService {
       adapter,
       provider.name,
     );
+    // A retry resumes the child's own file, so its earlier run ends before the file can grow.
+    if (!main) {
+      await this.sessionRows.usage?.finishBeforeReuse(source.id, {
+        providerName: provider.name,
+        transcriptPath: source.transcriptPath,
+        providerSessionId: source.providerSessionId,
+      });
+    }
     const plan = await this.createForkPlan(snapshot, binding, sessionId, tmuxSessionName, recheck, {
       sourceProjectPath: main?.target.project.rootPath,
       resumeBoundFork: !main,
@@ -497,11 +512,18 @@ export class ConversationCopyService {
       ) {
         throw new ValidationError('Provider returned no independent fork binding.');
       }
+      const prefix = await this.sessionRows.usage?.readBaseline({
+        providerName: provider.name,
+        ...copy,
+      });
       await recheck();
       await this.storage.runInSyncTransaction(() => {
         check();
         if (
           !this.sessionRows.startTrackForkInTransaction({
+            prefix,
+            configuredModel: plan.configuredModel,
+            configuredEffort: plan.configuredEffort,
             ...request,
             ...copy,
             trackId,
@@ -566,6 +588,11 @@ export class ConversationCopyService {
       agent.id,
       session.id,
     );
+    await this.sessionRows.usage?.finishBeforeReuse(session.id, {
+      providerName: target.provider.name,
+      transcriptPath: session.transcript_path,
+      providerSessionId: session.provider_session_id,
+    });
     // A Devin runtime copy replaces the export the record copy reads.
     const recordCopy = current ? await this.copyCurrentConversation(current, snapshot) : null;
     let plan: ProviderRuntimePlan | undefined;
@@ -583,8 +610,15 @@ export class ConversationCopyService {
       if (!plan.fork)
         throw new ValidationError('Provider runtime plan is missing the fork binding');
       binding = plan.fork;
+      const prefix = await this.sessionRows.usage?.readBaseline({
+        providerName: target.provider.name,
+        ...binding,
+      });
       committedAt = new Date().toISOString();
       const commit = await this.sessionRows.commitRollback({
+        prefix,
+        configuredModel: plan.configuredModel,
+        configuredEffort: plan.configuredEffort,
         ...binding,
         sessionId: session.id,
         ownerId: agent.id,

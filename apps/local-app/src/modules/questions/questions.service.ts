@@ -1,6 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import type { OperatorRequestCaller } from '../../common/http/operator-request';
+import { EventLogService } from '../events/services/event-log.service';
+import { SettingsService } from '../settings/services/settings.service';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 import {
   AskQuestionInputSchema,
   QuestionActionSchema,
@@ -16,13 +19,17 @@ import {
   NotFoundError,
   ValidationError,
 } from '../../common/errors/error-types';
+import { createLogger } from '../../common/logging/logger';
 import { withSenderFooter } from '../agent-message-delivery/sender-footer';
-import type { EventPayload } from '../events/catalog';
-import { OnCatalogEvent } from '../events/catalog/on-catalog-event';
 import {
+  nativeAnswerBy,
   PendingAskUserQuestionService,
+  type NativePromptEntry,
+  type ProviderQuestionEntry,
   type PendingAskUserQuestionEntry,
 } from '../hooks/services/pending-ask-user-question.service';
+import type { ProjectChangeInput } from '../project-changes/project-change-entry';
+import { ProjectChangeJournal } from '../project-changes/project-change-journal';
 import { ALL_PROJECT_ROWS } from '../projects/helpers/project-list-options';
 import { sessionProjectMismatch } from '../sessions/services/active-session-lookup.service';
 import { SessionsService } from '../sessions/services/sessions.service';
@@ -35,15 +42,92 @@ import type { Agent, Track } from '../storage/models/domain.models';
 import { ProjectWriteGate } from '../storage/write-gate/project-write-gate';
 import type { TerminalSession } from '../terminal/services/terminal-session/terminal-session';
 import { TerminalSessionRegistry } from '../terminal/services/terminal-session/terminal-session-registry';
+import {
+  QuestionAnswerService,
+  type QuestionAnswerResult,
+} from '../hooks/services/question-answer.service';
+import {
+  providerAnswers,
+  providerResult,
+  legacyReplyText,
+  optionId,
+  phoneParts,
+  TERMINAL_KEY,
+  type PickerReply,
+} from './provider-question';
 import { QuestionDeliveryService } from './question-delivery.service';
 
-export type QuestionActor = NonNullable<LiveQuestion['result']>['responder'];
+const logger = createLogger('QuestionsService');
+
+type QuestionChange = Extract<ProjectChangeInput, { kind: 'question' }>;
+type QuestionStep =
+  | { code: Exclude<QuestionChange['code'], 'delivery'> }
+  | {
+      code: 'delivery';
+      reason: Extract<QuestionChange, { code: 'delivery' }>['reason'];
+    };
+
+export type QuestionActor = Exclude<NonNullable<LiveQuestion['result']>['responder'], 'Unknown'>;
+type Responder = QuestionActor | 'Web' | OperatorRequestCaller;
+type Viewer = Responder | 'Requester';
+type Basis = NonNullable<LiveQuestion['operatorAnswer']>['basis'];
+
+function isUser(viewer: Viewer) {
+  return viewer === 'User' || viewer === 'Web';
+}
+
+// The phone has a strict wire contract. Only the page receives the extra controls and attribution.
+function webFields(viewer: Viewer, item?: Question | ProviderQuestionEntry) {
+  if (viewer !== 'Web' || !item) return;
+  return {
+    ...(item.kept && { kept: true }),
+    ...(item.operatorAnswer && { operatorAnswer: { ...item.operatorAnswer } }),
+  };
+}
+
+function delegationControls(viewer: Viewer, item: Question | ProviderQuestionEntry) {
+  const actions: LiveQuestion['actions'] = [item.delegated ? 'revoke' : 'delegate'];
+  if (viewer === 'Web') actions.push(item.kept ? 'unkeep' : 'keep');
+  return actions;
+}
+
+function delegation(action: QuestionAction['action']) {
+  return { delegated: action === 'delegate', kept: action === 'keep' || action === 'revoke' };
+}
+
+function isOperator(viewer: Viewer) {
+  return (
+    viewer === 'Operator' ||
+    (viewer !== null &&
+      typeof viewer === 'object' &&
+      ['oauth', 'token', 'helper', 'link', 'local', 'proxy'].includes(viewer.kind))
+  );
+}
+
 export interface QuestionCaller {
   projectId: string;
   trackId: string | null;
   agentId: string;
   sessionId: string;
   startedAt: string;
+}
+
+/** One prompt that waits for a person, without its content. */
+export interface WaitingPrompt {
+  requestId: string;
+  revision: number;
+  projectId: string;
+  agentId: string;
+  sessionId: string;
+  kind: 'question' | 'permission';
+  /** `agent` for a question through DevChain. */
+  source: LiveQuestion['source'];
+  /** Null for a question through DevChain. */
+  provider: string | null;
+  subagent: boolean;
+  uncertain: boolean;
+  createdAt: number;
+  answerBy: NonNullable<LiveQuestion['answerBy']>;
 }
 
 interface Origin {
@@ -54,8 +138,13 @@ interface Origin {
 interface Run extends QuestionCaller {
   runId: string;
   terminal: TerminalSession;
+  /** By request key. */
   questions: Map<string, Question>;
+  /** The store and this run share the same provider question, including its action receipts. */
+  native: Map<string, NativeState>;
 }
+
+type NativeState = ProviderQuestionEntry | { readAt: number | null; hasAlert?: boolean };
 
 interface NativeReply {
   projectId: string;
@@ -63,58 +152,44 @@ interface NativeReply {
   runId: string;
   requestId: string;
   toolUseId: string;
-  reply: { action: 'skip' } | { action: 'submit'; selection: number[][] };
+  reply: PickerReply;
 }
 
-function nativeAnswer(entry: PendingAskUserQuestionEntry, reply: NativeReply['reply']): string {
-  if (reply.action === 'skip') return 'Skip (no preference)';
-  if (reply.selection.length !== entry.questions.length)
-    throw new ValidationError('Incomplete selection');
-  const text = entry.questions
-    .map(({ header, options, multiSelect }, i) => {
-      const chosen = reply.selection[i];
-      if (
-        !chosen.length ||
-        (!multiSelect && chosen.length !== 1) ||
-        new Set(chosen).size !== chosen.length ||
-        chosen.some((index) => !Number.isInteger(index) || !options[index])
-      )
-        throw new ValidationError('Invalid selection');
-      return `${header} → ${chosen.map((index) => options[index].label).join(', ')}`;
-    })
-    .join('; ');
-  if (/\p{Cc}/u.test(text)) throw new ValidationError('Answer this question in the terminal');
-  return text;
+function receiptOwner(viewer: Responder) {
+  if (typeof viewer !== 'object') return;
+  return {
+    kind: viewer.kind,
+    ...('connectionId' in viewer && { connectionId: viewer.connectionId }),
+  };
 }
 
-type Receipt = { actor: QuestionActor | 'Requester'; input: QuestionAction | ResolveQuestionInput };
+type Receipt = {
+  caller?: ReturnType<typeof receiptOwner>;
+  actor: QuestionActor | 'Requester';
+  input: QuestionAction | ResolveQuestionInput;
+};
 interface Question {
   requestId: string;
   createdAt: number;
   readAt: number | null;
-  source:
-    | { type: 'agent'; input: AskQuestionInput }
-    | {
-        type: 'native';
-        toolUseId: string;
-        replyState?: 'sending' | 'uncertain';
-        entry: WeakRef<PendingAskUserQuestionEntry>;
-      };
+  input: AskQuestionInput;
   revision: number;
   state: LiveQuestion['state'];
   delegated: boolean;
+  kept?: boolean;
+  operatorAnswer?: LiveQuestion['operatorAnswer'];
   escalation: LiveQuestion['escalation'];
   result: LiveQuestion['result'];
   notice: LiveQuestion['notice'];
   receipts: Map<string, Receipt>;
 }
 
-function createQuestion(source: Question['source'], createdAt = Date.now()): Question {
+function createQuestion(input: AskQuestionInput): Question {
   return {
     requestId: randomUUID(),
-    createdAt,
+    createdAt: Date.now(),
     readAt: null,
-    source,
+    input,
     revision: 1,
     state: 'open',
     delegated: false,
@@ -125,13 +200,77 @@ function createQuestion(source: Question['source'], createdAt = Date.now()): Que
   };
 }
 
+/** Someone still waits: there is no decision, or the requester may not know the decision. */
+function isUnsettled({ state, notice }: Question): boolean {
+  return state === 'open' || (state === 'answered' && notice !== 'sent');
+}
+
+function isNative(item: Question | NativePromptEntry): item is NativePromptEntry {
+  return 'kind' in item;
+}
+
+function hasDetails(entry: ProviderQuestionEntry): boolean {
+  return (
+    entry.expiresAt > Date.now() ||
+    !!entry.result ||
+    (entry.receipts.size > 0 && !!(entry.replyState || entry.endReason))
+  );
+}
+
+function nativeText(entry: NativePromptEntry): string {
+  if (entry.kind === 'permission') {
+    const by = entry.subagent ? ` (sub-agent ${entry.subagent.type})` : '';
+    return `${entry.tool} waits for your approval in the terminal${by}`;
+  }
+  if ('question' in entry)
+    return entry.question.text ?? entry.question.parts.map((part) => part.text).join('\n');
+  return hasDetails(entry)
+    ? entry.questions.map((q) => q.question).join('\n')
+    : 'Answer in terminal';
+}
+
+// The phone matches a push to a list item even when a restart assigned it a new request ID.
+// Antigravity reuses a step number after /rewind, so the key needs the full ID with its call.
+export function nativeToolUseId(entry: NativePromptEntry): string {
+  if ('toolUseId' in entry) return entry.toolUseId;
+  if (!('id' in entry)) return entry.requestId;
+  const { sessionId, provider, providerSessionId, subagent, id } = entry;
+  return createHash('sha256')
+    .update(JSON.stringify([sessionId, provider, providerSessionId, subagent?.id, id]))
+    .digest('hex');
+}
+
+function nativeParts(entry: NativePromptEntry): LiveQuestion['parts'] {
+  if (entry.kind !== 'question') return;
+  if ('expiresAt' in entry && !hasDetails(entry)) return;
+  const parts =
+    'question' in entry
+      ? entry.question.parts
+      : entry.questions.map(({ question, header, multiSelect, options }) => ({
+          text: question,
+          header,
+          multiSelect,
+          options,
+        }));
+  return parts.map(({ text, header, multiSelect, options }) => ({
+    text,
+    header,
+    multiSelect,
+    options: options.map(({ label, description }, index) => ({
+      id: optionId(index),
+      label,
+      description,
+    })),
+  }));
+}
+
 function stale(): never {
   throw new ConflictError('Question or session changed. Refresh its status.');
 }
 
-function recordRead(question: Question): { readAt: number } {
-  question.readAt ??= Date.now();
-  return { readAt: question.readAt };
+function recordRead(target: { readAt: number | null }): { readAt: number } {
+  target.readAt ??= Date.now();
+  return { readAt: target.readAt };
 }
 
 @Injectable()
@@ -147,7 +286,36 @@ export class QuestionsService {
     private readonly terminals: TerminalSessionRegistry,
     private readonly pending: PendingAskUserQuestionService,
     private readonly delivery: QuestionDeliveryService,
-  ) {}
+    private readonly journal: ProjectChangeJournal,
+    private readonly answers: QuestionAnswerService,
+    @Optional() private readonly settings?: SettingsService,
+    @Optional() private readonly events?: EventLogService,
+  ) {
+    // Capture the lifetime in the step of the hook, even if nobody is polling.
+    this.pending.watchStarts((entry) => this.bindNative(entry));
+    this.pending.watchSessionEnds((sessionId) => this.runs.get(sessionId)?.native.clear());
+    this.pending.watchQuestionEnds((entry, _, end) => {
+      if (entry.provider !== 'claude' && Array.isArray(end) && !entry.replyState)
+        entry.result = providerResult(entry, end);
+    });
+    // A terminal receipt can arrive after any end, even after the next picker opens.
+    this.answers.watchTerminalAnswers((data, answers) => {
+      const run = data.sessionId && this.runs.get(data.sessionId);
+      if (!run || run.projectId !== data.projectId) return;
+      for (const entry of run.native.values()) {
+        if (
+          !('claudeSessionId' in entry) ||
+          entry.claudeSessionId !== data.claudeSessionId ||
+          entry.toolUseId !== data.toolUseId ||
+          entry.result
+        )
+          continue;
+        if (entry.questions.every(({ question }) => Object.hasOwn(answers, question)))
+          entry.result = providerResult(entry, answers);
+        return;
+      }
+    });
+  }
 
   async ask(caller: QuestionCaller, input: AskQuestionInput): Promise<LiveQuestion> {
     const parsed = AskQuestionInputSchema.safeParse(input);
@@ -163,72 +331,80 @@ export class QuestionsService {
     const project = await this.storage.getProject(run.projectId);
     const origin = this.requireCurrent(run);
     this.admit(run);
-    const key = 'agent:' + data.requestKey;
-    let question = run.questions.get(key);
+    let question = run.questions.get(data.requestKey);
     if (question) {
-      if (question.source.type !== 'agent' || !isDeepStrictEqual(question.source.input, data))
+      if (!isDeepStrictEqual(question.input, data))
         throw new ConflictError('Request key already used for a different question');
     } else {
-      question = createQuestion({ type: 'agent', input: data });
-      run.questions.set(key, question);
+      question = createQuestion(data);
+      run.questions.set(data.requestKey, question);
+      this.recordChange(run, question, { code: 'opened' });
     }
     return this.view(run, question, project.name, 'Requester', origin);
   }
 
-  // Capture the lifetime synchronously while the hook is published, even if nobody is polling.
-  @OnCatalogEvent('claude.hooks.ask_user_question.pending')
-  onNative(payload: EventPayload<'claude.hooks.ask_user_question.pending'>): void {
-    const { agentId, sessionId, toolUseId, projectId } = payload;
-    if (!agentId || !sessionId) return;
-    const entry = this.pending.find(sessionId, toolUseId);
-    const session = this.sessions.getActiveSessionForAgent(agentId);
-    if (
-      !entry ||
-      entry.projectId !== projectId ||
-      entry.agentId !== agentId ||
-      entry.claudeSessionId !== payload.claudeSessionId ||
-      session?.id !== sessionId
-    )
-      return;
-    const agent = this.storage.getAgentSync(agentId);
-    const run = this.bind({
-      agentId,
-      sessionId,
-      projectId,
-      trackId: agent.trackId,
-      startedAt: session.startedAt,
-    });
-    const key = 'native:' + toolUseId;
-    const previous = run.questions.get(key)?.source;
-    if (previous?.type === 'native') {
-      // Replaying a closed hook must not put the terminal back on hold.
-      if (previous.entry.deref() !== entry) this.pending.clearByToolUseId(sessionId, toolUseId);
-      return;
+  /** A prompt without a current run of its session stays out of every list. */
+  private bindNative(entry: NativePromptEntry): void {
+    const { requestId, projectId, agentId, sessionId } = entry;
+    if (!agentId) return;
+    try {
+      const session = this.sessions.getActiveSessionForAgent(agentId);
+      if (session?.id !== sessionId) return;
+      const { trackId } = this.storage.getAgentSync(agentId);
+      const { startedAt } = session;
+      const run = this.bind({ agentId, sessionId, projectId, trackId, startedAt });
+      for (const [known, state] of run.native)
+        if (!('receipts' in state) && !this.pending.hasEntry(sessionId, known))
+          run.native.delete(known);
+      run.native.set(requestId, 'receipts' in entry ? entry : { readAt: null });
+    } catch (error) {
+      logger.warn({ error, sessionId }, 'Failed to bind a native prompt to its session run');
     }
-    run.questions.set(
-      key,
-      createQuestion({ type: 'native', toolUseId, entry: new WeakRef(entry) }, entry.createdAt),
-    );
+  }
+
+  canPushNative(sessionId: string, requestId: string): boolean {
+    const run = this.runs.get(sessionId);
+    if (!run || run.native.get(requestId)?.readAt !== null || !this.current(run)) return false;
+    const entry = this.findNative(run, requestId);
+    if (!entry || ('receipts' in entry && (entry.replyState || entry.result || entry.endReason)))
+      return false;
+    if (entry.kind !== 'permission' || entry.provider !== 'claude') return !entry.uncertain;
+    // One alert serves all the permission prompts that wait in this terminal. Only an alert that
+    // went out silences another prompt, so no reason to send none has to be remembered.
+    const confirmed = this.pending.confirmedPermissions(sessionId);
+    const isSilenced = confirmed.some((id) => {
+      const other = run.native.get(id);
+      return id !== requestId && other?.readAt === null && 'hasAlert' in other && other.hasAlert;
+    });
+    return confirmed.includes(requestId) && !isSilenced;
+  }
+
+  /** The push gate calls it in the same step as its last check, and when the alert was dropped. */
+  noteAlert(sessionId: string, requestId: string, isOut: boolean): void {
+    const state = this.runs.get(sessionId)?.native.get(requestId);
+    if (state && !('receipts' in state)) state.hasAlert = isOut;
   }
 
   nativeBinding(entry: PendingAskUserQuestionEntry) {
     const run = this.runs.get(entry.sessionId);
-    const question = run?.questions.get('native:' + entry.toolUseId);
+    const native = run?.native.get(entry.requestId);
     if (
       !run ||
+      native !== entry ||
       run.projectId !== entry.projectId ||
       run.agentId !== entry.agentId ||
-      question?.source.type !== 'native' ||
-      question.source.entry.deref() !== entry ||
+      (entry.hook === 'lost' && !entry.replyState) ||
+      entry.replyState === 'answered' ||
+      entry.replyState === 'failed' ||
       !this.pending.isCurrent(entry) ||
       !this.current(run)
     )
       return undefined;
     return {
       runId: run.runId,
-      requestId: question.requestId,
-      readAt: question.readAt,
-      state: question.source.replyState ?? ('ready' as const),
+      requestId: entry.requestId,
+      readAt: native.readAt,
+      state: entry.replyState ?? ('ready' as const),
     };
   }
 
@@ -237,26 +413,56 @@ export class QuestionsService {
     agentId: string,
     authorize: () => Promise<void>,
     senderName?: string,
+    checkAccess?: () => void,
   ) {
     const run = this.runs.get(input.sessionId);
-    const question = run?.questions.get('native:' + input.toolUseId);
-    const source = question?.source;
+    const entry = this.pending.find(input.sessionId, input.toolUseId);
+    const native = run?.native.get(input.requestId);
     if (
       !run ||
       run.runId !== input.runId ||
       run.agentId !== agentId ||
       run.projectId !== input.projectId ||
-      question?.requestId !== input.requestId ||
-      source?.type !== 'native' ||
-      source.replyState
+      entry?.requestId !== input.requestId ||
+      native !== entry ||
+      entry.replyState ||
+      !this.nativeBinding(entry)
     )
       stale();
-    const entry = source.entry.deref();
-    if (!entry || !this.nativeBinding(entry)) stale();
+    if (entry.hook === 'waiting') {
+      const { revision } = entry;
+      await authorize();
+      // A disconnect during the device check proves that no answer could leave this caller.
+      const current = this.pending.getOpenQuestion(input.sessionId);
+      if (current?.hook === 'lost' && current === entry && !current.replyState)
+        return { status: 'failed' as const };
+      const outcome = await this.actOnPicker(
+        run,
+        entry,
+        'User',
+        {
+          sessionId: input.sessionId,
+          runId: input.runId,
+          revision,
+          actionKey: randomUUID(),
+          action: 'answer',
+          parts: phoneParts(entry, input.reply),
+        },
+        checkAccess,
+      );
+      if (!outcome || outcome.status === 'terminal') stale();
+      return {
+        status:
+          outcome.status === 'answered' || outcome.status === 'unknown'
+            ? ('sent' as const)
+            : outcome.status,
+      };
+    }
+    checkAccess?.();
     this.admit(run);
-    const text = withSenderFooter(nativeAnswer(entry, input.reply), senderName);
+    const text = withSenderFooter(legacyReplyText(entry, input.reply), senderName);
     // Claim synchronously. A possible write leaves this exact picker read-only.
-    source.replyState = 'sending';
+    entry.replyState = 'sending';
     const status = await this.delivery.send({
       origin: run.terminal,
       projectId: run.projectId,
@@ -264,23 +470,34 @@ export class QuestionsService {
       ownerForward: false,
       text,
       nativeReply: { entry, authorize },
-      allowed: () => this.canDeliver(run),
+      allowed: () => {
+        checkAccess?.();
+        return this.canDeliver(run);
+      },
     });
     if (status === 'sent' && this.pending.find(entry.sessionId, entry.toolUseId) === entry) {
-      this.pending.clearByToolUseId(entry.sessionId, entry.toolUseId);
+      this.pending.clearByToolUseId(entry.sessionId, entry.toolUseId, 'replied_by_message');
     }
-    source.replyState = status === 'failed' ? undefined : 'uncertain';
+    entry.replyState = status === 'failed' ? undefined : 'uncertain';
     return { status };
   }
 
   async list(
     projectId: string,
-    actor: QuestionActor,
+    actor: Responder,
     sessionId?: string,
-  ): Promise<{ items: LiveQuestion[] }> {
+  ): Promise<{ items: LiveQuestion[]; operatorAnswers?: LiveQuestion[] }> {
     this.checkActor(actor);
     const project = await this.storage.getProject(projectId);
     const items: LiveQuestion[] = [];
+    // The page can reload after an answer without ever having seen its request ID.
+    // Keep only the ten most recent receipts and build their full views after selection.
+    const recent: {
+      run: Run;
+      origin: Origin;
+      item: Question | ProviderQuestionEntry;
+      at: number;
+    }[] = [];
     // Share roster reads only within this synchronous project snapshot. Writes always
     // resolve the current owner again, including at the point of delivery.
     const owners = new Map<string | null, string | null>();
@@ -288,26 +505,102 @@ export class QuestionsService {
       if (run.projectId !== projectId || (sessionId !== undefined && run.sessionId !== sessionId))
         continue;
       let origin: Origin | null = null;
-      for (const question of run.questions.values()) {
-        if (question.state !== 'open' || !this.present(run, question)) continue;
+      for (const item of this.openItems(run)) {
         origin ??= this.current(run);
         if (!origin) break;
-        items.push(this.view(run, question, project.name, actor, origin, owners));
+        items.push(this.view(run, item, project.name, actor, origin, owners));
+      }
+      if (actor !== 'Web') continue;
+      for (const item of [...run.questions.values(), ...run.native.values()]) {
+        // The visible card checks the outcome once on disappearance. Keep it read-only
+        // until the plugin reports or the original deadline passes, without holding the terminal.
+        if (
+          'provider' in item &&
+          item.provider === 'opencode' &&
+          item.endReason === 'answered' &&
+          item.replyState === 'sending'
+        ) {
+          origin ??= this.current(run);
+          if (!origin) break;
+          items.push({ ...this.nativeView(run, item, project.name, actor, origin), state: 'open' });
+          continue;
+        }
+        if (
+          !('operatorAnswer' in item) ||
+          !item.operatorAnswer ||
+          item.result?.responder !== 'Operator'
+        )
+          continue;
+        origin ??= this.current(run);
+        if (!origin) break;
+        recent.push({ run, origin, item, at: item.operatorAnswer.at });
+        recent.sort((a, b) => b.at - a.at);
+        if (recent.length > 10) recent.pop();
       }
     }
-    return { items: items.sort((a, b) => a.createdAt - b.createdAt) };
+    items.sort((a, b) => a.createdAt - b.createdAt);
+    if (!recent.length) return { items };
+    return {
+      items,
+      operatorAnswers: recent.map(({ run, origin, item }) =>
+        this.view(run, item, project.name, actor, origin, owners),
+      ),
+    };
   }
 
-  async get(projectId: string, requestId: string, actor: QuestionActor): Promise<LiveQuestion> {
+  /**
+   * What `list` shows as open in these projects, oldest first and without its content. Each call
+   * works out `answerBy` again, so never keep it.
+   */
+  waiting(projectIds: ReadonlySet<string>): WaitingPrompt[] {
+    const waiting: WaitingPrompt[] = [];
+    for (const run of this.runs.values()) {
+      if (!projectIds.has(run.projectId)) continue;
+      const open = this.openItems(run);
+      if (open.length === 0 || !this.current(run)) continue;
+      const { projectId, agentId, sessionId } = run;
+      for (const item of open) {
+        const { requestId, revision, createdAt } = item;
+        waiting.push({
+          requestId,
+          revision,
+          projectId,
+          agentId,
+          sessionId,
+          createdAt,
+          ...(isNative(item)
+            ? {
+                kind: item.kind,
+                source: 'native' as const,
+                provider: item.provider,
+                subagent: 'subagent' in item && item.subagent !== null,
+                uncertain: item.uncertain ?? false,
+                answerBy: nativeAnswerBy(item),
+              }
+            : {
+                kind: 'question' as const,
+                source: 'agent' as const,
+                provider: null,
+                subagent: false,
+                uncertain: false,
+                answerBy: this.agentAnswerBy(item),
+              }),
+        });
+      }
+    }
+    return waiting.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  async get(projectId: string, requestId: string, actor: Responder): Promise<LiveQuestion> {
     this.checkActor(actor);
-    const { run, question, projectName } = await this.lookup(projectId, requestId);
-    return this.view(run, question, projectName, actor);
+    const { run, item, projectName } = await this.lookup(projectId, requestId);
+    return this.view(run, item, projectName, actor);
   }
 
   async status(caller: QuestionCaller, requestId: string): Promise<LiveQuestion> {
-    const { run, question, projectName } = await this.lookup(caller.projectId, requestId);
+    const { run, item, projectName } = await this.lookup(caller.projectId, requestId);
     this.checkCaller(run, caller);
-    return this.view(run, question, projectName, 'Requester');
+    return this.view(run, item, projectName, 'Requester');
   }
 
   async resolve(
@@ -317,8 +610,9 @@ export class QuestionsService {
   ): Promise<LiveQuestion> {
     const parsed = ResolveQuestionInputSchema.safeParse(input);
     if (!parsed.success) throw new ValidationError('Invalid resolution');
-    const { run, question, projectName } = await this.lookup(caller.projectId, requestId);
+    const { run, item, projectName } = await this.lookup(caller.projectId, requestId);
     this.checkCaller(run, caller);
+    const question = this.requireDecidable(run, item);
     const data = parsed.data;
     const receipt: Receipt = { actor: 'Requester', input: data };
     const { origin, replayed } = this.checkReceipt(run, question, receipt);
@@ -327,6 +621,7 @@ export class QuestionsService {
       this.record(question, receipt);
       question.state = data.action === 'resolve' ? 'resolved' : 'withdrawn';
       question.delegated = false;
+      this.recordChange(run, question, { code: question.state });
     }
     return this.view(run, question, projectName, 'Requester', origin);
   }
@@ -341,40 +636,47 @@ export class QuestionsService {
       throw sessionProjectMismatch(input.sessionId, input.projectId);
     if (run.runId !== input.runId || (viewer !== 'web' && run.agentId !== viewer.agentId)) stale();
     this.admit(run);
+    const entry = this.findNative(run, input.requestId);
+    if (entry) {
+      this.requireCurrent(run);
+      return recordRead(run.native.get(entry.requestId)!);
+    }
     const question = Array.from(run.questions.values()).find(
       (q) => q.requestId === input.requestId,
     );
-    if (!question || question.state !== 'open') stale();
-    if (viewer !== 'web' && question.source.type === 'native') {
-      const entry = question.source.entry.deref();
-      if (!entry || this.nativeBinding(entry)?.requestId !== question.requestId) stale();
-    } else {
-      this.requireCurrent(run);
-      if (!this.present(run, question)) stale();
-    }
+    if (question?.state !== 'open') stale();
+    this.requireCurrent(run);
     return recordRead(question);
   }
 
   async act(
     projectId: string,
     requestId: string,
-    actor: QuestionActor,
+    viewer: Responder,
     input: QuestionAction,
+    phone?: { agentId: string; check(): void },
   ): Promise<LiveQuestion> {
-    this.checkActor(actor);
+    this.checkActor(viewer);
+    const actor: QuestionActor = isOperator(viewer) ? 'Operator' : 'User';
     const parsed = QuestionActionSchema.safeParse(input);
     if (!parsed.success) throw new ValidationError('Invalid question action');
     const data = parsed.data;
-    const { run, question, projectName } = await this.lookup(projectId, requestId);
-    if (data.sessionId !== run.sessionId) stale();
-    const receipt = { actor, input: data };
+    const { run, item, projectName } = await this.lookup(projectId, requestId);
+    if (data.sessionId !== run.sessionId || (phone && run.agentId !== phone.agentId)) stale();
+    if (isNative(item) && 'receipts' in item) {
+      await this.actOnPicker(run, item, viewer, data, phone?.check);
+      return this.view(run, item, projectName, viewer);
+    }
+    phone?.check();
+    const question = this.requireDecidable(run, item);
+    if ('parts' in data) throw new ValidationError('Parts require a provider question');
+    const receipt = { actor, caller: receiptOwner(viewer), input: data };
     const { origin, replayed } = this.checkReceipt(run, question, receipt);
-    if (replayed) return this.view(run, question, projectName, actor, origin);
-    if (question.source.type !== 'agent')
-      throw new ForbiddenError('Answer in the provider terminal');
-    const original = question.source.input;
+    if (replayed) return this.view(run, question, projectName, viewer, origin);
+    const original = question.input;
     const owner = data.action === 'escalate' ? this.owner(run, origin.track) : null;
-    if (!this.actions(question, actor, owner).includes(data.action))
+    const basis = this.operatorBasis(projectId, question, viewer);
+    if (!this.actions(question, viewer, owner, basis).includes(data.action))
       throw new ForbiddenError('Action is not permitted for this question');
     const choice =
       'choiceId' in data ? original.choices?.find((c) => c.id === data.choiceId) : null;
@@ -385,40 +687,54 @@ export class QuestionsService {
     this.record(question, receipt);
     switch (data.action) {
       case 'delegate':
+      case 'keep':
+      case 'unkeep':
       case 'revoke':
-        question.delegated = data.action === 'delegate';
+        Object.assign(question, delegation(data.action));
+        this.recordChange(run, question, {
+          code: data.action === 'unkeep' ? 'unkept' : question.delegated ? 'delegated' : 'revoked',
+        });
         break;
       case 'escalate': {
         if (!owner) stale();
         question.escalation = 'sending';
-        question.escalation = await this.delivery.send({
-          projectId,
-          agentId: owner,
-          origin: run.terminal,
-          ownerForward: true,
-          text:
-            `[Question ${requestId} from agent ${run.agentId}] Please advise the requester. The question remains open.\n` +
-            JSON.stringify({
-              text: original.text,
-              choices: original.choices,
-              recommendedChoiceId: original.recommendedChoiceId,
-            }),
-          allowed: () =>
-            this.canDeliver(run) && question.state === 'open' && this.owner(run) === owner,
-        });
+        this.recordChange(run, question, { code: 'escalated' });
+        await this.deliver(
+          run,
+          question,
+          {
+            projectId,
+            agentId: owner,
+            origin: run.terminal,
+            ownerForward: true,
+            text:
+              `[Question ${requestId} from agent ${run.agentId}] Please advise the requester. The question remains open.\n` +
+              JSON.stringify({
+                text: original.text,
+                choices: original.choices,
+                recommendedChoiceId: original.recommendedChoiceId,
+              }),
+            allowed: () =>
+              this.canDeliver(run) && question.state === 'open' && this.owner(run) === owner,
+          },
+          (outcome) => {
+            question.escalation = outcome;
+            if (
+              outcome === 'sent' &&
+              question.state === 'open' &&
+              this.current(run) &&
+              this.gate.isWritable(projectId) &&
+              !this.gate.isDeleting(projectId)
+            )
+              recordRead(question);
+          },
+        );
         // Delivery is final even if the original run or its write authority ended in flight.
         const current = this.current(run);
         if (!current) {
-          return { ...this.view(run, question, projectName, actor, origin), actions: [] };
+          return { ...this.view(run, question, projectName, viewer, origin), actions: [] };
         }
-        if (
-          question.escalation === 'sent' &&
-          question.state === 'open' &&
-          this.gate.isWritable(projectId) &&
-          !this.gate.isDeleting(projectId)
-        )
-          recordRead(question);
-        return this.view(run, question, projectName, actor, current);
+        return this.view(run, question, projectName, viewer, current);
       }
       case 'answer':
         question.state = 'answered';
@@ -429,24 +745,198 @@ export class QuestionsService {
           choiceId: choice?.id ?? null,
           text: 'text' in data ? data.text : choice!.label,
         };
-        question.notice = await this.notify(run, question);
+        this.attribute(run, question, receipt.caller, basis);
+        this.recordChange(run, question, { code: 'answered' });
+        await this.notify(run, question);
         break;
       case 'retryNotice':
-        question.notice = await this.notify(run, question);
+        await this.notify(run, question);
         break;
     }
-    return this.view(run, question, projectName, actor);
+    return this.view(run, question, projectName, viewer);
   }
 
-  private notify(run: Run, question: Question) {
+  // Called after the last wait, in the same step as the revision and write gate checks.
+  private operatorBasis(
+    projectId: string,
+    item: Question | NativePromptEntry,
+    viewer: Viewer,
+  ): Basis | undefined {
+    if (!isOperator(viewer)) return;
+    if (isNative(item)) {
+      if (
+        item.kind !== 'question' ||
+        !('receipts' in item) ||
+        item.hook !== 'waiting' ||
+        nativeAnswerBy(item) === 'terminal' ||
+        !this.pending.isCurrent(item)
+      )
+        return;
+    } else if (item.state !== 'open' || item.input.userOnly) return;
+    if (item.kept) return;
+    if (typeof viewer === 'object' && viewer.kind === 'oauth') {
+      const access = viewer.access();
+      if (access === 'read') return;
+      if (item.delegated) return 'question';
+      if (
+        access === 'forwarded' ||
+        (access === 'routine' && this.settings?.isOperatorRoutineAnswersEnabled(projectId))
+      )
+        return 'project';
+      return;
+    }
+    if (typeof viewer === 'object' && viewer.isAdmitted?.() === false) return;
+    return item.delegated ? 'question' : undefined;
+  }
+
+  private attribute(
+    run: Run,
+    item: Question | ProviderQuestionEntry,
+    caller: Receipt['caller'],
+    basis: Basis | undefined,
+  ) {
+    if (!basis) return;
+    const { projectId, sessionId, agentId, runId } = run;
+    const answer = {
+      basis,
+      at: Date.now(),
+      ...(caller?.kind === 'oauth' &&
+        caller.connectionId && {
+          reference: createHash('sha256')
+            .update(caller.connectionId)
+            .digest('hex')
+            .slice(0, 8)
+            .toUpperCase(),
+        }),
+    };
+    item.operatorAnswer = answer;
+    void this.events
+      ?.recordPublished({
+        name: 'operator.question.answered',
+        payload: { projectId, sessionId, agentId, runId, requestId: item.requestId, ...answer },
+      })
+      .catch(() => logger.warn('Could not log operator answer'));
+  }
+
+  private pickerActions(
+    entry: ProviderQuestionEntry,
+    actor: Viewer,
+    basis: 'project' | 'question' | undefined,
+  ): LiveQuestion['actions'] {
+    if (
+      actor === 'Requester' ||
+      entry.hook !== 'waiting' ||
+      entry.replyState ||
+      !this.pending.isCurrent(entry)
+    )
+      return [];
+    if (isOperator(actor)) return basis ? ['answer'] : [];
+    return ['answer', ...delegationControls(actor, entry)];
+  }
+
+  /** The legacy picker and multipart answers share this synchronous check and claim. */
+  private async actOnPicker(
+    run: Run,
+    entry: ProviderQuestionEntry,
+    viewer: Responder,
+    input: QuestionAction,
+    checkAccess?: () => void,
+  ): Promise<QuestionAnswerResult | undefined> {
+    checkAccess?.();
+    const actor: QuestionActor = isOperator(viewer) ? 'Operator' : 'User';
+    if (input.actionKey === TERMINAL_KEY) throw new ValidationError('Reserved action key');
+    const receipt = { actor, caller: receiptOwner(viewer), input };
+    const { replayed } = this.checkReceipt(run, entry, receipt);
+    if (replayed) return;
+    if (entry.replyState || entry.endReason) stale();
+    const basis = this.operatorBasis(run.projectId, entry, viewer);
+    if (!this.pickerActions(entry, viewer, basis).includes(input.action))
+      throw new ForbiddenError('Action is not permitted for this question');
+    if (input.action !== 'answer') {
+      entry.receipts.set(input.actionKey, receipt);
+      const { delegated, kept } = delegation(input.action);
+      this.pending.setDelegated(entry, delegated, kept);
+      return;
+    }
+    const answers = providerAnswers(entry, input);
+    entry.receipts.set(input.actionKey, receipt);
+    const outcome = await this.answers.answer(
+      entry,
+      answers,
+      (actual) => {
+        if (actual.status === 'answered') this.attribute(run, entry, receipt.caller, basis);
+        entry.result =
+          actual.status === 'terminal'
+            ? providerResult(entry, actual.answers)
+            : providerResult(
+                entry,
+                actual.answers,
+                actual.status === 'unknown' && actor === 'Operator' ? 'Unknown' : actor,
+                input.actionKey,
+                'choiceId' in input ? input.choiceId : null,
+              );
+      },
+      actor,
+    );
+    if (outcome.status === 'failed') {
+      entry.replyState = 'failed';
+      this.pending.setHook(entry, 'lost');
+    }
+    return outcome;
+  }
+
+  private notify(run: Run, question: Question): Promise<void> {
     question.notice = 'sending';
-    return this.delivery.send({
+    const message = {
       projectId: run.projectId,
       agentId: run.agentId,
       origin: run.terminal,
       ownerForward: false,
       text: `[Question ${question.requestId}] ${question.result!.responder} answered. Read the decision with devchain_question_status.`,
       allowed: () => this.canDeliver(run),
+    };
+    return this.deliver(run, question, message, (outcome) => {
+      question.notice = outcome;
+    });
+  }
+
+  /**
+   * Resolves when the message has an outcome, or when it waits for a clear prompt. Then it
+   * stays `sending`, and `settle` runs later. The outcome belongs to the decision that sent the
+   * message, also when the question changed since.
+   */
+  private async deliver(
+    run: Run,
+    question: Question,
+    message: Parameters<QuestionDeliveryService['send']>[0],
+    settle: (outcome: Awaited<ReturnType<QuestionDeliveryService['send']>>) => void,
+  ): Promise<void> {
+    const { revision } = question;
+    await new Promise<void>((resolve, reject) => {
+      this.delivery
+        .send({ ...message, onHeld: resolve })
+        .then((reason) => {
+          this.recordChange(run, question, { code: 'delivery', reason }, revision);
+          settle(reason);
+        })
+        .then(resolve, reject);
+    });
+  }
+
+  private recordChange(
+    run: Run,
+    question: Question,
+    step: QuestionStep,
+    revision = question.revision,
+  ): void {
+    const { projectId, trackId, agentId, sessionId, runId } = run;
+    this.journal.append(projectId, {
+      kind: 'question',
+      ...step,
+      ref: question.requestId,
+      trackId,
+      counters: { revision },
+      related: { agentId, sessionId, runId },
     });
   }
 
@@ -460,20 +950,26 @@ export class QuestionsService {
     this.gate.assertNotDeleting(run.projectId);
   }
 
-  private checkActor(actor: QuestionActor): void {
-    if (actor !== 'User' && actor !== 'Operator') throw new ForbiddenError('Invalid responder');
+  private checkActor(actor: Responder): void {
+    if (!isUser(actor) && !isOperator(actor)) throw new ForbiddenError('Invalid responder');
   }
 
-  private checkReceipt(run: Run, question: Question, receipt: Receipt) {
+  private requireDecidable(run: Run, item: Question | NativePromptEntry): Question {
+    if (!isNative(item)) return item;
+    this.requireCurrent(run);
+    this.admit(run);
+    throw new ForbiddenError('Answer in the provider terminal');
+  }
+
+  private checkReceipt(run: Run, question: Question | ProviderQuestionEntry, receipt: Receipt) {
     const origin = this.requireCurrent(run);
     this.admit(run);
-    if (question.source.type !== 'agent')
-      throw new ForbiddenError('Answer in the provider terminal');
     const { runId, revision, actionKey } = receipt.input;
     if (runId !== run.runId) stale();
     const previous = question.receipts.get(actionKey);
     if (previous) {
-      if (!isDeepStrictEqual(previous, receipt)) throw new ConflictError('Action key already used');
+      if (receipt.caller?.kind === 'oauth' || !isDeepStrictEqual(previous, receipt))
+        throw new ConflictError('Action key already used');
       return { origin, replayed: true };
     }
     if (revision !== question.revision) stale();
@@ -485,29 +981,29 @@ export class QuestionsService {
     question.revision++;
   }
 
-  private canEscalate(question: Question, actor: Receipt['actor']): boolean {
+  private canEscalate(question: Question, actor: Viewer): boolean {
     return (
-      actor === 'User' &&
+      isUser(actor) &&
       question.state === 'open' &&
-      question.source.type === 'agent' &&
-      !question.source.input.userOnly &&
+      !question.input.userOnly &&
       (question.escalation === 'none' || question.escalation === 'failed')
     );
   }
 
   private actions(
     question: Question,
-    actor: Receipt['actor'],
+    actor: Viewer,
     owner: string | null,
+    basis: 'project' | 'question' | undefined,
   ): LiveQuestion['actions'] {
-    if (question.source.type === 'native' || actor === 'Requester') return [];
+    if (actor === 'Requester') return [];
     if (question.state !== 'open')
-      return actor === 'User' && question.notice === 'failed' ? ['retryNotice'] : [];
-    const userOnly = question.source.input.userOnly;
-    if (actor === 'Operator') return question.delegated && !userOnly ? ['answer'] : [];
+      return isUser(actor) && question.notice === 'failed' ? ['retryNotice'] : [];
+    const userOnly = question.input.userOnly;
+    if (isOperator(actor)) return basis ? ['answer'] : [];
     const actions: LiveQuestion['actions'] = ['answer'];
     if (!userOnly) {
-      actions.push(question.delegated ? 'revoke' : 'delegate');
+      actions.push(...delegationControls(actor, question));
       if (owner && this.canEscalate(question, actor)) actions.push('escalate');
     }
     return actions;
@@ -568,13 +1064,22 @@ export class QuestionsService {
     }
     const terminal = this.terminals.get(caller.sessionId);
     if (!terminal) stale();
-    const run: Run = { ...caller, runId: randomUUID(), terminal, questions: new Map() };
+    const run: Run = {
+      ...caller,
+      runId: randomUUID(),
+      terminal,
+      questions: new Map(),
+      native: new Map(),
+    };
     this.requireCurrent(run);
     this.runs.set(run.sessionId, run);
     terminal.disposedSignal.addEventListener(
       'abort',
       () => {
         this.runs.delete(run.sessionId);
+        for (const question of run.questions.values()) {
+          if (isUnsettled(question)) this.recordChange(run, question, { code: 'gone' });
+        }
         this.pending.clearBySession(run.sessionId);
       },
       { once: true },
@@ -616,19 +1121,50 @@ export class QuestionsService {
     return this.current(run) ?? stale();
   }
 
-  private present(run: Run, question: Question): boolean {
-    if (question.source.type === 'agent') return true;
-    const entry = question.source.entry.deref();
-    return !!entry && this.pending.find(run.sessionId, question.source.toolUseId) === entry;
+  /** The open native prompts that started in this run. */
+  private nativeEntries(run: Run): NativePromptEntry[] {
+    return (
+      this.pending
+        .getOpenEntries(run.sessionId)
+        // The plugin can confirm a reply before the database drops the running tool.
+        .filter(
+          (entry) =>
+            run.native.has(entry.requestId) &&
+            !('receipts' in entry && entry.provider === 'opencode' && entry.result),
+        )
+    );
+  }
+
+  private openItems(run: Run): Array<Question | NativePromptEntry> {
+    const asked = [...run.questions.values()].filter(({ state }) => state === 'open');
+    return [...asked, ...this.nativeEntries(run)];
+  }
+
+  private agentAnswerBy({ delegated }: Question): 'operator' | 'user' {
+    return delegated ? 'operator' : 'user';
+  }
+
+  private findNative(run: Run, requestId: string): NativePromptEntry | undefined {
+    return this.nativeEntries(run).find((entry) => entry.requestId === requestId);
   }
 
   private async lookup(projectId: string, requestId: string) {
     for (const run of this.runs.values()) {
       if (run.projectId !== projectId) continue;
-      for (const question of run.questions.values()) {
-        if (question.requestId !== requestId || !this.present(run, question)) continue;
-        const project = await this.storage.getProject(projectId);
-        return { run, question, projectName: project.name };
+      const saved = run.native.get(requestId);
+      if (saved && 'receipts' in saved) {
+        const { name: projectName } = await this.storage.getProject(projectId);
+        if (run.native.get(requestId) !== saved) throw new NotFoundError('Question');
+        return { run, item: saved, projectName };
+      }
+      for (const item of [...run.questions.values(), ...this.nativeEntries(run)]) {
+        if (item.requestId !== requestId) continue;
+        const { name: projectName } = await this.storage.getProject(projectId);
+        if (!isNative(item)) return { run, item, projectName };
+        // The prompt can change or end during the read.
+        const native = this.findNative(run, requestId);
+        if (!native) throw new NotFoundError('Question');
+        return { run, item: native, projectName };
       }
     }
     throw new NotFoundError('Question');
@@ -636,22 +1172,28 @@ export class QuestionsService {
 
   private view(
     run: Run,
-    question: Question,
+    item: Question | NativePromptEntry,
     projectName: string,
-    actor: Receipt['actor'],
-    { agent, track }: Origin = this.requireCurrent(run),
+    actor: Viewer,
+    origin: Origin = this.requireCurrent(run),
     owners?: Map<string | null, string | null>,
   ): LiveQuestion {
-    const owner = this.canEscalate(question, actor) ? this.owner(run, track, owners) : null;
-    if (!this.present(run, question)) throw new NotFoundError('Question');
-    const { source, requestId, createdAt, state, revision, delegated, escalation, notice, result } =
-      question;
-    const input = source.type === 'agent' ? source.input : undefined;
-    const native = source.type === 'native' ? source.entry.deref() : undefined;
+    if (isNative(item)) return this.nativeView(run, item, projectName, actor, origin);
+    const { agent, track } = origin;
+    const owner = this.canEscalate(item, actor) ? this.owner(run, track, owners) : null;
+    const actions = this.actions(
+      item,
+      actor,
+      owner,
+      this.operatorBasis(run.projectId, item, actor),
+    );
+    const { input, requestId, createdAt, state, revision, delegated, escalation, notice, result } =
+      item;
     return {
       requestId,
       createdAt,
-      ...(actor === 'User' ? { readAt: question.readAt } : {}),
+      ...(isUser(actor) && { readAt: item.readAt }),
+      ...webFields(actor, item),
       state,
       revision,
       delegated,
@@ -666,17 +1208,79 @@ export class QuestionsService {
       trackName: track?.name ?? 'Main',
       sessionId: run.sessionId,
       runId: run.runId,
-      source: source.type,
-      toolUseId: native?.toolUseId ?? null,
-      text:
-        input?.text ??
-        (native && native.expiresAt > Date.now()
-          ? native.questions.map((q) => q.question).join('\n')
-          : 'Answer in terminal'),
-      choices: input?.choices?.map((c) => ({ ...c })) ?? [],
-      recommendedChoiceId: input?.recommendedChoiceId ?? null,
-      userOnly: !input || !!input.userOnly,
-      actions: this.actions(question, actor, owner),
+      source: 'agent',
+      toolUseId: null,
+      text: input.text,
+      choices: input.choices?.map((c) => ({ ...c })) ?? [],
+      recommendedChoiceId: input.recommendedChoiceId ?? null,
+      userOnly: !!input.userOnly,
+      actions,
+      // Installed phones read the view of the user, so that one keeps its fields.
+      ...(isOperator(actor) &&
+        state === 'open' && {
+          answerBy: actions.includes('answer') ? ('operator' as const) : ('user' as const),
+        }),
+    };
+  }
+
+  private nativeView(
+    run: Run,
+    entry: NativePromptEntry,
+    projectName: string,
+    actor: Viewer,
+    { agent, track }: Origin,
+  ): LiveQuestion {
+    const { requestId, createdAt, revision, kind, provider } = entry;
+    const native = run.native.get(requestId);
+    const picker = 'receipts' in entry ? entry : undefined;
+    const actions = picker
+      ? this.pickerActions(picker, actor, this.operatorBasis(run.projectId, picker, actor))
+      : [];
+    const answerBy = nativeAnswerBy(entry);
+    const answered = picker?.result || picker?.endReason === 'answered';
+    const notice = picker?.hook && picker.replyState !== 'answered' ? picker.replyState : undefined;
+    return {
+      requestId,
+      createdAt,
+      ...(isUser(actor) && { readAt: native?.readAt ?? null }),
+      ...webFields(actor, picker),
+      state: answered ? 'answered' : picker?.endReason ? 'resolved' : 'open',
+      revision,
+      delegated: picker?.delegated ?? false,
+      escalation: 'none',
+      notice: picker?.result ? 'sent' : (notice ?? 'none'),
+      result: picker?.result ? structuredClone(picker.result) : null,
+      projectId: run.projectId,
+      projectName,
+      agentId: run.agentId,
+      agentName: agent.name,
+      trackId: run.trackId,
+      trackName: track?.name ?? 'Main',
+      sessionId: run.sessionId,
+      runId: run.runId,
+      source: 'native',
+      toolUseId:
+        actor === 'User' ? nativeToolUseId(entry) : 'toolUseId' in entry ? entry.toolUseId : null,
+      parts: nativeParts(entry),
+      text: nativeText(entry),
+      choices: [],
+      recommendedChoiceId: null,
+      userOnly: picker?.hook !== 'waiting',
+      actions,
+      kind,
+      provider,
+      subagent: 'subagent' in entry && entry.subagent ? { ...entry.subagent } : null,
+      ...(entry.kind === 'permission' && {
+        tool: entry.tool,
+        requests: entry.requests,
+      }),
+      ...(!picker?.endReason && entry.uncertain !== undefined && { uncertain: entry.uncertain }),
+      answerBy:
+        isOperator(actor) && answerBy !== 'terminal'
+          ? actions.includes('answer')
+            ? 'operator'
+            : 'user'
+          : answerBy,
     };
   }
 }

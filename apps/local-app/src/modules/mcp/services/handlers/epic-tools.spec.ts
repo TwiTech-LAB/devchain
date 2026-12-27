@@ -489,7 +489,11 @@ describe('epic-tools handlers', () => {
           parentId: '00000000-0000-0000-0000-000000000099',
           skillsRequired: ['source/testing'],
         }),
-        { actor: { type: 'agent', id: AGENT_ID }, creatorAgentName: AGENT_NAME },
+        {
+          actor: { type: 'agent', id: AGENT_ID },
+          creatorAgentName: AGENT_NAME,
+          sessionId: SESSION_ID,
+        },
       );
     });
 
@@ -510,7 +514,11 @@ describe('epic-tools handlers', () => {
             relation: 'blocked_by',
           },
         }),
-        { actor: { type: 'agent', id: AGENT_ID }, creatorAgentName: AGENT_NAME },
+        {
+          actor: { type: 'agent', id: AGENT_ID },
+          creatorAgentName: AGENT_NAME,
+          sessionId: SESSION_ID,
+        },
       );
     });
 
@@ -535,7 +543,11 @@ describe('epic-tools handlers', () => {
             { relatedEpicId: '00000000-0000-0000-0000-000000000008', relation: 'blocks' },
           ],
         }),
-        { actor: { type: 'agent', id: AGENT_ID }, creatorAgentName: AGENT_NAME },
+        {
+          actor: { type: 'agent', id: AGENT_ID },
+          creatorAgentName: AGENT_NAME,
+          sessionId: SESSION_ID,
+        },
       );
     });
 
@@ -1265,7 +1277,7 @@ describe('epic-tools handlers', () => {
         EPIC_ID,
         { tags: ['tag2'] },
         1,
-        { actor: { type: 'agent', id: AGENT_ID }, trackId: null },
+        { actor: { type: 'agent', id: AGENT_ID }, trackId: null, sessionId: SESSION_ID },
       );
       expect(result).toEqual({ success: true, data: { id: EPIC_ID, version: 2 } });
     });
@@ -1284,7 +1296,7 @@ describe('epic-tools handlers', () => {
         EPIC_ID,
         { tags: [] },
         1,
-        { actor: { type: 'agent', id: AGENT_ID }, trackId: null },
+        { actor: { type: 'agent', id: AGENT_ID }, trackId: null, sessionId: SESSION_ID },
       );
       expect(result).toEqual({ success: true, data: { id: EPIC_ID, version: 2 } });
     });
@@ -1390,7 +1402,7 @@ describe('epic-tools handlers', () => {
           appendDescription: 'follow-up',
         },
         1,
-        { actor: { type: 'agent', id: AGENT_ID }, trackId: null },
+        { actor: { type: 'agent', id: AGENT_ID }, trackId: null, sessionId: SESSION_ID },
       );
       expect(result.success).toBe(true);
     });
@@ -1508,6 +1520,7 @@ describe('epic-tools handlers', () => {
       expect(ctx.epicsService.deleteEpic).toHaveBeenCalledWith(EPIC_ID, {
         actor: { type: 'agent', id: AGENT_ID },
         trackId: null,
+        sessionId: SESSION_ID,
       });
       expect(result.data).toEqual({ id: EPIC_ID, deleted: true });
     });

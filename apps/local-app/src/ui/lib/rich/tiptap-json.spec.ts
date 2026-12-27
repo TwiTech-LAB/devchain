@@ -1,7 +1,11 @@
-import { canonicalToTipTapJson, tipTapJsonToCanonical } from '@/ui/lib/rich/tiptap-json';
 import {
-  canonicalizeRichDocument,
-  richDocumentFingerprint,
+  canonicalToTipTapJson,
+  editorPlainText,
+  richDraftFromEditor,
+  type TipTapNode,
+} from '@/ui/lib/rich/tiptap-json';
+import {
+  RICH_MAX_TEXT_RUN_LENGTH,
   type ExternalRichDocumentV1,
   type ExternalRichMark,
   type ExternalRichTextRun,
@@ -33,12 +37,26 @@ const DOCUMENT: ExternalRichDocumentV1 = {
   ],
 };
 
+function node(type: string, ...content: TipTapNode[]): TipTapNode {
+  return { type, content };
+}
+
+function run(value: string, ...marks: NonNullable<TipTapNode['marks']>): TipTapNode {
+  return { type: 'text', text: value, marks };
+}
+
+function convert(...blocks: TipTapNode[]) {
+  return richDraftFromEditor(node('doc', ...blocks)).conversion;
+}
+
+const paragraph = (value: string) => node('paragraph', run(value));
+
 describe('tiptap-json conversion', () => {
   it('round-trips every closed construct losslessly', () => {
-    const json = canonicalToTipTapJson(DOCUMENT);
-    const back = tipTapJsonToCanonical(json);
-    expect(back).not.toBeNull();
-    expect(richDocumentFingerprint(back!)).toBe(richDocumentFingerprint(DOCUMENT));
+    expect(richDraftFromEditor(canonicalToTipTapJson(DOCUMENT)).conversion).toEqual({
+      ok: true,
+      document: DOCUMENT,
+    });
   });
 
   it('produces editor nodes the configured schema understands', () => {
@@ -73,45 +91,98 @@ describe('tiptap-json conversion', () => {
     expect(serialized).toContain('"href":"https://example.com/d"');
   });
 
-  it('returns null for non-doc editor JSON and empty documents', () => {
-    expect(tipTapJsonToCanonical({ type: 'paragraph' })).toBeNull();
-    expect(tipTapJsonToCanonical({ type: 'doc', content: [] })).toBeNull();
-    expect(tipTapJsonToCanonical('text')).toBeNull();
+  it('leaves out blank lines and empty bullets', () => {
     expect(
-      tipTapJsonToCanonical({ type: 'doc', content: [{ type: 'paragraph', content: [] }] }),
-    ).toBeNull();
+      convert(
+        node('paragraph'),
+        paragraph('kept'),
+        paragraph('  '),
+        node(
+          'bulletList',
+          node('listItem', paragraph('item'), node('paragraph')),
+          node('listItem', node('paragraph')),
+        ),
+      ),
+    ).toEqual({
+      ok: true,
+      document: {
+        version: 1,
+        blocks: [
+          { type: 'paragraph', content: [text('kept')] },
+          { type: 'bulletList', items: [[text('item')]] },
+        ],
+      },
+    });
   });
 
-  it('drops editor nodes outside the closed set without guessing', () => {
-    const json = {
-      type: 'doc',
-      content: [
-        { type: 'paragraph', content: [text('kept')] },
-        {
-          type: 'orderedList',
-          content: [
-            { type: 'listItem', content: [{ type: 'paragraph', content: [text('dropped')] }] },
-          ],
-        },
-        { type: 'codeBlock', content: [text('also dropped')] },
+  const kept = paragraph('kept');
+  it.each<[string, string, TipTapNode[]]>([
+    ['no text', 'empty', [node('paragraph')]],
+    ['only line breaks', 'empty', [node('paragraph', { type: 'hardBreak' })]],
+    ['an unknown block', 'unsupported_content', [kept, node('orderedList', kept)]],
+    ['an unknown block without text', 'unsupported_content', [kept, node('horizontalRule')]],
+    [
+      'an unknown inline node',
+      'unsupported_content',
+      [kept, node('paragraph', { type: 'mention' })],
+    ],
+    [
+      'an unknown mark',
+      'unsupported_content',
+      [node('paragraph', run('kept', { type: 'strike' }))],
+    ],
+    [
+      'an invalid heading level',
+      'unsupported_content',
+      [{ type: 'heading', attrs: { level: 9 }, content: [run('x')] }],
+    ],
+    [
+      'a mailto link',
+      'unsupported_link',
+      [node('paragraph', run('x', { type: 'link', attrs: { href: 'mailto:a@example.com' } }))],
+    ],
+    [
+      'a list inside a list item',
+      'unsupported_nesting',
+      [
+        node(
+          'bulletList',
+          node('listItem', kept, node('bulletList', node('listItem', paragraph('nested')))),
+        ),
       ],
-    };
-    const back = tipTapJsonToCanonical(json);
-    expect(back?.blocks).toEqual([
-      { type: 'paragraph', content: [{ type: 'text', text: 'kept', marks: [] }] },
-    ]);
+    ],
+    [
+      'two paragraphs in one list item',
+      'unsupported_nesting',
+      [node('bulletList', node('listItem', kept, paragraph('second')))],
+    ],
+    [
+      'a list inside a quote',
+      'unsupported_nesting',
+      [node('blockquote', kept, node('bulletList', node('listItem', paragraph('nested'))))],
+    ],
+    ['text over the size limit', 'too_long', [paragraph('x'.repeat(RICH_MAX_TEXT_RUN_LENGTH + 1))]],
+  ])('refuses the whole document for %s', (_name, refusal, blocks) => {
+    expect(convert(...blocks)).toEqual({ ok: false, refusal });
   });
 
-  it('clamps invalid heading levels out of the result', () => {
-    const json = {
-      type: 'doc',
-      content: [{ type: 'heading', attrs: { level: 9 }, content: [text('x')] }],
-    };
-    expect(tipTapJsonToCanonical(json)).toBeNull();
-  });
-
-  it('output stays inside the canonical closed set after normalization', () => {
-    const back = tipTapJsonToCanonical(canonicalToTipTapJson(DOCUMENT))!;
-    expect(canonicalizeRichDocument(back)).not.toBeNull();
+  it('copies all editor text, including content that Save refuses', () => {
+    expect(
+      editorPlainText(
+        node(
+          'doc',
+          { type: 'heading', attrs: { level: 2 }, content: [run('Title')] },
+          node(
+            'bulletList',
+            node(
+              'listItem',
+              paragraph('one'),
+              node('bulletList', node('listItem', paragraph('nested'))),
+            ),
+          ),
+          node('blockquote', paragraph('q1'), paragraph('q2')),
+        ),
+      ),
+    ).toBe('## Title\n- one\n  - nested\n> q1\n> q2');
   });
 });

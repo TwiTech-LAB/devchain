@@ -67,6 +67,7 @@ export interface LaunchConfigInput {
   gitShimBin?: string;
   /** The directory of this app's `devchain` launcher, on the session PATH after the git shim. */
   cliBin?: string;
+  questionPluginDir?: string;
   hookContext?: HookEnvContext;
   /**
    * Applied after every other env layer, adapter env included, so no provider or
@@ -87,6 +88,7 @@ export interface LaunchConfigInput {
 }
 
 export interface LaunchConfig {
+  defaultOpencodeConfig?: string;
   argv: string[];
   commandArgs: string[];
   env: Record<string, string> | null;
@@ -117,7 +119,10 @@ export function resolve(input: LaunchConfigInput, forkArgs?: BuildLaunchArgsResu
   const options = resolveLaunchOptions(input);
   // The managed prefix can change on materialization. Run it and the profile through
   // the same prompt-free builder, using only the already bound conversation ID.
-  if (input.forkTrackId && (input.mode === 'restore' || forkArgs)) {
+  if (
+    (input.forkTrackId && (input.mode === 'restore' || forkArgs)) ||
+    (forkArgs && input.questionPluginDir)
+  ) {
     const { adapter, providerSessionId, projectRootPath } = input;
     if (
       !providerSessionId?.trim() ||
@@ -134,9 +139,10 @@ export function resolve(input: LaunchConfigInput, forkArgs?: BuildLaunchArgsResu
         env: forkArgs?.env ? { ...forkArgs.env, ...input.runtimeEnv } : options.env,
         providerBinPath: input.providerBinPath,
         cliVersion: input.cliVersion,
+        questionPluginDir: input.questionPluginDir,
       },
       providerSessionId,
-      projectRootPath,
+      input.forkTrackId ? projectRootPath : undefined,
     );
     return finalizeLaunchConfig(input, options, resume);
   }
@@ -159,6 +165,7 @@ export function resolve(input: LaunchConfigInput, forkArgs?: BuildLaunchArgsResu
     profileOptionArgs: options.profileOptionArgs,
     ...(input.forkTrackId && { trackCheckoutPath: input.projectRootPath }),
     initialPrompt: input.initialPrompt,
+    questionPluginDir: input.questionPluginDir,
     env: options.env,
     ...((input.adapter.requiresCliVersion || input.cliVersion !== undefined) && {
       cliVersion: input.cliVersion,
@@ -369,6 +376,9 @@ export function finalizeLaunchConfig(
   return {
     argv,
     commandArgs,
+    ...(launchArgs.defaultOpencodeConfig && {
+      defaultOpencodeConfig: launchArgs.defaultOpencodeConfig,
+    }),
     env,
     pathPrependDirs: options.pathPrependDirs,
     contextWindowOverride: options.contextWindowOverride,

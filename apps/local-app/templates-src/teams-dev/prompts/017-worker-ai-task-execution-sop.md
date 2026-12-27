@@ -1,4 +1,4 @@
-# Worker AI — Task Execution SOP (v1.11)
+# Worker AI — Task Execution SOP (v1.12)
 
 > **Type:** agent-instructions
 > **Priority:** mandatory
@@ -83,11 +83,7 @@ devchain_add_epic_comment(task_id, "STATUS: STARTED — Confirmed scope; reading
    * Test each acceptance criterion once, at the cheapest layer that can catch its bug. Never replace the thing under test with a fake: a parser gets raw input, a lock gets two real callers, a transaction gets a real failure. Extend an existing test or table before adding a new one. Delete tests your change makes obsolete.
 4. **Quality Gate (local)**:
    * Run the type checks and linters that docs/development-standards.md names.
-   * While you work, run only the tests for the code you changed.
-   * Before REVIEW, run the project's "Affected tests" command once.
-   * Run the full test suite instead only if there is no such command or you changed project-level files (test config, test setup, dependencies, build config):
-     `devchain queue full-tests -- <test command> > /tmp/full-tests-<task-id>.log 2>&1; echo "exit=$?"; tail -n 40 /tmp/full-tests-<task-id>.log`
-   * If `devchain queue` is not available, run the same command without `devchain queue full-tests --`.
+   * Run only targeted tests for your changes. Leave project-wide affected tests and the full suite to the Epic Manager (Brainstormer for self-run work).
    * After a failure: fix it, then run the failed tests again.
    * Ensure no regressions. Write tests by the Testing Standards in `docs/development-standards.md`.
 5. **Already implemented elsewhere**:
@@ -112,7 +108,7 @@ Upon completing implementation **or** upon hitting a blocker, prepare a structur
 * Tests:
 
   * Added/updated: `<test_file>::<test_name>` …
-  * Before-review run: `<command>` → `<passed/failed counts>`
+  * Targeted tests: `<command>` → `<passed/failed counts>`
 * Docs:
 
   * Updated: `<doc-slug or path>`
@@ -186,7 +182,7 @@ Assignment agentName is required.
 ## 7) Self‑QA Checklist (run before moving to REVIEW)
 
 * [ ] The implementation matches **only** the required scope.
-* [ ] All lints/type checks/tests pass locally; instructions to reproduce included.
+* [ ] Lint, type checks and targeted tests pass locally. Include reproduction steps.
 * [ ] Acceptance criteria demonstrably met (evidence provided).
 * [ ] Changed files are listed with what changed in each.
 * [ ] Out‑of‑scope items (if any) pass the §4 reporting bar: hit during the work, concrete consequence, not already tracked. No over‑engineering.

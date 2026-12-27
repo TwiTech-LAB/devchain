@@ -1,6 +1,11 @@
 import { useCallback } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { createEpic, deleteEpic, updateEpic } from '@/ui/pages/board/lib/board-api';
+import {
+  createEpic,
+  deleteEpic,
+  updateEpic,
+  type CreateEpicInput,
+} from '@/ui/pages/board/lib/board-api';
 import type { Epic, EpicsQueryData } from '@/ui/types';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 import { recordBoardDeletion } from '@/ui/lib/board-membership';
@@ -45,7 +50,7 @@ const DIALOG_WRITE = { networkMode: 'always' } as const;
 
 export interface UseBoardMutationsResult {
   createMutation: ReturnType<
-    typeof useMutation<unknown, unknown, Partial<Epic>, OptimisticContext>
+    typeof useMutation<unknown, unknown, CreateEpicInput, OptimisticContext>
   >;
   updateMutation: ReturnType<
     typeof useMutation<unknown, unknown, UpdateEpicMutationVars, OptimisticContext>
@@ -130,7 +135,7 @@ export function useBoardMutations({
 
   const createMutation = useMutation({
     ...DIALOG_WRITE,
-    mutationFn: (data: Partial<Epic>) => createEpic(data, apiFetch),
+    mutationFn: (data: CreateEpicInput) => createEpic(data, apiFetch),
     onMutate: (data): OptimisticContext => ({
       epicsKey,
       canAct,
@@ -166,11 +171,15 @@ export function useBoardMutations({
     ...DIALOG_WRITE,
     retry: false,
     mutationFn: ({ target, canDelete, onDispatch }: DeleteEpicMutationVars) =>
-      deleteEpic(target.id, (input, init) => {
-        if (!canDelete()) throw new Error('The Board selection has changed.');
-        onDispatch();
-        return apiFetch(input, init);
-      }),
+      deleteEpic(
+        target.id,
+        (input, init) => {
+          if (!canDelete()) throw new Error('The Board selection has changed.');
+          onDispatch();
+          return apiFetch(input, init);
+        },
+        target.parentId,
+      ),
     onMutate: ({ target, canDelete }): OptimisticContext => {
       if (!canDelete()) throw new Error('The Board selection has changed.');
       return {

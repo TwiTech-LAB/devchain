@@ -1,3 +1,5 @@
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { SESSION_LOG_SIGNAL } from '../../events/signals/session-turn-signals';
 import * as fs from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { TranscriptWatcherService } from './transcript-watcher.service';
@@ -89,6 +91,7 @@ function makeStat(size: number, ino = 12345, dev = 1): fs.Stats {
 function makeParseResult(overrides: Partial<GetOrParseResult> = {}): GetOrParseResult {
   return {
     session: makeSession(),
+    generation: 1,
     sourceVersion: 1000,
     cacheHit: false,
     sourceChangeKind: 'same-file-append',
@@ -157,6 +160,7 @@ function createMockAdapter(): SessionReaderAdapter {
     providerName: 'claude',
     incrementalMode: 'delta',
     turnState: ClaudeSessionReaderAdapter.prototype.turnState,
+    questionResult: ClaudeSessionReaderAdapter.prototype.questionResult,
     allowedRoots: [],
     discoverSessionFile: jest.fn(),
     parseSessionFile: jest.fn(),
@@ -280,6 +284,31 @@ describe('TranscriptWatcherService', () => {
     jest.restoreAllMocks();
   });
 
+  // Only the watcher can distinguish a filesystem wake from an unchanged poll.
+  it('signals attach, every wake before debounce, and only changed polls without turn support', async () => {
+    const watcher = createMockFsWatcher();
+    const events = new EventEmitter2();
+    const signals: unknown[] = [];
+    events.on(SESSION_LOG_SIGNAL, (signal) => signals.push(signal));
+    service = new TranscriptWatcherService(
+      mockCacheService,
+      mockAdapterFactory,
+      mockEvents,
+      events,
+    );
+    await service.startWatching(SESSION_ID, FILE_PATH, 'copilot');
+    const signal = { sessionId: SESSION_ID };
+    expect(signals).toEqual([signal]);
+    watcher.triggerChange('change');
+    watcher.triggerChange('change');
+    expect(signals).toEqual([signal, signal, signal]);
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(signals).toHaveLength(3);
+    mockedFsPromisesStat.mockResolvedValue(makeStat(2000));
+    await jest.advanceTimersByTimeAsync(3000);
+    expect(signals).toEqual([signal, signal, signal, signal]);
+  });
+
   // The parsed snapshots are inputs to the watcher; its provider gate needs no live export.
   it('suppresses labels across two consecutive exports from a late-transcript provider', async () => {
     const watcher = createMockFsWatcher();
@@ -373,6 +402,7 @@ describe('TranscriptWatcherService', () => {
       const session = makeSession({ metrics: makeMetrics({ messageCount: 1 }) });
       mockCacheService.getOrParseWithMeta.mockResolvedValue({
         session,
+        generation: 1,
         sourceVersion: 1000,
         cacheHit: false,
         sourceChangeKind: 'unknown-full-parse',
@@ -1116,11 +1146,15 @@ describe('TranscriptWatcherService', () => {
       });
 
       it('reports the carried Claude turn evidence', async () => {
+        const questionResult = { toolUseId: 'ask', rejected: true };
         const parseWithMeta = mockCacheService.getOrParseWithMeta as jest.Mock;
         const baseParse = parseWithMeta.getMockImplementation()!;
         parseWithMeta.mockImplementation(async (...args: unknown[]) => ({
           ...(await baseParse(...args)),
-          continuationState: { turn: { open: true, atMs: 1706000000000 } },
+          continuationState: {
+            questions: { open: new Set(), last: questionResult },
+            turn: { open: true, atMs: 1706000000000 },
+          },
         }));
 
         await service.startWatching(SESSION_ID, FILE_PATH, 'claude');
@@ -1131,6 +1165,7 @@ describe('TranscriptWatcherService', () => {
             providerName: 'claude',
             turn: { open: true, atMs: 1706000000000 },
             grew: false,
+            questionResult,
           },
         ]);
       });
@@ -2214,6 +2249,65 @@ describe('TranscriptWatcherService', () => {
       await service.startWatching(SES, DB_PATH, 'opencode', 'ses_abc');
 
       expect(service.activeWatcherCount).toBe(1);
+    });
+
+    it('follows the -wal file when SQLite removes it and makes a new one', async () => {
+      const missing = () => {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      };
+      const signals = jest.fn();
+      const events = new EventEmitter2();
+      events.on(SESSION_LOG_SIGNAL, signals);
+      service = new TranscriptWatcherService(
+        mockCacheService,
+        mockAdapterFactory,
+        mockEvents,
+        events,
+      );
+      // The database value never changes: only the -wal file shows an open prompt.
+      mockAdapterFactory.getAdapter.mockReturnValue(
+        makeDbAdapter(jest.fn().mockResolvedValue({ count: 1, maxUpdated: 1 })),
+      );
+      (mockCacheService.getOrParseWithMeta as jest.Mock).mockResolvedValue({
+        session: dbSession(2),
+        sourceVersion: 1,
+        cacheHit: false,
+        lastOffset: 1,
+        lastSize: 1,
+        lastMtime: 0,
+      });
+
+      // DevChain watches before the program opens the database.
+      mockedFsWatch.mockImplementation(missing);
+      await service.startWatching(SES, DB_PATH, 'opencode', SES);
+      signals.mockClear();
+      await jest.advanceTimersByTimeAsync(3000);
+      expect(signals).not.toHaveBeenCalled();
+
+      const first = createMockFsWatcher();
+      await jest.advanceTimersByTimeAsync(3000);
+      expect(signals).toHaveBeenCalledTimes(1);
+      mockedFsWatch.mockClear();
+      await jest.advanceTimersByTimeAsync(3000);
+      expect(mockedFsWatch).not.toHaveBeenCalled();
+      expect(signals).toHaveBeenCalledTimes(1);
+
+      // The program ends and removes the file, then a restored session makes a new one.
+      mockedFsWatch.mockImplementation(missing);
+      first.triggerChange('rename');
+      expect(first.close).toHaveBeenCalledTimes(1);
+      signals.mockClear();
+      const second = createMockFsWatcher();
+      await jest.advanceTimersByTimeAsync(3000);
+      expect(signals).toHaveBeenCalledTimes(1);
+      second.triggerChange('change');
+      expect(signals).toHaveBeenCalledTimes(2);
+
+      // The new file can be there at once.
+      const third = createMockFsWatcher();
+      second.triggerChange('rename');
+      third.triggerChange('change');
+      expect(signals).toHaveBeenCalledTimes(4);
     });
 
     it('replaces turn steps and emits transcript.updated on an in-place revision change', async () => {

@@ -89,6 +89,8 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
 
     this.db.insert(agents).values(agent).run();
     logger.info({ agentId: agent.id, projectId: agent.projectId }, 'Created agent');
+    this.recordAgentChange(agent, 'created');
+    if (agent.isProjectOwner) this.recordOwnerChange(agent.projectId, null, agent.id);
     return agent;
   }
 
@@ -266,13 +268,16 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
 
   async updateAgentReportingWrites(id: string, data: UpdateAgent): Promise<AgentUpdateResult> {
     return this.txRunner.runImmediateQueuedOrJoin(() =>
-      this.updateAgentReportingWritesInTransaction(id, data),
+      this.updateAgentReportingWritesInTransaction(id, data, {
+        refuseOverridesOfOldProvider: true,
+      }),
     );
   }
 
   private updateAgentReportingWritesInTransaction(
     id: string,
     data: UpdateAgent,
+    rules: { refuseOverridesOfOldProvider?: boolean } = {},
   ): AgentUpdateResult {
     this.txRunner.assertActiveOwnership();
     const current = this.getAgentSync(id);
@@ -292,6 +297,9 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       providerConfigId !== current.providerConfigId
     ) {
       this.assertProfileConfigOwnership(projectId, profileId, providerConfigId);
+    }
+    if (rules.refuseOverridesOfOldProvider && providerConfigId !== current.providerConfigId) {
+      this.assertNoOverrideOfOldProvider(current, providerConfigId, data);
     }
 
     // Legacy duplicates may still update without changing their name key or project.
@@ -329,10 +337,68 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       throw new NotFoundError('Agent', id);
     }
     const agent = this.getAgentSync(id);
+    if (agent.isProjectOwner && !current.isProjectOwner) {
+      // The displaced owner follows the written agent.
+      this.recordOwnerChange(agent.projectId, writtenAgentIds[1] ?? null, id);
+    } else if (current.isProjectOwner && !agent.isProjectOwner) {
+      this.recordOwnerChange(agent.projectId, id, null);
+    }
     if (current.trackId === null && agent.name !== current.name) {
       renameAgentInProjectPresets(this.rawClient, current.projectId, current.name, agent.name);
     }
     return { agent, writtenAgentIds };
+  }
+
+  /**
+   * A stored model or effort belongs to one provider, and the launch passes it on without a check.
+   * An omitted field keeps its value, so a move to another provider must set each stored one.
+   */
+  private assertNoOverrideOfOldProvider(current: Agent, configId: string, data: UpdateAgent): void {
+    const fields = (['modelOverride', 'effortOverride'] as const).filter(
+      (field) => current[field] != null && data[field] === undefined,
+    );
+    if (!fields.length) return;
+    const providerOf = (id: string) =>
+      this.db
+        .select({ providerId: profileProviderConfigs.providerId })
+        .from(profileProviderConfigs)
+        .where(eq(profileProviderConfigs.id, id))
+        .get()?.providerId;
+    if (providerOf(configId) === providerOf(current.providerConfigId)) return;
+
+    throw new ConflictError(
+      `Agent "${current.name}" cannot move to a config of another provider while it keeps a model or effort of the old one. Set ${fields.join(' and ')} in this request, to a new value or to null.`,
+      { code: 'PROVIDER_CHANGE_KEEPS_MODEL', agentId: current.id, fields },
+    );
+  }
+
+  /** For an agent whose flag was just flipped. */
+  private recordDisabledChange({ id, projectId, trackId, disabled }: Agent): void {
+    this.recordChange(projectId, {
+      kind: 'agent',
+      code: 'disabled_changed',
+      ref: id,
+      trackId,
+      changes: { disabled: { before: String(!disabled), after: String(disabled) } },
+    });
+  }
+
+  private recordAgentChange(
+    { id, projectId, trackId }: Pick<Agent, 'id' | 'projectId' | 'trackId'>,
+    code: 'created' | 'deleted',
+  ): void {
+    this.recordChange(projectId, { kind: 'agent', code, ref: id, trackId });
+  }
+
+  /** For the owner of Main. The track delegate records the owner of a track. */
+  private recordOwnerChange(projectId: string, before: string | null, after: string | null): void {
+    this.recordChange(projectId, {
+      kind: 'owner',
+      code: 'changed',
+      ref: projectId,
+      trackId: null,
+      changes: { owner: { before, after } },
+    });
   }
 
   private assertTrackProject(trackId: string, projectId: string): void {
@@ -475,6 +541,7 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       this.db.delete(teams).where(inArray(teams.id, teamIdsToDisband)).run();
     }
 
+    this.sessionUsage.sealSessionsSync(relatedSessions.map((row) => row.id));
     const completedSessions = relatedSessions.filter(
       (s) => s.status === 'stopped' || s.status === 'failed',
     );
@@ -502,7 +569,7 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
     }
 
     // The foreign key clears the assignee without advancing the epic's version.
-    this.db
+    const unassigned = this.db
       .update(epics)
       .set({
         agentId: null,
@@ -510,11 +577,37 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
         updatedAt: new Date().toISOString(),
       })
       .where(eq(epics.agentId, id))
-      .run();
+      .returning({ id: epics.id, projectId: epics.projectId, trackId: epics.trackId })
+      .all();
+    for (const epic of unassigned) {
+      const own = epic.projectId === projectId;
+      this.recordChange(epic.projectId, {
+        kind: 'epic',
+        ref: epic.id,
+        trackId: epic.trackId,
+        // Old data can hold an epic of another project, which may not see the ID of this agent.
+        ...(own
+          ? { code: 'updated', changes: { assignee: { before: id, after: null } } }
+          : { code: 'edited', counters: { edits: 1 } }),
+      });
+    }
 
     const result = this.db.delete(agents).where(eq(agents.id, id)).run();
     if (result.changes !== 1) {
       throw new NotFoundError('Agent', id);
+    }
+    if (isProjectOwner) this.recordOwnerChange(projectId, id, null);
+    this.recordAgentChange(target, 'deleted');
+    for (const team of memberTeams) {
+      // A team of another project may not see the ID either.
+      const namesAgent = team.survived && team.projectId === projectId;
+      this.recordChange(team.projectId, {
+        kind: 'team',
+        code: team.survived ? 'member_removed' : 'deleted',
+        ref: team.id,
+        trackId: team.trackId,
+        ...(namesAgent && { related: { agentId: id } }),
+      });
     }
     if (options.presets === 'remove') {
       if (trackId === null) removeAgentFromProjectPresets(this.rawClient, projectId, name);
@@ -604,7 +697,9 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       const updatedAt = new Date().toISOString();
       this.db.update(agents).set({ disabled: true, updatedAt }).where(eq(agents.id, id)).run();
       logger.info({ agentId: id, projectId: target.projectId }, 'Disabled agent');
-      return { agent: this.mapAgentRow({ ...target, disabled: true, updatedAt }), changed: true };
+      const agent = this.mapAgentRow({ ...target, disabled: true, updatedAt });
+      this.recordDisabledChange(agent);
+      return { agent, changed: true };
     });
   }
 
@@ -636,7 +731,9 @@ export class AgentStorageDelegate extends BaseStorageDelegate implements AgentSt
       const updatedAt = new Date().toISOString();
       this.db.update(agents).set({ disabled: false, updatedAt }).where(eq(agents.id, id)).run();
       logger.info({ agentId: id, projectId: target.projectId }, 'Enabled agent');
-      return this.mapAgentRow({ ...target, disabled: false, updatedAt });
+      const agent = this.mapAgentRow({ ...target, disabled: false, updatedAt });
+      this.recordDisabledChange(agent);
+      return agent;
     });
   }
 

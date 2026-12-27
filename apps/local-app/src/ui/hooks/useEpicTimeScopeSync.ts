@@ -11,7 +11,7 @@ import {
   exactTopic,
   type RealtimeInvalidationRegistry,
 } from '@/ui/lib/realtime-invalidation-registry';
-import { EPIC_DETAIL_QUERY_ROOT } from './useEpicDetailSync';
+import { epicQueryKeys } from '@/ui/lib/epics';
 import { useHomeSocket } from './useHomeSocket';
 
 /** Refreshes the Epic-time rollups: every scope hint changes them. */
@@ -32,7 +32,7 @@ function invalidateEpicTimeViews(queryClient: QueryClient): void {
  */
 export function invalidateEpicLinkViews(queryClient: QueryClient): void {
   invalidateEpicTimeViews(queryClient);
-  for (const queryKey of [EPIC_DETAIL_QUERY_ROOT, epicExternalSourceQueryKeys.all]) {
+  for (const queryKey of [epicQueryKeys.root, epicExternalSourceQueryKeys.all]) {
     void queryClient.invalidateQueries({ queryKey });
   }
   void queryClient.invalidateQueries({

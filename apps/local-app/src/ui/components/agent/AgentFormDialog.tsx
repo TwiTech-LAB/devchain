@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { providerConfigQueries } from '@/ui/lib/provider-configs';
 import { Button } from '@/ui/components/ui/button';
@@ -24,6 +24,7 @@ import {
 import { sameCatalogName, useProviderModels } from '@/ui/hooks/useProviderModels';
 import { useProviderEfforts } from '@/ui/hooks/useProviderEfforts';
 import { launchModelOf } from '@/ui/lib/provider-efforts';
+import { MODEL_LIST_FAILED_MESSAGE } from '@/ui/lib/provider-models';
 import { shortModelName } from '@/ui/lib/model-utils';
 import { useFetchFactory } from '@/ui/hooks/useFetchFactory';
 
@@ -156,18 +157,25 @@ export function AgentFormDialog({
   // ---- Form state ----
   const [formData, setFormData] = useState<AgentFormValues>(EMPTY_FORM);
 
-  // Sync form state when dialog opens or initialValues change
+  // Seed once for each opening and each edited agent. The parent builds `initialValues` anew on
+  // each render, so a new object must not overwrite what the user typed.
+  const seededFor = useRef<string | null>(null);
   useEffect(() => {
-    if (open) {
-      setFormData({
-        ...EMPTY_FORM,
-        ...(initialValues ?? EMPTY_FORM),
-        modelOverride: initialValues?.modelOverride ?? null,
-        effortOverride: initialValues?.effortOverride ?? null,
-        isProjectOwner: initialValues?.isProjectOwner === true,
-      });
+    if (!open) {
+      seededFor.current = null;
+      return;
     }
-  }, [open, initialValues]);
+    const seedKey = editAgentId ?? '';
+    if (seededFor.current === seedKey) return;
+    seededFor.current = seedKey;
+    setFormData({
+      ...EMPTY_FORM,
+      ...(initialValues ?? EMPTY_FORM),
+      modelOverride: initialValues?.modelOverride ?? null,
+      effortOverride: initialValues?.effortOverride ?? null,
+      isProjectOwner: initialValues?.isProjectOwner === true,
+    });
+  }, [open, editAgentId, initialValues]);
 
   const preview = useAvatarPreview(formData.name);
 
@@ -193,7 +201,7 @@ export function AgentFormDialog({
     [],
   );
 
-  const { models: providerModels } = useProviderModels({
+  const { models: providerModels, isError: modelsFailed } = useProviderModels({
     providerId: selectedProviderId,
     modelOverride: formData.modelOverride,
     onStaleSelection: clearStaleModelOverride,
@@ -208,6 +216,13 @@ export function AgentFormDialog({
     effortOverride: formData.effortOverride,
     onStaleSelection: clearStaleEffortOverride,
   });
+
+  // The launch fails on an effort without the model it needs, however the model went away.
+  const modelRequiredForEffort =
+    requiresModelForEffort && !launchModelOf(formData.modelOverride, selectedConfig);
+  useEffect(() => {
+    if (modelRequiredForEffort && formData.effortOverride) clearStaleEffortOverride(null);
+  }, [modelRequiredForEffort, formData.effortOverride, clearStaleEffortOverride]);
 
   // Auto-select config when profile changes
   useEffect(() => {
@@ -478,6 +493,12 @@ export function AgentFormDialog({
             </div>
           )}
 
+          {formData.providerConfigId && modelsFailed && (
+            <p className="text-sm text-destructive" role="status">
+              {MODEL_LIST_FAILED_MESSAGE}
+            </p>
+          )}
+
           {/* Model Override Selector */}
           {formData.profileId && formData.providerConfigId && providerModels.length > 0 && (
             <div>
@@ -488,14 +509,7 @@ export function AgentFormDialog({
                 onChange={(e) => {
                   const modelOverride =
                     e.target.value === DEFAULT_MODEL_OVERRIDE ? null : e.target.value;
-                  // A model change that leaves no model clears the effort: its select locks then.
-                  const effortLocked =
-                    requiresModelForEffort && !launchModelOf(modelOverride, selectedConfig);
-                  setFormData((prev) => ({
-                    ...prev,
-                    modelOverride,
-                    ...(effortLocked ? { effortOverride: null } : {}),
-                  }));
+                  setFormData((prev) => ({ ...prev, modelOverride }));
                 }}
                 className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
@@ -518,11 +532,9 @@ export function AgentFormDialog({
             formData.providerConfigId &&
             supportsEffort &&
             (() => {
-              const modelRequired =
-                requiresModelForEffort && !launchModelOf(formData.modelOverride, selectedConfig);
               const emptyCatalog = providerEfforts.length === 0;
-              const disabled = modelRequired || emptyCatalog;
-              const hint = modelRequired
+              const disabled = modelRequiredForEffort || emptyCatalog;
+              const hint = modelRequiredForEffort
                 ? 'Select a model first'
                 : emptyCatalog
                   ? 'No effort levels configured'

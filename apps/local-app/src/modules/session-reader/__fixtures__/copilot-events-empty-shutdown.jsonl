@@ -1,0 +1,15 @@
+{"type":"session.start","data":{"sessionId":"00000000-0000-4000-8000-000000000001","version":1},"id":"evt-01","timestamp":"2026-06-27T10:00:00.000Z","parentId":null}
+{"type":"user.message","data":{"content":"first question","interactionId":"int-1"},"id":"evt-02","timestamp":"2026-06-27T10:00:01.000Z","parentId":null}
+{"type":"assistant.turn_start","data":{"turnId":"0","interactionId":"int-1"},"id":"evt-03","timestamp":"2026-06-27T10:00:02.000Z","parentId":null}
+{"type":"assistant.message","data":{"messageId":"msg-1","model":"claude-haiku-4.5","content":"first answer","interactionId":"int-1","outputTokens":63},"id":"evt-04","timestamp":"2026-06-27T10:00:03.000Z","parentId":null}
+{"type":"assistant.turn_end","data":{"turnId":"0"},"id":"evt-05","timestamp":"2026-06-27T10:00:04.000Z","parentId":null}
+{"type":"session.shutdown","data":{"shutdownType":"routine","modelMetrics":{},"currentModel":"claude-haiku-4.5"},"id":"evt-06","timestamp":"2026-06-27T10:00:05.000Z","parentId":null}
+{"type":"session.resume","data":{},"id":"evt-07","timestamp":"2026-06-27T10:00:06.000Z","parentId":null}
+{"type":"user.message","data":{"content":"second question","interactionId":"int-2"},"id":"evt-08","timestamp":"2026-06-27T10:00:07.000Z","parentId":null}
+{"type":"assistant.turn_start","data":{"turnId":"0","interactionId":"int-2"},"id":"evt-09","timestamp":"2026-06-27T10:00:08.000Z","parentId":null}
+{"type":"assistant.message","data":{"messageId":"msg-2","model":"claude-haiku-4.5","content":"second answer","interactionId":"int-2","outputTokens":263},"id":"evt-10","timestamp":"2026-06-27T10:00:09.000Z","parentId":null}
+{"type":"assistant.turn_end","data":{"turnId":"0"},"id":"evt-11","timestamp":"2026-06-27T10:00:10.000Z","parentId":null}
+{"type":"assistant.turn_start","data":{"turnId":"1","interactionId":"int-2"},"id":"evt-12","timestamp":"2026-06-27T10:00:11.000Z","parentId":null}
+{"type":"assistant.message","data":{"messageId":"msg-3","model":"claude-haiku-4.5","content":"done","interactionId":"int-2","outputTokens":8},"id":"evt-13","timestamp":"2026-06-27T10:00:12.000Z","parentId":null}
+{"type":"assistant.turn_end","data":{"turnId":"1"},"id":"evt-14","timestamp":"2026-06-27T10:00:13.000Z","parentId":null}
+{"type":"session.shutdown","data":{"shutdownType":"routine","modelMetrics":{"claude-haiku-4.5":{"requests":{"count":2,"cost":0.33},"usage":{"inputTokens":30769,"outputTokens":271,"cacheReadTokens":30371,"cacheWriteTokens":385},"tokenDetails":{"input":{"tokenCount":13}}}},"currentModel":"claude-haiku-4.5","currentTokens":13414},"id":"evt-15","timestamp":"2026-06-27T10:00:14.000Z","parentId":null}

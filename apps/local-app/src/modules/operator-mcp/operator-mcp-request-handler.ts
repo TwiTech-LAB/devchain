@@ -7,6 +7,7 @@ import {
 import {
   OPERATOR_READ_SCOPE,
   isOperatorForwardedRequestHeader,
+  isRepeatSafeOperatorMessage,
   redactOperatorCall,
 } from '@devchain/shared';
 import {
@@ -36,6 +37,13 @@ export function buildForwardedOperatorRequest(
     }
   }
   return new Request('http://127.0.0.1/operator-remote/mcp', { method: 'POST', headers, body });
+}
+
+/** Nothing in this message, or in this batch of an old client, changes data. */
+export function isOperatorRead(body: unknown): boolean {
+  return Array.isArray(body)
+    ? body.every(isRepeatSafeOperatorMessage)
+    : isRepeatSafeOperatorMessage(body);
 }
 
 @Injectable()
@@ -87,7 +95,7 @@ export class OperatorMcpRequestHandler {
     }
 
     if (!(await isLegacyRequest(request, parsedBody))) {
-      if (caller.kind === 'helper' || caller.kind === 'oauth' || caller.fallback) {
+      if (caller.kind === 'helper' || caller.kind === 'oauth' || caller.held || caller.fallback) {
         this.requestCallers.set(request, caller);
         try {
           return await this.scopedModernHandler.fetch(request, { parsedBody });

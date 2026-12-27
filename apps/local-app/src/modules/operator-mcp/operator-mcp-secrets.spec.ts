@@ -76,6 +76,9 @@ describe('operator result secrets', () => {
       'Send to user@example.test or use https://example.test/a@b.',
       { registry: { url: 'https://reader:fixture-only@registry.example.test/templates' } },
       { remoteUrl: 'https://git:fixture-only@repo.example.test/project.git' },
+      'Masked ssh://[secret]@example.test/repo stays.',
+      'https://[secret]:fixture-only@example.test',
+      'https://[secret]@someone:fixture-only@example.test',
     ];
     expect(redactAndScrubOperatorResult(body)).toEqual([
       'Open https://example.test/path?q=a@example.test.',
@@ -83,6 +86,9 @@ describe('operator result secrets', () => {
       body[2],
       { registry: { url: 'https://registry.example.test/templates' } },
       { remoteUrl: 'https://repo.example.test/project.git' },
+      body[5],
+      'https://example.test',
+      'https://example.test',
     ]);
   });
 

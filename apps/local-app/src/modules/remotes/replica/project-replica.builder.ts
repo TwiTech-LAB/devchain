@@ -46,6 +46,10 @@ export type ProjectReplicaBuildResult<S extends ProjectReplicaScope> =
       /** Relations left out because their other end is in a project outside the request. */
       excludedRelationCount: number;
       idSets?: ProjectReplicaIdSets;
+      workEventCount?: number;
+      gateEventCount?: number;
+      usageRunCount?: number;
+      usageRunDigest?: string;
     }
   | { ok: false; errors: ProjectReplicaPreflightError[] };
 
@@ -57,7 +61,16 @@ type RowRef = { table: string; id: string };
  */
 @Injectable()
 export class ProjectReplicaBuilder {
-  constructor(private readonly storage: Pick<ProjectReplicaStorage, 'readProjectReplicaSource'>) {}
+  constructor(
+    private readonly storage: Pick<
+      ProjectReplicaStorage,
+      'readProjectReplicaSource' | 'readReplicaReconciliation'
+    >,
+  ) {}
+
+  readReconciliation(projectId: string, includeEventCounts: boolean) {
+    return this.storage.readReplicaReconciliation(projectId, includeEventCounts);
+  }
 
   async build<S extends ProjectReplicaScope>(
     request: BuildProjectReplicaRequest<S>,
@@ -237,6 +250,10 @@ function assembleProjectReplica<S extends ProjectReplicaScope>(
     tracks: source.tracks,
     agents: source.agents,
     epics: source.epics,
+    work_events: source.work_events,
+    gate_events: source.gate_events,
+    usage_runs: source.usage_runs,
+    usage_run_models: source.usage_run_models,
     epic_tags: source.epic_tags,
     epic_comments: source.epic_comments,
     epic_relations: relations,
@@ -320,7 +337,11 @@ function assembleProjectReplica<S extends ProjectReplicaScope>(
     // The switch above built the variant whose scope equals `request.scope`.
     replica: parsed as ProjectReplicaOfScope<S>,
     excludedRelationCount,
+    usageRunCount: source.usageRunCount,
+    usageRunDigest: source.usageRunDigest,
     ...(source.idSets && {
+      workEventCount: source.workEventCount,
+      gateEventCount: source.gateEventCount,
       idSets: {
         ...source.idSets,
         epic_relations: relations.map((relation) => relation.id),

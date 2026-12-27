@@ -4,12 +4,8 @@ import { EpicsController } from './epics.controller';
 import { EpicsService } from '../services/epics.service';
 import { EpicRelationsService } from '../services/epic-relations.service';
 
-describe('EpicsController - skillsRequired validation', () => {
+describe('EpicsController', () => {
   let controller: EpicsController;
-  let epicsService: {
-    createEpic: jest.Mock;
-    updateEpic: jest.Mock;
-  };
   let epicRelations: {
     listRelations: jest.Mock;
     listCandidates: jest.Mock;
@@ -19,10 +15,6 @@ describe('EpicsController - skillsRequired validation', () => {
   };
 
   beforeEach(async () => {
-    epicsService = {
-      createEpic: jest.fn().mockResolvedValue({ id: 'epic-1' }),
-      updateEpic: jest.fn().mockResolvedValue({ id: 'epic-1' }),
-    };
     epicRelations = {
       listRelations: jest.fn(),
       listCandidates: jest.fn(),
@@ -36,7 +28,7 @@ describe('EpicsController - skillsRequired validation', () => {
       providers: [
         {
           provide: EpicsService,
-          useValue: epicsService,
+          useValue: {},
         },
         {
           provide: EpicRelationsService,
@@ -47,41 +39,6 @@ describe('EpicsController - skillsRequired validation', () => {
 
     controller = module.get(EpicsController);
   });
-
-  it('normalizes and deduplicates skillsRequired on create', async () => {
-    await controller.createEpic({
-      projectId: 'project-1',
-      title: 'Epic',
-      statusId: 'status-1',
-      skillsRequired: [' OpenAI/Review ', 'openai/review', 'anthropic/pdf'],
-    });
-
-    expect(epicsService.createEpic).toHaveBeenCalledWith(
-      expect.objectContaining({
-        skillsRequired: ['openai/review', 'anthropic/pdf'],
-      }),
-    );
-  });
-
-  it.each(['create', 'update'] as const)(
-    'strips caller-supplied createdBy on %s',
-    async (operation) => {
-      const body = { title: 'Epic', createdBy: 'Spoofed Creator' };
-      if (operation === 'create') {
-        await controller.createEpic({ ...body, projectId: 'project-1', statusId: 'status-1' });
-        expect(epicsService.createEpic).toHaveBeenCalledWith(
-          expect.not.objectContaining({ createdBy: expect.anything() }),
-        );
-      } else {
-        await controller.updateEpic('epic-1', { ...body, version: 3 });
-        expect(epicsService.updateEpic).toHaveBeenCalledWith(
-          'epic-1',
-          expect.not.objectContaining({ createdBy: expect.anything() }),
-          3,
-        );
-      }
-    },
-  );
 
   describe('relation resources', () => {
     const EPIC_ID = 'aaaaaaaa-1111-4111-8111-111111111111';

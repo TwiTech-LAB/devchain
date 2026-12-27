@@ -26,6 +26,7 @@ function emptyTokenMetrics(): AgyTokenMetrics {
     cacheCreationTokens: 0,
     generationCount: 0,
     lastContextTokens: 0,
+    usageByName: [],
     warnings: [],
   };
 }
@@ -39,6 +40,7 @@ jest.mock('../readers/antigravity-metrics.reader', () => ({
       cacheCreationTokens: 0,
       generationCount: 0,
       lastContextTokens: 0,
+      usageByName: [],
       warnings: [],
     }),
   })),
@@ -235,6 +237,7 @@ describe('AntigravitySessionReaderAdapter', () => {
         outputTokens: 5,
         lastContextTokens: 25,
         modelId: 'gemini-3-flash-a',
+        usageByName: [{ modelId: 'gemini-3-flash-a', inputTokens: 20, outputTokens: 5 }],
       });
       const sourceRef = ref({ filePath: '/db/x.db', providerSessionId: 'conv-1' });
 
@@ -296,6 +299,7 @@ describe('AntigravitySessionReaderAdapter', () => {
         lastContextTokens: 550,
         modelId: 'gemini-3-flash-a',
         displayName: 'Gemini 3.5 Flash (High)',
+        usageByName: [{ modelId: 'gemini-3-flash-a', inputTokens: 1000, outputTokens: 100 }],
       });
 
       const result = await adapter.parseFullSession(
@@ -331,6 +335,7 @@ describe('AntigravitySessionReaderAdapter', () => {
         outputTokens: 27,
         modelId: 'gpt-oss-120b-medium',
         displayName: 'GPT-OSS 120B (Medium)',
+        usageByName: [{ modelId: 'gpt-oss-120b-medium', inputTokens: 15005, outputTokens: 27 }],
       });
 
       const result = await adapter.parseFullSession(
@@ -368,6 +373,7 @@ describe('AntigravitySessionReaderAdapter', () => {
         inputTokens: 10,
         outputTokens: 2,
         displayName: 'Some Future Model',
+        usageByName: [{ displayName: 'Some Future Model', inputTokens: 10, outputTokens: 2 }],
       });
 
       const result = await adapter.parseFullSession(

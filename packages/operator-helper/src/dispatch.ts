@@ -100,6 +100,22 @@ export function parseMessage(text: string): { message: McpMessage } | { error: J
 }
 
 /**
+ * The same message as an immediate read, when it is a change read that asks Home to hold the
+ * answer (`waitMs` above 0, as a number or numeric text). Undefined for every other message.
+ */
+export function immediateRead<T extends McpMessage>(message: T): T | undefined {
+  const params = isOperatorRecord(message.params) ? message.params : undefined;
+  if (message.method !== 'tools/call' || params?.name !== 'devchain_operations_read') return;
+  const args = isOperatorRecord(params.arguments) ? params.arguments : undefined;
+  if (args?.operation !== 'projects.get-changes' || !isOperatorRecord(args.query)) return;
+  const { waitMs } = args.query;
+  if ((typeof waitMs !== 'number' && typeof waitMs !== 'string') || !(Number(waitMs) > 0))
+    return;
+  const query = { ...args.query, waitMs: typeof waitMs === 'string' ? '0' : 0 };
+  return { ...message, params: { ...params, arguments: { ...args, query } } };
+}
+
+/**
  * The MCP headers sealed with a message. A protocol version claimed in `_meta` wins over the
  * caller's negotiated version.
  */

@@ -12,6 +12,8 @@ export function buildOpencodeLaunchArgsV2({
   providerSessionId,
   profileOptionArgs,
   env,
+  questionPluginDir,
+  trackCheckoutPath,
 }: BuildLaunchArgsInput): BuildLaunchArgsResult {
   const model = extractModelFromArgs(profileOptionArgs);
   const optionArgs = stripFlag(stripFlag(profileOptionArgs, '--model'), '-m');
@@ -19,6 +21,16 @@ export function buildOpencodeLaunchArgsV2({
     ...(mode === 'restore' ? ['--session', providerSessionId!] : []),
     ...optionArgs,
   ]);
-  if (!model) return { argv };
-  return { argv, env: mergeOpencodeConfigContent(env ?? {}, { model }, 'model') };
+  const configured = model ? mergeOpencodeConfigContent(env ?? {}, { model }, 'model') : undefined;
+  if (!questionPluginDir) return configured ? { argv, env: configured } : { argv };
+  const merged = mergeOpencodeConfigContent(
+    configured ?? env ?? {},
+    { plugins: [questionPluginDir] },
+    'question plugin',
+  );
+  // Track MCP always supplies an explicit overlay, even without a model.
+  if (!configured && !trackCheckoutPath && env?.OPENCODE_CONFIG_CONTENT === undefined) {
+    return { argv, defaultOpencodeConfig: merged.OPENCODE_CONFIG_CONTENT };
+  }
+  return { argv, env: merged };
 }

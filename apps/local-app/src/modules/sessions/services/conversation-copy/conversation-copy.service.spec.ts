@@ -811,6 +811,39 @@ describe('ConversationCopyService', () => {
       expect(discard).not.toHaveBeenCalled();
     });
 
+    // The order is the contract: the child's run must be final before its reused file can grow.
+    it('finishes the child run of a track fork retry before the provider plan', async () => {
+      const snapshot = await service.afterForkStop(request, agent.id);
+      const finishBeforeReuse = jest.fn().mockResolvedValue(undefined);
+      Object.assign(rows, { usage: { finishBeforeReuse, readBaseline: jest.fn() } });
+      runtime.createPlan.mockRejectedValueOnce(new Error('provider copy failed'));
+      const retry: Parameters<ConversationCopyService['prepareTrackFork']>[0] = {
+        ...snapshot,
+        main: null,
+        trackId: 'track-1',
+        request: {
+          projectId: project.id,
+          sourceSessionId: 'main-session',
+          expectedAgentId: 'main-agent',
+          requestId: 'request-1',
+          name: 'Track',
+        },
+      };
+
+      await expect(service.prepareTrackFork(retry, () => undefined)).rejects.toThrow(
+        'provider copy failed',
+      );
+
+      expect(finishBeforeReuse).toHaveBeenCalledWith(source.id, {
+        providerName: provider.name,
+        transcriptPath: sourcePath,
+        providerSessionId: source.providerSessionId,
+      });
+      expect(finishBeforeReuse.mock.invocationCallOrder[0]).toBeLessThan(
+        runtime.createPlan.mock.invocationCallOrder[0],
+      );
+    });
+
     it.each([
       'source validation',
       'plan creation',
